@@ -58,7 +58,7 @@
   <g class="mono" font-size="16.5" fill="#cbd5e1">
     <text x="62" y="108" class="line d1"><tspan fill="#5eead4">$</tspan><tspan fill="#f8fafc"> meccha </tspan><tspan fill="#fbbf24">"fix the failing tests and update the docs"</tspan></text>
 
-    <text x="62" y="146" class="line d2"><tspan fill="#2dd4bf">  M E C C H A</tspan><tspan fill="#64748b">  v0.1.0  ·  model local  ·  permissions default</tspan></text>
+    <text x="62" y="146" class="line d2"><tspan fill="#2dd4bf">  M E C C H A</tspan><tspan fill="#64748b">  v0.2.0  ·  model local  ·  permissions default</tspan></text>
 
     <text x="62" y="190" class="line d3"><tspan fill="#38bdf8">●</tspan><tspan fill="#f8fafc"> Read</tspan><tspan fill="#94a3b8">(src/tests.rs)</tspan></text>
     <text x="82" y="216" class="line d4" font-size="14.5" fill="#64748b">↳ 42 lines · found assertion expecting “ready”</text>

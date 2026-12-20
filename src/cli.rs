@@ -219,6 +219,12 @@ pub enum CliCommand {
     Init,
     /// Self-evolution: record a lesson or turn a session into a reusable skill.
     Evolve(EvolveArgs),
+    /// Rebuild and reinstall the Meccha binary from the local source tree.
+    Update {
+        /// Meccha source directory (default: the directory this binary was built from).
+        #[arg(long)]
+        source: Option<PathBuf>,
+    },
     /// Show version and build information.
     Version,
 }

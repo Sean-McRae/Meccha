@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.1.0-a78bfa?style=for-the-badge" alt="Version 0.1.0" />
+  <img src="https://img.shields.io/badge/version-v0.2.0-a78bfa?style=for-the-badge" alt="Version 0.2.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -51,6 +51,7 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 - **One native binary.** No runtime, no daemon, no package manager at run time. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
 - **Real coding tools.** Read, edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 23 built-in tools, plus MCP tools.
+- **Interactive terminal UX.** Rounded welcome banner, rule-bounded composer, grouped slash palette with live hints and Tab completion, `@` file completion, visible cascading thinking, colored diffs, boxed approval/question dialogs, live subagent COT trees, and a `/subagents` inspector. Screenshots are in [Interactive mode](#interactive-mode).
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
 - **Autonomous when you want it.** Isolated subagents, parallel agent batches, automatic multi-file review, compaction, and self-evolution into reusable skills and durable lessons.
 - **Private by construction.** No accounts, no telemetry, no tracking, and no advertising. Config, sessions, and memory stay on your machine.
@@ -73,6 +74,20 @@ Install on your `PATH`:
 ```bash
 cargo install --path .
 ```
+
+Add a short `mech` shortcut (optional):
+
+```bash
+ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
+```
+
+Update the installed binary after source changes:
+
+```bash
+meccha update
+```
+
+`meccha update` rebuilds with `cargo build --release` from the source tree the binary was installed from, then replaces the installed binary. Use `--source <DIR>` or `MECCHA_SOURCE` to point at a different checkout.
 
 Run the unit tests:
 
@@ -291,6 +306,7 @@ meccha agents [--json]
 meccha init
 meccha evolve --lesson "…"
 meccha evolve [--from-session ID|latest] [--name NAME] [--apply]
+meccha update [--source DIR]
 meccha version
 ```
 
@@ -298,27 +314,51 @@ meccha version
 - `evolve --lesson` appends a lesson to `<cwd>/.meccha/lessons.jsonl`. Lessons are injected into project memory in future sessions.
 - `evolve` without `--lesson` asks the model to distill the chosen session into a `SKILL.md`. Without `--apply` it only previews the proposed skill.
 - `init` writes a starter `MECCHA.md` if none exists. Run `/init` in a session for a model-written guide.
+- `update` rebuilds the release binary from the local Meccha source tree and replaces the running installed binary. It needs the Rust toolchain and a local checkout; set `MECCHA_SOURCE` or pass `--source DIR` if the build path moved.
 
 ## Interactive mode
 
-```text
-  M E C C H A  v0.1.0
-  model · protocol · working directory
-  /help for commands · !cmd for shell · Ctrl+C interrupts · Ctrl+D exits
+The REPL opens with a teal rounded banner and a rule-bounded input composer. Type `/` for live command hints, press `Tab` for completion (press `Tab` twice for the full list), press `?` then Enter or run `/help` for the grouped command palette, mention files with `@` (Tab completes paths), and run `!cmd` for direct shell.
 
-meccha ›
-```
+- **Welcome banner** — rounded teal frame with mascot, model, provider endpoint, working directory, permission mode, and session id.
+- **Composer** — rule-bounded `❯` prompt; its accent color reflects the active permission mode. Hints are dimmed and clipped to the terminal width.
+- **Slash palette and completion** — grouped `/help` palette, live hints while typing `/…`, styled completion candidates, and “Did you mean …?” suggestions for near-miss commands.
+- **Cascading thinking** — visible as a tree with a bordered rail, nested `◆` branches, and a `Thought for Xs · N lines` footer.
+- **Tool activity** — `⏺` tool rows with `⎿` results, colored diff hunks for edits, bash output, and todo checklists.
+- **Live subagents** — each subagent gets a `╭─ ◆` tree with its own COT rail, tool activity, and completion summary. The strip above the composer summarizes todos and subagents. Use `/subagents` to pick one by number or id and inspect its cascading thinking, activity, and report.
+- **Dialogs** — permission approvals and `AskUserQuestion` choices use boxed lavender dialogs with numbered options.
+- **Turn footer** — turns, duration, token usage, and short session id after each turn.
+
+<p align="center">
+  <img src="docs/screenshots/welcome.png" alt="Meccha welcome banner and composer" width="92%" />
+</p>
+<p align="center"><sub>The welcome banner and rule-bounded composer. The accent and mode label follow the active permission mode.</sub></p>
+
+<p align="center">
+  <img src="docs/screenshots/slash-palette.png" alt="Meccha grouped command palette" width="92%" />
+</p>
+<p align="center"><sub><code>/help</code> opens the grouped command palette; <code>/</code> gives live hints, <code>Tab</code> completes, and <code>?</code> opens the same palette.</sub></p>
+
+| | |
+| --- | --- |
+| ![Colored edit diff with cascading thinking](docs/screenshots/edit-diff.png) | ![Permission approval dialog](docs/screenshots/permission-dialog.png) |
+| Edit diff, inline code styling, and cascading thinking | Boxed permission approval with numbered choices |
+| ![Parallel subagents live](docs/screenshots/subagents-live.png) | ![Subagent inspector](docs/screenshots/subagent-inspector.png) |
+| Parallel Explore subagents with live tagged COT rails | `/subagents` inspector: thinking, activity, and final report |
+| ![Question dialog](docs/screenshots/question-dialog.png) | ![Completed subagent tree](docs/screenshots/subagent-complete.png) |
+| `AskUserQuestion` with numbered options | Subagent completion summary and status strip |
 
 - `Ctrl+C` interrupts the current model turn and returns to the prompt; the session is kept.
 - `Ctrl+D` exits. `SessionEnd` hooks run on exit.
 - `!<command>` runs a shell command directly and prints its output.
 - Unknown `/name` first checks custom commands in `.meccha/commands/`, then skills in `.meccha/skills/`.
+- Thinking is visible by default; subagent traces are captured per session and stay available through `/subagents` after completion.
 
 ### Built-in slash commands
 
 | Command | Purpose |
 | --- | --- |
-| `/help` | Show the command reference |
+| `/help` | Show the grouped command palette (same as `?` + Enter) |
 | `/status` | Session id, model, provider, permission mode, context estimate, token usage, working directory, auto-review state |
 | `/model [ID]` | List models from the provider, or switch model |
 | `/provider` | Show resolved provider settings (secrets hidden) |
@@ -332,6 +372,7 @@ meccha ›
 | `/memory` | List loaded memory files |
 | `/skills` | List skills |
 | `/agents` | List agents |
+| `/subagents [ID]` | List spawned subagents, then inspect one by number or id (cascading thinking, activity, final report) |
 | `/mcp` | MCP server status |
 | `/hooks` | Configured hook events |
 | `/todos` | Current todo list |
@@ -392,15 +433,22 @@ Modes:
 | `bypassPermissions` | Allow | Allow | Allow (except deny rules, hook denials, catastrophic commands) |
 | `dontAsk` | Auto-allow | Deny | Deny |
 
-Interactive approval prompt:
+Interactive approval prompt (boxed; type `1`/`y`, `2`/`a`, or `3`/`n`):
 
 ```text
-Allow Write(/path/to/file)?
-  Write requires approval
-  [y] yes  [a] always  [n] no  (default: no) ›
+╭─ Permission required ──────────────────────────────────────────╮
+│   Write(/path/to/file)                                         │
+│   Write requires approval                                      │
+│                                                                │
+│   Do you want to proceed?                                      │
+│   ❯ 1. Yes                                                     │
+│     2. Yes, and don't ask again this session                   │
+│     3. No                                                      │
+╰────────────────────────────────────────────────────────────────╯
+  Choose [1-3, y/a/n] (default: 3) ›
 ```
 
-`a` remembers that exact tool/target for the session. In headless mode, an approval request is denied with a message explaining which flags or rules would allow it. `ExitPlanMode` is an approval prompt in `plan` mode; approving it returns to `default` mode.
+Choosing `a` or `2` remembers that exact tool/target for the session. In headless mode, an approval request is denied with a message explaining which flags or rules would allow it. `ExitPlanMode` is an approval prompt in `plan` mode; approving it returns to `default` mode.
 
 Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
 
@@ -680,7 +728,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 
 ## Verification
 
-See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the exact end-to-end checks run against a local Arcane server, including headless formats, tools, permissions, hooks, MCP transports, sessions, subagents, auto-review, compaction, interactive tmux flows, and self-evolution.
+See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the exact end-to-end checks run against a local Arcane server, including headless formats, tools, permissions, hooks, MCP transports, sessions, subagents, auto-review, compaction, interactive tmux flows, screenshot-based visual review (images in [`docs/screenshots/`](docs/screenshots/)), and self-evolution.
 
 ## License
 

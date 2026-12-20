@@ -11,5 +11,6 @@ pub mod provider;
 pub mod render;
 pub mod runtime;
 pub mod sessions;
+pub mod theme;
 pub mod tools;
 pub mod ui;

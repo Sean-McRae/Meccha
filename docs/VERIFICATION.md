@@ -1,7 +1,7 @@
 # Meccha end-to-end verification
 
 Date: 2026-12-20
-Crate: `meccha 0.1.0` (Rust, Linux x86_64, Rust toolchain 1.100.1)
+Crate: `meccha 0.2.0` (Rust, Linux x86_64, Rust toolchain 1.100.1)
 Model server: Arcane `0.42.11` at `http://192.168.68.76:8731`, model `crucible`, keyless auth
 Provider config written to `~/.config/meccha/config.json`:
 
@@ -180,6 +180,34 @@ The REPL was driven through tmux at 170×55 with `--no-color` in the `target/e2e
   - `AskUserQuestion` displayed `Color — …` with options Red/Blue; selecting `1` returned `Color: Red` to the model, which replied `PICKED=Red`.
   - Permission approval was tested in the hook fixture as above.
 
+## Interactive UX overhaul verification (screenshots)
+
+Date: 2026-12-20. Build: `cargo check` clean, `cargo test` 32/32 passed, `cargo build --release` produced a 7.8 MB binary (`meccha 0.1.0`; the UX work shipped in `v0.2.0`). Live model: Arcane `crucible`.
+
+Method: the binary ran in tmux sessions at 112 columns with `TERM=xterm-256color` and `COLORTERM=truecolor`. ANSI frames were captured with `tmux capture-pane -e -p`, converted to HTML (SGR truecolor/256, bold, dim, italic), and rendered to PNG with Playwright Chromium at 2x scale. Curated images are in `docs/screenshots/`.
+
+Visual and interaction checks:
+
+- **Welcome banner** (`welcome.png`): 100-column rounded teal box with mascot, `Meccha v0.1.0`, model `crucible`, provider `anthropic · 192.168.68.76:8731 · keyless`, directory, access `default · auto-review on`, session id, and Tips; the composer shows a `─ default ─` rule and a dim, width-clipped hint. A bug where piped `tput cols` reported 80 was found and fixed by reading the controlling terminal (`stty size`) with a short cache.
+- **Slash palette and completion** (`slash-palette.png`): typing `/` shows the live hint `/help · /status · /model · /permissions · /subagents … Enter opens palette · Tab completes`; `/he` + Tab completed `/help`; `/perm` + Tab completed `/permissions` without inserting `[mode]`; the second Tab listed all 26 built-in commands with teal names and dim descriptions. `/help` + Enter, bare `/` + Enter, and `?` + Enter each opened the grouped palette (Session, Model & permissions, Context & memory, Code & review, Agents & tools, Learning), complete with banner at 112×66.
+- **Unknown command**: `/subagentz` printed `✗ Unknown command '/subagentz'.` and `· Did you mean /subagents?`, followed by palette guidance.
+- **@ file completion**: `@hel` showed the mention hint and Tab completed `@hello.txt`; the hint disappears once the path is exact.
+- **Shell mode**: `!cat hello.txt` printed `stdout: hello world` and `Exit code: 0`.
+- **Permission approval** (`permission-dialog.png`): Write and Edit requests opened a lavender `╭─ Permission required ─` box with the tool target, reason, and numbered `Yes / Yes, and don't ask again this session / No`; choosing `1` executed the tool, and `a` was accepted for Agent approval during testing.
+- **Edit diff** (`edit-diff.png`): `Edit(hello.txt)` showed `Updated hello.txt.`, `@@ -1 +1 @@`, a red-background `- hello world` line, a green-background `+ hello meccha` line, and inline code/highlighting in the surrounding answer. Screenshot review found a streaming wrap bug that dropped the space and tail at the wrap point; this was fixed and long lines now wrap with continuation indentation.
+- **Cascading thinking**: main and subagent thinking show `✻ Thinking`, a `│` rail, nested bullets, and `╰─ Thought for Xs · N lines`. Separate subagent reasoning blocks previously glued together; an explicit newline separator was added.
+- **Question dialog** (`question-dialog.png`): `AskUserQuestion` opened a lavender `Color` box with three options and descriptions; choosing `3` returned `Color: Lavender` to the model.
+- **Parallel subagents** (`subagents-live.png`): two Explore subagents spawned in one turn and ran concurrently with tagged rails `[Explore·<short>]`, live COT, tool rows/results, and completion summaries. In the two-agent run, they finished with 10 turns / 18 tools / 109.6s and 14 turns / 24 tools / 115.7s; `/todos` showed 4 completed items and the status strip showed `☒ 4 done · /todos · ◆ 2 subagents · /subagents`. Screenshot review found duplicate Agent result previews and tab-expanded overflow; duplicates were removed and tabs are flattened.
+- **Subagent selection and inspection** (`subagent-inspector.png`, `subagent-complete.png`): `/subagents` listed both Explore runs with #, type, status, turns, tools, time, and description plus a selector prompt; selecting by number showed `◆ Explore`, status/model/stats/id/started, `Cascading thinking`, `Activity` with wrapped continuation lines, and `Final report` with markdown headings, bullets, bold, and inline code rendered. A follow-up single-Explore run (2 turns, 1 tool, 1.7s) verified the final inspector formatting, and `/subagents 2` and `/status` also worked.
+- **Session status**: `/status` showed session id, model, provider, permissions, context estimate, token usage, working directory, subagent count, and auto-review state.
+- `/exit` ended the session cleanly.
+
+Screenshot index: `welcome.png`, `slash-palette.png`, `edit-diff.png`, `permission-dialog.png`, `question-dialog.png`, `subagents-live.png`, `subagent-complete.png`, `subagent-inspector.png` under `docs/screenshots/`.
+
+## Release v0.2.0 verification
+
+Date: 2026-12-20. Added the `meccha update` subcommand (rebuilds with `cargo build --release` from the local source tree and atomically replaces the installed binary) and documented the `mech` shortcut. Verified `cargo test` 32/32 passed, `cargo build --release` produced `meccha 0.2.0`, `meccha update` run from `/tmp` rebuilt and replaced `/home/wsl/.cargo/bin/meccha`, and both `meccha version` and `mech version` reported `meccha 0.2.0 (linux/x86_64)`.
+
 ## Context loading and plugins
 
 - `--cwd target/e2e/context doctor --json`: loaded `.meccha/MECCHA.md`, 1 skill, 1 command, 7 agents (6 built-in + 1 custom).
@@ -204,5 +232,5 @@ The REPL was driven through tmux at 170×55 with `--no-color` in the `target/e2e
 
 - Hosted Anthropic or OpenAI endpoints were not exercised; all live model tests used the local Arcane server with keyless auth.
 - MCP HTTP was tested against a local mock implementing Streamable HTTP JSON and SSE responses, not against a third-party server. Legacy GET-stream-only SSE MCP servers are not supported.
-- Colors and layout were only inspected via tmux capture; no screenshot-based visual review was done.
+- Visual review covered truecolor Chromium-rendered captures of tmux ANSI frames at 112 columns. The 256-color fallback, other terminal widths, Windows Terminal, macOS Terminal, and resizing while a prompt is active were not screenshot-reviewed.
 - Windows and macOS were not tested.

@@ -819,6 +819,100 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs) -> Result<()> {
     Ok(())
 }
 
+fn is_meccha_source(dir: &Path) -> bool {
+    match std::fs::read_to_string(dir.join("Cargo.toml")) {
+        Ok(text) => text
+            .lines()
+            .any(|line| line.trim().replace(' ', "") == "name=\"meccha\""),
+        Err(_) => false,
+    }
+}
+
+fn find_update_source(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    if let Some(dir) = std::env::var_os("MECCHA_SOURCE") {
+        if !dir.is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    let built_from = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if is_meccha_source(&built_from) {
+        return Ok(built_from);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if is_meccha_source(&cwd) {
+            return Ok(cwd);
+        }
+    }
+    Err(anyhow!(
+        "cannot find the Meccha source tree. Re-run with --source <DIR> or set MECCHA_SOURCE."
+    ))
+}
+
+fn run_update(source: Option<PathBuf>) -> Result<i32> {
+    let src = find_update_source(source)?;
+    let manifest = src.join("Cargo.toml");
+    if !is_meccha_source(&src) {
+        return Err(anyhow!(
+            "{} is not a Meccha source tree (missing or wrong Cargo.toml)",
+            src.display()
+        ));
+    }
+    println!("Updating Meccha from {}", src.display());
+    let status = std::process::Command::new("cargo")
+        .arg("build")
+        .arg("--release")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .status()
+        .context("running cargo (is the Rust toolchain installed?)")?;
+    if !status.success() {
+        return Err(anyhow!("cargo build --release failed ({status})"));
+    }
+    let built_name = if cfg!(windows) { "meccha.exe" } else { "meccha" };
+    let built = src.join("target").join("release").join(built_name);
+    if !built.is_file() {
+        return Err(anyhow!(
+            "build finished but {} was not found",
+            built.display()
+        ));
+    }
+    let installed = std::env::current_exe().context("locating the running Meccha binary")?;
+    if installed == built {
+        println!("Meccha is already running from the build output: {}", built.display());
+        return Ok(0);
+    }
+    let installed_dir = installed
+        .parent()
+        .ok_or_else(|| anyhow!("cannot find the install directory for {}", installed.display()))?;
+    // Stage the new binary next to the installed one, then rename it over.
+    // On Unix the running process keeps the old inode, so replacing is safe.
+    let staged = installed_dir.join(format!(".meccha-update-{}", std::process::id()));
+    std::fs::copy(&built, &staged)
+        .with_context(|| format!("copying {} to {}", built.display(), staged.display()))?;
+    if let Err(err) = std::fs::rename(&staged, &installed) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(anyhow!(
+            "could not replace {}: {err}. Close other Meccha instances and retry, or run `cargo install --path {} --force`.",
+            installed.display(),
+            src.display()
+        ));
+    }
+    println!("Updated {}", installed.display());
+    if let Ok(out) = std::process::Command::new(&installed).arg("version").output() {
+        if out.status.success() {
+            let version = String::from_utf8_lossy(&out.stdout);
+            let version = version.trim();
+            if !version.is_empty() {
+                println!("{version}");
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
     if let Some(name) = &cli.agent {
         let def = agent
@@ -929,6 +1023,9 @@ async fn main() {
 
 async fn run(mut cli: Cli) -> Result<i32> {
     let command = cli.command.take();
+    if let Some(CliCommand::Update { source }) = &command {
+        return run_update(source.clone());
+    }
     let start_session = command.is_none();
     let prepared = prepare(&cli, start_session).await?;
     let cwd = prepared.runtime.cwd.clone();
@@ -1028,12 +1125,13 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 run_evolve(&prepared, args).await?;
                 Ok(0)
             }
+            CliCommand::Update { .. } => Ok(0),
         };
     }
 
     let interactive = prepared.runtime.interactive;
     let prompter: Arc<dyn Prompter> = if interactive {
-        Arc::new(InteractivePrompter)
+        Arc::new(InteractivePrompter::new(term_color_enabled(cli.no_color)))
     } else {
         Arc::new(DenyPrompter)
     };

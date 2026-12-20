@@ -76,7 +76,7 @@
     <g transform="translate(286 282)">
       <rect x="0" y="-24" width="106" height="34" rx="17" fill="#0f172a" stroke="#2dd4bf" stroke-opacity="0.45"/>
       <circle cx="18" cy="-7" r="4" fill="#2dd4bf"/>
-      <text x="30" y="-2" fill="#ccfbf1">v0.1.0</text>
+      <text x="30" y="-2" fill="#ccfbf1">v0.2.0</text>
       <rect x="120" y="-24" width="124" height="34" rx="17" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.4"/>
       <text x="138" y="-2" fill="#bae6fd">23 tools</text>
       <rect x="258" y="-24" width="96" height="34" rx="17" fill="#0f172a" stroke="#f59e0b" stroke-opacity="0.45"/>

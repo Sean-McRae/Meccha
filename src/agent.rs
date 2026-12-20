@@ -8,7 +8,10 @@ use crate::permissions::{permission_target, Decision, PermissionEngine};
 use crate::provider::{Block, ChatRequest, Delta, Message, ProviderClient, ToolDef, Usage};
 use crate::runtime::Runtime;
 use crate::sessions::{transcript_for_summary, SessionMeta, SessionStore};
-use crate::tools::{builtin_tool_defs, execute_tool, AppState, ToolContext, ToolOutcome};
+use crate::tools::{
+    builtin_tool_defs, execute_tool, AppState, SubagentEntry, SubagentRecord, ToolContext,
+    ToolOutcome,
+};
 use crate::ui::{DenyPrompter, PermissionChoice, Prompter};
 use anyhow::{anyhow, Result};
 use futures_util::future::join_all;
@@ -19,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 static SPAWN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -49,6 +52,32 @@ pub enum AgentEvent {
         is_error: bool,
     },
     Notice(String),
+    PromptActive(bool),
+    SubagentStart {
+        id: String,
+        agent_type: String,
+        description: String,
+        model: String,
+        parent_id: String,
+    },
+    SubagentActivity {
+        id: String,
+        agent_type: String,
+        kind: String,
+        name: Option<String>,
+        text: String,
+        is_error: bool,
+    },
+    SubagentEnd {
+        id: String,
+        agent_type: String,
+        description: String,
+        status: String,
+        summary: String,
+        duration_ms: u64,
+        turns: usize,
+        tool_calls: usize,
+    },
     Result(TurnResult),
 }
 
@@ -116,6 +145,7 @@ pub struct Agent {
     pub allowed_tools: Option<Vec<String>>,
     pub disallowed_tools: Vec<String>,
     sent_init: bool,
+    event_tx: Option<UnboundedSender<AgentEvent>>,
 }
 
 fn event_tx(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
@@ -223,6 +253,7 @@ impl Agent {
             allowed_tools,
             disallowed_tools,
             sent_init: false,
+            event_tx: None,
         }
     }
 
@@ -271,6 +302,7 @@ impl Agent {
             depth: self.depth,
             prompter: self.prompter.clone(),
             interactive: self.interactive && self.depth == 0,
+            event_tx: self.event_tx.clone(),
         }
     }
 
@@ -555,7 +587,10 @@ impl Agent {
                         self.emit_tx(tx, AgentEvent::Notice(message.clone()));
                     }
                 }
-                match self.prompter.ask_permission(name, &input, &reason) {
+                event_tx(tx, AgentEvent::PromptActive(true));
+                let choice = self.prompter.ask_permission(name, &input, &reason);
+                event_tx(tx, AgentEvent::PromptActive(false));
+                match choice {
                     PermissionChoice::Allow => PreparedCall {
                         id: id.to_string(),
                         name: name.to_string(),
@@ -764,6 +799,7 @@ impl Agent {
         tx: &Option<UnboundedSender<AgentEvent>>,
     ) -> TurnResult {
         let started = Instant::now();
+        self.event_tx = tx.clone();
         let mut api_ms = 0u64;
         let mut turns = 0usize;
         let mut model_usage: BTreeMap<String, Value> = BTreeMap::new();
@@ -795,6 +831,7 @@ impl Agent {
             result.result = prompt_hook.denial_reason();
             result.duration_ms = started.elapsed().as_millis() as u64;
             self.emit_tx(tx, AgentEvent::Result(result.clone()));
+            self.event_tx = None;
             return result;
         }
         let mut effective_prompt = prompt.to_string();
@@ -942,6 +979,7 @@ impl Agent {
         result.model_usage = model_usage;
         result.stop_reason = stop_reason;
         self.emit_tx(tx, AgentEvent::Result(result.clone()));
+        self.event_tx = None;
         result
     }
 
@@ -1041,130 +1079,31 @@ fn subagent_system_prompt(runtime: &Runtime, def: &crate::context::AgentDef, des
 }
 
 async fn run_subagent_from_agent(parent: &Agent, input: &Value) -> Result<String> {
-    let description = input
-        .get("description")
-        .and_then(|v| v.as_str())
-        .unwrap_or("delegated task")
-        .to_string();
-    let prompt = input
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Agent tool requires 'prompt'."))?;
-    let agent_type = input
-        .get("subagent_type")
-        .or_else(|| input.get("subagentType"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("general-purpose");
-    if parent.depth >= 3 {
-        return Err(anyhow!(
-            "maximum subagent nesting depth (3) reached; finish this subtask and return to the parent"
-        ));
-    }
-    let Some(def) = parent.runtime.agents.get(agent_type).cloned() else {
-        let names: Vec<String> = parent.runtime.agents.keys().cloned().collect();
-        return Err(anyhow!(
-            "unknown subagent type '{agent_type}'. Available: {}",
-            names.join(", ")
-        ));
-    };
-    let parent_mode = parent.permissions.current_mode();
-    let child_mode = if parent_mode == PermissionMode::Plan {
-        PermissionMode::Plan
-    } else {
-        def.permission_mode.unwrap_or(parent_mode)
-    };
-    let child_permissions = Arc::new(parent.permissions.child(child_mode));
-    let requested_model = input.get("model").and_then(|v| v.as_str()).or(def.model.as_deref());
-    let model = parent.runtime.model_for(requested_model);
-    let suffix = format!("{}-{}", SPAWN_COUNTER.fetch_add(1, Ordering::SeqCst), &uuid::Uuid::new_v4().simple().to_string()[..6]);
-    let child_session_id = format!("{}-sub-{suffix}", parent.session_id);
-    let child_session_dir = parent.session_dir.join("subagents").join(&child_session_id);
-    let system_prompt = subagent_system_prompt(&parent.runtime, &def, &description);
-
-    let mode = parent_mode.to_string();
-    let start_hook = parent
-        .runtime
-        .hooks
-        .run(
-            "SubagentStart",
-            &parent.session_id,
-            &mode,
-            &json!({
-                "agent_id": child_session_id,
-                "agent_type": agent_type,
-                "description": description,
-                "prompt": prompt,
-            }),
-            Some(agent_type),
-        )
-        .await;
-    for warning in &start_hook.warnings {
-        parent.emit_tx(&None, AgentEvent::Notice(format!("Hook warning: {warning}")));
-    }
-    if start_hook.denied() {
-        return Err(anyhow!("SubagentStart hook blocked the subagent: {}", start_hook.denial_reason()));
-    }
-    let mut system_prompt = system_prompt;
-    for context in &start_hook.additional_context {
-        system_prompt.push_str(&format!("\n\n<hook_context>\n{context}\n</hook_context>"));
-    }
-
-    let child_max_turns = parent.runtime.max_turns.clamp(8, 30);
-    let mut child = Agent::build(
-        parent.runtime.clone(),
-        child_permissions,
-        parent.state.clone(),
-        None,
-        child_session_id.clone(),
-        child_session_dir,
-        Vec::new(),
-        Arc::new(DenyPrompter),
-        false,
-        parent.depth + 1,
-        child_max_turns,
-        system_prompt,
-        model,
-        def.tools.clone(),
-        def.disallowed_tools.clone(),
-    );
-    // Subagent tool calls never emit stream events into the parent stream.
-    let turn = child.run_turn(prompt, &None).await;
-
-    let stop_hook = parent
-        .runtime
-        .hooks
-        .run(
-            "SubagentStop",
-            &parent.session_id,
-            &mode,
-            &json!({
-                "agent_id": child_session_id,
-                "agent_type": agent_type,
-                "description": description,
-                "last_assistant_message": turn.result,
-                "is_error": turn.is_error,
-            }),
-            Some(agent_type),
-        )
-        .await;
-    for warning in &stop_hook.warnings {
-        parent.emit_tx(&None, AgentEvent::Notice(format!("Hook warning: {warning}")));
-    }
-    if turn.is_error {
-        return Ok(format!(
-            "Subagent '{}' ended with {}: {}",
-            agent_type, turn.subtype, turn.result
-        ));
-    }
-    if turn.result.trim().is_empty() {
-        Ok(format!("Subagent '{}' finished without a text report.", agent_type))
-    } else {
-        Ok(turn.result)
-    }
+    let ctx = parent.tool_context();
+    run_subagent_inner(&ctx, input).await
 }
 
 /// Entry point used by the Agent tool. Runs a fresh, context-isolated subagent.
 pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
+    run_subagent_inner(ctx, input).await
+}
+
+fn emit_optional(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
+    if let Some(tx) = tx {
+        let _ = tx.send(event);
+    }
+}
+
+fn trace_preview(text: &str, max: usize) -> String {
+    let flat = text.replace('\r', "");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    }
+}
+
+async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> {
     if ctx.depth >= 3 {
         return Err(anyhow!(
             "maximum subagent nesting depth (3) reached; finish this subtask and return to the parent"
@@ -1226,6 +1165,9 @@ pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
             Some(agent_type),
         )
         .await;
+    for warning in &start_hook.warnings {
+        emit_optional(&ctx.event_tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
+    }
     if start_hook.denied() {
         return Err(anyhow!(
             "SubagentStart hook blocked the subagent: {}",
@@ -1236,7 +1178,35 @@ pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
     for context in &start_hook.additional_context {
         system_prompt.push_str(&format!("\n\n<hook_context>\n{context}\n</hook_context>"));
     }
+
     let child_max_turns = ctx.runtime.max_turns.clamp(8, 30);
+    let started_at = chrono::Utc::now().to_rfc3339();
+    ctx.state.start_subagent(SubagentRecord {
+        id: child_session_id.clone(),
+        agent_type: agent_type.to_string(),
+        description: description.clone(),
+        model: model.clone(),
+        parent_id: ctx.session_id.clone(),
+        status: "running".to_string(),
+        started_at,
+        duration_ms: 0,
+        turns: 0,
+        tool_calls: 0,
+        thinking: String::new(),
+        report: String::new(),
+        entries: Vec::new(),
+    });
+    emit_optional(
+        &ctx.event_tx,
+        AgentEvent::SubagentStart {
+            id: child_session_id.clone(),
+            agent_type: agent_type.to_string(),
+            description: description.clone(),
+            model: model.clone(),
+            parent_id: ctx.session_id.clone(),
+        },
+    );
+
     let mut child = Agent::build(
         ctx.runtime.clone(),
         child_permissions,
@@ -1254,7 +1224,170 @@ pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
         def.tools.clone(),
         def.disallowed_tools.clone(),
     );
-    let turn = child.run_turn(prompt, &None).await;
+    let (child_tx, mut child_rx) = unbounded_channel::<AgentEvent>();
+    let state_forward = ctx.state.clone();
+    let parent_tx_forward = ctx.event_tx.clone();
+    let child_id_forward = child_session_id.clone();
+    let agent_type_forward = agent_type.to_string();
+    let forward = tokio::spawn(async move {
+        let mut last_was_text = false;
+        let mut last_was_thinking = false;
+        while let Some(event) = child_rx.recv().await {
+            match event {
+                AgentEvent::ThinkingDelta(text) => {
+                    if !last_was_thinking {
+                        state_forward.break_subagent_thinking(&child_id_forward);
+                    }
+                    last_was_thinking = true;
+                    state_forward.append_subagent_thinking(&child_id_forward, &text);
+                    emit_optional(
+                        &parent_tx_forward,
+                        AgentEvent::SubagentActivity {
+                            id: child_id_forward.clone(),
+                            agent_type: agent_type_forward.clone(),
+                            kind: "thinking".to_string(),
+                            name: None,
+                            text,
+                            is_error: false,
+                        },
+                    );
+                }
+                AgentEvent::TextDelta(text) => {
+                    last_was_thinking = false;
+                    state_forward.append_subagent_text(&child_id_forward, &text);
+                    last_was_text = true;
+                }
+                AgentEvent::AssistantMessage(message) => {
+                    last_was_thinking = false;
+                    let text = message.text();
+                    if !text.trim().is_empty() && !last_was_text {
+                        state_forward.append_subagent_text(&child_id_forward, &text);
+                    }
+                    last_was_text = false;
+                }
+                AgentEvent::ToolStart { name, input, .. } => {
+                    last_was_text = false;
+                    last_was_thinking = false;
+                    let target = permission_target(&name, &input);
+                    state_forward.record_subagent_entry(
+                        &child_id_forward,
+                        SubagentEntry {
+                            kind: "tool".to_string(),
+                            name: Some(name.clone()),
+                            text: target.clone(),
+                            is_error: false,
+                        },
+                    );
+                    state_forward.increment_subagent_tools(&child_id_forward);
+                    emit_optional(
+                        &parent_tx_forward,
+                        AgentEvent::SubagentActivity {
+                            id: child_id_forward.clone(),
+                            agent_type: agent_type_forward.clone(),
+                            kind: "tool_start".to_string(),
+                            name: Some(name),
+                            text: target,
+                            is_error: false,
+                        },
+                    );
+                }
+                AgentEvent::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    last_was_thinking = false;
+                    let preview = trace_preview(&output, 600);
+                    state_forward.record_subagent_entry(
+                        &child_id_forward,
+                        SubagentEntry {
+                            kind: "tool_result".to_string(),
+                            name: Some(name.clone()),
+                            text: preview.clone(),
+                            is_error,
+                        },
+                    );
+                    emit_optional(
+                        &parent_tx_forward,
+                        AgentEvent::SubagentActivity {
+                            id: child_id_forward.clone(),
+                            agent_type: agent_type_forward.clone(),
+                            kind: "tool_result".to_string(),
+                            name: Some(name),
+                            text: preview,
+                            is_error,
+                        },
+                    );
+                }
+                AgentEvent::Notice(message) => {
+                    last_was_thinking = false;
+                    state_forward.record_subagent_entry(
+                        &child_id_forward,
+                        SubagentEntry {
+                            kind: "notice".to_string(),
+                            name: None,
+                            text: message.clone(),
+                            is_error: false,
+                        },
+                    );
+                    emit_optional(
+                        &parent_tx_forward,
+                        AgentEvent::SubagentActivity {
+                            id: child_id_forward.clone(),
+                            agent_type: agent_type_forward.clone(),
+                            kind: "notice".to_string(),
+                            name: None,
+                            text: message,
+                            is_error: false,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+    let child_tx_opt = Some(child_tx);
+    let turn = child.run_turn(prompt, &child_tx_opt).await;
+    child.event_tx = None;
+    drop(child_tx_opt);
+    let _ = forward.await;
+    let tool_calls = ctx
+        .state
+        .subagents
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|record| record.id == child_session_id)
+        .map(|record| record.tool_calls)
+        .unwrap_or(0);
+    let status = if turn.is_error { "error" } else { "done" };
+    let report_for_record = if turn.result.trim().is_empty() {
+        format!("Subagent '{}' finished without a text report.", agent_type)
+    } else {
+        turn.result.clone()
+    };
+    ctx.state.finish_subagent(
+        &child_session_id,
+        status,
+        report_for_record.clone(),
+        turn.duration_ms,
+        turn.num_turns,
+    );
+    emit_optional(
+        &ctx.event_tx,
+        AgentEvent::SubagentEnd {
+            id: child_session_id.clone(),
+            agent_type: agent_type.to_string(),
+            description: description.clone(),
+            status: status.to_string(),
+            summary: report_for_record,
+            duration_ms: turn.duration_ms,
+            turns: turn.num_turns,
+            tool_calls,
+        },
+    );
+
     let stop_hook = ctx
         .runtime
         .hooks
@@ -1272,7 +1405,12 @@ pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
             Some(agent_type),
         )
         .await;
-    let _ = stop_hook;
+    for warning in &stop_hook.warnings {
+        emit_optional(&ctx.event_tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
+    }
+    for message in &stop_hook.system_messages {
+        emit_optional(&ctx.event_tx, AgentEvent::Notice(message.clone()));
+    }
     if turn.is_error {
         return Ok(format!(
             "Subagent '{}' ended with {}: {}",

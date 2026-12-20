@@ -4,12 +4,13 @@ pub mod fs_tools;
 pub mod shell;
 pub mod web;
 
-use crate::agent;
+use crate::agent::{self, AgentEvent};
 use crate::config::{resolve_user_path, PermissionMode};
 use crate::permissions::PermissionEngine;
 use crate::provider::{ToolDef, Usage};
 use crate::runtime::Runtime;
 use crate::ui::Prompter;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::process::Child;
+use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Clone, Debug)]
 pub struct ToolOutcome {
@@ -70,6 +72,33 @@ impl Clone for BackgroundTask {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubagentEntry {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    pub id: String,
+    pub agent_type: String,
+    pub description: String,
+    pub model: String,
+    pub parent_id: String,
+    pub status: String,
+    pub started_at: String,
+    pub duration_ms: u64,
+    pub turns: usize,
+    pub tool_calls: usize,
+    pub thinking: String,
+    pub report: String,
+    pub entries: Vec<SubagentEntry>,
+}
+
 pub struct AppState {
     pub todos: Mutex<Vec<Value>>,
     pub tasks: Mutex<Vec<Value>>,
@@ -80,6 +109,7 @@ pub struct AppState {
     pub read_files: Mutex<HashSet<PathBuf>>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
+    pub subagents: Mutex<Vec<SubagentRecord>>,
     pub usage: Mutex<Usage>,
 }
 
@@ -95,6 +125,7 @@ impl Default for AppState {
             read_files: Mutex::new(HashSet::new()),
             edited_files: Mutex::new(HashSet::new()),
             edited_this_turn: Mutex::new(HashSet::new()),
+            subagents: Mutex::new(Vec::new()),
             usage: Mutex::new(Usage::default()),
         }
     }
@@ -130,6 +161,70 @@ impl AppState {
     pub fn total_usage(&self) -> Usage {
         self.usage.lock().unwrap().clone()
     }
+
+    pub fn start_subagent(&self, record: SubagentRecord) {
+        self.subagents.lock().unwrap().push(record);
+    }
+
+    fn with_subagent<F: FnOnce(&mut SubagentRecord)>(&self, id: &str, update: F) {
+        let mut guard = self.subagents.lock().unwrap();
+        if let Some(record) = guard.iter_mut().find(|r| r.id == id) {
+            update(record);
+        }
+    }
+
+    pub fn append_subagent_thinking(&self, id: &str, text: &str) {
+        self.with_subagent(id, |record| record.thinking.push_str(text));
+    }
+
+    pub fn break_subagent_thinking(&self, id: &str) {
+        self.with_subagent(id, |record| {
+            if !record.thinking.is_empty() && !record.thinking.ends_with('\n') {
+                record.thinking.push('\n');
+            }
+        });
+    }
+
+    pub fn append_subagent_text(&self, id: &str, text: &str) {
+        self.with_subagent(id, |record| {
+            if let Some(last) = record.entries.last_mut() {
+                if last.kind == "text" && !last.is_error {
+                    last.text.push_str(text);
+                    return;
+                }
+            }
+            record.entries.push(SubagentEntry {
+                kind: "text".to_string(),
+                name: None,
+                text: text.to_string(),
+                is_error: false,
+            });
+        });
+    }
+
+    pub fn record_subagent_entry(&self, id: &str, entry: SubagentEntry) {
+        self.with_subagent(id, |record| record.entries.push(entry));
+    }
+
+    pub fn increment_subagent_tools(&self, id: &str) {
+        self.with_subagent(id, |record| record.tool_calls += 1);
+    }
+
+    pub fn finish_subagent(
+        &self,
+        id: &str,
+        status: &str,
+        report: String,
+        duration_ms: u64,
+        turns: usize,
+    ) {
+        self.with_subagent(id, |record| {
+            record.status = status.to_string();
+            record.report = report;
+            record.duration_ms = duration_ms;
+            record.turns = turns;
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -144,6 +239,7 @@ pub struct ToolContext {
     pub depth: usize,
     pub prompter: Arc<dyn Prompter>,
     pub interactive: bool,
+    pub event_tx: Option<UnboundedSender<AgentEvent>>,
 }
 
 pub fn truncate_text(text: &str, max_chars: usize) -> String {
@@ -560,10 +656,17 @@ fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(questions) = input.get("questions") else {
         return ToolOutcome::err("AskUserQuestion requires 'questions'.");
     };
-    match ctx.prompter.ask_question(questions) {
+    if let Some(tx) = &ctx.event_tx {
+        let _ = tx.send(AgentEvent::PromptActive(true));
+    }
+    let outcome = match ctx.prompter.ask_question(questions) {
         Ok(answer) => ToolOutcome::ok(format!("User answers:\n{answer}")),
         Err(err) => ToolOutcome::err(format!("Could not get user answers: {err}")),
+    };
+    if let Some(tx) = &ctx.event_tx {
+        let _ = tx.send(AgentEvent::PromptActive(false));
     }
+    outcome
 }
 
 /// Built-in tool schemas. Descriptions are intentionally explicit because they
@@ -943,6 +1046,7 @@ mod tests {
             depth: 0,
             prompter: Arc::new(DenyPrompter),
             interactive: false,
+            event_tx: None,
         }
     }
 
