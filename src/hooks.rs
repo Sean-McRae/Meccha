@@ -1,0 +1,325 @@
+//! Command hooks for lifecycle events. Hooks receive JSON on stdin and can
+//! return JSON decisions on stdout.
+
+use crate::context::{HookAction, HookMatcher};
+use anyhow::Result;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Default)]
+pub struct HookOutcome {
+    pub blocked: bool,
+    pub reason: Option<String>,
+    pub updated_input: Option<Value>,
+    pub additional_context: Vec<String>,
+    pub system_messages: Vec<String>,
+    pub permission_decision: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl HookOutcome {
+    pub fn denied(&self) -> bool {
+        self.blocked || matches!(self.permission_decision.as_deref(), Some("deny"))
+    }
+
+    pub fn denial_reason(&self) -> String {
+        self.reason
+            .clone()
+            .unwrap_or_else(|| "blocked by hook".to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HookEngine {
+    pub hooks: HashMap<String, Vec<HookMatcher>>,
+    pub cwd: PathBuf,
+    pub verbose: bool,
+}
+
+fn wildcard(pattern: &str, text: &str) -> bool {
+    crate::permissions::wildcard_match(pattern, text)
+}
+
+fn matcher_matches(matcher: Option<&str>, value: Option<&str>) -> bool {
+    let Some(pattern) = matcher else {
+        return true;
+    };
+    let pattern = pattern.trim();
+    if pattern.is_empty() || pattern == "*" {
+        return true;
+    }
+    let Some(value) = value else {
+        return true;
+    };
+    if let Ok(re) = Regex::new(pattern) {
+        if re.is_match(value) {
+            return true;
+        }
+    }
+    wildcard(pattern, value)
+}
+
+impl HookEngine {
+    pub fn new(hooks: HashMap<String, Vec<HookMatcher>>, cwd: PathBuf, verbose: bool) -> Self {
+        Self {
+            hooks,
+            cwd,
+            verbose,
+        }
+    }
+
+    pub fn has(&self, event: &str) -> bool {
+        self.hooks
+            .get(event)
+            .map(|m| !m.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn matchers_for(&self, event: &str) -> &[HookMatcher] {
+        self.hooks.get(event).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Run every matching command hook for an event. Never panics on a bad hook;
+    /// failures become warnings instead of taking the agent down.
+    pub async fn run(
+        &self,
+        event: &str,
+        session_id: &str,
+        permission_mode: &str,
+        payload: &Value,
+        match_value: Option<&str>,
+    ) -> HookOutcome {
+        let mut outcome = HookOutcome::default();
+        let matchers = self.matchers_for(event);
+        if matchers.is_empty() {
+            return outcome;
+        }
+        let mut input = payload.as_object().cloned().unwrap_or_default();
+        input.insert("session_id".to_string(), json!(session_id));
+        input.insert("cwd".to_string(), json!(self.cwd.to_string_lossy()));
+        input.insert("hook_event_name".to_string(), json!(event));
+        input.insert("permission_mode".to_string(), json!(permission_mode));
+        let input = Value::Object(input);
+
+        let default_timeout = if event == "SessionEnd" { 2 } else { 60 };
+        for matcher in matchers {
+            if !matcher_matches(matcher.matcher.as_deref(), match_value) {
+                continue;
+            }
+            for action in &matcher.hooks {
+                if let Some(kind) = action.kind.as_deref() {
+                    if !kind.eq_ignore_ascii_case("command") {
+                        outcome.warnings.push(format!(
+                            "hook action type '{kind}' for {event} is not supported; only command hooks run"
+                        ));
+                        continue;
+                    }
+                }
+                let Some(command) = action.command.as_deref() else {
+                    outcome.warnings.push(format!("hook for {event} has no command"));
+                    continue;
+                };
+                let timeout = Duration::from_secs(action.timeout.unwrap_or(default_timeout).max(1));
+                match run_command_hook(command, &input, &self.cwd, timeout).await {
+                    Ok((exit_code, stdout, stderr)) => {
+                        merge_output(&mut outcome, event, exit_code, &stdout, &stderr);
+                    }
+                    Err(err) => {
+                        outcome.warnings.push(format!("hook for {event} failed to run: {err}"));
+                    }
+                }
+            }
+        }
+        outcome
+    }
+}
+
+fn merge_output(outcome: &mut HookOutcome, event: &str, exit_code: i32, stdout: &str, stderr: &str) {
+    let stderr = stderr.trim();
+    let stdout = stdout.trim();
+    if exit_code == 2 {
+        outcome.blocked = true;
+        outcome.reason = Some(if !stderr.is_empty() {
+            stderr.to_string()
+        } else if !stdout.is_empty() {
+            stdout.to_string()
+        } else {
+            format!("hook blocked {event}")
+        });
+        return;
+    }
+    if exit_code != 0 {
+        if !stderr.is_empty() {
+            outcome
+                .warnings
+                .push(format!("hook for {event} exited {exit_code}: {stderr}"));
+        }
+        return;
+    }
+    if stdout.is_empty() {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(stdout) else {
+        // Plain stdout from a non-JSON hook is treated as extra context for prompts.
+        if event == "UserPromptSubmit" || event == "SessionStart" {
+            outcome.additional_context.push(stdout.to_string());
+        }
+        return;
+    };
+    if let Some(system) = value.get("systemMessage").and_then(|v| v.as_str()) {
+        if !system.trim().is_empty() {
+            outcome.system_messages.push(system.to_string());
+        }
+    }
+    if value.get("decision").and_then(|v| v.as_str()) == Some("block") {
+        outcome.blocked = true;
+        outcome.reason = value
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| Some(format!("hook blocked {event}")));
+    }
+    if let Some(context) = value.get("additionalContext").and_then(|v| v.as_str()) {
+        if !context.trim().is_empty() {
+            outcome.additional_context.push(context.to_string());
+        }
+    }
+    if let Some(specific) = value.get("hookSpecificOutput") {
+        if let Some(context) = specific.get("additionalContext").and_then(|v| v.as_str()) {
+            if !context.trim().is_empty() {
+                outcome.additional_context.push(context.to_string());
+            }
+        }
+        if let Some(decision) = specific.get("permissionDecision").and_then(|v| v.as_str()) {
+            let decision = decision.to_ascii_lowercase();
+            if decision == "deny" {
+                outcome.permission_decision = Some("deny".to_string());
+                outcome.reason = specific
+                    .get("permissionDecisionReason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| Some("denied by PreToolUse hook".to_string()));
+            } else if decision == "allow" && outcome.permission_decision.as_deref() != Some("deny") {
+                outcome.permission_decision = Some("allow".to_string());
+            } else if decision == "ask" && outcome.permission_decision.as_deref() != Some("deny") {
+                outcome.permission_decision = Some("ask".to_string());
+                outcome.reason = specific
+                    .get("permissionDecisionReason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+        }
+        if let Some(updated) = specific.get("updatedInput") {
+            if updated.is_object() {
+                outcome.updated_input = Some(updated.clone());
+            }
+        }
+    }
+}
+
+async fn run_command_hook(
+    command: &str,
+    input: &Value,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<(i32, String, String)> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("bash")
+        .arg("-lc")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = serde_json::to_vec(input)?;
+        // Ignore broken pipes: a hook may exit without reading stdin.
+        let _ = stdin.write_all(&bytes).await;
+        let _ = stdin.write_all(b"\n").await;
+        drop(stdin);
+    }
+    let output = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    match output {
+        Ok(Ok(output)) => Ok((
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(anyhow::anyhow!("timed out after {}s", timeout.as_secs())),
+    }
+}
+
+/// Kept for callers that want a ready-made payload for a tool hook.
+pub fn tool_payload(tool_name: &str, tool_input: &Value, tool_use_id: &str) -> Value {
+    json!({
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_use_id": tool_use_id,
+    })
+}
+
+#[allow(dead_code)]
+fn _unused(_: &HookAction) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pre_tool_use_hook_can_deny_and_rewrite() {
+        let mut matchers = HashMap::new();
+        matchers.insert(
+            "PreToolUse".to_string(),
+            vec![HookMatcher {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![HookAction {
+                    kind: Some("command".to_string()),
+                    command: Some("python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no \" + d[\"tool_input\"][\"command\"]}}))'".to_string()),
+                    timeout: Some(10),
+                    ..Default::default()
+                }],
+            }],
+        );
+        let engine = HookEngine::new(matchers, PathBuf::from("."), false);
+        let outcome = engine
+            .run(
+                "PreToolUse",
+                "session-1",
+                "default",
+                &tool_payload("Bash", &json!({"command": "rm file"}), "call-1"),
+                Some("Bash"),
+            )
+            .await;
+        assert!(outcome.denied());
+        assert_eq!(outcome.denial_reason(), "no rm file");
+    }
+
+    #[tokio::test]
+    async fn exit_code_two_blocks() {
+        let mut matchers = HashMap::new();
+        matchers.insert(
+            "UserPromptSubmit".to_string(),
+            vec![HookMatcher {
+                matcher: None,
+                hooks: vec![HookAction {
+                    kind: Some("command".to_string()),
+                    command: Some("echo blocked >&2; exit 2".to_string()),
+                    ..Default::default()
+                }],
+            }],
+        );
+        let engine = HookEngine::new(matchers, PathBuf::from("."), false);
+        let outcome = engine
+            .run("UserPromptSubmit", "s", "default", &json!({"prompt": "hi"}), None)
+            .await;
+        assert!(outcome.blocked);
+        assert!(outcome.denial_reason().contains("blocked"));
+    }
+}

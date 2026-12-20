@@ -1,0 +1,208 @@
+# Meccha end-to-end verification
+
+Date: 2026-12-20
+Crate: `meccha 0.1.0` (Rust, Linux x86_64, Rust toolchain 1.100.1)
+Model server: Arcane `0.42.11` at `http://192.168.68.76:8731`, model `crucible`, keyless auth
+Provider config written to `~/.config/meccha/config.json`:
+
+```json
+{
+  "protocol": "anthropic",
+  "base_url": "http://192.168.68.76:8731",
+  "model": "crucible",
+  "small_model": "crucible",
+  "auth": "none",
+  "max_tokens": 32000,
+  "context_window": 524288
+}
+```
+
+All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
+
+## Unit and compile checks
+
+- `cargo check` — clean, no warnings.
+- `cargo test` — 32 unit tests passed, 0 failed:
+  - config aliases and endpoint building
+  - context frontmatter, project memory/skills/commands/agents loading
+  - Anthropic/OpenAI request conversion, SSE framing, non-stream parsing
+  - permissions: modes, rules, bypass limits, workspace checks
+  - hooks: exit-code blocking, updated input, permission decisions, prompt context
+  - sessions: round trip and fork
+  - file tools: read-before-edit, edit uniqueness, notebook cells, glob/grep, `.env` blocking, undo, todo/tasks
+  - shell: foreground execution, background start/stop
+  - web: HTML stripping, search result parsing
+  - MCP: stdio mock initialize/list/call
+  - evolve: skill-name sanitizing, lesson persistence
+
+## Live provider and headless modes
+
+1. `meccha doctor --full` (Anthropic protocol)
+   - Model list reachable: `crucible`; server version `0.42.11`.
+   - Chat completion returned `MECCHA_OK`.
+   - Tool-call check emitted `ping` with `{"value":7}`.
+   - Exit code 0; context showed 6 built-in agents.
+
+2. `meccha --provider openai doctor --full` (also tested with `--provider` after the subcommand)
+   - Endpoint `http://192.168.68.76:8731/v1/chat/completions`.
+   - Model list, chat completion, and tool call all passed; exit 0.
+
+3. OpenAI protocol agent run
+   - Prompt: create `openai_ok.txt` with `OPENAI_STREAM_OK`, read it back, reply `DONE`.
+   - Result `success`, file contained `OPENAI_STREAM_OK`; streaming tool call worked over Chat Completions SSE.
+
+4. Unreachable provider
+   - `meccha --base-url http://127.0.0.1:9 doctor --full --json` returned exit 1, `ok:false`, `model_list_ok:false`, and a network error for `/v1/models`.
+
+5. Headless output formats
+   - Text: `meccha --cwd … -p --permission-mode bypassPermissions "Reply with exactly HELLO_MECCHA"` printed `HELLO_MECCHA`, exit 0.
+   - JSON: `--output-format json` returned a single `result` object with `subtype:"success"`, `is_error:false`, `result:"JSON_MECCHA"`, `session_id`, `num_turns:1`, usage and modelUsage fields.
+   - Stream JSON with partials: 21 NDJSON lines containing `system/init`, `user`, 17 `stream_event/content_block_delta` lines, one `assistant`, and one `result` with `result:"STREAM_MECCHA"`.
+   - `--max-turns 1` on a task needing more turns returned exit 1, `subtype:"error_max_turns"`, `is_error:true`, `num_turns:1`, with a clear continuation message.
+
+6. Stream-JSON input, multi-turn in one session
+   - Three user messages piped via `--input-format stream-json`:
+     1. Create `tools_test.txt` with lines `alpha`, `beta`, `gamma` using `Write`.
+     2. Read it, change `beta` to `BETA` using `Edit`, reply with content.
+     3. Run `printf 'BASH_OK\n'` with `Bash`, then `Glob` for `*.txt`.
+   - Observed tool sequence: `Write`, `Read`, `Read`, `Edit`, `Read`, `Bash`, `Glob`.
+   - Observed tool results: `Wrote 16 bytes…`, numbered file content, diff replacing `-beta`/`+BETA`, `stdout: BASH_OK`, exit 0, `tools_test.txt`.
+   - Three `result` events, all `success`; final file content `alpha\nBETA\ngamma` (16 bytes).
+
+7. Piped stdin and system prompt override
+   - Prompt piped on stdin with `--bare --append-system-prompt "Your system prompt marker is SYS_MARKER_314."` returned `SYS_MARKER_314`.
+
+## Permissions and workspace boundaries
+
+1. Default headless mode: Write to `denied.txt` was not executed; result explained that approval is unavailable and suggested flags/rules/modes. File absent.
+2. `--permission-mode acceptEdits`: Write created `allowed.txt` with `yes`.
+3. `--permission-mode plan`: Write was denied (`plan mode does not allow file edits`); file absent.
+4. `--allowed-tools Write` in default headless mode: created `allowed_by_flag.txt` with `good`.
+5. `--add-dir target/e2e/extra --permission-mode acceptEdits`: Write to `target/e2e/extra/added_write.txt` was allowed and created with `ADDED_OK`.
+6. Same Write attempt **without** `--add-dir`: denied (`write outside the working directory`), file absent.
+7. Tool exposure checks from `system/init` events:
+   - `--tools "Read,Glob"` reduced built-ins to `['Read', 'Glob']`.
+   - `--disallowed-tools "Write,Edit,Bash"` removed those three (22 tools minus 3).
+   - Full built-in list is 22 before `BashOutput` was added; 23 with `BashOutput`.
+
+## Hooks
+
+1. `SessionStart` hook returning `additionalContext: "The session marker is HOOK_SESSION_CONTEXT_XYZ."`:
+   - Prompt asking for the session marker returned `HOOK_SESSION_CONTEXT_XYZ`.
+2. `PreToolUse` hook on `Write` returning `permissionDecision:"deny"`:
+   - Even with `--permission-mode bypassPermissions`, the Write was blocked with the hook reason and the file was not created.
+3. `PreToolUse` hook on `Read` returning `additionalContext: "PRE_HOOK_CTX_555"`:
+   - The Read tool result included `Hook context: PRE_HOOK_CTX_555`; the model reported the marker.
+4. `SessionEnd` hook:
+   - After a headless reply, the hook wrote `{"event":"SessionEnd","reason":"exit"}` and its `systemMessage` (`SESSION_END_SYSTEM_MSG`) appeared on stderr.
+5. `Notification` hook in interactive tmux:
+   - When the Write approval prompt appeared, the hook wrote `{"event":"Notification","type":"permission_required","title":"Permission required","message":"Meccha needs approval to use Write"}`.
+   - Answering `n` denied the tool; a follow-up prompt completed normally.
+
+## MCP
+
+1. Stdio mock server (initialize, tools/list, tools/call):
+   - `meccha --cwd … mcp list --json`: server `mock` status `connected`, 1 tool (`mcp__mock__echo`), no warnings.
+   - `doctor --json`: `ok:true`, `mcp_ok:true`, server connected.
+   - Agent prompt with `--allowed-tools mcp__mock__echo`: tool call `mcp__mock__echo` with `{"text":"MCP_WORKS"}`, tool result `echo:MCP_WORKS`; final answer reported it.
+2. Inline `--mcp-config '{"mcpServers":{…}}'`: listed `inline` connected with `mcp__inline__echo`.
+3. Streamable HTTP mock server with two endpoints:
+   - `/mcp` returning `application/json`
+   - `/sse` returning `text/event-stream` (`data:` framed response)
+   - Required custom header `X-Test: ok`; server also issued `Mcp-Session-Id` and verified it was sent on later requests.
+   - `mcp list --json`: both `httpjson` and `httpsse` connected, tools `mcp__httpjson__echo` and `mcp__httpsse__echo`, no warnings.
+   - Request log confirmed initialize + notifications/initialized + tools/list, with `sess-json` / `sess-sse` propagated and `xtest:"ok"`.
+   - Agent prompt: `mcp__httpjson__echo` returned `http-echo:HTTP_MCP_OK`.
+   - `ListMcpResourcesTool` returned the `memo://hello` resource; `ReadMcpResourceTool` returned `RESOURCE_HELLO_HTTP`.
+
+## Sessions, fork, export, persistence
+
+Scratch directory `target/e2e/session`, fixed ids:
+
+- Session `11111111-1111-4111-8111-111111111111`, name `First Test`: prompt to remember codeword `PERSIST_ALPHA` succeeded.
+- `--resume <id>`: answered `PERSIST_ALPHA` from history, same session id.
+- `--continue --fork-session --session-id 2222… --name "Fork Test"`: answered `PERSIST_ALPHA`; listing showed parent `1111…` and 16 messages in the fork.
+- `sessions list --json`: after a bug fix, only the two non-empty sessions are shown; old empty sessions are hidden.
+- Bug found and fixed during testing: inspection subcommands were creating empty sessions because session setup ran in `prepare` for every command. Session creation and `SessionStart` hooks now run only for agent sessions. A follow-up check showed doctor/evolve/list do not change session count.
+- `--no-persist`: result returned, session count unchanged (7 before and after in the test directory with legacy empties present; count check included list subcommand).
+- `sessions show` (latest) printed Markdown transcript of the fork (16 messages).
+- `sessions export <id> -o …` wrote Markdown with session metadata and messages.
+- `/clear` in interactive mode ended one session and created a new one; `/undo` restored a newly created file; `/export` wrote Markdown inside the working directory.
+
+## Subagents and auto-review
+
+1. Parallel subagents:
+   - Prompt asked for two `Explore` subagents in parallel.
+   - The assistant emitted one message with two `Agent` tool uses in the same batch.
+   - Both completed and the main agent returned a combined report (no `.rs` files in the context fixture; plugin entries summarized).
+2. Automatic review:
+   - Prompt with auto-verify enabled asked to create `review_a.txt` (alpha) and `review_b.txt` (beta) with Write.
+   - Assistant made both Write calls; stream-json emitted `system/status` notice `Auto-review: 2 files changed; running an isolated code-reviewer subagent…`.
+   - Files were created; final result reported the review confirmed byte-exact contents and mentioned residual findings.
+   - `--no-auto-verify` runs did not emit this notice.
+
+## Compaction
+
+- Isolated config via `MECCHA_CONFIG_DIR=target/e2e/compact-config` with `context_window: 8000`.
+- Sent three stream-json user messages; first included ~36k estimated tokens of filler text.
+- On the next turn, Meccha emitted `Context is near its limit (~36388 / 8000 tokens). Compacting automatically…`.
+- All three turns returned `success`; conversation continued after compaction.
+- Interactive `/compact` returned `Compacted conversation into a 760-character summary.` and continued the session normally.
+
+## Self-evolution
+
+1. `meccha evolve --lesson "test lesson"` recorded `.meccha/lessons.jsonl`; `doctor --json` listed the lessons file in memory. A later prompt asking for the learned lesson returned the lesson text from project memory.
+2. `meccha --cwd target/e2e/evolve evolve --name e2e-learned --apply`:
+   - Learned from a real three-file/session completion (create, read back, edit if needed).
+   - Saved `.meccha/skills/e2e-learned/SKILL.md` with YAML frontmatter and a structured workflow.
+   - `meccha skills --json` listed `e2e-learned` with the generated description.
+3. Interactive `/learn INTERACTIVE_LESSON_XYZ` saved the lesson and `/evolve interactive-learned` generated and saved `.meccha/skills/interactive-learned/SKILL.md` during the tmux run.
+
+## Interactive tmux verification
+
+The REPL was driven through tmux at 170×55 with `--no-color` in the `target/e2e/context` fixture. All checks passed:
+
+- Banner, model/protocol/working directory, and prompt rendered.
+- `/help` listed commands.
+- `/status` showed session id, `model crucible`, `permissions default`, `auto-review on`.
+- `!echo SHELL_BANG_OK` printed `SHELL_BANG_OK`.
+- Custom command `/hello world` returned `COMMAND_MARKER_99 arguments=world`.
+- Custom skill `/test-skill alpha beta` returned `SKILL_MARKER_42` and `alpha beta`.
+- `/permissions acceptEdits` and `/permissions default` updated mode.
+- `/clear` created a new session.
+- Prompt to create a file triggered `Allow Write(/abs/path/interactive_allowed.txt)? … Write requires approval`; answering `y` created the file with `yes`.
+- `/undo` printed `Removed newly created file …` and the file was gone.
+- `/learn`, `/compact`, `/model`, `/provider`, `/context`, `/cost`, `/memory`, `/skills`, `/agents`, `/mcp`, `/hooks`, `/todos`, `/tasks`, `/sessions`, `/export`, `/plan`, `/evolve`, and `/exit` all worked.
+- `/exit` ended the tmux session.
+- Extra checks:
+  - A custom command with `allowed-tools: Read`, run in `bypassPermissions` mode, could not use Write (`cmd_blocked.txt` absent) and returned the restricted result; normal commands worked after the turn (overrides restored).
+  - A skill with `user-invocable: false` was rejected for direct `/hidden-skill` invocation with a message to use the Skill tool.
+  - `AskUserQuestion` displayed `Color — …` with options Red/Blue; selecting `1` returned `Color: Red` to the model, which replied `PICKED=Red`.
+  - Permission approval was tested in the hook fixture as above.
+
+## Context loading and plugins
+
+- `--cwd target/e2e/context doctor --json`: loaded `.meccha/MECCHA.md`, 1 skill, 1 command, 7 agents (6 built-in + 1 custom).
+- Project memory prompt returned `PROJECT_MEMORY_MARKER_123`.
+- `--agent echo-persona` (tools: Read, Glob) replied with `PERSONA_MARKER_777` and confirmed Write was unavailable.
+- Plugin directory with `skills/plugin-skill/SKILL.md`, `agents/plugin-agent.md`, and `commands/plugin-cmd.md` loaded correctly via `--plugin-dir` (after fixing relative path resolution to use the invocation directory).
+- `--agents '{"inline-agent":{…}}'` appeared in `agents --json`.
+- `--bare doctor --json`: 0 memory files, 0 skills, 0 commands, 6 built-in agents.
+- `--setting-sources project` skipped user sources while still loading project/ancestor memory and lessons.
+- Inline `--settings '{"autoVerify": false, "model": "crucible"}'` produced `auto_verify:false` and accepted model in `doctor --json`.
+- Settings `env`: setting `env.MECCHA_SETTINGS_ENV_TEST=ENV_FROM_SETTINGS` and asking the agent to run Bash `printf "%s" "$MECCHA_SETTINGS_ENV_TEST"` returned `ENV_FROM_SETTINGS`, confirming settings env is inherited by tool children.
+- Relative path bug found and fixed: `--add-dir` and `--plugin-dir` were previously resolved relative to `--cwd`; they now resolve relative to the directory Meccha was invoked from. `--add-dir` write tests passed after the fix.
+
+## Packaging after the move
+
+- Project moved to `/home/wsl/meccha/meccha`; a full text scan of the project found no old-branding references or old-path references.
+- Old `target/` directory removed. Rebuilt from the new path with Rust 1.100.1: `cargo test` passed 32/32 tests and `cargo build --release` produced `target/release/meccha` (7.6 MB).
+- `./target/release/meccha --version` reported `meccha 0.1.0`.
+- Published as a private GitHub repository named `Meccha` with description, topics, README visuals, and release tag `v0.1.0`. No contributors or co-authors were added; the repository owner is the only account with access.
+
+## Not verified / limits of this run
+
+- Hosted Anthropic or OpenAI endpoints were not exercised; all live model tests used the local Arcane server with keyless auth.
+- MCP HTTP was tested against a local mock implementing Streamable HTTP JSON and SSE responses, not against a third-party server. Legacy GET-stream-only SSE MCP servers are not supported.
+- Colors and layout were only inspected via tmux capture; no screenshot-based visual review was done.
+- Windows and macOS were not tested.

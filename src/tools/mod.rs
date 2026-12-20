@@ -1,0 +1,1011 @@
+//! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
+
+pub mod fs_tools;
+pub mod shell;
+pub mod web;
+
+use crate::agent;
+use crate::config::{resolve_user_path, PermissionMode};
+use crate::permissions::PermissionEngine;
+use crate::provider::{ToolDef, Usage};
+use crate::runtime::Runtime;
+use crate::ui::Prompter;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::process::Child;
+
+#[derive(Clone, Debug)]
+pub struct ToolOutcome {
+    pub output: String,
+    pub is_error: bool,
+}
+
+impl ToolOutcome {
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: false,
+        }
+    }
+
+    pub fn err(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub path: PathBuf,
+    pub backup: Option<PathBuf>,
+    pub existed: bool,
+    pub created_at: String,
+}
+
+pub struct BackgroundTask {
+    pub id: String,
+    pub command: String,
+    pub output_path: PathBuf,
+    pub child: Arc<Mutex<Option<Child>>>,
+    pub status: Arc<Mutex<String>>,
+    pub started_at: String,
+}
+
+impl Clone for BackgroundTask {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            command: self.command.clone(),
+            output_path: self.output_path.clone(),
+            child: self.child.clone(),
+            status: self.status.clone(),
+            started_at: self.started_at.clone(),
+        }
+    }
+}
+
+pub struct AppState {
+    pub todos: Mutex<Vec<Value>>,
+    pub tasks: Mutex<Vec<Value>>,
+    pub next_task_id: AtomicU64,
+    pub next_background_id: AtomicU64,
+    pub background: Mutex<HashMap<String, BackgroundTask>>,
+    pub checkpoints: Mutex<Vec<Checkpoint>>,
+    pub read_files: Mutex<HashSet<PathBuf>>,
+    pub edited_files: Mutex<HashSet<PathBuf>>,
+    pub edited_this_turn: Mutex<HashSet<PathBuf>>,
+    pub usage: Mutex<Usage>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            todos: Mutex::new(Vec::new()),
+            tasks: Mutex::new(Vec::new()),
+            next_task_id: AtomicU64::new(1),
+            next_background_id: AtomicU64::new(1),
+            background: Mutex::new(HashMap::new()),
+            checkpoints: Mutex::new(Vec::new()),
+            read_files: Mutex::new(HashSet::new()),
+            edited_files: Mutex::new(HashSet::new()),
+            edited_this_turn: Mutex::new(HashSet::new()),
+            usage: Mutex::new(Usage::default()),
+        }
+    }
+}
+
+impl AppState {
+    pub fn mark_edited(&self, path: &PathBuf) {
+        self.edited_files.lock().unwrap().insert(path.clone());
+        self.edited_this_turn.lock().unwrap().insert(path.clone());
+    }
+
+    pub fn take_edited_this_turn(&self) -> Vec<PathBuf> {
+        let mut guard = self.edited_this_turn.lock().unwrap();
+        let mut out: Vec<PathBuf> = guard.drain().collect();
+        out.sort();
+        out
+    }
+
+    pub fn edited_this_turn_snapshot(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.edited_this_turn.lock().unwrap().iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn clear_edited_this_turn(&self) {
+        self.edited_this_turn.lock().unwrap().clear();
+    }
+
+    pub fn add_usage(&self, usage: &Usage) {
+        self.usage.lock().unwrap().add_assign(usage);
+    }
+
+    pub fn total_usage(&self) -> Usage {
+        self.usage.lock().unwrap().clone()
+    }
+}
+
+#[derive(Clone)]
+pub struct ToolContext {
+    pub cwd: PathBuf,
+    pub config_dir: PathBuf,
+    pub session_dir: PathBuf,
+    pub session_id: String,
+    pub runtime: Arc<Runtime>,
+    pub permissions: Arc<PermissionEngine>,
+    pub state: Arc<AppState>,
+    pub depth: usize,
+    pub prompter: Arc<dyn Prompter>,
+    pub interactive: bool,
+}
+
+pub fn truncate_text(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars * 3 / 4).collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(max_chars / 4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!(
+        "{head}\n\n[... {count} chars total; {} chars omitted ...]\n\n{tail}",
+        count - head.chars().count() - tail.chars().count()
+    )
+}
+
+pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Result<()> {
+    let existed = path.is_file();
+    let backup = if existed {
+        let dir = ctx.session_dir.join("checkpoints");
+        fs::create_dir_all(&dir)?;
+        let index = {
+            let guard = ctx.state.checkpoints.lock().unwrap();
+            guard.len()
+        };
+        let backup_path = dir.join(format!("checkpoint-{index:05}.bak"));
+        fs::copy(path, &backup_path)?;
+        Some(backup_path)
+    } else {
+        None
+    };
+    ctx.state.checkpoints.lock().unwrap().push(Checkpoint {
+        path: path.to_path_buf(),
+        backup,
+        existed,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    });
+    Ok(())
+}
+
+pub fn undo_last_checkpoint(ctx: &ToolContext) -> anyhow::Result<String> {
+    let checkpoint = ctx.state.checkpoints.lock().unwrap().pop();
+    let Some(checkpoint) = checkpoint else {
+        return Ok("No file checkpoints to undo.".to_string());
+    };
+    if checkpoint.existed {
+        let backup = checkpoint
+            .backup
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("checkpoint has no backup file"))?;
+        if let Some(parent) = checkpoint.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(backup, &checkpoint.path)?;
+        Ok(format!("Restored {}", checkpoint.path.display()))
+    } else if checkpoint.path.exists() {
+        fs::remove_file(&checkpoint.path)?;
+        Ok(format!("Removed newly created file {}", checkpoint.path.display()))
+    } else {
+        Ok(format!("Nothing to restore for {}", checkpoint.path.display()))
+    }
+}
+
+pub fn list_background_tasks(state: &AppState) -> String {
+    let tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().cloned().collect();
+    if tasks.is_empty() {
+        return "No background tasks.".to_string();
+    }
+    let mut lines = vec!["Background tasks:".to_string()];
+    for task in tasks {
+        let status = task.status.lock().unwrap().clone();
+        lines.push(format!(
+            "- {} [{}] {} (output: {})",
+            task.id,
+            status,
+            task.command,
+            task.output_path.display()
+        ));
+    }
+    lines.join("\n")
+}
+
+pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
+    let value = if input.is_object() {
+        input.clone()
+    } else {
+        json!({})
+    };
+    match name {
+        "Read" => fs_tools::read_file(ctx, &value),
+        "Write" => fs_tools::write_file(ctx, &value),
+        "Edit" => fs_tools::edit_file(ctx, &value),
+        "NotebookEdit" => fs_tools::notebook_edit(ctx, &value),
+        "Glob" => fs_tools::glob_files(ctx, &value),
+        "Grep" => fs_tools::grep_files(ctx, &value),
+        "Bash" => shell::run_bash(ctx, &value).await,
+        "WebFetch" => web::web_fetch(ctx, &value).await,
+        "WebSearch" => web::web_search(ctx, &value).await,
+        "Agent" => {
+            // Box the recursive subagent call so the future has a finite size.
+            let fut = Box::pin(agent::run_subagent(ctx, &value));
+            match fut.await {
+                Ok(output) => ToolOutcome::ok(output),
+                Err(err) => ToolOutcome::err(format!("Subagent failed: {err:#}")),
+            }
+        }
+        "TodoWrite" => handle_todo_write(ctx, &value),
+        "TaskCreate" => handle_task_create(ctx, &value),
+        "TaskGet" => handle_task_get(ctx, &value),
+        "TaskList" => handle_task_list(ctx),
+        "TaskUpdate" => handle_task_update(ctx, &value),
+        "TaskStop" => handle_task_stop(ctx, &value),
+        "BashOutput" => handle_bash_output(ctx, &value),
+        "Skill" => handle_skill(ctx, &value),
+        "AskUserQuestion" => handle_ask_user(ctx, &value),
+        "EnterPlanMode" => {
+            ctx.permissions.set_mode(PermissionMode::Plan);
+            ToolOutcome::ok(
+                "Plan mode is now on. Explore and produce a concrete plan. Do not edit files or run mutating commands. When the plan is ready, call ExitPlanMode.",
+            )
+        }
+        "ExitPlanMode" => {
+            if ctx.permissions.current_mode() != PermissionMode::Plan {
+                ToolOutcome::ok("Plan mode is not active. Continue with implementation.")
+            } else {
+                ctx.permissions.set_mode(PermissionMode::Default);
+                ToolOutcome::ok("Plan approved. Plan mode is off. You can now implement the plan.")
+            }
+        }
+        "ListMcpResourcesTool" => {
+            let filter = value.get("server").and_then(|v| v.as_str());
+            match ctx.runtime.mcp.list_resources(filter).await {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(format!("{err:#}")),
+            }
+        }
+        "ReadMcpResourceTool" => {
+            let server = value.get("server").and_then(|v| v.as_str()).unwrap_or("");
+            let uri = value.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            if server.is_empty() || uri.is_empty() {
+                ToolOutcome::err("ReadMcpResourceTool requires 'server' and 'uri'.")
+            } else {
+                match ctx.runtime.mcp.read_resource(server, uri).await {
+                    Ok(text) => ToolOutcome::ok(text),
+                    Err(err) => ToolOutcome::err(format!("{err:#}")),
+                }
+            }
+        }
+        other if crate::mcp::McpManager::is_mcp_tool(other) => {
+            match ctx.runtime.mcp.call_tool(other, &value).await {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(err) => ToolOutcome::err(format!("MCP tool error: {err:#}")),
+            }
+        }
+        other => ToolOutcome::err(format!("Unknown tool '{other}'.")),
+    }
+}
+
+fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let Some(todos) = input.get("todos").and_then(|v| v.as_array()) else {
+        return ToolOutcome::err("TodoWrite requires a 'todos' array.");
+    };
+    for (index, todo) in todos.iter().enumerate() {
+        if todo.get("content").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").is_empty() {
+            return ToolOutcome::err(format!("Todo item {index} needs non-empty 'content'."));
+        }
+        let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(status, "pending" | "in_progress" | "completed") {
+            return ToolOutcome::err(format!(
+                "Todo item {index} has invalid status '{status}' (use pending, in_progress, completed)."
+            ));
+        }
+    }
+    *ctx.state.todos.lock().unwrap() = todos.clone();
+    let mut lines = vec![format!("Updated {} todos:", todos.len())];
+    for todo in todos {
+        let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+        let box_mark = match status {
+            "completed" => "[x]",
+            "in_progress" => "[~]",
+            _ => "[ ]",
+        };
+        lines.push(format!(
+            "{} {}",
+            box_mark,
+            todo.get("content").and_then(|v| v.as_str()).unwrap_or("")
+        ));
+    }
+    ToolOutcome::ok(lines.join("\n"))
+}
+
+fn handle_task_create(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let subject = input.get("subject").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if subject.is_empty() {
+        return ToolOutcome::err("TaskCreate requires a non-empty 'subject'.");
+    }
+    let description = input.get("description").and_then(|v| v.as_str()).unwrap_or("");
+    let active_form = input.get("activeForm").and_then(|v| v.as_str()).unwrap_or(subject);
+    let id = format!("T{}", ctx.state.next_task_id.fetch_add(1, Ordering::SeqCst));
+    let task = json!({
+        "id": id,
+        "subject": subject,
+        "description": description,
+        "activeForm": active_form,
+        "status": "pending",
+        "owner": Value::Null,
+        "blocks": [],
+        "blockedBy": [],
+        "metadata": input.get("metadata").cloned().unwrap_or_else(|| json!({})),
+    });
+    ctx.state.tasks.lock().unwrap().push(task.clone());
+    ToolOutcome::ok(format!(
+        "Created task {}: {}",
+        id, subject
+    ) + "\n" + &serde_json::to_string_pretty(&task).unwrap_or_default())
+}
+
+fn handle_task_get(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let Some(id) = input.get("taskId").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("TaskGet requires 'taskId'.");
+    };
+    let tasks = ctx.state.tasks.lock().unwrap();
+    match tasks.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id)) {
+        Some(task) => ToolOutcome::ok(serde_json::to_string_pretty(task).unwrap_or_default()),
+        None => ToolOutcome::err(format!("Task '{id}' not found.")),
+    }
+}
+
+fn handle_task_list(ctx: &ToolContext) -> ToolOutcome {
+    let tasks = ctx.state.tasks.lock().unwrap().clone();
+    if tasks.is_empty() {
+        return ToolOutcome::ok("No tasks.");
+    }
+    let lines: Vec<String> = tasks
+        .iter()
+        .map(|task| {
+            format!(
+                "- {} [{}] {}",
+                task.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                task.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+                task.get("subject").and_then(|v| v.as_str()).unwrap_or("")
+            )
+        })
+        .collect();
+    ToolOutcome::ok(lines.join("\n"))
+}
+
+fn handle_task_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let Some(id) = input.get("taskId").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("TaskUpdate requires 'taskId'.");
+    };
+    let mut tasks = ctx.state.tasks.lock().unwrap();
+    let Some(task) = tasks
+        .iter_mut()
+        .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
+    else {
+        return ToolOutcome::err(format!("Task '{id}' not found."));
+    };
+    let object = task.as_object_mut().unwrap();
+    for key in ["subject", "description", "activeForm", "owner", "status"] {
+        if let Some(value) = input.get(key) {
+            if !value.is_null() {
+                if key == "status" {
+                    let status = value.as_str().unwrap_or("");
+                    if !matches!(status, "pending" | "in_progress" | "completed" | "stopped") {
+                        return ToolOutcome::err(format!(
+                            "Invalid status '{status}' (use pending, in_progress, completed, stopped)."
+                        ));
+                    }
+                }
+                object.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    for (input_key, field) in [("addBlocks", "blocks"), ("addBlockedBy", "blockedBy")] {
+        if let Some(additions) = input.get(input_key).and_then(|v| v.as_array()) {
+            let arr = object
+                .entry(field.to_string())
+                .or_insert_with(|| json!([]))
+                .as_array_mut();
+            if let Some(arr) = arr {
+                for addition in additions {
+                    if !arr.contains(addition) {
+                        arr.push(addition.clone());
+                    }
+                }
+            }
+        }
+    }
+    let updated = task.clone();
+    ToolOutcome::ok(format!(
+        "Updated task {id}.\n{}",
+        serde_json::to_string_pretty(&updated).unwrap_or_default()
+    ))
+}
+
+fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let id = input
+        .get("task_id")
+        .or_else(|| input.get("taskId"))
+        .or_else(|| input.get("shell_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if id.is_empty() {
+        return ToolOutcome::err("TaskStop requires 'task_id'.");
+    }
+    let background = ctx.state.background.lock().unwrap().get(id).cloned();
+    if let Some(task) = background {
+        if let Some(child) = task.child.lock().unwrap().as_mut() {
+            let _ = child.start_kill();
+        }
+        *task.status.lock().unwrap() = "stopped".to_string();
+        return ToolOutcome::ok(format!("Stopped background task {id}."));
+    }
+    // Also allow stopping a managed task item.
+    let mut tasks = ctx.state.tasks.lock().unwrap();
+    if let Some(task) = tasks
+        .iter_mut()
+        .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
+    {
+        if let Some(object) = task.as_object_mut() {
+            object.insert("status".to_string(), json!("stopped"));
+        }
+        return ToolOutcome::ok(format!("Marked task {id} as stopped."));
+    }
+    ToolOutcome::err(format!("No running task or background process with id '{id}'."))
+}
+
+fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let id = input
+        .get("task_id")
+        .or_else(|| input.get("taskId"))
+        .or_else(|| input.get("bash_id"))
+        .or_else(|| input.get("shell_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if id.is_empty() {
+        return ToolOutcome::err("BashOutput requires 'task_id'.");
+    }
+    let task = ctx.state.background.lock().unwrap().get(id).cloned();
+    let Some(task) = task else {
+        return ToolOutcome::err(format!("No background task with id '{id}'."));
+    };
+    let status = task.status.lock().unwrap().clone();
+    let content = std::fs::read_to_string(&task.output_path).unwrap_or_default();
+    let max_chars = 60_000usize;
+    let body = if content.chars().count() > max_chars {
+        let skip = content.chars().count() - max_chars;
+        let tail: String = content.chars().skip(skip).collect();
+        format!("[... earlier output truncated; showing last {max_chars} characters ...]\n{tail}")
+    } else {
+        content
+    };
+    let body = if body.trim().is_empty() {
+        "(no output yet)".to_string()
+    } else {
+        body
+    };
+    ToolOutcome::ok(format!(
+        "Task {id} [{status}]\nCommand: {}\nOutput file: {}\n\n{body}",
+        task.command,
+        task.output_path.display()
+    ))
+}
+
+fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let Some(name) = input.get("skill").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("Skill requires 'skill'.");
+    };
+    let Some(skill) = ctx.runtime.skill(name) else {
+        let available: String = if ctx.runtime.loaded.skills.is_empty() {
+            "(none)".to_string()
+        } else {
+            ctx.runtime
+                .loaded
+                .skills
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return ToolOutcome::err(format!(
+            "Skill '{name}' not found. Available skills: {available}"
+        ));
+    };
+    let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = String::new();
+    out.push_str(&format!("<skill_content name=\"{}\">\n", skill.name));
+    out.push_str(&format!("Base directory: {}\n", skill.base_dir.display()));
+    if !args.trim().is_empty() {
+        out.push_str(&format!("Arguments: {}\n", args.trim()));
+    }
+    if let Some(tools) = &skill.allowed_tools {
+        out.push_str(&format!("Allowed tools: {}\n", tools.join(", ")));
+    }
+    out.push_str("\n");
+    out.push_str(&skill.body);
+    out.push_str("\n\nPaths inside this skill (scripts/, references/, assets/) resolve from the base directory above.\n</skill_content>");
+    ToolOutcome::ok(out)
+}
+
+fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    if !ctx.interactive {
+        return ToolOutcome::err(
+            "AskUserQuestion is unavailable in non-interactive mode. Make a reasonable assumption, state it, and continue.",
+        );
+    }
+    let Some(questions) = input.get("questions") else {
+        return ToolOutcome::err("AskUserQuestion requires 'questions'.");
+    };
+    match ctx.prompter.ask_question(questions) {
+        Ok(answer) => ToolOutcome::ok(format!("User answers:\n{answer}")),
+        Err(err) => ToolOutcome::err(format!("Could not get user answers: {err}")),
+    }
+}
+
+/// Built-in tool schemas. Descriptions are intentionally explicit because they
+/// are the model's only contract for arguments.
+pub fn builtin_tool_defs() -> Vec<ToolDef> {
+    vec![
+        ToolDef::new(
+            "Read",
+            "Read a text file from the local filesystem. Returns lines with 1-based line numbers. Use offset and limit for large files. Read a file before editing it. Binary files and secret .env files are refused.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Absolute or cwd-relative file path. ~ is expanded."},
+                    "offset": {"type": "integer", "minimum": 1, "description": "1-based first line to return."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)."}
+                },
+                "required": ["file_path"]
+            }),
+        ),
+        ToolDef::new(
+            "Write",
+            "Create or overwrite a file. For an existing file, Read it first. Parent directories are created. A backup is saved for /undo.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "File path to write."},
+                    "content": {"type": "string", "description": "Full file content."}
+                },
+                "required": ["file_path", "content"]
+            }),
+        ),
+        ToolDef::new(
+            "Edit",
+            "Exact string replacement in a file. Read the file first. old_string must match exactly. If more than one match exists, set replace_all=true or include more context. A backup is saved for /undo.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "old_string": {"type": "string", "description": "Exact text to replace."},
+                    "new_string": {"type": "string", "description": "Replacement text."},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."}
+                },
+                "required": ["file_path", "old_string", "new_string"]
+            }),
+        ),
+        ToolDef::new(
+            "NotebookEdit",
+            "Edit a Jupyter .ipynb notebook cell: replace, insert, or delete. Use cell_id from the notebook or cell_number (0-based).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "notebook_path": {"type": "string"},
+                    "cell_id": {"type": "string"},
+                    "cell_number": {"type": "integer", "minimum": 0},
+                    "new_source": {"type": "string"},
+                    "cell_type": {"type": "string", "enum": ["code", "markdown", "raw"]},
+                    "edit_mode": {"type": "string", "enum": ["replace", "insert", "delete"], "default": "replace"}
+                },
+                "required": ["notebook_path"]
+            }),
+        ),
+        ToolDef::new(
+            "Bash",
+            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. Default timeout 120000 ms, max 600000 ms. Set run_in_background=true for long-running servers; stop with TaskStop.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to execute."},
+                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 600000, "description": "Timeout in milliseconds."},
+                    "description": {"type": "string", "description": "Short human-readable description of what the command does."},
+                    "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id."}
+                },
+                "required": ["command"]
+            }),
+        ),
+        ToolDef::new(
+            "Glob",
+            "Find files matching a glob pattern. Supports **, *, ?, and {a,b}. Respects .gitignore and skips dependency/build folders. Returns paths sorted lexicographically (up to 500).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob pattern such as src/**/*.rs or *.json."},
+                    "path": {"type": "string", "description": "Directory to search (default: working directory)."}
+                },
+                "required": ["pattern"]
+            }),
+        ),
+        ToolDef::new(
+            "Grep",
+            "Search file contents with a Rust regular expression. output_mode: files_with_matches (default), content, or count. Filter with glob or type (rust, ts, js, py, go, java, c, cpp, json, md, yaml, toml, html, css, sh, sql, php, ruby).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression to search for."},
+                    "path": {"type": "string", "description": "File or directory to search (default: working directory)."},
+                    "glob": {"type": "string", "description": "Glob filter such as *.rs or src/**/*.ts."},
+                    "type": {"type": "string", "description": "File type shortcut."},
+                    "output_mode": {"type": "string", "enum": ["files_with_matches", "content", "count"], "default": "files_with_matches"},
+                    "-i": {"type": "boolean", "description": "Case-insensitive search."},
+                    "-n": {"type": "boolean", "description": "Show line numbers in content mode (default true)."},
+                    "multiline": {"type": "boolean", "description": "Allow patterns to match across line boundaries."},
+                    "head_limit": {"type": "integer", "minimum": 1, "description": "Maximum result entries (default 200)."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Skip this many result entries (default 0)."}
+                },
+                "required": ["pattern"]
+            }),
+        ),
+        ToolDef::new(
+            "WebFetch",
+            "Fetch a public HTTP(S) URL and return readable text (HTML is stripped, size limited). Use for documentation and web pages. Prompt describes what to look for; the returned page text is for you to analyze.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP or HTTPS URL."},
+                    "prompt": {"type": "string", "description": "What information to look for on the page."}
+                },
+                "required": ["url", "prompt"]
+            }),
+        ),
+        ToolDef::new(
+            "WebSearch",
+            "Search the public web and return titles, URLs, and snippets. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}},
+                    "blocked_domains": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["query"]
+            }),
+        ),
+        ToolDef::new(
+            "Agent",
+            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel. Types: general-purpose, Explore, Plan, code-reviewer, test-runner, file-picker, or any custom agent name. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "Short 3-6 word description of the delegated task."},
+                    "prompt": {"type": "string", "description": "Complete task for the subagent."},
+                    "subagent_type": {"type": "string", "description": "Agent type name (default general-purpose)."},
+                    "model": {"type": "string", "description": "Optional model override; 'small' uses the configured small/fast model."}
+                },
+                "required": ["description", "prompt", "subagent_type"]
+            }),
+        ),
+        ToolDef::new(
+            "TodoWrite",
+            "Replace the session todo list. Use for planning and progress tracking; keep exactly one item in_progress when working. Each item has content, status (pending|in_progress|completed), and activeForm.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                                "activeForm": {"type": "string"}
+                            },
+                            "required": ["content", "status", "activeForm"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }),
+        ),
+        ToolDef::new(
+            "TaskCreate",
+            "Create a managed task in the session task list. Use for multi-step work that benefits from dependencies and status tracking.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string", "description": "Short imperative task title."},
+                    "description": {"type": "string", "description": "Detailed task description."},
+                    "activeForm": {"type": "string", "description": "Present-continuous label shown while active."},
+                    "metadata": {"type": "object"}
+                },
+                "required": ["subject", "description"]
+            }),
+        ),
+        ToolDef::new(
+            "TaskGet",
+            "Get one managed task by id.",
+            json!({"type": "object", "properties": {"taskId": {"type": "string"}}, "required": ["taskId"]}),
+        ),
+        ToolDef::new(
+            "TaskList",
+            "List all managed tasks with status and dependencies.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        ToolDef::new(
+            "TaskUpdate",
+            "Update a managed task: status, subject, description, owner, activeForm, addBlocks, addBlockedBy. Set status to completed when done.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "taskId": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "stopped"]},
+                    "subject": {"type": "string"},
+                    "description": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "activeForm": {"type": "string"},
+                    "addBlocks": {"type": "array", "items": {"type": "string"}},
+                    "addBlockedBy": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["taskId"]
+            }),
+        ),
+        ToolDef::new(
+            "TaskStop",
+            "Stop a running background process or mark a managed task stopped. Accepts task_id (use the id returned by a background Bash command).",
+            json!({
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"]
+            }),
+        ),
+        ToolDef::new(
+            "BashOutput",
+            "Read the status and output so far of a background Bash command started with run_in_background=true. Returns the captured stdout/stderr tail and whether the process is still running.",
+            json!({
+                "type": "object",
+                "properties": {"task_id": {"type": "string", "description": "Task id returned by a background Bash call."}},
+                "required": ["task_id"]
+            }),
+        ),
+        ToolDef::new(
+            "Skill",
+            "Load a skill's full instructions by name. Use when a task matches an available skill. The result includes the skill base directory; resolve scripts/ and references/ relative to it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "skill": {"type": "string", "description": "Skill name."},
+                    "args": {"type": "string", "description": "Optional arguments or context for the skill."}
+                },
+                "required": ["skill"]
+            }),
+        ),
+        ToolDef::new(
+            "AskUserQuestion",
+            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation. Only available in interactive sessions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string"},
+                                "header": {"type": "string", "description": "Short label, max 12 chars."},
+                                "multiSelect": {"type": "boolean"},
+                                "options": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {"label": {"type": "string"}, "description": {"type": "string"}},
+                                        "required": ["label", "description"]
+                                    }
+                                }
+                            },
+                            "required": ["question", "header", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }),
+        ),
+        ToolDef::new(
+            "EnterPlanMode",
+            "Enter planning mode: explore and design before editing. File edits and mutating shell commands are blocked until ExitPlanMode is approved.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        ToolDef::new(
+            "ExitPlanMode",
+            "Request approval for the plan and leave plan mode. Requires user approval unless permissions are bypassed. Only call after the plan is complete.",
+            json!({
+                "type": "object",
+                "properties": {"plan": {"type": "string", "description": "Optional concise plan summary."}}
+            }),
+        ),
+        ToolDef::new(
+            "ListMcpResourcesTool",
+            "List resources exposed by connected MCP servers. Optionally filter by server name.",
+            json!({"type": "object", "properties": {"server": {"type": "string"}}}),
+        ),
+        ToolDef::new(
+            "ReadMcpResourceTool",
+            "Read one MCP resource by server name and URI.",
+            json!({"type": "object", "properties": {"server": {"type": "string"}, "uri": {"type": "string"}}, "required": ["server", "uri"]}),
+        ),
+    ]
+}
+
+/// Resolve a path for tests and callers.
+pub fn resolve(ctx: &ToolContext, raw: &str) -> PathBuf {
+    resolve_user_path(raw, &ctx.cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfigFile, PermissionMode, ProviderConfig, ProviderOverrides};
+    use crate::context::{LoadOptions, LoadedContext, SettingSources};
+    use crate::hooks::HookEngine;
+    use crate::mcp::McpManager;
+    use crate::provider::ProviderClient;
+    use crate::ui::DenyPrompter;
+    use std::collections::BTreeMap;
+
+    pub(crate) fn test_context(cwd: &std::path::Path) -> ToolContext {
+        let provider_config = ProviderConfig {
+            protocol: crate::config::Protocol::Anthropic,
+            base_url: "http://127.0.0.1:9".to_string(),
+            model: "test".to_string(),
+            ..Default::default()
+        };
+        let _ = ProviderOverrides::default();
+        let provider = ProviderClient::new(provider_config.clone()).unwrap();
+        let loaded = LoadedContext {
+            settings: Default::default(),
+            memory: String::new(),
+            memory_files: vec![],
+            skills: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
+            setting_files: vec![],
+            warnings: vec![],
+        };
+        let permissions = Arc::new(PermissionEngine::new(
+            cwd.to_path_buf(),
+            vec![],
+            PermissionMode::BypassPermissions,
+            false,
+            &Default::default(),
+            &[],
+            &[],
+        ));
+        let runtime = Arc::new(Runtime {
+            provider,
+            provider_source: "test".to_string(),
+            server_version: None,
+            model: "test".to_string(),
+            small_model: None,
+            max_tokens: 1024,
+            context_window: 100_000,
+            cwd: cwd.to_path_buf(),
+            config_dir: cwd.join(".meccha-test"),
+            loaded,
+            system_prompt: "test".to_string(),
+            permissions: permissions.clone(),
+            hooks: Arc::new(HookEngine::default()),
+            mcp: Arc::new(McpManager::default()),
+            agents: BTreeMap::new(),
+            auto_verify: false,
+            verbose: false,
+            interactive: false,
+            max_turns: 5,
+            app_config: AppConfigFile::default(),
+            session_start_context: None,
+            add_dirs: vec![],
+            initial_permission_mode: PermissionMode::BypassPermissions,
+        });
+        ToolContext {
+            cwd: cwd.to_path_buf(),
+            config_dir: cwd.join(".meccha-test"),
+            session_dir: cwd.join(".meccha-test/session"),
+            session_id: "test-session".to_string(),
+            runtime,
+            permissions,
+            state: Arc::new(AppState::default()),
+            depth: 0,
+            prompter: Arc::new(DenyPrompter),
+            interactive: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn write_read_edit_round_trip_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let out = execute_tool(&ctx, "Write", &json!({"file_path": "a.txt", "content": "one\ntwo\n"})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\n");
+
+        let read = execute_tool(&ctx, "Read", &json!({"file_path": "a.txt"})).await;
+        assert!(read.output.contains("1\tone"));
+        let edit = execute_tool(&ctx, "Edit", &json!({"file_path": "a.txt", "old_string": "two", "new_string": "three"})).await;
+        assert!(!edit.is_error, "{}", edit.output);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\nthree\n");
+
+        let undo = undo_last_checkpoint(&ctx).unwrap();
+        assert!(undo.contains("Restored"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn env_files_are_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(dir.path().join(".env.example"), "EXAMPLE=1").unwrap();
+        let ctx = test_context(dir.path());
+        let blocked = execute_tool(&ctx, "Read", &json!({"file_path": ".env"})).await;
+        assert!(blocked.is_error);
+        let allowed = execute_tool(&ctx, "Read", &json!({"file_path": ".env.example"})).await;
+        assert!(!allowed.is_error, "{}", allowed.output);
+    }
+
+    #[tokio::test]
+    async fn todo_and_tasks_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let out = execute_tool(
+            &ctx,
+            "TodoWrite",
+            &json!({"todos": [{"content": "write tests", "status": "in_progress", "activeForm": "writing tests"}]}),
+        )
+        .await;
+        assert!(!out.is_error);
+        assert!(out.output.contains("write tests"));
+        let created = execute_tool(&ctx, "TaskCreate", &json!({"subject": "Do it", "description": "desc"})).await;
+        assert!(created.output.contains("T1"));
+        let updated = execute_tool(&ctx, "TaskUpdate", &json!({"taskId": "T1", "status": "completed"})).await;
+        assert!(updated.output.contains("completed"));
+    }
+
+    #[test]
+    fn definitions_are_unique_and_have_object_schemas() {
+        let defs = builtin_tool_defs();
+        let mut names = HashSet::new();
+        for def in &defs {
+            assert!(names.insert(def.name.clone()), "duplicate {}", def.name);
+            assert_eq!(def.input_schema["type"], "object", "{}", def.name);
+        }
+        assert!(defs.len() >= 20);
+    }
+
+    #[allow(dead_code)]
+    fn _keep_imports(_: LoadOptions, _: SettingSources) {}
+}

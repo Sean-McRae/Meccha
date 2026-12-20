@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="660" viewBox="0 0 1000 660" role="img" aria-labelledby="title desc">
+  <title id="title">Meccha terminal demo</title>
+  <desc id="desc">An animated terminal showing Meccha reading, editing, testing, reviewing, and answering.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b13"/>
+      <stop offset="1" stop-color="#0b1422"/>
+    </linearGradient>
+    <linearGradient id="topbar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#111c2e"/>
+      <stop offset="1" stop-color="#0b1422"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.8" cy="0.15" r="0.7">
+      <stop offset="0" stop-color="#2dd4bf" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000" flood-opacity="0.55"/>
+    </filter>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .line { opacity: 0; animation: show .45s ease-out forwards; }
+      .d1 { animation-delay: .15s; } .d2 { animation-delay: .55s; }
+      .d3 { animation-delay: .95s; } .d4 { animation-delay: 1.35s; }
+      .d5 { animation-delay: 1.75s; } .d6 { animation-delay: 2.15s; }
+      .d7 { animation-delay: 2.55s; } .d8 { animation-delay: 2.95s; }
+      .d9 { animation-delay: 3.35s; } .d10 { animation-delay: 3.75s; }
+      .d11 { animation-delay: 4.15s; } .d12 { animation-delay: 4.55s; }
+      .d13 { animation-delay: 4.95s; } .d14 { animation-delay: 5.35s; }
+      .d15 { animation-delay: 5.75s; } .d16 { animation-delay: 6.15s; }
+      .d17 { animation-delay: 6.55s; }
+      .cursor { animation: blink 1s steps(2, start) infinite; }
+      .dot { animation: pulse 2.4s ease-in-out infinite; transform-origin: center; }
+      @keyframes show { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+      @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: 0; } }
+      @keyframes pulse { 0%,100% { opacity: .55; } 50% { opacity: 1; } }
+      @keyframes sweep { 0% { transform: translateY(-20px); opacity: 0; } 10% { opacity: .35; } 90% { opacity: .35; } 100% { transform: translateY(610px); opacity: 0; } }
+      .sweep { animation: sweep 5s linear infinite; }
+    </style>
+  </defs>
+
+  <rect width="1000" height="660" rx="18" fill="url(#bg)"/>
+  <rect width="1000" height="660" rx="18" fill="url(#glow)"/>
+  <rect x="1" y="1" width="998" height="658" rx="17" fill="none" stroke="#94a3b8" stroke-opacity="0.22"/>
+
+  <g filter="url(#shadow)">
+    <rect x="34" y="26" width="932" height="608" rx="14" fill="#08101b" stroke="#94a3b8" stroke-opacity="0.28"/>
+  </g>
+  <path d="M34 40a14 14 0 0 1 14-14h904a14 14 0 0 1 14 14v28H34z" fill="url(#topbar)"/>
+  <circle cx="58" cy="47" r="6" fill="#fb7185"/>
+  <circle cx="80" cy="47" r="6" fill="#fbbf24"/>
+  <circle cx="102" cy="47" r="6" fill="#34d399"/>
+  <text x="500" y="52" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">meccha — ~/project</text>
+  <circle class="dot" cx="924" cy="47" r="4" fill="#2dd4bf"/>
+
+  <rect class="sweep" x="34" y="68" width="932" height="24" fill="#5eead4" opacity="0"/>
+
+  <g class="mono" font-size="16.5" fill="#cbd5e1">
+    <text x="62" y="108" class="line d1"><tspan fill="#5eead4">$</tspan><tspan fill="#f8fafc"> meccha </tspan><tspan fill="#fbbf24">"fix the failing tests and update the docs"</tspan></text>
+
+    <text x="62" y="146" class="line d2"><tspan fill="#2dd4bf">  M E C C H A</tspan><tspan fill="#64748b">  v0.1.0  ·  model local  ·  permissions default</tspan></text>
+
+    <text x="62" y="190" class="line d3"><tspan fill="#38bdf8">●</tspan><tspan fill="#f8fafc"> Read</tspan><tspan fill="#94a3b8">(src/tests.rs)</tspan></text>
+    <text x="82" y="216" class="line d4" font-size="14.5" fill="#64748b">↳ 42 lines · found assertion expecting “ready”</text>
+
+    <text x="62" y="252" class="line d5"><tspan fill="#fbbf24">●</tspan><tspan fill="#f8fafc"> Edit</tspan><tspan fill="#94a3b8">(src/status.rs)</tspan></text>
+    <text x="82" y="278" class="line d6" font-size="14.5"><tspan fill="#fb7185">  - status: "pending"</tspan><tspan fill="#34d399">  + status: "ready"</tspan></text>
+
+    <text x="62" y="314" class="line d7"><tspan fill="#34d399">●</tspan><tspan fill="#f8fafc"> Bash</tspan><tspan fill="#94a3b8">(cargo test)</tspan></text>
+    <text x="82" y="340" class="line d8" font-size="14.5" fill="#a7f3d0">↳ test result: ok. 32 passed; 0 failed</text>
+
+    <text x="62" y="376" class="line d9"><tspan fill="#a78bfa">●</tspan><tspan fill="#f8fafc"> Agent</tspan><tspan fill="#94a3b8">(code-reviewer)</tspan></text>
+    <text x="82" y="402" class="line d10" font-size="14.5" fill="#c4b5fd">↳ reviewed 2 changed files · no blocking findings</text>
+
+    <text x="62" y="438" class="line d11"><tspan fill="#fbbf24">●</tspan><tspan fill="#f8fafc"> Edit</tspan><tspan fill="#94a3b8">(README.md)</tspan><tspan fill="#64748b">  checkpoint saved</tspan></text>
+    <text x="82" y="464" class="line d12" font-size="14.5" fill="#a7f3d0">↳ documented the new ready state and retry behavior</text>
+
+    <text x="62" y="520" class="line d13"><tspan fill="#f8fafc" font-weight="700">Done.</tspan><tspan fill="#cbd5e1"> Fixed the status transition, updated the test, and</tspan></text>
+    <text x="62" y="546" class="line d14" fill="#cbd5e1">refreshed the docs. All 32 tests pass.</text>
+
+    <text x="62" y="596" class="line d15"><tspan fill="#64748b">session 8f3a… · 6 turns · /undo available · /export ready</tspan></text>
+    <text x="62" y="636" class="line d16"><tspan fill="#5eead4">meccha ›</tspan><tspan class="cursor" fill="#fbbf24">▌</tspan></text>
+  </g>
+</svg>

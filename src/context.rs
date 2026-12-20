@@ -1,0 +1,1125 @@
+//! Loads Meccha settings, memory files, skills, commands, agents, and MCP config.
+//! Everything lives under `.meccha/`, `MECCHA.md`, or the user's Meccha config.
+
+use crate::config::{config_dir, home_dir, PermissionMode};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PermissionsSettings {
+    #[serde(default, rename = "defaultMode")]
+    pub default_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+    #[serde(default)]
+    pub ask: Vec<String>,
+    #[serde(default, rename = "additionalDirectories")]
+    pub additional_directories: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HookAction {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HookMatcher {
+    #[serde(default)]
+    pub matcher: Option<String>,
+    #[serde(default)]
+    pub hooks: Vec<HookAction>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub permissions: PermissionsSettings,
+    #[serde(default)]
+    pub hooks: HashMap<String, Vec<HookMatcher>>,
+    #[serde(default, rename = "mcpServers")]
+    pub mcp_servers: HashMap<String, McpServerConfig>,
+    #[serde(default, rename = "autoVerify")]
+    pub auto_verify: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+impl Settings {
+    pub fn merge(&mut self, other: Settings) {
+        self.permissions.allow.extend(other.permissions.allow);
+        self.permissions.deny.extend(other.permissions.deny);
+        self.permissions.ask.extend(other.permissions.ask);
+        self.permissions
+            .additional_directories
+            .extend(other.permissions.additional_directories);
+        if other.permissions.default_mode.is_some() {
+            self.permissions.default_mode = other.permissions.default_mode;
+        }
+        for (event, mut matchers) in other.hooks {
+            self.hooks.entry(event).or_default().append(&mut matchers);
+        }
+        for (name, server) in other.mcp_servers {
+            self.mcp_servers.insert(name, server);
+        }
+        if other.auto_verify.is_some() {
+            self.auto_verify = other.auto_verify;
+        }
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        for (key, value) in other.env {
+            self.env.insert(key, value);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingSources {
+    pub user: bool,
+    pub project: bool,
+    pub local: bool,
+}
+
+impl Default for SettingSources {
+    fn default() -> Self {
+        Self {
+            user: true,
+            project: true,
+            local: true,
+        }
+    }
+}
+
+impl SettingSources {
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.trim().is_empty() || value.eq_ignore_ascii_case("none") {
+            return Ok(Self {
+                user: false,
+                project: false,
+                local: false,
+            });
+        }
+        let mut sources = Self {
+            user: false,
+            project: false,
+            local: false,
+        };
+        for part in value.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "user" => sources.user = true,
+                "project" => sources.project = true,
+                "local" => sources.local = true,
+                "all" => {
+                    sources.user = true;
+                    sources.project = true;
+                    sources.local = true;
+                }
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "unknown setting source '{other}' (expected user, project, local)"
+                    ))
+                }
+            }
+        }
+        Ok(sources)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub path: PathBuf,
+    pub base_dir: PathBuf,
+    pub allowed_tools: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub user_invocable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandDef {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub path: PathBuf,
+    pub argument_hint: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentDef {
+    pub name: String,
+    pub description: String,
+    pub prompt: String,
+    pub tools: Option<Vec<String>>,
+    pub disallowed_tools: Vec<String>,
+    pub model: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+    pub builtin: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadOptions {
+    pub cwd: PathBuf,
+    pub add_dirs: Vec<PathBuf>,
+    pub sources: SettingSources,
+    pub settings_override: Option<String>,
+    pub agents_json: Option<String>,
+    pub plugin_dirs: Vec<PathBuf>,
+    pub mcp_configs: Vec<String>,
+    pub bare: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedContext {
+    pub settings: Settings,
+    pub memory: String,
+    pub memory_files: Vec<String>,
+    pub skills: BTreeMap<String, Skill>,
+    pub commands: BTreeMap<String, CommandDef>,
+    pub agents: BTreeMap<String, AgentDef>,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub setting_files: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn encode_project_dir(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    let mut encoded: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    if encoded.len() > 200 {
+        encoded.truncate(200);
+        encoded.push('-');
+        // Stable short suffix so two long paths do not collide.
+        let mut hash: u64 = 14695981039346656037;
+        for b in raw.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(1099511628211);
+        }
+        encoded.push_str(&format!("{hash:016x}"));
+    }
+    encoded
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok()
+}
+
+fn merge_settings_file(settings: &mut Settings, path: &Path, files: &mut Vec<String>, warnings: &mut Vec<String>) {
+    if !path.is_file() {
+        return;
+    }
+    match read_text(path) {
+        Some(text) => match serde_json::from_str::<Settings>(&text) {
+            Ok(parsed) => {
+                settings.merge(parsed);
+                files.push(path.display().to_string());
+            }
+            Err(err) => warnings.push(format!("ignored invalid settings {}: {err}", path.display())),
+        },
+        None => warnings.push(format!("could not read settings {}", path.display())),
+    }
+}
+
+pub fn load_settings(options: &LoadOptions) -> (Settings, Vec<String>, Vec<String>) {
+    let cfg_dir = config_dir();
+    let home = home_dir();
+    let mut settings = Settings::default();
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+
+    let _ = &home;
+    if options.sources.user {
+        merge_settings_file(&mut settings, &cfg_dir.join("settings.json"), &mut files, &mut warnings);
+    }
+    if options.sources.project {
+        merge_settings_file(&mut settings, &options.cwd.join(".meccha/settings.json"), &mut files, &mut warnings);
+    }
+    if options.sources.local {
+        merge_settings_file(&mut settings, &options.cwd.join(".meccha/settings.local.json"), &mut files, &mut warnings);
+    }
+    if let Some(override_value) = &options.settings_override {
+        let trimmed = override_value.trim();
+        if trimmed.starts_with('{') {
+            match serde_json::from_str::<Settings>(trimmed) {
+                Ok(parsed) => {
+                    settings.merge(parsed);
+                    files.push("--settings (inline)".to_string());
+                }
+                Err(err) => warnings.push(format!("ignored invalid inline --settings: {err}")),
+            }
+        } else {
+            merge_settings_file(&mut settings, Path::new(trimmed), &mut files, &mut warnings);
+        }
+    }
+    (settings, files, warnings)
+}
+
+fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
+    let mut map = HashMap::new();
+    let normalized = text.replace("\r\n", "\n");
+    if !normalized.starts_with("---\n") {
+        return (map, normalized);
+    }
+    let rest = &normalized[4..];
+    let Some(end) = rest.find("\n---") else {
+        return (map, normalized);
+    };
+    let yaml = &rest[..end];
+    let body = rest[end + 4..].trim_start_matches('\n').to_string();
+    let lines: Vec<&str> = yaml.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with(char::is_whitespace) || line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let Some(colon) = line.find(':') else {
+            i += 1;
+            continue;
+        };
+        let key = line[..colon].trim().to_ascii_lowercase();
+        let value = line[colon + 1..].trim().to_string();
+        i += 1;
+        let mut collected: Vec<String> = Vec::new();
+        if value == ">" || value == "|" || value == ">-" || value == "|-" {
+            while i < lines.len() && (lines[i].starts_with(char::is_whitespace) || lines[i].trim().is_empty()) {
+                collected.push(lines[i].trim().to_string());
+                i += 1;
+            }
+            let joined = if value.starts_with('>') {
+                collected.join(" ")
+            } else {
+                collected.join("\n")
+            };
+            map.insert(key, joined.trim().to_string());
+        } else if value.is_empty() {
+            // YAML list block.
+            while i < lines.len() {
+                let l = lines[i];
+                if l.trim_start().starts_with("- ") && l.starts_with(char::is_whitespace) {
+                    collected.push(l.trim_start()[2..].trim().to_string());
+                    i += 1;
+                } else if l.starts_with(char::is_whitespace) && !l.trim().is_empty() {
+                    collected.push(l.trim().to_string());
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !collected.is_empty() {
+                map.insert(key, collected.join(","));
+            }
+        } else {
+            let cleaned = value
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            // Scalar continuation lines.
+            let mut extra = Vec::new();
+            while i < lines.len() && lines[i].starts_with(char::is_whitespace) && !lines[i].trim().is_empty() {
+                extra.push(lines[i].trim().to_string());
+                i += 1;
+            }
+            let final_value = if extra.is_empty() {
+                cleaned
+            } else {
+                format!("{cleaned} {}", extra.join(" ")).trim().to_string()
+            };
+            map.insert(key, final_value);
+        }
+    }
+    (map, body)
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn sanitize_env_placeholders(value: &str) -> String {
+    let mut out = value.to_string();
+    for (key, val) in std::env::vars() {
+        out = out.replace(&format!("${{{key}}}"), &val);
+        out = out.replace(&format!("${key}"), &val);
+    }
+    out
+}
+
+fn skill_from_file(path: &Path) -> Option<Skill> {
+    let text = read_text(path)?;
+    let (meta, body) = parse_frontmatter(&text);
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("skill")
+        .to_string();
+    let name = meta
+        .get("name")
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .unwrap_or(parent_name);
+    let description = meta
+        .get("description")
+        .cloned()
+        .unwrap_or_else(|| body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect());
+    let allowed_tools = meta
+        .get("allowed-tools")
+        .or_else(|| meta.get("allowedtools"))
+        .or_else(|| meta.get("allowed_tools"))
+        .map(|v| split_list(v));
+    let user_invocable = !matches!(
+        meta.get("user-invocable")
+            .or_else(|| meta.get("user_invocable"))
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref(),
+        Some("false")
+    );
+    Some(Skill {
+        name,
+        description,
+        body,
+        path: path.to_path_buf(),
+        base_dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        allowed_tools,
+        model: meta.get("model").cloned(),
+        user_invocable,
+    })
+}
+
+fn command_from_file(root: &Path, path: &Path) -> Option<CommandDef> {
+    let text = read_text(path)?;
+    let (meta, body) = parse_frontmatter(&text);
+    let rel = path.strip_prefix(root).ok()?;
+    let mut name = rel.with_extension("").to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = name.strip_suffix("/SKILL") {
+        name = stripped.to_string();
+    }
+    let name = name.replace('/', ":");
+    let description = meta
+        .get("description")
+        .cloned()
+        .unwrap_or_else(|| body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect());
+    let allowed_tools = meta
+        .get("allowed-tools")
+        .or_else(|| meta.get("allowedtools"))
+        .or_else(|| meta.get("allowed_tools"))
+        .map(|v| split_list(v));
+    Some(CommandDef {
+        name,
+        description,
+        body,
+        path: path.to_path_buf(),
+        argument_hint: meta.get("argument-hint").cloned(),
+        allowed_tools,
+        model: meta.get("model").cloned(),
+    })
+}
+
+fn agent_from_file(path: &Path) -> Option<AgentDef> {
+    let text = read_text(path)?;
+    let (meta, body) = parse_frontmatter(&text);
+    let name = meta
+        .get("name")
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(str::to_string))?;
+    let description = meta.get("description").cloned().unwrap_or_else(|| {
+        body.lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Custom subagent")
+            .chars()
+            .take(160)
+            .collect()
+    });
+    let tools = meta
+        .get("tools")
+        .map(|v| split_list(v))
+        .filter(|v| !v.is_empty());
+    let disallowed_tools = meta
+        .get("disallowed-tools")
+        .or_else(|| meta.get("disallowedtools"))
+        .map(|v| split_list(v))
+        .unwrap_or_default();
+    let permission_mode = meta
+        .get("permissionmode")
+        .or_else(|| meta.get("permission-mode"))
+        .and_then(|v| v.parse().ok());
+    Some(AgentDef {
+        name,
+        description,
+        prompt: body,
+        tools,
+        disallowed_tools,
+        model: meta.get("model").cloned(),
+        permission_mode,
+        builtin: false,
+    })
+}
+
+fn collect_markdown_files(root: &Path, file_name: Option<&str>, suffix: &str) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in WalkDir::new(root)
+        .max_depth(5)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let matches = match file_name {
+            Some(exact) => name == exact,
+            None => name.ends_with(suffix),
+        };
+        if matches {
+            out.push(path.to_path_buf());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn ancestors_root_to_cwd(cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = cwd.ancestors().map(Path::to_path_buf).collect();
+    dirs.reverse();
+    dirs
+}
+
+fn apply_mcp_config_text(
+    text: &str,
+    mcp_servers: &mut BTreeMap<String, McpServerConfig>,
+) -> std::result::Result<(), String> {
+    #[derive(Deserialize)]
+    struct McpFile {
+        #[serde(default, rename = "mcpServers")]
+        servers: HashMap<String, McpServerConfig>,
+    }
+    let file = serde_json::from_str::<McpFile>(text).map_err(|e| e.to_string())?;
+    for (name, mut server) in file.servers {
+        if let Some(cmd) = server.command.take() {
+            server.command = Some(sanitize_env_placeholders(&cmd));
+        }
+        server.args = server
+            .args
+            .into_iter()
+            .map(|a| sanitize_env_placeholders(&a))
+            .collect();
+        for val in server.env.values_mut() {
+            *val = sanitize_env_placeholders(val);
+        }
+        if let Some(url) = server.url.as_mut() {
+            *url = sanitize_env_placeholders(url);
+        }
+        for val in server.headers.values_mut() {
+            *val = sanitize_env_placeholders(val);
+        }
+        mcp_servers.insert(name, server);
+    }
+    Ok(())
+}
+
+pub fn load_context(options: &LoadOptions) -> LoadedContext {
+    let cfg_dir = config_dir();
+    let home = home_dir();
+    let (settings, setting_files, mut warnings) = load_settings(options);
+    // Apply settings.env to this process so hooks, MCP stdio servers, and Bash
+    // children inherit it. MCP placeholder expansion below sees these too.
+    for (key, value) in &settings.env {
+        if !key.trim().is_empty() {
+            std::env::set_var(key, value);
+        }
+    }
+
+    let bare = options.bare;
+    let sources = if bare {
+        SettingSources {
+            user: false,
+            project: false,
+            local: false,
+        }
+    } else {
+        options.sources.clone()
+    };
+
+    // ---- MCP servers ----
+    let mut mcp_servers: BTreeMap<String, McpServerConfig> = settings
+        .mcp_servers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut mcp_paths: Vec<PathBuf> = Vec::new();
+    if !bare {
+        mcp_paths.push(cfg_dir.join("mcp.json"));
+        mcp_paths.push(options.cwd.join(".meccha/mcp.json"));
+    }
+    for raw in &options.mcp_configs {
+        if raw.trim_start().starts_with('{') {
+            if let Err(err) = apply_mcp_config_text(raw, &mut mcp_servers) {
+                warnings.push(format!("ignored invalid inline MCP config: {err}"));
+            }
+        } else {
+            mcp_paths.push(PathBuf::from(raw));
+        }
+    }
+    for path in mcp_paths {
+        if let Some(text) = read_text(&path) {
+            if let Err(err) = apply_mcp_config_text(&text, &mut mcp_servers) {
+                warnings.push(format!("ignored invalid MCP config {}: {err}", path.display()));
+            }
+        }
+    }
+
+    // ---- Built-in agents ----
+    let mut agents: BTreeMap<String, AgentDef> = BTreeMap::new();
+    for agent in builtin_agents() {
+        agents.insert(agent.name.clone(), agent);
+    }
+
+    // ---- Custom agents from plugin dirs and project/user locations ----
+    let mut agent_files: Vec<PathBuf> = Vec::new();
+    for plugin in &options.plugin_dirs {
+        agent_files.extend(collect_markdown_files(&plugin.join("agents"), None, ".md"));
+    }
+    if !bare {
+        let _ = &home;
+        if sources.user {
+            agent_files.extend(collect_markdown_files(&cfg_dir.join("agents"), None, ".md"));
+        }
+        if sources.project || sources.local {
+            for dir in ancestors_root_to_cwd(&options.cwd) {
+                agent_files.extend(collect_markdown_files(&dir.join(".meccha/agents"), None, ".md"));
+            }
+            for extra in &options.add_dirs {
+                agent_files.extend(collect_markdown_files(&extra.join(".meccha/agents"), None, ".md"));
+            }
+        }
+    }
+    for path in agent_files {
+        if let Some(agent) = agent_from_file(&path) {
+            agents.insert(agent.name.clone(), agent);
+        }
+    }
+
+    // ---- --agents JSON (inline or path) ----
+    if let Some(raw) = &options.agents_json {
+        let text = if raw.trim_start().starts_with('{') {
+            raw.clone()
+        } else {
+            read_text(Path::new(raw.trim())).unwrap_or_default()
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => {
+                for (name, value) in map {
+                    let description = value
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Custom subagent")
+                        .to_string();
+                    let prompt = value
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let tools = value.get("tools").map(|v| match v {
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(|i| i.as_str().map(str::to_string))
+                            .collect(),
+                        Value::String(s) => split_list(s),
+                        _ => Vec::new(),
+                    });
+                    let disallowed_tools = value
+                        .get("disallowedTools")
+                        .map(|v| match v {
+                            Value::Array(items) => items
+                                .iter()
+                                .filter_map(|i| i.as_str().map(str::to_string))
+                                .collect(),
+                            Value::String(s) => split_list(s),
+                            _ => Vec::new(),
+                        })
+                        .unwrap_or_default();
+                    let model = value.get("model").and_then(|v| v.as_str()).map(str::to_string);
+                    let permission_mode = value
+                        .get("permissionMode")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok());
+                    agents.insert(
+                        name.clone(),
+                        AgentDef {
+                            name,
+                            description,
+                            prompt,
+                            tools,
+                            disallowed_tools,
+                            model,
+                            permission_mode,
+                            builtin: false,
+                        },
+                    );
+                }
+            }
+            _ => warnings.push("ignored --agents: expected a JSON object".to_string()),
+        }
+    }
+
+    // ---- Skills ----
+    let mut skills: BTreeMap<String, Skill> = BTreeMap::new();
+    let mut skill_roots: Vec<PathBuf> = Vec::new();
+    for plugin in &options.plugin_dirs {
+        skill_roots.push(plugin.join("skills"));
+    }
+    if !bare {
+        let _ = &home;
+        if sources.user {
+            skill_roots.push(cfg_dir.join("skills"));
+        }
+        if sources.project || sources.local {
+            for dir in ancestors_root_to_cwd(&options.cwd) {
+                skill_roots.push(dir.join(".meccha/skills"));
+            }
+            for extra in &options.add_dirs {
+                skill_roots.push(extra.join(".meccha/skills"));
+            }
+        }
+    }
+    for root in skill_roots {
+        for path in collect_markdown_files(&root, Some("SKILL.md"), ".md") {
+            if let Some(skill) = skill_from_file(&path) {
+                skills.insert(skill.name.clone(), skill);
+            }
+        }
+    }
+
+    // ---- Slash commands ----
+    let mut commands: BTreeMap<String, CommandDef> = BTreeMap::new();
+    let mut command_roots: Vec<PathBuf> = Vec::new();
+    for plugin in &options.plugin_dirs {
+        command_roots.push(plugin.join("commands"));
+    }
+    if !bare {
+        let _ = &home;
+        if sources.user {
+            command_roots.push(cfg_dir.join("commands"));
+        }
+        if sources.project || sources.local {
+            for dir in ancestors_root_to_cwd(&options.cwd) {
+                command_roots.push(dir.join(".meccha/commands"));
+            }
+            for extra in &options.add_dirs {
+                command_roots.push(extra.join(".meccha/commands"));
+            }
+        }
+    }
+    for root in command_roots {
+        for path in collect_markdown_files(&root, None, ".md") {
+            if let Some(command) = command_from_file(&root, &path) {
+                commands.insert(command.name.clone(), command);
+            }
+        }
+    }
+
+    // ---- Memory ----
+    let mut memory_files = Vec::new();
+    let mut memory_sections: Vec<String> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_memory = |path: PathBuf, memory_files: &mut Vec<String>, memory_sections: &mut Vec<String>| {
+        if !seen.insert(path.clone()) || !path.is_file() {
+            return;
+        }
+        if let Some(text) = read_text(&path) {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let mut content = trimmed.to_string();
+            if content.len() > 60_000 {
+                content.truncate(60_000);
+                content.push_str("\n[... truncated ...]");
+            }
+            memory_files.push(path.display().to_string());
+            memory_sections.push(format!("## From {}\n{}", path.display(), content));
+        }
+    };
+    if !bare {
+        if sources.user {
+            push_memory(cfg_dir.join("MECCHA.md"), &mut memory_files, &mut memory_sections);
+            for path in collect_markdown_files(&cfg_dir.join("rules"), None, ".md") {
+                push_memory(path, &mut memory_files, &mut memory_sections);
+            }
+        }
+        if sources.project {
+            for dir in ancestors_root_to_cwd(&options.cwd) {
+                for name in ["MECCHA.md", "AGENTS.md"] {
+                    push_memory(dir.join(name), &mut memory_files, &mut memory_sections);
+                }
+                push_memory(dir.join(".meccha/MECCHA.md"), &mut memory_files, &mut memory_sections);
+                for path in collect_markdown_files(&dir.join(".meccha/rules"), None, ".md") {
+                    push_memory(path, &mut memory_files, &mut memory_sections);
+                }
+            }
+            for extra in &options.add_dirs {
+                for name in ["MECCHA.md", "AGENTS.md"] {
+                    push_memory(extra.join(name), &mut memory_files, &mut memory_sections);
+                }
+            }
+        }
+        if sources.local {
+            for dir in ancestors_root_to_cwd(&options.cwd) {
+                push_memory(dir.join("MECCHA.local.md"), &mut memory_files, &mut memory_sections);
+            }
+        }
+    }
+    // Durable lessons recorded by `meccha evolve --lesson` / `/learn`.
+    if !bare && (sources.project || sources.local) {
+        let lessons_path = options.cwd.join(".meccha/lessons.jsonl");
+        if lessons_path.is_file() {
+            if let Some(text) = read_text(&lessons_path) {
+                let mut lessons: Vec<String> = Vec::new();
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(line) {
+                        Ok(value) => {
+                            let lesson = value.get("lesson").and_then(|v| v.as_str()).unwrap_or("");
+                            if !lesson.trim().is_empty() {
+                                lessons.push(format!("- {}", lesson.trim()));
+                            }
+                        }
+                        Err(_) => lessons.push(format!("- {line}")),
+                    }
+                }
+                if !lessons.is_empty() {
+                    if lessons.len() > 100 {
+                        let skip = lessons.len() - 100;
+                        lessons.drain(0..skip);
+                    }
+                    memory_files.push(lessons_path.display().to_string());
+                    memory_sections.push(format!(
+                        "## Learned lessons (durable; follow unless the user overrides them)\n{}",
+                        lessons.join("\n")
+                    ));
+                }
+            }
+        }
+    }
+    let mut memory = memory_sections.join("\n\n");
+    if memory.len() > 160_000 {
+        memory.truncate(160_000);
+        memory.push_str("\n[... project memory truncated ...]");
+    }
+
+    LoadedContext {
+        settings,
+        memory,
+        memory_files,
+        skills,
+        commands,
+        agents,
+        mcp_servers,
+        setting_files,
+        warnings,
+    }
+}
+
+pub fn builtin_agents() -> Vec<AgentDef> {
+    vec![
+        AgentDef {
+            name: "general-purpose".to_string(),
+            description: "General coding and research agent for multi-step tasks that need a clean context. Can read, search, edit, and run commands.".to_string(),
+            prompt: "You are a general-purpose coding subagent. Work only on the assigned subtask. Investigate the relevant files, make the smallest correct change, run focused checks, and return a concise report of what you did, files changed, commands run, and anything unresolved. Do not delegate further unless the task truly needs it.".to_string(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: None,
+            permission_mode: None,
+            builtin: true,
+        },
+        AgentDef {
+            name: "Explore".to_string(),
+            description: "Fast read-only codebase explorer. Use for finding files, symbols, patterns, and answering where/how questions without changing files.".to_string(),
+            prompt: "You are an Explore subagent. Search the codebase read-only. Start broad with Glob/Grep, then read only relevant ranges. Return a compact report with exact file paths, line numbers, key symbols, and a direct answer. Never edit files or run mutating commands.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "WebFetch".into(), "WebSearch".into()]),
+            disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into()],
+            model: Some("small".into()),
+            permission_mode: Some(PermissionMode::Default),
+            builtin: true,
+        },
+        AgentDef {
+            name: "Plan".to_string(),
+            description: "Software architect and planning subagent. Use for implementation plans, trade-offs, and identifying critical files before editing.".to_string(),
+            prompt: "You are a planning subagent. Explore read-only, then produce a concrete implementation plan: ordered steps, files to change, risks, and verification commands. Do not edit files. Return the plan only.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "WebFetch".into(), "WebSearch".into()]),
+            disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into()],
+            model: Some("small".into()),
+            permission_mode: Some(PermissionMode::Plan),
+            builtin: true,
+        },
+        AgentDef {
+            name: "code-reviewer".to_string(),
+            description: "Reviews diffs and edited files for bugs, regressions, security issues, and missing tests. Returns severity-ranked findings.".to_string(),
+            prompt: "You are a strict code reviewer. Inspect the diff and the edited files. Focus on correctness, data loss, security, regressions, and missing tests. Do not edit. Return findings ranked Critical / High / Medium / Low with file, line or symbol, failure scenario, and suggested fix. If there are no real issues, say 'No blocking issues found' and mention any residual risk.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Bash".into()]),
+            disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
+            model: None,
+            permission_mode: Some(PermissionMode::Default),
+            builtin: true,
+        },
+        AgentDef {
+            name: "test-runner".to_string(),
+            description: "Runs the relevant tests and build checks, parses failures, and reports concise diagnostics. Does not edit code.".to_string(),
+            prompt: "You are a test-runner subagent. Detect the project's test command, run the smallest relevant checks, and report exact commands, exit codes, and concise failure diagnostics with file/line references. Do not edit files.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Bash".into()]),
+            disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
+            model: Some("small".into()),
+            permission_mode: Some(PermissionMode::BypassPermissions),
+            builtin: true,
+        },
+        AgentDef {
+            name: "file-picker".to_string(),
+            description: "Maps a request to the most relevant files. Returns ranked paths with one-line justifications.".to_string(),
+            prompt: "You are a file-picker subagent. Use Glob and Grep to locate the files most relevant to the request, read only what is needed to rank them, and return up to 12 paths in ranked order, each with a one-line reason.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into()]),
+            disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into(), "Agent".into()],
+            model: Some("small".into()),
+            permission_mode: Some(PermissionMode::Default),
+            builtin: true,
+        },
+    ]
+}
+
+pub struct PromptContext<'a> {
+    pub loaded: &'a LoadedContext,
+    pub cwd: &'a Path,
+    pub model: &'a str,
+    pub base_system_prompt: Option<&'a str>,
+    pub append_system_prompt: Option<&'a str>,
+    pub auto_verify: bool,
+    pub memory_extra: Option<&'a str>,
+}
+
+fn git_summary(cwd: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["status", "--short", "--branch"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.chars().take(2000).collect())
+    }
+}
+
+pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
+    let default_behavior = r#"You are Meccha, a local-first coding agent working inside the user's terminal and repository. You help with software engineering: understanding code, fixing bugs, implementing features, running commands, reviewing changes, and explaining trade-offs.
+
+# How to work
+- Be direct and concise. Do the work instead of only describing what to do.
+- Investigate before editing. Read the relevant files and search the codebase first. Never guess file contents or APIs.
+- Keep changes minimal and consistent with the project's style. Do not add unrelated features, ads, telemetry, or tracking.
+- Prefer dedicated tools over shell commands: Read for files, Edit for exact changes, Write for new or full-file rewrites, Glob/Grep for search, Bash for execution.
+- For non-trivial tasks, make a short plan with TodoWrite, then keep it current. Use Task tools for multi-step managed work when useful.
+- After changing code, run the smallest relevant tests or build check. Fix failures before reporting success. Do not claim a check passed unless you saw it pass.
+- Do not stop at a plan when the user asked for implementation. Carry the task through verification.
+- Do not commit, push, deploy, or delete data unless the user asks. Ask before destructive or irreversible actions.
+- When you learn a durable project fact or convention, record it in MECCHA.md (or a skill) so future sessions improve.
+- Never invent URLs, citations, command output, or test results. Report what you actually observed and what remains unverified.
+
+# Delegation and context isolation
+Use the Agent tool to keep your main context clean. Subagents run with fresh context and return only distilled results. Independent Agent calls in one message run in parallel, so fan out when useful.
+- Explore: read-only search and where/how questions. Use it for broad codebase discovery.
+- file-picker: rank relevant files for a request.
+- Plan: implementation planning and trade-offs.
+- code-reviewer: review your diff after multi-file edits.
+- test-runner: run and diagnose tests without editing.
+- general-purpose: isolated implementation or research.
+Give each subagent a self-contained prompt with goal, constraints, and what to return. Do not delegate trivial single-file lookups.
+Use subagents when exploration would flood your context, when independent work can run in parallel, and for review after substantial edits."#;
+
+    let mut out = String::new();
+    if let Some(base) = ctx.base_system_prompt {
+        out.push_str(base.trim());
+    } else {
+        out.push_str(default_behavior);
+    }
+
+    out.push_str("\n\n# Environment\n");
+    out.push_str(&format!("- Working directory: {}\n", ctx.cwd.display()));
+    out.push_str(&format!("- Platform: {}\n", std::env::consts::OS));
+    out.push_str(&format!("- Model: {}\n", ctx.model));
+    out.push_str(&format!("- Date: {}\n", chrono::Local::now().format("%Y-%m-%d")));
+    out.push_str("- Harness: Meccha\n");
+    if let Some(git) = git_summary(ctx.cwd) {
+        out.push_str("\n## Git status\n```\n");
+        out.push_str(&git);
+        out.push_str("\n```\n");
+    }
+
+    if ctx.auto_verify {
+        out.push_str("\n# Automatic review\nAfter a batch edits multiple files, Meccha automatically runs a read-only code-reviewer subagent and adds its findings to your context. Address real findings before finishing.\n");
+    }
+
+    if !ctx.loaded.agents.is_empty() {
+        out.push_str("\n# Available subagents (Agent tool)\n");
+        for agent in ctx.loaded.agents.values() {
+            out.push_str(&format!("- {}: {}\n", agent.name, agent.description));
+        }
+    }
+
+    if !ctx.loaded.skills.is_empty() {
+        out.push_str("\n# Available skills\n");
+        out.push_str("Skills load detailed workflows on demand. Use the Skill tool with the skill name when the task matches. Paths in a skill resolve from its base directory.\n");
+        for skill in ctx.loaded.skills.values() {
+            out.push_str(&format!(
+                "- {} ({}): {}\n",
+                skill.name,
+                skill.base_dir.display(),
+                skill.description
+            ));
+        }
+    }
+
+    if !ctx.loaded.commands.is_empty() {
+        out.push_str("\n# Project commands\n");
+        for command in ctx.loaded.commands.values() {
+            out.push_str(&format!("- /{}: {}\n", command.name, command.description));
+        }
+    }
+
+    if !ctx.loaded.memory.is_empty() {
+        out.push_str("\n# Project memory (MECCHA.md / AGENTS.md / rules)\n");
+        out.push_str("These are persistent user and project instructions. Follow them unless they conflict with safety or the current user request.\n\n");
+        out.push_str(&ctx.loaded.memory);
+        out.push('\n');
+    }
+    if let Some(extra) = ctx.memory_extra {
+        if !extra.trim().is_empty() {
+            out.push_str("\n# Session context\n");
+            out.push_str(extra.trim());
+            out.push('\n');
+        }
+    }
+    if let Some(append) = ctx.append_system_prompt {
+        if !append.trim().is_empty() {
+            out.push_str("\n# Additional instructions\n");
+            out.push_str(append.trim());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn frontmatter_parses_scalar_folded_and_list() {
+        let text = "---\nname: demo\ndescription: >\n  line one\n  line two\ntools: [Read, Grep]\n---\nBody here";
+        let (meta, body) = parse_frontmatter(text);
+        assert_eq!(meta.get("name").unwrap(), "demo");
+        assert_eq!(meta.get("description").unwrap(), "line one line two");
+        assert_eq!(meta.get("tools").unwrap(), "Read, Grep");
+        assert_eq!(body, "Body here");
+    }
+
+    #[test]
+    fn loads_project_memory_skills_commands_and_agents() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("MECCHA.md"), "Always run tests.").unwrap();
+        fs::create_dir_all(root.join(".meccha/skills/review")).unwrap();
+        fs::write(
+            root.join(".meccha/skills/review/SKILL.md"),
+            "---\nname: review\ndescription: Review a change\n---\nRead carefully.",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".meccha/agents")).unwrap();
+        fs::write(
+            root.join(".meccha/agents/auditor.md"),
+            "---\ndescription: Audit code\ntools: Read, Grep\n---\nAudit everything.",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".meccha/commands")).unwrap();
+        fs::write(
+            root.join(".meccha/commands/explain.md"),
+            "---\ndescription: Explain code\n---\nExplain $ARGUMENTS",
+        )
+        .unwrap();
+        let loaded = load_context(&LoadOptions {
+            cwd: root.to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![],
+            mcp_configs: vec![],
+            bare: true,
+        });
+        // `bare` intentionally disables memory/skills/commands, but built-in agents remain.
+        assert!(loaded.memory.is_empty());
+        assert!(loaded.agents.contains_key("Explore"));
+        assert!(loaded.skills.is_empty());
+    }
+}

@@ -1,0 +1,806 @@
+//! Filesystem tools: Read, Write, Edit, NotebookEdit, Glob, Grep.
+
+use super::{checkpoint_file, truncate_text, ToolContext, ToolOutcome};
+use crate::config::resolve_user_path;
+use globset::{GlobBuilder, GlobMatcher};
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
+use serde_json::{json, Value};
+use similar::TextDiff;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SKIP_DIRS: &[&str] = &[
+    ".git", "node_modules", "target", "dist", "build", ".next", ".venv", "venv",
+    "__pycache__", ".mypy_cache", ".pytest_cache", ".idea", ".vscode", ".tox",
+];
+
+fn required_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, ToolOutcome> {
+    input
+        .get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolOutcome::err(format!("Missing required string argument '{key}'.")))
+}
+
+fn path_arg(ctx: &ToolContext, input: &Value, key: &str) -> Result<PathBuf, ToolOutcome> {
+    let raw = required_str(input, key)?;
+    if raw.trim().is_empty() {
+        return Err(ToolOutcome::err(format!("Argument '{key}' must not be empty.")));
+    }
+    Ok(resolve_user_path(raw, &ctx.cwd))
+}
+
+pub fn blocked_secret_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_env = name == ".env" || name.starts_with(".env.");
+    let is_template = matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template");
+    is_env && !is_template
+}
+
+pub fn rel_display(cwd: &Path, path: &Path) -> String {
+    let resolved = crate::config::normalize_path(path);
+    resolved
+        .strip_prefix(cwd)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| resolved.to_string_lossy().replace('\\', "/"))
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    let probe = &bytes[..bytes.len().min(8192)];
+    probe.contains(&0)
+}
+
+pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let path = match path_arg(ctx, input, "file_path") {
+        Ok(p) => p,
+        Err(outcome) => return outcome,
+    };
+    if blocked_secret_file(&path) {
+        return ToolOutcome::err(format!(
+            "Reading secret env file '{}' is blocked. Use a template file (.env.example/.sample/.template) or ask the user to provide needed values.",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
+    if !path.exists() {
+        return ToolOutcome::err(format!("File not found: {}", path.display()));
+    }
+    if path.is_dir() {
+        return ToolOutcome::err(format!(
+            "'{}' is a directory. Use Glob, Grep, or Bash ls to inspect directories.",
+            path.display()
+        ));
+    }
+    let metadata = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) => return ToolOutcome::err(format!("Cannot stat {}: {err}", path.display())),
+    };
+    if metadata.len() > 32 * 1024 * 1024 {
+        return ToolOutcome::err(format!(
+            "File is too large to read ({} bytes). Use offset/limit with a smaller file or search it with Grep.",
+            metadata.len()
+        ));
+    }
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+    };
+    if looks_binary(&bytes) {
+        ctx.state.read_files.lock().unwrap().insert(path.clone());
+        return ToolOutcome::ok(format!(
+            "[binary file: {} ({} bytes); not shown as text]",
+            rel_display(&ctx.cwd, &path),
+            bytes.len()
+        ));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        ctx.state.read_files.lock().unwrap().insert(path.clone());
+        return ToolOutcome::ok(format!("{} (empty file)", rel_display(&ctx.cwd, &path)));
+    }
+    let offset = input
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(1);
+    let limit = input
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(1, 20_000) as usize)
+        .unwrap_or(2000);
+    if offset > lines.len() {
+        return ToolOutcome::err(format!(
+            "offset {offset} is beyond the end of {} ({} lines).",
+            rel_display(&ctx.cwd, &path),
+            lines.len()
+        ));
+    }
+    let start = offset - 1;
+    let end = (start + limit).min(lines.len());
+    let mut out = String::new();
+    for (i, line) in lines[start..end].iter().enumerate() {
+        out.push_str(&format!("{:>6}\t{}\n", start + i + 1, line));
+    }
+    if end < lines.len() {
+        out.push_str(&format!(
+            "\n[... {} more lines; call Read with offset={} to continue ...]\n",
+            lines.len() - end,
+            end + 1
+        ));
+    }
+    ctx.state.read_files.lock().unwrap().insert(path.clone());
+    ToolOutcome::ok(truncate_text(out.trim_end(), 60_000))
+}
+
+pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let path = match path_arg(ctx, input, "file_path") {
+        Ok(p) => p,
+        Err(outcome) => return outcome,
+    };
+    let Some(content) = input.get("content").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("Write requires 'content' as a string.");
+    };
+    if path.is_dir() {
+        return ToolOutcome::err(format!("'{}' is a directory, not a file.", path.display()));
+    }
+    if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
+        return ToolOutcome::err(format!(
+            "File '{}' already exists and has not been read in this session. Read it first, then Write.",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            return ToolOutcome::err(format!("Cannot create directory {}: {err}", parent.display()));
+        }
+    }
+    if let Err(err) = checkpoint_file(ctx, &path) {
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+    }
+    if let Err(err) = fs::write(&path, content) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    }
+    ctx.state.read_files.lock().unwrap().insert(path.clone());
+    ctx.state.mark_edited(&path);
+    ToolOutcome::ok(format!(
+        "Wrote {} bytes to {}.",
+        content.len(),
+        rel_display(&ctx.cwd, &path)
+    ))
+}
+
+fn suspicious_truncation(old: &str, new: &str) -> bool {
+    let old_lines = old.lines().count();
+    if old_lines < 30 {
+        return false;
+    }
+    let new_lines = new.lines().count();
+    if (new_lines as f64) >= (old_lines as f64) * 0.6 {
+        return false;
+    }
+    fn balance(text: &str) -> i64 {
+        let mut score = 0i64;
+        for ch in text.chars() {
+            match ch {
+                '{' | '(' | '[' => score += 1,
+                '}' | ')' | ']' => score -= 1,
+                _ => {}
+            }
+        }
+        score
+    }
+    balance(old) == 0 && balance(new) != 0
+}
+
+pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let path = match path_arg(ctx, input, "file_path") {
+        Ok(p) => p,
+        Err(outcome) => return outcome,
+    };
+    let old_string = match required_str(input, "old_string") {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => return ToolOutcome::err("Edit requires a non-empty 'old_string'."),
+        Err(outcome) => return outcome,
+    };
+    let new_string = match input.get("new_string").and_then(|v| v.as_str()) {
+        Some(s) => s,
+        None => return ToolOutcome::err("Edit requires 'new_string' as a string."),
+    };
+    if !path.is_file() {
+        return ToolOutcome::err(format!("File not found: {}", path.display()));
+    }
+    if !ctx.state.read_files.lock().unwrap().contains(&path) {
+        return ToolOutcome::err(format!(
+            "File '{}' has not been read in this session. Read it before editing.",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
+    let old_content = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
+    };
+    let count = old_content.matches(old_string).count();
+    if count == 0 {
+        return ToolOutcome::err(format!(
+            "old_string was not found in {}. Read the file again and copy the exact text (including whitespace).",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
+    let replace_all = input.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    if count > 1 && !replace_all {
+        return ToolOutcome::err(format!(
+            "old_string matched {count} times in {}. Include more surrounding context to make it unique, or set replace_all=true.",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
+    let new_content = if replace_all {
+        old_content.replace(old_string, new_string)
+    } else {
+        old_content.replacen(old_string, new_string, 1)
+    };
+    if suspicious_truncation(&old_content, &new_content) {
+        return ToolOutcome::err(format!(
+            "Refused Edit: the result is under 60% of the existing {} lines and has unbalanced brackets, which suggests a truncated write. Provide complete content.",
+            old_content.lines().count()
+        ));
+    }
+    if let Err(err) = checkpoint_file(ctx, &path) {
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+    }
+    if let Err(err) = fs::write(&path, &new_content) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    }
+    ctx.state.mark_edited(&path);
+    let diff = TextDiff::from_lines(&old_content, &new_content);
+    let unified = diff.unified_diff().header("before", "after").to_string();
+    let summary = if replace_all {
+        format!("Replaced all {count} occurrences in {}.", rel_display(&ctx.cwd, &path))
+    } else {
+        format!("Updated {}.", rel_display(&ctx.cwd, &path))
+    };
+    ToolOutcome::ok(format!("{summary}\n{}", truncate_text(unified.trim_end(), 6000)))
+}
+
+fn make_glob(pattern: &str) -> Result<GlobMatcher, ToolOutcome> {
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()
+        .map(|g| g.compile_matcher())
+        .map_err(|err| ToolOutcome::err(format!("Invalid glob pattern '{pattern}': {err}")))
+}
+
+fn glob_matches(matcher: &GlobMatcher, pattern: &str, rel: &str, file_name: &str) -> bool {
+    if pattern.contains('/') {
+        if matcher.is_match(rel) {
+            return true;
+        }
+        if let Some(stripped) = pattern.strip_prefix("**/") {
+            let inner = make_glob(stripped).ok();
+            return inner.map(|m| m.is_match(rel)).unwrap_or(false);
+        }
+        false
+    } else {
+        matcher.is_match(file_name) || matcher.is_match(rel)
+    }
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+}
+
+pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let pattern = match required_str(input, "pattern") {
+        Ok(p) if !p.trim().is_empty() => p.trim(),
+        Ok(_) => return ToolOutcome::err("Glob requires a non-empty 'pattern'."),
+        Err(outcome) => return outcome,
+    };
+    let base = match input.get("path").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => resolve_user_path(raw, &ctx.cwd),
+        _ => ctx.cwd.clone(),
+    };
+    if !base.exists() {
+        return ToolOutcome::err(format!("Search path not found: {}", base.display()));
+    }
+    let matcher = match make_glob(pattern) {
+        Ok(m) => m,
+        Err(outcome) => return outcome,
+    };
+    let mut results: Vec<String> = Vec::new();
+    if base.is_file() {
+        let name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let rel = rel_display(&base.parent().unwrap_or(&ctx.cwd), &base);
+        if glob_matches(&matcher, pattern, &rel, name) {
+            results.push(rel_display(&ctx.cwd, &base));
+        }
+    } else {
+        let walker = WalkBuilder::new(&base)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .parents(false)
+            .max_depth(Some(40))
+            .filter_entry(|entry| {
+                let name = entry.file_name().to_string_lossy();
+                !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
+            })
+            .build();
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(&base)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if glob_matches(&matcher, pattern, &rel, name) {
+                results.push(rel_display(&ctx.cwd, path));
+            }
+            if results.len() >= 500 {
+                break;
+            }
+        }
+    }
+    if results.is_empty() {
+        return ToolOutcome::ok(format!("No files matched '{pattern}'."));
+    }
+    results.sort();
+    let mut out = results.join("\n");
+    if results.len() >= 500 {
+        out.push_str("\n[... limited to 500 results ...]");
+    }
+    ToolOutcome::ok(out)
+}
+
+fn extensions_for_type(type_name: &str) -> Option<&'static [&'static str]> {
+    match type_name.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Some(&["rs"]),
+        "js" | "javascript" => Some(&["js", "jsx", "mjs", "cjs"]),
+        "ts" | "typescript" => Some(&["ts", "tsx", "mts", "cts"]),
+        "py" | "python" => Some(&["py", "pyi"]),
+        "go" => Some(&["go"]),
+        "java" => Some(&["java"]),
+        "c" => Some(&["c", "h"]),
+        "cpp" | "c++" => Some(&["cpp", "cc", "cxx", "hpp", "hh", "hxx", "h"]),
+        "json" => Some(&["json", "jsonc"]),
+        "md" | "markdown" => Some(&["md", "mdx", "markdown"]),
+        "yaml" | "yml" => Some(&["yaml", "yml"]),
+        "toml" => Some(&["toml"]),
+        "html" => Some(&["html", "htm"]),
+        "css" => Some(&["css", "scss", "sass", "less"]),
+        "sh" | "bash" => Some(&["sh", "bash", "zsh"]),
+        "sql" => Some(&["sql"]),
+        "php" => Some(&["php"]),
+        "ruby" | "rb" => Some(&["rb"]),
+        "swift" => Some(&["swift"]),
+        "kotlin" | "kt" => Some(&["kt", "kts"]),
+        _ => None,
+    }
+}
+
+pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let pattern = match required_str(input, "pattern") {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => return ToolOutcome::err("Grep requires a non-empty 'pattern'."),
+        Err(outcome) => return outcome,
+    };
+    let case_insensitive = input.get("-i").and_then(|v| v.as_bool()).unwrap_or(false);
+    let multiline = input.get("multiline").and_then(|v| v.as_bool()).unwrap_or(false);
+    let show_numbers = input.get("-n").and_then(|v| v.as_bool()).unwrap_or(true);
+    let mode = input
+        .get("output_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("files_with_matches");
+    if !matches!(mode, "files_with_matches" | "content" | "count") {
+        return ToolOutcome::err(format!(
+            "Invalid output_mode '{mode}' (use files_with_matches, content, or count)."
+        ));
+    }
+    let regex = match RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .multi_line(true)
+        .dot_matches_new_line(multiline)
+        .build()
+    {
+        Ok(re) => re,
+        Err(err) => return ToolOutcome::err(format!("Invalid regular expression: {err}")),
+    };
+    let base = match input.get("path").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => resolve_user_path(raw, &ctx.cwd),
+        _ => ctx.cwd.clone(),
+    };
+    if !base.exists() {
+        return ToolOutcome::err(format!("Search path not found: {}", base.display()));
+    }
+    let glob_pattern = input.get("glob").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let glob_matcher = match glob_pattern {
+        Some(pattern) => match make_glob(pattern) {
+            Ok(m) => Some((pattern.to_string(), m)),
+            Err(outcome) => return outcome,
+        },
+        None => None,
+    };
+    let type_extensions: Option<&[&str]> = match input.get("type").and_then(|v| v.as_str()) {
+        Some(t) if !t.trim().is_empty() => match extensions_for_type(t) {
+            Some(exts) => Some(exts),
+            None => return ToolOutcome::err(format!("Unknown file type '{t}'.")),
+        },
+        _ => None,
+    };
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    if base.is_file() {
+        files.push(base.clone());
+    } else {
+        let walker = WalkBuilder::new(&base)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .parents(false)
+            .max_depth(Some(40))
+            .filter_entry(|entry| {
+                let name = entry.file_name().to_string_lossy();
+                !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
+            })
+            .build();
+        for entry in walker.filter_map(|e| e.ok()) {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                files.push(entry.path().to_path_buf());
+            }
+        }
+    }
+    files.sort();
+
+    let mut entries: Vec<String> = Vec::new();
+    let mut total_count: usize = 0;
+    let mut matched_files: usize = 0;
+    'files: for path in files {
+        if entries.len() >= 10_000 {
+            break;
+        }
+        let display = rel_display(&ctx.cwd, &path);
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let rel_to_base = path
+            .strip_prefix(&base)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| file_name.to_string());
+        if let Some((pattern, matcher)) = &glob_matcher {
+            if !glob_matches(matcher, pattern, &rel_to_base, file_name) {
+                continue;
+            }
+        }
+        if let Some(exts) = type_extensions {
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                continue;
+            }
+        }
+        let Ok(metadata) = fs::metadata(&path) else { continue };
+        if metadata.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        if looks_binary(&bytes) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        match mode {
+            "files_with_matches" => {
+                if regex.is_match(&text) {
+                    entries.push(display);
+                    matched_files += 1;
+                }
+            }
+            "count" => {
+                let count = if multiline {
+                    regex.find_iter(&text).count()
+                } else {
+                    text.lines().filter(|line| regex.is_match(line)).count()
+                };
+                if count > 0 {
+                    total_count += count;
+                    matched_files += 1;
+                    entries.push(format!("{display}:{count}"));
+                }
+            }
+            "content" => {
+                if multiline {
+                    for m in regex.find_iter(&text) {
+                        let line_no = text[..m.start()].bytes().filter(|b| *b == b'\n').count() + 1;
+                        let matched = m.as_str().replace('\n', "\\n");
+                        let line = if show_numbers {
+                            format!("{display}:{line_no}: {matched}")
+                        } else {
+                            format!("{display}: {matched}")
+                        };
+                        entries.push(line);
+                        if entries.len() >= 10_000 {
+                            break 'files;
+                        }
+                    }
+                } else {
+                    for (i, line) in text.lines().enumerate() {
+                        if regex.is_match(line) {
+                            let line = if show_numbers {
+                                format!("{display}:{}: {line}", i + 1)
+                            } else {
+                                format!("{display}: {line}")
+                            };
+                            entries.push(line);
+                            if entries.len() >= 10_000 {
+                                break 'files;
+                            }
+                        }
+                    }
+                }
+                if entries.iter().any(|e| e.starts_with(&format!("{display}:"))) {
+                    matched_files += 1;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let head_limit = input
+        .get("head_limit")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(200);
+    let total_entries = entries.len();
+    if total_entries == 0 {
+        return ToolOutcome::ok("No matches found.".to_string());
+    }
+    if offset >= total_entries {
+        return ToolOutcome::ok(format!(
+            "No entries at this offset ({} matching entries exist in total).",
+            total_entries
+        ));
+    }
+    let end = (offset + head_limit).min(total_entries);
+    let mut out = entries[offset..end].join("\n");
+    if mode == "count" {
+        out.push_str(&format!("\n\nTotal matches: {total_count} across {matched_files} files"));
+    }
+    if end < total_entries {
+        out.push_str(&format!(
+            "\n[... {} more entries; use offset={} or a narrower search ...]",
+            total_entries - end,
+            end
+        ));
+    }
+    ToolOutcome::ok(truncate_text(&out, 40_000))
+}
+
+fn source_lines(source: &str) -> Vec<String> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+    if let Some(last) = lines.last_mut() {
+        if last.ends_with('\n') {
+            lines.push(String::new());
+        }
+    }
+    lines
+}
+
+pub fn notebook_edit(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let path = match path_arg(ctx, input, "notebook_path") {
+        Ok(p) => p,
+        Err(outcome) => return outcome,
+    };
+    if !path.is_file() {
+        return ToolOutcome::err(format!("Notebook not found: {}", path.display()));
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => return ToolOutcome::err(format!("Cannot read notebook: {err}")),
+    };
+    let mut notebook: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => return ToolOutcome::err(format!("Invalid notebook JSON: {err}")),
+    };
+    let Some(cells_value) = notebook.get_mut("cells") else {
+        return ToolOutcome::err("Notebook has no 'cells' array.");
+    };
+    let Some(cells) = cells_value.as_array_mut() else {
+        return ToolOutcome::err("Notebook 'cells' is not an array.");
+    };
+    let edit_mode = input
+        .get("edit_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("replace");
+    let cell_id = input.get("cell_id").and_then(|v| v.as_str());
+    let cell_number = input.get("cell_number").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let found_index = if let Some(id) = cell_id {
+        cells
+            .iter()
+            .position(|cell| cell.get("id").and_then(|v| v.as_str()) == Some(id))
+    } else if let Some(n) = cell_number {
+        if n < cells.len() {
+            Some(n)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let new_source = input.get("new_source").and_then(|v| v.as_str());
+    let requested_type = input.get("cell_type").and_then(|v| v.as_str()).unwrap_or("code");
+    match edit_mode {
+        "delete" => {
+            let Some(index) = found_index else {
+                return ToolOutcome::err("Cell not found for delete. Provide a valid cell_id or cell_number.");
+            };
+            cells.remove(index);
+            ToolOutcome::ok(format!("Deleted cell {index} from {}.", rel_display(&ctx.cwd, &path)))
+        }
+        "insert" => {
+            let Some(source) = new_source else {
+                return ToolOutcome::err("NotebookEdit insert requires 'new_source'.");
+            };
+            let mut cell = json!({
+                "cell_type": requested_type,
+                "id": format!("meccha-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                "metadata": {},
+                "source": source_lines(source),
+            });
+            if requested_type == "code" {
+                cell["execution_count"] = Value::Null;
+                cell["outputs"] = json!([]);
+            }
+            let insert_at = if cell_id.is_some() || cell_number.is_some() {
+                match found_index {
+                    Some(index) => (index + 1).min(cells.len()),
+                    None => cell_number.unwrap_or(cells.len()).min(cells.len()),
+                }
+            } else {
+                cells.len()
+            };
+            cells.insert(insert_at, cell);
+            let _ = fs::write(&path, serde_json::to_string_pretty(&notebook).unwrap_or_default() + "\n");
+            let _ = checkpoint_file(ctx, &path);
+            ctx.state.mark_edited(&path);
+            ToolOutcome::ok(format!(
+                "Inserted {} cell at index {insert_at} in {}.",
+                requested_type,
+                rel_display(&ctx.cwd, &path)
+            ))
+        }
+        "replace" => {
+            let Some(index) = found_index else {
+                return ToolOutcome::err(
+                    "Cell not found for replace. Provide a valid cell_id or cell_number.",
+                );
+            };
+            let Some(source) = new_source else {
+                return ToolOutcome::err("NotebookEdit replace requires 'new_source'.");
+            };
+            if let Some(cell) = cells.get_mut(index) {
+                if let Some(object) = cell.as_object_mut() {
+                    if input.get("cell_type").is_some() {
+                        object.insert("cell_type".to_string(), json!(requested_type));
+                    }
+                    object.insert("source".to_string(), json!(source_lines(source)));
+                    if object.get("cell_type").and_then(|v| v.as_str()) == Some("code") {
+                        object.entry("outputs".to_string()).or_insert_with(|| json!([]));
+                        object
+                            .entry("execution_count".to_string())
+                            .or_insert(Value::Null);
+                    } else {
+                        object.remove("outputs");
+                        object.remove("execution_count");
+                    }
+                }
+            }
+            let output = serde_json::to_string_pretty(&notebook).unwrap_or_default() + "\n";
+            if let Err(err) = checkpoint_file(ctx, &path) {
+                return ToolOutcome::err(format!("Cannot checkpoint notebook: {err}"));
+            }
+            if let Err(err) = fs::write(&path, output) {
+                return ToolOutcome::err(format!("Cannot write notebook: {err}"));
+            }
+            ctx.state.mark_edited(&path);
+            ToolOutcome::ok(format!(
+                "Replaced cell {index} in {}.",
+                rel_display(&ctx.cwd, &path)
+            ))
+        }
+        other => ToolOutcome::err(format!(
+            "Invalid edit_mode '{other}' (use replace, insert, or delete)."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::tests::test_context;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn glob_and_grep_find_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+        std::fs::write(dir.path().join("README.md"), "Hello docs\n").unwrap();
+        let ctx = test_context(dir.path());
+        let glob = crate::tools::execute_tool(&ctx, "Glob", &json!({"pattern": "**/*.rs"})).await;
+        assert!(!glob.is_error);
+        assert!(glob.output.contains("src/main.rs"), "{}", glob.output);
+
+        let grep = crate::tools::execute_tool(
+            &ctx,
+            "Grep",
+            &json!({"pattern": "hello", "output_mode": "content"}),
+        )
+        .await;
+        assert!(grep.output.contains("src/main.rs:2"), "{}", grep.output);
+        let files = crate::tools::execute_tool(&ctx, "Grep", &json!({"pattern": "HELLO", "-i": true})).await;
+        assert!(files.output.contains("README.md"), "{}", files.output);
+        let count = crate::tools::execute_tool(
+            &ctx,
+            "Grep",
+            &json!({"pattern": "hello", "output_mode": "count", "path": "src"}),
+        )
+        .await;
+        assert!(count.output.contains("src/main.rs:1"), "{}", count.output);
+    }
+
+    #[tokio::test]
+    async fn edit_requires_read_and_unique_match() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x x\n").unwrap();
+        let ctx = test_context(dir.path());
+        let denied = crate::tools::execute_tool(
+            &ctx,
+            "Edit",
+            &json!({"file_path": "a.txt", "old_string": "x", "new_string": "y"}),
+        )
+        .await;
+        assert!(denied.is_error);
+        assert!(denied.output.contains("has not been read"));
+        crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "a.txt"})).await;
+        let ambiguous = crate::tools::execute_tool(
+            &ctx,
+            "Edit",
+            &json!({"file_path": "a.txt", "old_string": "x", "new_string": "y"}),
+        )
+        .await;
+        assert!(ambiguous.is_error);
+        assert!(ambiguous.output.contains("matched 2 times"));
+        let replaced = crate::tools::execute_tool(
+            &ctx,
+            "Edit",
+            &json!({"file_path": "a.txt", "old_string": "x", "new_string": "y", "replace_all": true}),
+        )
+        .await;
+        assert!(!replaced.is_error, "{}", replaced.output);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "y y\n");
+    }
+
+    #[test]
+    fn notebook_cell_replace_and_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb = json!({"cells": [{"cell_type": "code", "id": "c1", "metadata": {}, "source": ["x = 1\n"], "outputs": [], "execution_count": null}], "metadata": {}, "nbformat": 4, "nbformat_minor": 5});
+        std::fs::write(dir.path().join("a.ipynb"), serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+        let ctx = test_context(dir.path());
+        let out = notebook_edit(&ctx, &json!({"notebook_path": "a.ipynb", "cell_id": "c1", "new_source": "x = 2", "edit_mode": "replace"}));
+        assert!(!out.is_error, "{}", out.output);
+        let out = notebook_edit(&ctx, &json!({"notebook_path": "a.ipynb", "cell_id": "c1", "new_source": "print(x)", "edit_mode": "insert"}));
+        assert!(!out.is_error, "{}", out.output);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("a.ipynb")).unwrap()).unwrap();
+        assert_eq!(saved["cells"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["cells"][0]["source"][0], "x = 2");
+    }
+}

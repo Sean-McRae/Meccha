@@ -1,0 +1,493 @@
+//! Provider resolution and persistent configuration.
+//!
+//! Resolution order: built-in defaults → `~/.config/meccha/config.json` → standard
+//! provider environment variables → explicit command-line flags.
+
+use anyhow::{anyhow, Context as _, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::env;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+pub const APP_NAME: &str = "meccha";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Anthropic,
+    Openai,
+}
+
+impl Default for Protocol {
+    fn default() -> Self {
+        Protocol::Anthropic
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Protocol::Anthropic => f.write_str("anthropic"),
+            Protocol::Openai => f.write_str("openai"),
+        }
+    }
+}
+
+impl FromStr for Protocol {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "anthropic" => Ok(Protocol::Anthropic),
+            "openai" | "openai-compatible" | "compatible" | "oai" => Ok(Protocol::Openai),
+            other => Err(anyhow!(
+                "unknown protocol '{other}' (expected anthropic or openai)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionMode {
+    Default,
+    AcceptEdits,
+    Plan,
+    BypassPermissions,
+    DontAsk,
+}
+
+impl Default for PermissionMode {
+    fn default() -> Self {
+        PermissionMode::Default
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PermissionMode::Default => f.write_str("default"),
+            PermissionMode::AcceptEdits => f.write_str("acceptEdits"),
+            PermissionMode::Plan => f.write_str("plan"),
+            PermissionMode::BypassPermissions => f.write_str("bypassPermissions"),
+            PermissionMode::DontAsk => f.write_str("dontAsk"),
+        }
+    }
+}
+
+impl FromStr for PermissionMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let normalized: String = value
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "default" | "normal" => Ok(PermissionMode::Default),
+            "acceptedits" | "accept" | "autoedit" => Ok(PermissionMode::AcceptEdits),
+            "plan" | "planning" => Ok(PermissionMode::Plan),
+            "bypasspermissions" | "bypass" | "yolo" | "dangerous" => {
+                Ok(PermissionMode::BypassPermissions)
+            }
+            "dontask" | "noask" => Ok(PermissionMode::DontAsk),
+            other => Err(anyhow!(
+                "unknown permission mode '{other}' (expected default, acceptEdits, plan, bypassPermissions, dontAsk)"
+            )),
+        }
+    }
+}
+
+pub fn default_max_tokens() -> u32 {
+    8192
+}
+
+pub fn default_context_window() -> usize {
+    200_000
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    #[serde(default)]
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub base_url: String,
+    /// Literal key. Prefer `api_key_env` in shared config files.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// none | bearer | x-api-key. When unset it is chosen by protocol.
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub small_model: Option<String>,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_context_window")]
+    pub context_window: usize,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            protocol: Protocol::Anthropic,
+            base_url: "https://api.anthropic.com".to_string(),
+            api_key: None,
+            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+            auth: None,
+            model: "default".to_string(),
+            small_model: None,
+            max_tokens: default_max_tokens(),
+            context_window: default_context_window(),
+            headers: HashMap::new(),
+        }
+    }
+}
+
+impl ProviderConfig {
+    pub fn resolved_api_key(&self) -> Option<String> {
+        if let Some(env_name) = &self.api_key_env {
+            if let Ok(value) = env::var(env_name) {
+                if !value.trim().is_empty() {
+                    return Some(value.trim().to_string());
+                }
+            }
+        }
+        self.api_key
+            .as_ref()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn endpoint(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        match self.protocol {
+            Protocol::Anthropic => {
+                if base.ends_with("/v1/messages") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                }
+            }
+            Protocol::Openai => {
+                if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/chat/completions")
+                } else {
+                    format!("{base}/v1/chat/completions")
+                }
+            }
+        }
+    }
+
+    pub fn models_endpoint(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        match self.protocol {
+            Protocol::Anthropic => {
+                let root = base
+                    .trim_end_matches("/v1/messages")
+                    .trim_end_matches("/v1")
+                    .to_string();
+                if root.is_empty() {
+                    format!("{base}/v1/models")
+                } else {
+                    format!("{root}/v1/models")
+                }
+            }
+            Protocol::Openai => {
+                if base.ends_with("/chat/completions") {
+                    format!("{}/models", base.trim_end_matches("/chat/completions"))
+                } else if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                }
+            }
+        }
+    }
+
+    pub fn public_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "protocol": self.protocol.to_string(),
+            "base_url": self.base_url,
+            "model": self.model,
+            "small_model": self.small_model,
+            "max_tokens": self.max_tokens,
+            "context_window": self.context_window,
+            "auth": if self.resolved_api_key().is_some() { "configured" } else { "keyless" },
+            "endpoint": self.endpoint(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppConfigFile {
+    #[serde(default)]
+    pub provider: Option<ProviderConfig>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
+    #[serde(default)]
+    pub max_turns: Option<usize>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProviderOverrides {
+    pub protocol: Option<Protocol>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub small_model: Option<String>,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedProvider {
+    pub config: ProviderConfig,
+    pub source: String,
+}
+
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(custom) = env::var("MECCHA_CONFIG_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| home_dir().join(".config"))
+        .join(APP_NAME)
+}
+
+pub fn config_file() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+pub fn load_app_config() -> Result<AppConfigFile> {
+    let path = config_file();
+    if !path.exists() {
+        return Ok(AppConfigFile::default());
+    }
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading config {}", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("parsing config {} (expected JSON)", path.display()))
+}
+
+pub fn save_app_config(config: &AppConfigFile) -> Result<()> {
+    let path = config_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(config)?;
+    std::fs::write(&path, format!("{text}\n"))
+        .with_context(|| format!("writing config {}", path.display()))?;
+    Ok(())
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+pub fn resolve_provider(overrides: &ProviderOverrides) -> Result<ResolvedProvider> {
+    let app = load_app_config().unwrap_or_default();
+    let mut source = "built-in";
+
+    let mut cfg = if let Some(provider) = app.provider {
+        source = "config";
+        provider
+    } else if non_empty_env("ANTHROPIC_BASE_URL").is_none()
+        && non_empty_env("OPENAI_BASE_URL").is_none()
+    {
+        ProviderConfig::default()
+    } else {
+        source = "env";
+        // Start from the protocol implied by the environment.
+        if non_empty_env("ANTHROPIC_BASE_URL").is_some() {
+            ProviderConfig {
+                protocol: Protocol::Anthropic,
+                api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+                ..ProviderConfig::default()
+            }
+        } else {
+            ProviderConfig {
+                protocol: Protocol::Openai,
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key_env: Some("OPENAI_API_KEY".to_string()),
+                model: "default".to_string(),
+                ..ProviderConfig::default()
+            }
+        }
+    };
+
+    // Standard provider environment. Anthropic wins when both are exported,
+    // unless MECCHA_PROTOCOL explicitly asks for OpenAI.
+    let forced_protocol = non_empty_env("MECCHA_PROTOCOL").and_then(|v| v.parse().ok());
+    if let Some(protocol) = forced_protocol {
+        cfg.protocol = protocol;
+        source = "env";
+    }
+    if cfg.protocol == Protocol::Anthropic && non_empty_env("ANTHROPIC_BASE_URL").is_some() {
+        if let Some(url) = non_empty_env("ANTHROPIC_BASE_URL") {
+            cfg.base_url = url;
+            source = "env";
+        }
+        if let Some(token) = non_empty_env("ANTHROPIC_AUTH_TOKEN") {
+            cfg.api_key = Some(token);
+            cfg.api_key_env = None;
+            cfg.auth = Some("bearer".to_string());
+        } else if let Some(token) = non_empty_env("ANTHROPIC_API_KEY") {
+            cfg.api_key = Some(token);
+            cfg.api_key_env = None;
+        }
+        if let Some(model) = non_empty_env("ANTHROPIC_MODEL") {
+            cfg.model = model;
+        }
+        if let Some(small) = non_empty_env("ANTHROPIC_SMALL_FAST_MODEL") {
+            cfg.small_model = Some(small);
+        }
+    } else if cfg.protocol == Protocol::Openai {
+        if let Some(url) = non_empty_env("OPENAI_BASE_URL") {
+            cfg.base_url = url;
+            source = "env";
+        }
+        if let Some(token) = non_empty_env("OPENAI_API_KEY") {
+            cfg.api_key = Some(token);
+            cfg.api_key_env = None;
+        }
+        if let Some(model) = non_empty_env("OPENAI_MODEL") {
+            cfg.model = model;
+        }
+    }
+    if let Some(model) = non_empty_env("MECCHA_MODEL") {
+        cfg.model = model;
+    }
+
+    if let Some(protocol) = overrides.protocol {
+        cfg.protocol = protocol;
+        source = "cli";
+    }
+    if let Some(base_url) = &overrides.base_url {
+        cfg.base_url = base_url.clone();
+        source = "cli";
+        // A URL passed on the CLI belongs to the selected protocol; reset a
+        // stale config-file auth style when switching protocols.
+        if overrides.protocol.is_some() || overrides.api_key.is_some() {
+            cfg.auth = None;
+        }
+    }
+    if let Some(api_key) = &overrides.api_key {
+        cfg.api_key = Some(api_key.clone());
+        cfg.api_key_env = None;
+        cfg.auth = None;
+        source = "cli";
+    }
+    if let Some(model) = &overrides.model {
+        cfg.model = model.clone();
+        source = "cli";
+    }
+    if let Some(small) = &overrides.small_model {
+        cfg.small_model = Some(small.clone());
+    }
+    if let Some(max_tokens) = overrides.max_tokens {
+        cfg.max_tokens = max_tokens.max(1);
+    }
+    if cfg.base_url.trim().is_empty() {
+        return Err(anyhow!("provider base URL is empty"));
+    }
+    if cfg.model.trim().is_empty() {
+        return Err(anyhow!("provider model is empty"));
+    }
+    cfg.base_url = cfg.base_url.trim_end_matches('/').to_string();
+    Ok(ResolvedProvider {
+        config: cfg,
+        source: source.to_string(),
+    })
+}
+
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
+    let expanded = if raw == "~" {
+        home_dir()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            cwd.join(p)
+        }
+    };
+    let normalized = normalize_path(&expanded);
+    // If the path exists, canonicalizing removes symlink surprises for policy
+    // checks. Fall back to the lexical path for new files.
+    std::fs::canonicalize(&normalized).unwrap_or(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_mode_aliases() {
+        assert_eq!(
+            "accept-edits".parse::<PermissionMode>().unwrap(),
+            PermissionMode::AcceptEdits
+        );
+        assert_eq!(
+            "bypassPermissions".parse::<PermissionMode>().unwrap(),
+            PermissionMode::BypassPermissions
+        );
+        assert_eq!("dont_ask".parse::<PermissionMode>().unwrap(), PermissionMode::DontAsk);
+    }
+
+    #[test]
+    fn endpoints_are_built_from_base_urls() {
+        let mut c = ProviderConfig {
+            protocol: Protocol::Anthropic,
+            base_url: "http://192.168.68.76:8731".to_string(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(c.endpoint(), "http://192.168.68.76:8731/v1/messages");
+        assert_eq!(c.models_endpoint(), "http://192.168.68.76:8731/v1/models");
+        c.protocol = Protocol::Openai;
+        c.base_url = "http://192.168.68.76:8731/v1".to_string();
+        assert_eq!(c.endpoint(), "http://192.168.68.76:8731/v1/chat/completions");
+        c.base_url = "http://localhost:11434".to_string();
+        assert_eq!(c.endpoint(), "http://localhost:11434/v1/chat/completions");
+    }
+}
