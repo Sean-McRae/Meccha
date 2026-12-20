@@ -50,10 +50,10 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 
 - **One native binary.** No runtime, no daemon, no package manager at run time. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
-- **Real coding tools.** Read, edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 23 built-in tools, plus MCP tools.
-- **Interactive terminal UX.** Rounded welcome banner, rule-bounded composer, grouped slash palette with live hints and Tab completion, `@` file completion, visible cascading thinking, colored diffs, boxed approval/question dialogs, live subagent COT trees, and a `/subagents` inspector. Screenshots are in [Interactive mode](#interactive-mode).
+- **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 24 built-in tools, plus MCP tools.
+- **Interactive terminal UX.** Rounded welcome banner with git branch, rule-bounded composer, selectable themes and custom background colors, grouped slash palette with live hints and Tab completion, `@` file completion, visible cascading thinking, colored diffs, boxed approval/question dialogs, live subagent COT trees, `/doctor`, `/diff`, and a `/subagents` inspector. Screenshots are in [Interactive mode](#interactive-mode).
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
-- **Autonomous when you want it.** Isolated subagents, parallel agent batches, automatic multi-file review, compaction, and self-evolution into reusable skills and durable lessons.
+- **Autonomous when you want it.** Isolated subagents, parallel agent batches, automatic multi-file review, a `/research` workflow with cited sources, compaction, and self-evolution into reusable skills and durable lessons.
 - **Private by construction.** No accounts, no telemetry, no tracking, and no advertising. Config, sessions, and memory stay on your machine.
 - **Scriptable.** Headless text, JSON, and stream-JSON output; stream-JSON input; clear exit codes; `doctor --full` checks; and full session export.
 
@@ -209,9 +209,13 @@ Auth styles:
   },
   "auto_verify": true,
   "permission_mode": null,
-  "max_turns": null
+  "max_turns": null,
+  "theme": null,
+  "background": null
 }
 ```
+
+`theme` stores a preset name (`midnight`, `graphite`, `forest`, `plum`, `ocean`) or `custom`; `background` stores a custom `rrggbb` canvas color. Change both interactively with `/theme`.
 
 ## Command-line reference
 
@@ -318,10 +322,12 @@ meccha version
 
 ## Interactive mode
 
-The REPL opens with a teal rounded banner and a rule-bounded input composer. Type `/` for live command hints, press `Tab` for completion (press `Tab` twice for the full list), press `?` then Enter or run `/help` for the grouped command palette, mention files with `@` (Tab completes paths), and run `!cmd` for direct shell.
+The REPL opens with a teal rounded banner and a rule-bounded input composer. Type `/` for live command hints, press `Tab` for completion (press `Tab` twice for the full list), press `?` then Enter or run `/help` for the grouped command palette, mention files with `@` (Tab completes paths), run `!cmd` for direct shell, and start a line with `#` to remember a durable lesson.
 
-- **Welcome banner** — rounded teal frame with mascot, model, provider endpoint, working directory, permission mode, and session id.
+- **Welcome banner** — rounded teal frame with mascot, model, provider endpoint, working directory and git branch, permission mode, theme, session id, and tips.
 - **Composer** — rule-bounded `❯` prompt; its accent color reflects the active permission mode. Hints are dimmed and clipped to the terminal width.
+- **Themes and custom background** — `/theme` shows presets with color swatches (`default`, `midnight`, `graphite`, `forest`, `plum`, `ocean`); `/theme <name>`, `/theme bg #102a3a`, `/theme off`, and `/background #102a3a` switch appearance and save it in `config.json`. Canvas backgrounds paint every output line and clear the viewport when changed.
+- **Status and diagnostics** — `/status` and `/context` show a colored context-usage bar; `/doctor` checks the provider, model list, context, loaded counts, and warnings; `/diff [path]` renders the working-tree diff with colored added/removed lines.
 - **Slash palette and completion** — grouped `/help` palette, live hints while typing `/…`, styled completion candidates, and “Did you mean …?” suggestions for near-miss commands.
 - **Cascading thinking** — visible as a tree with a bordered rail, nested `◆` branches, and a `Thought for Xs · N lines` footer.
 - **Tool activity** — `⏺` tool rows with `⎿` results, colored diff hunks for edits, bash output, and todo checklists.
@@ -339,10 +345,22 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 </p>
 <p align="center"><sub><code>/help</code> opens the grouped command palette; <code>/</code> gives live hints, <code>Tab</code> completes, and <code>?</code> opens the same palette.</sub></p>
 
+<p align="center">
+  <img src="docs/screenshots/theme-palette.png" alt="Meccha theme palette with background swatches" width="92%" />
+</p>
+<p align="center"><sub><code>/theme</code> lists presets with background swatches; <code>/theme midnight</code> or <code>/theme bg #102a3a</code> applies a canvas and saves it.</sub></p>
+
 | | |
 | --- | --- |
-| ![Colored edit diff with cascading thinking](docs/screenshots/edit-diff.png) | ![Permission approval dialog](docs/screenshots/permission-dialog.png) |
-| Edit diff, inline code styling, and cascading thinking | Boxed permission approval with numbered choices |
+| ![Midnight theme canvas](docs/screenshots/theme-midnight.png) | ![Custom background color](docs/screenshots/theme-custom.png) |
+| Midnight theme with full-width canvas background | Custom background color saved across sessions |
+| ![Inline doctor](docs/screenshots/doctor.png) | ![Colored git diff](docs/screenshots/git-diff.png) |
+| `/doctor` checks provider, models, context bar, and loaded counts | `/diff` renders the working-tree diff with colored lines |
+| --- | --- |
+| ![Colored edit diff with cascading thinking](docs/screenshots/edit-diff.png) | ![Permission approval dialog with wrapped long command](docs/screenshots/permission-dialog.png) |
+| Edit diff, inline code styling, and cascading thinking | Boxed approval with the full command wrapped inside the border |
+| ![WebSearch results](docs/screenshots/websearch-result.png) | ![WebFetch summary](docs/screenshots/webfetch-result.png) |
+| Clean numbered WebSearch results with title, URL, and snippet | Compact WebFetch header, page title, and readable excerpt |
 | ![Parallel subagents live](docs/screenshots/subagents-live.png) | ![Subagent inspector](docs/screenshots/subagent-inspector.png) |
 | Parallel Explore subagents with live tagged COT rails | `/subagents` inspector: thinking, activity, and final report |
 | ![Question dialog](docs/screenshots/question-dialog.png) | ![Completed subagent tree](docs/screenshots/subagent-complete.png) |
@@ -351,6 +369,7 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 - `Ctrl+C` interrupts the current model turn and returns to the prompt; the session is kept.
 - `Ctrl+D` exits. `SessionEnd` hooks run on exit.
 - `!<command>` runs a shell command directly and prints its output.
+- `# <lesson>` saves a durable lesson to `.meccha/lessons.jsonl`, applies it to the current system prompt, and reloads it in future sessions.
 - Unknown `/name` first checks custom commands in `.meccha/commands/`, then skills in `.meccha/skills/`.
 - Thinking is visible by default; subagent traces are captured per session and stay available through `/subagents` after completion.
 
@@ -359,15 +378,20 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 | Command | Purpose |
 | --- | --- |
 | `/help` | Show the grouped command palette (same as `?` + Enter) |
-| `/status` | Session id, model, provider, permission mode, context estimate, token usage, working directory, auto-review state |
+| `/status` | Session id, model, provider, permission mode, context bar, token usage, working directory, theme, auto-review state |
+| `/theme [NAME\|bg #HEX\|off]` | List appearance presets or switch theme / custom background (aliases `/background`, `/appearance`) |
 | `/model [ID]` | List models from the provider, or switch model |
 | `/provider` | Show resolved provider settings (secrets hidden) |
 | `/permissions [MODE]` | Show or change permission mode |
 | `/plan [TASK]` | Enter plan mode, or ask for a plan with plan mode on |
+| `/doctor` | Check provider endpoint, model list reachability, context bar, loaded counts, and warnings |
 | `/review [FOCUS]` | Review uncommitted changes with an isolated reviewer |
+| `/diff [PATH]` | Show the working-tree diff vs HEAD with colored added/removed lines |
+| `/ux [FOCUS]` | Audit interface UX with an isolated `ux-reviewer` subagent |
+| `/research <QUESTION>` | Investigate a question with web search and fetch, then report with citations |
 | `/init` | Create/update `MECCHA.md` from the repository |
 | `/compact` | Summarize history into a handoff summary and persist a snapshot |
-| `/context` | Context usage and loaded counts |
+| `/context` | Context usage bar, system prompt estimate, and loaded counts |
 | `/cost` | Session token usage; reports `$0.00` unless provider pricing is configured (Meccha does not invent cost estimates) |
 | `/memory` | List loaded memory files |
 | `/skills` | List skills |
@@ -390,20 +414,21 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 
 ## Built-in tools
 
-Meccha exposes 23 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`.
+Meccha exposes 24 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`.
 
 | Tool | Behavior |
 | --- | --- |
 | `Read` | Read text files with line numbers; supports `offset`/`limit`; refuses binary files and secret `.env` files |
 | `Write` | Create/overwrite files; stores a checkpoint; parent directories are created |
 | `Edit` | Exact string replacement with uniqueness checks and a diff; requires a prior `Read` of that file |
+| `MultiEdit` | Apply ordered exact edits to one file in one call; atomic on failure, one checkpoint, unified diff |
 | `NotebookEdit` | Edit Jupyter notebook cells (replace/insert/delete) |
 | `Glob` | Find files by glob pattern, respecting ignore files |
 | `Grep` | Search file contents with regex, glob, path, and context options |
 | `Bash` | Run shell commands with timeout (default 120s, max 600s), output truncation with saved overflow, and `run_in_background` |
 | `BashOutput` | Read status and output tail of a background Bash task |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text |
-| `WebSearch` | Search the web via DuckDuckGo HTML/lite results parsing |
+| `WebSearch` | Search the web via DuckDuckGo HTML/lite, with Bing RSS and arXiv fallbacks for resilient results |
 | `Agent` | Run an isolated subagent and receive only its final report |
 | `Skill` | Load a skill's full instructions by name |
 | `TodoWrite` | Replace the session todo list |
@@ -415,7 +440,7 @@ Meccha exposes 23 built-in tools. MCP tools are exposed alongside them as `mcp__
 Safety behavior:
 
 - `.env` files and binary files are refused by `Read`.
-- `Edit` requires the file to have been read in the session.
+- `Edit` and `MultiEdit` require the file to have been read in the session. `MultiEdit` writes nothing if any edit fails.
 - Large tool outputs are saved under the session `.files/` directory instead of flooding context.
 - `Bash` sets `MECCHA=1` and `MECCHA_SESSION_ID` for child processes.
 - Catastrophic shell patterns (recursive deletes of root/home, raw block-device writes, fork bombs, piping downloads into a shell) are blocked even under `bypassPermissions`.
@@ -429,24 +454,28 @@ Modes:
 | --- | --- | --- | --- |
 | `default` | Auto-allow | Ask | Ask |
 | `acceptEdits` | Auto-allow | Auto-allow inside workspace (`--cwd`, `--add-dir`, `permissions.additionalDirectories`); ask outside | Ask |
-| `plan` | Auto-allow | Deny | Deny; read-only Bash and read-only subagents (`Explore`, `Plan`, `file-picker`, `code-reviewer`) are allowed |
+| `plan` | Auto-allow | Deny | Deny; read-only Bash and read-only subagents (`Explore`, `Plan`, `file-picker`, `code-reviewer`, `ux-reviewer`, `researcher`) are allowed |
 | `bypassPermissions` | Allow | Allow | Allow (except deny rules, hook denials, catastrophic commands) |
 | `dontAsk` | Auto-allow | Deny | Deny |
 
 Interactive approval prompt (boxed; type `1`/`y`, `2`/`a`, or `3`/`n`):
 
 ```text
-╭─ Permission required ──────────────────────────────────────────╮
-│   Write(/path/to/file)                                         │
-│   Write requires approval                                      │
-│                                                                │
-│   Do you want to proceed?                                      │
-│   ❯ 1. Yes                                                     │
-│     2. Yes, and don't ask again this session                   │
-│     3. No                                                      │
-╰────────────────────────────────────────────────────────────────╯
+╭─ Permission required ─────────────────────────────────────────╮
+│   tool Bash                                                   │
+│     $ curl -sL "https://example.com/very/long/query?..."      │
+│       ?search_query=all:%22context+rot%22&max_results=1       │
+│   Bash requires approval                                      │
+│                                                               │
+│   Do you want to proceed?                                     │
+│   ❯ 1. Yes                                                    │
+│     2. Yes, and don't ask again this session                  │
+│     3. No (default)                                           │
+╰───────────────────────────────────────────────────────────────╯
   Choose [1-3, y/a/n] (default: 3) ›
 ```
+
+Long commands and URLs wrap inside the dialog instead of truncating or crossing the border, so the full command is visible before approval. The inline tool row still shows a compact label.
 
 Choosing `a` or `2` remembers that exact tool/target for the session. In headless mode, an approval request is denied with a message explaining which flags or rules would allow it. `ExitPlanMode` is an approval prompt in `plan` mode; approving it returns to `default` mode.
 
@@ -587,6 +616,8 @@ Built-in agents:
 | `Explore` | Read, Glob, Grep, WebFetch, WebSearch | Small | Fast read-only codebase exploration |
 | `Plan` | Read, Glob, Grep, WebFetch, WebSearch | Small | Architecture and implementation planning |
 | `code-reviewer` | Read, Glob, Grep, Bash | Main | Severity-ranked review of diffs/edited files |
+| `researcher` | Read, Glob, Grep, WebFetch, WebSearch | Main | Read-only web research: cited brief, cross-checked claims, open questions |
+| `ux-reviewer` | Read, Glob, Grep, WebFetch, WebSearch | Main | Interface review: hierarchy, contrast, copy, accessibility, interaction polish |
 | `test-runner` | Read, Glob, Grep, Bash | Main | Runs tests/build checks and reports diagnostics |
 | `file-picker` | Read, Glob, Grep | Small | Ranks relevant files for a request |
 

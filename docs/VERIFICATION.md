@@ -208,6 +208,42 @@ Screenshot index: `welcome.png`, `slash-palette.png`, `edit-diff.png`, `permissi
 
 Date: 2026-12-20. Added the `meccha update` subcommand (rebuilds with `cargo build --release` from the local source tree and atomically replaces the installed binary) and documented the `mech` shortcut. Verified `cargo test` 32/32 passed, `cargo build --release` produced `meccha 0.2.0`, `meccha update` run from `/tmp` rebuilt and replaced `/home/wsl/.cargo/bin/meccha`, and both `meccha version` and `mech version` reported `meccha 0.2.0 (linux/x86_64)`.
 
+## UX polish round 2 verification (unreleased on top of v0.2.0)
+
+Date: 2026-12-20. Build: `cargo test` 33/33 passed, `cargo build --release` succeeded, and the installed binary was updated. Theme and canvas colors are truecolor at 112 columns.
+
+Added:
+
+- Themes and custom background: `/theme` preset palette with swatches, `/theme <name>` (`midnight`, `graphite`, `forest`, `plum`, `ocean`, `default`), `/theme bg #rrggbb`, `/theme off`, and `/background` alias. Theme and background persist in `config.json`; canvas backgrounds paint every output line, clear the viewport when changed, and are re-applied after ANSI resets and inside the composer prompt.
+- REPL polish: welcome banner shows git branch and theme; `/status` and `/context` show a colored context bar; new `/doctor`, `/diff [path]`, and `/ux [focus]` commands; `# <lesson>` remembers a durable lesson from the prompt; grouped palette now has 30 built-in commands.
+- Tools and autonomy: new `MultiEdit` built-in tool (ordered edits to one file, atomic on failure, single checkpoint and `/undo`, unified diff) and new built-in `ux-reviewer` read-only subagent (7 built-in agents total). Plan mode allows `ux-reviewer`.
+
+Checks:
+
+- `cargo test`: 33 passed, 0 failed. The new MultiEdit test verifies an atomic failure leaves the file unchanged, a two-edit success reports both changes in the diff, and one `/undo` checkpoint restores the original file.
+- tmux at 112 columns (`TERM=xterm-256color`, `COLORTERM=truecolor`) with a copied config: `/theme` listed presets and swatches; `/theme midnight` applied and saved `midnight · #0b1220`; `/theme bg #102a3a` applied and saved `custom · #102a3a`; a fresh session with the same config restored the custom background and banner theme; `/theme off` restored default; `/status` showed the context bar and theme row; `/doctor` reported the model list reachable (1 model), context bar, loaded counts (1 memory, 0 skills, 0 commands, 7 agents), and session details; `/diff src/config.rs` showed the colored working-tree diff; `# Always verify UI changes with tmux captures` saved to `.meccha/lessons.jsonl`; `/help` showed all 30 commands; project launch showed `directory ~/meccha/meccha · git main`.
+- `meccha agents` listed 7 built-in agents including `ux-reviewer`.
+- Screenshots recaptured/added under `docs/screenshots/`: `welcome.png`, `slash-palette.png`, `theme-palette.png`, `theme-midnight.png`, `theme-custom.png`, `doctor.png`, `git-diff.png`. The screenshot converter was updated to preserve SGR state across lines so full-width canvas backgrounds render correctly.
+- Live `/ux` run: `/ux focus only on src/theme.rs canvas painting and prompt readability` spawned a tagged `ux-reviewer` subagent with live COC rail, tool activity, and code inspection. The review found a real seam: highlighted slash input lost the canvas background after SGR resets in the composer highlighter. The highlighter now re-applies the canvas background through `paint_prompt_canvas`, and a custom-background session typing `/theme` was recaptured to verify the live hint and highlighted command keep the background.
+- Limits: `/ux` was interrupted before finishing its full report, so no final `ux-reviewer` findings were applied beyond the composer-background fix. Canvas background relies on padded full-width lines and erase-to-end-of-line support; 256-color and non-112-column layouts were not screenshot-reviewed.
+
+## UX polish round 3 verification (web/research output and dialogs, unreleased on top of v0.2.0)
+
+Date: 2026-12-20. Build: `cargo test` 39/39 passed, `cargo build --release` succeeded, and the installed binary was updated (`meccha 0.2.0`).
+
+Fixed and added:
+
+- Dialog wrapping: `theme::wrap_plain` now preserves explicit line breaks and splits long unbroken tokens (URLs, paths, shell commands) into width-sized chunks; `theme::truncate_visible` truncates ANSI-styled lines without dropping escapes; `rounded_box` uses it so styled lines never overflow the border. Unit tests cover long-token wrapping, newline preservation, and ANSI truncation.
+- Permission dialog: shows `tool <NAME>`, then the full command/URL (not the 100-char inline label), wrapped with a `$` prompt for Bash, capped at 14 lines with a +N note, followed by the reason and `Yes / Yes, and don't ask again this session / No (default)`. Live 84-column tmux test with `curl -sL "http://export.arxiv.org/api/query?search_query=all:%22context+rot%22&start=0&max_results=1"` kept the entire URL inside a perfectly aligned lavender box (`docs/screenshots/permission-dialog.png`).
+- `AskUserQuestion` option labels now wrap inside the dialog.
+- WebSearch resilience: DuckDuckGo HTML/lite remain primary (8s per-request timeout), with Bing RSS and arXiv Atom fallbacks; research-like queries (including `llm`, `paper`, `benchmark`, `research`, `arxiv`) use arXiv; results are deduplicated and post-filtered by allowed/blocked domains; errors now name the backend. Parser tests cover Bing RSS (including CDATA and escaped markup), arXiv Atom, and domain filters. Live test: DuckDuckGo was unreachable in this environment; `WebSearch("Rust programming language")` still returned 8 live Bing results, rendered as a compact numbered list with amber numbers, bold titles, dim URLs, two-line snippets, and `… +4 more results (use --verbose for more)` (`docs/screenshots/websearch-result.png`).
+- WebFetch output: extracts the page `<title>` and renders a compact header (`Fetched host/path · content-type · chars`), bold title, and 3 readable excerpt lines with a +N note; verbose mode shows the prompt and 12 lines. Live Chroma context-rot fetch verified (`docs/screenshots/webfetch-result.png`).
+- More dedicated tool renderers: `Glob` (count + path list), `Grep` (count + styled path:line matches), and `Skill` (single loaded-status line); `Agent` result now uses the `⎿` rail.
+- New `/research <QUESTION>` slash command (31 built-in commands total) and new read-only built-in `researcher` subagent (8 built-in agents total; allowed in plan mode). `/research` with no arguments printed the usage error; `meccha agents` listed `researcher`; a live headless run delegated to the `researcher` Agent, which used WebSearch and returned a one-sentence answer with a URL.
+- README updated (permission box sample, `/research`, `researcher` agent, WebSearch fallbacks, tool/agent tables) and screenshots refreshed: `permission-dialog.png`, `slash-palette.png`, new `websearch-result.png` and `webfetch-result.png`.
+
+Limits: the live permission capture was at 84 columns and the WebSearch/WebFetch captures at 112 columns (truecolor); 256-color and other widths were not screenshot-reviewed. arXiv fallback was unit-tested with Atom fixtures and exercised live through WebSearch/headless runs, but DDG success path was not observable because DuckDuckGo timed out from this network.
+
 ## Context loading and plugins
 
 - `--cwd target/e2e/context doctor --json`: loaded `.meccha/MECCHA.md`, 1 skill, 1 command, 7 agents (6 built-in + 1 custom).

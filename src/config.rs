@@ -242,6 +242,10 @@ pub struct AppConfigFile {
     pub max_turns: Option<usize>,
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub background: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

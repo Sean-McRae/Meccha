@@ -34,8 +34,9 @@ pub struct RenderOptions {
 }
 
 fn stdout_write(text: &str) {
+    let rendered = theme::paint_canvas(text, true);
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
+    let _ = out.write_all(rendered.as_bytes());
     let _ = out.flush();
 }
 
@@ -859,11 +860,344 @@ impl InteractiveUi {
         }
         match name {
             "TodoWrite" => self.print_todo_result(out),
-            "Edit" | "NotebookEdit" => self.print_edit_result(out),
+            "Edit" | "MultiEdit" | "NotebookEdit" => self.print_edit_result(out),
             "Bash" => self.print_bash_result(out),
             "Agent" => self.print_agent_result(out),
+            "WebSearch" => self.print_web_search_result(out),
+            "WebFetch" => self.print_web_fetch_result(out),
+            "Glob" => self.print_paths_result("paths", out),
+            "Grep" => self.print_grep_result(out),
+            "Skill" => self.print_skill_result(out),
             _ => self.print_generic_result(name, out),
         }
+    }
+
+    fn print_web_search_result(&mut self, out: &str) {
+        let color = self.color();
+        let verbose = self.opts.verbose;
+        let mut query = String::new();
+        let mut results: Vec<(String, String, String)> = Vec::new();
+        for raw in out.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(q) = line.strip_prefix("Search results for: ") {
+                query = q.trim().to_string();
+                continue;
+            }
+            if let Some((_num, rest)) = split_numbered_item(line) {
+                results.push((rest.to_string(), String::new(), String::new()));
+                continue;
+            }
+            if let Some(last) = results.last_mut() {
+                if last.1.is_empty() && (line.starts_with("http://") || line.starts_with("https://")) {
+                    last.1 = line.to_string();
+                } else if last.2.is_empty() {
+                    last.2 = line.to_string();
+                } else {
+                    last.2.push(' ');
+                    last.2.push_str(line);
+                }
+            }
+        }
+        if results.is_empty() {
+            self.print_generic_result("WebSearch", out);
+            return;
+        }
+        let q_limit = self.width.saturating_sub(32).max(20);
+        let header = if query.is_empty() {
+            format!("{} results", results.len())
+        } else {
+            format!("{} results · \"{}\"", results.len(), one_line(&query, q_limit))
+        };
+        stdout_write(&format!(
+            "  {}  {}\n",
+            theme::paint_hex(theme::SUBTLE, "⎿", color),
+            theme::paint_hex(theme::BRAND_BRIGHT, &header, color)
+        ));
+        let max = if verbose { 8 } else { 4 };
+        let title_limit = self.width.saturating_sub(12).max(24);
+        let url_limit = self.width.saturating_sub(14).max(24);
+        let snippet_width = self.width.saturating_sub(13).max(24);
+        for (index, (title, url, snippet)) in results.iter().take(max).enumerate() {
+            stdout_write(&format!(
+                "     {} {}\n",
+                theme::paint_hex(theme::AMBER, &format!("{:>2}.", index + 1), color),
+                theme::paint_hex(theme::TEXT, &one_line(title, title_limit), color)
+            ));
+            if !url.is_empty() {
+                stdout_write(&format!(
+                    "        {}\n",
+                    theme::paint_dim(&one_line(url, url_limit), color)
+                ));
+            }
+            if !snippet.is_empty() {
+                for part in theme::wrap_plain(snippet, snippet_width).into_iter().take(2) {
+                    stdout_write(&format!(
+                        "        {}\n",
+                        theme::paint_dim(&part, color)
+                    ));
+                }
+            }
+        }
+        if results.len() > max {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_dim(
+                    &format!("… +{} more results (use --verbose for more)", results.len() - max),
+                    color
+                )
+            ));
+        }
+    }
+
+    fn print_web_fetch_result(&mut self, out: &str) {
+        let color = self.color();
+        let verbose = self.opts.verbose;
+        let mut url = String::new();
+        let mut content_type = String::new();
+        let mut title: Option<String> = None;
+        let mut prompt = String::new();
+        let mut in_body = false;
+        let mut body_lines: Vec<String> = Vec::new();
+        let mut body_chars = 0usize;
+        for raw in out.lines() {
+            let line = raw.trim_end();
+            if !in_body {
+                if line.trim().is_empty() {
+                    in_body = true;
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("URL: ") {
+                    url = rest.trim().to_string();
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("Content-Type: ") {
+                    content_type = rest.trim().to_string();
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("Title: ") {
+                    let t = rest.trim();
+                    if !t.is_empty() {
+                        title = Some(t.to_string());
+                    }
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("Prompt: ") {
+                    prompt = rest.trim().to_string();
+                    continue;
+                }
+                in_body = true;
+            }
+            if in_body {
+                body_chars += raw.chars().count() + 1;
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    body_lines.push(trimmed.to_string());
+                }
+            }
+        }
+        let short_url = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let url_limit = self.width.saturating_sub(34).max(20);
+        let mime = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let meta = match (mime.is_empty(), body_chars) {
+            (true, 0) => String::new(),
+            (true, n) => format!("{n} chars"),
+            (false, 0) => mime.to_string(),
+            (false, n) => format!("{mime} · {n} chars"),
+        };
+        let header = if short_url.is_empty() {
+            "Fetched page".to_string()
+        } else if meta.is_empty() {
+            format!("Fetched {}", one_line(short_url, url_limit))
+        } else {
+            format!("Fetched {} · {meta}", one_line(short_url, url_limit))
+        };
+        stdout_write(&format!(
+            "  {}  {}\n",
+            theme::paint_hex(theme::SUBTLE, "⎿", color),
+            theme::paint_hex(theme::BRAND_BRIGHT, &header, color)
+        ));
+        if let Some(t) = &title {
+            let title_limit = self.width.saturating_sub(8).max(24);
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_bold(theme::TEXT, &one_line(t, title_limit), color)
+            ));
+        }
+        if verbose && !prompt.is_empty() {
+            let prompt_limit = self.width.saturating_sub(16).max(20);
+            stdout_write(&format!(
+                "     {} {}\n",
+                theme::paint_dim("prompt:", color),
+                theme::paint_dim(&one_line(&prompt, prompt_limit), color)
+            ));
+        }
+        let title_prefix = title
+            .as_ref()
+            .map(|t| t.chars().take(24).collect::<String>().to_lowercase());
+        let filtered: Vec<&String> = body_lines
+            .iter()
+            .filter(|line| {
+                let lower = line.to_lowercase();
+                match &title_prefix {
+                    Some(prefix) if prefix.len() > 8 => !lower.starts_with(prefix),
+                    _ => true,
+                }
+            })
+            .collect();
+        if filtered.is_empty() {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_dim("(no readable text)", color)
+            ));
+            return;
+        }
+        let max = if verbose { 12 } else { 3 };
+        let line_limit = self.width.saturating_sub(8).max(24);
+        for line in filtered.iter().take(max) {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_dim(&one_line(line, line_limit), color)
+            ));
+        }
+        if filtered.len() > max {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_dim(
+                    &format!("… +{} lines (use --verbose for more)", filtered.len() - max),
+                    color
+                )
+            ));
+        }
+    }
+
+    fn print_paths_result(&mut self, noun: &str, out: &str) {
+        let color = self.color();
+        let verbose = self.opts.verbose;
+        let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return;
+        }
+        if lines.len() == 1 && lines[0].to_ascii_lowercase().starts_with("no ") {
+            stdout_write(&format!(
+                "  {}  {}\n",
+                theme::paint_hex(theme::SUBTLE, "⎿", color),
+                theme::paint_dim(lines[0], color)
+            ));
+            return;
+        }
+        stdout_write(&format!(
+            "  {}  {}\n",
+            theme::paint_hex(theme::SUBTLE, "⎿", color),
+            theme::paint_hex(theme::BRAND_BRIGHT, &format!("{} {noun}", lines.len()), color)
+        ));
+        let max = if verbose { 16 } else { 6 };
+        let limit = self.width.saturating_sub(8).max(24);
+        for line in lines.iter().take(max) {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_hex(theme::BRAND_BRIGHT, &one_line(line, limit), color)
+            ));
+        }
+        if lines.len() > max {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_dim(
+                    &format!("… +{} more (use --verbose for more)", lines.len() - max),
+                    color
+                )
+            ));
+        }
+    }
+
+    fn print_grep_result(&mut self, out: &str) {
+        let color = self.color();
+        let verbose = self.opts.verbose;
+        let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return;
+        }
+        if lines.len() == 1 && lines[0].to_ascii_lowercase().starts_with("no ") {
+            stdout_write(&format!(
+                "  {}  {}\n",
+                theme::paint_hex(theme::SUBTLE, "⎿", color),
+                theme::paint_dim(lines[0], color)
+            ));
+            return;
+        }
+        stdout_write(&format!(
+            "  {}  {}\n",
+            theme::paint_hex(theme::SUBTLE, "⎿", color),
+            theme::paint_hex(theme::BRAND_BRIGHT, &format!("{} matches", lines.len()), color)
+        ));
+        let max = if verbose { 16 } else { 6 };
+        let limit = self.width.saturating_sub(10).max(24);
+        for line in lines.iter().take(max) {
+            let mut parts = line.splitn(3, ':');
+            let first = parts.next().unwrap_or("");
+            let second = parts.next().unwrap_or("");
+            if second.parse::<usize>().is_ok() {
+                let path = one_line(first, limit / 2);
+                if let Some(rest) = parts.next() {
+                    let shown = one_line(rest, limit.saturating_sub(path.chars().count() + second.len() + 4));
+                    stdout_write(&format!(
+                        "     {}{}{} {}\n",
+                        theme::paint_hex(theme::BRAND_BRIGHT, &path, color),
+                        theme::paint_hex(theme::MUTED, ":", color),
+                        theme::paint_hex(theme::AMBER, second, color),
+                        theme::paint_dim(&shown, color)
+                    ));
+                } else {
+                    stdout_write(&format!(
+                        "     {}{}{}\n",
+                        theme::paint_hex(theme::BRAND_BRIGHT, &path, color),
+                        theme::paint_hex(theme::MUTED, ":", color),
+                        theme::paint_hex(theme::AMBER, second, color)
+                    ));
+                }
+            } else {
+                stdout_write(&format!(
+                    "     {}\n",
+                    theme::paint_hex(theme::BRAND_BRIGHT, &one_line(line, limit), color)
+                ));
+            }
+        }
+        if lines.len() > max {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_dim(
+                    &format!("… +{} more (use --verbose for more)", lines.len() - max),
+                    color
+                )
+            ));
+        }
+    }
+
+    fn print_skill_result(&mut self, out: &str) {
+        let color = self.color();
+        let first = out.lines().next().unwrap_or("");
+        let name = first
+            .strip_prefix("<skill_content name=\"")
+            .and_then(|rest| rest.split('"').next());
+        let Some(name) = name else {
+            self.print_generic_result("Skill", out);
+            return;
+        };
+        stdout_write(&format!(
+            "  {}  {} {}\n",
+            theme::paint_hex(theme::SUBTLE, "⎿", color),
+            theme::paint_hex(theme::LAVENDER, &format!("Skill \"{name}\""), color),
+            theme::paint_dim("loaded · instructions added to context", color)
+        ));
     }
 
     fn print_generic_result(&mut self, name: &str, out: &str) {
@@ -1058,8 +1392,9 @@ impl InteractiveUi {
     fn print_agent_result(&mut self, _out: &str) {
         let color = self.color();
         stdout_write(&format!(
-            "     {}\n",
-            theme::paint_dim("full report saved — inspect with /subagents", color)
+            "  {}  {}\n",
+            theme::paint_hex(theme::SUBTLE, "⎿", color),
+            theme::paint_dim("report saved · inspect with /subagents", color)
         ));
     }
 
@@ -1461,7 +1796,7 @@ fn short_id(id: &str) -> String {
 fn tool_color(name: &str) -> &'static str {
     match name {
         "Bash" | "BashOutput" | "TaskStop" => theme::AMBER,
-        "Write" | "Edit" | "NotebookEdit" => theme::AMBER,
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => theme::AMBER,
         "Read" | "Glob" | "Grep" => theme::BRAND_BRIGHT,
         "Agent" | "Skill" => theme::LAVENDER,
         "WebFetch" | "WebSearch" => theme::MAGENTA,

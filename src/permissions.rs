@@ -59,7 +59,7 @@ impl Rule {
                 let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
                 wildcard_match(spec, command.trim())
             }
-            "Read" | "Edit" | "Write" | "NotebookEdit" | "Glob" | "Grep" => {
+            "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Glob" | "Grep" => {
                 let mut candidates: Vec<String> = Vec::new();
                 for key in ["file_path", "notebook_path", "path"] {
                     if let Some(raw) = input.get(key).and_then(|v| v.as_str()) {
@@ -162,7 +162,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 fn is_edit_tool(tool: &str) -> bool {
-    matches!(tool, "Write" | "Edit" | "NotebookEdit")
+    matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
 }
 
 fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
@@ -175,7 +175,7 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
                 .get("subagent_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("general-purpose");
-            matches!(agent, "Explore" | "Plan" | "file-picker" | "code-reviewer")
+            matches!(agent, "Explore" | "Plan" | "file-picker" | "code-reviewer" | "ux-reviewer" | "researcher")
         }
         "Bash" => {
             let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -313,7 +313,7 @@ pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
 pub fn permission_target(tool: &str, input: &Value) -> String {
     let detail = match tool {
         "Bash" => input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        "Read" | "Write" | "Edit" | "NotebookEdit" => input
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => input
             .get("file_path")
             .or_else(|| input.get("notebook_path"))
             .and_then(|v| v.as_str())
@@ -423,7 +423,7 @@ impl PermissionEngine {
     fn session_key(tool: &str, input: &Value) -> String {
         let detail = match tool {
             "Bash" => input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            "Read" | "Write" | "Edit" | "NotebookEdit" => input
+            "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => input
                 .get("file_path")
                 .or_else(|| input.get("notebook_path"))
                 .and_then(|v| v.as_str())
@@ -474,11 +474,11 @@ impl PermissionEngine {
                     .get("subagent_type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("general-purpose");
-                if matches!(agent, "Explore" | "Plan" | "file-picker" | "code-reviewer") {
+                if matches!(agent, "Explore" | "Plan" | "file-picker" | "code-reviewer" | "ux-reviewer" | "researcher") {
                     return Decision::Allow;
                 }
                 return Decision::Deny(
-                    "plan mode only allows read-only subagents (Explore, Plan, file-picker, code-reviewer)."
+                    "plan mode only allows read-only subagents (Explore, Plan, file-picker, code-reviewer, ux-reviewer, researcher)."
                         .to_string(),
                 );
             }

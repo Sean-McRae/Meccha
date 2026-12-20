@@ -338,6 +338,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         "Read" => fs_tools::read_file(ctx, &value),
         "Write" => fs_tools::write_file(ctx, &value),
         "Edit" => fs_tools::edit_file(ctx, &value),
+        "MultiEdit" => fs_tools::multi_edit_file(ctx, &value),
         "NotebookEdit" => fs_tools::notebook_edit(ctx, &value),
         "Glob" => fs_tools::glob_files(ctx, &value),
         "Grep" => fs_tools::grep_files(ctx, &value),
@@ -713,6 +714,30 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
             }),
         ),
         ToolDef::new(
+            "MultiEdit",
+            "Apply several exact string replacements to one file in order in a single call. Read the file first. Each edit has old_string, new_string, and optional replace_all=true. Edits apply sequentially; if any edit fails, no changes are written. Uses one checkpoint for /undo and returns a unified diff.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "File to edit."},
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": {"type": "string", "description": "Exact text to replace. Include enough context to be unique."},
+                                "new_string": {"type": "string", "description": "Replacement text."},
+                                "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."}
+                            },
+                            "required": ["old_string", "new_string"]
+                        }
+                    }
+                },
+                "required": ["file_path", "edits"]
+            }),
+        ),
+        ToolDef::new(
             "NotebookEdit",
             "Edit a Jupyter .ipynb notebook cell: replace, insert, or delete. Use cell_id from the notebook or cell_number (0-based).",
             json!({
@@ -801,7 +826,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Agent",
-            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel. Types: general-purpose, Explore, Plan, code-reviewer, test-runner, file-picker, or any custom agent name. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
+            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel. Types: general-purpose, Explore, Plan, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
             json!({
                 "type": "object",
                 "properties": {

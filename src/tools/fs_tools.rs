@@ -1,4 +1,4 @@
-//! Filesystem tools: Read, Write, Edit, NotebookEdit, Glob, Grep.
+//! Filesystem tools: Read, Write, Edit, MultiEdit, NotebookEdit, Glob, Grep.
 
 use super::{checkpoint_file, truncate_text, ToolContext, ToolOutcome};
 use crate::config::resolve_user_path;
@@ -263,6 +263,85 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         format!("Updated {}.", rel_display(&ctx.cwd, &path))
     };
     ToolOutcome::ok(format!("{summary}\n{}", truncate_text(unified.trim_end(), 6000)))
+}
+
+pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let path = match path_arg(ctx, input, "file_path") {
+        Ok(p) => p,
+        Err(outcome) => return outcome,
+    };
+    let Some(edits) = input.get("edits").and_then(|v| v.as_array()) else {
+        return ToolOutcome::err("MultiEdit requires an 'edits' array.");
+    };
+    if edits.is_empty() {
+        return ToolOutcome::err("MultiEdit requires at least one edit.");
+    }
+    if !path.is_file() {
+        return ToolOutcome::err(format!("File not found: {}", path.display()));
+    }
+    if !ctx.state.read_files.lock().unwrap().contains(&path) {
+        return ToolOutcome::err(format!(
+            "File '{}' has not been read in this session. Read it before editing.",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
+    let old_content = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
+    };
+    let mut content = old_content.clone();
+    for (index, edit) in edits.iter().enumerate() {
+        let number = index + 1;
+        let Some(old_string) = edit.get("old_string").and_then(|v| v.as_str()) else {
+            return ToolOutcome::err(format!("Edit {number} is missing 'old_string'."));
+        };
+        if old_string.is_empty() {
+            return ToolOutcome::err(format!("Edit {number} has an empty 'old_string'."));
+        }
+        let Some(new_string) = edit.get("new_string").and_then(|v| v.as_str()) else {
+            return ToolOutcome::err(format!("Edit {number} is missing 'new_string'."));
+        };
+        let replace_all = edit.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let count = content.matches(old_string).count();
+        if count == 0 {
+            return ToolOutcome::err(format!(
+                "Edit {number}: old_string was not found in {} (earlier edits in this call are applied in order; check the exact text). No changes were written.",
+                rel_display(&ctx.cwd, &path)
+            ));
+        }
+        if count > 1 && !replace_all {
+            return ToolOutcome::err(format!(
+                "Edit {number}: old_string matched {count} times in {}. Include more context or set replace_all=true. No changes were written.",
+                rel_display(&ctx.cwd, &path)
+            ));
+        }
+        content = if replace_all {
+            content.replace(old_string, new_string)
+        } else {
+            content.replacen(old_string, new_string, 1)
+        };
+    }
+    if suspicious_truncation(&old_content, &content) {
+        return ToolOutcome::err(format!(
+            "Refused MultiEdit: the result is under 60% of the existing {} lines and has unbalanced brackets, which suggests a truncated write. No changes were written.",
+            old_content.lines().count()
+        ));
+    }
+    if let Err(err) = checkpoint_file(ctx, &path) {
+        return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
+    }
+    if let Err(err) = fs::write(&path, &content) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    }
+    ctx.state.mark_edited(&path);
+    let diff = TextDiff::from_lines(&old_content, &content);
+    let unified = diff.unified_diff().header("before", "after").to_string();
+    let summary = format!(
+        "Applied {} edits to {}.",
+        edits.len(),
+        rel_display(&ctx.cwd, &path)
+    );
+    ToolOutcome::ok(format!("{summary}\n{}", truncate_text(unified.trim_end(), 8000)))
 }
 
 fn make_glob(pattern: &str) -> Result<GlobMatcher, ToolOutcome> {
@@ -787,6 +866,44 @@ mod tests {
         .await;
         assert!(!replaced.is_error, "{}", replaced.output);
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "y y\n");
+    }
+
+    #[tokio::test]
+    async fn multi_edit_is_atomic_and_undoes_as_one_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let ctx = test_context(dir.path());
+        crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "a.txt"})).await;
+        let failed = crate::tools::execute_tool(
+            &ctx,
+            "MultiEdit",
+            &json!({"file_path": "a.txt", "edits": [
+                {"old_string": "alpha", "new_string": "ALPHA"},
+                {"old_string": "missing", "new_string": "x"}
+            ]}),
+        )
+        .await;
+        assert!(failed.is_error);
+        assert!(failed.output.contains("No changes were written"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "alpha\nbeta\ngamma\n");
+
+        let ok = crate::tools::execute_tool(
+            &ctx,
+            "MultiEdit",
+            &json!({"file_path": "a.txt", "edits": [
+                {"old_string": "alpha", "new_string": "ALPHA"},
+                {"old_string": "beta", "new_string": "BETA"}
+            ]}),
+        )
+        .await;
+        assert!(!ok.is_error, "{}", ok.output);
+        assert!(ok.output.contains("Applied 2 edits"));
+        assert!(ok.output.contains("+ALPHA"), "{}", ok.output);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "ALPHA\nBETA\ngamma\n");
+
+        let undo = crate::tools::undo_last_checkpoint(&ctx).unwrap();
+        assert!(undo.contains("Restored"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "alpha\nbeta\ngamma\n");
     }
 
     #[test]
