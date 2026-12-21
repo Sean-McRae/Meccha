@@ -765,6 +765,10 @@ static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 /// still the last one in scrollback (and so can be repainted or retracted).
 static SCROLLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Erase from the cursor's row (at column 0) to the end of the screen. Plain
+/// `\x1b[J` at the top-left corner makes tmux push the whole screen into
+/// scrollback, so clear the row, then everything below it.
+const CLEAR_BELOW: &str = "\x1b[2K\x1b7\x1b[1B\x1b[J\x1b8";
 const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
@@ -785,6 +789,9 @@ pub fn set_dialog_active(active: bool) {
     DIALOG_ACTIVE.store(active, Ordering::SeqCst);
 }
 
+
+/// See [`CLEAR_BELOW`].
+pub const CLEAR_BELOW_SEQ: &str = CLEAR_BELOW;
 
 /// Current scrollback sequence number (see [`note_scrollback_write`]).
 pub fn scrollback_seq() -> u64 {
@@ -814,7 +821,8 @@ pub fn retract_rows(rows: usize) {
     } else {
         buf.push('\r');
     }
-    buf.push_str(&format!("\x1b[{rows}A\x1b[J"));
+    buf.push_str(&format!("\x1b[{rows}A"));
+    buf.push_str(CLEAR_BELOW);
     SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
     if !live.lines.is_empty() {
         paint_region(&mut live, width, &mut buf);
@@ -894,7 +902,7 @@ fn paint_region(live: &mut LiveRegion, width: usize, buf: &mut String) {
     let rows = region_rows(live, width);
     live.drawn.clear();
     if rows.is_empty() {
-        buf.push_str("\x1b[J");
+        buf.push_str(CLEAR_BELOW);
         if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
             buf.push_str("\x1b[?25h");
         }
@@ -947,7 +955,7 @@ pub fn write_stdout(text: &str) {
     }
     if !live.drawn.is_empty() {
         buf.push_str(&to_region_top(&live, width));
-        buf.push_str("\x1b[J");
+        buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
     }
     // Start every scrollback line on a fully erased row (see `paint_region`).
@@ -1022,7 +1030,7 @@ pub fn clear_bottom_line() {
     if !live.drawn.is_empty() {
         let width = screen_width();
         buf.push_str(&to_region_top(&live, width));
-        buf.push_str("\x1b[J");
+        buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
     }
     if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {

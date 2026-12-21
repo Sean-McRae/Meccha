@@ -668,25 +668,14 @@ fn flat(text: &str) -> String {
 /// Friendly verb and target for a tool call: `("Update", "src/a.rs")`.
 fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) -> (String, String) {
     let path = |key: &str| theme::display_path(input_str(input, key), cwd);
-    let search = |input: &serde_json::Value| {
-        let mut parts = vec![format!("pattern: \"{}\"", input_str(input, "pattern"))];
-        let p = input_str(input, "path");
-        if !p.is_empty() {
-            parts.push(format!("path: \"{}\"", theme::display_path(p, cwd)));
-        }
-        let g = input_str(input, "glob");
-        if !g.is_empty() {
-            parts.push(format!("glob: \"{g}\""));
-        }
-        parts.join(", ")
-    };
     match name {
         "Read" => ("Read".into(), path("file_path")),
         "Write" => (if creates { "Create" } else { "Update" }.into(), path("file_path")),
         "Edit" | "MultiEdit" => ("Update".into(), path("file_path")),
         "NotebookEdit" => ("Update".into(), path("notebook_path")),
         "Bash" => ("Bash".into(), flat(input_str(input, "command"))),
-        "Grep" | "Glob" => ("Search".into(), search(input)),
+        "Grep" => ("Search".into(), search_target(input, cwd)),
+        "Glob" => ("Find".into(), search_target(input, cwd)),
         "WebFetch" => ("Fetch".into(), input_str(input, "url").to_string()),
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
@@ -721,6 +710,24 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
             (verb, target)
         }
     }
+}
+
+/// `pattern`, ` in path` when one is given, and the Grep file filter:
+/// `Decimal in src, *.py`. Shared by tool headers and subagent rows.
+fn search_target(input: &serde_json::Value, cwd: &Path) -> String {
+    let pattern = flat(input_str(input, "pattern"));
+    // Quote a pattern with spaces so ` in path` stays unambiguous.
+    let mut target = if pattern.contains(' ') { format!("\"{pattern}\"") } else { pattern };
+    let p = input_str(input, "path");
+    if !p.is_empty() && theme::display_path(p, cwd) != "." {
+        target.push_str(&format!(" in {}", theme::display_path(p, cwd)));
+    }
+    let g = input_str(input, "glob");
+    if !g.is_empty() {
+        target.push_str(if p.is_empty() { " in " } else { ", " });
+        target.push_str(g);
+    }
+    target
 }
 
 fn is_path_tool(name: &str) -> bool {
@@ -760,6 +767,7 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
         "Read" | "Write" | "Edit" | "MultiEdit" => input_str(input, "file_path").to_string(),
         "NotebookEdit" => input_str(input, "notebook_path").to_string(),
         "Bash" => flat(input_str(input, "command")),
+        "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
         _ => permission_target(name, input),
     }
 }
@@ -768,7 +776,8 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
 fn activity_label(name: &str, target: &str, cwd: &Path) -> String {
     let verb = match name {
         "Edit" | "MultiEdit" | "NotebookEdit" => "Update",
-        "Grep" | "Glob" => "Search",
+        "Grep" => "Search",
+        "Glob" => "Find",
         "WebFetch" => "Fetch",
         "WebSearch" => "Web Search",
         "Agent" => "Task",
@@ -2658,7 +2667,7 @@ impl InteractiveUi {
             // The header is still the last line: repaint its bullet in place
             // and put the result under it.
             let rows_up = tool.header_width.div_ceil(theme::terminal_width().max(1)).max(1);
-            let mut text = format!("\x1b[{rows_up}A\r\x1b[J{header}\n");
+            let mut text = format!("\x1b[{rows_up}A\r{}{header}\n", crate::input::CLEAR_BELOW_SEQ);
             for row in &rows {
                 text.push_str(row);
                 text.push('\n');
@@ -3297,7 +3306,12 @@ mod tests {
         assert_eq!(tool_label("Edit", &input, cwd, false), ("Update".into(), "src/a.rs".into()));
         assert_eq!(tool_label("Write", &input, cwd, true).0, "Create");
         let grep = serde_json::json!({"pattern": "fn main", "path": "/work/proj/src"});
-        assert_eq!(tool_label("Grep", &grep, cwd, false), ("Search".into(), "pattern: \"fn main\", path: \"src\"".into()));
+        assert_eq!(tool_label("Grep", &grep, cwd, false), ("Search".into(), "\"fn main\" in src".into()));
+        let grep = serde_json::json!({"pattern": "round|float", "glob": "*.py"});
+        assert_eq!(tool_label("Grep", &grep, cwd, false), ("Search".into(), "round|float in *.py".into()));
+        let glob = serde_json::json!({"pattern": "**/*.py", "path": "/work/proj"});
+        assert_eq!(tool_label("Glob", &glob, cwd, false), ("Find".into(), "**/*.py".into()));
+        assert_eq!(tool_label("Write", &input, cwd, false).0, "Update");
         let agent = serde_json::json!({"description": "Audit errors"});
         assert_eq!(tool_label("Agent", &agent, cwd, false), ("Task".into(), "Audit errors".into()));
         assert_eq!(tool_label("mcp__gh__issues", &serde_json::json!({}), cwd, false).0, "gh - issues (MCP)");
