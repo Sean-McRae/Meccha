@@ -475,6 +475,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
             AgentEvent::PromptActive(_) => {}
+            AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } => {}
             AgentEvent::Notice(message) => match opts.format {
                 OutputFormat::Text => {
                     if opts.verbose {
@@ -3460,6 +3461,8 @@ impl InteractiveUi {
             AgentEvent::SubagentActivity { id, kind, name, text, is_error, .. } => {
                 self.subagent_activity(&id, &kind, name, &text, is_error)
             }
+            // Panel state: rendered by the agent panel (to be built).
+            AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } => {}
             AgentEvent::SubagentEnd { id, status, summary, duration_ms, tool_calls, .. } => {
                 self.subagent_end(&id, &status, &summary, duration_ms, tool_calls)
             }

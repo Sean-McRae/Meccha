@@ -79,7 +79,30 @@ pub enum AgentEvent {
         turns: usize,
         tool_calls: usize,
     },
+    /// Scheduling state of a subagent (see `SubagentState`). Emitted by the
+    /// swarm scheduler whenever it changes; consumed by the agent panel.
+    SubagentState {
+        id: String,
+        state: SubagentState,
+    },
+    /// Tokens a subagent streamed so far (cumulative), for the agent panel.
+    SubagentTokens {
+        id: String,
+        tokens: u64,
+    },
     Result(TurnResult),
+}
+
+/// Where a subagent is in the swarm scheduler.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SubagentState {
+    /// Waiting for a free slot; `position` is 1-based in the queue.
+    Queued { position: usize },
+    /// Holds a slot and is working.
+    Running,
+    /// Lent its slot to its own children and is waiting for them.
+    Waiting,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
