@@ -15,12 +15,12 @@ pub fn stdout_color(no_color: bool) -> bool {
     !no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Width to lay out for, or `None` when stdout is not a terminal (pipes get
+/// Width to lay out for (terminal width capped at the content width), or `None` when stdout is not a terminal (pipes get
 /// full, untruncated lines).
 pub fn layout_width() -> Option<usize> {
     use std::io::IsTerminal;
     if std::io::stdout().is_terminal() {
-        Some(theme::terminal_width())
+        Some(theme::content_width())
     } else {
         None
     }
@@ -238,18 +238,33 @@ pub struct Spinner {
 
 impl Spinner {
     pub fn start(label: &str, enabled: bool) -> Self {
+        Self::spawn(label, enabled, false)
+    }
+
+    /// Like `start`, with the elapsed time shown after the label.
+    pub fn start_timed(label: &str, enabled: bool) -> Self {
+        Self::spawn(label, enabled, true)
+    }
+
+    fn spawn(label: &str, enabled: bool, timed: bool) -> Self {
         if !enabled {
             return Self { task: None };
         }
         let label = label.to_string();
+        let started = std::time::Instant::now();
         let task = tokio::spawn(async move {
             let mut frame = 0usize;
             loop {
                 let g = glyph::SPINNER[frame % glyph::SPINNER.len()];
+                let elapsed = if timed {
+                    format!(" ({}s)", started.elapsed().as_secs())
+                } else {
+                    String::new()
+                };
                 let line = format!(
                     "\r\x1b[2K  {} {}",
                     paint_hex(theme::BRAND, g, true),
-                    paint_hex(MUTED, &format!("{label}…"), true)
+                    paint_hex(MUTED, &format!("{label}…{elapsed}"), true)
                 );
                 {
                     let mut out = std::io::stdout().lock();

@@ -55,7 +55,7 @@ pub struct Cli {
     #[arg(short = 'n', long = "name", value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Working directory for the agent [default: current directory]
+    /// Run in this directory instead of the current one
     #[arg(global = true, long = "cwd", value_name = "DIR")]
     pub cwd: Option<PathBuf>,
 
@@ -388,9 +388,9 @@ Examples:
 
 const SET_PROVIDER_EXAMPLES: &str = "\
 Examples:
-  meccha config set-provider --protocol anthropic --base-url http://127.0.0.1:8731 --model crucible
-  meccha config set-provider --protocol openai --base-url http://localhost:11434/v1 --model qwen3
-  meccha config set-provider --api-key-env ANTHROPIC_API_KEY --auth x-api-key";
+  meccha config set-provider --base-url http://127.0.0.1:8731 --model crucible
+  meccha config set-provider --protocol openai --base-url http://localhost:11434/v1
+  meccha config set-provider --api-key-env ANTHROPIC_API_KEY";
 
 const EVOLVE_EXAMPLES: &str = "\
 Examples:

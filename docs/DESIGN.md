@@ -184,6 +184,34 @@ alternate screen. `/subagents` opens the subagent browser:
 - Viewers scroll with ↑/↓, PgUp/PgDn, g/G, and restore the screen exactly on
   exit.
 
+## Command-line output
+
+Subcommands (`doctor`, `config`, `sessions`, `mcp`, `agents`, `skills`,
+`init`, `evolve`, `update`) and errors follow the same grammar outside the
+REPL:
+
+```
+  ✓ Provider reachable    38ms  server 0.42.11      check rows: glyph, label,
+  ✗ MCP broken                  not connected       time, muted detail
+    spawning MCP command '/nonexistent/bin'         error detail (ERROR)
+    Start the server, or …                          hint (MUTED)
+
+  ✓ Ready · 4 checks passed · 627ms                 one summary line
+
+  ✗ Session 'x' was not found                       top-level error (stderr)
+    See saved sessions with `meccha sessions list`  hint when one is known
+```
+
+- Quiet success: one `✓` line, optionally one muted follow-up line.
+- Lists are aligned tables with a muted header row; ids are shortened,
+  times are relative (`2h ago`), long text is cut to the content width on
+  a terminal and left whole when piped.
+- Color only when stdout (or stderr, for errors) is a terminal and neither
+  `NO_COLOR` nor `--no-color` is set. `--json` and `-p` outputs never
+  contain ANSI, and `-p` writes only the answer to stdout.
+- `--help` headers use `BRAND`, flags are bold, placeholders muted; every
+  command ends with an Examples block where one helps.
+
 ## Writing
 
 - Sentence case. No trailing periods on labels, hints, or headers.

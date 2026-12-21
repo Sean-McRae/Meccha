@@ -382,8 +382,8 @@ fn open_session(cwd: &Path, id: &str) -> Result<(SessionStore, Vec<Message>)> {
             }
             matches.dedup();
             match matches.len() {
-                1 if !id.is_empty() => SessionStore::open(cwd, &matches[0]),
-                0 => Err(err),
+                1 if id.len() >= 4 => SessionStore::open(cwd, &matches[0]),
+                0 | 1 => Err(err),
                 n => Err(anyhow!("session id '{id}' is ambiguous ({n} sessions match); use more characters")),
             }
         }
@@ -424,7 +424,7 @@ fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Res
     for info in &sessions {
         let title = if info.title.trim().is_empty() { "(untitled)".to_string() } else { info.title.split_whitespace().collect::<Vec<_>>().join(" ") };
         let mut row = vec![
-            theme::paint_hex(theme::BRAND, &short_id(&info.id), color),
+            short_id(&info.id),
             cli_out::muted(&cli_out::relative_time(&info.updated_at, now), color),
             info.message_count.to_string(),
         ];
@@ -690,6 +690,13 @@ fn fit_for_kv(path: &str) -> String {
     }
 }
 
+/// Split `MCP server 'name' unavailable: reason` into (name, reason).
+fn mcp_failure(warning: &str) -> Option<(String, String)> {
+    let rest = warning.strip_prefix("MCP server '")?;
+    let (name, reason) = rest.split_once("' unavailable: ")?;
+    Some((name.to_string(), reason.to_string()))
+}
+
 /// Hint under a failed provider check.
 fn provider_hint(message: &str, source: &str) -> String {
     if source == "built-in" {
@@ -946,8 +953,13 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             print!("{}", cli_out::check_detail(err, true, color));
         }
     }
-    if mcp_statuses.is_empty() && !runtime.loaded.mcp_servers.is_empty() {
-        row(cli_out::Check::Fail, "MCP servers", None, "none of the configured servers connected");
+    for warning in &runtime.mcp.warnings {
+        if let Some((name, reason)) = mcp_failure(warning) {
+            row(cli_out::Check::Fail, &format!("MCP {name}"), None, "not connected");
+            if !json_out {
+                print!("{}", cli_out::check_detail(&reason, true, color));
+            }
+        }
     }
     let ok = model_list_ok
         && (!full || (chat_ok == Some(true) && tool_call_ok == Some(true)))
@@ -1014,7 +1026,8 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
         )
     );
     for warning in &warnings {
-        let already_shown = mcp_statuses.iter().any(|s| s.error.as_deref().map(|e| warning.contains(e)).unwrap_or(false));
+        let already_shown = mcp_failure(warning).is_some()
+            || mcp_statuses.iter().any(|s| s.error.as_deref().map(|e| warning.contains(e)).unwrap_or(false));
         if !already_shown {
             print!("{}", theme::status_warn(warning, color));
         }
@@ -1054,7 +1067,8 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
         print_json(&json!({"servers": statuses, "tools": tools, "warnings": prepared.runtime.mcp.warnings}));
         return Ok(());
     }
-    if statuses.is_empty() {
+    let failures: Vec<(String, String)> = prepared.runtime.mcp.warnings.iter().filter_map(|w| mcp_failure(w)).collect();
+    if statuses.is_empty() && failures.is_empty() {
         println!("  No MCP servers configured");
         println!(
             "{}",
@@ -1065,27 +1079,38 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
         if i > 0 {
             println!();
         }
-        let good = status.error.is_none();
-        let line = format!(
-            "{} {}",
-            theme::paint_bold(theme::TEXT, &status.name, color),
-            cli_out::muted(&format!("· {} · {} tool{}", status.status, status.tools, if status.tools == 1 { "" } else { "s" }), color)
-        );
-        print!("{}", if good { theme::status_ok(&line, color) } else { theme::status_err(&status.name, color) });
-        if let Some(err) = &status.error {
-            print!("{}", cli_out::check_detail(err, true, color));
+        let count = format!("{} tool{}", status.tools, if status.tools == 1 { "" } else { "s" });
+        let line = format!("{} {}", theme::paint_bold(theme::TEXT, &status.name, color), cli_out::muted(&format!("· {count}"), color));
+        match &status.error {
+            None => print!("{}", theme::status_ok(&line, color)),
+            Some(err) => {
+                print!("{}", theme::status_err(&status.name, color));
+                print!("{}", cli_out::check_detail(err, true, color));
+            }
         }
         let prefix = format!("mcp__{}__", status.name);
+        let tag = format!("[MCP server: {}] ", status.name);
         let rows: Vec<(String, String)> = tool_defs
             .iter()
             .filter(|t| t.name.starts_with(&prefix))
-            .map(|t| (t.name.trim_start_matches(&prefix).to_string(), t.description.clone()))
+            .map(|t| (t.name.trim_start_matches(&prefix).to_string(), t.description.trim_start_matches(&tag).to_string()))
             .collect();
         print!("{}", cli_out::name_list(&rows, color));
     }
+    for (name, reason) in &failures {
+        if !statuses.is_empty() {
+            println!();
+        }
+        print!(
+            "{}",
+            theme::status_err(&format!("{name} {}", cli_out::muted("· not connected", color)), color)
+        );
+        print!("{}", cli_out::check_detail(&reason, true, color));
+    }
+    let stderr_color = meccha::render::stderr_color_enabled(!color);
     for warning in &prepared.runtime.mcp.warnings {
-        if !statuses.iter().any(|s| s.error.as_deref().map(|e| warning.contains(e)).unwrap_or(false)) {
-            eprint!("{}", theme::status_warn(warning, meccha::render::stderr_color_enabled(!color)));
+        if mcp_failure(warning).is_none() {
+            eprint!("{}", theme::status_warn(warning, stderr_color));
         }
     }
     Ok(())
@@ -1140,13 +1165,21 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
     } else {
         print!("{}", theme::status_ok(&format!("Proposed skill {name} {}", cli_out::muted(&format!("· {took}"), color)), color));
         print!("{}", cli_out::rule(color));
+        let wrap_at = cli_out::layout_width().map(|w| w.saturating_sub(3).max(20));
         for line in markdown.trim_end().lines() {
-            println!("  {line}");
+            match wrap_at {
+                Some(width) if theme::str_width(line) > width => {
+                    for part in theme::wrap_plain(line, width) {
+                        println!("  {part}");
+                    }
+                }
+                _ => println!("  {line}"),
+            }
         }
         print!("{}", cli_out::rule(color));
         println!(
             "{}",
-            cli_out::muted(&format!("  Preview only. Save it with `meccha evolve --apply` (to .meccha/skills/{name}/SKILL.md)"), color)
+            cli_out::muted(&format!("  Preview only · re-run with `--name {name} --apply` to save it to .meccha/skills/{name}/SKILL.md"), color)
         );
     }
     Ok(())
@@ -1193,7 +1226,7 @@ fn binary_version(path: &Path) -> Option<String> {
     text.split_whitespace().nth(1).map(|v| v.to_string())
 }
 
-fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
+async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     let src = find_update_source(source)?;
     let manifest = src.join("Cargo.toml");
     if !is_meccha_source(&src) {
@@ -1202,19 +1235,20 @@ fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
             src.display()
         ));
     }
-    println!(
-        "  {} Building meccha from {}",
-        theme::paint_hex(theme::BRAND, theme::glyph::POINTER, color),
-        theme::short_path(&src)
-    );
+    // With a terminal, cargo runs quietly under a spinner (errors still
+    // print); without one, cargo's own progress lines pass through.
     let t = Instant::now();
-    let status = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--release")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .status()
-        .context("running cargo (is the Rust toolchain installed?)")?;
+    let mut cargo = std::process::Command::new("cargo");
+    cargo.arg("build").arg("--release").arg("--manifest-path").arg(&manifest);
+    if color {
+        cargo.arg("--quiet");
+    } else {
+        println!("  Building meccha from {}", theme::short_path(&src));
+    }
+    let spin = cli_out::Spinner::start_timed(&format!("Building meccha from {}", theme::short_path(&src)), color);
+    let status = tokio::task::block_in_place(|| cargo.status());
+    spin.stop();
+    let status = status.context("running cargo (is the Rust toolchain installed?)")?;
     if !status.success() {
         return Err(anyhow!(
             "cargo build --release failed ({status}); fix the errors above and run `meccha update` again"
@@ -1230,7 +1264,7 @@ fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     }
     print!(
         "{}",
-        theme::status_ok(&format!("Built {}", cli_out::muted(&format!("· {}", theme::format_duration(t.elapsed().as_millis() as u64)), color)), color)
+        theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color)
     );
     let installed = std::env::current_exe().context("locating the running Meccha binary")?;
     let new_version = binary_version(&built).unwrap_or_else(|| "?".to_string());
@@ -1265,7 +1299,7 @@ fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     };
     print!(
         "{}",
-        theme::status_ok(&format!("{change} {}", cli_out::muted(&format!("· {}", theme::short_path(&installed)), color)), color)
+        theme::status_ok(&format!("{change} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color)
     );
     Ok(0)
 }
@@ -1406,7 +1440,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     // Commands that need neither the provider nor MCP run before `prepare`,
     // so they are instant and still work when the config is broken.
     match &command {
-        Some(CliCommand::Update { source }) => return run_update(source.clone(), color),
+        Some(CliCommand::Update { source }) => return run_update(source.clone(), color).await,
         Some(CliCommand::Version) => {
             quiet_broken_pipes();
             println!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);

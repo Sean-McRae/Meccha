@@ -209,7 +209,7 @@ pub fn error_hint(message: &str) -> Option<&'static str> {
 pub fn error_block(message: &str, details: &[String], color: bool) -> String {
     let shown = capitalize(&friendly_error(message));
     let mut out = format!(
-        "{} {}\n",
+        "  {} {}\n",
         theme::paint_hex(theme::ERROR, theme::glyph::CROSS, color),
         shown
     );
@@ -218,14 +218,14 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
         if detail.trim().is_empty() || shown.contains(detail.trim()) {
             continue;
         }
-        out.push_str(&format!("  {}\n", theme::paint_hex(theme::MUTED, detail.trim(), color)));
+        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, detail.trim(), color)));
     }
     let all = std::iter::once(message.to_string())
         .chain(details.iter().cloned())
         .collect::<Vec<_>>()
         .join("\n");
     if let Some(hint) = error_hint(&all).or_else(|| error_hint(&shown)) {
-        out.push_str(&format!("  {}\n", theme::paint_hex(theme::MUTED, hint, color)));
+        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, hint, color)));
     }
     out
 }
@@ -540,7 +540,7 @@ mod headless_tests {
         let block = error_block("session 'x' was not found", &[], false);
         assert_eq!(
             block,
-            "✗ Session 'x' was not found\n  See saved sessions with `meccha sessions list`\n"
+            "  ✗ Session 'x' was not found\n    See saved sessions with `meccha sessions list`\n"
         );
     }
 }
