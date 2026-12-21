@@ -262,13 +262,18 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
 /// `Connection lost · retrying in 30s (attempt 7)`; `secs` None means the
 /// retry is under way.
 pub fn retry_status_text(reason: &str, secs: Option<u64>, attempt: u32, discarded_partial: bool) -> String {
+    let cut = if discarded_partial { " mid-reply (partial reply discarded)" } else { "" };
+    format!("{} (attempt {attempt})", retry_countdown(&format!("{reason}{cut}"), secs))
+}
+
+/// `Connection lost · retrying in 30s`.
+fn retry_countdown(reason: &str, secs: Option<u64>) -> String {
     let when = match secs {
         None | Some(0) => "retrying now".to_string(),
         Some(s) if s < 120 => format!("retrying in {s}s"),
         Some(s) => format!("retrying in {}m {:02}s", s / 60, s % 60),
     };
-    let cut = if discarded_partial { " mid-reply (partial reply discarded)" } else { "" };
-    format!("{reason}{cut} · {when} (attempt {attempt})")
+    format!("{reason} · {when}")
 }
 
 pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
@@ -3262,11 +3267,12 @@ impl InteractiveUi {
         let glyph = frames[(elapsed_ms / 120) as usize % frames.len()];
         let verb = self.active_form.clone().unwrap_or_else(|| self.verb.clone());
         let verb = format!("{}…", verb.trim_end_matches('…').trim_end_matches("..."));
+        // Waiting out an outage: the reason and a countdown replace the verb.
         let verb = match &self.retry {
-            Some((reason, attempt, at)) => {
+            Some((reason, _, at)) => {
                 let left = at.saturating_duration_since(Instant::now());
                 let secs = if left.is_zero() { None } else { Some(left.as_millis().div_ceil(1000) as u64) };
-                retry_status_text(reason, secs, *attempt, false)
+                retry_countdown(reason, secs)
             }
             None => verb,
         };
@@ -3294,6 +3300,9 @@ impl InteractiveUi {
         }
         if self.queued_steers > 0 {
             hints.push((4, format!("{} queued", self.queued_steers)));
+        }
+        if let Some((_, attempt, _)) = &self.retry {
+            hints.push((2, format!("attempt {attempt}")));
         }
         hints.push((1, "esc to interrupt".to_string()));
         let base_w = 2 + theme::str_width(&verb);

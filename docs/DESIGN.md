@@ -161,10 +161,11 @@ only the elapsed time fits. Token counts include subagents. Queued steering
 messages wait under the status line as dim `↳ queued: text` rows.
 
 While a model request waits to be retried after a transient failure, the
-verb is replaced by the reason and a countdown, and the hints stay:
+verb is replaced by the reason and a countdown, and the attempt joins the
+hints (it outlasts the token count when narrow):
 
 ```
-✻ Connection lost · retrying in 30s (attempt 7) (4m 12s · esc to interrupt)
+✻ Connection lost · retrying in 30s (4m 12s · attempt 7 · esc to interrupt)
 ```
 
 Reasons are short and calm: `Connection lost`, `Request timed out`, `Server
