@@ -468,6 +468,8 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 // `/commands` typed while the turn ran execute now, in order.
                 let mut quit = false;
                 for queued in crate::input::take_queued_commands() {
+                    // A blank row after the turn's last output, like a typed command.
+                    write_out("\n");
                     write_out(&user_echo(&queued, theme::glyph::USER, theme::MUTED, color));
                     match handle_slash(&mut agent, &queued, color, verbose).await {
                         Ok(true) => {

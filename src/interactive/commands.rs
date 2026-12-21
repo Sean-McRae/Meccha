@@ -95,14 +95,17 @@ fn memory_command(agent: &mut Agent, color: bool) {
     let cwd = agent.runtime.cwd.clone();
     let lessons_file = evolve::lessons_path(&cwd);
     let lessons = evolve::load_lessons(&cwd);
-    let files: Vec<PathBuf> = agent
-        .runtime
-        .loaded
-        .memory_files
-        .iter()
-        .map(PathBuf::from)
-        .filter(|p| *p != lessons_file && p.is_file())
-        .collect();
+    // What loaded at startup, plus project files created since (by /init or
+    // the model); those load from the next session.
+    let mut files: Vec<PathBuf> = agent.runtime.loaded.memory_files.iter().map(PathBuf::from).collect();
+    for name in ["MECCHA.md", "AGENTS.md", ".meccha/MECCHA.md", ".meccha/memory/INDEX.md", "MECCHA.local.md"] {
+        let path = cwd.join(name);
+        let filled = std::fs::read_to_string(&path).map(|t| !t.trim().is_empty()).unwrap_or(false);
+        if filled && !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    files.retain(|p| *p != lessons_file && p.is_file());
     if files.is_empty() && lessons.is_empty() {
         out_note("No memory yet · /init writes MECCHA.md · # <lesson> remembers one thing", color);
         return;
