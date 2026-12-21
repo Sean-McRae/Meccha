@@ -2356,6 +2356,44 @@ struct SubagentMeta {
     agent_type: String,
     description: String,
     model: String,
+    /// How the run ended, so a resumed session can show it as it was shown
+    /// live (`Done (7 tool uses · 3m 20s)`).
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    tool_calls: usize,
+}
+
+/// Records of the subagents a saved session ran, read back from their
+/// `meta.json` (subagent records otherwise live only in memory).
+pub fn saved_subagent_records(session_dir: &Path) -> Vec<SubagentRecord> {
+    let Ok(entries) = std::fs::read_dir(session_dir.join("subagents")) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let meta = load_subagent_meta(&dir)?;
+            Some(SubagentRecord {
+                id: meta.id,
+                agent_type: meta.agent_type,
+                description: meta.description,
+                model: meta.model,
+                parent_id: String::new(),
+                status: if meta.status.is_empty() { "done".to_string() } else { meta.status },
+                started_at: String::new(),
+                duration_ms: meta.duration_ms,
+                turns: 0,
+                tool_calls: meta.tool_calls,
+                thinking: String::new(),
+                report: String::new(),
+                entries: Vec::new(),
+                prompt: String::new(),
+                session_dir: dir.display().to_string(),
+            })
+        })
+        .collect()
 }
 
 fn agent_slug(name: &str) -> String {
@@ -3141,13 +3179,6 @@ async fn run_subagent_inner(
     child.event_tx = None;
     drop(child_tx_opt);
     let _ = forward.await;
-    let meta = SubagentMeta {
-        id: child_session_id.clone(),
-        agent_type: agent_type.clone(),
-        description: description.clone(),
-        model: model.clone(),
-    };
-    save_subagent_state(&child_session_dir, &meta, &child.messages);
     let tool_calls = ctx
         .state
         .subagents
@@ -3158,6 +3189,16 @@ async fn run_subagent_inner(
         .map(|record| record.tool_calls)
         .unwrap_or(0);
     let status = if turn.is_error { "error" } else { "done" };
+    let meta = SubagentMeta {
+        id: child_session_id.clone(),
+        agent_type: agent_type.clone(),
+        description: description.clone(),
+        model: model.clone(),
+        status: status.to_string(),
+        duration_ms: turn.duration_ms,
+        tool_calls,
+    };
+    save_subagent_state(&child_session_dir, &meta, &child.messages);
     let report_for_record = if turn.result.trim().is_empty() {
         format!("Subagent '{}' finished without a text report.", agent_type)
     } else {

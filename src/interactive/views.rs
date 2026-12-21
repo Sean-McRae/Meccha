@@ -631,7 +631,12 @@ pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd
 /// the session.
 pub(crate) fn print_resumed(agent: &Agent, color: bool) {
     set_resumed(true);
-    let records = agent.state.subagents.lock().unwrap().clone();
+    let mut records = agent.state.subagents.lock().unwrap().clone();
+    for saved in crate::agent::saved_subagent_records(&agent.session_dir) {
+        if !records.iter().any(|r| r.id == saved.id) {
+            records.push(saved);
+        }
+    }
     let (lines, skipped) = replay_lines(&agent.messages, &records, &agent.runtime.cwd, crate::render::block_width(), color);
     write_out("\n");
     if skipped > 0 {
@@ -654,10 +659,10 @@ pub(crate) fn print_resumed(agent: &Agent, color: bool) {
         .unwrap_or_else(|| agent.session_id.chars().take(8).collect());
     let count = agent.messages.len();
     write_out("\n");
-    out_note(
-        &format!("Resumed \"{}\" · {count} message{}", shorten(&title, 60), if count == 1 { "" } else { "s" }),
-        color,
-    );
+    // One line: the title gives way to the width.
+    let tail = format!("\" · {count} message{}", if count == 1 { "" } else { "s" });
+    let room = crate::render::block_width().saturating_sub(2 + "Resumed \"".len() + theme::str_width(&tail)).max(12);
+    out_note(&format!("Resumed \"{}{tail}", shorten(&title, room - 1)), color);
 }
 
 /// The commands `/help` shows by default, grouped. Everything else is under
@@ -1914,7 +1919,7 @@ mod tests {
         assert!(text.contains("● Bash(python3 -m pytest -q)"), "{text}");
         assert!(text.contains("⎿  Error: Exit code 127"), "{text}");
         assert!(text.contains("● Bash(rm -rf build)\n  ⎿  Denied · \"keep the build\""), "{text}");
-        assert!(text.contains("● Task(Review store) · code-reviewer\n  ⎿  Done (0 tool uses · 0s)"), "{text}");
+        assert!(text.contains("● Task(Review store) · code-reviewer\n  ⎿  Done\n"), "{text}");
         assert!(text.contains("The store loses ids after a delete."), "{text}");
         assert!(!text.contains("agent_id") && !text.contains("## Findings"), "{text}");
         assert!(lines.iter().all(|l| theme::str_width(l) <= 80), "{text}");

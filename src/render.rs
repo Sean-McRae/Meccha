@@ -2792,7 +2792,12 @@ pub fn subagent_block(
         "interrupted" => theme::paint_hex(theme::ERROR, "Interrupted", color),
         _ => theme::paint_hex(theme::ERROR, "Failed", color),
     };
-    let mut rows = vec![format!("{label} {}", theme::paint_hex(theme::MUTED, &counts, color))];
+    // A replayed agent whose counts were not saved shows none.
+    let mut rows = vec![if uses == 0 && duration_ms == 0 {
+        label
+    } else {
+        format!("{label} {}", theme::paint_hex(theme::MUTED, &counts, color))
+    }];
     let lines: Vec<String> = summary
         .lines()
         .map(|l| sanitize(l.trim()))
