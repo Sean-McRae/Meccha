@@ -858,6 +858,8 @@ pub mod glyph {
     pub const TODO_ACTIVE: &str = "◼";
     pub const RADIO_ON: &str = "◉";
     pub const RADIO_OFF: &str = "○";
+    /// An agent that is not working right now (queued or waiting).
+    pub const AGENT_IDLE: &str = "◯";
     pub const CHECKBOX_ON: &str = "☒";
     pub const CHECKBOX_OFF: &str = "☐";
     /// Spinner frames, ping-ponged.

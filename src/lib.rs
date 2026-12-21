@@ -9,6 +9,7 @@ pub mod input;
 pub mod mascot;
 pub mod interactive;
 pub mod mcp;
+pub mod panel;
 pub mod permissions;
 pub mod provider;
 pub mod render;

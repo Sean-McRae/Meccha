@@ -67,11 +67,8 @@ directory) and fitted with `theme::fit_path`.
   ⎿  test result: ok. 63 passed
      … +12 lines (ctrl+o to expand)
 
-● Task(Audit error handling)                     subagent: live tree, then summary
-  ⎿  Read(src/error.rs)
-     Grep(unwrap\()
-     +6 more tool uses
-  ⎿  Done (8 tool uses · 41s)
+● Task(Audit error handling) · Explore           subagent: one block when it ends
+  ⎿  Done (8 tool uses · 41s)                     (live progress is in the agent panel)
 
 ✻ Thought for 4s (ctrl+o to show thinking)        thinking, collapsed after it ends
 ```
@@ -82,6 +79,8 @@ happens, then collapses to one line in scrollback (omitted when it took under
 transcript viewer (and printed inline with `--verbose`).
 
 Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
+(under an interrupted subagent block it joins that block's own row:
+`⎿  Interrupted (2 tool uses · 26s) · What should Meccha do instead?`)
 ("Interrupted" in `ERROR`, the rest muted), hanging under an unfinished tool
 call, or as its own block (after a blank line) after anything else. Edit and
 Write headers say `Update(path)`, or `Create(path)` when the file did not
@@ -142,9 +141,8 @@ terminals, drop backgrounds and color only the sign and text.
 
 Everything that is still happening lives in a live region at the bottom of
 the screen, redrawn in place, never in scrollback: the spinner, a rolling
-thinking preview, running subagents (one row each with their latest
-activity), and the steering composer. When something finishes it is printed
-once, permanently, into scrollback.
+thinking preview, running tools, the steering composer, and the agent panel.
+When something finishes it is printed once, permanently, into scrollback.
 
 ## Live status line
 
@@ -183,11 +181,72 @@ lost: queued messages and the draft return to the idle composer.
 
 Live region layout, top to bottom: the partial line of prose being streamed,
 running tools (`● Bash(cargo test)` with a muted, blinking bullet and
-`⎿  Running… (12s)` after 2s), running subagents (header, last three
-activities, `+N more tool uses (12s)`; one `◦ type · description — latest
-(12s)` row each when they would not fit), a blank row, the status line, the
-thinking preview (`⎿` + last two dim italic lines), and the composer. Rows
-are clipped to the terminal width and the region to its height.
+`⎿  Running… (12s)` after 2s), a blank row, the status line, the
+thinking preview (`⎿` + last two dim italic lines), the composer, and the
+agent panel. Rows are clipped to the terminal width and the region to its
+height.
+
+## Agent panel
+
+```
+──────────────────────────────────────────────────────────────────────
+❯ Message Meccha while it works
+──────────────────────────────────────────────────────────────────────
+  ↓ to view agents                                  ⏵⏵ accept edits on
+
+  ● main
+  ✻ ext/uri     Reading php_uri.c                    1m 03s · ↓ 12k tokens
+  ✻ ext/phar    Searching PHAR_GET_32                   54s · ↓ 9.8k tokens
+  ◯ coordinate  waiting on 2 agents                  2m 10s · ↓ 4.1k tokens
+    ✻ zip       Running make test                       12s · ↓ 1.2k tokens
+  ◯ ext/dom     queued #3
+  +42 queued · 17 done
+```
+
+- One row per subagent under the composer footer (after a blank row), only
+  while the turn has subagents. `● main` (`BRAND`) comes first.
+- Row: status glyph, short name, current activity in plain words (`MUTED`),
+  and `elapsed · ↓ tokens` right-aligned in `SUBTLE`. Glyphs: running is the
+  spinner in `BRAND`; queued `◯` `SUBTLE` with `queued #N`; waiting (lent its
+  slot to its children) `◯` `MUTED` with `waiting on N agents`; finished `✓`
+  `SUCCESS` / `✗` `ERROR` for 2.5s, then the row collapses (the finished
+  `● Task(…)` block is already in scrollback).
+- Names are the words of the description that set an agent apart from its
+  siblings (`Audit ext/uri for memory bugs` → `ext/uri`), at most two words
+  and 14 columns, numbered when they collide; the agent type when there is
+  no description. Children indent two columns under their parent.
+- Activity: `Reading file.rs`, `Editing file.rs`, `Searching pattern`,
+  `Finding **/*.py`, `Running cargo test`, `Fetching host`, `Thinking`,
+  `Starting`; ` ✗` is appended when the last tool failed. Tokens are the
+  scheduler's exact count when reported, else estimated from activity.
+- Budget: up to two fifths of the terminal height (at least `main` and one
+  more row). When agents do not fit, the most relevant are shown (running,
+  waiting, just finished, queued; the selected agent always), in tree order,
+  and a muted summary row counts the rest: `+3 running · 42 queued · 17 done`.
+- Narrow terminals drop tokens first, then the time; the activity is cut
+  with `…`; the name column never exceeds a third of the width.
+- Navigation: `↓` on an empty composer moves focus into the panel (the
+  footer reads `↑↓ select · enter to view · esc to go back`, the composer
+  cursor is hidden, the selected row gets a `BRAND_BRIGHT` `❯` and bold name).
+  `↑`/`↓` move (↑ past `main` returns to the composer), Enter or → opens,
+  Esc or ← returns to the composer and never interrupts; typing anything
+  returns to the composer with that key. `↑` on an empty composer still takes
+  back the newest queued message.
+- Enter opens the agent's session in the full-screen viewer, live: it opens
+  at the latest step and follows the agent while it runs; ←/→ move between
+  agents; Esc/q return to the turn with the live region intact. `main` opens
+  the transcript. The turn keeps running underneath; its output is deferred
+  and printed when the viewer closes. A permission dialog closes the viewer
+  so it can ask.
+- Mouse: while the panel has focus (and only then, so the terminal keeps
+  its own wheel scrolling and text selection the rest of the time), SGR mouse
+  reporting is on: a click on a row opens it, the wheel moves the selection.
+  The click row is mapped through a cursor position report (the cursor rests
+  on the region's last row). Reporting is turned off when focus leaves, when
+  the viewer opens, when the turn ends, and on every exit path.
+- After the turn, agents still running in the background turn the idle
+  footer into `2 agents running · ↓ to view`; ↓ on the empty composer opens
+  the `/subagents` browser, which updates live.
 
 ## Welcome
 
@@ -219,7 +278,11 @@ header instead: `✻ Meccha vX · model · cwd`.
   ? for shortcuts                    ⏵⏵ accept edits on (shift+tab to cycle)
 ```
 
-- `─` rules above and below at content width (`SUBTLE`), no side borders, so
+- `─` rules above and below (`SUBTLE`), one column short of the terminal
+  width (at most 120), the same idle and mid-turn so the frame never changes
+  size when a turn starts or ends. No row ever fills the last column: the
+  terminal would join it with the next row when it reflows after a resize.
+  No side borders, so
   the frame renders reliably inside rustyline. Both rules and the footer are
   visible while typing. The chevron is `BRAND`; rules and chevron tint
   `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for `#`.
@@ -345,6 +408,8 @@ Permission and question dialogs are arrow-key menus:
 | Ctrl+D | composer (empty) | exit |
 | Shift+Tab | composer | cycle permission mode |
 | Ctrl+O | composer | open transcript viewer |
+| ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
+| ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
 | Ctrl+L | composer | clear screen |
 | Ctrl+R | composer | search history |
 | ↑ / ↓ | composer | history |
