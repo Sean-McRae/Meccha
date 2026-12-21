@@ -19,6 +19,18 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## v0.5.0 (2026-12-21)
+
+- `cargo test`: 303 + 5 passed, 2 ignored; release build warning-free.
+- Looping, root causes (from a real looping session plus replication runs of Playwright crawling, 1,000-line single-file apps, process juggling, and multi-prompt debugging on v0.4.0 and the fixed build):
+  - the server decoded greedily when no sampling was sent: same prompt, identical replies
+  - all past thinking was replayed to a non-Anthropic server
+  - signal-killed commands gave a bare `(no output)`
+  - cut-off tool calls were executed
+  - an oversized auto-review report triggered ~100k-character triage and reasoning cutoffs on both builds
+  All are fixed; loop detectors and nudges are removed. A retest of the auto-review case on the final build is pending.
+- Live (tmux, release build): a read-only `cd <cwd> && git status && ls | head` ran without a dialog under the header `Bash(git status --short && ls -la | head -3)`; exit 127 showed a red bullet and `Error: Exit code 127`; mid-turn cursor editing gave `fix Xteh typo`; `waiting for model` showed during a backend stall; the fox intro was checked frame by frame at 100 and 160 cols.
+
 ## v0.4.0 (2026-12-21)
 
 - `cargo test`: 270 + 5 passed, 2 ignored; release build warning-free.
