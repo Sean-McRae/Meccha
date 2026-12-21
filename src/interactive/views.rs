@@ -391,7 +391,10 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     let max_width = composer_width().max(20);
     let motion = crate::mascot::current_motion(color);
     let text_width = max_width.saturating_sub(4 + crate::mascot::WIDTH + FOX_GAP);
-    let with_fox = motion != crate::mascot::Motion::Hidden && text_width >= FOX_MIN_TEXT;
+    // Narrow or short terminals get the text-only box.
+    let with_fox = motion != crate::mascot::Motion::Hidden
+        && text_width >= FOX_MIN_TEXT
+        && crate::mascot::tall_enough(crate::mascot::term_rows());
     let inner = if with_fox { text_width } else { max_width.saturating_sub(4) };
     // Two columns of indent: a long path fills the box to the rule width.
     let cwd = cwd_line(agent, inner.saturating_sub(2));
@@ -408,7 +411,13 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     let mut fox = WelcomeFox::default();
     if with_fox {
         let painter = crate::mascot::current_painter();
-        let rows = painter.rows(crate::mascot::Pose::default());
+        // An animated fox drops in once the composer is up; until then
+        // its corner of the box is empty.
+        let rows = if motion == crate::mascot::Motion::Animated {
+            painter.blank()
+        } else {
+            painter.rows(crate::mascot::Pose::default())
+        };
         for (plain, styled) in lines.iter_mut() {
             *styled = theme::truncate_visible(styled, text_width);
             if theme::str_width(plain) > text_width {
@@ -1812,7 +1821,8 @@ mod tests {
 
     #[test]
     fn welcome_fox_sits_left_of_centered_text_and_is_measured() {
-        let fox: Vec<String> = (0..crate::mascot::ROWS).map(|i| format!("{i}").repeat(crate::mascot::WIDTH)).collect();
+        let fox: Vec<String> =
+            (0..crate::mascot::ROWS).map(|i| char::from(b'a' + i as u8).to_string().repeat(crate::mascot::WIDTH)).collect();
         let text = vec![
             ("title".to_string(), "title".to_string()),
             (String::new(), String::new()),
@@ -1824,8 +1834,9 @@ mod tests {
         assert_eq!(fox_top, 0);
         // Text centered on the fox, after the art and a gap.
         let pad = " ".repeat(crate::mascot::WIDTH + FOX_GAP);
-        assert_eq!(lines[2].1, format!("{}{}title", fox[2], " ".repeat(FOX_GAP)));
-        assert_eq!(lines[2].0, format!("{pad}title"));
+        let mid = (crate::mascot::ROWS - text.len()) / 2;
+        assert_eq!(lines[mid].1, format!("{}{}title", fox[mid], " ".repeat(FOX_GAP)));
+        assert_eq!(lines[mid].0, format!("{pad}title"));
         assert_eq!(lines[0].0.trim(), "");
         // Count rows from the fox's top row to the cursor in the real box.
         let boxed = content_box(&lines, theme::BRAND, 100, false);
@@ -1833,10 +1844,10 @@ mod tests {
         let below = boxed[start..].matches('\n').count();
         assert_eq!(below, fox_rows_up(lines.len(), fox_top));
         // Taller text (a provider problem): the fox is centered instead.
-        let tall: Vec<(String, String)> = (0..12).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
+        let tall: Vec<(String, String)> = (0..14).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
         let (lines, fox_top) = fox_beside(&fox, &tall);
-        assert_eq!(lines.len(), 12);
-        assert_eq!(fox_top, (12 - crate::mascot::ROWS) / 2);
+        assert_eq!(lines.len(), 14);
+        assert_eq!(fox_top, (14 - crate::mascot::ROWS) / 2);
         let boxed = content_box(&lines, theme::BRAND, 100, false);
         let start = boxed.find(&fox[0]).unwrap();
         assert_eq!(boxed[start..].matches('\n').count(), fox_rows_up(lines.len(), fox_top));
