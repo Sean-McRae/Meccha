@@ -359,12 +359,16 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
             }
             Err(ReadlineError::Interrupted) => {
-                let (action, saved_input, hint) = {
+                let (action, saved_input, shown, hint) = {
                     let mut state = shared.state.lock().unwrap();
-                    (state.action.take(), state.saved_input.take(), state.last_hint.clone())
+                    (
+                        state.action.take(),
+                        state.saved_input.take(),
+                        state.last_line.clone(),
+                        state.last_hint.clone(),
+                    )
                 };
-                let saved_line = saved_input.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
-                let rows = layout_end_row(&format!("{raw_prompt}{saved_line}{hint}"), cols) + 1;
+                let rows = layout_end_row(&format!("{raw_prompt}{shown}{hint}"), cols) + 1;
                 erase_up(rows + 1);
                 pending = saved_input;
                 match action {
@@ -381,7 +385,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                             write_out(&theme::status_err(&format!("{err:#}"), color));
                         }
                     }
-                    None => {}
+                    Some(ComposerAction::Reenter) | None => {}
                 }
             }
             Err(ReadlineError::Eof) => {
@@ -420,7 +424,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
 
 /// `# lesson`: save a durable lesson and confirm under the echo.
 fn remember(agent: &mut Agent, lesson: &str, color: bool) {
-    write_out(&user_echo(&format!("# {lesson}"), "#", theme::MODE_MEMORY, color));
+    write_out(&user_echo(lesson, "#", theme::MODE_MEMORY, color));
     if lesson.is_empty() {
         write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a lesson after #, e.g. # run tests with cargo nextest", color)], color));
         return;
@@ -448,7 +452,7 @@ fn remember(agent: &mut Agent, lesson: &str, color: bool) {
 
 /// `! command`: run a shell command directly and show its output under the echo.
 async fn run_shell(agent: &Agent, command: &str, color: bool) {
-    write_out(&user_echo(&format!("! {command}"), "!", theme::MODE_SHELL, color));
+    write_out(&user_echo(command, "!", theme::MODE_SHELL, color));
     if command.is_empty() {
         write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a command after !, e.g. ! git status", color)], color));
         return;
@@ -482,22 +486,67 @@ async fn run_shell(agent: &Agent, command: &str, color: bool) {
         return;
     };
     let width = theme::content_width().saturating_sub(5).max(20);
-    let hex = if outcome.is_error { theme::ERROR } else { theme::TEXT };
-    let all: Vec<&str> = outcome.output.trim_end().lines().collect();
-    if all.iter().all(|l| l.trim().is_empty()) {
-        write_out(&result_block(&[theme::paint_hex(theme::MUTED, "(No output)", color)], color));
-        return;
+    let parsed = parse_shell_output(&outcome.output);
+    let mut styled: Vec<(String, &str)> = Vec::new();
+    for line in parsed.stdout.lines() {
+        styled.push((line.to_string(), theme::TEXT));
+    }
+    for line in parsed.stderr.lines() {
+        styled.push((line.to_string(), if outcome.is_error { theme::ERROR } else { theme::MUTED }));
+    }
+    while styled.last().map(|(l, _)| l.trim().is_empty()).unwrap_or(false) {
+        styled.pop();
     }
     let max_lines = 30usize;
-    let mut lines: Vec<String> = all
+    let total = styled.len();
+    let mut lines: Vec<String> = styled
         .iter()
         .take(max_lines)
-        .map(|l| theme::paint_hex(hex, &theme::truncate_visible(&l.replace('\t', "    "), width), color))
+        .map(|(l, hex)| theme::paint_hex(hex, &theme::truncate_visible(&l.replace('\t', "    "), width), color))
         .collect();
-    if all.len() > max_lines {
-        lines.push(theme::paint_hex(theme::MUTED, &format!("… +{} lines", all.len() - max_lines), color));
+    if total > max_lines {
+        lines.push(theme::paint_hex(theme::MUTED, &format!("… +{} lines", total - max_lines), color));
+    }
+    match parsed.exit_code {
+        Some(code) if code != 0 => lines.push(theme::paint_hex(
+            if outcome.is_error { theme::ERROR } else { theme::MUTED },
+            &format!("Exit code {code}"),
+            color,
+        )),
+        _ => {}
+    }
+    if lines.is_empty() {
+        lines.push(theme::paint_hex(theme::MUTED, "(No output)", color));
     }
     write_out(&result_block(&lines, color));
+}
+
+pub(crate) struct ShellOutput {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: Option<i32>,
+}
+
+/// Split the Bash tool's `stdout:` / `stderr:` / `Exit code:` envelope.
+pub(crate) fn parse_shell_output(output: &str) -> ShellOutput {
+    let mut body = output.trim_end().to_string();
+    let mut exit_code = None;
+    if let Some((rest, code)) = body.rsplit_once("Exit code: ") {
+        if let Ok(value) = code.trim().parse::<i32>() {
+            exit_code = Some(value);
+            body = rest.trim_end().to_string();
+        }
+    }
+    let (out_part, err_part) = if let Some(rest) = body.strip_prefix("stderr:\n") {
+        (String::new(), rest.to_string())
+    } else if let Some((out, err)) = body.split_once("\n\nstderr:\n") {
+        (out.to_string(), err.to_string())
+    } else {
+        (body.clone(), String::new())
+    };
+    let stdout = out_part.strip_prefix("stdout:\n").unwrap_or(&out_part).to_string();
+    let stdout = if stdout.trim() == "(no output)" { String::new() } else { stdout };
+    ShellOutput { stdout, stderr: err_part, exit_code }
 }
 
 fn print_config_warnings(agent: &Agent, color: bool) {
@@ -508,3 +557,27 @@ fn print_config_warnings(agent: &Agent, color: bool) {
 
 #[allow(dead_code)]
 pub(crate) fn _keep(_: AgentEvent, _: Arc<InteractivePrompter>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_envelope_is_split() {
+        let p = parse_shell_output("stdout:\na\n\nb\n\nstderr:\noops\n\nExit code: 2");
+        assert_eq!(p.stdout, "a\n\nb");
+        assert_eq!(p.stderr, "oops");
+        assert_eq!(p.exit_code, Some(2));
+        let p = parse_shell_output("(no output)\n\nExit code: 0");
+        assert_eq!(p.stdout, "");
+        assert_eq!(p.exit_code, Some(0));
+        let p = parse_shell_output("stderr:\nbad");
+        assert_eq!(p.stderr, "bad");
+    }
+
+    #[test]
+    fn lighten_moves_toward_white() {
+        assert_eq!(lighten("000000", 0.5), "808080");
+        assert_eq!(lighten("#ffffff", 0.3), "ffffff");
+    }
+}

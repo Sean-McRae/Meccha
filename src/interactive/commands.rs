@@ -61,6 +61,20 @@ pub(crate) async fn handle_slash(
         Some((c, rest)) => (c.to_ascii_lowercase(), rest.trim()),
         None => (raw.to_ascii_lowercase(), ""),
     };
+    // Commands that print directly get a blank line under the user echo;
+    // commands that run a model turn leave spacing to the renderer.
+    let runs_turn = match cmd.as_str() {
+        "review" | "init" | "verify" | "ship" | "ux" => true,
+        "plan" | "research" | "spec" => !args.is_empty(),
+        "exit" | "quit" | "q" | "clear" | "new" | "reset" | "transcript" => true,
+        other => {
+            agent.runtime.loaded.commands.contains_key(other)
+                || agent.runtime.loaded.skills.contains_key(other)
+        }
+    };
+    if !runs_turn {
+        write_out("\n");
+    }
     match cmd.as_str() {
         "exit" | "quit" | "q" => return Ok(true),
         "" | "help" | "h" | "?" | "commands" | "shortcuts" => print_command_palette(agent, color),
@@ -766,8 +780,7 @@ pub(crate) async fn handle_slash(
                     .session_meta()
                     .and_then(|meta| meta.title.clone())
                     .unwrap_or_else(|| "untitled".to_string());
-                out_kv(&[("session", current)], color);
-                out_usage("/rename <name>", color);
+                out_note(&format!("Session name: {current} · /rename <name> to change it"), color);
             } else if let Some(session) = agent.session.as_mut() {
                 session.set_title(name)?;
                 out_ok(&format!("Renamed session to {name}"), color);

@@ -43,13 +43,14 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Code", "/rewind [n]", "Restore the last n file changes"),
     ("Code", "/checkpoints", "List file checkpoints you can rewind to"),
     ("Workflow", "/workflow", "Show the optional workflow stations"),
-    ("Workflow", "/goal [goal|status|clear]", "Set a long-horizon mission and keep working"),
+    ("Workflow", "/goal [goal]", "Set a long-horizon mission and keep working"),
     ("Workflow", "/spec <task>", "Write a spec with acceptance criteria"),
     ("Workflow", "/research <question>", "Research the web and report with citations"),
     ("Workflow", "/verify [focus]", "Run focused checks and report evidence"),
     ("Workflow", "/ship [message]", "Verify, review, and commit (add 'push' to push)"),
     ("Agents & tools", "/agents", "List available subagent types"),
     ("Agents & tools", "/subagents [id]", "Browse subagents spawned in this session"),
+    ("Agents & tools", "/skills", "List available skills"),
     ("Agents & tools", "/mcp", "Show MCP server status"),
     ("Agents & tools", "/hooks", "Show configured hooks"),
     ("Agents & tools", "/todos", "Show the current todo list"),
@@ -327,6 +328,9 @@ pub(crate) fn middle_ellipsis(text: &str, max: usize) -> String {
 pub(crate) enum ComposerAction {
     ClearScreen,
     Transcript,
+    /// Redraw the composer with `saved_input` (used for `\`+Enter newlines,
+    /// which rustyline cannot express as a single command).
+    Reenter,
 }
 
 pub(crate) struct ComposerState {
@@ -346,6 +350,10 @@ pub(crate) struct ComposerState {
     pub(crate) accept_override: Option<String>,
     pub(crate) last_line: String,
     pub(crate) last_hint: String,
+    /// Set when Up/Down fell through to history; the next rendered line is
+    /// a recalled entry, and arrows keep browsing history while it is shown.
+    pub(crate) pending_history: bool,
+    pub(crate) history_line: Option<String>,
 }
 
 impl Default for ComposerState {
@@ -366,6 +374,8 @@ impl Default for ComposerState {
             accept_override: None,
             last_line: String::new(),
             last_hint: String::new(),
+            pending_history: false,
+            history_line: None,
         }
     }
 }
@@ -406,8 +416,6 @@ pub(crate) struct Menu {
     pub(crate) kind: MenuKind,
     pub(crate) key: String,
     pub(crate) items: Vec<MenuItem>,
-    /// Characters before the cursor that the replacement overwrites.
-    pub(crate) token_chars: usize,
 }
 
 impl Shared {
@@ -435,7 +443,6 @@ impl Shared {
                 kind: MenuKind::Slash,
                 key: line.to_string(),
                 items,
-                token_chars: line.chars().count(),
             });
         }
         if let Some((at, query)) = at_token(before) {
@@ -458,7 +465,6 @@ impl Shared {
                 kind: MenuKind::File,
                 key: before[at..].to_string(),
                 items,
-                token_chars: before[at..].chars().count(),
             });
         }
         None
@@ -466,6 +472,9 @@ impl Shared {
 
     /// The menu only if it is visible (not dismissed with Esc, has items).
     fn open_menu(&self, line: &str, pos: usize) -> Option<Menu> {
+        if self.state.lock().unwrap().history_line.as_deref() == Some(line) {
+            return None;
+        }
         let menu = self.menu(line, pos)?;
         let state = self.state.lock().unwrap();
         if state.menu_dismissed.as_deref() == Some(menu.key.as_str()) || menu.items.is_empty() {
@@ -669,6 +678,15 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
 /// The text rendered after the input: placeholder, bottom rule, and the
 /// footer, menu, or shortcuts panel below it.
 pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool) -> String {
+    {
+        let mut state = shared.state.lock().unwrap();
+        if state.pending_history {
+            state.pending_history = false;
+            state.history_line = Some(line.to_string());
+        } else if state.history_line.as_deref() != Some(line) {
+            state.history_line = None;
+        }
+    }
     let menu = shared.open_menu(line, pos);
     let selected = menu.as_ref().map(|m| shared.selected_index(m)).unwrap_or(0);
     let mut state = shared.state.lock().unwrap();
@@ -937,7 +955,10 @@ impl ConditionalEventHandler for KeyHandler {
                 Some(Cmd::Noop)
             }
             Key::Up | Key::Down => {
-                let menu = shared.open_menu(line, pos)?;
+                let Some(menu) = shared.open_menu(line, pos) else {
+                    shared.state.lock().unwrap().pending_history = true;
+                    return None;
+                };
                 let selected = shared.selected_index(&menu);
                 let count = menu.items.len();
                 let next = if matches!(self.key, Key::Up) {
@@ -954,19 +975,22 @@ impl ConditionalEventHandler for KeyHandler {
                 let Some(menu) = shared.open_menu(line, pos) else {
                     return Some(Cmd::Noop);
                 };
-                Some(complete_cmd(&menu, shared.selected_index(&menu)))
+                Some(complete_cmd(shared, line, pos, &menu, shared.selected_index(&menu)))
             }
             Key::Enter => {
                 if pos > 0 && line[..pos].ends_with('\\') {
-                    return Some(Cmd::Replace(
-                        Movement::BackwardChar(1),
-                        Some("\n".to_string()),
+                    let mut state = shared.state.lock().unwrap();
+                    state.saved_input = Some((
+                        format!("{}\n{}", &line[..pos - 1], &line[pos..]),
+                        pos,
                     ));
+                    state.action = Some(ComposerAction::Reenter);
+                    return Some(Cmd::Interrupt);
                 }
                 let menu = shared.open_menu(line, pos)?;
                 let selected = shared.selected_index(&menu);
                 match menu.kind {
-                    MenuKind::File => Some(complete_cmd(&menu, selected)),
+                    MenuKind::File => Some(complete_cmd(shared, line, pos, &menu, selected)),
                     MenuKind::Slash => {
                         let item = &menu.items[selected];
                         if !item.replacement.eq_ignore_ascii_case(line) {
@@ -1000,13 +1024,27 @@ impl ConditionalEventHandler for KeyHandler {
     }
 }
 
-fn complete_cmd(menu: &Menu, selected: usize) -> Cmd {
+/// The input after choosing `selected`: (new line, new cursor byte offset).
+pub(crate) fn apply_completion(line: &str, pos: usize, menu: &Menu, selected: usize) -> (String, usize) {
     let item = &menu.items[selected];
     let text = match menu.kind {
         MenuKind::Slash => format!("{} ", item.replacement),
         MenuKind::File => item.replacement.clone(),
     };
-    Cmd::Replace(Movement::BackwardChar(menu.token_chars), Some(text))
+    let pos = pos.min(line.len());
+    let start = pos.saturating_sub(menu.key.len());
+    let start = if line.is_char_boundary(start) { start } else { pos };
+    let new_line = format!("{}{}{}", &line[..start], text, &line[pos..]);
+    (new_line, start + text.len())
+}
+
+/// Apply a completion by re-entering the composer with the new input;
+/// rustyline's own replace leaves the cursor before inserted text.
+fn complete_cmd(shared: &Shared, line: &str, pos: usize, menu: &Menu, selected: usize) -> Cmd {
+    let mut state = shared.state.lock().unwrap();
+    state.saved_input = Some(apply_completion(line, pos, menu, selected));
+    state.action = Some(ComposerAction::Reenter);
+    Cmd::Interrupt
 }
 
 /// Install the composer key bindings on the editor.
@@ -1115,6 +1153,18 @@ mod tests {
     }
 
     #[test]
+    fn completion_replaces_token_and_moves_cursor() {
+        let menu = Menu {
+            kind: MenuKind::File,
+            key: "@ma".into(),
+            items: vec![MenuItem { label: "src/main.rs".into(), description: String::new(), replacement: "@src/main.rs ".into() }],
+        };
+        let (line, pos) = apply_completion("see @ma now", 7, &menu, 0);
+        assert_eq!(line, "see @src/main.rs  now");
+        assert_eq!(&line[..pos], "see @src/main.rs ");
+    }
+
+    #[test]
     fn menu_rows_fit_width() {
         let menu = Menu {
             kind: MenuKind::Slash,
@@ -1127,7 +1177,6 @@ mod tests {
                     replacement: e.command().into(),
                 })
                 .collect(),
-            token_chars: 1,
         };
         for width in [40usize, 60, 110] {
             let rows = render_menu(&menu, 10, width, false);

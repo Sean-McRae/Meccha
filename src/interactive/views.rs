@@ -275,7 +275,7 @@ pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
     let state = agent.harness_state();
     let Some(mission) = &state.mission else {
-        out_note("No active mission. /goal <goal> sets one; Meccha keeps working through its criteria and audits before finishing.", color);
+        out_note("No active mission · /goal <goal> sets one", color);
         return;
     };
     let status_hex = match mission.status.as_str() {
@@ -908,13 +908,9 @@ pub(crate) fn print_sessions(cwd: &Path, current: &str, color: bool) {
                     } else {
                         String::new()
                     };
-                    let name = format!(
-                        "{}  {}",
-                        theme::paint_hex(theme::MUTED, &id, color),
-                        theme::paint_hex(theme::TEXT, &shorten(&info.title, 48), color)
-                    );
+                    let name = theme::paint_hex(theme::TEXT, &shorten(&info.title, 44), color);
                     let desc = format!(
-                        "{} · {} message{}",
+                        "{id} · {} · {} message{}",
                         relative_time(&info.updated_at),
                         info.message_count,
                         if info.message_count == 1 { "" } else { "s" }
@@ -987,6 +983,9 @@ pub(crate) fn out_kv(rows: &[(&str, String)], color: bool) {
         let pad = " ".repeat(key_w.saturating_sub(theme::str_width(key)) + 2);
         let parts: Vec<String> = if value.contains('\x1b') {
             vec![theme::truncate_visible(value, avail)]
+        } else if !value.contains(char::is_whitespace) {
+            // Paths and identifiers: shorten in the middle rather than wrap.
+            vec![theme::paint_hex(theme::TEXT, &middle_ellipsis(value, avail), color)]
         } else {
             theme::wrap_plain(value, avail)
                 .into_iter()
@@ -1012,7 +1011,7 @@ pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
         .map(|(_, n, _)| theme::visible_width(n))
         .max()
         .unwrap_or(0)
-        .min(26);
+        .min(out_width() / 2);
     let has_marker = rows.iter().any(|(m, _, _)| !m.is_empty());
     let lead = if has_marker { 6 } else { 4 };
     let avail = out_width().saturating_sub(lead + name_w + 2);
