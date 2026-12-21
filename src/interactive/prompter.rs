@@ -227,7 +227,7 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
                 format!("{description} · {kind}")
             };
             push_wrapped(&mut lines, &head, &text, 2);
-            let prompt = str_field(input, "prompt");
+            let prompt = crate::shell::relativize_paths(str_field(input, "prompt"), &cwd());
             if !prompt.trim().is_empty() {
                 push_wrapped(&mut lines, prompt.trim(), &muted, usize::MAX);
             }
