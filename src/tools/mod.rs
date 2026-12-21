@@ -915,6 +915,10 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let background = ctx.state.background.lock().unwrap().get(id).cloned();
     if let Some(task) = background {
         if let Some(child) = task.child.lock().unwrap().as_mut() {
+            // The whole group: whatever the command started stops too.
+            if let Some(pid) = child.id() {
+                crate::tools::shell::stop_group(pid as i32);
+            }
             let _ = child.start_kill();
         }
         *task.status.lock().unwrap() = "stopped".to_string();

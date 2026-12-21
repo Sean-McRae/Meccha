@@ -1383,6 +1383,8 @@ async fn run_session_end(agent: &Agent, reason: &str, verbose: bool) {
 }
 
 async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions) -> TurnResult {
+    // SIGTERM / SIGINT / SIGHUP stop the commands this run started, too.
+    meccha::input::install_headless_exit_handlers();
     let (tx, rx) = unbounded_channel();
     // Plain `-p` is silent on stderr until the answer; on a terminal, show a
     // self-erasing status line so long runs do not look hung. stdout stays
@@ -1537,6 +1539,9 @@ async fn main() {
             1
         }
     };
+    // Commands this session started (and what they left running) never
+    // outlive it.
+    meccha::tools::shell::stop_all_commands();
     std::process::exit(code);
 }
 
