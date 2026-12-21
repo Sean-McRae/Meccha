@@ -101,6 +101,19 @@ pub struct SelectSpec<'a> {
 /// How long after opening a dialog ignores answer keys (see `is_type_ahead`).
 const TYPE_AHEAD_GUARD: Duration = Duration::from_millis(350);
 
+/// After typing, how long the keyboard must be quiet before a digit or Enter
+/// answers an approval dialog.
+const TYPING_PAUSE: Duration = Duration::from_millis(700);
+
+/// The text a key would type, for handing stray typing to the composer draft.
+fn typed_text(key: &Key) -> Option<String> {
+    match key {
+        Key::Char(ch) => Some(ch.to_string()),
+        Key::Paste(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 /// Keys that could answer a dialog by accident when typed ahead. Navigation,
 /// Esc, and Ctrl+C always work.
 fn is_type_ahead(key: &Key) -> bool {
@@ -205,6 +218,7 @@ impl Dialog {
         // Keys that arrive right as the dialog appears were typed for
         // something else (steering, the composer): never let them answer.
         let opened = std::time::Instant::now();
+        let mut last_typed: Option<std::time::Instant> = None;
         loop {
             let (width, height) = screen_size();
             let frame = render(spec, &state, width, height);
@@ -220,7 +234,33 @@ impl Dialog {
                 }
             };
             if opened.elapsed() < TYPE_AHEAD_GUARD && is_type_ahead(&key) {
+                if !spec.type_to_edit {
+                    if let Some(text) = typed_text(&key) {
+                        crate::input::append_to_draft(&text);
+                        last_typed = Some(std::time::Instant::now());
+                    }
+                }
                 continue;
+            }
+            // Approval dialogs open on their own while the user may be typing
+            // a message: letters, j/k, and digits or Enter that arrive in the
+            // middle of typing go to the composer draft, never to the dialog.
+            if !spec.type_to_edit && !state.editing(spec) {
+                let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
+                let to_draft = match &key {
+                    Key::Char(ch) if ch.is_ascii_digit() => typing,
+                    Key::Enter => typing,
+                    Key::Char(ch) => !spec.hotkeys.iter().any(|(k, _)| *k == ch.to_ascii_lowercase()),
+                    Key::Paste(_) => true,
+                    _ => false,
+                };
+                if to_draft {
+                    if let Some(text) = typed_text(&key) {
+                        crate::input::append_to_draft(&text);
+                    }
+                    last_typed = Some(std::time::Instant::now());
+                    continue;
+                }
             }
             if let Some(outcome) = state.handle(spec, key) {
                 self.painter.erase();

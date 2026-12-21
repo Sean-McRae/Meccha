@@ -1419,6 +1419,16 @@ impl Drop for TurnInput {
     }
 }
 
+/// Append text to the running turn's composer draft (keys typed while a
+/// dialog was open that were meant for the composer).
+pub fn append_to_draft(text: &str) {
+    if let Some(session) = active_session() {
+        if session.state.steer_enabled.load(Ordering::SeqCst) {
+            session.state.steer_buffer.lock().unwrap().push_str(text);
+        }
+    }
+}
+
 /// Messages queued and text typed during the last turn that never reached the
 /// model: (queued messages, unsent draft).
 static LEFTOVER: Mutex<(Vec<String>, String)> = Mutex::new((Vec::new(), String::new()));
