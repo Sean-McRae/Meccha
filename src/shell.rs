@@ -103,6 +103,9 @@ impl Parser<'_> {
     fn clone_run(&mut self) -> Option<Vec<Segment>> {
         let mut segments = Vec::new();
         let mut seg = SegBuilder::new(0);
+        // Open `( … )` subshell groups. Their commands are read like any
+        // others; a redirection on the group must not write a file.
+        let mut depth = 0usize;
         loop {
             self.skip_blanks();
             let Some(c) = self.peek(0) else { break };
@@ -137,6 +140,43 @@ impl Parser<'_> {
                         self.pos += 1;
                     }
                 }
+                '(' if seg.is_empty() => {
+                    depth += 1;
+                    self.pos += 1;
+                    seg = SegBuilder::new(self.offset());
+                }
+                ')' if depth > 0 && !seg.is_empty() || depth > 0 && seg.redirects.is_empty() && !segments.is_empty() => {
+                    depth -= 1;
+                    let end = self.offset();
+                    self.pos += 1;
+                    seg.finish(self.src, end, "", &mut segments);
+                    seg = SegBuilder::new(self.offset());
+                    // Redirections after `)` apply to the whole group.
+                    loop {
+                        self.skip_blanks();
+                        match self.redirect()? {
+                            Some(redirect) => {
+                                let probe = Segment {
+                                    raw: String::new(),
+                                    start: 0,
+                                    end: 0,
+                                    words: Vec::new(),
+                                    assignments: Vec::new(),
+                                    redirects: vec![redirect],
+                                    op: String::new(),
+                                };
+                                if probe.writes_file() {
+                                    return None;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    // Only an operator (or the end) may follow a group.
+                    if !matches!(self.peek(0), None | Some('&' | '|' | ';' | '\n' | ')')) {
+                        return None;
+                    }
+                }
                 '(' | ')' => return None,
                 _ => {
                     if let Some(redirect) = self.redirect()? {
@@ -155,6 +195,9 @@ impl Parser<'_> {
                     }
                 }
             }
+        }
+        if depth > 0 {
+            return None;
         }
         let end = self.src.len();
         seg.finish(self.src, end, "", &mut segments);
@@ -225,7 +268,9 @@ impl Parser<'_> {
             match c {
                 ' ' | '\t' | '\r' | '\n' | ';' | '|' | '<' | '>' => break,
                 '&' => break,
-                '(' | ')' => {
+                // Ends a `( … )` group; the parser refuses it elsewhere.
+                ')' => break,
+                '(' => {
                     // `name()` function definitions and `@(…)` globs.
                     return None;
                 }
@@ -303,6 +348,10 @@ struct SegBuilder {
 impl SegBuilder {
     fn new(start: usize) -> Self {
         Self { start, words: Vec::new(), assignments: Vec::new(), redirects: Vec::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.assignments.is_empty() && self.redirects.is_empty()
     }
 
     fn finish(self, src: &str, end: usize, op: &str, out: &mut Vec<Segment>) {
@@ -842,8 +891,11 @@ mod tests {
             "cat $(rm x)",
             "echo `rm x`",
             "echo \"$(rm x)\"",
-            "(rm x)",
             "{ rm x; }",
+            "(ls) > out",
+            "(ls",
+            "ls)",
+            "(ls)x",
             "cat <<EOF\nhi\nEOF",
             "diff <(ls a) <(ls b)",
             "echo 'unterminated",
@@ -891,6 +943,8 @@ mod tests {
             "cargo metadata --format-version 1",
             "command -v cargo",
             "ls -la # list",
+            "(command -v python3 || ls /usr/bin/python*) 2>&1; echo ---; python3 --version 2>&1",
+            "(cd src && ls) | head",
             "",
         ] {
             assert!(is_read_only(cmd), "should be read-only: {cmd}");
@@ -959,7 +1013,8 @@ mod tests {
             "tee out",
             "python3 -c 'print(1)'",
             "rm -rf build",
-            "(ls)",
+            "(rm x)",
+            "(ls; rm x) 2>&1",
             "{ ls; }",
             "cat <<EOF > x\nhi\nEOF",
             "go env -w GOFLAGS=x",

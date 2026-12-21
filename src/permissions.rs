@@ -770,17 +770,26 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
         "Bash" => {
             let command = str_field("command");
             let stripped = crate::shell::strip_cd_cwd(command.trim(), cwd).trim().to_string();
-            // One command that needs approval, possibly chained with or
-            // piped into read-only ones (`pytest -q 2>&1 | tail -20`):
-            // grant its prefix.
+            // The parts that need approval all share one prefix, possibly
+            // chained with or piped into read-only ones (`pytest -q 2>&1 |
+            // tail -20; pytest --version`): grant that prefix.
             if let Some(segments) = crate::shell::parse(&stripped) {
-                let asking: Vec<&crate::shell::Segment> =
-                    segments.iter().filter(|s| !crate::shell::segment_read_only(s)).collect();
-                if let [only] = asking.as_slice() {
-                    if !only.writes_file() && only.assignments.is_empty() {
-                        if let Some(prefix) = command_prefix(&only.words, cwd) {
-                            return SessionGrant::BashPrefix(prefix);
+                let prefixes: Option<Vec<String>> = segments
+                    .iter()
+                    .filter(|s| !crate::shell::segment_read_only(s))
+                    .map(|s| {
+                        if s.writes_file() || !s.assignments.is_empty() {
+                            None
+                        } else {
+                            command_prefix(&s.words, cwd)
                         }
+                    })
+                    .collect();
+                if let Some(mut prefixes) = prefixes {
+                    prefixes.sort_unstable();
+                    prefixes.dedup();
+                    if let [only] = prefixes.as_slice() {
+                        return SessionGrant::BashPrefix(only.clone());
                     }
                 }
             }
@@ -922,6 +931,7 @@ mod tests {
         assert_eq!(prefix("./gradlew build"), "./gradlew build");
         assert_eq!(prefix("mytool --flag value"), "mytool");
         assert_eq!(prefix("pwd && ls && make"), "make");
+        assert_eq!(prefix("python -m pytest -q 2>&1 | tail; echo $?; python -m pytest --version | head -3"), "python -m pytest");
         for exact in [
             "pytest | sh",
             "pytest | sort -o out",
