@@ -134,8 +134,9 @@ terminals, drop backgrounds and color only the sign and text.
   muted `✻ Worked for 54s`. Turn errors lead with the cause and wrap
   (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
   failed: <provider message>`) in `ERROR`, with one actionable `⎿` hint. Notices are `  · message` (muted) or
-  `  ⚠ message` for warnings; steering echoes as `> text` followed by
-  `  ⎿  Steering applied · …`.
+  `  ⚠ message` for warnings; a message sent mid-turn waits as
+  `↳ queued: text` until the current step (response or tool) finishes, then
+  echoes as `> text` when it reaches the model. Nothing is cut short.
 
 ## Live region
 

@@ -1408,31 +1408,11 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
             let api_started = Instant::now();
-            let steer_session = if self.depth == 0 {
-                crate::input::active_session()
-            } else {
-                None
-            };
-            let mut steer_restart = false;
-            let response = if let Some(session) = steer_session {
-                tokio::select! {
-                    res = self.runtime.provider.stream(&request, &on_delta) => res,
-                    _ = session.wait_steer() => {
-                        steer_restart = true;
-                        Err(anyhow!("steering restart"))
-                    }
-                }
-            } else {
-                self.runtime.provider.stream(&request, &on_delta).await
-            };
+            // Messages the user sends mid-turn never cut a response or a tool
+            // short: they wait (shown as queued) and reach the model before
+            // its next step, like Claude Code.
+            let response = self.runtime.provider.stream(&request, &on_delta).await;
             api_ms += api_started.elapsed().as_millis() as u64;
-            if steer_restart {
-                self.emit_tx(
-                    tx,
-                    AgentEvent::Notice("Steering applied · restarting response".to_string()),
-                );
-                continue;
-            }
             let response = match response {
                 Ok(r) => r,
                 Err(err) => {
@@ -1647,32 +1627,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             if !response.text().trim().is_empty() {
                 final_text = response.text();
             }
-            let steer_session = if self.depth == 0 {
-                crate::input::active_session()
-            } else {
-                None
-            };
-            let mut steered_tools = false;
-            let (result_blocks, stopped) = if let Some(session) = steer_session {
-                tokio::select! {
-                    batch = self.execute_tool_batch(tx, &tool_uses) => batch,
-                    _ = session.wait_steer() => {
-                        steered_tools = true;
-                        let blocks = tool_uses
-                            .iter()
-                            .map(|(id, _, _)| Block::ToolResult {
-                                tool_use_id: id.clone(),
-                                content: "Interrupted by user steering before this tool finished."
-                                    .to_string(),
-                                is_error: true,
-                            })
-                            .collect::<Vec<_>>();
-                        (blocks, false)
-                    }
-                }
-            } else {
-                self.execute_tool_batch(tx, &tool_uses).await
-            };
+            let (result_blocks, stopped) = self.execute_tool_batch(tx, &tool_uses).await;
             if stopped {
                 // The user rejected a call to say what to do instead: record
                 // the results and end the turn; the next prompt continues.
@@ -1682,17 +1637,6 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
                 subtype = "interrupted".to_string();
                 break;
-            }
-            if steered_tools {
-                let tool_message = Message::user_blocks(result_blocks);
-                self.messages.push(tool_message.clone());
-                self.persist_message(&tool_message);
-                self.emit_tx(
-                    tx,
-                    AgentEvent::Notice("Steering applied · stopping current tools".to_string()),
-                );
-                self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
-                continue;
             }
             let tool_message = Message::user_blocks(result_blocks);
             self.messages.push(tool_message.clone());
