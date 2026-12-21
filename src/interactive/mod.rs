@@ -46,7 +46,9 @@ use complete::*;
 #[allow(unused_imports)]
 use views::*;
 
-pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: bool, color: bool) {
+/// Run one model turn with the live renderer. Returns true when the user
+/// interrupted it.
+pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: bool, color: bool) -> bool {
     let (tx, rx) = unbounded_channel();
     let opts = RenderOptions {
         format: OutputFormat::Text,
@@ -57,6 +59,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         cwd: agent.runtime.cwd.clone(),
     };
     let mut renderer = tokio::spawn(render_events(rx, opts));
+    crate::input::set_turn_mode(mode_indicator(agent.permissions.current_mode(), true));
     let interrupted = {
         let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
@@ -99,6 +102,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     if interrupted {
         write_out(&crate::render::interrupted_line(color));
     }
+    interrupted
 }
 
 
@@ -118,7 +122,7 @@ pub(crate) async fn run_one_interactive_turn_with(
     if let Some(model) = model {
         agent.model = agent.runtime.model_for(Some(&model));
     }
-    run_one_interactive_turn(agent, prompt, verbose, color).await;
+    let _ = run_one_interactive_turn(agent, prompt, verbose, color).await;
     agent.allowed_tools = previous_tools;
     agent.model = previous_model;
 }
@@ -381,8 +385,36 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
                 let _ = crate::input::take_transcript_request();
-                run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
+                let _ = crate::input::take_leftover();
+                let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
                 turn += 1;
+                // Messages queued after the model's last step run next, as
+                // their own turn (Claude Code style). After an interrupt they
+                // return to the composer with any unsent draft instead.
+                loop {
+                    let (queued, draft) = crate::input::take_leftover();
+                    let mut restore: Vec<String> = Vec::new();
+                    if interrupted {
+                        restore.extend(queued);
+                    } else if !queued.is_empty() {
+                        let next = queued.join("\n\n");
+                        if !draft.trim().is_empty() {
+                            pending = Some((draft.clone(), draft.len()));
+                        }
+                        write_out(&user_echo(&next, theme::glyph::USER, theme::MUTED, color));
+                        interrupted = run_one_interactive_turn(&mut agent, &next, verbose, color).await;
+                        turn += 1;
+                        continue;
+                    }
+                    if !draft.trim().is_empty() {
+                        restore.push(draft);
+                    }
+                    if !restore.is_empty() {
+                        let text = restore.join("\n");
+                        pending = Some((text.clone(), text.len()));
+                    }
+                    break;
+                }
                 // `/commands` typed while the turn ran execute now, in order.
                 let mut quit = false;
                 for queued in crate::input::take_queued_commands() {

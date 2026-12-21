@@ -3230,9 +3230,6 @@ impl InteractiveUi {
         if self.queued_steers > 0 {
             hints.push((4, format!("{} queued", self.queued_steers)));
         }
-        if self.composing {
-            hints.push((2, "enter to queue".to_string()));
-        }
         hints.push((1, "esc to interrupt".to_string()));
         let base_w = 2 + theme::str_width(&verb);
         loop {
@@ -3418,33 +3415,9 @@ impl InteractiveUi {
             let text = format!("↳ queued: {}", flat(&queued));
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
         }
-        let mut show_cursor = false;
-        if let Some((buffer, _)) = steer {
-            if !buffer.is_empty() {
-                let flat_buf = buffer.replace(['\n', '\r'], " ");
-                let room = width.saturating_sub(4).max(10);
-                let shown = if theme::str_width(&flat_buf) > room {
-                    let mut tail: Vec<char> = Vec::new();
-                    let mut used = 1usize;
-                    for ch in flat_buf.chars().rev() {
-                        let cw = theme::char_width(ch);
-                        if used + cw > room {
-                            break;
-                        }
-                        used += cw;
-                        tail.push(ch);
-                    }
-                    format!("…{}", tail.into_iter().rev().collect::<String>())
-                } else {
-                    flat_buf
-                };
-                rows.push(String::new());
-                rows.push(format!(
-                    "{} {shown}",
-                    theme::paint_hex(theme::BRAND, theme::glyph::POINTER, color)
-                ));
-                show_cursor = true;
-            }
+        let show_cursor = false;
+        if let Some((buffer, queued)) = steer {
+            rows.extend(turn_composer(&buffer, queued, width, color));
         }
         if crate::input::set_live_region(rows, show_cursor) {
             crate::input::draw_bottom_line();
@@ -3586,8 +3559,112 @@ fn split_numbered_item(text: &str) -> Option<(&str, &str)> {
     Some((&text[..digits], body))
 }
 
+/// Placeholder in the composer while a turn runs.
+const TURN_PLACEHOLDER: &str = "Message Meccha while it works";
+
+/// Rows of the composer kept on screen while a turn runs, so the user can
+/// always type, steer, or queue a follow-up: a blank line, a rule, the `❯`
+/// draft (wrapped, newest rows kept) with a drawn cursor, a rule, and a footer.
+/// The real cursor stays hidden; the live region owns the cursor position.
+pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bool) -> Vec<String> {
+    const MAX_DRAFT_ROWS: usize = 4;
+    let cursor = |ch: &str| {
+        if color {
+            format!("\x1b[7m{ch}\x1b[27m")
+        } else {
+            format!("\x1b[7m{ch}\x1b[0m")
+        }
+    };
+    let pointer = theme::paint_bold(theme::BRAND, theme::glyph::POINTER, color);
+    let rule = theme::paint_hex(theme::SUBTLE, &"─".repeat(width), color);
+    let mut rows = vec![String::new(), rule.clone()];
+    if buffer.is_empty() {
+        let mut chars = TURN_PLACEHOLDER.chars();
+        let first = chars.next().map(String::from).unwrap_or_else(|| " ".into());
+        rows.push(format!("{pointer} {}{}", cursor(&first), theme::paint_hex(theme::SUBTLE, chars.as_str(), color)));
+    } else {
+        let room = width.saturating_sub(3).max(10);
+        let mut lines: Vec<String> = Vec::new();
+        for (index, part) in buffer.split('\n').enumerate() {
+            let part = part.replace('\t', "    ").replace('\r', "");
+            let wrapped = theme::wrap_plain(&part, room);
+            if wrapped.is_empty() || part.is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.extend(wrapped);
+            }
+            let _ = index;
+        }
+        // The cursor sits after the last character, on its own cell; start a
+        // new row when the last one is full.
+        if lines.last().map(|l| theme::str_width(l) >= room).unwrap_or(false) {
+            lines.push(String::new());
+        }
+        let skip = lines.len().saturating_sub(MAX_DRAFT_ROWS);
+        let last = lines.len() - 1;
+        for (index, line) in lines.iter().enumerate().skip(skip) {
+            let lead = if index == 0 {
+                format!("{pointer} ")
+            } else if index == skip {
+                theme::paint_hex(theme::SUBTLE, "… ", color)
+            } else {
+                "  ".to_string()
+            };
+            let text = theme::paint_hex(theme::TEXT, line, color);
+            if index == last {
+                rows.push(format!("{lead}{text}{}", cursor(" ")));
+            } else {
+                rows.push(format!("{lead}{text}"));
+            }
+        }
+    }
+    rows.push(rule);
+    let left = if !buffer.trim().is_empty() {
+        "enter to send · ctrl+c to clear"
+    } else if queued > 0 {
+        "↑ to edit queued"
+    } else {
+        ""
+    };
+    let left = format!("  {}", theme::paint_hex(theme::MUTED, left, color));
+    let right = crate::input::turn_mode()
+        .map(|(text, hex)| theme::paint_hex(hex, &text, color))
+        .unwrap_or_default();
+    let lw = theme::visible_width(&left);
+    let rw = theme::visible_width(&right);
+    rows.push(if rw > 0 && lw + rw + 2 <= width {
+        format!("{left}{}{right}", " ".repeat(width - lw - rw))
+    } else if rw > 0 && lw <= 2 {
+        format!("  {right}")
+    } else {
+        left
+    });
+    rows
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turn_composer_is_always_drawn() {
+        let empty = super::turn_composer("", 0, 60, false);
+        assert_eq!(empty.len(), 5, "{empty:#?}");
+        assert!(empty[2].contains("Message Meccha while it works") || empty[2].contains("essage Meccha"));
+        let typed = super::turn_composer("fix the test", 0, 60, false);
+        assert!(typed[2].starts_with("❯ fix the test"), "{typed:#?}");
+        assert!(typed[4].contains("enter to send"));
+        let queued = super::turn_composer("", 2, 60, false);
+        assert!(queued[4].contains("↑ to edit queued"));
+    }
+
+    #[test]
+    fn turn_composer_keeps_the_newest_rows_of_a_long_draft() {
+        let long = "word ".repeat(200);
+        let rows = super::turn_composer(&long, 0, 40, false);
+        // blank, rule, at most 4 draft rows, rule, footer
+        assert!(rows.len() <= 8, "{rows:#?}");
+        assert!(rows[2].starts_with("… "), "{rows:#?}");
+    }
+
     use super::*;
 
     fn plain(rows: &[String]) -> Vec<String> {

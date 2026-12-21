@@ -379,9 +379,10 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// Stop the turn. The draft and queued messages are kept: they return to
+    /// the composer when the turn ends, so nothing typed is ever lost.
     fn request_interrupt(&self) {
         self.interrupted.store(true, Ordering::SeqCst);
-        self.steer_buffer.lock().unwrap().clear();
         self.interrupts.notify_one();
     }
 
@@ -402,7 +403,18 @@ impl SessionState {
             return;
         }
         match key {
-            Key::Esc | Key::Ctrl('c') => self.request_interrupt(),
+            Key::Esc => self.request_interrupt(),
+            // Ctrl+C clears a draft first, like the idle composer; on an
+            // empty composer it stops the turn.
+            Key::Ctrl('c') => {
+                let mut buffer = self.steer_buffer.lock().unwrap();
+                if buffer.is_empty() || !self.steer_enabled.load(Ordering::SeqCst) {
+                    drop(buffer);
+                    self.request_interrupt();
+                } else {
+                    buffer.clear();
+                }
+            }
             // Ctrl+O: open the transcript once the turn ends.
             Key::Ctrl('o') => TRANSCRIPT_REQUESTED.store(true, Ordering::SeqCst),
             _ if !self.steer_enabled.load(Ordering::SeqCst) => {}
@@ -421,7 +433,17 @@ impl SessionState {
                     self.steers_notify.notify_one();
                 }
             }
-            Key::AltEnter => self.steer_buffer.lock().unwrap().push('\n'),
+            Key::AltEnter | Key::Ctrl('j') => self.steer_buffer.lock().unwrap().push('\n'),
+            // ↑ on an empty composer takes the newest queued message back
+            // for editing.
+            Key::Up => {
+                let mut buffer = self.steer_buffer.lock().unwrap();
+                if buffer.is_empty() {
+                    if let Some(last) = self.steers.lock().unwrap().pop_back() {
+                        *buffer = last;
+                    }
+                }
+            }
             Key::Backspace => {
                 self.steer_buffer.lock().unwrap().pop();
             }
@@ -1260,10 +1282,36 @@ impl Drop for TurnInput {
                 *slot = None;
             }
         }
-        self.session.state.steer_buffer.lock().unwrap().clear();
-        self.session.state.steers.lock().unwrap().clear();
+        // Hand unsent text back to the composer (see `take_leftover`).
+        let draft = std::mem::take(&mut *self.session.state.steer_buffer.lock().unwrap());
+        let queued: Vec<String> = self.session.state.steers.lock().unwrap().drain(..).collect();
+        if !draft.trim().is_empty() || !queued.is_empty() {
+            *LEFTOVER.lock().unwrap() = (queued, draft);
+        }
         clear_bottom_line();
     }
+}
+
+/// Messages queued and text typed during the last turn that never reached the
+/// model: (queued messages, unsent draft).
+static LEFTOVER: Mutex<(Vec<String>, String)> = Mutex::new((Vec::new(), String::new()));
+
+/// Take what the last turn left unsent. Queued messages run as the next turn
+/// (or return to the composer after an interrupt); the draft is restored.
+pub fn take_leftover() -> (Vec<String>, String) {
+    std::mem::take(&mut *LEFTOVER.lock().unwrap())
+}
+
+/// Permission mode label shown in the footer of the composer while a turn
+/// runs: (text, color).
+static TURN_MODE: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
+
+pub fn set_turn_mode(mode: Option<(String, &'static str)>) {
+    *TURN_MODE.lock().unwrap() = mode;
+}
+
+pub fn turn_mode() -> Option<(String, &'static str)> {
+    TURN_MODE.lock().unwrap().clone()
 }
 
 /// Queue a follow-up message typed while a turn is running.

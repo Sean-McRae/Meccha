@@ -156,17 +156,29 @@ parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
 elapsed time always stays. The verb is a random whimsical word per turn, or
 the `activeForm` of the todo currently in progress. `thinking` and `N
 queued` join the hints when they apply; hints drop lowest priority first
-(thinking, queued, tokens, enter to queue) and `esc to interrupt` stays until
+(thinking, queued, tokens) and `esc to interrupt` stays until
 only the elapsed time fits. Token counts include subagents. Queued steering
-messages wait under the status line as dim `↳ queued: text` rows. When the user types while a turn runs, the status line keeps
-spinning, gains `enter to queue`, and the steering composer appears as the
-last row of the live region with the cursor after the text:
+messages wait under the status line as dim `↳ queued: text` rows.
+
+The composer never disappears: while a turn runs it stays at the bottom of
+the live region, framed by the same rules as the idle composer, with a drawn
+(inverse) cursor and a footer that shows the permission mode on the right:
 
 ```
-✻ Reticulating… (12s · ↓ 1.4k tokens · enter to queue · esc to interrupt)
+✻ Reticulating… (12s · ↓ 1.4k tokens · esc to interrupt)
 
-❯ also handle the empty case
+──────────────────────────────────────────────
+❯ also handle the empty case█
+──────────────────────────────────────────────
+  enter to send · ctrl+c to clear      ⏵⏵ accept edits on
 ```
+
+Enter sends the draft to the running turn (it reaches the model at its next
+step and echoes as `> text`); `/commands` run after the turn. A message that
+arrives after the model's last step runs as the next turn. ↑ on an empty
+composer takes the newest queued message back for editing. Ctrl+C clears a
+draft, or interrupts when it is empty. Esc interrupts, and nothing typed is
+lost: queued messages and the draft return to the idle composer.
 
 Live region layout, top to bottom: the partial line of prose being streamed,
 running tools (`● Bash(cargo test)` with a muted, blinking bullet and
