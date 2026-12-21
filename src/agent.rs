@@ -1706,7 +1706,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         }
         if subtype == "error_max_turns" {
             final_text = format!(
-                "Reached the maximum of {max_turns} model turns before the task finished. Mission and task state is saved. Resume the session or send another prompt to continue, or raise --max-turns.{}",
+                "Stopped after {max_turns} model calls: the configured --max-turns limit. Mission and task state is saved; send another prompt to continue, or remove the limit.{}",
                 if final_text.is_empty() { String::new() } else { format!("\n\nLast assistant text:\n{final_text}") }
             );
         }
@@ -2227,11 +2227,13 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     let requested_max_turns = input
         .get("max_turns")
         .and_then(|v| v.as_u64())
-        .map(|v| v.clamp(1, 500) as usize)
-        .or_else(|| def.max_turns.map(|v| v.clamp(1, 500)));
+        .map(|v| v.max(1) as usize)
+        .or_else(|| def.max_turns.map(|v| v.max(1)));
+    // Subagents get the same budget as the session (unlimited unless the user
+    // set one); a per-call or per-agent cap only ever narrows it.
     let child_max_turns = requested_max_turns
         .map(|value| value.min(ctx.runtime.max_turns.max(1)))
-        .unwrap_or_else(|| ctx.runtime.max_turns.clamp(8, 30));
+        .unwrap_or(ctx.runtime.max_turns.max(1));
     let (child_session_id, child_session_dir, child_messages) = if let Some(id) = resume_id {
         let dir = resume_dir.expect("resume dir exists");
         (id, dir, saved_messages.unwrap_or_default())
