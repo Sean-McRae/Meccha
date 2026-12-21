@@ -111,26 +111,50 @@ Spinner glyph and verb in `BRAND`; parenthetical `MUTED`. When the user types
 while a turn runs, the status line yields to the steering composer:
 `❯ typed text   enter to queue · esc to interrupt`.
 
+## Welcome
+
+A small rounded `BRAND` box sized to its content: `✻ Welcome to Meccha  vX`,
+then `model · provider host` and `cwd · branch` (muted, middle-ellipsized).
+Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
+header instead: `✻ Meccha vX · model · cwd`.
+
 ## Composer
 
 ```
-╭──────────────────────────────────────────────────────────────────────╮
-│ ❯ Ask Meccha anything…                                                 │
-╰──────────────────────────────────────────────────────────────────────╯
-  ? for shortcuts                          ⏵⏵ accept edits · shift+tab
+──────────────────────────────────────────────────────────────────────
+❯ Try "refactor @src/main.rs"
+──────────────────────────────────────────────────────────────────────
+  ? for shortcuts                    ⏵⏵ accept edits on (shift+tab to cycle)
 ```
 
-- Full content width, rounded, `SUBTLE` border. The border tints with the
-  input mode: `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for
-  `#`. The footer shows the permission mode when it is not default:
-  `⏵⏵ accept edits on (shift+tab to cycle)` in `MODE_ACCEPT`,
-  `⏸ plan mode on (shift+tab to cycle)` in `MODE_PLAN`,
-  `⏵⏵ bypass permissions on` in `MODE_BYPASS`.
-- The placeholder rotates through example prompts (`Try "refactor @file"`).
-- Context is shown only when it matters:
-  `Context left until auto-compact: 18%`, in warning color below 20%.
-- Footer line: shortcut hint on the left, mode / context on the right.
-- After submit, the composer is replaced in scrollback by the user turn echo.
+- `─` rules above and below at content width (`SUBTLE`), no side borders, so
+  the frame renders reliably inside rustyline. Both rules and the footer are
+  visible while typing. The chevron is `BRAND`; rules and chevron tint
+  `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for `#`.
+- Footer: `? for shortcuts` on the left (or `! for shell mode`,
+  `# to remember`, `Press Ctrl+C again to exit`); permission mode on the
+  right when it is not default (`⏵⏵ accept edits on`, `⏸ plan mode on`,
+  `⏵⏵ bypass permissions on` in `MODE_*`), and
+  `Context left until auto-compact: N%` only below 20%.
+- The placeholder rotates through example prompts using a real file.
+- Typing `/` replaces the footer with a live menu (max 8 rows): `❯` pointer at
+  the chevron column, command name padded, muted description, footer
+  `↑↓ to navigate · tab to complete`. Enter runs the selected command; no
+  match shows `No matching commands · did you mean /x?`. After `/cmd ` the
+  footer shows the command's argument signature. `@` shows matching files.
+- `?` on an empty line swaps the footer for a two-column shortcuts panel.
+- After submit, the composer is erased and replaced by the user turn echo:
+  `> prompt` (or `! cmd` / `# lesson` with a tinted marker) in muted text on a
+  faint full-width band. Slash-command output follows after one blank line.
+
+## Command output
+
+Every slash command uses the same grammar (`views.rs`): a bold heading,
+key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
+value column) or two-column lists (`out_list`, one line each), and at most one
+muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
+muted line (`No todos · …`). `!` shell output and `#` confirmations sit under
+the echo with `⎿`.
 
 ## Dialogs
 
