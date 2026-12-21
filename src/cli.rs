@@ -225,7 +225,7 @@ pub enum CliCommand {
     /// Show or change the persistent configuration
     Config {
         #[command(subcommand)]
-        action: ConfigAction,
+        action: Option<ConfigAction>,
     },
     /// List, show, and export saved sessions
     Sessions {

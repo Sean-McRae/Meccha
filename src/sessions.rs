@@ -207,7 +207,8 @@ impl SessionStore {
             }
             candidate = found.ok_or_else(|| anyhow!("session '{id}' was not found"))?;
         }
-        let (meta, messages, _, _) = parse_records(&candidate)?;
+        let (meta, mut messages, _, _) = parse_records(&candidate)?;
+        close_dangling_tool_calls(&mut messages);
         Ok((
             Self {
                 meta,
@@ -243,9 +244,10 @@ impl SessionStore {
                 best = Some((modified, path, meta, messages));
             }
         }
-        let Some((_, path, meta, messages)) = best else {
+        let Some((_, path, meta, mut messages)) = best else {
             return Ok(None);
         };
+        close_dangling_tool_calls(&mut messages);
         Ok(Some((
             Self {
                 meta,
@@ -422,38 +424,205 @@ pub fn transcript_for_summary(messages: &[Message]) -> String {
     out
 }
 
+/// Where `/export` and `meccha sessions export` write by default: outside the
+/// project, under the config dir, named by session id and title.
+pub fn default_export_path(meta: &SessionMeta) -> PathBuf {
+    let id: String = meta.id.chars().take(8).collect();
+    let slug: String = meta
+        .title
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("-");
+    let name = if slug.is_empty() { format!("{id}.md") } else { format!("{id}-{slug}.md") };
+    config_dir().join("exports").join(name)
+}
+
+/// Lines of a tool result kept in an export before `… +N lines`.
+const EXPORT_RESULT_LINES: usize = 20;
+
+/// Markdown of a session that reads like the transcript: user turns as
+/// quotes, assistant prose as-is, tool calls as `● Tool(target)` with a short
+/// fenced result. Injected context, thinking, and raw JSON are left out, and
+/// paths are relative to the session's directory.
 pub fn export_markdown(messages: &[Message], meta: Option<&SessionMeta>) -> String {
-    let mut out = String::from("# Meccha session export\n\n");
+    use crate::viewer::lines::{events_from_messages, Event};
+    let cwd = PathBuf::from(meta.map(|m| m.cwd.as_str()).unwrap_or(""));
+    let relative = |text: &str| -> String {
+        let root = cwd.display().to_string();
+        if root.is_empty() || root == "/" {
+            text.to_string()
+        } else {
+            text.replace(&format!("{root}/"), "").replace(&root, ".")
+        }
+    };
+    let title = meta
+        .and_then(|m| m.title.clone())
+        .unwrap_or_else(|| derive_title(messages));
+    let mut out = format!("# {title}\n\n");
     if let Some(meta) = meta {
-        out.push_str(&format!("- Session: `{}`\n- Model: `{}`\n- Working directory: `{}`\n- Created: {}\n\n", meta.id, meta.model, meta.cwd, meta.created_at));
+        let created = DateTime::parse_from_rfc3339(&meta.created_at)
+            .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|_| meta.created_at.clone());
+        let id: String = meta.id.chars().take(8).collect();
+        out.push_str(&format!(
+            "_Meccha session {id} · {} · {created} · {}_\n\n",
+            meta.model,
+            crate::theme::short_path(Path::new(&meta.cwd))
+        ));
     }
-    for message in messages {
-        let title = if message.role == "assistant" { "Assistant" } else { "User" };
-        out.push_str(&format!("## {title}\n\n"));
-        for block in &message.content {
-            match block {
-                Block::Text { text } => {
-                    out.push_str(text.trim());
-                    out.push_str("\n\n");
+    for event in events_from_messages(messages) {
+        match event {
+            Event::User(text) => {
+                for line in text.trim().lines() {
+                    out.push_str(if line.trim().is_empty() { ">" } else { "> " });
+                    out.push_str(line.trim_end());
+                    out.push('\n');
                 }
-                Block::Thinking { .. } => {}
-                Block::ToolUse { name, input, .. } => {
-                    out.push_str(&format!(
-                        "**Tool call:** `{}`\n\n```json\n{}\n```\n\n",
-                        name,
-                        serde_json::to_string_pretty(input).unwrap_or_default()
-                    ));
-                }
-                Block::ToolResult {
-                    content, is_error, ..
-                } => {
-                    out.push_str(&format!(
-                        "**Tool result{}:**\n\n```\n{}\n```\n\n",
-                        if *is_error { " (error)" } else { "" },
-                        content.chars().take(8000).collect::<String>()
-                    ));
-                }
+                out.push('\n');
             }
+            Event::Text(text) => {
+                out.push_str(text.trim());
+                out.push_str("\n\n");
+            }
+            Event::Tool(call) => {
+                let (verb, target) = crate::render::tool_verb_target(&call.name, &call.input, &cwd);
+                let target = relative(&target).replace('\n', " ");
+                if target.is_empty() {
+                    out.push_str(&format!("● {verb}\n"));
+                } else {
+                    out.push_str(&format!("● {verb}({target})\n"));
+                }
+                // Reads and edits read best as the transcript's one-line
+                // summary; everything else keeps a short fenced result.
+                let summary = match (call.name.as_str(), &call.result, call.is_error) {
+                    ("Read", Some(result), false) => {
+                        let n = result.lines().count();
+                        Some(format!("Read {n} line{}", if n == 1 { "" } else { "s" }))
+                    }
+                    ("Edit" | "MultiEdit" | "NotebookEdit", Some(result), false) => {
+                        result.lines().next().map(|l| relative(l.trim_end_matches('.')))
+                    }
+                    _ => None,
+                };
+                if let Some(summary) = summary {
+                    out.push_str(&format!("  ⎿ {summary}\n"));
+                } else if let Some(result) = &call.result {
+                    let result = relative(crate::viewer::lines::strip_ansi(result).trim_end());
+                    let lines: Vec<&str> = result.lines().collect();
+                    if !lines.is_empty() {
+                        let fence = if result.contains("```") { "~~~" } else { "```" };
+                        out.push_str(&format!("\n{fence}{}\n", if call.is_error { " error" } else { "" }));
+                        for line in lines.iter().take(EXPORT_RESULT_LINES) {
+                            out.push_str(line);
+                            out.push('\n');
+                        }
+                        if lines.len() > EXPORT_RESULT_LINES {
+                            out.push_str(&format!("… +{} lines\n", lines.len() - EXPORT_RESULT_LINES));
+                        }
+                        out.push_str(fence);
+                        out.push('\n');
+                    }
+                }
+                out.push('\n');
+            }
+            Event::Meta(_) | Event::Thinking(_) | Event::Notice(_) | Event::Report(_) => {}
+            Event::Compacted => out.push_str("---\n\n_Conversation compacted; the summary continues below._\n\n"),
+        }
+    }
+    format!("{}\n", out.trim_end())
+}
+
+/// Close tool calls that never got a result (a session killed mid-tool), so
+/// the history is valid for the next request. Missing results are added at
+/// the start of the following user message, or as a new user message.
+/// Returns how many calls were closed.
+pub fn close_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
+    let mut closed = 0;
+    let mut index = 0;
+    while index < messages.len() {
+        if messages[index].role != "assistant" {
+            index += 1;
+            continue;
+        }
+        let calls: Vec<String> = messages[index]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        if calls.is_empty() {
+            index += 1;
+            continue;
+        }
+        let answered: Vec<String> = messages
+            .get(index + 1)
+            .filter(|next| next.role == "user")
+            .map(|next| {
+                next.content
+                    .iter()
+                    .filter_map(|block| match block {
+                        Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<Block> = calls
+            .into_iter()
+            .filter(|id| !answered.contains(id))
+            .map(|id| Block::ToolResult {
+                tool_use_id: id,
+                content: "This tool call did not finish: the session ended before it returned.".to_string(),
+                is_error: true,
+            })
+            .collect();
+        if !missing.is_empty() {
+            closed += missing.len();
+            match messages.get_mut(index + 1).filter(|next| next.role == "user") {
+                Some(next) => {
+                    let mut content = missing;
+                    content.append(&mut next.content);
+                    next.content = content;
+                }
+                None => messages.insert(index + 1, Message::user_blocks(missing)),
+            }
+        }
+        index += 1;
+    }
+    closed
+}
+
+/// Real user prompts (not tool results or injected context) with the time
+/// they were sent, in order. Used to group file checkpoints by prompt.
+pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(SessionRecord::Message { message, timestamp }) = serde_json::from_str::<SessionRecord>(line.trim()) else {
+            continue;
+        };
+        if message.role != "user" || message.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+            continue;
+        }
+        // Steering (`<steer>`) belongs to the running turn's prompt.
+        let text = message.text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('<') {
+            continue;
+        }
+        if let Ok(time) = DateTime::parse_from_rfc3339(&timestamp) {
+            out.push((time.with_timezone(&Utc), trimmed.to_string()));
         }
     }
     out
@@ -484,5 +653,72 @@ mod tests {
         assert_eq!(forked.meta.parent_id.as_deref(), Some("abc-123"));
         let (_, forked_messages) = SessionStore::open(cwd, "def-456").unwrap();
         assert_eq!(forked_messages.len(), 2);
+    }
+
+    fn tool_use(id: &str) -> Message {
+        Message {
+            role: "assistant".into(),
+            content: vec![Block::ToolUse {
+                id: id.into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+            }],
+        }
+    }
+
+    #[test]
+    fn dangling_tool_calls_are_closed() {
+        let mut messages = vec![Message::user_text("go"), tool_use("t1")];
+        assert_eq!(close_dangling_tool_calls(&mut messages), 1);
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(&messages[2].content[0], Block::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == "t1"));
+        // A prompt typed after the killed call keeps its text, after the result.
+        let mut messages = vec![tool_use("t2"), Message::user_text("next")];
+        assert_eq!(close_dangling_tool_calls(&mut messages), 1);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(&messages[1].content[0], Block::ToolResult { .. }));
+        assert_eq!(messages[1].text().trim(), "next");
+        // Answered calls are left alone.
+        assert_eq!(close_dangling_tool_calls(&mut messages), 0);
+    }
+
+    #[test]
+    fn export_reads_like_the_transcript() {
+        let meta = SessionMeta {
+            id: "0e923b4b-aaaa".into(),
+            cwd: "/work/proj".into(),
+            created_at: "2026-01-02T03:04:05Z".into(),
+            updated_at: "2026-01-02T03:04:05Z".into(),
+            model: "m".into(),
+            title: Some("Fix the parser".into()),
+            parent_id: None,
+            summary: None,
+        };
+        let messages = vec![
+            Message::user_text("fix it"),
+            Message {
+                role: "assistant".into(),
+                content: vec![
+                    Block::Text { text: "Reading.".into() },
+                    Block::ToolUse {
+                        id: "a".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({"file_path": "/work/proj/src/x.rs"}),
+                    },
+                ],
+            },
+            Message::user_blocks(vec![Block::ToolResult {
+                tool_use_id: "a".into(),
+                content: "fn main() {}\n/work/proj/src/y.rs".into(),
+                is_error: false,
+            }]),
+        ];
+        let md = export_markdown(&messages, Some(&meta));
+        assert!(md.starts_with("# Fix the parser\n"));
+        assert!(md.contains("> fix it\n"));
+        assert!(md.contains("● Read(src/x.rs)\n  ⎿ Read 2 lines\n"));
+        assert!(!md.contains("/work/proj/src"));
+        assert!(!md.contains("## User") && !md.contains("\"file_path\""));
+        assert!(default_export_path(&meta).ends_with("exports/0e923b4b-fix-the-parser.md"));
     }
 }
