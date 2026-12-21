@@ -2635,7 +2635,13 @@ impl InteractiveUi {
             .map(|l| sanitize(l.trim()))
             .filter(|l| !l.is_empty() && !l.starts_with("[agent_id:"))
             .collect();
-        if let Some(first) = lines.first() {
+        // Preview the first sentence of substance: headings and table rows
+        // repeat the task description and say less.
+        let preview = lines
+            .iter()
+            .position(|l| !l.starts_with('#') && !l.starts_with('|') && !l.starts_with("---") && !l.ends_with(':'))
+            .unwrap_or(0);
+        if let Some(first) = lines.get(preview) {
             let first = first.trim_start_matches('#').trim();
             let base = Style { fg: Some(if ok { theme::MUTED } else { theme::ERROR }), ..Style::default() };
             let mut chars = parse_inline(first, base);
