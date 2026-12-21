@@ -869,30 +869,52 @@ pub const INDENT: &str = "  ";
 
 /// `  ✓ message` in success color.
 pub fn status_ok(message: &str, color: bool) -> String {
-    format!("{INDENT}{} {}\n", paint_hex(SUCCESS, glyph::CHECK, color), message)
+    status_line(Some((SUCCESS, glyph::CHECK)), None, message, color)
 }
 
 /// `  ✗ message` in error color.
 pub fn status_err(message: &str, color: bool) -> String {
-    format!(
-        "{INDENT}{} {}\n",
-        paint_hex(ERROR, glyph::CROSS, color),
-        paint_hex(ERROR, message, color)
-    )
+    status_line(Some((ERROR, glyph::CROSS)), Some(ERROR), message, color)
 }
 
 /// `  ⚠ message` in warning color.
 pub fn status_warn(message: &str, color: bool) -> String {
-    format!(
-        "{INDENT}{} {}\n",
-        paint_hex(WARNING, glyph::WARN, color),
-        paint_hex(WARNING, message, color)
-    )
+    status_line(Some((WARNING, glyph::WARN)), Some(WARNING), message, color)
 }
 
 /// `  message` muted: hints, usage, and secondary notes.
 pub fn status_note(message: &str, color: bool) -> String {
-    format!("{INDENT}{}\n", paint_hex(MUTED, message, color))
+    status_line(None, Some(MUTED), message, color)
+}
+
+/// One status message, wrapped to the content width with a hanging indent
+/// under the text (never hard-wrapped mid-word by the terminal). Messages that
+/// already carry styling are printed as they are.
+fn status_line(mark: Option<(&str, &str)>, tint: Option<&str>, message: &str, color: bool) -> String {
+    let lead = match mark {
+        Some((hex, glyph)) => format!("{INDENT}{} ", paint_hex(hex, glyph, color)),
+        None => INDENT.to_string(),
+    };
+    let lead_w = visible_width(&lead);
+    let paint = |text: &str| match tint {
+        Some(hex) => paint_hex(hex, text, color),
+        None => text.to_string(),
+    };
+    let room = content_width().saturating_sub(lead_w + 1).max(20);
+    if message.contains('\x1b') || visible_width(message) <= room {
+        return format!("{lead}{}\n", paint(message));
+    }
+    let mut out = String::new();
+    for (index, part) in message.lines().flat_map(|line| wrap_plain(line, room)).enumerate() {
+        if index == 0 {
+            out.push_str(&lead);
+        } else {
+            out.push_str(&" ".repeat(lead_w));
+        }
+        out.push_str(&paint(&part));
+        out.push('\n');
+    }
+    out
 }
 
 /// A section heading: bold text, no decoration.
