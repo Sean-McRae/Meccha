@@ -256,16 +256,19 @@ impl AppState {
     pub fn append_subagent_thinking(&self, id: &str, text: &str) {
         self.with_subagent(id, |record| {
             record.thinking.push_str(text);
+            keep_tail(&mut record.thinking, MAX_THINKING_BYTES);
             // Keep thinking interleaved with the rest of the trace too.
             if let Some(last) = record.entries.last_mut() {
                 if last.kind == "thinking" {
                     last.text.push_str(text);
+                    keep_tail(&mut last.text, MAX_ENTRY_BYTES);
                     return;
                 }
             }
             let mut entry = SubagentEntry::new("thinking", None, text.to_string(), false);
             entry.elapsed_ms = elapsed_since(&record.started_at);
             record.entries.push(entry);
+            bound_trace(record, LIVE_TRACE_BYTES);
         });
     }
 
@@ -282,12 +285,14 @@ impl AppState {
             if let Some(last) = record.entries.last_mut() {
                 if last.kind == "text" && !last.is_error {
                     last.text.push_str(text);
+                    keep_tail(&mut last.text, MAX_ENTRY_BYTES);
                     return;
                 }
             }
             let mut entry = SubagentEntry::new("text", None, text.to_string(), false);
             entry.elapsed_ms = elapsed_since(&record.started_at);
             record.entries.push(entry);
+            bound_trace(record, LIVE_TRACE_BYTES);
         });
     }
 
@@ -296,7 +301,9 @@ impl AppState {
             if entry.elapsed_ms == 0 {
                 entry.elapsed_ms = elapsed_since(&record.started_at);
             }
-            record.entries.push(entry)
+            keep_tail(&mut entry.text, MAX_ENTRY_BYTES);
+            record.entries.push(entry);
+            bound_trace(record, LIVE_TRACE_BYTES);
         });
     }
 
@@ -327,7 +334,97 @@ impl AppState {
             record.report = report;
             record.duration_ms = duration_ms;
             record.turns = turns;
+            bound_trace(record, FINISHED_TRACE_BYTES);
         });
+        // Across a weeks-long session thousands of subagents finish: once
+        // their traces outgrow the budget, the oldest are dropped from
+        // memory (their transcripts stay on disk).
+        let mut guard = self.subagents.lock().unwrap();
+        let mut total: usize = guard.iter().map(trace_bytes).sum();
+        for record in guard.iter_mut() {
+            if total <= ALL_TRACES_BYTES {
+                break;
+            }
+            if record.status == "running" {
+                continue;
+            }
+            let before = trace_bytes(record);
+            bound_trace(record, 0);
+            total -= before - trace_bytes(record);
+        }
+    }
+}
+
+/// In-memory budgets for subagent traces (the viewer's live view). Full
+/// transcripts are saved with each subagent; memory keeps the recent part.
+const MAX_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_THINKING_BYTES: usize = 256 * 1024;
+const LIVE_TRACE_BYTES: usize = 8 * 1024 * 1024;
+const FINISHED_TRACE_BYTES: usize = 1024 * 1024;
+const ALL_TRACES_BYTES: usize = 64 * 1024 * 1024;
+const TRIM_MARKER: &str = "earlier trace entries are not kept in memory";
+
+/// Drop the head of `text` so at most `max` bytes (on a char boundary) remain.
+fn keep_tail(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut cut = text.len() - max;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.drain(..cut);
+}
+
+fn trace_bytes(record: &SubagentRecord) -> usize {
+    record.thinking.len() + record.entries.iter().map(|e| e.text.len() + 64).sum::<usize>()
+}
+
+/// Drop the oldest trace entries until the trace fits `max` bytes, keeping
+/// the newest entry and a marker that counts what was dropped.
+fn bound_trace(record: &mut SubagentRecord, max: usize) {
+    if trace_bytes(record) <= max {
+        return;
+    }
+    let has_marker = record
+        .entries
+        .first()
+        .map(|e| e.kind == "notice" && e.text.contains(TRIM_MARKER))
+        .unwrap_or(false);
+    let mut dropped: usize = if has_marker {
+        record.entries[0]
+            .text
+            .trim_start_matches('…')
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let first = usize::from(has_marker);
+    keep_tail(&mut record.thinking, max.min(MAX_THINKING_BYTES) / 4);
+    let mut total = trace_bytes(record);
+    let mut remove = 0;
+    while total > max && first + remove + 1 < record.entries.len() {
+        total -= record.entries[first + remove].text.len() + 64;
+        remove += 1;
+    }
+    if remove == 0 {
+        return;
+    }
+    record.entries.drain(first..first + remove);
+    dropped += remove;
+    let marker = SubagentEntry::new(
+        "notice",
+        None,
+        format!("… {dropped} {TRIM_MARKER} (the full transcript is saved with the subagent)"),
+        false,
+    );
+    if has_marker {
+        record.entries[0] = marker;
+    } else {
+        record.entries.insert(0, marker);
     }
 }
 
@@ -1357,6 +1454,61 @@ pub(crate) mod tests {
     use crate::provider::ProviderClient;
     use crate::ui::DenyPrompter;
     use std::collections::BTreeMap;
+
+    fn record(id: &str) -> SubagentRecord {
+        SubagentRecord {
+            id: id.into(),
+            agent_type: "general-purpose".into(),
+            description: "d".into(),
+            model: "m".into(),
+            parent_id: "p".into(),
+            status: "running".into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            duration_ms: 0,
+            turns: 0,
+            tool_calls: 0,
+            thinking: String::new(),
+            report: String::new(),
+            entries: Vec::new(),
+            prompt: String::new(),
+            session_dir: String::new(),
+        }
+    }
+
+    #[test]
+    fn subagent_traces_stay_bounded_in_memory() {
+        let state = AppState::default();
+        let chunk = "x".repeat(10_000);
+        for n in 0..12 {
+            let id = format!("a{n}");
+            state.start_subagent(record(&id));
+            for i in 0..2_000 {
+                state.record_subagent_entry(&id, SubagentEntry::new("tool_result", None, chunk.clone(), false));
+                state.append_subagent_thinking(&id, &chunk);
+                if i % 100 == 0 {
+                    state.append_subagent_text(&id, "progress ");
+                }
+            }
+            {
+                let guard = state.subagents.lock().unwrap();
+                let live = guard.iter().find(|r| r.id == id).unwrap();
+                assert!(trace_bytes(live) <= LIVE_TRACE_BYTES + 300_000, "{}", trace_bytes(live));
+                assert!(live.entries[0].text.contains(TRIM_MARKER), "{}", live.entries[0].text);
+            }
+            state.finish_subagent(&id, "completed", "report".into(), 1, 1);
+        }
+        let guard = state.subagents.lock().unwrap();
+        let total: usize = guard.iter().map(trace_bytes).sum();
+        assert!(total <= ALL_TRACES_BYTES, "{total}");
+        for r in guard.iter() {
+            assert!(trace_bytes(r) <= FINISHED_TRACE_BYTES + 300_000);
+            assert_eq!(r.report, "report");
+            assert!(r.entries.last().map(|e| e.kind == "tool_result" || e.kind == "thinking" || e.kind == "notice").unwrap());
+        }
+        // The marker counts everything dropped so far.
+        let dropped: usize = guard[0].entries[0].text.trim_start_matches('…').split_whitespace().next().unwrap().parse().unwrap();
+        assert!(dropped > 3_000, "{dropped}");
+    }
 
     pub(crate) fn test_context(cwd: &std::path::Path) -> ToolContext {
         let runtime = test_runtime(cwd, "http://127.0.0.1:9", 100_000, 5);

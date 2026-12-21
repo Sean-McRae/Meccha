@@ -95,13 +95,17 @@ pub fn session_file(cwd: &Path, id: &str) -> PathBuf {
     project_sessions_dir(cwd).join(format!("{id}.jsonl"))
 }
 
+/// Stream a session log line by line: memory holds one line plus the live
+/// history (a compaction snapshot resets it), never the whole file.
 fn parse_records(path: &Path) -> Result<(SessionMeta, Vec<Message>, Option<String>, Option<String>)> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading session {}", path.display()))?;
+    use std::io::BufRead as _;
+    let file = fs::File::open(path).with_context(|| format!("reading session {}", path.display()))?;
     let mut meta: Option<SessionMeta> = None;
     let mut messages = Vec::new();
     let mut title: Option<String> = None;
     let mut summary: Option<String> = None;
-    for line in text.lines() {
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -127,6 +131,56 @@ fn parse_records(path: &Path) -> Result<(SessionMeta, Vec<Message>, Option<Strin
         meta.title = Some(t.clone());
     }
     Ok((meta, messages, title, summary))
+}
+
+/// What a session listing needs, without deserializing every message: a
+/// weeks-long session log can be gigabytes.
+struct SessionScan {
+    meta: SessionMeta,
+    title: Option<String>,
+    message_count: usize,
+}
+
+const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
+const SNAPSHOT_PREFIX: &str = "{\"type\":\"snapshot\"";
+
+fn scan_session(path: &Path) -> Result<SessionScan> {
+    use std::io::BufRead as _;
+    let file = fs::File::open(path).with_context(|| format!("reading session {}", path.display()))?;
+    let mut meta: Option<SessionMeta> = None;
+    let mut title: Option<String> = None;
+    let mut derived: Option<String> = None;
+    let mut count = 0usize;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        let line = line.trim();
+        if line.starts_with(MESSAGE_PREFIX) {
+            count += 1;
+            if derived.is_none() && line.contains("\"role\":\"user\"") {
+                if let Ok(SessionRecord::Message { message, .. }) = serde_json::from_str(line) {
+                    let t = derive_title(std::slice::from_ref(&message));
+                    if t != "Untitled session" {
+                        derived = Some(t);
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with(SNAPSHOT_PREFIX) {
+            if let Ok(SessionRecord::Snapshot { messages }) = serde_json::from_str(line) {
+                count = messages.len();
+            }
+            continue;
+        }
+        match serde_json::from_str::<SessionRecord>(line) {
+            Ok(SessionRecord::Meta { meta: m }) if meta.is_none() => meta = Some(m),
+            Ok(SessionRecord::Title { title: t }) => title = Some(t),
+            _ => {}
+        }
+    }
+    let meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
+    let title = title.or_else(|| meta.title.clone()).or(derived);
+    Ok(SessionScan { meta, title, message_count: count })
 }
 
 fn derive_title(messages: &[Message]) -> String {
@@ -223,7 +277,7 @@ impl SessionStore {
         if !dir.is_dir() {
             return Ok(None);
         }
-        let mut best: Option<(SystemTime, PathBuf, SessionMeta, Vec<Message>)> = None;
+        let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -234,27 +288,25 @@ impl SessionStore {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok((meta, messages, _, _)) = parse_records(&path) else {
+            candidates.push((modified, path));
+        }
+        // Newest first; only the chosen session is fully loaded.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in candidates {
+            match scan_session(&path) {
+                Ok(scan) if scan.message_count > 0 => {}
+                _ => continue,
+            }
+            let Ok((meta, mut messages, _, _)) = parse_records(&path) else {
                 continue;
             };
             if messages.is_empty() {
                 continue;
             }
-            if best.as_ref().map(|(t, _, _, _)| modified > *t).unwrap_or(true) {
-                best = Some((modified, path, meta, messages));
-            }
+            close_dangling_tool_calls(&mut messages);
+            return Ok(Some((Self { meta, path }, messages)));
         }
-        let Some((_, path, meta, mut messages)) = best else {
-            return Ok(None);
-        };
-        close_dangling_tool_calls(&mut messages);
-        Ok(Some((
-            Self {
-                meta,
-                path,
-            },
-            messages,
-        )))
+        Ok(None)
     }
 
     pub fn fork_from(&self, cwd: &Path, messages: &[Message], new_id: Option<String>) -> Result<Self> {
@@ -360,15 +412,13 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok((meta, messages, title, _)) = parse_records(&path) else {
+            let Ok(SessionScan { meta, title, message_count }) = scan_session(&path) else {
                 continue;
             };
-            if messages.is_empty() {
+            if message_count == 0 {
                 continue;
             }
-            let title = title
-                .or_else(|| meta.title.clone())
-                .unwrap_or_else(|| derive_title(&messages));
+            let title = title.unwrap_or_else(|| "Untitled session".to_string());
             let updated = DateTime::<Utc>::from(modified)
                 .with_timezone(&Local)
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -379,7 +429,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                     cwd: meta.cwd,
                     title,
                     updated_at: updated,
-                    message_count: messages.len(),
+                    message_count,
                     model: meta.model,
                     parent_id: meta.parent_id,
                     path: path.to_string_lossy().to_string(),
@@ -604,11 +654,16 @@ pub fn close_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
 /// Real user prompts (not tool results or injected context) with the time
 /// they were sent, in order. Used to group file checkpoints by prompt.
 pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
-    let Ok(text) = fs::read_to_string(path) else {
+    use std::io::BufRead as _;
+    let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for line in text.lines() {
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        if !line.trim_start().starts_with(MESSAGE_PREFIX) || !line.contains("\"role\":\"user\"") {
+            continue;
+        }
         let Ok(SessionRecord::Message { message, timestamp }) = serde_json::from_str::<SessionRecord>(line.trim()) else {
             continue;
         };
@@ -653,6 +708,28 @@ mod tests {
         assert_eq!(forked.meta.parent_id.as_deref(), Some("abc-123"));
         let (_, forked_messages) = SessionStore::open(cwd, "def-456").unwrap();
         assert_eq!(forked_messages.len(), 2);
+    }
+
+    #[test]
+    fn long_logs_are_streamed_and_snapshots_reset_the_history() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path();
+        let mut store = SessionStore::create(cwd, "m", Some("long-1".into()), None, None).unwrap();
+        store.append_message(&Message::user_text("Original task")).unwrap();
+        for i in 0..3_000 {
+            store.append_message(&Message::assistant_text(format!("step {i} {}", "x".repeat(200)))).unwrap();
+        }
+        store
+            .save_snapshot(&[Message::user_text("<conversation_summary>\ns\n</conversation_summary>"), Message::assistant_text("tail")])
+            .unwrap();
+        store.append_message(&Message::user_text("next")).unwrap();
+        let infos = list_sessions(Some(cwd)).unwrap();
+        assert_eq!(infos[0].message_count, 3);
+        assert_eq!(infos[0].title, "Original task");
+        let (_, messages) = SessionStore::latest(cwd).unwrap().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].text(), "next");
+        assert_eq!(prompt_timeline(&store.path).len(), 2);
     }
 
     fn tool_use(id: &str) -> Message {
