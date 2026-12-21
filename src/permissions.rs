@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -349,7 +349,8 @@ pub struct PermissionEngine {
     ask: Vec<Rule>,
     pub cwd: PathBuf,
     additional_dirs: Vec<PathBuf>,
-    session_allowed: Mutex<HashSet<String>>,
+    /// "Don't ask again" grants, shared with subagents' engines.
+    session_allowed: Arc<Mutex<HashSet<String>>>,
     pub interactive: bool,
 }
 
@@ -381,7 +382,7 @@ impl PermissionEngine {
             ask,
             cwd,
             additional_dirs,
-            session_allowed: Mutex::new(HashSet::new()),
+            session_allowed: Arc::new(Mutex::new(HashSet::new())),
             interactive,
         }
     }
@@ -399,7 +400,7 @@ impl PermissionEngine {
             ask: self.ask.clone(),
             cwd: self.cwd.clone(),
             additional_dirs: self.additional_dirs.clone(),
-            session_allowed: Mutex::new(HashSet::new()),
+            session_allowed: self.session_allowed.clone(),
             interactive: false,
         }
     }

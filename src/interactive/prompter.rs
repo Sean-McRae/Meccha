@@ -20,7 +20,8 @@ impl InteractivePrompter {
     }
 }
 
-/// Lines of a preview, at most this many before `… +N lines`.
+/// Preview lines shown before `… +N lines (ctrl+o to expand)`. Previews are
+/// built in full; the dialog trims them and Ctrl+O shows the rest.
 const PREVIEW_LINES: usize = 16;
 
 /// `  ⎿  text` — the one-line outcome left in scrollback.
@@ -57,6 +58,28 @@ struct PermissionView {
     allow_always: bool,
     yes_label: String,
     no_label: String,
+}
+
+/// The deny row. Enter (or Esc) with no note stops the turn so the user can
+/// answer in the prompt; a typed note is sent to the model instead.
+const NOTE_PLACEHOLDER: &str = "Optional note for Meccha · leave empty to stop and reply";
+
+impl PermissionView {
+    /// Approving options in order, with what each one means.
+    fn approvals(&self, grant: &SessionGrant) -> Vec<(String, PermissionChoice)> {
+        if self.title == "Ready to code?" {
+            // Plans: approving also picks how edits are reviewed next.
+            return vec![
+                ("Yes, and auto-accept edits".to_string(), PermissionChoice::AllowAlways),
+                ("Yes, and manually approve edits".to_string(), PermissionChoice::Allow),
+            ];
+        }
+        let mut options = vec![(self.yes_label.clone(), PermissionChoice::Allow)];
+        if self.allow_always {
+            options.push((grant.option_label(), PermissionChoice::AllowAlways));
+        }
+        options
+    }
 }
 
 fn mcp_parts(tool: &str) -> Option<(&str, &str)> {
@@ -102,7 +125,6 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
             view.title = "Ready to code?".into();
             view.question = "Would you like to proceed with this plan?".into();
             view.allow_always = false;
-            view.yes_label = "Yes, start implementing".into();
             view.no_label = "No, keep planning (esc)".into();
         }
         name if mcp_parts(name).is_some() => view.title = "MCP tool".into(),
@@ -143,7 +165,7 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
     };
     match tool {
         "Bash" => {
-            push_wrapped(&mut lines, str_field(input, "command").trim_end(), &text, PREVIEW_LINES);
+            push_wrapped(&mut lines, str_field(input, "command").trim_end(), &text, usize::MAX);
             let description = str_field(input, "description");
             if !description.trim().is_empty() {
                 push_wrapped(&mut lines, description.trim(), &muted, 3);
@@ -167,7 +189,7 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
         "NotebookEdit" => {
             let raw = str_field(input, "notebook_path");
             lines.push(theme::paint_bold(theme::TEXT, &theme::fit_path(&shown_path(raw), width), color));
-            push_wrapped(&mut lines, str_field(input, "new_source"), &text, 8);
+            push_wrapped(&mut lines, str_field(input, "new_source"), &text, usize::MAX);
         }
         "Read" | "Glob" | "Grep" => {
             let target = permission_target(tool, input);
@@ -202,7 +224,7 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
             push_wrapped(&mut lines, &head, &text, 2);
             let prompt = str_field(input, "prompt");
             if !prompt.trim().is_empty() {
-                push_wrapped(&mut lines, prompt.trim(), &muted, 3);
+                push_wrapped(&mut lines, prompt.trim(), &muted, usize::MAX);
             }
         }
         "Skill" => {
@@ -402,17 +424,16 @@ pub(crate) fn diff_preview(old: &str, new: &str, width: usize, color: bool) -> V
         let lead = hunk.iter().take_while(|(_, blank)| *blank).count();
         rows.extend(hunk.into_iter().skip(lead).map(|(row, _)| row));
     }
-    cap_rows(rows, color)
+    rows
 }
 
-/// First lines of a new file with a muted line-number gutter.
+/// A new file with a muted line-number gutter. with a muted line-number gutter.
 fn file_preview(content: &str, width: usize, color: bool) -> Vec<String> {
     if content.is_empty() {
         return vec![theme::paint_hex(theme::MUTED, "(empty file)", color)];
     }
-    let total = content.lines().count();
-    let gutter = total.min(PREVIEW_LINES).to_string().len();
-    let rows = content
+    let gutter = content.lines().count().to_string().len();
+    content
         .lines()
         .enumerate()
         .map(|(i, line)| {
@@ -423,67 +444,68 @@ fn file_preview(content: &str, width: usize, color: bool) -> Vec<String> {
                 theme::paint_hex(theme::TEXT, &theme::truncate_visible(&line, width.saturating_sub(gutter + 1)), color)
             )
         })
-        .collect();
-    cap_rows(rows, color)
-}
-
-fn cap_rows(mut rows: Vec<String>, color: bool) -> Vec<String> {
-    if rows.len() > PREVIEW_LINES {
-        let hidden = rows.len() - (PREVIEW_LINES - 1);
-        rows.truncate(PREVIEW_LINES - 1);
-        rows.push(theme::paint_hex(theme::MUTED, &format!("… +{hidden} lines"), color));
-    }
-    rows
+        .collect()
 }
 
 /// Plain numbered prompt for terminals where the arrow-key menu cannot run.
 fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &PermissionView, grant: &SessionGrant, color: bool) -> PermissionChoice {
     let width = theme::content_width().saturating_sub(4);
     let mut out = format!("\n  {}\n", theme::paint_bold(theme::LAVENDER, &view.title, color));
-    for line in permission_body(tool, input, reason, width, color) {
+    let body = permission_body(tool, input, reason, width, color);
+    for line in body.iter().take(PREVIEW_LINES) {
         out.push_str(&format!("  {line}\n"));
     }
+    if body.len() > PREVIEW_LINES {
+        let more = format!("… +{} lines", body.len() - PREVIEW_LINES);
+        out.push_str(&format!("  {}\n", theme::paint_hex(theme::MUTED, &more, color)));
+    }
     out.push_str(&format!("\n  {}\n", view.question));
-    out.push_str(&format!("  1. {}\n", view.yes_label));
-    let deny_number = if view.allow_always {
-        out.push_str(&format!("  2. {}\n", grant.option_label()));
-        3
-    } else {
-        2
-    };
+    let approvals = view.approvals(grant);
+    for (i, (label, _)) in approvals.iter().enumerate() {
+        out.push_str(&format!("  {}. {label}\n", i + 1));
+    }
+    let deny_number = approvals.len() + 1;
     out.push_str(&format!("  {deny_number}. {}\n", view.no_label));
     write_out(&out);
     write_out(&format!("  Choose [1-{deny_number}] › "));
     let answer = match crate::input::read_line_prompt() {
-        crate::input::LineOutcome::Line(line) => line.trim().to_ascii_lowercase(),
-        crate::input::LineOutcome::Cancelled => return PermissionChoice::Deny,
-        crate::input::LineOutcome::Interrupted => return PermissionChoice::Interrupt,
+        crate::input::LineOutcome::Line(line) => line.trim().to_string(),
+        _ => return PermissionChoice::Interrupt,
     };
-    match answer.as_str() {
-        "1" | "y" | "yes" => PermissionChoice::Allow,
-        "2" | "a" | "always" if view.allow_always => PermissionChoice::AllowAlways,
-        _ => PermissionChoice::Deny,
+    let lower = answer.to_ascii_lowercase();
+    if let Some(n) = lower.parse::<usize>().ok().filter(|n| (1..=approvals.len()).contains(n)) {
+        return approvals[n - 1].1.clone();
     }
+    if lower == "y" || lower == "yes" {
+        return approvals[0].1.clone();
+    }
+    if lower.is_empty() || lower == "n" || lower == "no" || lower.parse::<usize>().is_ok() {
+        return PermissionChoice::Interrupt;
+    }
+    // Anything else typed is a note for the model.
+    PermissionChoice::DenyWithFeedback(answer)
 }
 
-impl Prompter for InteractivePrompter {
-    fn ask_permission(&self, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+impl InteractivePrompter {
+    fn permission_dialog(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
         let color = self.color;
-        let view = permission_view(tool, input);
+        let mut view = permission_view(tool, input);
+        if let Some(agent) = agent {
+            view.title = format!("{} · {agent} subagent", view.title);
+        }
         let grant = session_grant(tool, input, &cwd());
         let Some(mut dialog) = Dialog::open(color) else {
             return fallback_permission(tool, input, reason, &view, &grant, color);
         };
-        let mut choices = vec![Choice::new(view.yes_label.clone())];
-        if view.allow_always {
-            choices.push(Choice::new(grant.option_label()));
-        }
+        let approvals = view.approvals(&grant);
+        let mut choices: Vec<Choice> = approvals.iter().map(|(label, _)| Choice::new(label.clone())).collect();
         let deny_index = choices.len();
-        choices.push(Choice::new(view.no_label.clone()).editable("Add a note for Meccha (optional), then press enter", false));
+        choices.push(Choice::new(view.no_label.clone()).editable(NOTE_PLACEHOLDER));
         let mut spec = SelectSpec::new(choices, color);
         spec.title = Some(view.title.clone());
         spec.question = Some(view.question.clone());
         spec.hotkeys = vec![('y', 0), ('n', deny_index)];
+        spec.body_limit = if tool == "ExitPlanMode" { usize::MAX } else { PREVIEW_LINES };
         let tool_owned = tool.to_string();
         let input_owned = input.clone();
         let reason_owned = reason.to_string();
@@ -491,42 +513,56 @@ impl Prompter for InteractivePrompter {
 
         let outcome = dialog.select(&spec);
         let muted = |s: &str| theme::paint_hex(theme::MUTED, s, color);
-        let denied = if tool == "ExitPlanMode" {
-            muted("Kept planning")
-        } else {
-            theme::paint_hex(theme::ERROR, "Denied", color)
-        };
         // Approvals leave no trace: the header bullet turns green when the
-        // tool succeeds. Denials and interrupts keep one explanatory line.
-        let (choice, line) = match outcome {
-            SelectOutcome::Chosen { index: 0, .. } => (PermissionChoice::Allow, None),
-            SelectOutcome::Chosen { index, .. } if view.allow_always && index == 1 => {
-                (PermissionChoice::AllowAlways, None)
-            }
+        // tool succeeds. A note leaves one line; stopping leaves none here,
+        // because the turn's own `Interrupted · What should Meccha do
+        // instead?` line follows.
+        let choice = match outcome {
+            SelectOutcome::Chosen { index, .. } if index < approvals.len() => approvals[index].1.clone(),
             SelectOutcome::Chosen { text, .. } if !text.trim().is_empty() => {
-                let note = text.trim().to_string();
-                let shown = theme::truncate_visible(&note, theme::content_width().saturating_sub(20).max(20));
-                (
-                    PermissionChoice::DenyWithFeedback(note),
-                    Some(format!("{denied}{}", muted(&format!(" · \"{shown}\""))))
-                )
+                PermissionChoice::DenyWithFeedback(text.trim().to_string())
             }
-            SelectOutcome::Interrupted => (
-                PermissionChoice::Interrupt,
-                Some(theme::paint_hex(theme::ERROR, "Interrupted", color)),
-            ),
-            _ => (PermissionChoice::Deny, Some(denied)),
+            _ => PermissionChoice::Interrupt,
         };
-        match line {
-            None => dialog.print(""),
-            Some(line) => {
-                if tool != "ExitPlanMode" {
+        match &choice {
+            // A subagent's call is not in scrollback (its live tree shows
+            // it), so an outcome line would have nothing above it.
+            _ if agent.is_some() => {
+                if choice == PermissionChoice::Interrupt {
+                    dialog.interrupt_turn();
+                }
+            }
+            PermissionChoice::DenyWithFeedback(note) => {
+                let shown = theme::truncate_visible(note, theme::content_width().saturating_sub(20).max(20));
+                let denied = if tool == "ExitPlanMode" {
+                    muted("Kept planning")
+                } else {
+                    if agent.is_none() {
+                        dialog.recolor_header(theme::ERROR);
+                    }
+                    theme::paint_hex(theme::ERROR, "Denied", color)
+                };
+                dialog.print(&outcome_line(&format!("{denied}{}", muted(&format!(" · \"{shown}\""))), color));
+            }
+            PermissionChoice::Interrupt => {
+                if tool != "ExitPlanMode" && agent.is_none() {
                     dialog.recolor_header(theme::ERROR);
                 }
-                dialog.print(&outcome_line(&line, color));
+                dialog.interrupt_turn();
             }
+            _ => {}
         }
         choice
+    }
+}
+
+impl Prompter for InteractivePrompter {
+    fn ask_permission(&self, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        self.permission_dialog(None, tool, input, reason)
+    }
+
+    fn ask_subagent_permission(&self, agent: &str, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        self.permission_dialog(Some(agent), tool, input, reason)
     }
 
     fn ask_question(&self, questions: &Value) -> Result<String, String> {
@@ -550,16 +586,17 @@ impl Prompter for InteractivePrompter {
                 .map(|(label, description)| Choice::new(label.clone()).describe(description.clone()))
                 .collect();
             let other = choices.len();
-            choices.push(Choice::new("Other").editable("Type your own answer", true));
+            choices.push(Choice::new("Other").editable("Type your answer"));
             let mut spec = SelectSpec::new(choices, color);
             spec.title = Some(q.header.clone());
             spec.title_right = (total > 1).then(|| format!("{}/{}", qi + 1, total));
             spec.question = Some(q.question.clone());
             spec.multi = q.multi;
+            // Least important first: narrow screens drop from the front.
             spec.hints = if q.multi {
-                vec![("space", "toggle"), ("enter", "submit"), ("esc", "cancel")]
+                vec![("↑↓", "navigate"), ("space", "toggle"), ("enter", "submit"), ("esc", "dismiss")]
             } else {
-                vec![("↑↓", "navigate"), ("enter", "select"), ("esc", "cancel")]
+                vec![("↑↓", "navigate"), ("enter", "select"), ("esc", "dismiss")]
             };
             let picked = match dialog.select(&spec) {
                 SelectOutcome::Chosen { index, text } => {
@@ -723,11 +760,22 @@ mod tests {
     }
 
     #[test]
-    fn long_previews_are_capped() {
+    fn previews_are_built_in_full() {
+        // The dialog trims them and Ctrl+O shows the rest.
         let content: String = (0..50).map(|i| format!("line {i}\n")).collect();
         let rows = file_preview(&content, 40, false);
-        assert_eq!(rows.len(), PREVIEW_LINES);
-        assert!(rows.last().unwrap().contains("+35 lines"));
+        assert_eq!(rows.len(), 50);
+        assert!(rows.last().unwrap().ends_with("line 49"));
+    }
+
+    #[test]
+    fn plan_dialog_offers_edit_modes() {
+        let view = permission_view("ExitPlanMode", &json!({"plan": "do it"}));
+        let grant = session_grant("ExitPlanMode", &json!({}), Path::new("/tmp"));
+        let labels: Vec<(String, PermissionChoice)> = view.approvals(&grant);
+        assert_eq!(labels[0], ("Yes, and auto-accept edits".to_string(), PermissionChoice::AllowAlways));
+        assert_eq!(labels[1], ("Yes, and manually approve edits".to_string(), PermissionChoice::Allow));
+        assert_eq!(view.no_label, "No, keep planning (esc)");
     }
 
     #[test]

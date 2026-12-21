@@ -761,6 +761,11 @@ static DEFERRED: Mutex<String> = Mutex::new(String::new());
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 const SYNC_BEGIN: &str = "\x1b[?2026h";
+/// Clear from the start of the cursor's row to the end of the screen. Plain
+/// "erase below" at the top-left corner makes tmux push the whole screen into
+/// scrollback (leaving frozen spinner rows there after a resize), so the
+/// cursor row is cleared on its own and "erase below" runs one row down.
+const CLEAR_BELOW: &str = "\x1b[2K\x1b7\x1b[1B\x1b[J\x1b8";
 const SYNC_END: &str = "\x1b[?2026l";
 
 /// Start a turn's live region on a fresh line. Call when the renderer starts;
@@ -837,7 +842,7 @@ fn paint_region(live: &mut LiveRegion, width: usize, buf: &mut String) {
     let rows = region_rows(live, width);
     live.drawn.clear();
     if rows.is_empty() {
-        buf.push_str("\x1b[J");
+        buf.push_str(CLEAR_BELOW);
         if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
             buf.push_str("\x1b[?25h");
         }
@@ -885,7 +890,7 @@ pub fn write_stdout(text: &str) {
     }
     if !live.drawn.is_empty() {
         buf.push_str(&to_region_top(&live, width));
-        buf.push_str("\x1b[J");
+        buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
     }
     buf.push_str(&rendered);
@@ -954,7 +959,7 @@ pub fn clear_bottom_line() {
     if !live.drawn.is_empty() {
         let width = crate::theme::terminal_width();
         buf.push_str(&to_region_top(&live, width));
-        buf.push_str("\x1b[J");
+        buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
     }
     if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {

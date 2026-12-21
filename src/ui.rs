@@ -12,7 +12,8 @@ pub enum PermissionChoice {
     Deny,
     /// Deny, with the user's note on what to do instead.
     DenyWithFeedback(String),
-    /// Deny and interrupt the running turn (Ctrl+C in the dialog).
+    /// Deny and stop the running turn so the user can say what to do
+    /// instead (Esc, Ctrl+C, or the deny row with no note).
     Interrupt,
 }
 
@@ -44,8 +45,25 @@ continue without it if possible, or ask the user how to proceed."
     }
 }
 
+/// Tool result for a call the user rejected while stopping the turn.
+pub fn interrupted_denial_message(tool: &str) -> String {
+    format!(
+        "{USER_DENIED_PREFIX} {tool}: the user rejected this tool call and stopped the turn. \
+The tool did not run (no file was changed, no command ran). Do not retry it or try a workaround; \
+wait for the user's next message, which says what to do instead."
+    )
+}
+
+/// Tool result for calls in the same batch that never ran because the user
+/// stopped the turn at an earlier call's dialog.
+pub const NOT_RUN_MESSAGE: &str = "Not run: the user stopped the turn before this tool call ran.";
+
 pub trait Prompter: Send + Sync {
     fn ask_permission(&self, tool: &str, input: &Value, reason: &str) -> PermissionChoice;
+    /// A subagent (e.g. `Explore`) needs approval; same dialog, labeled.
+    fn ask_subagent_permission(&self, _agent: &str, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        self.ask_permission(tool, input, reason)
+    }
     fn ask_question(&self, questions: &Value) -> Result<String, String>;
 }
 
