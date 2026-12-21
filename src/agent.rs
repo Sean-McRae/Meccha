@@ -1283,13 +1283,13 @@ impl Agent {
             if !has_actionable {
                 if empty_response_retries < 1 {
                     empty_response_retries += 1;
-                    self.emit_tx(
-                        tx,
-                        AgentEvent::Notice(
-                            "Provider returned no assistant text or tool call; retrying once."
-                                .to_string(),
-                        ),
-                    );
+                    // A stream that ends without a stop reason was cut off.
+                    let notice = if response.stop_reason.trim().is_empty() {
+                        "Connection lost · retrying…"
+                    } else {
+                        "The model returned an empty reply · retrying…"
+                    };
+                    self.emit_tx(tx, AgentEvent::Notice(notice.to_string()));
                     continue;
                 }
                 subtype = "error_empty_response".to_string();

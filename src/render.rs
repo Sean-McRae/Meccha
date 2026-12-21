@@ -114,38 +114,57 @@ pub fn stderr_color_enabled(no_color: bool) -> bool {
 /// message. Display only — machine-readable outputs keep the raw text.
 pub fn friendly_error(message: &str) -> String {
     let mut text = message.trim().to_string();
-    for prefix in ["Provider error: ", "network error: "] {
+    for prefix in ["Provider error: ", "network error: ", "provider stream error: "] {
         if let Some(rest) = text.strip_prefix(prefix) {
             text = rest.to_string();
         }
     }
-    // "error sending request for url (URL): ROOT"
+    // "error sending request for url (URL): ROOT" → "Can't reach host (root)"
     if let Some(rest) = text.strip_prefix("error sending request for url (") {
         if let Some(close) = rest.find(')') {
             let url = &rest[..close];
-            let root = rest[close + 1..].trim_start_matches(':').trim();
-            let root = strip_os_error(root);
+            let host = url
+                .split_once("://")
+                .map(|(_, r)| r)
+                .unwrap_or(url)
+                .split('/')
+                .next()
+                .unwrap_or(url);
+            let chain = rest[close + 1..].trim_start_matches(':').trim();
+            // reqwest nests causes as "a: b: c"; the innermost says why.
+            let root = strip_os_error(chain.rsplit(": ").next().unwrap_or(chain).trim());
             return if root.is_empty() {
-                format!("Could not reach {url}")
+                format!("Can't reach {host}")
             } else {
-                format!("Could not reach {url}: {}", lower_first(&root))
+                format!("Can't reach {host} ({})", lower_first(&root))
             };
         }
     }
-    // "HTTP 401: {json}" → "HTTP 401: message"
+    // "HTTP 401: {json}" → "Authentication failed: message"
     if let Some(rest) = text.strip_prefix("HTTP ") {
         if let Some((code, body)) = rest.split_once(": ") {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-                let msg = value
-                    .pointer("/error/message")
-                    .or_else(|| value.get("message"))
-                    .or_else(|| value.get("error"))
-                    .and_then(|v| v.as_str());
-                if let Some(msg) = msg {
-                    return format!("HTTP {code}: {msg}");
-                }
-            }
-            return format!("HTTP {code}: {}", one_line(body, 200));
+            let msg = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .pointer("/error/message")
+                        .or_else(|| value.get("message"))
+                        .or_else(|| value.get("error"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| one_line(body, 200));
+            let lead = match code.parse::<u16>().unwrap_or(0) {
+                401 => "Authentication failed".to_string(),
+                403 => "Access denied".to_string(),
+                404 => "Not found".to_string(),
+                413 => "Request too large".to_string(),
+                429 => "Rate limited".to_string(),
+                503 | 529 => "Provider overloaded".to_string(),
+                c if c >= 500 => format!("Provider error (HTTP {c})"),
+                _ => format!("HTTP {code}"),
+            };
+            return if msg.trim().is_empty() { lead } else { format!("{lead}: {}", msg.trim()) };
         }
     }
     text
@@ -180,19 +199,21 @@ pub fn error_hint(message: &str) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
     if m.contains("error sending request")
         || m.contains("could not reach")
+        || m.contains("can't reach")
         || m.contains("connection refused")
         || m.contains("dns error")
         || m.contains("timed out")
     {
-        return Some("Is the provider running? Check it with `meccha doctor`");
+        return Some("Is the provider running? Check with `meccha doctor`");
     }
     if m.contains("http 401")
         || m.contains("http 403")
+        || m.contains("access denied")
         || m.contains("authentication")
         || m.contains("api key")
         || m.contains("api-key")
     {
-        return Some("Set a key with `meccha config set-provider --api-key-env <VAR>`");
+        return Some("Set ANTHROPIC_API_KEY or run `meccha config set-provider`");
     }
     if m.contains("http 404") && m.contains("model") {
         return Some("Check the model id with `meccha doctor`");
@@ -522,18 +543,18 @@ mod headless_tests {
     #[test]
     fn network_errors_read_as_root_cause() {
         let raw = "Provider error: network error: error sending request for url (http://127.0.0.1:9/v1/messages): Connection refused (os error 111)";
-        assert_eq!(
-            friendly_error(raw),
-            "Could not reach http://127.0.0.1:9/v1/messages: connection refused"
-        );
+        assert_eq!(friendly_error(raw), "Can't reach 127.0.0.1:9 (connection refused)");
+        let nested = "network error: error sending request for url (http://h:1/v1): client error (Connect): tcp connect error: Connection refused (os error 111)";
+        assert_eq!(friendly_error(nested), "Can't reach h:1 (connection refused)");
         assert!(error_hint(raw).unwrap().contains("meccha doctor"));
     }
 
     #[test]
     fn http_json_bodies_are_reduced_to_their_message() {
         let raw = r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"}}"#;
-        assert_eq!(friendly_error(raw), "HTTP 401: x-api-key header is required");
-        assert!(error_hint(raw).unwrap().contains("--api-key-env"));
+        assert_eq!(friendly_error(raw), "Authentication failed: x-api-key header is required");
+        assert!(error_hint(raw).unwrap().contains("ANTHROPIC_API_KEY"));
+        assert_eq!(friendly_error("HTTP 500: oops"), "Provider error (HTTP 500): oops");
     }
 
     #[test]
@@ -2991,28 +3012,44 @@ impl InteractiveUi {
         self.flush_unfinished();
         let color = self.color;
         if result.is_error {
-            let first = result
-                .result
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("The turn ended with an error");
-            let hint = match result.subtype.as_str() {
-                "error_max_turns" => "Send another message to continue, or raise --max-turns",
-                "error_max_budget" => "The budget was reached; raise --max-budget-usd to continue",
-                "error_during_execution" => "Check the provider connection (/model, /doctor), then try again",
-                "error_empty_response" => "The model returned nothing; try again or switch models with /model",
-                "error_repeated_tool_calls" => "Meccha stopped a repeating tool loop; rephrase or narrow the task",
-                _ => "",
-            };
-            let width = self.width().saturating_sub(5);
-            let mut rows = vec![format!(
-                "{} {}",
-                theme::paint_hex(theme::ERROR, theme::glyph::BULLET, color),
-                theme::paint_hex(theme::ERROR, &clip(first, width), color)
-            )];
+            let raw = result.result.trim();
+            let message = if raw.is_empty() { "The turn ended with an error".to_string() } else { friendly_error(raw) };
+            // In the REPL, commands are slash commands.
+            let hint = error_hint(raw)
+                .or_else(|| error_hint(&message))
+                .map(|h| h.replace("`meccha doctor`", "/doctor"))
+                .unwrap_or_else(|| {
+                    match result.subtype.as_str() {
+                        "error_max_turns" => "Send another message to continue, or raise --max-turns",
+                        "error_max_budget" => "The budget was reached; raise --max-budget-usd to continue",
+                        "error_during_execution" => "Check the provider connection (/model, /doctor), then try again",
+                        "error_empty_response" => "The model returned nothing; try again or switch models with /model",
+                        "error_repeated_tool_calls" => "Meccha stopped a repeating tool loop; rephrase or narrow the task",
+                        _ => "",
+                    }
+                    .to_string()
+                });
+            // Lead with the cause and wrap it instead of cutting it off.
+            let width = self.width().saturating_sub(2).max(20);
+            let first_para = message.lines().next().unwrap_or("").to_string();
+            let mut rows: Vec<String> = theme::wrap_plain(&first_para, width)
+                .into_iter()
+                .enumerate()
+                .map(|(i, part)| {
+                    let lead = if i == 0 {
+                        theme::paint_hex(theme::ERROR, theme::glyph::BULLET, color)
+                    } else {
+                        " ".to_string()
+                    };
+                    format!("{lead} {}", theme::paint_hex(theme::ERROR, &part, color))
+                })
+                .collect();
             if !hint.is_empty() {
-                rows.extend(under(vec![theme::paint_hex(theme::MUTED, hint, color)], color));
+                let hint_rows = theme::wrap_plain(&hint, self.width().saturating_sub(5).max(20))
+                    .into_iter()
+                    .map(|part| theme::paint_hex(theme::MUTED, &part, color))
+                    .collect();
+                rows.extend(under(hint_rows, color));
             }
             self.print_block(&rows);
             return;
