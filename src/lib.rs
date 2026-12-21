@@ -9,6 +9,8 @@ pub mod input;
 pub mod mascot;
 pub mod interactive;
 pub mod mcp;
+#[cfg(test)]
+pub mod mock_server;
 pub mod permissions;
 pub mod provider;
 pub mod render;

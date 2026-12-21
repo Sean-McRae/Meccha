@@ -218,6 +218,8 @@ pub enum ProviderError {
         status: u16,
         body: String,
         retryable: bool,
+        /// From a `Retry-After` (or `retry-after-ms`) response header.
+        retry_after: Option<Duration>,
     },
     #[error("network error: {0}")]
     Network(String),
@@ -225,6 +227,9 @@ pub enum ProviderError {
     Invalid(String),
     #[error("provider stream error: {0}")]
     Stream(String),
+    /// The model's output started looping; a fresh sample may not.
+    #[error("{0}")]
+    Degenerate(String),
 }
 
 /// reqwest hides the root cause ("Connection refused", "dns error") behind
@@ -243,16 +248,165 @@ fn network_error_text(err: &reqwest::Error) -> String {
     }
 }
 
+/// How a failed request is retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryClass {
+    /// Outages, overload, dropped streams: retry with backoff for as long as
+    /// the policy allows (unlimited by default).
+    Transient,
+    /// A bad sample (looping output, malformed tool JSON): a few fresh tries.
+    Resample,
+    /// Auth, missing model, malformed request: retrying cannot help.
+    Fatal,
+}
+
 impl ProviderError {
-    fn retryable(&self) -> bool {
+    pub fn retry_class(&self) -> RetryClass {
         match self {
-            ProviderError::Http { retryable, .. } => *retryable,
-            ProviderError::Network(_) => true,
-            ProviderError::Stream(_) => true,
-            ProviderError::Invalid(_) => false,
+            ProviderError::Http { retryable: true, .. } => RetryClass::Transient,
+            ProviderError::Http { .. } => RetryClass::Fatal,
+            ProviderError::Network(_) | ProviderError::Stream(_) => RetryClass::Transient,
+            ProviderError::Invalid(_) | ProviderError::Degenerate(_) => RetryClass::Resample,
+        }
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        match self {
+            ProviderError::Http { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    /// Short, calm reason for the live status line.
+    pub fn short_reason(&self) -> String {
+        match self {
+            ProviderError::Http { status: 429, .. } => "Rate limited".to_string(),
+            ProviderError::Http { status: 529, .. } | ProviderError::Http { status: 503, .. } => {
+                "Server overloaded".to_string()
+            }
+            ProviderError::Http { status, .. } if *status >= 500 => format!("Server error {status}"),
+            ProviderError::Http { status, .. } => format!("HTTP {status}"),
+            ProviderError::Network(text) => {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("timed out") || lower.contains("timeout") {
+                    "Request timed out".to_string()
+                } else if lower.contains("dns") || lower.contains("resolve") {
+                    "Server unreachable (DNS)".to_string()
+                } else {
+                    "Connection lost".to_string()
+                }
+            }
+            ProviderError::Stream(_) => "Connection lost".to_string(),
+            ProviderError::Invalid(_) => "Malformed response".to_string(),
+            ProviderError::Degenerate(_) => "Output started looping".to_string(),
         }
     }
 }
+
+/// Fail-fast guidance for errors that retrying cannot fix.
+fn fatal_hint(status: u16) -> &'static str {
+    match status {
+        401 | 403 => " (check the API key and auth settings: `meccha doctor`)",
+        404 => " (check the model name and base URL: `meccha doctor`)",
+        413 => " (the request is too large for the server: lower context_window)",
+        400 | 422 => " (the server rejected the request)",
+        _ => "",
+    }
+}
+
+/// Parse `Retry-After` (seconds or an HTTP date) or `retry-after-ms`.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+    {
+        return Some(Duration::from_millis(ms.max(0.0) as u64));
+    }
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<f64>() {
+        return Some(Duration::from_millis((secs.max(0.0) * 1000.0) as u64));
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+    let delta = when.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some(Duration::from_millis(delta.num_milliseconds().max(0) as u64))
+}
+
+/// Retry behaviour for model requests.
+#[derive(Clone, Copy, Debug)]
+pub struct RetryPolicy {
+    /// Transient retries before giving up; `None` retries until it works.
+    pub max_retries: Option<u32>,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+    /// Fresh samples after a looping or malformed response.
+    pub max_resamples: u32,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: None,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+            max_resamples: 2,
+        }
+    }
+}
+
+/// The longest a server-requested `Retry-After` is honoured in one wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+
+impl RetryPolicy {
+    pub fn from_config(config: &ProviderConfig) -> Self {
+        let env = std::env::var("MECCHA_MAX_RETRIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        Self {
+            max_retries: env.or(config.max_retries),
+            ..Self::default()
+        }
+    }
+
+    /// Exponential backoff with jitter (between half and the full step),
+    /// capped at `max_delay`; a server's `Retry-After` wins when given.
+    pub fn delay(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(after) = retry_after {
+            return after.min(MAX_RETRY_AFTER);
+        }
+        let exp = attempt.saturating_sub(1).min(16);
+        let step = self
+            .base_delay
+            .saturating_mul(1u32 << exp)
+            .min(self.max_delay);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        // Cheap jitter source: mix the clock with the attempt number.
+        let mixed = (nanos as u64 ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) % 1000;
+        let half = step / 2;
+        half + half.mul_f64(mixed as f64 / 1000.0)
+    }
+}
+
+/// A retry about to happen, for live status ("Connection lost · retrying in 30s").
+#[derive(Clone, Debug)]
+pub struct RetryStatus {
+    /// 1-based number of this retry.
+    pub attempt: u32,
+    pub max_retries: Option<u32>,
+    pub delay: Duration,
+    /// Short reason, e.g. "Connection lost" or "Rate limited".
+    pub reason: String,
+    /// Full error text.
+    pub error: String,
+    pub status: Option<u16>,
+    /// Text or thinking had already streamed and is being thrown away.
+    pub discarded_partial: bool,
+}
+
+pub type RetryCallback<'a> = &'a (dyn Fn(RetryStatus) + Send + Sync);
 
 #[derive(Clone)]
 /// Detect a model that loops on the same few output lines and stop it early.
@@ -307,8 +461,14 @@ impl DeltaLoopGuard {
     }
 }
 
+/// Seconds without a single byte from the server before a request counts as
+/// stalled. Generous: local servers can take minutes on prompt processing of
+/// a huge context before the first token.
+const STALL_TIMEOUT_SECS: u64 = 600;
+
 pub struct ProviderClient {
     pub config: ProviderConfig,
+    pub retry: RetryPolicy,
     client: Client,
 }
 
@@ -316,11 +476,16 @@ impl ProviderClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(900))
+            // No total timeout: a slow local model may stream one long reply
+            // for many minutes. A server that goes silent mid-request (no
+            // bytes at all, not even SSE pings or the first token) for this
+            // long is treated as a dropped connection and retried.
+            .read_timeout(Duration::from_secs(STALL_TIMEOUT_SECS))
             .user_agent(format!("meccha/{}", crate::config::VERSION))
             .build()
             .context("building HTTP client")?;
-        Ok(Self { config, client })
+        let retry = RetryPolicy::from_config(&config);
+        Ok(Self { config, retry, client })
     }
 
     pub fn endpoint(&self) -> String {
@@ -377,16 +542,33 @@ impl ProviderClient {
     }
 
     /// Stream a chat completion. If the server ignores `stream: true`, a
-    /// regular JSON response is accepted as a fallback. Retries once when the
-    /// failure happened before any text was emitted.
+    /// regular JSON response is accepted as a fallback. Transient failures
+    /// are retried per the configured `RetryPolicy`.
     pub async fn stream(
         &self,
         req: &ChatRequest,
         on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
-        let mut attempt = 0;
+        self.stream_with_retry(req, on_delta, &|_| {}).await
+    }
+
+    /// `stream`, reporting each retry (and its wait) through `on_retry`.
+    /// Outages, 429/5xx and streams cut off mid-response retry with
+    /// exponential backoff (jittered, capped at a minute, `Retry-After`
+    /// honoured) until `max_retries`, unlimited by default; a partial reply
+    /// is discarded and requested again from scratch. Looping or malformed
+    /// output gets a couple of fresh samples. Auth/4xx errors fail at once.
+    /// Dropping the future (Esc) cancels a wait immediately.
+    pub async fn stream_with_retry(
+        &self,
+        req: &ChatRequest,
+        on_delta: DeltaCallback<'_>,
+        on_retry: RetryCallback<'_>,
+    ) -> Result<LlmResponse> {
+        let policy = self.retry;
+        let mut retries = 0u32;
+        let mut resamples = 0u32;
         loop {
-            attempt += 1;
             let emitted = AtomicBool::new(false);
             let wrapped = |delta: Delta| {
                 emitted.store(true, Ordering::SeqCst);
@@ -396,20 +578,53 @@ impl ProviderClient {
                 Protocol::Anthropic => self.stream_anthropic(req, &wrapped).await,
                 Protocol::Openai => self.stream_openai(req, &wrapped).await,
             };
-            match result {
+            let err = match result {
                 Ok(response) => return Ok(response),
-                Err(err) => {
-                    let retryable = err
-                        .downcast_ref::<ProviderError>()
-                        .map(ProviderError::retryable)
-                        .unwrap_or(false);
-                    if attempt < 3 && retryable && !emitted.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
-                        continue;
+                Err(err) => err,
+            };
+            let Some(perr) = err.downcast_ref::<ProviderError>() else {
+                return Err(err);
+            };
+            let class = perr.retry_class();
+            let allowed = match class {
+                RetryClass::Fatal => false,
+                RetryClass::Resample => resamples < policy.max_resamples,
+                RetryClass::Transient => policy.max_retries.map(|max| retries < max).unwrap_or(true),
+            };
+            if !allowed {
+                if let ProviderError::Http { status, .. } = perr {
+                    if class == RetryClass::Fatal {
+                        let hint = fatal_hint(*status);
+                        return Err(err.context(format!("the provider refused the request{hint}")));
                     }
-                    return Err(err);
                 }
+                if retries > 0 {
+                    return Err(err.context(format!("gave up after {retries} retries")));
+                }
+                return Err(err);
             }
+            match class {
+                RetryClass::Resample => resamples += 1,
+                _ => retries += 1,
+            }
+            let attempt = retries + resamples;
+            let delay = match class {
+                RetryClass::Resample => Duration::from_millis(250),
+                _ => policy.delay(retries, perr.retry_after()),
+            };
+            on_retry(RetryStatus {
+                attempt,
+                max_retries: policy.max_retries,
+                delay,
+                reason: perr.short_reason(),
+                error: perr.to_string(),
+                status: match perr {
+                    ProviderError::Http { status, .. } => Some(*status),
+                    _ => None,
+                },
+                discarded_partial: emitted.load(Ordering::SeqCst),
+            });
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -434,12 +649,14 @@ impl ProviderClient {
         let status = response.status();
         if !status.is_success() {
             let code = status.as_u16();
+            let retry_after = parse_retry_after(response.headers());
             let text = response.text().await.unwrap_or_default();
             let body: String = text.chars().take(4000).collect();
             return Err(ProviderError::Http {
                 status: code,
                 body,
-                retryable: code == 408 || code == 409 || code == 429 || code >= 500,
+                retryable: http_status_is_transient(code),
+                retry_after,
             }
             .into());
         }
@@ -469,7 +686,7 @@ impl ProviderClient {
         let on_delta: DeltaCallback<'_> = &watched;
         let check_loop = || -> Result<()> {
             if degenerate.load(Ordering::SeqCst) {
-                Err(ProviderError::Stream(
+                Err(ProviderError::Degenerate(
                     "provider output started repeating in a loop; response stopped"
                         .to_string(),
                 )
@@ -525,9 +742,12 @@ impl ProviderClient {
         }
         let mut blocks: BTreeMap<usize, Partial> = BTreeMap::new();
         let mut usage = Usage::default();
-        let mut stop_reason = "end_turn".to_string();
+        // Set by the server's final event; empty at the end means the
+        // stream was cut off.
+        let mut stop_reason = String::new();
         let mut response_model = req.model.clone();
         let mut saw_stream_event = false;
+        let mut saw_terminal = false;
 
         let process_event = |payload: &str,
                              blocks: &mut BTreeMap<usize, Partial>,
@@ -685,8 +905,10 @@ impl ProviderClient {
                 saw_stream_event = true;
                 for payload in decoder.push(&chunk) {
                     if payload.trim().is_empty() || payload.trim() == "[DONE]" {
+                        saw_terminal |= payload.trim() == "[DONE]";
                         continue;
                     }
+                    saw_terminal |= payload.contains("\"message_stop\"");
                     process_event(
                         &payload,
                         &mut blocks,
@@ -701,6 +923,7 @@ impl ProviderClient {
             }
         }
         for payload in decoder.finish() {
+            saw_terminal |= payload.contains("\"message_stop\"") || payload.trim() == "[DONE]";
             if !payload.trim().is_empty() && payload.trim() != "[DONE]" {
                 saw_stream_event = true;
                 process_event(
@@ -714,6 +937,16 @@ impl ProviderClient {
             }
         }
 
+
+        if saw_stream_event && !saw_terminal && stop_reason.is_empty() {
+            return Err(ProviderError::Stream(
+                "the response stream ended before the reply was complete".to_string(),
+            )
+            .into());
+        }
+        if stop_reason.is_empty() {
+            stop_reason = "end_turn".to_string();
+        }
         if !saw_stream_event && !accumulated.is_empty() {
             // Non-streaming fallback.
             let value: Value = serde_json::from_slice(&accumulated)
@@ -801,7 +1034,7 @@ impl ProviderClient {
         let on_delta: DeltaCallback<'_> = &watched;
         let check_loop = || -> Result<()> {
             if degenerate.load(Ordering::SeqCst) {
-                Err(ProviderError::Stream(
+                Err(ProviderError::Degenerate(
                     "provider output started repeating in a loop; response stopped"
                         .to_string(),
                 )
@@ -859,9 +1092,12 @@ impl ProviderClient {
         let mut thinking = String::new();
         let mut tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut usage = Usage::default();
-        let mut stop_reason = "end_turn".to_string();
+        // Set by the server's final event; empty at the end means the
+        // stream was cut off.
+        let mut stop_reason = String::new();
         let mut response_model = req.model.clone();
         let mut saw_stream_event = false;
+        let mut saw_terminal = false;
 
         let process_chunk = |payload: &str,
                                  text: &mut String,
@@ -979,6 +1215,7 @@ impl ProviderClient {
             if content_type.contains("text/event-stream") || looks_like_sse(&chunk) {
                 saw_stream_event = true;
                 for payload in decoder.push(&chunk) {
+                    saw_terminal |= payload.trim() == "[DONE]";
                     process_chunk(
                         &payload,
                         &mut text,
@@ -996,6 +1233,7 @@ impl ProviderClient {
         }
         for payload in decoder.finish() {
             saw_stream_event = true;
+            saw_terminal |= payload.trim() == "[DONE]";
             process_chunk(
                 &payload,
                 &mut text,
@@ -1008,6 +1246,16 @@ impl ProviderClient {
             check_loop()?;
         }
 
+
+        if saw_stream_event && !saw_terminal && stop_reason.is_empty() {
+            return Err(ProviderError::Stream(
+                "the response stream ended before the reply was complete".to_string(),
+            )
+            .into());
+        }
+        if stop_reason.is_empty() {
+            stop_reason = "end_turn".to_string();
+        }
         if !saw_stream_event && !accumulated.is_empty() {
             let value: Value = serde_json::from_slice(&accumulated)
                 .map_err(|e| ProviderError::Invalid(format!("bad JSON response: {e}")))?;
@@ -1087,6 +1335,7 @@ impl ProviderClient {
                 status: status.as_u16(),
                 body: text.chars().take(2000).collect(),
                 retryable: false,
+                retry_after: None,
             }
             .into());
         }
@@ -1135,6 +1384,12 @@ impl ProviderClient {
             server_version,
         })
     }
+}
+
+/// Statuses that mean "try again later": timeouts, conflicts, too-early,
+/// rate limits, any server-side error (incl. 529 overloaded).
+fn http_status_is_transient(code: u16) -> bool {
+    matches!(code, 408 | 409 | 425 | 429) || code >= 500
 }
 
 fn looks_like_sse(chunk: &[u8]) -> bool {
@@ -1493,6 +1748,170 @@ pub fn input_object(input: &Value) -> Result<Map<String, Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_server::{MockServer, Reply};
+    use std::sync::Mutex as StdMutex;
+
+    fn mock_client(url: &str) -> ProviderClient {
+        let mut client = ProviderClient::new(ProviderConfig {
+            protocol: Protocol::Anthropic,
+            base_url: url.to_string(),
+            auth: Some("none".into()),
+            model: "mock".into(),
+            ..ProviderConfig::default()
+        })
+        .unwrap();
+        client.retry.base_delay = Duration::from_millis(5);
+        client.retry.max_delay = Duration::from_millis(40);
+        client
+    }
+
+    fn req() -> ChatRequest {
+        ChatRequest::new("mock", "", vec![Message::user_text("hi")], vec![], 100)
+    }
+
+    async fn run(client: &ProviderClient) -> (Result<LlmResponse>, Vec<RetryStatus>, String) {
+        let retries = StdMutex::new(Vec::new());
+        let streamed = StdMutex::new(String::new());
+        let result = client
+            .stream_with_retry(
+                &req(),
+                &|d| {
+                    if let Delta::Text(t) = d {
+                        streamed.lock().unwrap().push_str(&t);
+                    }
+                },
+                &|r| retries.lock().unwrap().push(r),
+            )
+            .await;
+        (result, retries.into_inner().unwrap(), streamed.into_inner().unwrap())
+    }
+
+    fn status(code: u16, headers: Vec<(&str, &str)>) -> Reply {
+        Reply::Status {
+            code,
+            headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: "{\"error\":{\"message\":\"nope\"}}".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_failures_retry_until_the_server_answers() {
+        let server = MockServer::start(vec![
+            Reply::Hangup,
+            status(503, vec![]),
+            status(529, vec![]),
+            Reply::Hangup,
+            status(500, vec![]),
+            Reply::Text("back".into()),
+        ])
+        .await;
+        let (result, retries, _) = run(&mock_client(&server.url)).await;
+        assert_eq!(result.unwrap().text(), "back");
+        assert_eq!(retries.len(), 5);
+        assert_eq!(retries.iter().map(|r| r.attempt).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(retries[1].reason, "Server overloaded");
+        assert!(retries.iter().all(|r| r.delay <= Duration::from_millis(40)));
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_off_midway_is_discarded_and_retried() {
+        let server = MockServer::start(vec![
+            Reply::DropMidStream("half an ans".into()),
+            Reply::Text("whole answer".into()),
+        ])
+        .await;
+        let (result, retries, streamed) = run(&mock_client(&server.url)).await;
+        let response = result.unwrap();
+        assert_eq!(response.text(), "whole answer");
+        assert_eq!(response.stop_reason, "end_turn");
+        assert_eq!(retries.len(), 1);
+        assert!(retries[0].discarded_partial);
+        assert_eq!(retries[0].reason, "Connection lost");
+        // The renderer saw the partial text, then the retry, then the reply.
+        assert_eq!(streamed, "half an answhole answer");
+    }
+
+    #[tokio::test]
+    async fn rate_limits_honour_retry_after() {
+        let server = MockServer::start(vec![
+            status(429, vec![("retry-after", "1")]),
+            Reply::Text("ok".into()),
+        ])
+        .await;
+        let started = std::time::Instant::now();
+        let (result, retries, _) = run(&mock_client(&server.url)).await;
+        assert_eq!(result.unwrap().text(), "ok");
+        assert_eq!(retries[0].reason, "Rate limited");
+        assert_eq!(retries[0].delay, Duration::from_secs(1));
+        assert!(started.elapsed() >= Duration::from_millis(950));
+    }
+
+    #[tokio::test]
+    async fn auth_and_request_errors_fail_fast_with_a_hint() {
+        for (code, hint) in [(401, "API key"), (404, "model name"), (400, "rejected")] {
+            let server = MockServer::start(vec![status(code, vec![]), Reply::Text("never".into())]).await;
+            let (result, retries, _) = run(&mock_client(&server.url)).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(retries.is_empty(), "{code} must not retry");
+            assert!(err.contains(hint), "{err}");
+            assert!(err.contains(&format!("HTTP {code}")), "{err}");
+            assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_cap_gives_up_with_a_clear_error() {
+        let server = MockServer::start(vec![Reply::Hangup]).await;
+        let mut client = mock_client(&server.url);
+        client.retry.max_retries = Some(3);
+        let (result, retries, _) = run(&client).await;
+        assert_eq!(retries.len(), 3);
+        assert!(format!("{:#}", result.unwrap_err()).contains("gave up after 3 retries"));
+        assert_eq!(server.hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_dead_port_retries_then_recovers_when_a_server_comes_back() {
+        // Reserve a port, close it so connections are refused, then start
+        // a server on it after a few failed attempts.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let client = mock_client(&format!("http://{addr}"));
+        let revive = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"alive\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+            let out = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}");
+            tokio::io::AsyncWriteExt::write_all(&mut stream, out.as_bytes()).await.unwrap();
+        });
+        let (result, retries, _) = run(&client).await;
+        revive.await.unwrap();
+        assert_eq!(result.unwrap().text(), "alive");
+        assert!(retries.len() >= 2, "{}", retries.len());
+        assert!(retries.iter().all(|r| r.reason == "Connection lost"), "{:?}", retries[0]);
+    }
+
+    #[test]
+    fn backoff_grows_exponentially_with_jitter_and_caps_at_a_minute() {
+        let policy = RetryPolicy::default();
+        for attempt in 1..40 {
+            let d = policy.delay(attempt, None);
+            let step = Duration::from_secs(1u64 << (attempt - 1).min(6)).min(Duration::from_secs(60));
+            assert!(d >= step / 2 && d <= step, "attempt {attempt}: {d:?}");
+        }
+        assert_eq!(policy.delay(3, Some(Duration::from_secs(7))), Duration::from_secs(7));
+        assert_eq!(policy.delay(3, Some(Duration::from_secs(99_999))), MAX_RETRY_AFTER);
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("12"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(12)));
+        headers.insert("retry-after-ms", HeaderValue::from_static("250"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_millis(250)));
+    }
+
 
     #[test]
     fn sse_decoder_handles_split_chunks_and_crlf() {

@@ -53,6 +53,19 @@ pub enum AgentEvent {
         is_error: bool,
     },
     Notice(String),
+    /// A model request failed transiently (connection lost, timeout, 429,
+    /// 5xx, a stream cut off) and is retried after `delay_ms`. When
+    /// `discarded_partial`, text already streamed for this reply was thrown
+    /// away and will be requested again.
+    Retrying {
+        attempt: u32,
+        max_retries: Option<u32>,
+        delay_ms: u64,
+        reason: String,
+        error: String,
+        status: Option<u16>,
+        discarded_partial: bool,
+    },
     PromptActive(bool),
     SubagentStart {
         id: String,
@@ -1407,6 +1420,21 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 Delta::Text(text) => event_tx(&tx_for_delta, AgentEvent::TextDelta(text)),
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
+            let tx_for_retry = tx.clone();
+            let on_retry = move |retry: crate::provider::RetryStatus| {
+                event_tx(
+                    &tx_for_retry,
+                    AgentEvent::Retrying {
+                        attempt: retry.attempt,
+                        max_retries: retry.max_retries,
+                        delay_ms: retry.delay.as_millis() as u64,
+                        reason: retry.reason,
+                        error: retry.error,
+                        status: retry.status,
+                        discarded_partial: retry.discarded_partial,
+                    },
+                )
+            };
             let api_started = Instant::now();
             let steer_session = if self.depth == 0 {
                 crate::input::active_session()
@@ -1416,14 +1444,14 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             let mut steer_restart = false;
             let response = if let Some(session) = steer_session {
                 tokio::select! {
-                    res = self.runtime.provider.stream(&request, &on_delta) => res,
+                    res = self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry) => res,
                     _ = session.wait_steer() => {
                         steer_restart = true;
                         Err(anyhow!("steering restart"))
                     }
                 }
             } else {
-                self.runtime.provider.stream(&request, &on_delta).await
+                self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry).await
             };
             api_ms += api_started.elapsed().as_millis() as u64;
             if steer_restart {
