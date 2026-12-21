@@ -251,6 +251,26 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 
 /// Empty replies in a row before a turn stops (state saved).
 const MAX_EMPTY_RESPONSES: usize = 4;
+/// A subagent's permission mode: its parent's, unless its definition asks
+/// for a stricter one (read-only Plan, or DontAsk). A definition can narrow
+/// what a subagent may do but never widen it: a subagent never asks where
+/// its parent would not, and never gets permissions its parent lacks.
+fn subagent_mode(parent: PermissionMode, defined: Option<PermissionMode>) -> PermissionMode {
+    fn strictness(mode: PermissionMode) -> u8 {
+        match mode {
+            PermissionMode::Plan => 4,
+            PermissionMode::DontAsk => 3,
+            PermissionMode::Default => 2,
+            PermissionMode::AcceptEdits => 1,
+            PermissionMode::BypassPermissions => 0,
+        }
+    }
+    match defined {
+        Some(mode @ (PermissionMode::Plan | PermissionMode::DontAsk)) if strictness(mode) > strictness(parent) => mode,
+        _ => parent,
+    }
+}
+
 /// The result for a tool call that was not run because its arguments were
 /// incomplete.
 fn incomplete_call_message(cut_off: bool, max_tokens: u32, detail: &str) -> String {
@@ -2794,11 +2814,7 @@ async fn run_subagent_inner(
         ));
     };
     let parent_mode = ctx.permissions.current_mode();
-    let child_mode = if parent_mode == PermissionMode::Plan {
-        PermissionMode::Plan
-    } else {
-        def.permission_mode.unwrap_or(parent_mode)
-    };
+    let child_mode = subagent_mode(parent_mode, def.permission_mode);
     let child_permissions = Arc::new(ctx.permissions.child(child_mode));
     let requested_model = input.get("model").and_then(|v| v.as_str()).or(def.model.as_deref());
     let model = ctx.runtime.model_for(requested_model);
@@ -3375,6 +3391,18 @@ mod tests {
         }
         assert!(shown.contains("Fixing it."), "{shown}");
         assert!(!shown.contains("<function="), "{shown}");
+    }
+
+    #[test]
+    fn subagent_modes_narrow_but_never_widen_the_parent() {
+        use PermissionMode::*;
+        assert_eq!(subagent_mode(BypassPermissions, Some(Default)), BypassPermissions);
+        assert_eq!(subagent_mode(Default, Some(BypassPermissions)), Default);
+        assert_eq!(subagent_mode(AcceptEdits, None), AcceptEdits);
+        assert_eq!(subagent_mode(BypassPermissions, Some(Plan)), Plan);
+        assert_eq!(subagent_mode(Plan, Some(BypassPermissions)), Plan);
+        assert_eq!(subagent_mode(Default, Some(DontAsk)), DontAsk);
+        assert_eq!(subagent_mode(Plan, Some(DontAsk)), Plan);
     }
 
     #[tokio::test]
