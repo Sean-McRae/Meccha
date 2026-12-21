@@ -13,6 +13,7 @@ pub mod provider;
 pub mod render;
 pub mod runtime;
 pub mod schema;
+pub mod select;
 pub mod sessions;
 pub mod theme;
 pub mod tools;
