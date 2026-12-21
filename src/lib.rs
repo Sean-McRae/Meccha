@@ -5,6 +5,7 @@ pub mod context;
 pub mod evolve;
 pub mod harness;
 pub mod hooks;
+pub mod input;
 pub mod interactive;
 pub mod mcp;
 pub mod permissions;

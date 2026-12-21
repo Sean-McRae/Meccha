@@ -397,6 +397,69 @@ impl Agent {
         }
     }
 
+    fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+        let messages = crate::input::drain_steers();
+        if messages.is_empty() {
+            return false;
+        }
+        for text in messages {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let message = Message::user_text(format!("<steer>\n{trimmed}\n</steer>"));
+            self.messages.push(message.clone());
+            self.persist_message(&message);
+            self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {trimmed}")));
+            self.emit_tx(tx, AgentEvent::UserMessage(message));
+        }
+        true
+    }
+
+    /// Close a trailing assistant tool call that has no matching tool result.
+    fn repair_dangling_tool_uses(&mut self, reason: &str) {
+        let pending: Vec<String> = self
+            .messages
+            .last()
+            .filter(|message| message.role == "assistant")
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        Block::ToolUse { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let blocks = pending
+            .into_iter()
+            .map(|id| Block::ToolResult {
+                tool_use_id: id,
+                content: reason.to_string(),
+                is_error: true,
+            })
+            .collect();
+        let message = Message::user_blocks(blocks);
+        self.messages.push(message.clone());
+        self.persist_message(&message);
+    }
+
+    /// Clean up after an interrupted turn: release the render channel and close
+    /// any dangling tool calls so the next prompt starts from valid history.
+    pub fn abort_interrupted_turn(&mut self) {
+        self.event_tx = None;
+        self.repair_dangling_tool_uses("Interrupted by user before this tool finished.");
+        self.state.clear_edited_this_turn();
+        if self.depth == 0 {
+            let _ = self.persist_harness_state();
+        }
+    }
+
     pub fn tool_context(&self) -> ToolContext {
         ToolContext {
             cwd: self.runtime.cwd.clone(),
@@ -1045,6 +1108,9 @@ impl Agent {
         }
 
         self.set_title_from_prompt(prompt);
+        // A previous run may have been killed mid-tool; close dangling calls
+        // before appending the new user message so the request stays valid.
+        self.repair_dangling_tool_uses("Interrupted before this tool finished.");
         let user_message = Message::user_text(effective_prompt);
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
@@ -1066,6 +1132,9 @@ impl Agent {
             .as_ref()
             .map(|mission| mission.status == "done")
             .unwrap_or(false);
+        let mut last_tool_signature: Option<String> = None;
+        let mut repeated_tool_calls = 0usize;
+        let mut empty_response_retries = 0usize;
 
         loop {
             if turns >= max_turns {
@@ -1094,6 +1163,11 @@ impl Agent {
                     }
                 }
             }
+            if self.depth == 0 && self.inject_steered_messages(tx) {
+                // New human direction means a repeated tool call is intentional.
+                last_tool_signature = None;
+                repeated_tool_calls = 0;
+            }
             if let Err(err) = self.maybe_compact(tx).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
             }
@@ -1116,8 +1190,31 @@ impl Agent {
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
             let api_started = Instant::now();
-            let response = self.runtime.provider.stream(&request, &on_delta).await;
+            let steer_session = if self.depth == 0 {
+                crate::input::active_session()
+            } else {
+                None
+            };
+            let mut steer_restart = false;
+            let response = if let Some(session) = steer_session {
+                tokio::select! {
+                    res = self.runtime.provider.stream(&request, &on_delta) => res,
+                    _ = session.wait_steer() => {
+                        steer_restart = true;
+                        Err(anyhow!("steering restart"))
+                    }
+                }
+            } else {
+                self.runtime.provider.stream(&request, &on_delta).await
+            };
             api_ms += api_started.elapsed().as_millis() as u64;
+            if steer_restart {
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice("Steering applied · restarting response".to_string()),
+                );
+                continue;
+            }
             let response = match response {
                 Ok(r) => r,
                 Err(err) => {
@@ -1146,6 +1243,30 @@ impl Agent {
             };
             turns += 1;
             self.record_usage(&response.usage, &response.model, &mut model_usage);
+            let has_actionable = response.content.iter().any(|block| match block {
+                Block::Text { text } => !text.trim().is_empty(),
+                Block::ToolUse { .. } => true,
+                Block::ToolResult { .. } => true,
+                Block::Thinking { .. } => false,
+            });
+            if !has_actionable {
+                if empty_response_retries < 1 {
+                    empty_response_retries += 1;
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::Notice(
+                            "Provider returned no assistant text or tool call; retrying once."
+                                .to_string(),
+                        ),
+                    );
+                    continue;
+                }
+                subtype = "error_empty_response".to_string();
+                final_text =
+                    "Provider returned no usable assistant text or tool call after a retry."
+                        .to_string();
+                break;
+            }
 
             let tool_uses: Vec<(String, String, Value)> = response
                 .content
@@ -1157,12 +1278,43 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
+            if !tool_uses.is_empty() {
+                let signature = tool_uses
+                    .iter()
+                    .map(|(_, name, input)| format!("{name}:{input}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if last_tool_signature.as_deref() == Some(signature.as_str()) {
+                    repeated_tool_calls += 1;
+                } else {
+                    last_tool_signature = Some(signature);
+                    repeated_tool_calls = 1;
+                }
+                if repeated_tool_calls >= 3 {
+                    let names = tool_uses
+                        .iter()
+                        .map(|(_, name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    subtype = "error_repeated_tool_calls".to_string();
+                    final_text = format!(
+                        "Stopped: the model repeated the same tool call ({names}) {repeated_tool_calls} times in a row. It may be stuck. Send a steering message with new direction, or try again."
+                    );
+                    break;
+                }
+            } else {
+                last_tool_signature = None;
+                repeated_tool_calls = 0;
+            }
             let assistant_message = Message::assistant_blocks(response.content.clone());
             self.messages.push(assistant_message.clone());
             self.persist_message(&assistant_message);
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
 
             if tool_uses.is_empty() {
+                if self.depth == 0 && self.inject_steered_messages(tx) {
+                    continue;
+                }
                 final_text = response.text();
                 stop_reason = Some(response.stop_reason.clone());
                 let stop = self
@@ -1257,7 +1409,42 @@ impl Agent {
             if !response.text().trim().is_empty() {
                 final_text = response.text();
             }
-            let result_blocks = self.execute_tool_batch(tx, &tool_uses).await;
+            let steer_session = if self.depth == 0 {
+                crate::input::active_session()
+            } else {
+                None
+            };
+            let mut steered_tools = false;
+            let result_blocks = if let Some(session) = steer_session {
+                tokio::select! {
+                    blocks = self.execute_tool_batch(tx, &tool_uses) => blocks,
+                    _ = session.wait_steer() => {
+                        steered_tools = true;
+                        tool_uses
+                            .iter()
+                            .map(|(id, _, _)| Block::ToolResult {
+                                tool_use_id: id.clone(),
+                                content: "Interrupted by user steering before this tool finished."
+                                    .to_string(),
+                                is_error: true,
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                }
+            } else {
+                self.execute_tool_batch(tx, &tool_uses).await
+            };
+            if steered_tools {
+                let tool_message = Message::user_blocks(result_blocks);
+                self.messages.push(tool_message.clone());
+                self.persist_message(&tool_message);
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice("Steering applied · stopping current tools".to_string()),
+                );
+                self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
+                continue;
+            }
             let mut user_content = result_blocks;
             if self.runtime.auto_verify && self.depth == 0 && !reviewed_this_turn {
                 let edited = self.state.edited_this_turn_snapshot();

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -238,6 +239,58 @@ impl ProviderError {
 }
 
 #[derive(Clone)]
+/// Detect a model that loops on the same few output lines and stop it early.
+struct DeltaLoopGuard {
+    buffer: String,
+    lines: Vec<String>,
+}
+
+impl DeltaLoopGuard {
+    fn new() -> Self {
+        Self {
+            buffer: String::new(),
+            lines: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, text: &str) -> bool {
+        self.buffer.push_str(text);
+        if self.buffer.len() > 32_768 && !self.buffer.contains('\n') {
+            let keep = self.buffer.len() - 4_096;
+            self.buffer.drain(..keep);
+        }
+        while let Some(pos) = self.buffer.find('\n') {
+            let raw: String = self.buffer.drain(..=pos).collect();
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let clipped: String = line.chars().take(140).collect();
+            self.lines.push(clipped);
+            if self.lines.len() > 64 {
+                let drop = self.lines.len() - 64;
+                self.lines.drain(..drop);
+            }
+            let n = self.lines.len();
+            if n >= 6 {
+                for len in 3..=20.min(n / 2) {
+                    if self.lines[n - 2 * len..n - len] == self.lines[n - len..n] {
+                        return true;
+                    }
+                }
+            }
+            if n >= 24 {
+                if let Some(last) = self.lines.last() {
+                    if self.lines.iter().filter(|line| *line == last).count() >= 24 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 pub struct ProviderClient {
     pub config: ProviderConfig,
     client: Client,
@@ -380,8 +433,35 @@ impl ProviderClient {
     async fn stream_anthropic(
         &self,
         req: &ChatRequest,
-        on_delta: DeltaCallback<'_>,
+        on_delta_cb: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
+        let loop_guard = Mutex::new(DeltaLoopGuard::new());
+        let degenerate = AtomicBool::new(false);
+        let watched = |delta: Delta| {
+            if degenerate.load(Ordering::SeqCst) {
+                return;
+            }
+            let text = match &delta {
+                Delta::Text(text) | Delta::Thinking(text) => text.clone(),
+            };
+            if loop_guard.lock().unwrap().feed(&text) {
+                degenerate.store(true, Ordering::SeqCst);
+            } else {
+                on_delta_cb(delta);
+            }
+        };
+        let on_delta: DeltaCallback<'_> = &watched;
+        let check_loop = || -> Result<()> {
+            if degenerate.load(Ordering::SeqCst) {
+                Err(ProviderError::Stream(
+                    "provider output started repeating in a loop; response stopped"
+                        .to_string(),
+                )
+                .into())
+            } else {
+                Ok(())
+            }
+        };
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
@@ -598,6 +678,7 @@ impl ProviderClient {
                         &mut stop_reason,
                         &mut response_model,
                     )?;
+                    check_loop()?;
                 }
             } else {
                 accumulated.extend_from_slice(&chunk);
@@ -613,6 +694,7 @@ impl ProviderClient {
                     &mut stop_reason,
                     &mut response_model,
                 )?;
+                check_loop()?;
             }
         }
 
@@ -683,8 +765,35 @@ impl ProviderClient {
     async fn stream_openai(
         &self,
         req: &ChatRequest,
-        on_delta: DeltaCallback<'_>,
+        on_delta_cb: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
+        let loop_guard = Mutex::new(DeltaLoopGuard::new());
+        let degenerate = AtomicBool::new(false);
+        let watched = |delta: Delta| {
+            if degenerate.load(Ordering::SeqCst) {
+                return;
+            }
+            let text = match &delta {
+                Delta::Text(text) | Delta::Thinking(text) => text.clone(),
+            };
+            if loop_guard.lock().unwrap().feed(&text) {
+                degenerate.store(true, Ordering::SeqCst);
+            } else {
+                on_delta_cb(delta);
+            }
+        };
+        let on_delta: DeltaCallback<'_> = &watched;
+        let check_loop = || -> Result<()> {
+            if degenerate.load(Ordering::SeqCst) {
+                Err(ProviderError::Stream(
+                    "provider output started repeating in a loop; response stopped"
+                        .to_string(),
+                )
+                .into())
+            } else {
+                Ok(())
+            }
+        };
         let mut converted_messages: Vec<Value> = Vec::new();
         if !req.system.trim().is_empty() {
             converted_messages.push(json!({"role": "system", "content": req.system}));
@@ -863,6 +972,7 @@ impl ProviderClient {
                         &mut stop_reason,
                         &mut response_model,
                     )?;
+                    check_loop()?;
                 }
             } else {
                 accumulated.extend_from_slice(&chunk);
@@ -879,6 +989,7 @@ impl ProviderClient {
                 &mut stop_reason,
                 &mut response_model,
             )?;
+            check_loop()?;
         }
 
         if !saw_stream_event && !accumulated.is_empty() {

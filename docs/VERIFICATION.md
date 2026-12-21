@@ -412,3 +412,45 @@ The built-in agent prompt now states domain-agnostic behavior instead of coding-
   - The main run hit repeated provider stream drops after long outputs and one model output that printed an XML-style `<tool_call>` block as text. The saved session, todo list, and files let each resume continue; the model then called Write/Edit correctly and produced the game.
   - A fresh session in the same directory read the project without the old transcript, ran the tests, audited the code, and applied four real fixes (gust direction, sail/HUD overlap, narrow-terminal HUD, and a review-triggering loop) with regression tests. That session timed out before writing docs, so a follow-up session wrote `README.md` and `NOTES.md` (controls, run/test instructions, architecture, known gaps) in 8 turns and verified the 40-test suite. The auto-review subagent hit a provider error in that last run, so the docs were verified directly instead.
 - **Memory recall (live):** a workspace with `.meccha/memory/INDEX.md` plus a `deploy-token.md` topic file was asked "what do we know about the staging token rotation and canary port?". The agent read only the relevant topic file and returned the stored rotation schedule, manual command, and canary port in 3 turns.
+
+## Interactive control, steering, and UX polish round
+
+Focused fixes for keyboard control and live steering in interactive mode, verified against deterministic local mock providers through a real PTY.
+
+### Fixed behavior
+
+- **Ctrl+C after a long stream hung the turn:** dropping the turn future left the agent's event sender alive, so the renderer waited forever. `abort_interrupted_turn` now releases the sender, clears edited tracking, and closes any dangling tool calls with explicit error results, so the next prompt starts from valid history. PTY check: Ctrl+C during a streaming response returned to the prompt immediately and a second prompt completed normally.
+- **Esc did nothing in the main prompt:** `Esc` is bound to line interrupt with a 25 ms key-sequence timeout. PTY check: typing text then `Esc` clears the line and returns to the prompt.
+- **Esc and Ctrl+C in dialogs:** permission approvals, `AskUserQuestion`, and `/subagents` selection now read raw keys with Esc to cancel and Ctrl+C to interrupt. PTY checks: `Esc` at a Write approval denied it and the file was not created; answering `1` allowed it and created the file; `Esc` at a question cancelled it and the turn continued; answering `2` selected the second option.
+- **Ctrl+C in `!<command>`:** the shell run is now interruptible and `kill_on_drop` stops the child. PTY check: `!sleep 10` followed by Ctrl+C returned to the prompt with `Command interrupted`.
+- **Raw terminal input:** a small poll-based reader thread keeps stdin raw only during turns, restores the original termios state on drop, ignores arrow-key escape sequences, and routes dialog keys separately from steer text.
+
+### Live steering
+
+- Typing during a turn updates a bottom composer line (`✻ › your message`) with `Enter sends · Esc interrupts`; submitted messages show as queued until the agent drains them.
+- The agent injects queued steering messages at the next model step as a `<steer>` user message, persists them to the session, and emits a styled `↳ steering:` notice. Steering also prevents a final response from ending the turn when a steer arrived while it streamed.
+- PTY check with a 4 s mock stream: typed `please focus on tests`, submitted with Enter, second model request contained the steer (`<steer>` in messages), mock returned `STEERED_OK`, total model requests: 2.
+
+### Visual and wording polish
+
+- Bottom status line now shows `type to steer · Esc interrupts`, queued steer count, and switches to a live composer with the spinner glyph while typing.
+- Steering notices use a distinct lavender `↳ steering:` style instead of generic dim notices.
+- Permission and question dialogs show `Esc cancels` in their prompts and print a dim `Permission cancelled (Esc).` / `Question cancelled (Esc).` note.
+- Banner and `/help` hints list `Esc cancels input · Ctrl+C interrupts turns · type while working to steer · Ctrl+D exits`.
+- Renderer clears the composer before the final result line, and never hangs waiting for a detached sender (600 ms timeout with abort fallback).
+
+### Limits
+
+- A steering message interrupts an in-flight model stream or running tool batch immediately; foreground shell children stop via `kill_on_drop` and dangling tool calls are closed with error results. Between steps it is applied at the next model request.
+- Slash commands that wait on the network (for example `/model` without an id or `/doctor`) still use the normal terminal mode; Ctrl+C exits rather than cancelling only that request.
+
+### Immediate steering and loop guards
+
+- **Steer during a 20 s tool:** a deterministic mock issued `Bash(sleep 20)`; typing `hey` + Enter stopped the tool and restarted the turn in **0.32 s**. The second request contained both the closed tool result (`Interrupted by user steering`) and `<steer>hey</steer>`, and returned `STEERED_TOOL_OK`.
+- **Steer during an 8 s stream:** typing `hey` + Enter cancelled the streaming response and restarted in **0.32 s**; the second request contained `<steer>hey</steer>` and returned `STEERED_STREAM_OK`. Partial text was closed by the steering notice before the new response.
+- **Repeated tool-call guard:** a mock that always returns the same `Bash(echo hi)` call stopped after 3 consecutive identical requests with `subtype=error_repeated_tool_calls` and a clear result message instead of looping to `max-turns` (3 requests total, exit 1).
+- **Empty response guard:** a mock that always returns empty text retried once, then returned `subtype=error_empty_response` (2 requests total, exit 1).
+- **Degenerate stream guard:** a mock that streamed a repeating 6-line thinking loop was stopped on the first request with `provider output started repeating in a loop; response stopped` (1 request, exit 1). The same line-loop guard is installed in both Anthropic and OpenAI streaming paths.
+- **Dangling tool repair:** each new turn closes a trailing assistant tool call with synthetic error results before appending the user prompt, so a session saved by a killed process still sends a valid request.
+- **Visual composer overhaul:** the idle composer is now a bordered box with `╭─ mode · model · N% ctx` header, `│ ❯` prompt, and `╰─` footer; the bottom status line remains the live steering composer during turns.
+- **Unit tests:** `cargo test` reports **60/60 passed** after these fixes.

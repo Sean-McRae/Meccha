@@ -21,7 +21,7 @@ use rustyline::config::Configurer;
 use rustyline::{CompletionType, Context, Editor, Helper};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -41,16 +41,11 @@ fn paint(code: &str, text: &str, color: bool) -> String {
 }
 
 fn write_out(text: &str) {
-    let rendered = theme::paint_canvas(text, true);
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(rendered.as_bytes());
-    let _ = out.flush();
+    crate::input::write_stdout(text);
 }
 
-fn read_stdin_line() -> String {
-    let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
-    line.trim().to_string()
+fn prompt_hint(color: bool, hint: &str) -> String {
+    format!("  {}\n", theme::paint_dim(hint, color))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -155,11 +150,20 @@ impl Prompter for InteractivePrompter {
             "  {} ",
             theme::paint_hex(
                 theme::LAVENDER,
-                "Choose [1-3, y/a/n] (default: 3) ›",
+                                "Choose [1-3, y/a/n] (default: 3) · Esc cancels › ",
                 color
             )
         ));
-        let answer = read_stdin_line().to_ascii_lowercase();
+        let answer = match crate::input::read_line_prompt() {
+            crate::input::LineOutcome::Line(line) => line.to_ascii_lowercase(),
+            crate::input::LineOutcome::Cancelled => {
+                write_out(&prompt_hint(color, "Permission cancelled (Esc)."));
+                return PermissionChoice::Deny;
+            }
+            crate::input::LineOutcome::Interrupted => {
+                return PermissionChoice::Deny;
+            }
+        };
         match answer.as_str() {
             "1" | "y" | "yes" | "allow" | "allow once" => PermissionChoice::Allow,
             "2" | "a" | "always" | "allow always" => PermissionChoice::AllowAlways,
@@ -235,12 +239,21 @@ impl Prompter for InteractivePrompter {
             );
             write_out(&format!("\n{dialog}"));
             let hint = if multi {
-                "Choose numbers (comma separated) or type an answer › "
+                "Choose numbers (comma separated) or type an answer · Esc cancels › "
             } else {
-                "Choose a number or type an answer › "
+                "Choose a number or type an answer · Esc cancels › "
             };
             write_out(&format!("  {} ", theme::paint_hex(theme::LAVENDER, hint, color)));
-            let raw = read_stdin_line();
+            let raw = match crate::input::read_line_prompt() {
+                crate::input::LineOutcome::Line(line) => line,
+                crate::input::LineOutcome::Cancelled => {
+                    write_out(&prompt_hint(color, "Question cancelled (Esc)."));
+                    return Err("User cancelled the question.".to_string());
+                }
+                crate::input::LineOutcome::Interrupted => {
+                    return Err("Interrupted by user.".to_string());
+                }
+            };
             if raw.is_empty() {
                 answers.push(format!("{header}: (no answer)"));
                 continue;
@@ -837,7 +850,7 @@ fn print_banner(agent: &Agent, color: bool) {
     }
     lines.push(format!(
         "     {}",
-        theme::paint_dim("Ctrl+C interrupts · Ctrl+D exits", color)
+                    theme::paint_dim("Esc cancels input · Ctrl+C interrupts turns · type while working to steer · Ctrl+D exits", color)
     ));
     let banner = theme::rounded_box(
         &format!("Meccha v{VERSION}"),
@@ -891,7 +904,7 @@ fn print_command_palette(agent: &Agent, color: bool) {
             }
         }
     }
-    let hint = "Tab completes · / palette · @ files · ! shell · # remembers a lesson · Ctrl+C interrupts · Ctrl+D exits";
+    let hint = "Tab completes · / palette · @ files · ! shell · # remembers a lesson · Esc cancels input · Ctrl+C interrupts turns · type while working to steer · Ctrl+D exits";
     write_out("\n");
     for part in theme::wrap_plain(hint, width.saturating_sub(4).max(24)) {
         write_out(&format!(
@@ -1557,22 +1570,46 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         interactive: true,
         color,
     };
-    let renderer = tokio::spawn(render_events(rx, opts));
+    let mut renderer = tokio::spawn(render_events(rx, opts));
     let interrupted = {
+        let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
         let mut run = Box::pin(agent.run_turn(prompt, &maybe_tx));
         let mut interrupted = false;
-        tokio::select! {
-            _ = &mut run => {}
-            _ = tokio::signal::ctrl_c() => {
-                interrupted = true;
+        if let Some(input) = input.as_ref() {
+            let session = input.session();
+            tokio::select! {
+                _ = &mut run => {}
+                _ = session.wait_interrupt() => {
+                    interrupted = true;
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = &mut run => {}
+                _ = tokio::signal::ctrl_c() => {
+                    interrupted = true;
+                }
             }
         }
         drop(run);
         drop(maybe_tx);
+        // Restore the terminal before printing the summary or next prompt.
+        drop(input);
         interrupted
     };
-    let _ = renderer.await;
+    if interrupted {
+        agent.abort_interrupted_turn();
+    }
+    // Flush the renderer, but never hang if another task still holds a sender.
+    match tokio::time::timeout(std::time::Duration::from_millis(600), &mut renderer).await {
+        Ok(_) => {}
+        Err(_) => {
+            renderer.abort();
+            let _ = renderer.await;
+            crate::input::clear_bottom_line();
+        }
+    }
     if interrupted {
         write_out(&format!(
             "\n  {} {} {}\n",
@@ -2622,13 +2659,18 @@ async fn handle_slash(
                     print_subagent_list(&records, color);
                     write_out(&format!(
                         "  {} ",
-                        theme::paint_hex(theme::LAVENDER, "Select [number or id] · Enter cancels ›", color)
+                        theme::paint_hex(theme::LAVENDER, "Select [number or id] · Esc cancels ›", color)
                     ));
-                    let answer = read_stdin_line();
-                    if answer.is_empty() {
-                        None
-                    } else {
-                        pick_subagent(&records, &answer)
+                    match crate::input::read_line_prompt() {
+                        crate::input::LineOutcome::Line(answer) if !answer.is_empty() => {
+                            pick_subagent(&records, &answer)
+                        }
+                        crate::input::LineOutcome::Cancelled
+                        | crate::input::LineOutcome::Interrupted => {
+                            write_out(&prompt_hint(color, "Selection cancelled."));
+                            None
+                        }
+                        _ => None,
                     }
                 } else {
                     pick_subagent(&records, args.trim())
@@ -2922,6 +2964,12 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     editor.set_helper(Some(MecchaHelper::new(&agent, color)));
     editor.set_completion_type(CompletionType::List);
     let _ = editor.load_history(&history_path);
+    // Treat a lone Esc as a key press quickly, and clear the input line on it.
+    editor.set_keyseq_timeout(Some(25));
+    let _ = editor.bind_sequence(
+        rustyline::KeyEvent::from('\x1b'),
+        rustyline::Cmd::Interrupt,
+    );
     let saved = &agent.runtime.app_config;
     let mut theme_name = saved.theme.clone().unwrap_or_else(|| "default".to_string());
     if theme_name == "default" && saved.background.is_some() {
@@ -2951,25 +2999,40 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         print_workflow_strip(&agent, color);
         let width = theme::terminal_width();
         let border_hex = mode_color(mode);
-        let prefix = format!("─ {} ", mode_label(mode));
-        let fill = width.saturating_sub(theme::visible_width(&prefix));
+        let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+        let ctx_pct = ((estimate as f64 / agent.runtime.context_window.max(1) as f64) * 100.0)
+            .round() as usize;
+        let header = format!(
+            "╭─ {}  ·  {}  ·  {}% ctx ",
+            mode_label(mode),
+            shorten(&agent.model, 20),
+            ctx_pct.min(100)
+        );
+        let header = shorten(&header, width.saturating_sub(1));
+        let fill = width.saturating_sub(theme::visible_width(&header));
         write_out(&format!(
             "\n{}{}\n",
-            theme::paint_hex(border_hex, &prefix, color),
+            theme::paint_hex(border_hex, &header, color),
             theme::paint_hex(theme::SUBTLE, &"─".repeat(fill), color)
         ));
         let prompt_text = if color {
-            format!("{} ", theme::paint_bold(border_hex, "❯", true))
+            format!(
+                "{} {} ",
+                theme::paint_hex(theme::SUBTLE, "│", true),
+                theme::paint_bold(border_hex, "❯", true)
+            )
         } else {
-            "❯ ".to_string()
+            "│ ❯ ".to_string()
         };
         let prompt_text = theme::paint_prompt_canvas(prompt_text, color);
+        let bottom_border = format!(
+            "{}{}\n",
+            theme::paint_hex(border_hex, "╰", color),
+            theme::paint_hex(theme::SUBTLE, &"─".repeat(width.saturating_sub(1)), color)
+        );
         match editor.readline(&prompt_text) {
             Ok(line) => {
-                write_out(&format!(
-                    "{}\n",
-                    theme::paint_hex(theme::SUBTLE, &"─".repeat(width), color)
-                ));
+                write_out(&bottom_border);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -3021,11 +3084,41 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                         continue;
                     }
                     let ctx = agent.tool_context();
-                    let outcome = crate::tools::shell::run_bash(
-                        &ctx,
-                        &json!({"command": command.trim(), "timeout": 120000}),
-                    )
-                    .await;
+                    let input_json = json!({"command": command.trim(), "timeout": 120000});
+                    let input = crate::input::TurnInput::start(false);
+                    let session = input.as_ref().map(|input| input.session());
+                    let mut run = Box::pin(crate::tools::shell::run_bash(&ctx, &input_json));
+                    let mut outcome = None;
+                    let mut interrupted = false;
+                    if let Some(session) = session.as_ref() {
+                        tokio::select! {
+                            res = &mut run => { outcome = Some(res); }
+                            _ = session.wait_interrupt() => { interrupted = true; }
+                        }
+                    } else {
+                        tokio::select! {
+                            res = &mut run => { outcome = Some(res); }
+                            _ = tokio::signal::ctrl_c() => { interrupted = true; }
+                        }
+                    }
+                    drop(run);
+                    drop(input);
+                    if interrupted {
+                        write_out(&format!(
+                            "\n  {} {}\n",
+                            theme::paint_hex(theme::AMBER, "■", color),
+                            theme::paint_bold(theme::TEXT, "Command interrupted.", color)
+                        ));
+                        continue;
+                    }
+                    let Some(outcome) = outcome else {
+                        write_out(&format!(
+                            "  {} {}\n",
+                            theme::paint_hex(theme::ERROR, "✗", color),
+                            theme::paint_hex(theme::ERROR, "Command did not return a result.", color)
+                        ));
+                        continue;
+                    };
                     if !outcome.output.is_empty() {
                         let col = if outcome.is_error { theme::ERROR } else { theme::TEXT };
                         let max_lines = 60usize;
@@ -3063,11 +3156,12 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
             }
             Err(ReadlineError::Interrupted) => {
-                write_out("^C\n");
+                write_out(&bottom_border);
+                write_out(&prompt_hint(color, "Input cancelled."));
                 continue;
             }
             Err(ReadlineError::Eof) => {
-                write_out("\n");
+                write_out(&bottom_border);
                 break;
             }
             Err(err) => {

@@ -329,14 +329,14 @@ meccha version
 The REPL opens with a teal rounded banner and a rule-bounded input composer. Type `/` for live command hints, press `Tab` for completion (press `Tab` twice for the full list), press `?` then Enter or run `/help` for the grouped command palette, mention files with `@` (Tab completes paths), run `!cmd` for direct shell, and start a line with `#` to remember a durable lesson.
 
 - **Welcome banner** — rounded teal frame with mascot, model, provider endpoint, working directory and git branch, permission mode, theme, session id, and tips.
-- **Composer** — rule-bounded `❯` prompt; its accent color reflects the active permission mode. Hints are dimmed and clipped to the terminal width.
+- **Composer** — rule-bounded `❯` prompt; its accent color reflects the active permission mode. Hints are dimmed and clipped to the terminal width. While Meccha works, the same composer stays live: type a message and press Enter to steer the running turn. Steering interrupts an in-flight model stream or running tool immediately, is shown in the bottom status line, and is applied at the next model step.
 - **Themes and custom background** — `/theme` shows presets with color swatches (`default`, `midnight`, `graphite`, `forest`, `plum`, `ocean`); `/theme <name>`, `/theme bg #102a3a`, `/theme off`, and `/background #102a3a` switch appearance and save it in `config.json`. Canvas backgrounds paint every output line and clear the viewport when changed.
 - **Status and diagnostics** — `/status` and `/context` show a colored context-usage bar; `/doctor` checks the provider, model list, context, loaded counts, and warnings; `/diff [path]` renders the working-tree diff with colored added/removed lines.
 - **Slash palette and completion** — grouped `/help` palette, live hints while typing `/…`, styled completion candidates, and “Did you mean …?” suggestions for near-miss commands.
 - **Cascading thinking** — visible as a tree with a bordered rail, nested `◆` branches, and a `Thought for Xs · N lines` footer.
 - **Tool activity** — `⏺` tool rows with `⎿` results, colored diff hunks for edits, bash output, and todo checklists.
 - **Live subagents** — each subagent gets a `╭─ ◆` tree with its own COT rail, tool activity, and completion summary. The strip above the composer summarizes todos and subagents. Use `/subagents` to pick one by number or id and inspect its cascading thinking, activity, and report.
-- **Dialogs** — permission approvals and `AskUserQuestion` choices use boxed lavender dialogs with numbered options.
+- **Dialogs** — permission approvals and `AskUserQuestion` choices use boxed lavender dialogs with numbered options. `Esc` cancels a dialog; `Ctrl+C` interrupts the turn.
 - **Turn footer** — turns, duration, token usage, and short session id after each turn.
 
 <p align="center">
@@ -372,9 +372,11 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 | ![Workflow toolkit](docs/screenshots/workflow-toolkit.png) | ![Markdown table rendering](docs/screenshots/markdown-table.png) |
 | Optional `/workflow` stations with no mandatory pipeline | Markdown tables rendered with aligned borders |
 
-- `Ctrl+C` interrupts the current model turn and returns to the prompt; the session is kept.
-- `Ctrl+D` exits. `SessionEnd` hooks run on exit.
-- `!<command>` runs a shell command directly and prints its output.
+- `Esc` clears the current input line and cancels dialogs or selections. During a turn it interrupts the current turn.
+- `Ctrl+C` interrupts the current model turn, `!<command>` run, or dialog and returns to the prompt; the session is kept and dangling tool calls are closed safely.
+- Type while Meccha is working and press Enter to send a steering message. Steering interrupts an in-flight stream or tool immediately and restarts the turn with your message; `Ctrl+U` clears the steer line and `Ctrl+W` deletes the last word.
+- `Ctrl+D` exits when the input line is empty. `SessionEnd` hooks run on exit.
+- `!<command>` runs a shell command directly and prints its output; `Esc` or `Ctrl+C` stops it.
 - `# <lesson>` saves a durable lesson to `.meccha/lessons.jsonl`, applies it to the current system prompt, and reloads it in future sessions.
 - Unknown `/name` first checks custom commands in `.meccha/commands/`, then skills in `.meccha/skills/`.
 - Thinking is visible by default; subagent traces are captured per session and stay available through `/subagents` after completion.

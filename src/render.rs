@@ -34,10 +34,7 @@ pub struct RenderOptions {
 }
 
 fn stdout_write(text: &str) {
-    let rendered = theme::paint_canvas(text, true);
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(rendered.as_bytes());
-    let _ = out.flush();
+    crate::input::write_stdout(text);
 }
 
 fn stderr_write(text: &str) {
@@ -511,13 +508,102 @@ impl InteractiveUi {
     }
 
     fn clear_spinner(&mut self) {
+        if crate::input::steer_enabled() {
+            // The live composer is redrawn around each output write.
+            self.spinner_visible = false;
+            return;
+        }
         if self.spinner_visible {
             stdout_write("\r\x1b[K");
             self.spinner_visible = false;
         }
     }
 
+    fn compose_bottom_line(&mut self) -> Option<String> {
+        let (buffer, queued) = crate::input::steer_snapshot()?;
+        let color = self.color();
+        let frames = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+        let glyph = frames[self.spinner_frame % frames.len()];
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        let secs = self.turn_started.elapsed().as_secs_f64();
+        let verb = if secs < 2.5 {
+            "Cascading thoughts"
+        } else if secs < 7.0 {
+            "Thinking deeper"
+        } else if secs < 14.0 {
+            "Weighing approaches"
+        } else {
+            "Working through it"
+        };
+        let live_glyph = if self.thinking_active || self.text_active {
+            "✻"
+        } else {
+            glyph
+        };
+        let status_glyph = theme::paint_hex(theme::BRAND_BRIGHT, live_glyph, color);
+        if buffer.trim().is_empty() {
+            let status = if self.thinking_active {
+                theme::paint_bold(theme::BRAND_BRIGHT, "✻ Thinking…", color)
+            } else if self.text_active {
+                theme::paint_bold(theme::BRAND_BRIGHT, "✎ Writing…", color)
+            } else if self.spinner_enabled {
+                format!(
+                    "{} {}…",
+                    status_glyph,
+                    theme::paint_bold(theme::BRAND_BRIGHT, verb, color)
+                )
+            } else {
+                format!(
+                    "{} {}",
+                    status_glyph,
+                    theme::paint_bold(theme::BRAND_BRIGHT, "Working…", color)
+                )
+            };
+            let queued_hint = if queued > 0 {
+                format!(
+                    "  {}",
+                    theme::paint_hex(theme::LAVENDER, &format!("↳ {queued} steering queued"), color)
+                )
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "  {status}{queued_hint}  {}",
+                theme::paint_dim("type to steer · Esc interrupts", color)
+            ))
+        } else {
+            let flat = buffer.replace(['\n', '\r'], " ");
+            let max = self.width.saturating_sub(42).max(12);
+            let count = flat.chars().count();
+            let shown = if count > max {
+                let tail: String = flat.chars().skip(count - max).collect();
+                format!("…{tail}")
+            } else {
+                flat
+            };
+            let queued_hint = if queued > 0 {
+                format!(" · {queued} queued")
+            } else {
+                String::new()
+            };
+            Some(format!(
+                "  {} {} {}  {}",
+                status_glyph,
+                theme::paint_bold(theme::LAVENDER, "›", color),
+                theme::paint_hex(theme::TEXT, &shown, color),
+                theme::paint_dim(&format!("Enter sends{queued_hint} · Esc interrupts"), color)
+            ))
+        }
+    }
+
     fn draw_spinner(&mut self) {
+        if crate::input::steer_snapshot().is_some() {
+            if let Some(line) = self.compose_bottom_line() {
+                crate::input::set_bottom_line(Some(line));
+                crate::input::draw_bottom_line();
+            }
+            return;
+        }
         if !self.spinner_enabled || self.thinking_active || self.text_active {
             return;
         }
@@ -539,7 +625,7 @@ impl InteractiveUi {
             "\r\x1b[K{} {}…{}",
             theme::paint_bold(theme::BRAND_BRIGHT, glyph, color),
             theme::paint_bold(theme::BRAND_BRIGHT, verb, color),
-            theme::paint_dim(&format!(" (ctrl+c to interrupt · {:.1}s)", secs), color)
+            theme::paint_dim(&format!(" (ctrl+c / esc to interrupt · {:.1}s)", secs), color)
         );
         stdout_write(&line);
         self.spinner_visible = true;
@@ -1985,6 +2071,7 @@ impl InteractiveUi {
             AgentEvent::PromptActive(active) => {
                 if active {
                     self.clear_spinner();
+                    crate::input::clear_bottom_line();
                     self.spinner_enabled = false;
                 } else {
                     self.spinner_enabled = true;
@@ -2017,7 +2104,14 @@ impl InteractiveUi {
                 }
                 self.spinner_enabled = true;
             }
-            AgentEvent::UserMessage(_) => {}
+            AgentEvent::UserMessage(_) => {
+                if self.thinking_active {
+                    self.end_thinking();
+                }
+                if self.text_active {
+                    self.end_text();
+                }
+            }
             AgentEvent::ToolStart { id, name, input } => {
                 self.end_thinking();
                 self.end_text();
@@ -2040,12 +2134,27 @@ impl InteractiveUi {
                 self.spinner_enabled = true;
             }
             AgentEvent::Notice(message) => {
+                if message.starts_with("Steering applied") {
+                    if self.thinking_active {
+                        self.end_thinking();
+                    }
+                    if self.text_active {
+                        self.end_text();
+                    }
+                }
                 self.clear_spinner();
                 let color = self.color();
                 let is_warn = message.to_ascii_lowercase().contains("warning")
                     || message.to_ascii_lowercase().contains("error");
                 let shown = one_line(&message, self.width.saturating_sub(6).max(24));
-                let styled = if is_warn {
+                let styled = if message.starts_with("Steer ▸") {
+                    let text = message.trim_start_matches("Steer ▸").trim();
+                    format!(
+                        "{} {}",
+                        theme::paint_hex(theme::LAVENDER, "↳ steering:", color),
+                        theme::paint_hex(theme::TEXT, &one_line(text, self.width.saturating_sub(20).max(24)), color)
+                    )
+                } else if is_warn {
                     theme::paint_hex(theme::WARNING, &format!("· {shown}"), color)
                 } else {
                     theme::paint_dim(&format!("· {shown}"), color)
@@ -2094,6 +2203,8 @@ impl InteractiveUi {
                 );
             }
             AgentEvent::Result(result) => {
+                crate::input::set_bottom_line(None);
+                crate::input::clear_bottom_line();
                 self.print_result(&result);
                 return true;
             }
@@ -2109,6 +2220,7 @@ impl InteractiveUi {
         for id in ids {
             self.flush_subagent_thinking(&id);
         }
+        crate::input::clear_bottom_line();
     }
 }
 
@@ -2265,7 +2377,7 @@ async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: 
                     None => break,
                 }
             }
-            _ = ticker.tick(), if ui.spinner_enabled => {
+            _ = ticker.tick() => {
                 ui.draw_spinner();
             }
         }
