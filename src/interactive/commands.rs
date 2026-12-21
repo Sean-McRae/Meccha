@@ -28,7 +28,7 @@ fn reverted_files(message: &str) -> Vec<(PathBuf, bool)> {
 
 /// Print what a restore did and tell the model, so it does not trust stale
 /// tool results about these files.
-fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(PathBuf, bool)], list: bool, color: bool) {
+fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(PathBuf, bool)], list: bool, tell_model: bool, color: bool) {
     let cwd = agent.runtime.cwd.clone();
     out_ok(headline, color);
     let width = out_width().saturating_sub(14);
@@ -39,6 +39,9 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
             theme::paint_hex(theme::MUTED, verb, color),
             theme::paint_hex(theme::TEXT, &theme::fit_path(&nice_path(path, &cwd), width), color)
         ));
+    }
+    if !tell_model {
+        return;
     }
     let list: Vec<String> = files
         .iter()
@@ -60,6 +63,240 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
         let _ = session.append_message(&message);
     }
     agent.messages.push(message);
+}
+
+/// What one memory entry is, for `/memory`.
+enum MemoryEntry {
+    File(PathBuf),
+    Lesson(evolve::Lesson),
+}
+
+/// Short description of a memory file by where it lives.
+fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
+    let text = path.to_string_lossy();
+    if text.contains(".meccha/memory/") {
+        "notes index · topic notes load on demand"
+    } else if text.contains("/rules/") {
+        "rule"
+    } else if path.file_name().map(|n| n == "MECCHA.local.md").unwrap_or(false) {
+        "local instructions · not committed"
+    } else if path.starts_with(crate::config::config_dir()) {
+        "user instructions · every project"
+    } else if path.parent().map(|p| p == cwd).unwrap_or(false) {
+        "project instructions"
+    } else {
+        "instructions"
+    }
+}
+
+/// `/memory`: everything that loads into every session, in one list. Files
+/// open in `$VISUAL`/`$EDITOR`; lessons can be removed.
+fn memory_command(agent: &mut Agent, color: bool) {
+    let cwd = agent.runtime.cwd.clone();
+    let lessons_file = evolve::lessons_path(&cwd);
+    let lessons = evolve::load_lessons(&cwd);
+    // What loaded at startup, plus project files created since (by /init or
+    // the model); those load from the next session.
+    let mut files: Vec<PathBuf> = agent.runtime.loaded.memory_files.iter().map(PathBuf::from).collect();
+    for name in ["MECCHA.md", "AGENTS.md", ".meccha/MECCHA.md", ".meccha/memory/INDEX.md", "MECCHA.local.md"] {
+        let path = cwd.join(name);
+        let filled = std::fs::read_to_string(&path).map(|t| !t.trim().is_empty()).unwrap_or(false);
+        if filled && !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    files.retain(|p| *p != lessons_file && p.is_file());
+    if files.is_empty() && lessons.is_empty() {
+        out_note("No memory yet · /init writes MECCHA.md · # <lesson> remembers one thing", color);
+        return;
+    }
+    let mut entries: Vec<MemoryEntry> = files.iter().cloned().map(MemoryEntry::File).collect();
+    entries.extend(lessons.iter().rev().cloned().map(MemoryEntry::Lesson));
+    let width = crate::select::body_width(theme::terminal_width()).saturating_sub(5 + entries.len().to_string().len());
+    let rows: Vec<(String, String)> = entries
+        .iter()
+        .map(|entry| match entry {
+            MemoryEntry::File(path) => {
+                let lines = std::fs::read_to_string(path).map(|t| t.lines().count()).unwrap_or(0);
+                (
+                    theme::fit_path(&nice_path(path, &cwd), width),
+                    format!("{} · {}", memory_kind(path, &cwd), pluralize(lines, "line")),
+                )
+            }
+            MemoryEntry::Lesson(lesson) => (
+                format!("# {}", shorten(lesson.lesson.trim(), width.saturating_sub(3))),
+                format!("lesson · {}", relative_time(&lesson.created_at)),
+            ),
+        })
+        .collect();
+    if !picker_available() {
+        out_heading("Memory", color);
+        let list: Vec<(String, String, String)> = rows
+            .iter()
+            .map(|(label, detail)| (String::new(), theme::paint_hex(theme::TEXT, label, color), detail.clone()))
+            .collect();
+        out_list(&list, color);
+        write_out("\n");
+        out_note("All of it loads in every session · # <lesson> remembers one thing", color);
+        return;
+    }
+    let question = "Loaded in every session · enter opens a file or removes a lesson";
+    let index = match pick_with("Memory", Some(question), &rows, None, color) {
+        Picked::Chosen(index) => index,
+        _ => return,
+    };
+    match &entries[index] {
+        MemoryEntry::File(path) => open_in_editor(path, &cwd, color),
+        MemoryEntry::Lesson(lesson) => {
+            let text = lesson.lesson.trim().to_string();
+            let confirm = vec![
+                ("Yes, forget it".to_string(), "Removed from .meccha/lessons.jsonl".to_string()),
+                ("No, keep it".to_string(), String::new()),
+            ];
+            let question = format!("Forget \"{}\"?", shorten(&text, 60));
+            if !matches!(pick_with("Memory", Some(&question), &confirm, None, color), Picked::Chosen(0)) {
+                return;
+            }
+            match evolve::remove_lesson(&cwd, lesson) {
+                Ok(true) => {
+                    // Take it out of this session's prompt too: lessons
+                    // loaded at start are `- text` rows under "Learned
+                    // lessons"; ones added since are `- Learned lesson: text`.
+                    let added = format!("\n- Learned lesson: {text}\n");
+                    let loaded = format!("\n- {text}\n");
+                    agent.system_prompt = if agent.system_prompt.contains(&added) {
+                        agent.system_prompt.replacen(&added, "\n", 1)
+                    } else {
+                        agent.system_prompt.replacen(&loaded, "\n", 1)
+                    };
+                    let room = out_width().saturating_sub(4 + 1 + theme::str_width("Forgot \"\"")).max(8);
+                    out_ok(&format!("Forgot \"{}\"", shorten(&text, room.saturating_sub(1))), color);
+                }
+                Ok(false) => out_note("That lesson was already gone", color),
+                Err(err) => out_err(&format!("Could not remove the lesson: {err:#}"), color),
+            }
+        }
+    }
+}
+
+/// Open a file in `$VISUAL` or `$EDITOR` (which may carry arguments) and
+/// wait for it; without one, say where the file is.
+fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
+    let editor = ["VISUAL", "EDITOR"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty());
+    let shown = nice_path(path, cwd);
+    let Some(editor) = editor else {
+        out_note(&format!("{shown} · set $EDITOR to open it from here"), color);
+        return;
+    };
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(path)
+        .status();
+    match status {
+        Ok(status) if status.success() => out_ok(&format!("Edited {shown} · changes load in the next session"), color),
+        Ok(_) => out_err(&format!("The editor exited with an error · {shown} is unchanged unless you saved it"), color),
+        Err(err) => out_err(&format!("Could not start the editor: {err}"), color),
+    }
+}
+
+/// Text for the idle composer after a command (a rewound prompt), taken by
+/// the REPL once the command returns.
+static COMPOSER_DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_composer_draft(text: String) {
+    *COMPOSER_DRAFT.lock().unwrap() = Some(text);
+}
+
+pub(crate) fn take_composer_draft() -> Option<String> {
+    COMPOSER_DRAFT.lock().unwrap().take()
+}
+
+/// A prompt `/rewind` can return to.
+pub(crate) struct RewindPoint {
+    /// Index of the prompt in `agent.messages`; the conversation is cut here.
+    pub index: usize,
+    pub prompt: String,
+    /// When it was sent (from the session log), if known.
+    pub time: Option<chrono::DateTime<chrono::Utc>>,
+    /// File changes made since, newest last: how many checkpoints to undo
+    /// and the files they touch (path, created).
+    pub changes: usize,
+    pub files: Vec<(PathBuf, bool)>,
+}
+
+/// True for a prompt the user typed (not a tool result, steering, or text
+/// Meccha injected, which starts with a tag).
+fn is_user_prompt(message: &crate::provider::Message) -> bool {
+    if message.role != "user" || message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolResult { .. })) {
+        return false;
+    }
+    let text = message.text();
+    let trimmed = text.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('<')
+}
+
+/// Every prompt in the live conversation, oldest first, with the file
+/// changes made since each one.
+pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
+    let timeline = agent
+        .session
+        .as_ref()
+        .map(|s| crate::sessions::prompt_timeline(&s.path))
+        .unwrap_or_default();
+    let mut points: Vec<RewindPoint> = agent
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| is_user_prompt(m))
+        .map(|(index, m)| RewindPoint {
+            index,
+            prompt: m.text().trim().to_string(),
+            time: None,
+            changes: 0,
+            files: Vec::new(),
+        })
+        .collect();
+    // Match prompts to the log newest first: the same text may have been
+    // sent again after an earlier rewind.
+    let mut cursor = timeline.len();
+    for point in points.iter_mut().rev() {
+        if let Some(found) = timeline[..cursor].iter().rposition(|(_, text)| *text == point.prompt) {
+            point.time = Some(timeline[found].0);
+            cursor = found;
+        }
+    }
+    let checkpoints: Vec<(Option<chrono::DateTime<chrono::Utc>>, PathBuf, bool)> = agent
+        .state
+        .checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let time = chrono::DateTime::parse_from_rfc3339(&c.created_at).ok().map(|t| t.with_timezone(&chrono::Utc));
+            (time, c.path.clone(), !c.existed)
+        })
+        .collect();
+    for point in points.iter_mut() {
+        let Some(since) = point.time else { continue };
+        // Checkpoints are in order: undo everything from the first one made
+        // after the prompt was sent.
+        let Some(first) = checkpoints.iter().position(|(t, _, _)| t.map(|t| t >= since).unwrap_or(false)) else {
+            continue;
+        };
+        point.changes = checkpoints.len() - first;
+        for (_, path, created) in &checkpoints[first..] {
+            match point.files.iter_mut().find(|(p, _)| p == path) {
+                Some(_) => {}
+                None => point.files.push((path.clone(), *created)),
+            }
+        }
+    }
+    points
 }
 
 fn mode_name(mode: PermissionMode) -> &'static str {
@@ -568,7 +805,8 @@ pub(crate) async fn handle_slash(
                         let current = list.models.iter().position(|m| m.id == agent.model);
                         match pick("Select model", &rows, current, color) {
                             Picked::Chosen(index) => switch_model(agent, &list.models[index].id, color),
-                            _ => out_note(&format!("Kept {}", model_label(agent)), color),
+                            // Esc leaves everything as it was; nothing to report.
+                            _ => {}
                         }
                     }
                     Ok(list) if !list.models.is_empty() => {
@@ -654,10 +892,7 @@ pub(crate) async fn handle_slash(
                         out_ok(&format!("Permission mode set to {}", mode_name(mode)), color);
                         return Ok(false);
                     }
-                    Picked::Cancelled => {
-                        out_note(&format!("Kept {}", mode_name(current)), color);
-                        return Ok(false);
-                    }
+                    Picked::Cancelled => return Ok(false),
                     Picked::Unavailable => {}
                 }
                 out_heading("Permission mode", color);
@@ -806,7 +1041,7 @@ pub(crate) async fn handle_slash(
                     Picked::Chosen(index) => {
                         apply_theme(agent, theme::THEME_PRESETS[index].0, line.trim(), color)?;
                     }
-                    _ => out_note(&format!("Kept {}", theme::theme_display()), color),
+                    _ => {}
                 }
             } else {
                 apply_theme(agent, trimmed, line.trim(), color)?;
@@ -872,45 +1107,7 @@ pub(crate) async fn handle_slash(
                 write_out(&theme::status_note(&usage_line(&usage, pricing, was_resumed()), color));
             }
         }
-        "memory" => {
-            let lessons = evolve::load_lessons(&agent.runtime.cwd);
-            let files = &agent.runtime.loaded.memory_files;
-            if files.is_empty() && lessons.is_empty() {
-                out_note("No memory yet · /init creates MECCHA.md · # <lesson> remembers one thing", color);
-            } else {
-                let cwd = agent.runtime.cwd.clone();
-                let width = out_width().saturating_sub(6);
-                if !files.is_empty() {
-                    out_heading("Memory files", color);
-                    for file in files {
-                        write_out(&format!(
-                            "    {}\n",
-                            theme::fit_path(&theme::display_path(file, &cwd), width)
-                        ));
-                    }
-                }
-                if !lessons.is_empty() {
-                    if !files.is_empty() {
-                        write_out("\n");
-                    }
-                    let path = nice_path(&evolve::lessons_path(&cwd), &cwd);
-                    out_heading_with("Lessons", &path, color);
-                    let shown = 10usize;
-                    for lesson in lessons.iter().rev().take(shown).collect::<Vec<_>>().into_iter().rev() {
-                        write_out(&format!(
-                            "    {} {}\n",
-                            theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
-                            theme::truncate_visible(lesson.lesson.trim(), width.saturating_sub(2))
-                        ));
-                    }
-                    if lessons.len() > shown {
-                        out_note(&format!("… {} older lessons in {path}", lessons.len() - shown), color);
-                    }
-                }
-                write_out("\n");
-                out_note("# <lesson> remembers one · all load in every session", color);
-            }
-        }
+        "memory" => memory_command(agent, color),
         "skills" => {
             if agent.runtime.loaded.skills.is_empty() {
                 out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);
@@ -1134,104 +1331,137 @@ pub(crate) async fn handle_slash(
                             } else {
                                 format!("Restored {shown}")
                             };
-                            report_revert(agent, "/undo", &headline, &files, false, color);
+                            report_revert(agent, "/undo", &headline, &files, false, true, color);
                         }
-                        _ => report_revert(agent, "/undo", "Undid the last change", &files, true, color),
+                        _ => report_revert(agent, "/undo", "Undid the last change", &files, true, true, color),
                     }
                 }
                 Err(err) => out_err(&format!("Undo failed: {err:#}"), color),
             }
         }
         "rewind" => {
-            let groups = checkpoint_groups(agent);
-            if groups.is_empty() {
-                out_note("No file changes to rewind in this session", color);
-                return Ok(false);
-            }
-            let total = agent.state.checkpoints.lock().unwrap().len();
-            let mut rewind_target: Option<String> = None;
-            let count = if args.trim().is_empty() {
-                // Newest prompt first; rewinding to a prompt restores every
-                // change made since it was sent.
-                let cwd = agent.runtime.cwd.clone();
-                // Room for one row inside the picker frame after `❯ 1. `.
-                let width = crate::select::body_width(theme::terminal_width()).saturating_sub(5 + groups.len().to_string().len());
-                let rows: Vec<(String, String)> = groups
-                    .iter()
-                    .rev()
-                    .map(|group| {
-                        let prompt = group.prompt.as_deref().unwrap_or("Changes before the first prompt");
-                        let time = clock_time(&group.time);
-                        let room = width.saturating_sub(theme::str_width(&time) + 2);
-                        (
-                            format!("{time} · {}", shorten(prompt.lines().next().unwrap_or(""), room.saturating_sub(1))),
-                            files_summary(&group.files, &cwd, width),
-                        )
-                    })
-                    .collect();
-                if !picker_available() {
-                    out_usage("/rewind <n> restores the last n file changes · /checkpoints lists them", color);
+            if let Ok(value) = args.trim().parse::<usize>() {
+                // `/rewind <n>`: the newest n file changes, conversation kept.
+                let total = agent.state.checkpoints.lock().unwrap().len();
+                if value == 0 || total == 0 {
+                    out_note(if total == 0 { "No file changes to rewind" } else { "Usage: /rewind [n]  (n ≥ 1)" }, color);
                     return Ok(false);
                 }
-                let index = match pick("Rewind code to before…", &rows, None, color) {
-                    Picked::Chosen(index) => groups.len() - 1 - index,
-                    _ => {
-                        out_note("Rewind cancelled · no files changed", color);
-                        return Ok(false);
+                let count = value.min(total);
+                let ctx = agent.tool_context();
+                match rewind_checkpoints(&ctx, count) {
+                    Ok(message) => {
+                        let files = reverted_files(&message);
+                        let headline = format!("Rewound {} · {}", pluralize(count, "change"), pluralize(files.len(), "file"));
+                        report_revert(agent, "/rewind", &headline, &files, true, true, color);
                     }
-                };
-                let group = &groups[index];
-                let undone = total - group.first;
-                let mut touched: Vec<&PathBuf> = groups[index..].iter().flat_map(|g| g.files.iter().map(|(p, _)| p)).collect();
-                touched.sort();
-                touched.dedup();
-                let question = match &group.prompt {
-                    Some(prompt) => format!(
-                        "Restore code to before \"{}\" ({})?",
-                        shorten(prompt.lines().next().unwrap_or(""), 60),
-                        clock_time(&group.time)
-                    ),
-                    None => "Restore code to before the first prompt?".to_string(),
-                };
-                rewind_target = group.prompt.clone();
-                let confirm = vec![
-                    (
-                        format!("Yes, restore {}", pluralize(touched.len(), "file")),
-                        "The conversation stays; Meccha is told what changed".to_string(),
-                    ),
-                    ("No, keep the files".to_string(), String::new()),
-                ];
-                match pick_with("Rewind", Some(&question), &confirm, None, color) {
-                    Picked::Chosen(0) => undone,
-                    _ => {
-                        out_note("Rewind cancelled · no files changed", color);
-                        return Ok(false);
-                    }
+                    Err(err) => out_err(&format!("Rewind failed: {err:#}"), color),
                 }
-            } else {
-                match args.trim().parse::<usize>() {
-                    Ok(value) if value >= 1 => value.min(total),
-                    _ => {
-                        out_usage("/rewind [n]  (n ≥ 1)", color);
-                        return Ok(false);
-                    }
-                }
-            };
-            let ctx = agent.tool_context();
-            match rewind_checkpoints(&ctx, count) {
-                Ok(message) => {
-                    let files = reverted_files(&message);
-                    let headline = match &rewind_target {
-                        Some(prompt) => format!(
-                            "Rewound to before \"{}\" · {}",
-                            shorten(prompt.lines().next().unwrap_or(""), 48),
-                            pluralize(files.len(), "file")
-                        ),
-                        None => format!("Rewound {} · {}", pluralize(count, "change"), pluralize(files.len(), "file")),
+                return Ok(false);
+            }
+            if !args.trim().is_empty() {
+                out_usage("/rewind [n]", color);
+                return Ok(false);
+            }
+            let points = rewind_points(agent);
+            if points.is_empty() {
+                let has_changes = !agent.state.checkpoints.lock().unwrap().is_empty();
+                out_note(
+                    if has_changes {
+                        "No earlier prompt to rewind to · /rewind <n> restores the last n file changes"
+                    } else {
+                        "Nothing to rewind yet · /rewind returns to an earlier prompt"
+                    },
+                    color,
+                );
+                return Ok(false);
+            }
+            if !picker_available() {
+                out_usage("/rewind <n> restores the last n file changes · /checkpoints lists them", color);
+                return Ok(false);
+            }
+            let cwd = agent.runtime.cwd.clone();
+            // Room for one row inside the picker frame after `❯ 1. `.
+            let width = crate::select::body_width(theme::terminal_width()).saturating_sub(5 + points.len().to_string().len());
+            let rows: Vec<(String, String)> = points
+                .iter()
+                .rev()
+                .map(|point| {
+                    let time = point.time.as_ref().map(clock_time).unwrap_or_default();
+                    let lead = if time.is_empty() { String::new() } else { format!("{time} · ") };
+                    let room = width.saturating_sub(theme::str_width(&lead) + 1);
+                    let files = if point.files.is_empty() {
+                        "no file changes since".to_string()
+                    } else {
+                        files_summary(&point.files, &cwd, width)
                     };
-                    report_revert(agent, "/rewind", &headline, &files, true, color);
+                    (format!("{lead}{}", shorten(point.prompt.lines().next().unwrap_or(""), room)), files)
+                })
+                .collect();
+            let index = match pick("Rewind to before…", &rows, None, color) {
+                Picked::Chosen(index) => points.len() - 1 - index,
+                _ => return Ok(false),
+            };
+            let point = &points[index];
+            let first_line = point.prompt.lines().next().unwrap_or("").to_string();
+            let question = format!("Rewind to before \"{}\"?", shorten(&first_line, 60));
+            let mut options: Vec<(String, String, bool, bool)> = Vec::new();
+            if point.files.is_empty() {
+                options.push((
+                    "Yes, rewind the conversation".into(),
+                    "Messages from this prompt on are removed; the prompt returns to the composer".into(),
+                    true,
+                    false,
+                ));
+            } else {
+                let n = pluralize(point.files.len(), "file");
+                options.push(("Restore code and conversation".into(), format!("Restore {n}; the prompt returns to the composer"), true, true));
+                options.push(("Restore conversation only".into(), "Files stay as they are".into(), true, false));
+                options.push(("Restore code only".into(), format!("Restore {n}; the conversation stays"), false, true));
+            }
+            options.push(("Never mind".into(), String::new(), false, false));
+            let confirm: Vec<(String, String)> = options.iter().map(|(a, b, _, _)| (a.clone(), b.clone())).collect();
+            let (conversation, code) = match pick_with("Rewind", Some(&question), &confirm, None, color) {
+                Picked::Chosen(choice) => (options[choice].2, options[choice].3),
+                _ => (false, false),
+            };
+            if !conversation && !code {
+                return Ok(false);
+            }
+            let mut files: Vec<(PathBuf, bool)> = Vec::new();
+            if code {
+                let ctx = agent.tool_context();
+                match rewind_checkpoints(&ctx, point.changes) {
+                    Ok(message) => files = reverted_files(&message),
+                    Err(err) => {
+                        out_err(&format!("Rewind failed: {err:#}"), color);
+                        return Ok(false);
+                    }
                 }
-                Err(err) => out_err(&format!("Rewind failed: {err:#}"), color),
+            }
+            if conversation {
+                agent.messages.truncate(point.index);
+                if let Some(session) = agent.session.as_mut() {
+                    let _ = session.save_snapshot(&agent.messages);
+                }
+                set_composer_draft(point.prompt.clone());
+            }
+            let what = match (conversation, code) {
+                (true, true) => format!("conversation and {}", pluralize(files.len(), "file")),
+                (true, false) => "conversation".to_string(),
+                _ => pluralize(files.len(), "file"),
+            };
+            // `✓ Rewound to before "…" · what`, the prompt cut to fit the
+            // terminal so the line never wraps.
+            let fixed = theme::str_width("Rewound to before \"\" · ") + theme::str_width(&what);
+            let room = out_width().saturating_sub(4 + 1 + fixed).max(8);
+            let headline = format!("Rewound to before \"{}\" · {what}", shorten(&first_line, room.saturating_sub(1)));
+            if code {
+                // After a conversation rewind the model never saw the edits,
+                // so there is nothing stale to warn it about.
+                report_revert(agent, "/rewind", &headline, &files, true, !conversation, color);
+            } else {
+                out_ok(&headline, color);
             }
         }
         "checkpoints" => {
@@ -1302,10 +1532,7 @@ pub(crate) async fn handle_slash(
                 let rows = resume_rows(&agent.runtime.cwd, &sessions);
                 match pick("Resume session", &rows, None, color) {
                     Picked::Chosen(index) => Some(SessionStore::open(&agent.runtime.cwd, &sessions[index].id)?),
-                    _ => {
-                        out_note("Resume cancelled", color);
-                        return Ok(false);
-                    }
+                    _ => return Ok(false),
                 }
             } else {
                 SessionStore::latest(&agent.runtime.cwd)?

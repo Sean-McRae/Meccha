@@ -196,8 +196,22 @@ A running Bash command streams its last five lines, dim, under its header
 stay in scrollback above the interrupt line, and the model is told what the
 command had printed.
 
+The mid-turn draft is edited with the same `LineEditor` as dialog inputs
+(`input.rs`), so editing keys behave the same everywhere: ←/→, Home/End
+(Ctrl+A/E, per line), Alt/Ctrl+←/→ (Alt+B/F) by word, Backspace and Delete at
+the cursor, Ctrl+W, Ctrl+U/Ctrl+K to the line start/end; pastes keep their
+newlines. The inverse cursor is drawn on the character it sits on (rows wrap
+without dropping a byte, and the four visible rows follow the cursor).
+Shift+Tab cycles the permission mode of the running agent; the next
+permission check uses it, and the footer reads the live mode every frame
+(so a plan approval's "auto-accept edits" shows at once). Ctrl+O opens the
+transcript immediately, live (as the agent panel's `main` row does); the
+turn keeps running and nothing opens by itself later.
+
 Enter sends the draft to the running turn (it reaches the model at its next
-step and echoes as `> text`); `/commands` run after the turn. A message that
+step and echoes as `> text`); `/commands` wait as dim `↳ after turn: /cmd`
+rows under the queued messages and run after the turn (↑ takes the newest
+back when nothing else is queued). A message that
 arrives after the model's last step runs as the next turn. ↑ on an empty
 composer takes the newest queued message back for editing. Ctrl+C clears a
 draft, or interrupts when it is empty. Esc interrupts, and nothing typed is
@@ -328,7 +342,8 @@ shortened below ~28 columns.
   `⏵⏵ bypass permissions on` in `MODE_*`), and
   `Context left until auto-compact: N%` only below 20%.
 - The placeholder rotates (after model turns only) through example prompts
-  that fit any project, naming the most recently edited source file. Outside
+  that fit any project, naming the most recently edited source file of at
+  least 200 bytes (never an empty `__init__.py` or a stub). Outside
   a project it offers general prompts; without a working provider it says
   how to start (`Set ANTHROPIC_API_KEY or run meccha config set-provider to
   start`, shortened on narrow terminals).
@@ -369,15 +384,35 @@ two-column lists (`out_list`, one line each; below 60 columns each
 description goes on its own indented line under the name instead of being
 cut), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
-`/theme`, `/permissions`, `/resume`, `/rewind`) open an arrow-key picker with
-the current item marked `✓`; Esc changes nothing. `/theme` shows a sample of
+`/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`) open an arrow-key
+picker with the current item marked `✓`; Esc changes nothing and prints
+nothing (no "Kept …" or "… cancelled" lines). `/theme` shows a sample of
 each canvas (`❯ Aa` on its color) next to its name; choosing a canvas clears
 the screen and repaints the header, the `> /theme` echo, and the result.
 `/model` with a single model prints it and how to use another
 (`/model <id>`) instead of a one-row picker. `/resume` lists other sessions
 (never the current one); rows whose titles repeat add their latest prompt
 and exact time. Slow commands (`/compact`)
-show a live `✻ … (12s · esc to cancel)` row. `!` shell output and `#`
+show a live `✻ … (12s · esc to cancel)` row.
+
+- `/rewind` lists every prompt of the live conversation, newest first
+  (`14:02 · prompt` and the files changed since, or `no file changes
+  since`). Choosing one asks what to restore: with file changes, `Restore
+  code and conversation` / `Restore conversation only` / `Restore code only`
+  / `Never mind`; without, `Yes, rewind the conversation` / `Never mind`.
+  Rewinding the conversation removes that prompt and everything after it
+  (a snapshot record in the session log) and puts the prompt back in the
+  composer. Code-only restores tell the model which files changed. The
+  result is one `✓ Rewound to before "…" · conversation and 3 files` line
+  whose prompt is cut to the terminal width. `/rewind <n>` undoes the newest
+  n file changes.
+- `/diff` lists `M`/`A`/`D`/`R` for tracked changes and `?` (muted) for
+  untracked files. Untracked binaries (git's rule: a NUL in the first 8000
+  bytes) and files under a directory tagged with `CACHEDIR.TAG` are left out
+  and counted in one muted note (`3 untracked files not shown (binary or
+  cache)`); tracked binaries still show.
+
+`!` shell output and `#`
 confirmations sit under the echo with `⎿`. While a `!` command runs, a live
 row shows `⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupted`.
 Output shows the first lines (stderr tail kept), `… +N lines`, `Exit code N`
@@ -459,8 +494,9 @@ Permission and question dialogs are arrow-key menus:
 | Esc, Esc | composer | clear input (recoverable with ↑) |
 | Ctrl+C | composer | clear input; press again on empty input to exit |
 | Ctrl+D | composer (empty) | exit |
-| Shift+Tab | composer | cycle permission mode |
-| Ctrl+O | composer | open transcript viewer |
+| Shift+Tab | composer, running turn | cycle permission mode (applies to the running agent's next tool call) |
+| Ctrl+O | composer, running turn | open transcript viewer (live during a turn) |
+| ←/→, Home/End, Alt+←/→, Delete, Ctrl+W/U/K | composer, running turn | edit at the cursor |
 | ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
 | Ctrl+L | composer | clear screen |
@@ -538,6 +574,37 @@ REPL:
   contain ANSI, and `-p` writes only the answer to stdout.
 - `--help` headers use `BRAND`, flags are bold, placeholders muted; every
   command ends with an Examples block where one helps.
+
+## Memory
+
+Two places, one list:
+
+- `MECCHA.md` (and `AGENTS.md`, `.meccha/rules/*.md`, `MECCHA.local.md`,
+  `~/.config/meccha/MECCHA.md`) holds instructions people write: `/init`
+  creates the project one, it is meant to be committed.
+- `.meccha/` is Meccha's private per-project state: `#` lessons
+  (`.meccha/lessons.jsonl`), topic notes the model keeps
+  (`.meccha/memory/INDEX.md` loads; topics load on demand), skills, and
+  subagent memory. When `.meccha/` exists inside a git work tree and
+  nothing ignores it, Meccha adds `.meccha/` to the repository's
+  `info/exclude` (found with `git rev-parse --git-path`, so subdirectories,
+  worktrees, and submodules work; never a tracked file). It checks at
+  startup, after every turn, and when saving a lesson; it does nothing
+  outside git, and nothing when the project already tracks files in
+  `.meccha/`.
+
+`/memory` shows everything that loads into every session in one picker:
+files (`MECCHA.md · project instructions · 12 lines`) and lessons
+(`# run tests with nextest · lesson · 2d ago`). Enter on a file opens it in
+`$VISUAL`/`$EDITOR` (without one it says where the file is); Enter on a
+lesson asks `Forget "…"?` and removes it from the file and from the running
+session's prompt. Without a terminal it prints the same list.
+
+## Exiting
+
+Every way out of the REPL (Ctrl+C twice, Ctrl+D, `/exit`, a queued `/exit`,
+an input error, SIGTERM/SIGHUP/SIGQUIT) ends with the same muted line once
+the session has messages: `Session saved · meccha -r <id> · 12k tokens`.
 
 ## Writing
 

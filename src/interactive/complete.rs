@@ -32,14 +32,14 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),
     ("Context & memory", "/compact", "Summarize history to free context"),
-    ("Context & memory", "/memory", "Show memory files and remembered lessons"),
+    ("Context & memory", "/memory", "Open memory files or forget lessons"),
     ("Context & memory", "/cost", "Show token usage for this session"),
     ("Code", "/diff [path]", "Show the working-tree diff"),
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
     ("Code", "/ux [focus]", "Audit the interface with the ux-reviewer"),
     ("Code", "/init", "Create or update MECCHA.md for this repo"),
     ("Code", "/undo", "Revert the last file change"),
-    ("Code", "/rewind [n]", "Restore files to before an earlier prompt"),
+    ("Code", "/rewind [n]", "Go back to an earlier prompt (conversation, code, or both)"),
     ("Code", "/checkpoints", "List file changes by prompt"),
     ("Workflow", "/workflow", "Show the optional workflow stations"),
     ("Workflow", "/goal [goal]", "Set a long-horizon mission and keep working"),
@@ -300,12 +300,7 @@ pub(crate) fn at_token(before: &str) -> Option<(usize, &str)> {
 
 /// Next permission mode for Shift+Tab.
 pub(crate) fn next_mode(mode: PermissionMode, bypass_allowed: bool) -> PermissionMode {
-    match mode {
-        PermissionMode::Default => PermissionMode::AcceptEdits,
-        PermissionMode::AcceptEdits => PermissionMode::Plan,
-        PermissionMode::Plan if bypass_allowed => PermissionMode::BypassPermissions,
-        _ => PermissionMode::Default,
-    }
+    mode.next(bypass_allowed)
 }
 
 const TAB_STOP: usize = 8;

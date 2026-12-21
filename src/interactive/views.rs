@@ -103,15 +103,6 @@ fn cwd_line(agent: &Agent, max: usize) -> String {
     }
 }
 
-/// The model to show: the configured id, or the protocol when the model is
-/// the `default` placeholder (which is not a real model id).
-pub(crate) fn model_label(agent: &Agent) -> String {
-    match crate::setup::shown_model(&agent.model) {
-        Some(model) => model.to_string(),
-        None => agent.runtime.provider.config.protocol.to_string(),
-    }
-}
-
 /// `model · host` for the welcome box: always the model and where it runs.
 /// The `default` placeholder is not a model name, so it is left out (the
 /// protocol lives in /status).
@@ -1042,7 +1033,7 @@ pub(crate) fn theme_description(description: &str, background: Option<&str>) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FileDiff {
     pub path: String,
-    /// `M`, `A`, `D`, or `R`.
+    /// `M`, `A`, `D`, `R`, or `?` (untracked).
     pub status: char,
     pub adds: usize,
     pub dels: usize,
@@ -1091,12 +1082,39 @@ pub(crate) fn parse_git_diff(text: &str) -> Vec<FileDiff> {
     files
 }
 
+/// True when a file looks binary the way git decides it: a NUL byte in the
+/// first 8000 bytes.
+fn looks_binary(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0u8; 8000];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    head[..n].contains(&0)
+}
+
+/// True when `path` (relative to `cwd`) sits in a directory tagged as a
+/// cache (`CACHEDIR.TAG`, the Cache Directory Tagging convention used by
+/// pytest, cargo, and others).
+fn in_cache_dir(cwd: &Path, path: &str) -> bool {
+    let full = cwd.join(path);
+    full.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(cwd) && *dir != cwd)
+        .any(|dir| dir.join("CACHEDIR.TAG").is_file())
+}
+
+/// Untracked files `/diff` leaves out: binaries (bytecode, build output,
+/// images nobody has added yet) and anything in a tagged cache directory.
+/// Tracked binaries still show; they are real changes.
+fn hidden_untracked(cwd: &Path, path: &str) -> bool {
+    looks_binary(&cwd.join(path)) || in_cache_dir(cwd, path)
+}
+
 /// An untracked file as an all-additions diff.
 fn untracked_diff(cwd: &Path, path: &str) -> FileDiff {
     let bytes = std::fs::read(cwd.join(path)).unwrap_or_default();
     let mut file = FileDiff {
         path: path.to_string(),
-        status: 'A',
+        status: '?',
         adds: 0,
         dels: 0,
         body: String::new(),
@@ -1134,8 +1152,10 @@ fn git_output(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Tracked changes against HEAD plus untracked files, optionally limited to `path`.
-pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<Vec<FileDiff>, String> {
+/// Tracked changes against HEAD plus untracked files, optionally limited to
+/// `path`, and how many untracked files were left out (see
+/// [`hidden_untracked`]).
+pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<(Vec<FileDiff>, usize), String> {
     let has_head = git_output(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
     let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
     if has_head {
@@ -1149,12 +1169,17 @@ pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<V
     if !path.is_empty() {
         untracked_args.extend(["--", path]);
     }
+    let mut hidden = 0;
     if let Ok(list) = git_output(cwd, &untracked_args) {
         for name in list.lines().filter(|l| !l.trim().is_empty()) {
-            files.push(untracked_diff(cwd, name));
+            if hidden_untracked(cwd, name) {
+                hidden += 1;
+            } else {
+                files.push(untracked_diff(cwd, name));
+            }
         }
     }
-    Ok(files)
+    Ok((files, hidden))
 }
 
 /// Diffs longer than this many rows print the summary only.
@@ -1175,22 +1200,26 @@ fn diff_counts(adds: usize, dels: usize, binary: bool, color: bool) -> String {
 }
 
 pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
-    let files = match working_tree_diff(cwd, path) {
-        Ok(files) => files,
+    let (files, hidden) = match working_tree_diff(cwd, path) {
+        Ok(found) => found,
         Err(err) => {
             out_err(&err, color);
             return;
         }
     };
+    let hidden_note = (hidden > 0).then(|| {
+        format!("{} not shown (binary or cache)", pluralize(hidden, "untracked file"))
+    });
     if files.is_empty() {
-        out_note(
-            &if path.is_empty() {
-                "No changes in the working tree".to_string()
-            } else {
-                format!("No changes in {path}")
-            },
-            color,
-        );
+        let mut note = if path.is_empty() {
+            "No changes in the working tree".to_string()
+        } else {
+            format!("No changes in {path}")
+        };
+        if let Some(hidden) = &hidden_note {
+            note.push_str(&format!(" · {hidden}"));
+        }
+        out_note(&note, color);
         return;
     }
     let width = out_width();
@@ -1216,6 +1245,7 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
         let hex = match file.status {
             'A' => theme::SUCCESS,
             'D' => theme::ERROR,
+            '?' => theme::MUTED,
             _ => theme::WARNING,
         };
         write_out(&format!(
@@ -1231,7 +1261,14 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
         .filter(|f| !f.body.is_empty())
         .map(|f| (f, crate::render::unified_diff_lines(&f.body, body_width, color)))
         .collect();
+    let print_hidden = || {
+        if let Some(note) = &hidden_note {
+            write_out("\n");
+            out_note(note, color);
+        }
+    };
     if rendered.is_empty() {
+        print_hidden();
         return;
     }
     // Print whole files while they fit the budget; name the rest so one
@@ -1266,6 +1303,7 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
             color,
         );
     }
+    print_hidden();
 }
 
 // ── /doctor ─────────────────────────────────────────────────────────────────
@@ -1748,6 +1786,28 @@ pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_marks_untracked_and_hides_binaries_and_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            Command::new("git").current_dir(root).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            return; // git is not installed
+        }
+        std::fs::write(root.join("new.py"), "print('hi')\n").unwrap();
+        std::fs::create_dir_all(root.join("pkg/__pycache__")).unwrap();
+        std::fs::write(root.join("pkg/__pycache__/a.cpython-312.pyc"), b"\x00\x01binary").unwrap();
+        std::fs::create_dir_all(root.join(".tool_cache/v")).unwrap();
+        std::fs::write(root.join(".tool_cache/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        std::fs::write(root.join(".tool_cache/v/notes.txt"), "cached\n").unwrap();
+        let (files, hidden) = working_tree_diff(root, "").unwrap();
+        let shown: Vec<(char, &str)> = files.iter().map(|f| (f.status, f.path.as_str())).collect();
+        assert_eq!(shown, vec![('?', "new.py")]);
+        assert_eq!(hidden, 3);
+    }
     use chrono::{TimeZone, Utc};
 
     #[test]

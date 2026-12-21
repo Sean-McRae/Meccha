@@ -40,7 +40,35 @@ pub fn record_lesson(cwd: &Path, lesson: &str) -> Result<Lesson> {
     };
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     writeln!(file, "{}", serde_json::to_string(&entry)?)?;
+    crate::context::exclude_private_dir_from_git(cwd);
     Ok(entry)
+}
+
+/// Remove one lesson (matched by text and time) from the lessons file.
+/// Returns false when it was not there.
+pub fn remove_lesson(cwd: &Path, lesson: &Lesson) -> Result<bool> {
+    let path = lessons_path(cwd);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let mut removed = false;
+    let mut kept = String::new();
+    for line in text.lines() {
+        let matches = !removed
+            && serde_json::from_str::<Lesson>(line)
+                .map(|l| l.lesson == lesson.lesson && l.created_at == lesson.created_at)
+                .unwrap_or(false);
+        if matches {
+            removed = true;
+        } else {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if removed {
+        fs::write(&path, kept)?;
+    }
+    Ok(removed)
 }
 
 pub fn load_lessons(cwd: &Path) -> Vec<Lesson> {

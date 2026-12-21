@@ -66,6 +66,19 @@ impl Default for PermissionMode {
     }
 }
 
+impl PermissionMode {
+    /// The mode Shift+Tab switches to: default → accept edits → plan
+    /// (→ bypass when the session allows it) → default.
+    pub fn next(self, bypass_allowed: bool) -> PermissionMode {
+        match self {
+            PermissionMode::Default => PermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits => PermissionMode::Plan,
+            PermissionMode::Plan if bypass_allowed => PermissionMode::BypassPermissions,
+            _ => PermissionMode::Default,
+        }
+    }
+}
+
 impl fmt::Display for PermissionMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

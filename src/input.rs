@@ -92,6 +92,14 @@ pub fn restore_terminal() {
     }
 }
 
+/// The line to print when Meccha exits on a signal (the resume hint).
+static EXIT_NOTE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Set (or clear) what a signal exit prints after restoring the terminal.
+pub fn set_exit_note(note: Option<String>) {
+    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note;
+}
+
 extern "C" fn on_exit_signal(signal: libc::c_int) {
     // Async-signal-safe: hand the signal to the watcher thread.
     let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
@@ -125,6 +133,11 @@ pub fn install_exit_handlers() {
             let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
             if n == 1 {
                 restore_terminal();
+                if let Some(note) = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{note}");
+                    let _ = out.flush();
+                }
                 std::process::exit(128 + byte as i32);
             }
             if n == 0 || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
@@ -161,6 +174,10 @@ pub enum Key {
     Right,
     Home,
     End,
+    /// Alt/Ctrl+Left (or Alt+B): one word back.
+    WordLeft,
+    /// Alt/Ctrl+Right (or Alt+F): one word forward.
+    WordRight,
     PageUp,
     PageDown,
     /// Ctrl + a lower-case letter, e.g. `Ctrl('c')`.
@@ -248,6 +265,8 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
                     _ => Key::Unknown,
                 },
                 b'\r' | b'\n' => Key::AltEnter,
+                b'b' => Key::WordLeft,
+                b'f' => Key::WordRight,
                 0x1b => Key::Esc,
                 0x7f => Key::Ctrl('w'),
                 _ => Key::Unknown,
@@ -319,9 +338,19 @@ fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
             return Key::CursorPos { row: *row, col: *col };
         }
     }
+    // `ESC [ 1 ; m D`: an arrow with modifiers (m - 1 is a bit set: shift 1,
+    // alt 2, ctrl 4). Alt or Ctrl with Left/Right moves by word.
+    let word_mod = params
+        .split(';')
+        .nth(1)
+        .and_then(|m| m.parse::<u8>().ok())
+        .map(|m| m.saturating_sub(1) & 0b110 != 0)
+        .unwrap_or(false);
     match final_byte {
         b'A' => Key::Up,
         b'B' => Key::Down,
+        b'C' if word_mod => Key::WordRight,
+        b'D' if word_mod => Key::WordLeft,
         b'C' => Key::Right,
         b'D' => Key::Left,
         b'H' => Key::Home,
@@ -402,7 +431,9 @@ struct SessionState {
     interrupted: AtomicBool,
     interrupts: Notify,
     steer_enabled: AtomicBool,
-    steer_buffer: Mutex<String>,
+    /// The live composer's draft, edited with the same [`LineEditor`] as
+    /// dialog inputs.
+    steer_buffer: Mutex<LineEditor>,
     steers: Mutex<VecDeque<String>>,
     steers_notify: Notify,
 }
@@ -440,22 +471,26 @@ impl SessionState {
             // empty composer it stops the turn.
             Key::Ctrl('c') => {
                 let mut buffer = self.steer_buffer.lock().unwrap();
-                if buffer.is_empty() || !self.steer_enabled.load(Ordering::SeqCst) {
+                if buffer.text.is_empty() || !self.steer_enabled.load(Ordering::SeqCst) {
                     drop(buffer);
                     self.request_interrupt();
                 } else {
                     buffer.clear();
                 }
             }
-            // Ctrl+O: open the transcript once the turn ends.
-            Key::Ctrl('o') => TRANSCRIPT_REQUESTED.store(true, Ordering::SeqCst),
+            // Ctrl+O opens the transcript now, live, like the agent panel's
+            // `main` row; the turn keeps running underneath.
+            Key::Ctrl('o') => {
+                crate::panel::open(&crate::panel::Target::Main);
+            }
+            // Shift+Tab cycles the permission mode of the running agent; the
+            // next permission check reads it.
+            Key::BackTab => cycle_turn_mode(),
             _ if !self.steer_enabled.load(Ordering::SeqCst) => {}
             Key::Enter => {
                 let message = {
                     let mut buffer = self.steer_buffer.lock().unwrap();
-                    let trimmed = buffer.trim().to_string();
-                    buffer.clear();
-                    trimmed
+                    buffer.take().trim().to_string()
                 };
                 if message.starts_with('/') {
                     // Slash commands run after the turn; never sent to the model.
@@ -465,30 +500,24 @@ impl SessionState {
                     self.steers_notify.notify_one();
                 }
             }
-            Key::AltEnter | Key::Ctrl('j') => self.steer_buffer.lock().unwrap().push('\n'),
-            // ↑ on an empty composer takes the newest queued message back
-            // for editing.
+            Key::AltEnter | Key::Ctrl('j') => {
+                self.steer_buffer.lock().unwrap().insert_text("\n");
+            }
+            // ↑ on an empty composer takes the newest queued message (or
+            // queued command) back for editing.
             Key::Up => {
                 let mut buffer = self.steer_buffer.lock().unwrap();
-                if buffer.is_empty() {
+                if buffer.text.is_empty() {
                     if let Some(last) = self.steers.lock().unwrap().pop_back() {
-                        *buffer = last;
+                        buffer.set(last);
+                    } else if let Some(last) = QUEUED_COMMANDS.lock().unwrap().pop() {
+                        buffer.set(last);
                     }
                 }
             }
-            Key::Backspace => {
-                self.steer_buffer.lock().unwrap().pop();
+            key => {
+                let _ = self.steer_buffer.lock().unwrap().apply(&key);
             }
-            // Ctrl+U clears the steer line.
-            Key::Ctrl('u') => self.steer_buffer.lock().unwrap().clear(),
-            Key::Ctrl('w') => {
-                let mut buffer = self.steer_buffer.lock().unwrap();
-                let cut = delete_word_before(&buffer, buffer.len());
-                buffer.truncate(cut);
-            }
-            Key::Char(ch) => self.steer_buffer.lock().unwrap().push(ch),
-            Key::Paste(text) => self.steer_buffer.lock().unwrap().push_str(&text),
-            _ => {}
         }
     }
 }
@@ -500,7 +529,7 @@ impl SessionState {
     /// to the composer too. Returns true when the key was used.
     fn panel_key(&self, key: &Key) -> bool {
         if !crate::panel::focused() {
-            if *key == Key::Down && self.steer_buffer.lock().unwrap().is_empty() && crate::panel::has_agents() {
+            if *key == Key::Down && self.steer_buffer.lock().unwrap().text.is_empty() && crate::panel::has_agents() {
                 return crate::panel::focus();
             }
             return false;
@@ -549,9 +578,6 @@ impl SessionState {
     }
 }
 
-/// Set when Ctrl+O is pressed during a turn (outside a dialog).
-static TRANSCRIPT_REQUESTED: AtomicBool = AtomicBool::new(false);
-
 /// `/command` lines typed during a turn, in order.
 static QUEUED_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -565,10 +591,9 @@ pub fn queued_command_count() -> usize {
     QUEUED_COMMANDS.lock().unwrap().len()
 }
 
-/// True once after Ctrl+O was pressed during a turn: the composer opens the
-/// transcript when the turn ends.
-pub fn take_transcript_request() -> bool {
-    TRANSCRIPT_REQUESTED.swap(false, Ordering::SeqCst)
+/// The `/command` lines waiting for the turn to end, oldest first.
+pub fn queued_commands() -> Vec<String> {
+    QUEUED_COMMANDS.lock().unwrap().clone()
 }
 
 /// Byte index where Ctrl+W should cut when the cursor is at byte `cursor`:
@@ -614,7 +639,7 @@ impl InputSession {
                 interrupted: AtomicBool::new(false),
                 interrupts: Notify::new(),
                 steer_enabled: AtomicBool::new(steer_enabled),
-                steer_buffer: Mutex::new(String::new()),
+                steer_buffer: Mutex::new(LineEditor::multiline()),
                 steers: Mutex::new(VecDeque::new()),
                 steers_notify: Notify::new(),
             },
@@ -819,10 +844,33 @@ fn read_line_from(mut next: impl FnMut() -> Option<Key>) -> (LineOutcome, String
 
 /// Text buffer with a cursor (byte index) that renders terminal echo for each
 /// edit, measuring in display columns so wide characters erase correctly.
+///
+/// One implementation serves every raw-mode text field: dialog inputs
+/// (single line) and the composer that stays live while a turn runs
+/// (`multiline`: pastes keep their newlines, Home/End/Ctrl+U/Ctrl+K act on
+/// the cursor's line).
 #[derive(Default)]
 pub(crate) struct LineEditor {
     pub(crate) text: String,
     pub(crate) cursor: usize,
+    pub(crate) multiline: bool,
+}
+
+/// Byte index of the start of the word before `cursor` (Alt+Left).
+pub(crate) fn word_start_before(text: &str, cursor: usize) -> usize {
+    delete_word_before(text, cursor)
+}
+
+/// Byte index just past the word after `cursor` (Alt+Right): skip
+/// whitespace, then the word.
+pub(crate) fn word_end_after(text: &str, cursor: usize) -> usize {
+    let tail = &text[cursor..];
+    let start = tail.len() - tail.trim_start().len();
+    tail[start..]
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, _)| cursor + start + idx)
+        .unwrap_or(text.len())
 }
 
 fn cursor_left(cols: usize) -> String {
@@ -834,6 +882,43 @@ fn cursor_left(cols: usize) -> String {
 }
 
 impl LineEditor {
+    pub(crate) fn multiline() -> Self {
+        Self { multiline: true, ..Self::default() }
+    }
+
+    /// Replace the whole text, cursor at the end.
+    pub(crate) fn set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub(crate) fn take(&mut self) -> String {
+        self.cursor = 0;
+        std::mem::take(&mut self.text)
+    }
+
+    /// Insert at the cursor without producing echo (text from outside the
+    /// keyboard, e.g. keys typed while a dialog was open).
+    pub(crate) fn insert_text(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    /// Start of the cursor's line (0 unless multiline).
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor].rfind('\n').map(|i| i + 1).unwrap_or(0)
+    }
+
+    /// End of the cursor's line.
+    fn line_end(&self) -> usize {
+        self.text[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.text.len())
+    }
+
     fn prev_boundary(&self) -> Option<usize> {
         self.text[..self.cursor].char_indices().next_back().map(|(i, _)| i)
     }
@@ -860,6 +945,10 @@ impl LineEditor {
     pub(crate) fn apply(&mut self, key: &Key) -> String {
         match key {
             Key::Char(ch) => self.insert(&ch.to_string()),
+            Key::Paste(text) if self.multiline => {
+                let clean: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+                self.insert(&clean)
+            }
             Key::Paste(text) => {
                 let flat: String = text
                     .chars()
@@ -901,21 +990,42 @@ impl LineEditor {
                 }
                 None => String::new(),
             },
+            Key::WordLeft => {
+                let to = word_start_before(&self.text, self.cursor);
+                let cols = crate::theme::str_width(&self.text[to..self.cursor]);
+                self.cursor = to;
+                cursor_left(cols)
+            }
+            Key::WordRight => {
+                let to = word_end_after(&self.text, self.cursor);
+                let echo = self.text[self.cursor..to].to_string();
+                self.cursor = to;
+                echo
+            }
             Key::Home | Key::Ctrl('a') => {
-                let cols = crate::theme::str_width(&self.text[..self.cursor]);
-                self.cursor = 0;
+                let start = self.line_start();
+                let cols = crate::theme::str_width(&self.text[start..self.cursor]);
+                self.cursor = start;
                 cursor_left(cols)
             }
             Key::End | Key::Ctrl('e') => {
-                let echo = self.text[self.cursor..].to_string();
-                self.cursor = self.text.len();
+                let end = self.line_end();
+                let echo = self.text[self.cursor..end].to_string();
+                self.cursor = end;
                 echo
             }
             Key::Ctrl('u') => {
-                let removed = crate::theme::str_width(&self.text[..self.cursor]);
-                self.text.replace_range(..self.cursor, "");
-                self.cursor = 0;
-                self.redraw_tail(0, removed, removed)
+                let start = self.line_start();
+                let removed = crate::theme::str_width(&self.text[start..self.cursor]);
+                self.text.replace_range(start..self.cursor, "");
+                self.cursor = start;
+                self.redraw_tail(start, removed, removed)
+            }
+            Key::Ctrl('k') => {
+                let end = self.line_end();
+                let removed = crate::theme::str_width(&self.text[self.cursor..end]);
+                self.text.replace_range(self.cursor..end, "");
+                self.redraw_tail(self.cursor, 0, removed)
             }
             Key::Ctrl('w') => {
                 let cut = delete_word_before(&self.text, self.cursor);
@@ -1320,13 +1430,59 @@ mod live_tests {
         assert_eq!(queued_command_count(), 0);
     }
 
+    fn type_keys(session: &InputSession, keys: &[Key]) {
+        for key in keys {
+            session.state.handle_key(KeyInput::Key(key.clone()));
+        }
+    }
+
+    fn draft(session: &InputSession) -> (String, usize) {
+        let editor = session.state.steer_buffer.lock().unwrap();
+        (editor.text.clone(), editor.cursor)
+    }
+
     #[test]
-    fn ctrl_o_during_a_turn_requests_the_transcript() {
+    fn mid_turn_composer_edits_at_the_cursor() {
         let session = InputSession::new(true);
-        session.state.handle_key(KeyInput::Key(Key::Ctrl('o')));
-        assert!(session.state.steer_buffer.lock().unwrap().is_empty());
-        assert!(take_transcript_request());
-        assert!(!take_transcript_request());
+        for ch in "fix teh typo".chars() {
+            type_keys(&session, &[Key::Char(ch)]);
+        }
+        type_keys(&session, &[Key::WordLeft, Key::WordLeft, Key::Right, Key::Right, Key::Right, Key::Backspace, Key::Backspace]);
+        type_keys(&session, &[Key::Char('h'), Key::Char('e')]);
+        assert_eq!(draft(&session).0, "fix the typo");
+        type_keys(&session, &[Key::Home, Key::Delete, Key::Char('F'), Key::End, Key::Char('!')]);
+        assert_eq!(draft(&session), ("Fix the typo!".to_string(), 13));
+        type_keys(&session, &[Key::WordLeft, Key::Ctrl('w')]);
+        assert_eq!(draft(&session), ("Fix typo!".to_string(), 4));
+        type_keys(&session, &[Key::Ctrl('u')]);
+        assert_eq!(draft(&session), ("typo!".to_string(), 0));
+        // A multi-line paste keeps its lines.
+        type_keys(&session, &[Key::End, Key::Paste("\na\nb".into())]);
+        assert_eq!(draft(&session).0, "typo!\na\nb");
+        type_keys(&session, &[Key::Home]);
+        assert_eq!(draft(&session).1, "typo!\na\n".len());
+    }
+
+    #[test]
+    fn shift_tab_mid_turn_changes_the_running_agents_mode() {
+        use crate::config::PermissionMode;
+        let engine = Arc::new(crate::permissions::PermissionEngine::new(
+            std::env::temp_dir(),
+            Vec::new(),
+            PermissionMode::Default,
+            true,
+            &Default::default(),
+            &[],
+            &[],
+        ));
+        set_turn_mode(engine.clone(), false, |mode| Some((mode.to_string(), "")));
+        let session = InputSession::new(true);
+        type_keys(&session, &[Key::BackTab]);
+        assert_eq!(engine.current_mode(), PermissionMode::AcceptEdits);
+        assert_eq!(turn_mode().unwrap().0, PermissionMode::AcceptEdits.to_string());
+        // A change made elsewhere (a plan dialog) shows on the next frame.
+        engine.set_mode(PermissionMode::Plan);
+        assert_eq!(turn_mode().unwrap().0, PermissionMode::Plan.to_string());
     }
 
     #[test]
@@ -1410,7 +1566,7 @@ impl Drop for TurnInput {
             }
         }
         // Hand unsent text back to the composer (see `take_leftover`).
-        let draft = std::mem::take(&mut *self.session.state.steer_buffer.lock().unwrap());
+        let draft = self.session.state.steer_buffer.lock().unwrap().take();
         let queued: Vec<String> = self.session.state.steers.lock().unwrap().drain(..).collect();
         if !draft.trim().is_empty() || !queued.is_empty() {
             *LEFTOVER.lock().unwrap() = (queued, draft);
@@ -1424,7 +1580,7 @@ impl Drop for TurnInput {
 pub fn append_to_draft(text: &str) {
     if let Some(session) = active_session() {
         if session.state.steer_enabled.load(Ordering::SeqCst) {
-            session.state.steer_buffer.lock().unwrap().push_str(text);
+            session.state.steer_buffer.lock().unwrap().insert_text(text);
         }
     }
 }
@@ -1439,16 +1595,38 @@ pub fn take_leftover() -> (Vec<String>, String) {
     std::mem::take(&mut *LEFTOVER.lock().unwrap())
 }
 
-/// Permission mode label shown in the footer of the composer while a turn
-/// runs: (text, color).
-static TURN_MODE: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
+/// Footer label for a permission mode: (text, color), or None for default.
+pub type ModeLabel = fn(crate::config::PermissionMode) -> Option<(String, &'static str)>;
 
-pub fn set_turn_mode(mode: Option<(String, &'static str)>) {
-    *TURN_MODE.lock().unwrap() = mode;
+/// The running agent's permission engine, whether Shift+Tab may reach
+/// bypass, and how the footer labels a mode. Read every frame, so a mode
+/// changed by a dialog or by Shift+Tab shows at once.
+struct TurnMode {
+    permissions: Arc<crate::permissions::PermissionEngine>,
+    bypass_allowed: bool,
+    label: ModeLabel,
 }
 
+static TURN_MODE: Mutex<Option<TurnMode>> = Mutex::new(None);
+
+pub fn set_turn_mode(permissions: Arc<crate::permissions::PermissionEngine>, bypass_allowed: bool, label: ModeLabel) {
+    *TURN_MODE.lock().unwrap() = Some(TurnMode { permissions, bypass_allowed, label });
+}
+
+/// The footer label for the running agent's current permission mode.
 pub fn turn_mode() -> Option<(String, &'static str)> {
-    TURN_MODE.lock().unwrap().clone()
+    let guard = TURN_MODE.lock().unwrap();
+    let mode = guard.as_ref()?;
+    (mode.label)(mode.permissions.current_mode())
+}
+
+/// Shift+Tab during a turn: switch the running agent to the next mode.
+fn cycle_turn_mode() {
+    let guard = TURN_MODE.lock().unwrap();
+    if let Some(mode) = guard.as_ref() {
+        let next = mode.permissions.current_mode().next(mode.bypass_allowed);
+        mode.permissions.set_mode(next);
+    }
 }
 
 /// Queue a follow-up message typed while a turn is running.
@@ -1464,8 +1642,9 @@ pub fn drain_steers() -> Vec<String> {
     out
 }
 
-/// Snapshot of the live composer for the renderer: (typed text, queued count).
-pub fn steer_snapshot() -> Option<(String, usize)> {
+/// Snapshot of the live composer for the renderer: (typed text, cursor byte
+/// index, queued count).
+pub fn steer_snapshot() -> Option<(String, usize, usize)> {
     let session = active_session()?;
     if !session.state.steer_enabled.load(Ordering::SeqCst) {
         return None;
@@ -1473,9 +1652,12 @@ pub fn steer_snapshot() -> Option<(String, usize)> {
     if session.state.prompt_active.load(Ordering::SeqCst) {
         return None;
     }
-    let text = session.state.steer_buffer.lock().unwrap().clone();
+    let (text, cursor) = {
+        let editor = session.state.steer_buffer.lock().unwrap();
+        (editor.text.clone(), editor.cursor)
+    };
     let queued = session.state.steers.lock().unwrap().len();
-    Some((text, queued))
+    Some((text, cursor, queued))
 }
 
 /// Steering messages queued but not yet applied, oldest first.
@@ -1507,7 +1689,10 @@ mod tests {
         assert_eq!(decode(b"\x1b[A"), Key::Up);
         assert_eq!(decode(b"\x1b[B"), Key::Down);
         assert_eq!(decode(b"\x1bOC"), Key::Right);
-        assert_eq!(decode(b"\x1b[1;5D"), Key::Left);
+        assert_eq!(decode(b"\x1b[1;5D"), Key::WordLeft);
+        assert_eq!(decode(b"\x1b[1;3C"), Key::WordRight);
+        assert_eq!(decode(b"\x1bb"), Key::WordLeft);
+        assert_eq!(decode(b"\x1b[1;2D"), Key::Left);
         assert_eq!(decode(b"\x1b[Z"), Key::BackTab);
         assert_eq!(decode(b"\x1b[3~"), Key::Delete);
         assert_eq!(decode(b"\x1b"), Key::Esc);

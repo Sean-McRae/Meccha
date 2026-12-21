@@ -341,7 +341,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 - **Transcript viewer** — `Ctrl+O` opens the whole conversation full screen with every tool input and untruncated output. Arrow between tool calls, Enter to expand one or open a subagent's session, `/` to search, `Esc` to return. History survives `/compact`.
 - **Dialogs** — permission and question dialogs are arrow-key menus that show exactly what will happen (the command, or a diff of the edit) and erase themselves after you answer. `Esc` (or "No" with no note) stops the turn so you can say what to do instead; typing a note denies with feedback and lets Meccha continue. Subagents ask through the same dialog.
 - **Steering** — type while Meccha works and press Enter to steer the running turn. `/commands` typed mid-turn run when it ends.
-- **Pickers** — bare `/model`, `/theme`, `/permissions`, `/resume`, and `/rewind` open arrow-key pickers.
+- **Pickers** — bare `/model`, `/theme`, `/permissions`, `/resume`, `/rewind`, and `/memory` open arrow-key pickers.
 - **Resume** — `meccha -c`, `meccha -r`, and `/resume` replay the last exchanges so you can see where you left off.
 
 | Key | Action |
@@ -387,7 +387,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/compact` | Summarize history into a handoff summary and persist a snapshot |
 | `/context` | Context usage bar, system prompt estimate, and loaded counts |
 | `/cost` | Session token usage in one line (Meccha does not invent cost estimates) |
-| `/memory` | List loaded memory files and saved lessons |
+| `/memory` | Everything that loads into every session: open a memory file in `$EDITOR` or forget a lesson |
 | `/skills` | List skills |
 | `/agents` | List agents |
 | `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
@@ -397,7 +397,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/todos` | Current todo list |
 | `/tasks` | Background processes and managed tasks |
 | `/undo` | Restore the file from the last edit/write checkpoint |
-| `/rewind [N]` | Pick a prompt to rewind file changes to (with confirmation), or rewind the newest `N` |
+| `/rewind [N]` | Pick a prompt to rewind to: restore the conversation, the code changed since, or both; or undo the newest `N` file changes |
 | `/checkpoints` | List file checkpoints, grouped by prompt |
 | `/rename <NAME>` | Rename the current persisted session |
 | `/sessions` | Recent sessions in this directory |
@@ -829,7 +829,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Legacy GET-only MCP SSE servers are not supported; use stdio or Streamable HTTP.
 - `type: "command"` and `type: "http"` hooks execute. `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported action types produce warnings. Hook events not listed above (such as `PermissionRequest`, `FileChanged`, `ConfigChange`, `PreModelSwitch`) are not emitted.
 - `AskUserQuestion` is unavailable in non-interactive mode and returns a guidance error; the model should assume and continue.
-- Checkpoints live in memory for the current session (backups are on disk). `/undo` and `/rewind` cover file mutations, not conversation history, and do not survive a process restart. There is no separate conversation-rewind UI.
+- File checkpoints live in memory for the current session (backups are on disk) and do not survive a process restart: after `meccha -r`, `/rewind` can still rewind the conversation but not files changed before the restart.
 - Memory and context estimates use a character-based heuristic, not a provider-specific tokenizer.
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.
