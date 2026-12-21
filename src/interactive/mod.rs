@@ -510,6 +510,16 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
             write_out(&format!("Hook warning: {warning}\n"));
         }
     }
+    // Say how to come back: sessions persist, which a new user can't know.
+    if agent.session.is_some() && !agent.messages.is_empty() {
+        let id: String = agent.session_id.chars().take(8).collect();
+        let tokens = agent.state.total_usage().total();
+        let mut line = format!("Session saved · meccha -r {id}");
+        if tokens > 0 {
+            line.push_str(&format!(" · {} tokens", theme::format_tokens(tokens as usize)));
+        }
+        write_out(&format!("\n  {}\n", theme::paint_hex(theme::MUTED, &line, color)));
+    }
     theme::reset_canvas();
     Ok(())
 }
