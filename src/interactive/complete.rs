@@ -49,6 +49,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/ship [message]", "Verify, review, and commit (add 'push' to push)"),
     ("Agents & tools", "/agents", "List available subagent types"),
     ("Agents & tools", "/subagents [id]", "Browse subagents and read each one's full session"),
+    ("Agents & tools", "/swarm [N|auto|bench]", "Show or set how many agents work at once"),
     ("Agents & tools", "/skills", "List available skills"),
     ("Agents & tools", "/mcp", "Show MCP server status"),
     ("Agents & tools", "/hooks", "Show configured hooks"),

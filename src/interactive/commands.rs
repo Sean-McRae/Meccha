@@ -225,6 +225,140 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
     }
 }
 
+/// `/swarm`: slots in use, the limit, and the measured throughput table.
+/// `/swarm bench` re-measures; `/swarm N` or `/swarm auto` sets the limit.
+async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()> {
+    use crate::swarm::{self, Limit};
+    let config = agent.runtime.provider.config.clone();
+    swarm::prepare(&config, &agent.model);
+    let arg = args.trim().to_ascii_lowercase();
+    match arg.as_str() {
+        "" | "status" | "show" => {
+            let snap = swarm::snapshot();
+            let stats = snap.stats;
+            let mut slots = format!("{} of {} in use", stats.in_use, stats.capacity);
+            if stats.queued > 0 {
+                slots.push_str(&format!(" · {} queued", stats.queued));
+            }
+            let limit = match (snap.limit, &snap.measured) {
+                (Limit::Fixed(n), _) => format!("{n} (fixed)"),
+                (Limit::Auto, _) if snap.remote => format!("auto · {} for hosted APIs", swarm::REMOTE_DEFAULT),
+                (Limit::Auto, Some(m)) => {
+                    let when = chrono::DateTime::parse_from_rfc3339(&m.measured_at)
+                        .map(|t| t.with_timezone(&chrono::Local).format("%b %-d %H:%M").to_string())
+                        .unwrap_or_default();
+                    format!("auto · measured {} on {when}", m.k)
+                }
+                (Limit::Auto, None) => "auto · not measured yet".to_string(),
+            };
+            let mut rows: Vec<(&str, String)> = vec![("Slots", slots), ("Limit", limit)];
+            if let Some(m) = &snap.measured {
+                let table = m
+                    .samples
+                    .iter()
+                    .map(|(k, t)| format!("{k}→{}", t.round() as u64))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                rows.push(("Throughput", format!("{table} tok/s")));
+            }
+            rows.push(("Model", format!("{} · {}", agent.model, config.base_url)));
+            out_heading("Swarm", color);
+            out_kv(&rows, color);
+            write_out("\n");
+            out_note("/swarm bench re-measures · /swarm <N|auto> sets how many agents work at once", color);
+        }
+        "bench" | "measure" | "probe" => {
+            let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let step_for_probe = step.clone();
+            let model = agent.model.clone();
+            let input = crate::input::TurnInput::start(false);
+            let session = input.as_ref().map(|input| input.session());
+            let started = std::time::Instant::now();
+            let outcome = {
+                let mut run = Box::pin(swarm::bench(&config, &model, move |k| {
+                    step_for_probe.store(k, std::sync::atomic::Ordering::SeqCst);
+                }));
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
+                let mut frame = 0usize;
+                let interrupted = async {
+                    match &session {
+                        Some(session) => session.wait_interrupt().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(interrupted);
+                loop {
+                    tokio::select! {
+                        line = &mut run => break Some(line),
+                        _ = &mut interrupted => break None,
+                        _ = tick.tick() => {
+                            frame += 1;
+                            let glyph = theme::glyph::SPINNER[(frame / 2) % theme::glyph::SPINNER.len()];
+                            let k = step.load(std::sync::atomic::Ordering::SeqCst);
+                            let detail = if k == 0 {
+                                format!("(warming up · {}s · esc to cancel)", started.elapsed().as_secs())
+                            } else {
+                                format!("(k={k} · {}s · esc to cancel)", started.elapsed().as_secs())
+                            };
+                            let line = format!(
+                                "{} {} {}",
+                                theme::paint_hex(theme::BRAND, glyph, color),
+                                theme::paint_hex(theme::BRAND, "Measuring model throughput…", color),
+                                theme::paint_hex(theme::MUTED, &detail, color)
+                            );
+                            if crate::input::set_bottom_line(Some(line)) {
+                                crate::input::draw_bottom_line();
+                            }
+                        }
+                    }
+                }
+            };
+            crate::input::clear_bottom_line();
+            drop(input);
+            match outcome {
+                None => out_note("Measurement cancelled · limit unchanged", color),
+                Some(line) if line.contains("no answer") => out_err(&line, color),
+                Some(line) => {
+                    out_ok(&line, color);
+                    if let Limit::Fixed(n) = swarm::limit() {
+                        out_note(&format!("The limit is fixed at {n} · /swarm auto uses the measurement"), color);
+                    }
+                }
+            }
+        }
+        other => {
+            let Some(limit) = Limit::parse(other) else {
+                out_err(&format!("Unknown /swarm argument {other} · use a number, auto, or bench"), color);
+                return Ok(());
+            };
+            swarm::set_limit(limit);
+            swarm::prepare(&config, &agent.model);
+            let mut app = load_app_config().unwrap_or_default();
+            app.max_parallel_agents = match limit {
+                Limit::Auto => None,
+                Limit::Fixed(_) => Some(limit.to_value()),
+            };
+            save_app_config(&app)?;
+            let snap = swarm::snapshot();
+            match limit {
+                Limit::Fixed(n) => out_ok(
+                    &format!("Up to {n} agent{} work at once · saved", if n == 1 { "" } else { "s" }),
+                    color,
+                ),
+                Limit::Auto if snap.measured.is_some() || snap.remote => out_ok(
+                    &format!("Parallel agents: auto ({} now) · saved", snap.stats.capacity),
+                    color,
+                ),
+                Limit::Auto => out_ok(
+                    "Parallel agents: auto · measured on the first fan-out (/swarm bench measures now) · saved",
+                    color,
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_slash(
     agent: &mut Agent,
     line: &str,
@@ -588,6 +722,7 @@ pub(crate) async fn handle_slash(
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
+        "swarm" | "parallel" => swarm_command(agent, args, color).await?,
         "theme" | "appearance" | "background" | "bg" => {
             let trimmed = args.trim();
             if trimmed.eq_ignore_ascii_case("list") || (trimmed.is_empty() && !picker_available()) {

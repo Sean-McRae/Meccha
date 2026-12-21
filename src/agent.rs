@@ -9,6 +9,7 @@ use crate::permissions::{permission_target, Decision, PermissionEngine};
 use crate::provider::{Block, ChatRequest, Delta, Message, ProviderClient, ToolDef, Usage};
 use crate::runtime::Runtime;
 use crate::sessions::{transcript_for_summary, SessionMeta, SessionStore};
+use crate::swarm::{self, AgentReport};
 use crate::tools::{
     builtin_tool_defs, execute_tool, AppState, SubagentEntry, SubagentRecord, ToolContext,
     ToolOutcome,
@@ -184,6 +185,8 @@ pub struct Agent {
     pub output_schema: Option<Value>,
     /// Subagent type (e.g. `Explore`) shown on its permission dialogs.
     pub agent_label: Option<String>,
+    /// This agent's handle on the swarm's slot pool (see `swarm`).
+    pub slot: Option<Arc<swarm::AgentSlot>>,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
 }
@@ -353,6 +356,7 @@ impl Agent {
             disallowed_tools,
             output_schema: None,
             agent_label: None,
+            slot: None,
             sent_init: false,
             event_tx: None,
         }
@@ -383,8 +387,19 @@ impl Agent {
         }
         // Agent is not available to read-only built-in subagents because their
         // allow-lists do not include it.
+        // AgentWait goes wherever Agent goes.
         defs.into_iter()
-            .filter(|def| tool_is_available(&self.allowed_tools, &self.disallowed_tools, &def.name))
+            .filter(|def| {
+                let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
+                tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
+            })
+            .map(|mut def| {
+                if def.name == "Agent" {
+                    def.description.push(' ');
+                    def.description.push_str(&swarm_concurrency_note());
+                }
+                def
+            })
             .collect()
     }
 
@@ -491,6 +506,24 @@ impl Agent {
             self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {trimmed}")));
             self.emit_tx(tx, AgentEvent::UserMessage(message));
         }
+        true
+    }
+
+    /// Deliver finished background agents' reports as user-side messages.
+    fn inject_agent_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+        let reports = self.state.background_agents.take_reports(&self.session_id, None);
+        if reports.is_empty() {
+            return false;
+        }
+        let text = reports
+            .iter()
+            .map(AgentReport::to_message_text)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let message = Message::user_text(text);
+        self.messages.push(message.clone());
+        self.persist_message(&message);
+        self.emit_tx(tx, AgentEvent::UserMessage(message));
         true
     }
 
@@ -1038,10 +1071,112 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         outcome
     }
 
+    /// Run one batch of tool calls (see `run_tool_batch`). Before a fan-out
+    /// the swarm makes sure it knows how many agents may run at once, and
+    /// while the batch waits on this agent's own subagents its slot is lent.
+    async fn execute_tool_batch(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        tool_uses: &[(String, String, Value)],
+    ) -> (Vec<Block>, bool) {
+        let in_background = |input: &Value| input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
+        let agent_calls = tool_uses.iter().filter(|(_, name, _)| name == "Agent").count();
+        let spawns_background = tool_uses.iter().any(|(_, name, input)| name == "Agent" && in_background(input));
+        if agent_calls > 1 || spawns_background {
+            self.ensure_swarm_measured(tx).await;
+        }
+        let waits_on_children = tool_uses
+            .iter()
+            .any(|(_, name, input)| (name == "Agent" && !in_background(input)) || name == "AgentWait");
+        match &self.slot {
+            Some(slot) if waits_on_children => slot.lend(self.run_tool_batch(tx, tool_uses)).await,
+            _ => self.run_tool_batch(tx, tool_uses).await,
+        }
+    }
+
+    /// Auto mode: measure the model's parallel throughput the first time a
+    /// swarm needs more than one slot. Shown as one tool-like row.
+    async fn ensure_swarm_measured(&self, tx: &Option<UnboundedSender<AgentEvent>>) {
+        let probe = swarm::ensure_measured(&self.runtime.provider.config, &self.model);
+        let show_row = self.interactive && self.depth == 0;
+        let id = format!("swarm-probe-{}", SPAWN_COUNTER.fetch_add(1, Ordering::SeqCst));
+        let started = std::sync::atomic::AtomicBool::new(false);
+        // Only show a row when a probe actually runs (it is the slow path).
+        let line = {
+            tokio::pin!(probe);
+            tokio::select! {
+                line = &mut probe => line,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {
+                    if show_row {
+                        started.store(true, Ordering::SeqCst);
+                        self.emit_tx(tx, AgentEvent::ToolStart {
+                            id: id.clone(),
+                            name: "Measure throughput".to_string(),
+                            input: json!({}),
+                        });
+                    }
+                    probe.await
+                }
+            }
+        };
+        match line {
+            Some(line) if started.load(Ordering::SeqCst) => self.emit_tx(
+                tx,
+                AgentEvent::ToolResult {
+                    tool_use_id: id,
+                    name: "Measure throughput".to_string(),
+                    output: line,
+                    is_error: false,
+                },
+            ),
+            Some(line) => self.emit_tx(tx, AgentEvent::Notice(line)),
+            None if started.load(Ordering::SeqCst) => self.emit_tx(
+                tx,
+                AgentEvent::ToolResult {
+                    tool_use_id: id,
+                    name: "Measure throughput".to_string(),
+                    output: "Already measured".to_string(),
+                    is_error: false,
+                },
+            ),
+            None => {}
+        }
+    }
+
+    /// When the model gives a final answer while its background agents still
+    /// run: wait (lending the slot) for the next report or a steer. True when
+    /// the turn should continue.
+    async fn await_background_reports(&mut self, _tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+        let background_state = self.state.clone();
+        let parent = self.session_id.clone();
+        if background_state.background_agents.running(&parent).is_empty() {
+            return background_state.background_agents.has_reports(&parent);
+        }
+        let slot = self.slot.clone();
+        let wait = async {
+            let wait = background_state.background_agents.wait_any(&parent);
+            match &slot {
+                Some(slot) => slot.lend(wait).await,
+                None => wait.await,
+            }
+        };
+        let steer_session = if self.depth == 0 { crate::input::active_session() } else { None };
+        match steer_session {
+            Some(session) => {
+                tokio::select! {
+                    _ = wait => {}
+                    _ = session.wait_steer() => {}
+                }
+            }
+            None => wait.await,
+        }
+        true
+    }
+
     /// Run one batch of tool calls. The flag is true when the user stopped
     /// the turn at a permission dialog: nothing in the batch ran, and every
     /// call has a result explaining why, so the history stays valid.
-    async fn execute_tool_batch(
+    async fn run_tool_batch(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         tool_uses: &[(String, String, Value)],
@@ -1118,14 +1253,22 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                     .all(|index| tool_is_read_only_for_parallel(&prepared[*index].name)));
         let mut outcomes: Vec<Option<ToolOutcome>> = (0..prepared.len()).map(|_| None).collect();
         if parallel {
-            let futures = ready_indices.iter().map(|index| {
+            // AgentWait runs after the rest, so it sees agents started in
+            // the same batch.
+            let (waits, first): (Vec<usize>, Vec<usize>) =
+                ready_indices.iter().partition(|index| prepared[**index].name == "AgentWait");
+            let futures = first.iter().map(|index| {
                 let call = &prepared[*index];
                 let ctx = ctx.clone();
                 async move { execute_tool(&ctx, &call.name, &call.input).await }
             });
             let results = join_all(futures).await;
-            for (index, outcome) in ready_indices.iter().zip(results) {
+            for (index, outcome) in first.iter().zip(results) {
                 outcomes[*index] = Some(outcome);
+            }
+            for index in waits {
+                let call = &prepared[index];
+                outcomes[index] = Some(execute_tool(&ctx, &call.name, &call.input).await);
             }
         } else {
             for index in ready_indices {
@@ -1334,6 +1477,20 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
 
+        // Hold a swarm slot for the whole turn (lent while waiting on our own
+        // subagents); background agents never outlive the turn that started them.
+        if self.depth == 0 {
+            swarm::prepare(&self.runtime.provider.config, &self.model);
+        }
+        let _turn_slot = swarm::TurnSlot(self.slot.clone());
+        let _background_guard = BackgroundGuard {
+            state: self.state.clone(),
+            parent: self.session_id.clone(),
+        };
+        if let Some(slot) = &self.slot {
+            slot.acquire(self.depth == 0).await;
+        }
+
         let max_turns = self.max_turns.max(1);
         let mut final_text = String::new();
         let mut subtype = "success".to_string();
@@ -1385,6 +1542,15 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 // New human direction means a repeated tool call is intentional.
                 last_tool_signature = None;
                 repeated_tool_calls = 0;
+            }
+            if self.inject_agent_reports(tx) {
+                last_tool_signature = None;
+                repeated_tool_calls = 0;
+            }
+            // A steer can cut a lend short; take the slot back before the
+            // next model call (a no-op while it is held).
+            if let Some(slot) = &self.slot {
+                slot.acquire(true).await;
             }
             if let Err(err) = self.maybe_compact(tx).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
@@ -1511,6 +1677,11 @@ Do not retry this call or a variant of it; continue without it, and mention in y
 
             if tool_uses.is_empty() {
                 if self.depth == 0 && self.inject_steered_messages(tx) {
+                    continue;
+                }
+                // Not done while background agents still run: wait (lending the
+                // slot) for the next report, deliver it, and keep going.
+                if self.await_background_reports(tx).await {
                     continue;
                 }
                 final_text = response.text();
@@ -1902,6 +2073,7 @@ pub fn create_main_agent(
         allowed_tools,
         disallowed_tools,
     );
+    agent.slot = Some(swarm::AgentSlot::new(swarm::pool().clone(), swarm::Notifier::default()));
     if agent.session.is_some() {
         agent.restore_harness_state();
     }
@@ -2034,12 +2206,239 @@ fn subagent_system_prompt(
 
 async fn run_subagent_from_agent(parent: &Agent, input: &Value) -> Result<String> {
     let ctx = parent.tool_context();
-    run_subagent_inner(&ctx, input).await
+    let run = run_subagent_inner(&ctx, input, None, None);
+    let result = match &parent.slot {
+        Some(slot) => slot.lend(run).await,
+        None => run.await,
+    };
+    result.map(|(text, _)| text)
 }
 
-/// Entry point used by the Agent tool. Runs a fresh, context-isolated subagent.
+/// Entry point used by the Agent tool. Runs a fresh, context-isolated
+/// subagent, or starts one in the background (`run_in_background`).
 pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
-    run_subagent_inner(ctx, input).await
+    if input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return spawn_background_subagent(ctx, input).await;
+    }
+    run_subagent_inner(ctx, input, None, None).await.map(|(text, _)| text)
+}
+
+/// `run_subagent` as a boxed `Send` future. The explicit signature breaks
+/// the recursive type cycle (agent → tool → agent), so the compiler can see
+/// subagents are `Send` and background ones can run on their own task.
+pub fn run_subagent_boxed<'a>(
+    ctx: &'a ToolContext,
+    input: &'a Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+    Box::pin(run_subagent(ctx, input))
+}
+
+fn new_subagent_id(parent_session_id: &str) -> String {
+    let suffix = format!(
+        "{}-{}",
+        SPAWN_COUNTER.fetch_add(1, Ordering::SeqCst),
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    format!("{parent_session_id}-sub-{suffix}")
+}
+
+/// What the Agent tool description says about concurrency right now.
+fn swarm_concurrency_note() -> String {
+    let snap = swarm::snapshot();
+    let n = snap.stats.capacity;
+    match snap.limit {
+        swarm::Limit::Auto if !snap.remote && snap.measured.is_none() => {
+            "Concurrency: the number of agents that work at once is measured automatically the first time you fan out; extra agents queue.".to_string()
+        }
+        _ => format!(
+            "Concurrency: {n} agent{} work{} at once (you included); extra agents queue.",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "s" } else { "" }
+        ),
+    }
+}
+
+/// A background subagent's task: run it, then file its report.
+fn background_task(
+    task_ctx: ToolContext,
+    task_input: Value,
+    task_id: String,
+    task_description: String,
+    started_tx: tokio::sync::oneshot::Sender<()>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let result = run_subagent_inner(&task_ctx, &task_input, Some(task_id.clone()), Some(started_tx)).await;
+        let (status, text) = match result {
+            Ok((text, false)) => ("done", text),
+            Ok((text, true)) => ("error", text),
+            Err(err) => ("error", format!("Subagent failed: {err:#}")),
+        };
+        task_ctx.state.background_agents.complete(AgentReport {
+            id: task_id,
+            parent: task_ctx.session_id.clone(),
+            description: task_description,
+            status: status.to_string(),
+            text,
+        });
+    })
+}
+
+/// Start a subagent as a background task and return its id once it has
+/// started (or its error if it could not start).
+async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
+    if ctx.depth >= 3 {
+        return Err(anyhow!(
+            "maximum subagent nesting depth (3) reached; finish this subtask and return to the parent"
+        ));
+    }
+    let id = match input.get("resume").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
+        Some(resume) => resume.to_string(),
+        None => new_subagent_id(&ctx.session_id),
+    };
+    let description = input
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("background task")
+        .to_string();
+    let background = &ctx.state.background_agents;
+    if background.is_running(&id) {
+        return Err(anyhow!("agent {id} is already running in the background"));
+    }
+    background.register(&id, &ctx.session_id, &description);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let task_ctx = ctx.clone();
+    let task_input = input.clone();
+    let task_id = id.clone();
+    let task_description = description.clone();
+    let handle = tokio::spawn(background_task(task_ctx, task_input, task_id, task_description, started_tx));
+    background.set_abort(&id, handle.abort_handle());
+    if started_rx.await.is_err() {
+        // It failed before starting: report that directly.
+        let _ = handle.await;
+        let ids = [id.clone()];
+        let text = background
+            .take_reports(&ctx.session_id, Some(&ids))
+            .into_iter()
+            .map(|report| report.text)
+            .next()
+            .unwrap_or_else(|| "the background agent did not start".to_string());
+        return Err(anyhow!(text.trim_start_matches("Subagent failed: ").to_string()));
+    }
+    Ok(format!(
+        "Started background agent {id} ({description}). It works on its own; its report will arrive as an <agent-report id=\"{id}\"> message. Keep working, call AgentWait to block until it finishes, or TaskStop to cancel it.\n\n[agent_id: {id}]"
+    ))
+}
+
+/// The AgentWait tool: block until background agents finish, then return
+/// their reports.
+pub async fn agent_wait(ctx: &ToolContext, input: &Value) -> String {
+    let background = &ctx.state.background_agents;
+    let parent = ctx.session_id.clone();
+    let requested: Option<Vec<String>> = match input.get("ids").or_else(|| input.get("id")) {
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .collect(),
+        ),
+        Some(Value::String(one)) if !one.trim().is_empty() => Some(vec![one.trim().to_string()]),
+        _ => None,
+    }
+    .filter(|ids: &Vec<String>| !ids.is_empty());
+    let targets: Vec<String> = match &requested {
+        Some(ids) => ids.clone(),
+        None => background.running(&parent).into_iter().map(|(id, _)| id).collect(),
+    };
+    if targets.is_empty() && !background.has_reports(&parent) {
+        return "No background agents are running and no reports are waiting.".to_string();
+    }
+    let timeout = input
+        .get("timeout_s")
+        .and_then(|v| v.as_u64())
+        .map(|s| std::time::Duration::from_secs(s.clamp(1, 3600)));
+    let wait = background.wait_until(|bg| targets.iter().all(|id| !bg.is_running(id)));
+    let timed_out = match timeout {
+        Some(limit) => tokio::time::timeout(limit, wait).await.is_err(),
+        None => {
+            wait.await;
+            false
+        }
+    };
+    let reports = background.take_reports(&parent, requested.as_deref());
+    let still: Vec<(String, String)> = background
+        .running(&parent)
+        .into_iter()
+        .filter(|(id, _)| targets.contains(id))
+        .collect();
+    let mut out: Vec<String> = reports.iter().map(AgentReport::to_message_text).collect();
+    if let Some(ids) = &requested {
+        let unknown: Vec<&String> = ids
+            .iter()
+            .filter(|id| !reports.iter().any(|r| &r.id == *id) && !still.iter().any(|(s, _)| s == *id))
+            .collect();
+        if !unknown.is_empty() {
+            out.push(format!(
+                "No running background agent or unread report for: {}",
+                unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    if !still.is_empty() {
+        out.push(format!(
+            "{}Still running: {}",
+            if timed_out { "Timed out. " } else { "" },
+            still
+                .iter()
+                .map(|(id, d)| format!("{id} ({d})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if out.is_empty() {
+        "All background agents have finished; their reports were already delivered.".to_string()
+    } else {
+        out.join("\n\n")
+    }
+}
+
+/// Tell the UI a background agent was stopped by TaskStop.
+pub fn announce_stopped_subagent(ctx: &ToolContext, id: &str, description: &str) {
+    let record = ctx
+        .state
+        .subagents
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|record| record.id == id)
+        .cloned();
+    ctx.state.abandon_subagent(id);
+    if let Some(record) = record {
+        emit_optional(
+            &ctx.event_tx,
+            AgentEvent::SubagentEnd {
+                id: id.to_string(),
+                agent_type: record.agent_type,
+                description: description.to_string(),
+                status: "stopped".to_string(),
+                summary: "Stopped by TaskStop.".to_string(),
+                duration_ms: 0,
+                turns: record.turns,
+                tool_calls: record.tool_calls,
+            },
+        );
+    }
+}
+
+/// Stops a turn's background agents when the turn ends or is dropped.
+struct BackgroundGuard {
+    state: Arc<AppState>,
+    parent: String,
+}
+
+impl Drop for BackgroundGuard {
+    fn drop(&mut self) {
+        self.state.background_agents.stop_children(&self.parent);
+    }
 }
 
 fn emit_optional(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
@@ -2069,7 +2468,15 @@ fn trace_preview(text: &str, max: usize) -> String {
     }
 }
 
-async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> {
+/// Run one subagent to completion: (report for the parent, is_error).
+/// `forced_id` names a fresh subagent (background spawns pick it up front);
+/// `started` fires once `SubagentStart` was emitted.
+async fn run_subagent_inner(
+    ctx: &ToolContext,
+    input: &Value,
+    forced_id: Option<String>,
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<(String, bool)> {
     if ctx.depth >= 3 {
         return Err(anyhow!(
             "maximum subagent nesting depth (3) reached; finish this subtask and return to the parent"
@@ -2182,12 +2589,7 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
         let dir = resume_dir.expect("resume dir exists");
         (id, dir, saved_messages.unwrap_or_default())
     } else {
-        let suffix = format!(
-            "{}-{}",
-            SPAWN_COUNTER.fetch_add(1, Ordering::SeqCst),
-            &uuid::Uuid::new_v4().simple().to_string()[..6]
-        );
-        let id = format!("{}-sub-{suffix}", ctx.session_id);
+        let id = forced_id.unwrap_or_else(|| new_subagent_id(&ctx.session_id));
         let dir = ctx.session_dir.join("subagents").join(&id);
         (id, dir, Vec::new())
     };
@@ -2270,6 +2672,9 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
             parent_id: ctx.session_id.clone(),
         },
     );
+    if let Some(started) = started {
+        let _ = started.send(());
+    }
 
     let mut child = Agent::build(
         ctx.runtime.clone(),
@@ -2292,6 +2697,10 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     );
     child.output_schema = output_schema;
     child.agent_label = Some(agent_type.clone());
+    child.slot = Some(swarm::AgentSlot::new(
+        swarm::pool().clone(),
+        swarm::Notifier::new(Some(child_session_id.clone()), ctx.event_tx.clone()),
+    ));
     let (child_tx, mut child_rx) = unbounded_channel::<AgentEvent>();
     let state_forward = ctx.state.clone();
     let parent_tx_forward = ctx.event_tx.clone();
@@ -2300,8 +2709,22 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     let forward = tokio::spawn(async move {
         let mut last_was_text = false;
         let mut last_was_thinking = false;
+        let mut tokens = StreamedTokens::default();
         while let Some(event) = child_rx.recv().await {
+            if let AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) = &event {
+                if tokens.add(text) {
+                    emit_optional(
+                        &parent_tx_forward,
+                        AgentEvent::SubagentTokens { id: child_id_forward.clone(), tokens: tokens.total },
+                    );
+                }
+            }
             match event {
+                // Scheduling and token counts of nested subagents go up to
+                // the agent panel unchanged (they carry their own ids).
+                event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. }) => {
+                    emit_optional(&parent_tx_forward, event);
+                }
                 AgentEvent::ThinkingDelta(text) => {
                     if !last_was_thinking {
                         state_forward.break_subagent_thinking(&child_id_forward);
@@ -2326,6 +2749,12 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
                     last_was_text = true;
                 }
                 AgentEvent::AssistantMessage(message) => {
+                    if tokens.flush() {
+                        emit_optional(
+                            &parent_tx_forward,
+                            AgentEvent::SubagentTokens { id: child_id_forward.clone(), tokens: tokens.total },
+                        );
+                    }
                     last_was_thinking = false;
                     let text = message.text();
                     if !text.trim().is_empty() && !last_was_text {
@@ -2478,18 +2907,63 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     }
     let resume_hint = format!("\n\n[agent_id: {}]", child_session_id);
     if turn.is_error {
-        return Ok(format!(
-            "Subagent '{}' ended with {}: {}{}",
-            agent_type, turn.subtype, turn.result, resume_hint
+        return Ok((
+            format!(
+                "Subagent '{}' ended with {}: {}{}",
+                agent_type, turn.subtype, turn.result, resume_hint
+            ),
+            true,
         ));
     }
     if turn.result.trim().is_empty() {
-        Ok(format!(
-            "Subagent '{}' finished without a text report.{}",
-            agent_type, resume_hint
+        Ok((
+            format!(
+                "Subagent '{}' finished without a text report.{}",
+                agent_type, resume_hint
+            ),
+            false,
         ))
     } else {
-        Ok(format!("{}{}", turn.result, resume_hint))
+        Ok((format!("{}{}", turn.result, resume_hint), false))
+    }
+}
+
+/// Estimated tokens a subagent streamed, reported at most every 250 ms.
+/// Local servers send about one token per delta; chunkier streams are
+/// estimated at four characters per token.
+#[derive(Default)]
+struct StreamedTokens {
+    total: u64,
+    reported: u64,
+    last_report: Option<Instant>,
+}
+
+impl StreamedTokens {
+    /// Count a delta; true when it is time to report.
+    fn add(&mut self, text: &str) -> bool {
+        self.total += ((text.chars().count() as u64) / 4).max(1);
+        let due = self
+            .last_report
+            .map(|at| at.elapsed() >= std::time::Duration::from_millis(250))
+            .unwrap_or(true);
+        if due {
+            self.mark();
+        }
+        due
+    }
+
+    /// True when there is an unreported count (end of a response).
+    fn flush(&mut self) -> bool {
+        let pending = self.total != self.reported;
+        if pending {
+            self.mark();
+        }
+        pending
+    }
+
+    fn mark(&mut self) {
+        self.reported = self.total;
+        self.last_report = Some(Instant::now());
     }
 }
 

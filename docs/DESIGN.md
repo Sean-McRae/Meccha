@@ -380,6 +380,19 @@ content width, with a two-column gutter for the `❯` selection pointer.
   every exit path, including Ctrl+C and panics, and pending input is
   discarded so nothing leaks into the composer.
 
+## Swarm scheduling
+
+Agents share N model slots (`src/swarm.rs`); the queue is FIFO and agents
+returning from lending their slot go first. The UI only reflects it: each
+subagent reports `SubagentState` (`Queued { position }`, `Running`,
+`Waiting`) and cumulative `SubagentTokens`, which the agent panel renders;
+nothing else prints. The throughput probe is the one visible moment: a
+`Measure throughput` tool row while it runs and a single result line
+(`Parallel agents: 3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)`). `/swarm`
+follows the command-output grammar: `Swarm` heading, `Slots` / `Limit` /
+`Throughput` / `Model` rows, one muted hint; `/swarm bench` uses the
+`✻ Measuring model throughput… (k=3 · 12s · esc to cancel)` bottom row.
+
 ## Command-line output
 
 Subcommands (`doctor`, `config`, `sessions`, `mcp`, `agents`, `skills`,

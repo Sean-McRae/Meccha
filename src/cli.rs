@@ -152,6 +152,10 @@ pub struct Cli {
     pub no_persist: bool,
 
     // ── Limits ───────────────────────────────────────────────────────────
+    /// Agents that may work at once: auto (measure the model) or a number [default: auto]
+    #[arg(long = "max-parallel-agents", value_name = "N|auto", help_heading = H_LIMITS, hide_short_help = true)]
+    pub max_parallel_agents: Option<String>,
+
     /// Stop a prompt after N model calls [default: no limit]
     #[arg(long = "max-turns", value_name = "N", help_heading = H_LIMITS, hide_short_help = true)]
     pub max_turns: Option<usize>,

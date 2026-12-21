@@ -17,6 +17,7 @@ pub mod schema;
 pub mod select;
 pub mod sessions;
 pub mod setup;
+pub mod swarm;
 pub mod theme;
 pub mod tools;
 pub mod ui;

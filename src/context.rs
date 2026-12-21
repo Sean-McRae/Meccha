@@ -1169,7 +1169,7 @@ Use the Agent tool to keep your main context clean and to swarm on independent w
 - test-runner: run and diagnose tests without editing.
 - general-purpose: isolated implementation or research.
 Give each subagent a self-contained prompt with goal, constraints, and what to return. Do not delegate trivial single-file lookups.
-Use subagents when exploration would flood your context, when independent work can run in parallel, and for review after substantial edits. Resume a subagent only when its saved state is worth keeping; otherwise start a fresh subagent with the context it needs.
+Use subagents when exploration would flood your context, when independent work can run in parallel, and for review after substantial edits. You may spawn as many subagents as are useful: only a limited number of agents work at once (the Agent tool states how many) and the rest queue automatically and start as others finish. Waiting on your own subagents lends them your working slot, so when something must be done first, delegate it and wait. For long tasks, start agents with run_in_background=true and keep working; their reports arrive as <agent-report> messages, AgentWait blocks for them, and your turn continues until every background agent has reported. Resume a subagent only when its saved state is worth keeping; otherwise start a fresh subagent with the context it needs.
 For work that spans sessions, keep concise notes and decisions in files (for example docs/ or .meccha/memory/) with evidence, open questions, and next steps."#;
 
     let mut out = String::new();
