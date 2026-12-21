@@ -79,6 +79,8 @@ happens, then collapses to one line in scrollback (omitted when it took under
 transcript viewer (and printed inline with `--verbose`).
 
 Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
+(under an interrupted subagent block it joins that block's own row:
+`⎿  Interrupted (2 tool uses · 26s) · What should Meccha do instead?`)
 ("Interrupted" in `ERROR`, the rest muted), hanging under an unfinished tool
 call, or as its own block (after a blank line) after anything else. Edit and
 Write headers say `Update(path)`, or `Create(path)` when the file did not
@@ -276,7 +278,11 @@ header instead: `✻ Meccha vX · model · cwd`.
   ? for shortcuts                    ⏵⏵ accept edits on (shift+tab to cycle)
 ```
 
-- `─` rules above and below at content width (`SUBTLE`), no side borders, so
+- `─` rules above and below (`SUBTLE`), one column short of the terminal
+  width (at most 120), the same idle and mid-turn so the frame never changes
+  size when a turn starts or ends. No row ever fills the last column: the
+  terminal would join it with the next row when it reflows after a resize.
+  No side borders, so
   the frame renders reliably inside rustyline. Both rules and the footer are
   visible while typing. The chevron is `BRAND`; rules and chevron tint
   `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for `#`.
