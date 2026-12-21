@@ -2314,6 +2314,61 @@ struct ToolCall {
     header_width: usize,
 }
 
+/// A run of adjacent Read/search results merged into one block.
+struct ReadGroup {
+    /// `(is_read, label)` per call, in order.
+    items: Vec<(bool, String)>,
+    /// Rows the printed block occupies, including its leading blank row.
+    rows: usize,
+    /// `input::scrollback_seq()` right after the block was printed.
+    seq: u64,
+    /// Terminal width when it was printed (rows are counted at this width).
+    width: usize,
+}
+
+/// `● Read 3 files, searched 2 patterns` / `⎿  a.py, b.py, … (ctrl+o to expand)`.
+fn group_block(items: &[(bool, String)], width: usize, color: bool) -> Vec<String> {
+    let reads = items.iter().filter(|(r, _)| *r).count();
+    let searches = items.len() - reads;
+    let mut parts = Vec::new();
+    if reads > 0 {
+        parts.push(format!("{} {}", theme::paint_bold(theme::TEXT, "Read", color), plural(reads, "file", "files")));
+    }
+    if searches > 0 {
+        let verb = if reads > 0 { "searched" } else { "Searched" };
+        parts.push(format!(
+            "{} {}",
+            theme::paint_bold(theme::TEXT, verb, color),
+            plural(searches, "pattern", "patterns")
+        ));
+    }
+    let header = format!("{} {}", theme::paint_hex(theme::SUCCESS, theme::glyph::BULLET, color), parts.join(", "));
+    // Names in call order, as many as fit, then the expand hint.
+    let room = width.saturating_sub(5 + 2 + theme::str_width(COLLAPSE_HINT) + 3);
+    let mut shown = String::new();
+    let mut all = true;
+    for (_, label) in items {
+        let next = if shown.is_empty() { label.clone() } else { format!("{shown}, {label}") };
+        if theme::str_width(&next) > room {
+            all = false;
+            break;
+        }
+        shown = next;
+    }
+    if shown.is_empty() {
+        shown = clip(&items[0].1, room.max(8));
+        all = items.len() == 1;
+    }
+    let detail = if all {
+        format!("{shown} {COLLAPSE_HINT}")
+    } else {
+        format!("{shown}, {} {COLLAPSE_HINT}", theme::glyph::ELLIPSIS)
+    };
+    let mut block = vec![header];
+    block.extend(under(vec![theme::paint_hex(theme::MUTED, &detail, color)], color));
+    block
+}
+
 struct SubagentView {
     id: String,
     agent_type: String,
@@ -2346,6 +2401,8 @@ struct InteractiveUi {
     subagents: Vec<SubagentView>,
     finished_agent_tools: HashSet<String>,
     prompt_active: bool,
+    /// The last printed block, when it is a run of Read/search results.
+    read_group: Option<ReadGroup>,
     queued_steers: usize,
     composing: bool,
 }
@@ -2368,6 +2425,7 @@ impl InteractiveUi {
             subagents: Vec::new(),
             finished_agent_tools: HashSet::new(),
             prompt_active: false,
+            read_group: None,
             queued_steers: 0,
             composing: false,
         }
@@ -2426,9 +2484,9 @@ impl InteractiveUi {
 
     fn retract_header(&mut self, index: usize) {
         let rows = 1 + self.tools[index].header_width.div_ceil(theme::terminal_width().max(1)).max(1);
-        crate::input::retract_rows(rows);
-        let tool = &mut self.tools[index];
-        tool.header_printed = false;
+        if crate::input::retract_rows(rows) {
+            self.tools[index].header_printed = false;
+        }
     }
 
     /// True when the tool's header is the last line in scrollback.
@@ -2677,11 +2735,64 @@ impl InteractiveUi {
             // Something was printed under the header (only a dialog's own
             // line can do that); never print the header twice.
             self.print_rows(&rows);
+        } else if let Some(item) = self.groupable(&tool, is_error) {
+            self.print_grouped(item, header, rows);
         } else {
             let mut block = vec![header];
             block.extend(rows);
             self.print_block(&block);
         }
+    }
+
+    /// A successful Read or search that can join a run of adjacent ones:
+    /// `(is_read, label)`.
+    fn groupable(&self, tool: &ToolCall, is_error: bool) -> Option<(bool, String)> {
+        if is_error || self.opts.verbose {
+            return None;
+        }
+        let cwd = self.cwd();
+        match tool.name.as_str() {
+            "Read" => Some((true, theme::display_path(input_str(&tool.input, "file_path"), &cwd))),
+            "Grep" | "Glob" => Some((false, search_target(&tool.input, &cwd))),
+            _ => None,
+        }
+    }
+
+    /// Print a Read/search result, merging it with the block printed just
+    /// before it when that was a Read/search too and nothing came between:
+    /// `● Read 11 files` / `⎿  calc.py, util.py, … (ctrl+o to expand)`.
+    fn print_grouped(&mut self, item: (bool, String), header: String, rows: Vec<String>) {
+        let width = theme::terminal_width();
+        let adjacent = self
+            .read_group
+            .as_ref()
+            .map(|g| g.seq == crate::input::scrollback_seq() && g.width == width)
+            .unwrap_or(false);
+        if !adjacent {
+            let mut block = vec![header];
+            block.extend(rows);
+            self.print_block(&block);
+            self.read_group = Some(ReadGroup {
+                items: vec![item],
+                rows: block.len() + 1,
+                seq: crate::input::scrollback_seq(),
+                width,
+            });
+            return;
+        }
+        let Some(mut group) = self.read_group.take() else { return };
+        if !crate::input::retract_rows(group.rows) {
+            let mut block = vec![header];
+            block.extend(rows);
+            self.print_block(&block);
+            return;
+        }
+        group.items.push(item);
+        let block = group_block(&group.items, self.width(), self.color);
+        self.print_block(&block);
+        group.rows = block.len() + 1;
+        group.seq = crate::input::scrollback_seq();
+        self.read_group = Some(group);
     }
 
     // ── Subagents ──

@@ -807,9 +807,9 @@ pub fn note_scrollback_write() {
 /// Erase the last `rows` rows of scrollback (directly above the live region)
 /// and redraw the region in their place. Used to take back a tool header
 /// that was shown above a dialog once the dialog left nothing under it.
-pub fn retract_rows(rows: usize) {
+pub fn retract_rows(rows: usize) -> bool {
     if rows == 0 || !can_draw() {
-        return;
+        return false;
     }
     let mut out = std::io::stdout().lock();
     let mut live = LIVE.lock().unwrap();
@@ -830,6 +830,7 @@ pub fn retract_rows(rows: usize) {
     buf.push_str(SYNC_END);
     let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
+    true
 }
 
 /// Write output that was queued while a dialog was open, then redraw the live
