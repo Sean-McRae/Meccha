@@ -525,13 +525,18 @@ fn replay_agent_block(call: &crate::viewer::lines::ToolCall, records: &[Subagent
     crate::render::subagent_block(&description, &agent_type, &status, &report, duration, uses, width, color)
 }
 
-/// `· Conversation compacted` and the first lines of the summary that
+/// `Conversation compacted` and the first lines of the summary that
 /// replaced the earlier messages.
 fn replay_summary_block(text: &str, width: usize, color: bool) -> Vec<String> {
     use crate::viewer::lines::{markdown, split_meta, strip_preamble};
     const PREVIEW: usize = 4;
     let (_, body) = split_meta(text);
-    let body = strip_preamble("conversation_summary", &body);
+    // Headings say less than the points under them.
+    let body: String = strip_preamble("conversation_summary", &body)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     let lines: Vec<String> = markdown(&body, width.saturating_sub(5), false)
         .into_iter()
         .filter(|l| !l.trim().is_empty())
@@ -545,8 +550,7 @@ fn replay_summary_block(text: &str, width: usize, color: bool) -> Vec<String> {
         ));
     }
     let mut out = vec![format!(
-        "{} {}",
-        theme::paint_hex(theme::SUBTLE, theme::glyph::DOT, color),
+        "  {}",
         theme::paint_hex(theme::MUTED, "Conversation compacted · summary of the earlier messages", color)
     )];
     for (i, row) in rows.into_iter().enumerate() {

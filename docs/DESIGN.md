@@ -312,7 +312,7 @@ folder for best results`, a folder without code `No code in this folder yet
 · /help for commands`. A resumed session (`-c`, `-r`, `/resume`) replays its last six
 prompts through the same block renderers as a live turn (headers, result
 summaries, merged reads, `Denied · "note"`, subagent `Done` blocks; a
-compacted session shows `· Conversation compacted` and the summary's first
+compacted session shows `Conversation compacted` and the summary's first
 lines), then
 `Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
 header instead: `✻ Meccha vX · model · cwd · branch`. When it does not fit,
