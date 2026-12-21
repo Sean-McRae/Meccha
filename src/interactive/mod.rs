@@ -378,8 +378,33 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     }
                     continue;
                 }
+                // Drop requests left over from an earlier turn.
+                let _ = crate::input::take_queued_commands();
+                let _ = crate::input::take_transcript_request();
                 run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
                 turn += 1;
+                // `/commands` typed while the turn ran execute now, in order.
+                let mut quit = false;
+                for queued in crate::input::take_queued_commands() {
+                    write_out(&user_echo(&queued, theme::glyph::USER, theme::MUTED, color));
+                    match handle_slash(&mut agent, &queued, color, verbose).await {
+                        Ok(true) => {
+                            quit = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
+                    }
+                }
+                if quit {
+                    break;
+                }
+                // Ctrl+O pressed mid-turn opens the transcript once it ends.
+                if crate::input::take_transcript_request() {
+                    if let Err(err) = handle_slash(&mut agent, "/transcript", color, verbose).await {
+                        write_out(&theme::status_err(&format!("{err:#}"), color));
+                    }
+                }
             }
             Err(ReadlineError::Interrupted) => {
                 let (action, saved_input, shown, hint) = {

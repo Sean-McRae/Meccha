@@ -84,6 +84,19 @@ pub struct SelectSpec<'a> {
     /// narrow widths hints are dropped from the front.
     pub hints: Vec<(&'static str, &'static str)>,
     pub color: bool,
+    /// When true, typing any letter jumps to the first editable row and starts
+    /// its text (natural for questions). When false, only hotkeys reach an
+    /// editable row, so stray typing can never answer the dialog (approvals).
+    pub type_to_edit: bool,
+}
+
+/// How long after opening a dialog ignores answer keys (see `is_type_ahead`).
+const TYPE_AHEAD_GUARD: Duration = Duration::from_millis(350);
+
+/// Keys that could answer a dialog by accident when typed ahead. Navigation,
+/// Esc, and Ctrl+C always work.
+fn is_type_ahead(key: &Key) -> bool {
+    matches!(key, Key::Char(_) | Key::Paste(_) | Key::Enter)
 }
 
 impl<'a> SelectSpec<'a> {
@@ -100,6 +113,7 @@ impl<'a> SelectSpec<'a> {
             hotkeys: Vec::new(),
             hints: Vec::new(),
             color,
+            type_to_edit: true,
         }
     }
 }
@@ -175,6 +189,9 @@ impl Dialog {
 
     pub fn select(&mut self, spec: &SelectSpec) -> SelectOutcome {
         let mut state = State::new(spec);
+        // Keys that arrive right as the dialog appears were typed for
+        // something else (steering, the composer): never let them answer.
+        let opened = std::time::Instant::now();
         loop {
             let (width, height) = screen_size();
             let frame = render(spec, &state, width, height);
@@ -189,6 +206,9 @@ impl Dialog {
                     return SelectOutcome::Cancelled;
                 }
             };
+            if opened.elapsed() < TYPE_AHEAD_GUARD && is_type_ahead(&key) {
+                continue;
+            }
             if let Some(outcome) = state.handle(spec, key) {
                 self.painter.erase();
                 if outcome == SelectOutcome::Interrupted {
@@ -458,7 +478,8 @@ impl State {
                 }
                 // Typing jumps to the editable row (the hotkey's, or the
                 // first) and the key becomes the first character of the text.
-                let target = hotkey.or_else(|| spec.choices.iter().position(|c| c.input.is_some()));
+                let fallback = || spec.choices.iter().position(|c| c.input.is_some()).filter(|_| spec.type_to_edit);
+                let target = hotkey.or_else(fallback);
                 if let Some(index) = target.filter(|_| !ch.is_control() && !ch.is_ascii_digit() && ch != ' ') {
                     self.focus = index;
                     let _ = self.editors[index].apply(&Key::Char(ch));
@@ -468,7 +489,7 @@ impl State {
                 }
             }
             Key::Paste(text) => {
-                if let Some(index) = spec.choices.iter().position(|c| c.input.is_some()) {
+                if let Some(index) = spec.choices.iter().position(|c| c.input.is_some()).filter(|_| spec.type_to_edit) {
                     self.focus = index;
                     let _ = self.editors[index].apply(&Key::Paste(text));
                     if spec.multi {
@@ -881,6 +902,22 @@ mod tests {
         st.handle(&s, Key::Backspace);
         st.handle(&s, Key::Char('2'));
         assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 2, text: "hi2".into() }));
+    }
+
+    #[test]
+    fn stray_typing_cannot_reach_the_note_when_type_to_edit_is_off() {
+        let mut s = spec(&["Yes", "Always"]);
+        s.choices.push(Choice::new("No").editable("note"));
+        s.hotkeys = vec![('y', 0), ('n', 2)];
+        s.type_to_edit = false;
+        let mut st = State::new(&s);
+        for ch in "/status".chars() {
+            assert_eq!(st.handle(&s, Key::Char(ch)), None);
+        }
+        assert_eq!(st.focus, 0, "focus must stay on Yes");
+        // `n` still jumps to the note and types itself.
+        st.handle(&s, Key::Char('n'));
+        assert_eq!(st.focus, 2);
     }
 
     #[test]
