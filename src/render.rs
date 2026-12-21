@@ -44,14 +44,6 @@ fn stderr_write(text: &str) {
     let _ = err.flush();
 }
 
-fn paint(code: &str, text: &str, color: bool) -> String {
-    if color {
-        format!("\x1b[{code}m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
-}
-
 fn is_table_row(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
@@ -97,46 +89,165 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-fn tool_result_preview(output: &str, is_error: bool, color: bool) -> String {
-    let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    let max_lines = 8usize;
-    let mut out = String::new();
-    for (i, line) in lines.iter().take(max_lines).enumerate() {
-        let text = format!("  ⎿ {}\n", one_line(line, 160));
-        out.push_str(&paint(if is_error { "31" } else { "2" }, &text, color));
-        let _ = i;
-    }
-    if lines.len() > max_lines {
-        out.push_str(&paint(
-            "2",
-            &format!("  ⎿ … +{} more lines\n", lines.len() - max_lines).to_string(),
-            color,
-        ));
-    }
-    out
+/// Headless stdout: raw bytes, no canvas painting or live-region handling,
+/// so pipes receive exactly the answer (or the JSON).
+fn plain_stdout_write(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
 }
 
 fn emit_stream_json(value: &serde_json::Value) {
     if let Ok(line) = serde_json::to_string(value) {
-        stdout_write(&format!("{line}\n"));
+        plain_stdout_write(&format!("{line}\n"));
     }
+}
+
+/// Whether diagnostics written to stderr may use color.
+pub fn stderr_color_enabled(no_color: bool) -> bool {
+    use std::io::IsTerminal;
+    !no_color && std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// Rewrite raw provider/transport error text into something a person can act
+/// on: the root cause first, the URL second, JSON bodies reduced to their
+/// message. Display only — machine-readable outputs keep the raw text.
+pub fn friendly_error(message: &str) -> String {
+    let mut text = message.trim().to_string();
+    for prefix in ["Provider error: ", "network error: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.to_string();
+        }
+    }
+    // "error sending request for url (URL): ROOT"
+    if let Some(rest) = text.strip_prefix("error sending request for url (") {
+        if let Some(close) = rest.find(')') {
+            let url = &rest[..close];
+            let root = rest[close + 1..].trim_start_matches(':').trim();
+            let root = strip_os_error(root);
+            return if root.is_empty() {
+                format!("Could not reach {url}")
+            } else {
+                format!("Could not reach {url}: {}", lower_first(&root))
+            };
+        }
+    }
+    // "HTTP 401: {json}" → "HTTP 401: message"
+    if let Some(rest) = text.strip_prefix("HTTP ") {
+        if let Some((code, body)) = rest.split_once(": ") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+                let msg = value
+                    .pointer("/error/message")
+                    .or_else(|| value.get("message"))
+                    .or_else(|| value.get("error"))
+                    .and_then(|v| v.as_str());
+                if let Some(msg) = msg {
+                    return format!("HTTP {code}: {msg}");
+                }
+            }
+            return format!("HTTP {code}: {}", one_line(body, 200));
+        }
+    }
+    text
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn strip_os_error(text: &str) -> String {
+    match text.find(" (os error") {
+        Some(i) => text[..i].to_string(),
+        None => text.to_string(),
+    }
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if !text.starts_with("HTTP") => c.to_lowercase().collect::<String>() + chars.as_str(),
+        Some(c) => c.to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// A next step for a known class of failure, or `None`.
+pub fn error_hint(message: &str) -> Option<&'static str> {
+    let m = message.to_ascii_lowercase();
+    if m.contains("error sending request")
+        || m.contains("could not reach")
+        || m.contains("connection refused")
+        || m.contains("dns error")
+        || m.contains("timed out")
+    {
+        return Some("Is the provider running? Check it with `meccha doctor`");
+    }
+    if m.contains("http 401")
+        || m.contains("http 403")
+        || m.contains("authentication")
+        || m.contains("api key")
+        || m.contains("api-key")
+    {
+        return Some("Set a key with `meccha config set-provider --api-key-env <VAR>`");
+    }
+    if m.contains("http 404") && m.contains("model") {
+        return Some("Check the model id with `meccha doctor`");
+    }
+    if m.contains("parsing config") {
+        return Some("Fix the file or move it aside (`meccha config path` prints its location)");
+    }
+    if m.contains("no previous session") || (m.contains("session") && m.contains("not found")) {
+        return Some("See saved sessions with `meccha sessions list`");
+    }
+    None
+}
+
+/// `✗ message` + muted detail lines + muted hint, for stderr.
+pub fn error_block(message: &str, details: &[String], color: bool) -> String {
+    let shown = capitalize(&friendly_error(message));
+    let mut out = format!(
+        "  {} {}\n",
+        theme::paint_hex(theme::ERROR, theme::glyph::CROSS, color),
+        shown
+    );
+    for detail in details {
+        let detail = friendly_error(detail);
+        if detail.trim().is_empty() || shown.contains(detail.trim()) {
+            continue;
+        }
+        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, detail.trim(), color)));
+    }
+    let all = std::iter::once(message.to_string())
+        .chain(details.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(hint) = error_hint(&all).or_else(|| error_hint(&shown)) {
+        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, hint, color)));
+    }
+    out
 }
 
 /// Consume agent events and write them in the requested format. This task is
 /// always spawned before `run_turn` and awaited after it, so streaming output is
 /// flushed in order.
+///
+/// Headless text mode writes only the final answer to stdout. With
+/// `--verbose`, tool and subagent activity goes to stderr (colored when stderr
+/// is a terminal), so pipes stay clean.
 pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
     if opts.format == OutputFormat::Text && opts.interactive {
         render_interactive_events(rx, opts).await;
         return;
     }
     let mut session_id = String::new();
-    let mut text_started = false;
-    let mut thinking_started = false;
-    let mut thinking_printed = false;
+    let mut cwd_path = std::path::PathBuf::new();
+    let color = opts.color;
+    let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
+    let verbose_text = opts.format == OutputFormat::Text && opts.verbose;
 
     while let Some(event) = rx.recv().await {
         match event {
@@ -149,6 +260,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 permission_mode,
             } => {
                 session_id = id.clone();
+                cwd_path = std::path::PathBuf::from(&cwd);
                 match opts.format {
                     OutputFormat::StreamJson => {
                         emit_stream_json(&serde_json::json!({
@@ -165,70 +277,44 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                             "meccha_version": crate::config::VERSION,
                         }));
                     }
-                    OutputFormat::Text if opts.interactive => {
-                        if opts.verbose {
-                            stdout_write(&paint(
-                                "2",
-                                &format!("· session {id} · model {model} · permissions {permission_mode}\n"),
-                                opts.color,
-                            ));
-                        }
+                    OutputFormat::Text if opts.verbose => {
+                        let short: String = id.chars().take(8).collect();
+                        stderr_write(&format!(
+                            "{}\n",
+                            muted(&format!("{model} · {permission_mode} · session {short}"))
+                        ));
                     }
                     _ => {}
                 }
             }
             AgentEvent::TextDelta(text) => {
-                match opts.format {
-                    OutputFormat::StreamJson => {
-                        if opts.include_partial {
-                            emit_stream_json(&serde_json::json!({
-                                "type": "stream_event",
-                                "session_id": session_id,
-                                "event": {
-                                    "type": "content_block_delta",
-                                    "index": 0,
-                                    "delta": {"type": "text_delta", "text": text}
-                                }
-                            }));
+                if opts.format == OutputFormat::StreamJson && opts.include_partial {
+                    emit_stream_json(&serde_json::json!({
+                        "type": "stream_event",
+                        "session_id": session_id,
+                        "event": {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": text}
                         }
-                    }
-                    OutputFormat::Text if opts.interactive => {
-                        stdout_write(&text);
-                        text_started = true;
-                    }
-                    _ => {}
+                    }));
                 }
             }
-            AgentEvent::ThinkingDelta(text) => match opts.format {
-                OutputFormat::StreamJson => {
-                    if opts.include_partial {
-                        emit_stream_json(&serde_json::json!({
-                            "type": "stream_event",
-                            "session_id": session_id,
-                            "event": {
-                                "type": "content_block_delta",
-                                "index": 0,
-                                "delta": {"type": "thinking_delta", "thinking": text}
-                            }
-                        }));
-                    }
-                }
-                OutputFormat::Text if opts.interactive && opts.verbose => {
-                    if !thinking_started {
-                        if text_started {
-                            stdout_write("\n");
-                            text_started = false;
+            AgentEvent::ThinkingDelta(text) => {
+                if opts.format == OutputFormat::StreamJson && opts.include_partial {
+                    emit_stream_json(&serde_json::json!({
+                        "type": "stream_event",
+                        "session_id": session_id,
+                        "event": {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": text}
                         }
-                        stdout_write(&paint("2;3", "✻ thinking: ", opts.color));
-                        thinking_started = true;
-                    }
-                    stdout_write(&paint("2;3", &text, opts.color));
-                    thinking_printed = true;
+                    }));
                 }
-                _ => {}
-            },
-            AgentEvent::AssistantMessage(message) => match opts.format {
-                OutputFormat::StreamJson => {
+            }
+            AgentEvent::AssistantMessage(message) => {
+                if opts.format == OutputFormat::StreamJson {
                     emit_stream_json(&serde_json::json!({
                         "type": "assistant",
                         "message": {
@@ -239,24 +325,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         "parent_tool_use_id": null,
                     }));
                 }
-                OutputFormat::Text if opts.interactive => {
-                    if thinking_started && thinking_printed {
-                        stdout_write("\n");
-                        thinking_started = false;
-                        thinking_printed = false;
-                    }
-                    if text_started {
-                        stdout_write("\n");
-                        text_started = false;
-                    } else {
-                        let text = message.text();
-                        if !text.trim().is_empty() {
-                            stdout_write(&format!("{}\n", text.trim_end()));
-                        }
-                    }
-                }
-                _ => {}
-            },
+            }
             AgentEvent::UserMessage(message) => {
                 if opts.format == OutputFormat::StreamJson {
                     // Only echo real user prompts and tool result batches; the
@@ -272,110 +341,123 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                     }));
                 }
             }
-            AgentEvent::ToolStart { id: _id, name, input } => match opts.format {
-                OutputFormat::Text if opts.interactive => {
-                    if thinking_started && thinking_printed {
-                        stdout_write("\n");
-                        thinking_started = false;
-                        thinking_printed = false;
-                    }
-                    if text_started {
-                        stdout_write("\n");
-                        text_started = false;
-                    }
-                    let target = permission_target(&name, &input);
-                    let title = if target.is_empty() {
-                        format!("● {name}")
-                    } else {
-                        format!("● {name}({})", one_line(&target, 120))
+            AgentEvent::ToolStart { id: _id, name, input } => {
+                if verbose_text {
+                    // Paths are shown relative to the working directory, from
+                    // the raw input (permission_target pre-truncates them).
+                    let path = input
+                        .get("file_path")
+                        .or_else(|| input.get("notebook_path"))
+                        .and_then(|v| v.as_str());
+                    let target = match path {
+                        Some(path) => theme::display_path(path, &cwd_path),
+                        None => permission_target(&name, &input),
                     };
-                    stdout_write(&format!("{}\n", paint("1;36", &title, opts.color)));
+                    let title = if target.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}({})", one_line(&target, 120))
+                    };
+                    stderr_write(&format!(
+                        "{} {}\n",
+                        theme::paint_hex(theme::MUTED, theme::glyph::BULLET, color),
+                        theme::paint_bold(theme::TEXT, &title, color)
+                    ));
                 }
-                OutputFormat::Text if opts.verbose => {
-                    let target = permission_target(&name, &input);
-                    stderr_write(&format!("● {name}({})\n", one_line(&target, 120)));
-                }
-                _ => {}
-            },
+            }
             AgentEvent::ToolResult {
                 tool_use_id: _,
                 name: _,
                 output,
                 is_error,
-            } => match opts.format {
-                OutputFormat::Text if opts.interactive => {
-                    stdout_write(&tool_result_preview(&output, is_error, opts.color));
+            } => {
+                if verbose_text {
+                    // Skip shell section labels so the preview shows content.
+                    let lines: Vec<&str> = output
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !matches!(*l, "stdout:" | "stderr:" | "Exit code: 0"))
+                        .collect();
+                    let first = lines.first().copied().unwrap_or("");
+                    let extra = lines.len().saturating_sub(1);
+                    let mut preview = one_line(first.trim(), 160);
+                    if preview.is_empty() {
+                        preview = "(no output)".to_string();
+                    }
+                    if extra > 0 {
+                        preview.push_str(&format!(" … +{extra} lines"));
+                    }
+                    let body = if is_error {
+                        theme::paint_hex(theme::ERROR, &preview, color)
+                    } else {
+                        muted(&preview)
+                    };
+                    stderr_write(&format!("  {}  {body}\n", muted(theme::glyph::RESULT)));
                 }
-                OutputFormat::Text if opts.verbose => {
-                    let preview = one_line(&output, 240);
-                    stderr_write(&format!("  ⎿ {preview}\n"));
-                }
-                _ => {}
-            },
+            }
             AgentEvent::SubagentStart {
-                id,
+                id: _,
                 agent_type,
                 description,
                 model,
                 parent_id: _,
             } => {
-                if opts.format == OutputFormat::Text && opts.verbose {
+                if verbose_text {
                     stderr_write(&format!(
-                        "◆ subagent {agent_type}({id}) started: {description} [{model}]\n"
+                        "{} {} {}\n",
+                        theme::paint_hex(theme::MUTED, theme::glyph::BULLET, color),
+                        theme::paint_bold(theme::TEXT, &format!("Task({})", one_line(&description, 100)), color),
+                        muted(&format!("{agent_type} · {model}"))
                     ));
                 }
             }
             AgentEvent::SubagentActivity {
-                id,
+                id: _,
                 agent_type,
                 kind,
                 name,
                 text,
                 is_error,
             } => {
-                if opts.format == OutputFormat::Text && opts.verbose {
+                if verbose_text {
                     let label = name.unwrap_or_else(|| kind.clone());
-                    let flag = if is_error { "!" } else { "·" };
-                    stderr_write(&format!(
-                        "  {flag} [{agent_type} {id}] {label}: {}\n",
-                        one_line(&text, 200)
-                    ));
+                    let line = format!("{agent_type} {label}: {}", one_line(&text, 160));
+                    let body = if is_error {
+                        theme::paint_hex(theme::ERROR, &line, color)
+                    } else {
+                        muted(&line)
+                    };
+                    stderr_write(&format!("  {}  {body}\n", muted(theme::glyph::RESULT)));
                 }
             }
             AgentEvent::SubagentEnd {
-                id,
+                id: _,
                 agent_type,
-                description,
+                description: _,
                 status,
                 summary: _,
                 duration_ms,
-                turns,
+                turns: _,
                 tool_calls,
             } => {
-                if opts.format == OutputFormat::Text && opts.verbose {
-                    stderr_write(&format!(
-                        "◆ subagent {agent_type}({id}) {status}: {description} · {turns} turns · {tool_calls} tools · {:.1}s\n",
-                        duration_ms as f64 / 1000.0
-                    ));
+                if verbose_text {
+                    let ok = !status.to_ascii_lowercase().contains("error")
+                        && !status.to_ascii_lowercase().contains("fail");
+                    let label = if ok { "Done".to_string() } else { status.clone() };
+                    let line = format!(
+                        "{label} ({agent_type} · {tool_calls} tool use{} · {})",
+                        if tool_calls == 1 { "" } else { "s" },
+                        theme::format_duration(duration_ms)
+                    );
+                    let body = if ok { muted(&line) } else { theme::paint_hex(theme::ERROR, &line, color) };
+                    stderr_write(&format!("  {}  {body}\n", muted(theme::glyph::RESULT)));
                 }
             }
             AgentEvent::PromptActive(_) => {}
             AgentEvent::Notice(message) => match opts.format {
-                OutputFormat::Text if opts.interactive => {
-                    if thinking_started && thinking_printed {
-                        stdout_write("\n");
-                        thinking_started = false;
-                        thinking_printed = false;
-                    }
-                    if text_started {
-                        stdout_write("\n");
-                        text_started = false;
-                    }
-                    stdout_write(&format!("{}\n", paint("2", &format!("· {message}"), opts.color)));
-                }
                 OutputFormat::Text => {
                     if opts.verbose {
-                        stderr_write(&format!("· {message}\n"));
+                        stderr_write(&format!("{}\n", muted(&format!("· {message}"))));
                     }
                 }
                 OutputFormat::StreamJson => {
@@ -392,51 +474,36 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
             AgentEvent::Result(result) => {
                 session_id = result.session_id.clone();
                 match opts.format {
-                    OutputFormat::Text if opts.interactive => {
-                        if thinking_started && thinking_printed {
-                            stdout_write("\n");
-                        }
-                        if text_started {
-                            stdout_write("\n");
-                        }
-                        text_started = false;
-                        thinking_started = false;
-                        thinking_printed = false;
-                        if result.is_error {
-                            stdout_write(&format!(
-                                "{}\n",
-                                paint("31", &format!("Error ({}): {}", result.subtype, result.result), opts.color)
-                            ));
-                        }
-                        let secs = result.duration_ms as f64 / 1000.0;
-                        let short_id: String = result.session_id.chars().take(8).collect();
-                        stdout_write(&paint(
-                            "2",
-                            &format!(
-                                "— {} turn{} · {:.1}s · {} in / {} out tokens · session {}\n",
-                                result.num_turns,
-                                if result.num_turns == 1 { "" } else { "s" },
-                                secs,
-                                result.usage.input_tokens,
-                                result.usage.output_tokens,
-                                short_id
-                            ),
-                            opts.color,
-                        ));
-                    }
                     OutputFormat::Text => {
                         if result.is_error {
-                            stderr_write(&format!("Error ({}): {}\n", result.subtype, result.result));
+                            let mut details = Vec::new();
+                            if opts.verbose {
+                                details.push(result.subtype.clone());
+                            }
+                            stderr_write(&error_block(&result.result, &details, color));
                         } else {
                             let text = result.result.trim_end();
                             if !text.is_empty() {
-                                stdout_write(&format!("{text}\n"));
+                                plain_stdout_write(&format!("{text}\n"));
+                            }
+                            if opts.verbose {
+                                stderr_write(&format!(
+                                    "{}\n",
+                                    muted(&format!(
+                                        "{} turn{} · {} · {} in / {} out tokens",
+                                        result.num_turns,
+                                        if result.num_turns == 1 { "" } else { "s" },
+                                        theme::format_duration(result.duration_ms),
+                                        theme::format_tokens(result.usage.input_tokens as usize),
+                                        theme::format_tokens(result.usage.output_tokens as usize),
+                                    ))
+                                ));
                             }
                         }
                     }
                     OutputFormat::Json => {
                         if let Ok(text) = serde_json::to_string_pretty(&result) {
-                            stdout_write(&format!("{text}\n"));
+                            plain_stdout_write(&format!("{text}\n"));
                         }
                     }
                     OutputFormat::StreamJson => {
@@ -445,6 +512,37 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod headless_tests {
+    use super::*;
+
+    #[test]
+    fn network_errors_read_as_root_cause() {
+        let raw = "Provider error: network error: error sending request for url (http://127.0.0.1:9/v1/messages): Connection refused (os error 111)";
+        assert_eq!(
+            friendly_error(raw),
+            "Could not reach http://127.0.0.1:9/v1/messages: connection refused"
+        );
+        assert!(error_hint(raw).unwrap().contains("meccha doctor"));
+    }
+
+    #[test]
+    fn http_json_bodies_are_reduced_to_their_message() {
+        let raw = r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"}}"#;
+        assert_eq!(friendly_error(raw), "HTTP 401: x-api-key header is required");
+        assert!(error_hint(raw).unwrap().contains("--api-key-env"));
+    }
+
+    #[test]
+    fn error_block_is_plain_without_color() {
+        let block = error_block("session 'x' was not found", &[], false);
+        assert_eq!(
+            block,
+            "  ✗ Session 'x' was not found\n    See saved sessions with `meccha sessions list`\n"
+        );
     }
 }
 

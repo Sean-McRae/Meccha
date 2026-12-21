@@ -2,7 +2,8 @@
 
 use crate::config::{PermissionMode, Protocol};
 use crate::render::{InputFormat, OutputFormat};
-use clap::{Args, Parser, Subcommand};
+use clap::builder::styling::{Ansi256Color, Color, RgbColor, Style, Styles};
+use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
 fn parse_protocol(value: &str) -> Result<Protocol, String> {
@@ -13,310 +14,340 @@ fn parse_permission_mode(value: &str) -> Result<PermissionMode, String> {
     value.parse::<PermissionMode>().map_err(|e| e.to_string())
 }
 
+const H_MODEL: &str = "Model";
+const H_PERMISSIONS: &str = "Permissions";
+const H_OUTPUT: &str = "Output";
+const H_SESSION: &str = "Session";
+const H_LIMITS: &str = "Limits";
+const H_CONTEXT: &str = "Context";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "meccha",
     version,
     about = "Meccha — a local-first terminal coding agent",
-    long_about = "Meccha is a local-first terminal coding agent with streaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access.",
-    propagate_version = true,
-    disable_help_subcommand = true
+    long_about = "Meccha — a local-first terminal coding agent\n\nStreaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access. Run with no arguments for an interactive session.",
+    override_usage = "meccha [OPTIONS] [PROMPT]...\n       meccha <COMMAND> [OPTIONS]",
+    disable_help_subcommand = true,
+    max_term_width = 100
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 
-    /// Prompt to run. With no prompt, starts an interactive session (or reads piped stdin).
+    /// Initial prompt (with -p or piped stdin, Meccha answers once and exits)
     #[arg(value_name = "PROMPT")]
     pub prompt: Vec<String>,
 
-    /// Print mode: run non-interactively and exit.
+    /// Run once without the interactive UI and print the answer to stdout
     #[arg(short = 'p', long = "print")]
     pub print: bool,
 
-    /// Output format for non-interactive runs.
-    #[arg(long = "output-format", value_enum, default_value = "text")]
-    pub output_format: OutputFormat,
-
-    /// Input format for non-interactive runs.
-    #[arg(long = "input-format", value_enum, default_value = "text")]
-    pub input_format: InputFormat,
-
-    /// Include streaming delta events in stream-json output.
-    #[arg(long = "include-partial-messages")]
-    pub include_partial: bool,
-
-    /// Provider protocol: anthropic or openai.
-    #[arg(global = true, long = "provider", visible_alias = "protocol", value_parser = parse_protocol)]
-    pub protocol: Option<Protocol>,
-
-    /// Provider API base URL (for example http://127.0.0.1:8731 or http://host:11434/v1).
-    #[arg(global = true, long = "base-url")]
-    pub base_url: Option<String>,
-
-    /// Provider API key. Prefer --api-key-env or environment variables in shared shells.
-    #[arg(global = true, long = "api-key", hide_env_values = true)]
-    pub api_key: Option<String>,
-
-    /// Model id.
-    #[arg(global = true, long)]
-    pub model: Option<String>,
-
-    /// Small/fast model id for lightweight subagents.
-    #[arg(global = true, long = "small-model")]
-    pub small_model: Option<String>,
-
-    /// Model to switch to if the primary model fails during a turn.
-    #[arg(global = true, long = "fallback-model", visible_alias = "fallbackModel")]
-    pub fallback_model: Option<String>,
-
-    /// Maximum output tokens per model call.
-    #[arg(global = true, long = "max-tokens")]
-    pub max_tokens: Option<u32>,
-
-    /// Permission mode: default, acceptEdits, plan, bypassPermissions, dontAsk.
-    #[arg(global = true, long = "permission-mode", value_parser = parse_permission_mode)]
-    pub permission_mode: Option<PermissionMode>,
-
-    /// Skip all permission checks (dangerous; use only in trusted or isolated environments).
-    #[arg(global = true, long = "dangerously-skip-permissions")]
-    pub dangerously_skip_permissions: bool,
-
-    /// Tools to allow without prompting (comma or space separated; repeatable). Example: "Bash(git *),Read".
-    #[arg(global = true, long = "allowed-tools", visible_alias = "allowedTools", action = clap::ArgAction::Append)]
-    pub allowed_tools: Vec<String>,
-
-    /// Tools to deny (comma or space separated; repeatable).
-    #[arg(global = true, long = "disallowed-tools", visible_alias = "disallowedTools", action = clap::ArgAction::Append)]
-    pub disallowed_tools: Vec<String>,
-
-    /// Restrict built-in tools to this list (comma or space separated).
-    #[arg(global = true, long = "tools")]
-    pub tools: Option<String>,
-
-    /// Extra working directory that tools may access. Repeatable.
-    #[arg(global = true, long = "add-dir", value_name = "DIR")]
-    pub add_dirs: Vec<PathBuf>,
-
-    /// Replace the default behavioral system prompt.
-    #[arg(global = true, long = "system-prompt")]
-    pub system_prompt: Option<String>,
-
-    /// Append text to the system prompt.
-    #[arg(global = true, long = "append-system-prompt")]
-    pub append_system_prompt: Option<String>,
-
-    /// Resume a session by id (pass without a value to resume the latest in this directory).
-    #[arg(short = 'r', long = "resume", num_args = 0..=1, default_missing_value = "")]
-    pub resume: Option<String>,
-
-    /// Continue the most recent session in this directory.
+    /// Continue the most recent session in this directory
     #[arg(short = 'c', long = "continue")]
     pub continue_session: bool,
 
-    /// Fork the resumed session into a new session id.
-    #[arg(long = "fork-session")]
-    pub fork_session: bool,
+    /// Resume a session by id, or the latest one here when no id is given
+    #[arg(short = 'r', long = "resume", value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    pub resume: Option<String>,
 
-    /// Use a specific session id when creating a session.
-    #[arg(long = "session-id")]
-    pub session_id: Option<String>,
-
-    /// Human-readable session name.
-    #[arg(short = 'n', long = "name")]
+    /// Name the new session
+    #[arg(short = 'n', long = "name", value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Maximum model turns per user prompt.
-    #[arg(long = "max-turns")]
-    pub max_turns: Option<usize>,
-
-    /// Stop the turn after this many total tokens (input + output + cache) across the session.
-    #[arg(long = "max-total-tokens")]
-    pub max_total_tokens: Option<u64>,
-
-    /// Stop the turn when the estimated session cost reaches this USD amount (requires provider pricing).
-    #[arg(long = "max-budget-usd")]
-    pub max_budget_usd: Option<f64>,
-
-    /// Require the final answer to be JSON matching this schema (inline JSON or path to a schema file).
-    #[arg(long = "json-schema", visible_alias = "output-schema")]
-    pub json_schema: Option<String>,
-
-    /// Use a named agent definition for the main session.
-    #[arg(long = "agent")]
-    pub agent: Option<String>,
-
-    /// Custom agent definitions as a JSON object or a path to a JSON file.
-    #[arg(global = true, long = "agents")]
-    pub agents: Option<String>,
-
-    /// Extra MCP config file (mcpServers JSON). Repeatable.
-    #[arg(global = true, long = "mcp-config")]
-    pub mcp_configs: Vec<String>,
-
-    /// Settings file path or inline JSON object, applied last.
-    #[arg(global = true, long = "settings")]
-    pub settings: Option<String>,
-
-    /// Comma-separated setting sources to load: user,project,local (default all).
-    #[arg(global = true, long = "setting-sources")]
-    pub setting_sources: Option<String>,
-
-    /// Plugin directory containing skills/, agents/, commands/ (repeatable).
-    #[arg(global = true, long = "plugin-dir")]
-    pub plugin_dirs: Vec<PathBuf>,
-
-    /// Working directory (default: current directory).
-    #[arg(global = true, long = "cwd")]
+    /// Run in this directory instead of the current one
+    #[arg(global = true, long = "cwd", value_name = "DIR")]
     pub cwd: Option<PathBuf>,
 
-    /// Do not write session transcripts to disk.
-    #[arg(long = "no-persist")]
-    pub no_persist: bool,
-
-    /// Enable automatic read-only review after multi-file edits (default on).
-    #[arg(long = "auto-verify", conflicts_with = "no_auto_verify")]
-    pub auto_verify: bool,
-
-    /// Disable automatic review after multi-file edits.
-    #[arg(long = "no-auto-verify")]
-    pub no_auto_verify: bool,
-
-    /// Minimal mode: skip settings, memory, skills, commands, plugins, and MCP auto-discovery.
-    #[arg(global = true, long = "bare")]
-    pub bare: bool,
-
-    /// Show tool activity and extra diagnostics.
+    /// Show tool activity and extra diagnostics (on stderr with -p)
     #[arg(global = true, long = "verbose")]
     pub verbose: bool,
 
-    /// Disable ANSI colors in interactive mode.
+    /// Disable colors (NO_COLOR is also honored)
     #[arg(global = true, long = "no-color")]
     pub no_color: bool,
+
+    // ── Model ────────────────────────────────────────────────────────────
+    /// Model id
+    #[arg(global = true, long, value_name = "MODEL", help_heading = H_MODEL)]
+    pub model: Option<String>,
+
+    /// Small, fast model for lightweight subagents
+    #[arg(global = true, long = "small-model", value_name = "MODEL", help_heading = H_MODEL, hide_short_help = true)]
+    pub small_model: Option<String>,
+
+    /// Model to switch to if the primary model fails during a turn
+    #[arg(global = true, long = "fallback-model", alias = "fallbackModel", value_name = "MODEL", help_heading = H_MODEL, hide_short_help = true)]
+    pub fallback_model: Option<String>,
+
+    /// Provider protocol: anthropic or openai
+    #[arg(global = true, long = "provider", alias = "protocol", value_name = "PROTOCOL", value_parser = parse_protocol, help_heading = H_MODEL)]
+    pub protocol: Option<Protocol>,
+
+    /// Provider API base URL, e.g. http://localhost:11434/v1
+    #[arg(global = true, long = "base-url", value_name = "URL", help_heading = H_MODEL)]
+    pub base_url: Option<String>,
+
+    /// Provider API key (prefer an environment variable in shared shells)
+    #[arg(global = true, long = "api-key", value_name = "KEY", hide_env_values = true, help_heading = H_MODEL, hide_short_help = true)]
+    pub api_key: Option<String>,
+
+    /// Maximum output tokens per model call
+    #[arg(global = true, long = "max-tokens", value_name = "N", help_heading = H_MODEL, hide_short_help = true)]
+    pub max_tokens: Option<u32>,
+
+    // ── Permissions ──────────────────────────────────────────────────────
+    /// default, acceptEdits, plan, bypassPermissions, or dontAsk
+    #[arg(global = true, long = "permission-mode", value_name = "MODE", value_parser = parse_permission_mode, help_heading = H_PERMISSIONS)]
+    pub permission_mode: Option<PermissionMode>,
+
+    /// Tools to allow without asking, e.g. "Bash(git *),Read"
+    #[arg(global = true, long = "allowed-tools", alias = "allowedTools", value_name = "TOOLS", action = clap::ArgAction::Append, help_heading = H_PERMISSIONS)]
+    pub allowed_tools: Vec<String>,
+
+    /// Tools to deny, same syntax
+    #[arg(global = true, long = "disallowed-tools", alias = "disallowedTools", value_name = "TOOLS", action = clap::ArgAction::Append, help_heading = H_PERMISSIONS)]
+    pub disallowed_tools: Vec<String>,
+
+    /// Restrict built-in tools to this list
+    #[arg(global = true, long = "tools", value_name = "TOOLS", help_heading = H_PERMISSIONS, hide_short_help = true)]
+    pub tools: Option<String>,
+
+    /// Extra directory tools may access (repeatable)
+    #[arg(global = true, long = "add-dir", value_name = "DIR", help_heading = H_PERMISSIONS)]
+    pub add_dirs: Vec<PathBuf>,
+
+    /// Skip every permission check (trusted sandboxes only)
+    #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
+    pub dangerously_skip_permissions: bool,
+
+    // ── Output ───────────────────────────────────────────────────────────
+    /// Output with -p: text, json, or stream-json
+    #[arg(long = "output-format", value_name = "FORMAT", value_enum, default_value = "text", hide_possible_values = true, help_heading = H_OUTPUT)]
+    pub output_format: OutputFormat,
+
+    /// Input with -p: text, or stream-json (one JSON message per line)
+    #[arg(long = "input-format", value_name = "FORMAT", value_enum, default_value = "text", hide_possible_values = true, help_heading = H_OUTPUT, hide_short_help = true)]
+    pub input_format: InputFormat,
+
+    /// Include streaming delta events in stream-json output
+    #[arg(long = "include-partial-messages", help_heading = H_OUTPUT, hide_short_help = true)]
+    pub include_partial: bool,
+
+    /// Require a final answer matching this JSON Schema (inline JSON or a file)
+    #[arg(long = "json-schema", alias = "output-schema", value_name = "SCHEMA", help_heading = H_OUTPUT, hide_short_help = true)]
+    pub json_schema: Option<String>,
+
+    // ── Session ──────────────────────────────────────────────────────────
+    /// Fork the resumed session into a new session id
+    #[arg(long = "fork-session", help_heading = H_SESSION, hide_short_help = true)]
+    pub fork_session: bool,
+
+    /// Use this id for the new session
+    #[arg(long = "session-id", value_name = "UUID", help_heading = H_SESSION, hide_short_help = true)]
+    pub session_id: Option<String>,
+
+    /// Do not save the session transcript to disk
+    #[arg(long = "no-persist", help_heading = H_SESSION, hide_short_help = true)]
+    pub no_persist: bool,
+
+    // ── Limits ───────────────────────────────────────────────────────────
+    /// Maximum model turns per prompt [default: 120]
+    #[arg(long = "max-turns", value_name = "N", help_heading = H_LIMITS, hide_short_help = true)]
+    pub max_turns: Option<usize>,
+
+    /// Stop after this many total tokens across the session
+    #[arg(long = "max-total-tokens", value_name = "N", help_heading = H_LIMITS, hide_short_help = true)]
+    pub max_total_tokens: Option<u64>,
+
+    /// Stop when the estimated cost reaches this many USD (needs provider pricing)
+    #[arg(long = "max-budget-usd", value_name = "USD", help_heading = H_LIMITS, hide_short_help = true)]
+    pub max_budget_usd: Option<f64>,
+
+    // ── Context ──────────────────────────────────────────────────────────
+    /// Replace the default system prompt
+    #[arg(global = true, long = "system-prompt", value_name = "TEXT", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub system_prompt: Option<String>,
+
+    /// Append text to the system prompt
+    #[arg(global = true, long = "append-system-prompt", value_name = "TEXT", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub append_system_prompt: Option<String>,
+
+    /// Run the main session as this named agent
+    #[arg(long = "agent", value_name = "NAME", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub agent: Option<String>,
+
+    /// Custom agent definitions (JSON object or file)
+    #[arg(global = true, long = "agents", value_name = "JSON", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub agents: Option<String>,
+
+    /// Extra MCP config file with mcpServers (repeatable)
+    #[arg(global = true, long = "mcp-config", value_name = "FILE", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub mcp_configs: Vec<String>,
+
+    /// Settings file or inline JSON, applied last
+    #[arg(global = true, long = "settings", value_name = "FILE|JSON", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub settings: Option<String>,
+
+    /// Setting sources to load: user,project,local [default: all]
+    #[arg(global = true, long = "setting-sources", value_name = "LIST", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub setting_sources: Option<String>,
+
+    /// Plugin directory with skills/, agents/, commands/ (repeatable)
+    #[arg(global = true, long = "plugin-dir", value_name = "DIR", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub plugin_dirs: Vec<PathBuf>,
+
+    /// Skip settings, memory, skills, commands, plugins, and MCP discovery
+    #[arg(global = true, long = "bare", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub bare: bool,
+
+    /// Review multi-file edits automatically (the default)
+    #[arg(long = "auto-verify", conflicts_with = "no_auto_verify", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub auto_verify: bool,
+
+    /// Turn off the automatic review of multi-file edits
+    #[arg(long = "no-auto-verify", help_heading = H_CONTEXT, hide_short_help = true)]
+    pub no_auto_verify: bool,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
-    /// Browse, inspect, and export saved sessions.
-    Sessions {
-        #[command(subcommand)]
-        action: SessionsAction,
-    },
-    /// Check provider, model, tool-call, MCP, and context configuration.
+    /// Check the provider, model, tool calls, MCP servers, and context
+    #[command(after_help = DOCTOR_EXAMPLES)]
     Doctor {
-        /// Print machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-        /// Also run live chat and tool-call checks.
+        /// Also send a live chat and a tool call to the model
         #[arg(long)]
         full: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Show or update persistent Meccha configuration.
+    /// Show or change the persistent configuration
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Inspect configured MCP servers and their tools.
+    /// List, show, and export saved sessions
+    Sessions {
+        #[command(subcommand)]
+        action: SessionsAction,
+    },
+    /// Inspect configured MCP servers and their tools
     Mcp {
         #[command(subcommand)]
         action: McpAction,
     },
-    /// List available skills.
-    Skills {
-        #[arg(long)]
-        json: bool,
-    },
-    /// List available subagents.
+    /// List available subagents
     Agents {
+        /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Create a starter MECCHA.md in the current directory.
-    Init,
-    /// Self-evolution: record a lesson or turn a session into a reusable skill.
-    Evolve(EvolveArgs),
-    /// Rebuild and reinstall the Meccha binary from the local source tree.
-    Update {
-        /// Meccha source directory (default: the directory this binary was built from).
+    /// List available skills
+    Skills {
+        /// Print machine-readable JSON
         #[arg(long)]
+        json: bool,
+    },
+    /// Create a starter MECCHA.md in the working directory
+    Init,
+    /// Record a lesson, or turn a session into a reusable skill
+    #[command(after_help = EVOLVE_EXAMPLES)]
+    Evolve(EvolveArgs),
+    /// Rebuild Meccha from its source tree and reinstall it
+    Update {
+        /// Meccha source directory [default: where this binary was built]
+        #[arg(long, value_name = "DIR")]
         source: Option<PathBuf>,
     },
-    /// Show version and build information.
+    /// Show version and platform
     Version,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SessionsAction {
-    /// List saved sessions.
+    /// List saved sessions, newest first
+    #[command(alias = "ls")]
     List {
-        #[arg(long)]
-        json: bool,
-        /// Include sessions from all working directories.
+        /// Include sessions from every directory
         #[arg(long)]
         all: bool,
-    },
-    /// Show one session as Markdown, or as JSON.
-    Show {
-        id: Option<String>,
+        /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Export a session to a Markdown file.
-    Export {
+    /// Print a session as Markdown (or JSON)
+    Show {
+        /// Session id or unique prefix [default: latest here]
+        #[arg(value_name = "ID")]
         id: Option<String>,
-        #[arg(short = 'o', long = "output")]
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a session to a Markdown file
+    Export {
+        /// Session id or unique prefix [default: latest here]
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+        /// Output file [default: ./meccha-session-<id>.md]
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
         output: Option<PathBuf>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigAction {
-    /// Show the resolved provider and persistent config.
+    /// Show the resolved provider and saved settings
     Show {
+        /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Print the persistent config file path.
+    /// Print the config file path
     Path,
-    /// Set provider fields in the persistent config file.
+    /// Save provider settings to the config file
+    #[command(after_help = SET_PROVIDER_EXAMPLES)]
     SetProvider(SetProviderArgs),
 }
 
 #[derive(Args, Debug)]
 pub struct SetProviderArgs {
-    /// Protocol: anthropic or openai.
-    #[arg(global = true, long, value_parser = parse_protocol)]
+    /// anthropic or openai
+    #[arg(global = true, long, value_name = "PROTOCOL", value_parser = parse_protocol)]
     pub protocol: Option<Protocol>,
-    /// API base URL.
-    #[arg(global = true, long = "base-url")]
+    /// API base URL
+    #[arg(global = true, long = "base-url", value_name = "URL")]
     pub base_url: Option<String>,
-    /// Model id.
-    #[arg(global = true, long)]
+    /// Model id
+    #[arg(global = true, long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// Small/fast model id.
-    #[arg(global = true, long = "small-model")]
+    /// Small, fast model id (empty to clear)
+    #[arg(global = true, long = "small-model", value_name = "MODEL")]
     pub small_model: Option<String>,
-    /// Environment variable that holds the API key.
-    #[arg(long = "api-key-env")]
+    /// Environment variable that holds the API key
+    #[arg(long = "api-key-env", value_name = "VAR")]
     pub api_key_env: Option<String>,
-    /// Literal API key (prefer an environment variable for shared configs).
-    #[arg(global = true, long = "api-key", hide_env_values = true)]
+    /// Literal API key (prefer --api-key-env for shared configs)
+    #[arg(global = true, long = "api-key", value_name = "KEY", hide_env_values = true)]
     pub api_key: Option<String>,
-    /// Auth style: none, bearer, or x-api-key.
-    #[arg(long)]
+    /// none, bearer, or x-api-key
+    #[arg(long, value_name = "STYLE")]
     pub auth: Option<String>,
-    /// Maximum output tokens per model call.
-    #[arg(global = true, long = "max-tokens")]
+    /// Maximum output tokens per model call
+    #[arg(global = true, long = "max-tokens", value_name = "N")]
     pub max_tokens: Option<u32>,
-    /// Context window in tokens.
-    #[arg(long = "context-window")]
+    /// Context window in tokens
+    #[arg(long = "context-window", value_name = "N")]
     pub context_window: Option<usize>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum McpAction {
-    /// Connect to configured MCP servers and list them.
+    /// Connect to configured MCP servers and list their tools
+    #[command(alias = "ls")]
     List {
+        /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -324,16 +355,198 @@ pub enum McpAction {
 
 #[derive(Args, Debug)]
 pub struct EvolveArgs {
-    /// Record a durable lesson (loaded into memory in future sessions).
-    #[arg(long)]
+    /// Record a durable lesson that loads into future sessions
+    #[arg(long, value_name = "TEXT")]
     pub lesson: Option<String>,
-    /// Session id to learn from (default: latest in this directory).
-    #[arg(long = "from-session")]
+    /// Session to learn from [default: latest here]
+    #[arg(long = "from-session", value_name = "ID")]
     pub from_session: Option<String>,
-    /// Skill name to use.
-    #[arg(long)]
+    /// Name for the generated skill
+    #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
-    /// Save the generated skill under .meccha/skills/<name>/SKILL.md.
+    /// Save the skill to .meccha/skills/<name>/SKILL.md instead of previewing it
     #[arg(long)]
     pub apply: bool,
+}
+
+// ── Help text ────────────────────────────────────────────────────────────
+
+const MAIN_EXAMPLES: &[(&str, &str)] = &[
+    ("meccha", "Start an interactive session"),
+    ("meccha \"explain this repo\"", "Start with a first prompt"),
+    ("meccha -c", "Continue the last session here"),
+    ("meccha -p \"list the TODOs\"", "Answer once and exit"),
+    ("git diff | meccha -p \"review this\"", "Pipe input into a one-shot run"),
+    ("meccha doctor --full", "Check the provider end to end"),
+];
+
+const DOCTOR_EXAMPLES: &str = "\
+Examples:
+  meccha doctor                                  Quick reachability check
+  meccha doctor --full                           Also test chat and tool calls
+  meccha doctor --base-url http://host:8731      Check another endpoint";
+
+const SET_PROVIDER_EXAMPLES: &str = "\
+Examples:
+  meccha config set-provider --base-url http://127.0.0.1:8731 --model crucible
+  meccha config set-provider --protocol openai --base-url http://localhost:11434/v1
+  meccha config set-provider --api-key-env ANTHROPIC_API_KEY";
+
+const EVOLVE_EXAMPLES: &str = "\
+Examples:
+  meccha evolve --lesson \"Run cargo fmt before committing\"
+  meccha evolve                          Preview a skill from the latest session
+  meccha evolve --name release --apply   Save it as .meccha/skills/release/SKILL.md";
+
+/// Subcommands that talk to the model provider. Only these show the provider
+/// options in their help; every other inherited option stays accepted but
+/// hidden so subcommand help reads cleanly.
+const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp list"];
+const PROVIDER_ARGS: &[&str] = &["model", "protocol", "base_url", "api_key", "small_model", "max_tokens"];
+const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
+
+fn rgb(hex: &str) -> Color {
+    let v = u32::from_str_radix(hex, 16).unwrap_or(0xffffff);
+    let (r, g, b) = ((v >> 16) as u8, (v >> 8) as u8, v as u8);
+    if crate::theme::use_truecolor() {
+        Color::Rgb(RgbColor(r, g, b))
+    } else {
+        let q = |c: u8| ((c as f64 / 255.0) * 5.0).round() as u8;
+        Color::Ansi256(Ansi256Color(16 + 36 * q(r) + 6 * q(g) + q(b)))
+    }
+}
+
+/// Help colors: headers in the brand accent, flags bold, placeholders muted.
+pub fn help_styles() -> Styles {
+    use crate::theme::{BRAND, ERROR, MUTED, SUCCESS, WARNING};
+    let header = Style::new().bold().fg_color(Some(rgb(BRAND)));
+    Styles::styled()
+        .header(header)
+        .usage(header)
+        .literal(Style::new().bold())
+        .placeholder(Style::new().fg_color(Some(rgb(MUTED))))
+        .error(Style::new().bold().fg_color(Some(rgb(ERROR))))
+        .valid(Style::new().fg_color(Some(rgb(SUCCESS))))
+        .invalid(Style::new().fg_color(Some(rgb(WARNING))))
+}
+
+fn examples_block(header: Style) -> String {
+    let w = MAIN_EXAMPLES.iter().map(|(c, _)| c.chars().count()).max().unwrap_or(0);
+    let mut out = format!("{header}Examples:{header:#}\n");
+    for (cmd, what) in MAIN_EXAMPLES {
+        out.push_str(&format!("  {cmd:<w$}  {what}\n"));
+    }
+    out
+}
+
+fn style_after_help(text: &str, header: Style) -> String {
+    text.replacen("Examples:", &format!("{header}Examples:{header:#}"), 1)
+}
+
+/// Is color disabled by `--no-color` anywhere on the command line?
+pub fn no_color_requested() -> bool {
+    std::env::args_os().any(|a| a == "--no-color")
+}
+
+/// The fully configured clap command: styles, examples, color choice, and
+/// subcommand help that shows only the options relevant to each command.
+pub fn command() -> clap::Command {
+    let styles = help_styles();
+    let header = *styles.get_header();
+    let color = if no_color_requested() { ColorChoice::Never } else { ColorChoice::Auto };
+    let cmd = Cli::command()
+        .styles(styles)
+        .color(color)
+        .after_help(examples_block(header));
+    let globals: Vec<clap::Arg> = cmd.get_arguments().filter(|a| a.is_global_set()).cloned().collect();
+    tidy_subcommands(cmd, header, &globals, "")
+}
+
+/// Pre-register hidden copies of inherited options that a subcommand does not
+/// use. clap skips propagating a global into a subcommand that already has an
+/// argument with the same id, so the option still parses (and still lands in
+/// the top-level matches, being global) but stays out of that command's help.
+fn tidy_subcommands(
+    mut cmd: clap::Command,
+    header: Style,
+    globals: &[clap::Arg],
+    prefix: &str,
+) -> clap::Command {
+    let names: Vec<String> = cmd.get_subcommands().map(|s| s.get_name().to_string()).collect();
+    for name in names {
+        let path = if prefix.is_empty() { name.clone() } else { format!("{prefix} {name}") };
+        let shows_provider = PROVIDER_SUBCOMMANDS.contains(&path.as_str());
+        let globals = globals.to_vec();
+        let header = header;
+        let path_for_children = path.clone();
+        cmd = cmd.mut_subcommand(&name, move |mut sub| {
+            for arg in &globals {
+                let id = arg.get_id().as_str();
+                let keep = ALWAYS_SHOWN.contains(&id)
+                    || (shows_provider && PROVIDER_ARGS.contains(&id));
+                if !keep && sub.get_arguments().all(|a| a.get_id() != id) {
+                    sub = sub.arg(arg.clone().hide(true));
+                }
+            }
+            if let Some(text) = sub.get_after_help().map(|t| t.to_string()) {
+                sub = sub.after_help(style_after_help(&text, header));
+            }
+            if sub.has_subcommands() {
+                sub = tidy_subcommands(sub, header, &globals, &path_for_children);
+            }
+            sub
+        });
+        let _ = path;
+    }
+    cmd
+}
+
+/// Parse the process arguments with the styled command.
+pub fn parse() -> Cli {
+    use clap::FromArgMatches;
+    let matches = command().get_matches();
+    Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::FromArgMatches;
+
+    fn parse_from(args: &[&str]) -> Cli {
+        let m = command().try_get_matches_from(args).expect("parse");
+        Cli::from_arg_matches(&m).expect("from matches")
+    }
+
+    #[test]
+    fn command_is_valid() {
+        Cli::command().debug_assert();
+        command();
+    }
+
+    #[test]
+    fn hidden_globals_still_parse_on_subcommands() {
+        let cli = parse_from(&["meccha", "sessions", "list", "--allowed-tools", "Read", "--model", "m"]);
+        assert_eq!(cli.allowed_tools, vec!["Read".to_string()]);
+        assert_eq!(cli.model.as_deref(), Some("m"));
+        let cli = parse_from(&["meccha", "doctor", "--base-url", "http://x", "--cwd", "/tmp"]);
+        assert_eq!(cli.base_url.as_deref(), Some("http://x"));
+        assert!(matches!(cli.command, Some(CliCommand::Doctor { .. })));
+    }
+
+    #[test]
+    fn subcommand_help_hides_irrelevant_globals() {
+        let mut cmd = command();
+        let sessions = cmd.find_subcommand_mut("sessions").unwrap();
+        let list = sessions.find_subcommand_mut("list").unwrap();
+        let help = list.render_long_help().to_string();
+        assert!(help.contains("--all"));
+        assert!(!help.contains("--allowed-tools"));
+        assert!(!help.contains("--system-prompt"));
+        let doctor = cmd.find_subcommand_mut("doctor").unwrap();
+        let help = doctor.render_long_help().to_string();
+        assert!(help.contains("--base-url"));
+        assert!(help.contains("Examples:"));
+        assert!(!help.contains("--permission-mode"));
+    }
 }
