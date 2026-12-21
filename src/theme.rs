@@ -559,15 +559,23 @@ pub fn paint_prompt_canvas(text: String, color: bool) -> String {
 
 /// Clear the viewport with the active background so the whole screen matches
 /// the selected theme.
+/// Clear the screen (Ctrl+L), painting the canvas color when one is set.
+/// The visible rows are first scrolled into scrollback, so nothing is lost.
 pub fn clear_screen(color: bool) {
-    if !color {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         return;
     }
     let mut out = std::io::stdout().lock();
-    let bg = active_background()
-        .map(|hex| format!("\x1b[{}m", bg_seq(&hex)))
-        .unwrap_or_default();
-    let _ = std::io::Write::write_all(&mut out, format!("\x1b[0m{bg}\x1b[2J\x1b[H").as_bytes());
+    let bg = if color {
+        active_background()
+            .map(|hex| format!("\x1b[{}m", bg_seq(&hex)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let push = "\n".repeat(crate::input::terminal_height());
+    let reset = if color { "\x1b[0m" } else { "" };
+    let _ = std::io::Write::write_all(&mut out, format!("{reset}{push}{bg}\x1b[H\x1b[2J").as_bytes());
     let _ = std::io::Write::flush(&mut out);
 }
 

@@ -167,16 +167,29 @@ header instead: `✻ Meccha vX · model · cwd`.
   visible while typing. The chevron is `BRAND`; rules and chevron tint
   `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for `#`.
 - Footer: `? for shortcuts` on the left (or `! for shell mode`,
-  `# to remember`, `Press Ctrl+C again to exit`); permission mode on the
+  `# to remember`, `Press ctrl+c again to exit`, `Press esc again to clear`;
+  these two stay until another key is pressed, no timers); permission mode on the
   right when it is not default (`⏵⏵ accept edits on`, `⏸ plan mode on`,
   `⏵⏵ bypass permissions on` in `MODE_*`), and
   `Context left until auto-compact: N%` only below 20%.
-- The placeholder rotates through example prompts using a real file.
-- Typing `/` replaces the footer with a live menu (max 8 rows): `❯` pointer at
-  the chevron column, command name padded, muted description, footer
-  `↑↓ to navigate · tab to complete`. Enter runs the selected command; no
-  match shows `No matching commands · did you mean /x?`. After `/cmd ` the
-  footer shows the command's argument signature. `@` shows matching files.
+- The placeholder rotates (after model turns only) through example prompts
+  that fit any project, naming the most recently edited source file.
+- Typing `/` replaces the footer with a live menu (max 8 rows): `›` pointer
+  (not `❯`, which is the prompt right above), command name padded, muted
+  description, footer `↑↓ navigate · enter to run · tab to complete`. No
+  match shows `No matching commands · did you mean /x? tab to use it`; Enter
+  then keeps the text instead of running it. Esc hides the menu. After
+  `/cmd ` the footer shows the command's argument signature. `@` shows files.
+- Esc on a draft arms (`Press esc again to clear`); the second Esc clears it
+  and puts it in history, so ↑ brings it back.
+- Pastes over 8 lines or 800 chars collapse to a muted
+  `[Pasted text #N +M lines]` chip (one Backspace deletes it) that expands on
+  submit; the echo keeps the chip.
+- Ctrl+R keeps the frame: the prompt row reads `❯ search history: query  ›
+  match`, the footer `enter to run · tab to edit · esc to cancel`.
+- Implementation: rustyline's prompt is only `❯ `; the top rule is repainted
+  on the row above with cursor moves, so resizes and Ctrl+R never disturb the
+  layout math.
 - `?` on an empty line swaps the footer for a two-column shortcuts panel.
 - After submit, the composer is erased and replaced by the user turn echo:
   `> prompt` (or `! cmd` / `# lesson` with a tinted marker) in muted text on a
@@ -189,7 +202,10 @@ key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
 value column) or two-column lists (`out_list`, one line each), and at most one
 muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). `!` shell output and `#` confirmations sit under
-the echo with `⎿`.
+the echo with `⎿`. While a `!` command runs, a live row shows
+`⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupted`. Output
+shows the first lines (stderr tail kept), `… +N lines`, `Exit code N` in
+`ERROR` when non-zero, and `Full output: <path>` when it was saved.
 
 ## Dialogs
 
@@ -243,9 +259,9 @@ Permission and question dialogs are arrow-key menus:
 | Key | Where | Action |
 | --- | --- | --- |
 | Enter | composer | send |
-| \ + Enter, Alt+Enter | composer | newline |
+| \ + Enter, Alt+Enter, Ctrl+J | composer | newline |
 | Esc | running turn | interrupt |
-| Esc | composer | clear input |
+| Esc, Esc | composer | clear input (recoverable with ↑) |
 | Ctrl+C | composer | clear input; press again on empty input to exit |
 | Ctrl+D | composer (empty) | exit |
 | Shift+Tab | composer | cycle permission mode |

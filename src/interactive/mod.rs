@@ -207,28 +207,46 @@ pub(crate) fn result_block(lines: &[String], color: bool) -> String {
     out
 }
 
+/// Example prompts for the empty composer. Only ones that make sense in any
+/// project: no tool-specific advice (a repo may have no linter or tests).
 const PLACEHOLDERS: &[&str] = &[
-    "how does @{file} work?",
-    "refactor @{file}",
-    "write a test for @{file}",
-    "fix lint errors",
-    "find and fix a bug in @{file}",
     "explain this codebase",
+    "how does @{file} work?",
+    "write a test for @{file}",
+    "refactor @{file}",
 ];
 
-fn placeholder(turn: usize, files: &[String]) -> String {
-    let file = files
+/// Source-file extensions worth naming in a placeholder.
+const SOURCE_EXTS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp",
+    "cs", "rb", "php", "swift", "scala", "ex", "exs", "lua", "zig", "sh", "vue", "svelte",
+];
+
+/// The file a placeholder names: the most recently edited source file.
+fn example_file(cwd: &Path, files: &[String]) -> Option<String> {
+    files
         .iter()
-        .find(|f| f.starts_with("src/main") || f.starts_with("src/lib"))
-        .or_else(|| files.iter().find(|f| !f.ends_with(".md") && !f.ends_with(".lock")))
-        .cloned();
+        .filter(|f| {
+            f.rsplit_once('.')
+                .map(|(_, ext)| SOURCE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+                .unwrap_or(false)
+        })
+        .filter_map(|f| {
+            let modified = std::fs::metadata(cwd.join(f)).and_then(|m| m.modified()).ok()?;
+            Some((modified, f))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
+        .map(|(_, f)| f.clone())
+}
+
+fn placeholder(turn: usize, file: Option<&str>) -> String {
     let candidates: Vec<&str> = PLACEHOLDERS
         .iter()
         .copied()
         .filter(|p| file.is_some() || !p.contains("{file}"))
         .collect();
     let pick = candidates[turn % candidates.len()];
-    format!("Try \"{}\"", pick.replace("{file}", file.as_deref().unwrap_or("")))
+    format!("Try \"{}\"", pick.replace("{file}", file.unwrap_or("")))
 }
 
 /// Context warning shown on the footer only when auto-compaction is near.
@@ -274,11 +292,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     }
     print_banner(&agent, color);
     print_config_warnings(&agent, color);
+    // Counts model turns only, so the placeholder changes after real work
+    // and not after `/help` or `!ls`.
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
     loop {
         print_workflow_strip(&agent, color);
-        let width = theme::content_width();
+        let width = composer_width();
         let files = collect_project_files(&agent.runtime.cwd);
         {
             let mode = agent.permissions.current_mode();
@@ -288,30 +308,42 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 == PermissionMode::BypassPermissions
                 || mode == PermissionMode::BypassPermissions;
             state.width = width;
-            state.placeholder = placeholder(turn, &files);
+            state.placeholder = placeholder(turn, example_file(&agent.runtime.cwd, &files).as_deref());
             state.context_note = context_note(&agent);
             state.show_shortcuts = false;
             state.action = None;
             state.accept_override = None;
             state.menu_dismissed = None;
             state.saved_input = None;
+            state.esc_armed = false;
+            state.exit_armed = false;
+            state.searching = false;
+            state.paste = None;
+            state.rule_drawn = 0;
+            state.history_len = rustyline::history::History::len(editor.history());
             state.last_line = pending.as_ref().map(|(l, _)| l.clone()).unwrap_or_default();
         }
         *shared.files.lock().unwrap() = files;
-        turn += 1;
-        write_out("\n");
-        let raw_prompt = composer_prompt(width, "", false);
+        // Spacer row, then the row the top rule is painted on; the prompt
+        // itself is only the chevron (see `RAW_PROMPT`).
+        write_out("\n\n");
         let (initial, cursor) = pending.take().unwrap_or_default();
         let cursor = cursor.min(initial.len());
-        let result = editor.readline_with_initial(&raw_prompt, (&initial[..cursor], &initial[cursor..]));
-        let chosen_mode = shared.state.lock().unwrap().mode;
+        let result = editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..]));
+        let chosen_mode = {
+            let mut state = shared.state.lock().unwrap();
+            state.searching = false;
+            state.mode
+        };
         if chosen_mode != agent.permissions.current_mode() {
             agent.permissions.set_mode(chosen_mode);
         }
-        let cols = theme::terminal_width();
+        let cols = real_cols();
         match result {
             Ok(line) => {
-                let rows = layout_end_row(&format!("{raw_prompt}{line}"), cols) + 1;
+                // Rows from the cursor (after rustyline's final newline) back
+                // up to the prompt row, plus the rule row above it.
+                let rows = layout_end_row(&format!("{RAW_PROMPT}{line}"), cols) + 2;
                 let override_line = shared.state.lock().unwrap().accept_override.take();
                 let trimmed_raw = line.trim().to_string();
                 if trimmed_raw.is_empty() {
@@ -320,8 +352,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 }
                 erase_up(rows);
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
-                let line = override_line.unwrap_or(trimmed_raw);
-                let trimmed = line.as_str();
+                let shown = override_line.unwrap_or(trimmed_raw);
+                let expanded = expand_pastes(&shown, &shared.pastes.lock().unwrap());
+                let trimmed = expanded.as_str();
                 if trimmed == "?" {
                     write_out(&user_echo(trimmed, theme::glyph::USER, theme::MUTED, color));
                     print_command_palette(&agent, color);
@@ -335,7 +368,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     run_shell(&agent, command.trim(), color).await;
                     continue;
                 }
-                write_out(&user_echo(trimmed, theme::glyph::USER, theme::MUTED, color));
+                write_out(&user_echo(&shown, theme::glyph::USER, theme::MUTED, color));
                 if trimmed.starts_with('/') {
                     match handle_slash(&mut agent, trimmed, color, verbose).await {
                         Ok(true) => break,
@@ -345,6 +378,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     continue;
                 }
                 run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
+                turn += 1;
             }
             Err(ReadlineError::Interrupted) => {
                 let (action, saved_input, shown, hint) = {
@@ -356,16 +390,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                         state.last_hint.clone(),
                     )
                 };
-                let rows = layout_end_row(&format!("{raw_prompt}{shown}{hint}"), cols) + 1;
+                // rustyline leaves the cursor after the hint, then a newline.
+                let rows = layout_end_row(&format!("{RAW_PROMPT}{shown}{hint}"), cols) + 2;
                 erase_up(rows + 1);
                 pending = saved_input;
                 match action {
                     Some(ComposerAction::ClearScreen) => {
-                        if color && theme::active_background().is_some() {
-                            theme::clear_screen(color);
-                        } else {
-                            write_out("\x1b[2J\x1b[H");
-                        }
+                        theme::clear_screen(color);
                         print_banner_compact(&agent, color);
                     }
                     Some(ComposerAction::Transcript) => {
@@ -373,11 +404,16 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                             write_out(&theme::status_err(&format!("{err:#}"), color));
                         }
                     }
+                    Some(ComposerAction::ClearDraft) => {
+                        if let Some((draft, _)) = pending.take() {
+                            let _ = editor.add_history_entry(draft.trim());
+                        }
+                    }
                     Some(ComposerAction::Reenter) | None => {}
                 }
             }
             Err(ReadlineError::Eof) => {
-                let rows = layout_end_row(&raw_prompt, cols) + 1;
+                let rows = layout_end_row(RAW_PROMPT, cols) + 2;
                 erase_up(rows + 1);
                 break;
             }
@@ -438,7 +474,13 @@ fn remember(agent: &mut Agent, lesson: &str, color: bool) {
     }
 }
 
-/// `! command`: run a shell command directly and show its output under the echo.
+/// Lines of `!` output shown before `… +N lines`.
+const SHELL_PREVIEW_LINES: usize = 10;
+/// Output larger than this is also saved to a file whose path is shown.
+const SHELL_SAVE_CHARS: usize = 30_000;
+
+/// `! command`: run a shell command directly and show its output under the
+/// echo, with a live `Running…` row while it runs (Esc interrupts).
 async fn run_shell(agent: &Agent, command: &str, color: bool) {
     write_out(&user_echo(command, "!", theme::MODE_SHELL, color));
     if command.is_empty() {
@@ -446,95 +488,145 @@ async fn run_shell(agent: &Agent, command: &str, color: bool) {
         return;
     }
     let ctx = agent.tool_context();
-    let input_json = json!({"command": command, "timeout": 120000});
+    let child = tokio::process::Command::new("bash")
+        .arg("-lc")
+        .arg(command)
+        .current_dir(&ctx.cwd)
+        .env("MECCHA", "1")
+        .env("MECCHA_SESSION_ID", &ctx.session_id)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let child = match child {
+        Ok(child) => child,
+        Err(err) => {
+            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Could not start bash: {err}"), color)], color));
+            return;
+        }
+    };
     let input = crate::input::TurnInput::start(false);
     let session = input.as_ref().map(|input| input.session());
-    let mut run = Box::pin(crate::tools::shell::run_bash(&ctx, &input_json));
+    let started = std::time::Instant::now();
+    let mut run = Box::pin(child.wait_with_output());
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
     let mut outcome = None;
-    let mut interrupted = false;
-    if let Some(session) = session.as_ref() {
+    loop {
+        let interrupt = async {
+            match session.as_ref() {
+                Some(session) => session.wait_interrupt().await,
+                None => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        };
         tokio::select! {
-            res = &mut run => { outcome = Some(res); }
-            _ = session.wait_interrupt() => { interrupted = true; }
-        }
-    } else {
-        tokio::select! {
-            res = &mut run => { outcome = Some(res); }
-            _ = tokio::signal::ctrl_c() => { interrupted = true; }
+            res = &mut run => { outcome = Some(res); break; }
+            _ = interrupt => { break; }
+            _ = ticker.tick() => {
+                if crate::input::set_bottom_line(Some(shell_running_row(started.elapsed().as_secs(), color))) {
+                    crate::input::draw_bottom_line();
+                }
+            }
         }
     }
-    drop(run);
+    drop(run); // kills the child if it is still running
+    crate::input::clear_bottom_line();
     drop(input);
-    if interrupted {
-        write_out(&crate::render::interrupted_line(color));
-        return;
-    }
     let Some(outcome) = outcome else {
-        write_out(&result_block(&[theme::paint_hex(theme::ERROR, "Command did not return a result", color)], color));
+        write_out(&result_block(&[theme::paint_hex(theme::ERROR, "Interrupted", color)], color));
         return;
     };
+    let output = match outcome {
+        Ok(output) => output,
+        Err(err) => {
+            write_out(&result_block(&[theme::paint_hex(theme::ERROR, &format!("Command failed: {err}"), color)], color));
+            return;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let saved = if stdout.len() + stderr.len() > SHELL_SAVE_CHARS {
+        save_shell_output(&ctx.session_dir, &ctx.cwd, command, &stdout, &stderr)
+    } else {
+        None
+    };
     let width = theme::content_width().saturating_sub(5).max(20);
-    let parsed = parse_shell_output(&outcome.output);
-    let mut styled: Vec<(String, &str)> = Vec::new();
-    for line in parsed.stdout.lines() {
-        styled.push((line.to_string(), theme::TEXT));
-    }
-    for line in parsed.stderr.lines() {
-        styled.push((line.to_string(), if outcome.is_error { theme::ERROR } else { theme::MUTED }));
-    }
-    while styled.last().map(|(l, _)| l.trim().is_empty()).unwrap_or(false) {
-        styled.pop();
-    }
-    let max_lines = 30usize;
-    let total = styled.len();
-    let mut lines: Vec<String> = styled
-        .iter()
-        .take(max_lines)
-        .map(|(l, hex)| theme::paint_hex(hex, &theme::truncate_visible(&l.replace('\t', "    "), width), color))
-        .collect();
-    if total > max_lines {
-        lines.push(theme::paint_hex(theme::MUTED, &format!("… +{} lines", total - max_lines), color));
-    }
-    match parsed.exit_code {
-        Some(code) if code != 0 => lines.push(theme::paint_hex(
-            if outcome.is_error { theme::ERROR } else { theme::MUTED },
-            &format!("Exit code {code}"),
-            color,
-        )),
-        _ => {}
-    }
-    if lines.is_empty() {
-        lines.push(theme::paint_hex(theme::MUTED, "(No output)", color));
-    }
+    let lines = shell_result_lines(&stdout, &stderr, output.status.code(), saved.as_deref(), width, color);
     write_out(&result_block(&lines, color));
 }
 
-pub(crate) struct ShellOutput {
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
-    pub(crate) exit_code: Option<i32>,
+/// `Running… (3s · esc to interrupt)` for the live row under a `!` command.
+fn shell_running_row(secs: u64, color: bool) -> String {
+    format!(
+        "  {}  {}",
+        theme::paint_hex(theme::MUTED, theme::glyph::RESULT, color),
+        theme::paint_hex(theme::MUTED, &format!("Running… ({secs}s · esc to interrupt)"), color)
+    )
 }
 
-/// Split the Bash tool's `stdout:` / `stderr:` / `Exit code:` envelope.
-pub(crate) fn parse_shell_output(output: &str) -> ShellOutput {
-    let mut body = output.trim_end().to_string();
-    let mut exit_code = None;
-    if let Some((rest, code)) = body.rsplit_once("Exit code: ") {
-        if let Ok(value) = code.trim().parse::<i32>() {
-            exit_code = Some(value);
-            body = rest.trim_end().to_string();
-        }
+fn save_shell_output(session_dir: &Path, cwd: &Path, command: &str, stdout: &str, stderr: &str) -> Option<String> {
+    let dir = session_dir.join("tool-output");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("shell-{}.txt", uuid::Uuid::new_v4().simple()));
+    let mut text = format!("$ {command}\n\n{stdout}");
+    if !stderr.is_empty() {
+        text.push_str(&format!("\n\nstderr:\n{stderr}"));
     }
-    let (out_part, err_part) = if let Some(rest) = body.strip_prefix("stderr:\n") {
-        (String::new(), rest.to_string())
-    } else if let Some((out, err)) = body.split_once("\n\nstderr:\n") {
-        (out.to_string(), err.to_string())
-    } else {
-        (body.clone(), String::new())
-    };
-    let stdout = out_part.strip_prefix("stdout:\n").unwrap_or(&out_part).to_string();
-    let stdout = if stdout.trim() == "(no output)" { String::new() } else { stdout };
-    ShellOutput { stdout, stderr: err_part, exit_code }
+    std::fs::write(&path, text).ok()?;
+    Some(theme::display_path(&path.display().to_string(), cwd))
+}
+
+/// The rows shown under a `!` command: the first lines of output (stderr
+/// muted), `… +N lines`, a non-zero exit code, and where the full output went.
+pub(crate) fn shell_result_lines(
+    stdout: &str,
+    stderr: &str,
+    code: Option<i32>,
+    saved: Option<&str>,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    let failed = code != Some(0);
+    let clean = |l: &str| strip_ansi(&l.replace('\t', "    ").replace('\r', ""));
+    let out: Vec<String> = stdout.trim().lines().map(clean).collect();
+    let err: Vec<String> = stderr.trim().lines().map(clean).collect();
+    // Errors usually come last and matter most: keep the tail of stderr and
+    // give stdout the rest of the preview.
+    let err_show = err.len().min(if out.is_empty() { SHELL_PREVIEW_LINES } else { 4 });
+    let out_show = out.len().min(SHELL_PREVIEW_LINES - err_show);
+    let more = |n: usize| theme::paint_hex(theme::MUTED, &format!("… +{n} lines"), color);
+    let mut lines: Vec<String> = out[..out_show]
+        .iter()
+        .map(|l| theme::paint_hex(theme::TEXT, &theme::truncate_visible(l, width), color))
+        .collect();
+    if out.len() > out_show {
+        lines.push(more(out.len() - out_show));
+    }
+    if err.len() > err_show {
+        lines.push(more(err.len() - err_show));
+    }
+    let err_hex = if failed { theme::ERROR } else { theme::MUTED };
+    lines.extend(
+        err[err.len() - err_show..]
+            .iter()
+            .map(|l| theme::paint_hex(err_hex, &theme::truncate_visible(l, width), color)),
+    );
+    if lines.is_empty() {
+        lines.push(theme::paint_hex(theme::MUTED, "(No output)", color));
+    }
+    match code {
+        Some(0) => {}
+        Some(code) => lines.push(theme::paint_hex(theme::ERROR, &format!("Exit code {code}"), color)),
+        None => lines.push(theme::paint_hex(theme::ERROR, "Killed by a signal", color)),
+    }
+    if let Some(path) = saved {
+        let label = "Full output: ";
+        let fitted = theme::fit_path(path, width.saturating_sub(label.len()));
+        lines.push(theme::paint_hex(theme::MUTED, &format!("{label}{fitted}"), color));
+    }
+    lines
 }
 
 fn print_config_warnings(agent: &Agent, color: bool) {
@@ -551,16 +643,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_envelope_is_split() {
-        let p = parse_shell_output("stdout:\na\n\nb\n\nstderr:\noops\n\nExit code: 2");
-        assert_eq!(p.stdout, "a\n\nb");
-        assert_eq!(p.stderr, "oops");
-        assert_eq!(p.exit_code, Some(2));
-        let p = parse_shell_output("(no output)\n\nExit code: 0");
-        assert_eq!(p.stdout, "");
-        assert_eq!(p.exit_code, Some(0));
-        let p = parse_shell_output("stderr:\nbad");
-        assert_eq!(p.stderr, "bad");
+    fn shell_output_previews_head_and_error_tail() {
+        let out: String = (1..=30).map(|i| format!("{i}\n")).collect();
+        let lines = shell_result_lines(&out, "ls: nope\n", Some(2), None, 60, false);
+        assert_eq!(lines[0], "1");
+        assert!(lines.contains(&"… +21 lines".to_string()));
+        assert!(lines.contains(&"ls: nope".to_string()));
+        assert_eq!(lines.last().unwrap(), "Exit code 2");
+        assert!(!lines.iter().any(|l| l.contains("stdout:") || l.contains("Exit code: ")));
+        let lines = shell_result_lines("", "", Some(0), Some("/very/long/path/to/the/session/tool-output/shell-abc.txt"), 30, false);
+        assert_eq!(lines[0], "(No output)");
+        assert!(lines[1].starts_with("Full output: …/"));
+        assert!(theme::str_width(&lines[1]) <= 30);
+    }
+
+    #[test]
+    fn placeholders_never_assume_project_tooling() {
+        for turn in 0..8 {
+            let text = placeholder(turn, Some("src/app.py"));
+            assert!(!text.contains("lint"), "{text}");
+            assert!(!placeholder(turn, None).contains('@'));
+        }
     }
 
     #[test]
