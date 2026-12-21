@@ -1582,7 +1582,7 @@ pub(crate) mod tests {
             permissions: permissions.clone(),
             hooks: Arc::new(HookEngine::default()),
             mcp: Arc::new(McpManager::default()),
-            agents: BTreeMap::new(),
+            agents: crate::context::builtin_agents().into_iter().map(|a| (a.name.clone(), a)).collect(),
             auto_verify: false,
             verbose: false,
             interactive: false,

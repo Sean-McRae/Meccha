@@ -521,6 +521,15 @@ impl Agent {
     fn persist_message(&mut self, message: &Message) {
         if let Some(session) = &mut self.session {
             let _ = session.append_message(message);
+        } else if self.depth > 0 {
+            // Subagents log as they go, so a crash mid-run stays resumable.
+            let _ = crate::sessions::append_log_record(
+                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+                &crate::sessions::SessionRecord::Message {
+                    message: message.clone(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                },
+            );
         }
     }
 
@@ -807,6 +816,11 @@ impl Agent {
         if let Some(session) = &mut self.session {
             let _ = session.set_summary(&summary);
             let _ = session.save_snapshot(&self.messages);
+        } else if self.depth > 0 {
+            let _ = crate::sessions::append_log_record(
+                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
+            );
         }
         let post = self
             .runtime
@@ -1443,6 +1457,15 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         // A previous run may have been killed mid-tool; close dangling calls
         // before appending the new user message so the request stays valid.
         self.repair_dangling_tool_uses("Interrupted before this tool finished.");
+        // First turn after restoring a session that died mid-turn: say so.
+        let resumed = self
+            .session
+            .as_mut()
+            .map(|session| std::mem::take(&mut session.resumed_mid_turn))
+            .unwrap_or(false);
+        if resumed {
+            effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
+        }
         let user_message = Message::user_text(effective_prompt);
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
@@ -2161,6 +2184,16 @@ fn load_subagent_meta(dir: &Path) -> Option<SubagentMeta> {
 }
 
 fn load_subagent_messages(dir: &Path) -> Result<Vec<Message>> {
+    // The incremental log is complete even when the run was killed before
+    // it could save messages.json.
+    let log = dir.join(crate::sessions::SUBAGENT_LOG);
+    if log.is_file() {
+        if let Ok(messages) = crate::sessions::read_message_log(&log) {
+            if !messages.is_empty() {
+                return Ok(messages);
+            }
+        }
+    }
     let text = std::fs::read_to_string(dir.join("messages.json"))
         .map_err(|e| anyhow!("saved subagent messages not found at {}: {e}", dir.display()))?;
     serde_json::from_str(&text).context("parsing saved subagent messages")
@@ -2823,6 +2856,84 @@ mod tests {
         let result = agent.run_turn("go", &None).await;
         assert_eq!(result.subtype, "error_empty_response");
         assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), MAX_EMPTY_RESPONSES + 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_died_mid_turn_resumes_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let mut store = SessionStore::create(cwd, "test", Some("resume-test-1".into()), None, None).unwrap();
+        store.append_message(&Message::user_text("Migrate the build to Bazel.")).unwrap();
+        store
+            .append_message(&Message::assistant_blocks(vec![Block::ToolUse {
+                id: "toolu_dead".into(),
+                name: "Bash".into(),
+                input: json!({"command": "make"}),
+            }]))
+            .unwrap();
+        // The process died here. Restart:
+        let (store, messages) = SessionStore::open(cwd, "resume-test-1").unwrap();
+        assert!(store.resumed_mid_turn);
+        let server = MockServer::start(vec![Reply::Text("resuming".into())]).await;
+        let mut agent = mock_agent(cwd, &server.url, 100_000);
+        agent.load_session(store, messages);
+        let result = agent.run_turn("continue", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let body = server.bodies.lock().unwrap()[0].clone();
+        let sent = body["messages"].to_string();
+        assert!(sent.contains("toolu_dead") && sent.contains("did not finish"), "{sent}");
+        assert!(sent.contains("continue") && sent.contains("session_resumed"), "{sent}");
+        // Only the first turn after the restore carries the note.
+        assert!(!agent.session.as_ref().unwrap().resumed_mid_turn);
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(cwd));
+    }
+
+    #[tokio::test]
+    async fn a_killed_subagent_can_be_resumed_from_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            Reply::Tool {
+                name: "Agent".into(),
+                input: json!({"description": "audit", "prompt": "Audit module A.", "subagent_type": "general-purpose"}),
+            },
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "echo finding-42"}) },
+            Reply::Text("Audit of A: finding-42.".into()),
+            Reply::Text("Parent done.".into()),
+        ])));
+        let server = MockServer::start_with(queue.clone()).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("audit", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let report = tool_texts(&agent);
+        let all: String = agent
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        let id = all.split("[agent_id: ").nth(1).and_then(|r| r.split(']').next()).unwrap().to_string();
+        let sub_dir = agent.session_dir.join("subagents").join(&id);
+        // Simulate a crash before the final save: only the live log remains.
+        let _ = std::fs::remove_file(sub_dir.join("messages.json"));
+        assert!(sub_dir.join(crate::sessions::SUBAGENT_LOG).is_file(), "{report}");
+        let start = server.hits.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut q = queue.lock().unwrap();
+            q.clear();
+            q.push_back(Reply::Tool { name: "Agent".into(), input: json!({"resume": id, "prompt": "Now audit module B."}) });
+            q.push_back(Reply::Text("Audit of B done.".into()));
+            q.push_back(Reply::Text("Parent done again.".into()));
+        }
+        let result = agent.run_turn("continue the audit", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        // The resumed subagent's request carried its earlier work.
+        let bodies = server.bodies.lock().unwrap();
+        let resumed = bodies[start + 1]["messages"].to_string();
+        assert!(resumed.contains("Audit module A.") && resumed.contains("finding-42"), "{resumed}");
+        assert!(resumed.contains("Now audit module B."), "{resumed}");
     }
 
     #[tokio::test]

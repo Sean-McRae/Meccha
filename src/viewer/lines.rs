@@ -180,7 +180,7 @@ impl EventBuilder {
             return;
         }
         // Hook context rides along after the prompt it belongs to.
-        match text.find("\n\n<hook_context>") {
+        match ["\n\n<hook_context>", "\n\n<session_resumed>"].iter().filter_map(|tag| text.find(tag)).min() {
             Some(pos) => {
                 self.events.push(Event::User(text[..pos].to_string()));
                 self.events.push(Event::Meta(text[pos..].trim().to_string()));

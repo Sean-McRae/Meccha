@@ -63,6 +63,9 @@ pub struct SessionInfo {
 pub struct SessionStore {
     pub meta: SessionMeta,
     pub path: PathBuf,
+    /// Set when a loaded history stopped mid-turn (the process died or the
+    /// turn was cut off): the next turn tells the model it is resuming.
+    pub resumed_mid_turn: bool,
 }
 
 pub fn sessions_root() -> PathBuf {
@@ -131,6 +134,37 @@ fn parse_records(path: &Path) -> Result<(SessionMeta, Vec<Message>, Option<Strin
         meta.title = Some(t.clone());
     }
     Ok((meta, messages, title, summary))
+}
+
+/// Append-only message log of a subagent (no metadata record): message and
+/// snapshot records, written as the subagent works so a crash loses nothing.
+pub const SUBAGENT_LOG: &str = "transcript.jsonl";
+
+pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{}", serde_json::to_string(record)?)?;
+    Ok(())
+}
+
+/// The live history in a message log (streamed; a snapshot resets it), with
+/// calls that never got a result closed.
+pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
+    use std::io::BufRead as _;
+    let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut messages = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        match serde_json::from_str::<SessionRecord>(line.trim()) {
+            Ok(SessionRecord::Message { message, .. }) => messages.push(message),
+            Ok(SessionRecord::Snapshot { messages: snapshot }) => messages = snapshot,
+            _ => {}
+        }
+    }
+    close_dangling_tool_calls(&mut messages);
+    Ok(messages)
 }
 
 /// What a session listing needs, without deserializing every message: a
@@ -241,7 +275,7 @@ impl SessionStore {
             "{}",
             serde_json::to_string(&SessionRecord::Meta { meta: meta.clone() })?
         )?;
-        Ok(Self { meta, path })
+        Ok(Self { meta, path, resumed_mid_turn: false })
     }
 
     pub fn open(cwd: &Path, id: &str) -> Result<(Self, Vec<Message>)> {
@@ -262,11 +296,12 @@ impl SessionStore {
             candidate = found.ok_or_else(|| anyhow!("session '{id}' was not found"))?;
         }
         let (meta, mut messages, _, _) = parse_records(&candidate)?;
-        close_dangling_tool_calls(&mut messages);
+        let resumed_mid_turn = ended_mid_turn(&mut messages);
         Ok((
             Self {
                 meta,
                 path: candidate,
+                resumed_mid_turn,
             },
             messages,
         ))
@@ -303,8 +338,8 @@ impl SessionStore {
             if messages.is_empty() {
                 continue;
             }
-            close_dangling_tool_calls(&mut messages);
-            return Ok(Some((Self { meta, path }, messages)));
+            let resumed_mid_turn = ended_mid_turn(&mut messages);
+            return Ok(Some((Self { meta, path, resumed_mid_turn }, messages)));
         }
         Ok(None)
     }
@@ -589,6 +624,18 @@ pub fn export_markdown(messages: &[Message], meta: Option<&SessionMeta>) -> Stri
     format!("{}\n", out.trim_end())
 }
 
+/// Repair a loaded history and say whether it stopped mid-turn: a call
+/// left without a result, or a last message from the user side (a prompt
+/// or tool results the model never answered).
+fn ended_mid_turn(messages: &mut Vec<Message>) -> bool {
+    let closed = close_dangling_tool_calls(messages);
+    closed > 0 || messages.last().map(|m| m.role == "user").unwrap_or(false)
+}
+
+/// The note that opens the first turn after a session that stopped
+/// mid-turn is resumed.
+pub const RESUMED_NOTE: &str = "<session_resumed>\nThis session was restored after the previous run stopped mid-task (the process exited, the machine restarted, or the turn was cut off). The persisted mission, todos and tasks are in the system prompt. Tool calls that were running did not finish, and background processes from that run may be gone. Check the real state first (files, git status, running processes, background task logs), then carry on with the open work.\n</session_resumed>";
+
 /// Close tool calls that never got a result (a session killed mid-tool), so
 /// the history is valid for the next request. Missing results are added at
 /// the start of the following user message, or as a new user message.
@@ -730,6 +777,7 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[2].text(), "next");
         assert_eq!(prompt_timeline(&store.path).len(), 2);
+        let _ = fs::remove_dir_all(project_sessions_dir(cwd));
     }
 
     fn tool_use(id: &str) -> Message {

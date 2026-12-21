@@ -140,7 +140,7 @@ pub fn user_requests(messages: &[Message]) -> Vec<String> {
             continue;
         }
         let text = message.text();
-        let text = text.trim();
+        let text = text.split("\n\n<session_resumed>").next().unwrap_or("").trim();
         let text = match text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")) {
             Some(steer) => format!("(steering) {}", steer.trim()),
             None if text.is_empty() || is_injected(text) => continue,
