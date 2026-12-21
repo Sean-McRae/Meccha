@@ -500,7 +500,21 @@ pub fn export_markdown(messages: &[Message], meta: Option<&SessionMeta>) -> Stri
                 } else {
                     out.push_str(&format!("● {verb}({target})\n"));
                 }
-                if let Some(result) = &call.result {
+                // Reads and edits read best as the transcript's one-line
+                // summary; everything else keeps a short fenced result.
+                let summary = match (call.name.as_str(), &call.result, call.is_error) {
+                    ("Read", Some(result), false) => {
+                        let n = result.lines().count();
+                        Some(format!("Read {n} line{}", if n == 1 { "" } else { "s" }))
+                    }
+                    ("Edit" | "MultiEdit" | "NotebookEdit", Some(result), false) => {
+                        result.lines().next().map(|l| relative(l.trim_end_matches('.')))
+                    }
+                    _ => None,
+                };
+                if let Some(summary) = summary {
+                    out.push_str(&format!("  ⎿ {summary}\n"));
+                } else if let Some(result) = &call.result {
                     let result = relative(crate::viewer::lines::strip_ansi(result).trim_end());
                     let lines: Vec<&str> = result.lines().collect();
                     if !lines.is_empty() {
@@ -601,6 +615,7 @@ pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
         if message.role != "user" || message.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
             continue;
         }
+        // Steering (`<steer>`) belongs to the running turn's prompt.
         let text = message.text();
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.starts_with('<') {
@@ -701,8 +716,8 @@ mod tests {
         let md = export_markdown(&messages, Some(&meta));
         assert!(md.starts_with("# Fix the parser\n"));
         assert!(md.contains("> fix it\n"));
-        assert!(md.contains("● Read(src/x.rs)\n"));
-        assert!(md.contains("src/y.rs") && !md.contains("/work/proj/src"));
+        assert!(md.contains("● Read(src/x.rs)\n  ⎿ Read 2 lines\n"));
+        assert!(!md.contains("/work/proj/src"));
         assert!(!md.contains("## User") && !md.contains("\"file_path\""));
         assert!(default_export_path(&meta).ends_with("exports/0e923b4b-fix-the-parser.md"));
     }

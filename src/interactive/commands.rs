@@ -219,8 +219,7 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
             if let Some(chars) = chars {
                 line.push_str(&format!(" · summary {} chars", theme::format_tokens(chars)));
             }
-            line.push_str(" · ctrl+o shows the summary");
-            out_ok(&line, color);
+            out_ok_hint(&line, "ctrl+o shows the summary", color);
         }
         Some(Err(err)) => out_err(&format!("{err:#}"), color),
     }
@@ -291,7 +290,7 @@ pub(crate) async fn handle_slash(
             set_resumed(false);
             let short: String = old_id.chars().take(8).collect();
             if old_saved {
-                out_ok(&format!("New session · previous saved as {short} (meccha -r {short})"), color);
+                out_ok_hint("New session", &format!("previous saved as {short} · meccha -r {short}"), color);
             } else {
                 out_ok("New session", color);
             }
@@ -706,7 +705,7 @@ pub(crate) async fn handle_slash(
                     }
                 }
                 write_out("\n");
-                out_note("# <lesson> remembers something · loaded into every session here", color);
+                out_note("# <lesson> remembers one · all load in every session", color);
             }
         }
         "skills" => {
@@ -949,14 +948,17 @@ pub(crate) async fn handle_slash(
                 // Newest prompt first; rewinding to a prompt restores every
                 // change made since it was sent.
                 let cwd = agent.runtime.cwd.clone();
-                let width = out_width().saturating_sub(14);
+                // Room for one row inside the picker frame after `❯ 1. `.
+                let width = crate::select::body_width(theme::terminal_width()).saturating_sub(5 + groups.len().to_string().len());
                 let rows: Vec<(String, String)> = groups
                     .iter()
                     .rev()
                     .map(|group| {
                         let prompt = group.prompt.as_deref().unwrap_or("Changes before the first prompt");
+                        let time = clock_time(&group.time);
+                        let room = width.saturating_sub(theme::str_width(&time) + 2);
                         (
-                            format!("{}  {}", clock_time(&group.time), shorten(prompt.lines().next().unwrap_or(""), width)),
+                            format!("{time} · {}", shorten(prompt.lines().next().unwrap_or(""), room.saturating_sub(1))),
                             files_summary(&group.files, &cwd, width),
                         )
                     })
@@ -1146,7 +1148,11 @@ pub(crate) async fn handle_slash(
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&path, markdown)?;
-            out_ok(&format!("Exported to {}", nice_path(&path, &agent.runtime.cwd)), color);
+            let shown = nice_path(&path, &agent.runtime.cwd);
+            match shown.rsplit_once('/') {
+                Some((dir, name)) if args.is_empty() => out_ok_hint(&format!("Exported {name}"), &format!("in {dir}"), color),
+                _ => out_ok(&format!("Exported to {shown}"), color),
+            }
         }
         "learn" => {
             if args.trim().is_empty() {

@@ -198,7 +198,7 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) {
         None
     };
     if let Some(tip) = tip {
-        write_out(&theme::status_note(tip, color));
+        out_note(tip, color);
     }
 }
 
@@ -929,17 +929,20 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
         .filter(|f| !f.body.is_empty())
         .map(|f| (f, crate::render::unified_diff_lines(&f.body, body_width, color)))
         .collect();
-    let rows: usize = rendered.iter().map(|(_, lines)| lines.len() + 2).sum();
     if rendered.is_empty() {
         return;
     }
-    if path.is_empty() && rows > DIFF_INLINE_ROWS {
-        write_out("\n");
-        let example = files.iter().find(|f| !f.body.is_empty()).map(|f| f.path.as_str()).unwrap_or("<path>");
-        out_note(&format!("{rows} lines of changes · /diff {example} shows one file in full"), color);
-        return;
-    }
+    // Print whole files while they fit the budget; name the rest so one
+    // `/diff <path>` shows each in full. A single path is never cut.
+    let mut budget = if path.is_empty() { DIFF_INLINE_ROWS } else { usize::MAX };
+    let mut skipped: Vec<&FileDiff> = Vec::new();
     for (file, lines) in rendered {
+        if lines.len() + 2 > budget {
+            skipped.push(file);
+            budget = 0;
+            continue;
+        }
+        budget -= lines.len() + 2;
         write_out(&format!(
             "\n    {}  {}\n",
             theme::paint_bold(theme::TEXT, &theme::fit_path(&file.path, body_width.saturating_sub(12)), color),
@@ -948,6 +951,18 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
         for line in lines {
             write_out(&format!("    {line}\n"));
         }
+    }
+    if let Some(first) = skipped.first() {
+        let names: Vec<&str> = skipped.iter().map(|f| f.path.as_str()).collect();
+        write_out("\n");
+        out_note(
+            &format!(
+                "Not shown: {} · /diff {} shows a file in full",
+                shorten(&names.join(", "), 60),
+                first.path
+            ),
+            color,
+        );
     }
 }
 
@@ -1312,6 +1327,20 @@ pub(crate) fn out_note(text: &str, color: bool) {
 
 pub(crate) fn out_ok(text: &str, color: bool) {
     write_out(&theme::status_ok(text, color));
+}
+
+/// `✓ text · hint` with the hint muted, or the hint on its own muted line
+/// under the check when both do not fit on one line.
+pub(crate) fn out_ok_hint(text: &str, hint: &str, color: bool) {
+    let room = out_width().saturating_sub(4);
+    if theme::str_width(text) + 3 + theme::str_width(hint) <= room {
+        out_ok(&format!("{text} {}", theme::paint_hex(theme::MUTED, &format!("· {hint}"), color)), color);
+    } else {
+        out_ok(text, color);
+        for part in theme::wrap_plain(hint, room.saturating_sub(2)) {
+            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &part, color)));
+        }
+    }
 }
 
 pub(crate) fn out_err(text: &str, color: bool) {
