@@ -269,6 +269,26 @@ fn compact_tool_lines(lines: Vec<String>, color: bool) -> Vec<String> {
     out
 }
 
+/// A tool call with its result shortened the way the live transcript
+/// summarizes it: `Read N lines`, and only the first line of an edit result.
+fn replay_call(call: &crate::viewer::lines::ToolCall) -> crate::viewer::lines::ToolCall {
+    let mut call = call.clone();
+    if call.is_error {
+        return call;
+    }
+    if let Some(result) = &call.result {
+        let summary = match call.name.as_str() {
+            "Read" => Some(format!("Read {}", pluralize(result.lines().count(), "line"))),
+            "Edit" | "MultiEdit" | "NotebookEdit" => result.lines().next().map(|l| l.trim_end_matches('.').to_string()),
+            _ => None,
+        };
+        if summary.is_some() {
+            call.result = summary;
+        }
+    }
+    call
+}
+
 /// The tail of a conversation in the transcript grammar: the last few user
 /// prompts and everything after them, tool results collapsed. Returns the
 /// lines and how many earlier prompts were left out.
@@ -294,7 +314,7 @@ pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd
                 .collect(),
             Event::Text(text) => prose_block(text, &ctx),
             Event::Tool(call) => {
-                compact_tool_lines(tool_block(call, true, &ctx).0, color)
+                compact_tool_lines(tool_block(&replay_call(call), true, &ctx).0, color)
             }
             Event::Meta(_) | Event::Thinking(_) | Event::Notice(_) | Event::Report(_) => continue,
         };
@@ -441,6 +461,17 @@ pub(crate) enum Picked {
 /// An arrow-key picker (`crate::select`) titled `title`. Rows are
 /// (label, description); `current` is focused first and marked with ✓.
 pub(crate) fn pick(title: &str, rows: &[(String, String)], current: Option<usize>, color: bool) -> Picked {
+    pick_with(title, None, rows, current, color)
+}
+
+/// `pick` with a bold question above the choices.
+pub(crate) fn pick_with(
+    title: &str,
+    question: Option<&str>,
+    rows: &[(String, String)],
+    current: Option<usize>,
+    color: bool,
+) -> Picked {
     let Some(mut dialog) = crate::select::Dialog::open(color) else {
         return Picked::Unavailable;
     };
@@ -458,6 +489,7 @@ pub(crate) fn pick(title: &str, rows: &[(String, String)], current: Option<usize
         .collect();
     let mut spec = crate::select::SelectSpec::new(choices, color);
     spec.title = Some(title.to_string());
+    spec.question = question.map(str::to_string);
     spec.initial = current.unwrap_or(0);
     spec.hints = vec![("↑↓", "to move"), ("enter", "to select"), ("esc", "to cancel")];
     match dialog.select(&spec) {
@@ -864,7 +896,11 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
     let dels: usize = files.iter().map(|f| f.dels).sum();
     out_heading_with(
         "Diff",
-        &format!("{} file{} · +{adds} -{dels}", files.len(), if files.len() == 1 { "" } else { "s" }),
+        &format!(
+            "{} · {}",
+            pluralize(files.len(), "file"),
+            crate::viewer::lines::strip_ansi(&diff_counts(adds, dels, false, false))
+        ),
         color,
     );
     // Summary: `M  src/x.py  +12 -3`.
@@ -1303,4 +1339,63 @@ pub(crate) fn relative_time(rfc3339: &str) -> String {
 /// Display a path for output: relative to the working directory, `~` for home.
 pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
     theme::display_path(&path.display().to_string(), cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn checkpoints_group_by_prompt() {
+        let t = |s: i64| Utc.timestamp_opt(1_700_000_000 + s, 0).unwrap();
+        let prompts = vec![(t(10), "first".to_string()), (t(100), "second".to_string())];
+        let cps = vec![
+            (t(5), PathBuf::from("/w/early.rs"), true),
+            (t(20), PathBuf::from("/w/a.rs"), true),
+            (t(30), PathBuf::from("/w/a.rs"), true),
+            (t(40), PathBuf::from("/w/new.rs"), false),
+            (t(120), PathBuf::from("/w/b.rs"), true),
+        ];
+        let groups = group_checkpoints(&cps, &prompts);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].prompt, None);
+        assert_eq!(groups[1].prompt.as_deref(), Some("first"));
+        assert_eq!(groups[1].first, 1);
+        assert_eq!(groups[1].files, vec![(PathBuf::from("/w/a.rs"), false), (PathBuf::from("/w/new.rs"), true)]);
+        assert_eq!(groups[2].first, 4);
+        assert_eq!(files_summary(&groups[1].files, Path::new("/w"), 80), "a.rs, new.rs (new)");
+    }
+
+    #[test]
+    fn git_diff_is_split_per_file() {
+        let text = "diff --git a/src/x.py b/src/x.py\nindex 1..2 100644\n--- a/src/x.py\n+++ b/src/x.py\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n+d\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n";
+        let files = parse_git_diff(text);
+        assert_eq!(files.len(), 2);
+        assert_eq!((files[0].path.as_str(), files[0].status, files[0].adds, files[0].dels), ("src/x.py", 'M', 2, 1));
+        assert!(files[0].body.starts_with("@@"));
+        assert_eq!((files[1].path.as_str(), files[1].status, files[1].adds), ("new.txt", 'A', 1));
+    }
+
+    #[test]
+    fn replay_summarizes_reads_and_edits() {
+        use crate::viewer::lines::ToolCall;
+        let read = ToolCall { name: "Read".into(), result: Some("a\nb\nc".into()), ..ToolCall::default() };
+        assert_eq!(replay_call(&read).result.as_deref(), Some("Read 3 lines"));
+        let edit = ToolCall { name: "Edit".into(), result: Some("Updated x.\n--- before".into()), ..ToolCall::default() };
+        assert_eq!(replay_call(&edit).result.as_deref(), Some("Updated x"));
+    }
+
+    #[test]
+    fn replay_keeps_the_last_prompts() {
+        let mut messages = Vec::new();
+        for i in 0..9 {
+            messages.push(Message::user_text(format!("prompt {i}")));
+            messages.push(Message::assistant_text(format!("answer {i}")));
+        }
+        let (lines, skipped) = replay_lines(&messages, &[], Path::new("/"), 80, false);
+        assert_eq!(skipped, 3);
+        let text = lines.join("\n");
+        assert!(!text.contains("prompt 2") && text.contains("prompt 3") && text.contains("answer 8"));
+    }
 }

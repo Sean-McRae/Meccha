@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(provider_problem(&cfg(), "built-in"), Some(ProviderProblem::NotConfigured));
         let (ok, text) = auth_status(&cfg(), "built-in");
         assert!(!ok);
-        assert!(text.contains("No provider"));
+        assert_eq!(text, "no API key");
     }
 
     #[test]

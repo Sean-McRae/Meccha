@@ -31,14 +31,13 @@ fn reverted_files(message: &str) -> Vec<(PathBuf, bool)> {
 fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(PathBuf, bool)], list: bool, color: bool) {
     let cwd = agent.runtime.cwd.clone();
     out_ok(headline, color);
-    let width = out_width().saturating_sub(16);
+    let width = out_width().saturating_sub(14);
     for (path, removed) in files.iter().filter(|_| list) {
-        let verb = if *removed { "removed" } else { "restored" };
+        let verb = if *removed { "removed " } else { "restored" };
         write_out(&format!(
-            "    {} {}  {}\n",
-            theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
-            theme::paint_hex(theme::TEXT, &theme::fit_path(&nice_path(path, &cwd), width), color),
-            theme::paint_hex(theme::MUTED, verb, color)
+            "    {}  {}\n",
+            theme::paint_hex(theme::MUTED, verb, color),
+            theme::paint_hex(theme::TEXT, &theme::fit_path(&nice_path(path, &cwd), width), color)
         ));
     }
     let list: Vec<String> = files
@@ -945,6 +944,7 @@ pub(crate) async fn handle_slash(
                 return Ok(false);
             }
             let total = agent.state.checkpoints.lock().unwrap().len();
+            let mut rewind_target: Option<String> = None;
             let count = if args.trim().is_empty() {
                 // Newest prompt first; rewinding to a prompt restores every
                 // change made since it was sent.
@@ -974,12 +974,26 @@ pub(crate) async fn handle_slash(
                 };
                 let group = &groups[index];
                 let undone = total - group.first;
-                let files: usize = groups[index..].iter().map(|g| g.files.len()).sum();
+                let mut touched: Vec<&PathBuf> = groups[index..].iter().flat_map(|g| g.files.iter().map(|(p, _)| p)).collect();
+                touched.sort();
+                touched.dedup();
+                let question = match &group.prompt {
+                    Some(prompt) => format!(
+                        "Restore code to before \"{}\" ({})?",
+                        shorten(prompt.lines().next().unwrap_or(""), 60),
+                        clock_time(&group.time)
+                    ),
+                    None => "Restore code to before the first prompt?".to_string(),
+                };
+                rewind_target = group.prompt.clone();
                 let confirm = vec![
-                    (format!("Yes, restore {}", pluralize(files, "file")), "The conversation stays; Meccha is told what changed".to_string()),
-                    ("No".to_string(), String::new()),
+                    (
+                        format!("Yes, restore {}", pluralize(touched.len(), "file")),
+                        "The conversation stays; Meccha is told what changed".to_string(),
+                    ),
+                    ("No, keep the files".to_string(), String::new()),
                 ];
-                match pick("Confirm rewind", &confirm, None, color) {
+                match pick_with("Rewind", Some(&question), &confirm, None, color) {
                     Picked::Chosen(0) => undone,
                     _ => {
                         out_note("Rewind cancelled · no files changed", color);
@@ -999,7 +1013,14 @@ pub(crate) async fn handle_slash(
             match rewind_checkpoints(&ctx, count) {
                 Ok(message) => {
                     let files = reverted_files(&message);
-                    let headline = format!("Rewound {}", pluralize(count, "change"));
+                    let headline = match &rewind_target {
+                        Some(prompt) => format!(
+                            "Rewound to before \"{}\" · {}",
+                            shorten(prompt.lines().next().unwrap_or(""), 48),
+                            pluralize(files.len(), "file")
+                        ),
+                        None => format!("Rewound {} · {}", pluralize(count, "change"), pluralize(files.len(), "file")),
+                    };
                     report_revert(agent, "/rewind", &headline, &files, true, color);
                 }
                 Err(err) => out_err(&format!("Rewind failed: {err:#}"), color),
@@ -1204,4 +1225,25 @@ pub(crate) async fn handle_slash(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revert_messages_are_parsed_and_deduped() {
+        let files = reverted_files("Rewound 3 checkpoint(s):\n- Restored /w/a.rs\n- Removed newly created file /w/n.rs\n- Restored /w/a.rs");
+        assert_eq!(files, vec![(PathBuf::from("/w/n.rs"), true), (PathBuf::from("/w/a.rs"), false)]);
+        assert_eq!(reverted_files("Restored /w/b.rs"), vec![(PathBuf::from("/w/b.rs"), false)]);
+    }
+
+    #[test]
+    fn usage_is_one_line() {
+        let usage = crate::provider::Usage { input_tokens: 8_100, output_tokens: 3_100, ..Default::default() };
+        let line = usage_line(&usage, None, false);
+        assert!(line.starts_with("11k tokens this session (8.1k in · 3.1k out)"), "{line}");
+        assert!(line.ends_with("pricing not configured"));
+        assert!(usage_line(&usage, None, true).contains("since resume"));
+    }
 }
