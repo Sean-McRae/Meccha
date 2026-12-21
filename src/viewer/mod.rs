@@ -337,10 +337,14 @@ impl App {
                 (title, right)
             }
         };
+        // The pointer sits on the block's first visible row, so a long block
+        // scrolled past its header still shows as selected.
         let sel_line = view
             .sel
             .and_then(|event| view.doc.item_for_event(event))
-            .map(|i| view.doc.items[i].start);
+            .map(|i| &view.doc.items[i])
+            .filter(|item| item.end > view.top)
+            .map(|item| item.start.max(view.top));
         let current_hit = view.search.current.and_then(|c| view.search.hits.get(c));
         let mut body = Vec::with_capacity(body_h);
         for line_no in view.top..(view.top + body_h).min(view.doc.len()) {
@@ -566,7 +570,7 @@ impl App {
     fn activate(&mut self, body_h: usize) -> Flow {
         let records = &self.records;
         let Some(View::Doc(view)) = self.stack.last_mut() else { return Flow::Stay };
-        let visible = |item: &lines::Item, top: usize| item.start >= top && item.start < top + body_h;
+        let visible = |item: &lines::Item, top: usize| item.start < top + body_h && item.end > top;
         let selected = view
             .sel
             .and_then(|e| view.doc.item_for_event(e))
@@ -603,11 +607,12 @@ impl App {
 /// Rebuild the transcript after folding changes, keeping the selected item
 /// (or else the block at the top) on the same screen row.
 fn rebuild_anchored(view: &mut DocView, ctx: &RenderCtx, body_h: usize) {
-    let on_screen = |start: usize, top: usize| start >= top && start < top + body_h;
+    let top = view.top;
     let selected = view
         .sel
-        .and_then(|e| view.doc.item_for_event(e).map(|i| (e, view.doc.items[i].start)))
-        .filter(|(_, start)| on_screen(*start, view.top));
+        .and_then(|e| view.doc.item_for_event(e).map(|i| (e, &view.doc.items[i])))
+        .filter(|(_, item)| item.start < top + body_h && item.end > top)
+        .map(|(e, item)| (e, item.start));
     let anchor = selected.or_else(|| {
         let event = view.doc.blocks.iter().rposition(|start| *start <= view.top)?;
         Some((event, view.doc.blocks[event]))
@@ -636,10 +641,11 @@ fn select_step(view: &mut DocView, dir: isize, body_h: usize) {
     let top = view.top;
     let bottom = top + body_h;
     let on_screen = |start: usize| start >= top && start < bottom;
+    let visible = |item: &lines::Item| item.start < bottom && item.end > top;
     let current = view
         .sel
         .and_then(|e| view.doc.item_for_event(e))
-        .filter(|i| on_screen(view.doc.items[*i].start));
+        .filter(|i| visible(&view.doc.items[*i]));
     let candidate = if dir > 0 {
         match current {
             Some(i) => view.doc.items.get(i + 1),
@@ -651,6 +657,11 @@ fn select_step(view: &mut DocView, dir: isize, body_h: usize) {
             None => view.doc.items.iter().rev().find(|item| item.start < bottom),
         }
     };
+    if let Some(item) = candidate.filter(|item| current.is_none() && !on_screen(item.start) && visible(item)) {
+        // A long block fills the screen: select it where it is.
+        view.sel = Some(item.event);
+        return;
+    }
     match candidate {
         Some(item) if on_screen(item.start) => {
             view.sel = Some(item.event);
