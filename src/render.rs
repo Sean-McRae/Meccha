@@ -2373,7 +2373,10 @@ fn report_preview(lines: &[String]) -> Option<String> {
         l.starts_with('#') || l.starts_with('|') || l.starts_with("---") || l.starts_with("===") || l.ends_with(':')
     };
     for line in lines {
-        let line = line.trim();
+        // Emphasis markers would show literally in the one-line preview
+        // (`**Assumptions:**` → `Assumptions:**`).
+        let plain = line.replace("**", "").replace("__", "").replace('`', "");
+        let line = plain.trim();
         if structural(line) {
             continue;
         }
@@ -3953,6 +3956,12 @@ mod tests {
         let rows = plain(&render_table(&raw, 24, false));
         assert_eq!(rows[0], "File: src/render.rs");
         assert!(rows.iter().any(|r| r.starts_with("Status: active")), "{rows:?}");
+    }
+
+    #[test]
+    fn report_preview_drops_emphasis_markers() {
+        let lines = vec!["**Assumptions:**".to_string(), "The **parser** leaks `buf` on error.".to_string()];
+        assert_eq!(super::report_preview(&lines).as_deref(), Some("The parser leaks buf on error."));
     }
 
     #[test]
