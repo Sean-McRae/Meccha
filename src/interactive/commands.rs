@@ -772,7 +772,9 @@ pub(crate) async fn handle_slash(
                     }
                 };
                 let cwd = agent.runtime.cwd.clone();
-                if !crate::viewer::open_subagents(records.clone(), focus, &cwd, color) {
+                let state = agent.state.clone();
+                let source: crate::viewer::RecordSource = Box::new(move || state.subagents.lock().unwrap().clone());
+                if !crate::viewer::open_subagents_live(records.clone(), Some(source), focus, &cwd, color) {
                     match focus {
                         Some(index) => print_subagent_detail(&records[index], &records, &cwd, color),
                         None => print_subagent_list(&records, color),

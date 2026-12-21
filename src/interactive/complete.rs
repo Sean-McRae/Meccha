@@ -334,8 +334,13 @@ pub(crate) fn real_cols() -> usize {
 }
 
 /// Width of the composer rules and footer.
+/// Width of the composer frame, idle or mid-turn (the live composer uses the
+/// same width, so the frame never changes size when a turn starts or ends).
+/// One column short of the edge: a row that fills the last column is joined
+/// with the next one when the terminal reflows it after a resize, which
+/// strands blank rows and stale frames.
 pub(crate) fn composer_width() -> usize {
-    real_cols().min(theme::MAX_CONTENT_WIDTH)
+    real_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH)
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
@@ -398,6 +403,8 @@ pub(crate) fn middle_ellipsis(text: &str, max: usize) -> String {
 pub(crate) enum ComposerAction {
     ClearScreen,
     Transcript,
+    /// ↓ on an empty composer while agents run in the background.
+    Agents,
     /// Redraw the composer with `saved_input` (used for `\`+Enter newlines,
     /// which rustyline cannot express as a single command).
     Reenter,
@@ -644,16 +651,16 @@ fn input_tint(line: &str) -> Option<&'static str> {
 pub(crate) const RAW_PROMPT: &str = "❯ ";
 
 /// Redraw the top rule on the row above the prompt, then return to the prompt
-/// row. Zero net cursor movement. `fragments` rows above it are blanked first:
-/// after the terminal narrows, it re-wraps the previous wider rule into
-/// several rows and only the last one would be repainted.
+/// row. After the terminal narrows, it re-wraps the previous wider rule into
+/// several rows: the `fragments` rows above the last one are deleted (not
+/// blanked), pulling the prompt up with them, so resizes never leave a
+/// growing gap above the composer. The cursor ends on the prompt row.
 fn top_rule(width: usize, hex: &str, color: bool, fragments: usize) -> String {
-    let mut out = String::from("\x1b[A");
+    let mut out = String::new();
     if fragments > 0 {
-        for _ in 0..fragments {
-            out.push_str("\x1b[A\r\x1b[2K");
-        }
-        out.push_str(&format!("\x1b[{fragments}B"));
+        out.push_str(&format!("\x1b[{}A\r\x1b[{fragments}M", fragments + 1));
+    } else {
+        out.push_str("\x1b[A");
     }
     out.push_str(&format!("\r\x1b[2K{}\x1b[B\r", rule(width, hex, color)));
     out
@@ -750,7 +757,11 @@ fn footer(state: &ComposerState, line: &str, color: bool) -> String {
     } else if line.starts_with('#') {
         theme::paint_hex(theme::MODE_MEMORY, "# to remember", color)
     } else if line.is_empty() {
-        theme::paint_hex(theme::MUTED, "? for shortcuts", color)
+        match crate::panel::running_agents() {
+            0 => theme::paint_hex(theme::MUTED, "? for shortcuts", color),
+            1 => theme::paint_hex(theme::MUTED, "1 agent running · ↓ to view", color),
+            n => theme::paint_hex(theme::MUTED, &format!("{n} agents running · ↓ to view"), color),
+        }
     } else if line.contains('\n') {
         theme::paint_hex(theme::MUTED, "enter to send · \\⏎ for newline", color)
     } else {
@@ -1297,6 +1308,14 @@ impl ConditionalEventHandler for KeyHandler {
                 Some(Cmd::Repaint)
             }
             Key::Up | Key::Down => {
+                // ↓ on an empty composer opens the agents still running in
+                // the background (the footer says so).
+                if matches!(self.key, Key::Down) && line.is_empty() && crate::panel::running_agents() > 0 {
+                    let mut state = shared.state.lock().unwrap();
+                    state.action = Some(ComposerAction::Agents);
+                    state.saved_input = Some((String::new(), 0));
+                    return Some(Cmd::Interrupt);
+                }
                 let Some(menu) = shared.open_menu(line, pos) else {
                     shared.state.lock().unwrap().pending_history = true;
                     return None;

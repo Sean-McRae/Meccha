@@ -28,7 +28,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
 
 pub fn term_color_enabled(no_color: bool) -> bool {
-    !no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    theme::styling_enabled(no_color, std::io::stdout().is_terminal())
 }
 
 pub(crate) fn write_out(text: &str) {
@@ -60,6 +60,11 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     };
     let mut renderer = tokio::spawn(render_events(rx, opts));
     crate::input::set_turn_mode(mode_indicator(agent.permissions.current_mode(), true));
+    // The agent panel opens sessions from here while the turn runs. The
+    // session log has the main history; without one, snapshot it.
+    let log = agent.session.as_ref().map(|s| s.path.clone());
+    let snapshot: &[crate::provider::Message] = if log.is_some() { &[] } else { &agent.messages };
+    crate::panel::set_source(agent.state.clone(), &agent.runtime.cwd, color, log.as_deref(), snapshot);
     let interrupted = {
         let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
@@ -471,6 +476,11 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                             write_out(&theme::status_err(&format!("{err:#}"), color));
                         }
                     }
+                    Some(ComposerAction::Agents) => {
+                        if let Err(err) = handle_slash(&mut agent, "/subagents", color, verbose).await {
+                            write_out(&theme::status_err(&format!("{err:#}"), color));
+                        }
+                    }
                     Some(ComposerAction::ClearDraft) => {
                         if let Some((draft, _)) = pending.take() {
                             let _ = editor.add_history_entry(draft.trim());
@@ -509,6 +519,16 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         for warning in &end.warnings {
             write_out(&format!("Hook warning: {warning}\n"));
         }
+    }
+    // Say how to come back: sessions persist, which a new user can't know.
+    if agent.session.is_some() && !agent.messages.is_empty() {
+        let id: String = agent.session_id.chars().take(8).collect();
+        let tokens = agent.state.total_usage().total();
+        let mut line = format!("Session saved · meccha -r {id}");
+        if tokens > 0 {
+            line.push_str(&format!(" · {} tokens", theme::format_tokens(tokens as usize)));
+        }
+        write_out(&format!("\n  {}\n", theme::paint_hex(theme::MUTED, &line, color)));
     }
     theme::reset_canvas();
     Ok(())

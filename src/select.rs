@@ -149,6 +149,8 @@ impl Dialog {
             return None;
         }
         let lock = DIALOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // A dialog needs the user: leave the agent panel's viewer first.
+        crate::panel::close_viewer_and_wait();
         // Let the renderer print the pending tool header and clear its live
         // region first: once the dialog flag is up, renderer output is
         // deferred, which would push the header below the dialog.
