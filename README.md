@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.3.0-a78bfa?style=for-the-badge" alt="Version 0.3.0" />
+  <img src="https://img.shields.io/badge/version-v0.4.0-a78bfa?style=for-the-badge" alt="Version 0.4.0" />
 </p>
 
 <h1 align="center">Meccha</h1>

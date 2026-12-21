@@ -19,6 +19,12 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## v0.4.0 (2026-12-21)
+
+- `cargo test`: 270 + 5 passed, 2 ignored; release build warning-free.
+- Live (interactive, tmux): Bash streams its last lines while running and keeps them on Esc; typing into an open approval dialog lands in the draft and never answers it; swarm with `--max-parallel-agents 2` and 5 agents queues and drains in the agent panel.
+- Mock-provider tests cover unbounded retry with backoff (dead port, 5xx, 429 retry-after, stream cut off midway), compaction over 40 steps in a small context, loop nudges, empty-reply nudges, resumable subagents, and tool calls written as text (`<tool_call>`, `<function=…>`, `[TOOL_CALLS]`) being run instead of printed.
+
 ## Unit and compile checks
 
 - `cargo check` — clean, no warnings.
