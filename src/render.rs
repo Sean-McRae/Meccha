@@ -1997,19 +1997,42 @@ fn render_table(raw_rows: &[String], width: usize, color: bool) -> Vec<String> {
             widths[c] = widths[c].max(cell_w(cell));
         }
     }
-    let overhead = 3 * ncols.saturating_sub(1);
-    let avail = width.saturating_sub(overhead).max(ncols * 3);
-    while widths.iter().sum::<usize>() > avail {
-        let (index, widest) = widths
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, w)| **w)
-            .map(|(i, w)| (i, *w))
-            .unwrap_or((0, 0));
-        if widest <= 3 {
-            break;
+    // Each column's longest word: shrinking below it breaks words apart.
+    let mut min_widths = vec![1usize; ncols];
+    for row in &parsed {
+        for (c, cell) in row.iter().enumerate() {
+            let longest = cell
+                .split(|(ch, _)| *ch == ' ')
+                .map(|word| word.iter().map(|(ch, _)| theme::char_width(*ch)).sum::<usize>())
+                .max()
+                .unwrap_or(0);
+            min_widths[c] = min_widths[c].max(longest);
         }
+    }
+    let overhead = 3 * ncols.saturating_sub(1);
+    let avail = width.saturating_sub(overhead);
+    // Shrink the column with the most slack above its longest word first, so
+    // cells wrap between words; only when every column is at its longest
+    // word do words break.
+    while widths.iter().sum::<usize>() > avail {
+        let slack = (0..ncols)
+            .filter(|c| widths[*c] > min_widths[*c])
+            .max_by_key(|c| widths[*c] - min_widths[*c]);
+        let index = match slack {
+            Some(c) => c,
+            None => match (0..ncols).filter(|c| widths[*c] > 3).max_by_key(|c| widths[*c]) {
+                Some(c) => c,
+                None => break,
+            },
+        };
         widths[index] -= 1;
+    }
+    // Too narrow to read as a grid: columns squeezed under ~8 columns (or
+    // under their content) read better as `header: value` records.
+    let cramped = widths.iter().sum::<usize>() > avail
+        || (0..ncols).any(|c| widths[c] < TABLE_MIN_COL.min(cell_max(&parsed, c)));
+    if cramped {
+        return render_table_records(&parsed, width, color);
     }
     let sep = theme::paint_hex(theme::SUBTLE, " │ ", color);
     let mut out = Vec::new();
@@ -2043,6 +2066,52 @@ fn render_table(raw_rows: &[String], width: usize, color: bool) -> Vec<String> {
         if r == 0 {
             let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
             out.push(theme::paint_hex(theme::SUBTLE, &rule.join("─┼─"), color));
+        }
+    }
+    out
+}
+
+/// Narrowest column a table keeps before it switches to records.
+const TABLE_MIN_COL: usize = 8;
+
+fn cell_max(parsed: &[Vec<StyledChars>], c: usize) -> usize {
+    parsed
+        .iter()
+        .filter_map(|row| row.get(c))
+        .map(|cell| cell.iter().map(|(ch, _)| theme::char_width(*ch)).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+}
+
+/// A table too wide for the terminal, one record per row:
+/// `Header: value` lines (values wrapped under themselves), records apart.
+fn render_table_records(parsed: &[Vec<StyledChars>], width: usize, color: bool) -> Vec<String> {
+    let Some((header, body)) = parsed.split_first() else { return Vec::new() };
+    let names: Vec<String> = header.iter().map(|cell| cell.iter().map(|(ch, _)| *ch).collect()).collect();
+    let mut out = Vec::new();
+    for (r, row) in body.iter().enumerate() {
+        if r > 0 {
+            out.push(String::new());
+        }
+        for (c, cell) in row.iter().enumerate() {
+            let name = names.get(c).map(String::as_str).unwrap_or("");
+            let label = if name.trim().is_empty() { String::new() } else { format!("{}: ", name.trim()) };
+            let label_w = theme::str_width(&label);
+            // A long header gets its own line; the value hangs under it.
+            let own_line = label_w + 12 > width;
+            let indent = if own_line { 2 } else { label_w };
+            if own_line {
+                out.push(theme::paint_bold(theme::TEXT, label.trim_end(), color));
+            }
+            let parts = wrap_styled(cell, width.saturating_sub(indent).max(8));
+            for (i, part) in parts.iter().enumerate() {
+                let text = render_styled(part, color);
+                if i == 0 && !own_line {
+                    out.push(format!("{}{text}", theme::paint_bold(theme::TEXT, &label, color)));
+                } else {
+                    out.push(format!("{}{text}", " ".repeat(indent)));
+                }
+            }
         }
     }
     out
@@ -3615,6 +3684,57 @@ mod tests {
         let out = render_table(&rows, 24, false);
         assert!(out.iter().all(|r| theme::str_width(r) <= 24), "{out:?}");
         assert!(out.len() > 3);
+    }
+
+    #[test]
+    fn table_cells_wrap_between_words() {
+        let raw = vec![
+            "| Name | Description |".to_string(),
+            "|---|---|".to_string(),
+            "| repository | the place where code lives |".to_string(),
+        ];
+        let rows = plain(&render_table(&raw, 30, false));
+        assert!(rows.iter().any(|r| r.contains("repository")), "{rows:?}");
+        assert!(rows.iter().all(|r| theme::str_width(r) <= 30), "{rows:?}");
+    }
+
+    #[test]
+    fn cramped_tables_become_records() {
+        let raw = vec![
+            "| File | Purpose | Owner | Status |".to_string(),
+            "|---|---|---|---|".to_string(),
+            "| src/render.rs | interactive renderer | render team | active |".to_string(),
+        ];
+        let rows = plain(&render_table(&raw, 24, false));
+        assert_eq!(rows[0], "File: src/render.rs");
+        assert!(rows.iter().any(|r| r.starts_with("Status: active")), "{rows:?}");
+    }
+
+    #[test]
+    fn report_preview_skips_filler() {
+        let lines = vec![
+            "I have everything I need. The parser drops the last token on EOF.".to_string(),
+            "More detail".to_string(),
+        ];
+        assert_eq!(report_preview(&lines).unwrap(), "The parser drops the last token on EOF.");
+        let lines = vec!["## Summary".to_string(), "Let me summarize.".to_string(), "Found 3 bugs in calc.py.".to_string()];
+        assert_eq!(report_preview(&lines).unwrap(), "Found 3 bugs in calc.py.");
+    }
+
+    #[test]
+    fn read_counts_report_partial_reads() {
+        let out = "     1\ta\n     2\tb\n\n[... 198 more lines; call Read with offset=3 to continue ...]";
+        assert_eq!(read_counts(out), (2, Some(200)));
+        assert_eq!(read_counts("     1\ta\n     2\tb"), (2, None));
+        assert_eq!(read_counts("    10\ta\n    11\tb"), (2, Some(11)));
+    }
+
+    #[test]
+    fn grouped_reads_list_names() {
+        let items = vec![(true, "calc.py".to_string()), (true, "util.py".to_string()), (false, "def ".to_string())];
+        let rows = plain(&group_block(&items, 80, false));
+        assert_eq!(rows[0], "● Read 2 files, searched 1 pattern");
+        assert_eq!(rows[1], "  ⎿  calc.py, util.py, def  (ctrl+o to expand)");
     }
 
     #[test]
