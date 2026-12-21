@@ -398,6 +398,8 @@ pub(crate) fn middle_ellipsis(text: &str, max: usize) -> String {
 pub(crate) enum ComposerAction {
     ClearScreen,
     Transcript,
+    /// ↓ on an empty composer while agents run in the background.
+    Agents,
     /// Redraw the composer with `saved_input` (used for `\`+Enter newlines,
     /// which rustyline cannot express as a single command).
     Reenter,
@@ -745,7 +747,11 @@ fn footer(state: &ComposerState, line: &str, color: bool) -> String {
     } else if line.starts_with('#') {
         theme::paint_hex(theme::MODE_MEMORY, "# to remember", color)
     } else if line.is_empty() {
-        theme::paint_hex(theme::MUTED, "? for shortcuts", color)
+        match crate::panel::running_agents() {
+            0 => theme::paint_hex(theme::MUTED, "? for shortcuts", color),
+            1 => theme::paint_hex(theme::MUTED, "1 agent running · ↓ to view", color),
+            n => theme::paint_hex(theme::MUTED, &format!("{n} agents running · ↓ to view"), color),
+        }
     } else if line.contains('\n') {
         theme::paint_hex(theme::MUTED, "enter to send · \\⏎ for newline", color)
     } else {
@@ -1290,6 +1296,14 @@ impl ConditionalEventHandler for KeyHandler {
                 Some(Cmd::Repaint)
             }
             Key::Up | Key::Down => {
+                // ↓ on an empty composer opens the agents still running in
+                // the background (the footer says so).
+                if matches!(self.key, Key::Down) && line.is_empty() && crate::panel::running_agents() > 0 {
+                    let mut state = shared.state.lock().unwrap();
+                    state.action = Some(ComposerAction::Agents);
+                    state.saved_input = Some((String::new(), 0));
+                    return Some(Cmd::Interrupt);
+                }
                 let Some(menu) = shared.open_menu(line, pos) else {
                     shared.state.lock().unwrap().pending_history = true;
                     return None;

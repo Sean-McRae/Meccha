@@ -76,6 +76,7 @@ pub fn restore_terminal() {
             seq.push_str("\x1b[?7h\x1b[?1049l");
         }
         seq.push_str("\x1b[0m\x1b[?2026l");
+        seq.push_str(crate::panel::mouse_off_sequence());
         if PASTE_ON.load(Ordering::SeqCst) {
             seq.push_str("\x1b[?2004l");
         }
@@ -166,6 +167,11 @@ pub enum Key {
     Ctrl(char),
     /// Text delivered by a bracketed paste, newlines normalized to `\n`.
     Paste(String),
+    /// SGR mouse report (only while the agent panel has focus): button code,
+    /// 1-based column and row, press (true) or release.
+    Mouse { button: u16, col: usize, row: usize, press: bool },
+    /// Cursor position report (`ESC [ row ; col R`), 1-based.
+    CursorPos { row: usize, col: usize },
     Unknown,
 }
 
@@ -289,12 +295,30 @@ fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
         if (0x40..=0x7e).contains(&byte) {
             break byte;
         }
-        if params.len() > 16 {
+        if params.len() > 24 {
             return Key::Unknown;
         }
         params.push(byte as char);
     };
     let first_param = params.split(';').next().unwrap_or("");
+    if let Some(mouse) = params.strip_prefix('<') {
+        let nums: Vec<usize> = mouse.split(';').filter_map(|n| n.parse().ok()).collect();
+        return match (nums.as_slice(), final_byte) {
+            ([button, col, row], b'M' | b'm') => Key::Mouse {
+                button: *button as u16,
+                col: *col,
+                row: *row,
+                press: final_byte == b'M',
+            },
+            _ => Key::Unknown,
+        };
+    }
+    if final_byte == b'R' {
+        let nums: Vec<usize> = params.split(';').filter_map(|n| n.parse().ok()).collect();
+        if let [row, col] = nums.as_slice() {
+            return Key::CursorPos { row: *row, col: *col };
+        }
+    }
     match final_byte {
         b'A' => Key::Up,
         b'B' => Key::Down,
@@ -407,6 +431,9 @@ impl SessionState {
             self.cond.notify_all();
             return;
         }
+        if self.steer_enabled.load(Ordering::SeqCst) && self.panel_key(&key) {
+            return;
+        }
         match key {
             Key::Esc => self.request_interrupt(),
             // Ctrl+C clears a draft first, like the idle composer; on an
@@ -463,6 +490,62 @@ impl SessionState {
             Key::Paste(text) => self.steer_buffer.lock().unwrap().push_str(&text),
             _ => {}
         }
+    }
+}
+
+impl SessionState {
+    /// Keys for the agent panel. ↓ on an empty composer moves focus into
+    /// the panel; there ↑/↓ select, Enter (or a click) opens the agent's
+    /// session in the viewer, Esc returns to the composer. Typing returns
+    /// to the composer too. Returns true when the key was used.
+    fn panel_key(&self, key: &Key) -> bool {
+        if !crate::panel::focused() {
+            if *key == Key::Down && self.steer_buffer.lock().unwrap().is_empty() && crate::panel::has_agents() {
+                return crate::panel::focus();
+            }
+            return false;
+        }
+        match key {
+            Key::Up => {
+                crate::panel::step(-1);
+            }
+            Key::Down => {
+                crate::panel::step(1);
+            }
+            Key::Enter | Key::Right => {
+                if let Some(target) = crate::panel::selected() {
+                    crate::panel::open(&target);
+                }
+            }
+            Key::Esc | Key::Left => crate::panel::unfocus(),
+            Key::Mouse { button, row, press, .. } => match (*button, *press) {
+                (0, true) => crate::panel::click(*row),
+                (64, _) => {
+                    crate::panel::step(-1);
+                }
+                (65, _) => {
+                    crate::panel::step(1);
+                }
+                _ => {}
+            },
+            Key::CursorPos { row, .. } => {
+                if let Some(target) = crate::panel::cursor_report(*row) {
+                    crate::panel::open(&target);
+                }
+            }
+            // Ctrl+O and Ctrl+C keep their meaning; anything typed goes to
+            // the composer.
+            Key::Ctrl('o') | Key::Ctrl('c') => {
+                crate::panel::unfocus();
+                return false;
+            }
+            Key::Unknown => {}
+            _ => {
+                crate::panel::unfocus();
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -918,9 +1001,38 @@ pub fn begin_live_region() {
     AT_LINE_START.store(true, Ordering::SeqCst);
 }
 
-/// True while a permission or question dialog owns the screen.
+/// True while a permission or question dialog, or the agent panel's
+/// full-screen viewer, owns the screen.
 pub fn dialog_active() -> bool {
-    DIALOG_ACTIVE.load(Ordering::SeqCst)
+    DIALOG_ACTIVE.load(Ordering::SeqCst) || VIEWER_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// The agent panel opened the full-screen viewer mid-turn: like a dialog,
+/// output is deferred and the live region is not drawn until it closes.
+static VIEWER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_viewer_active(active: bool) {
+    VIEWER_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+/// Ask the terminal where the cursor is (it answers on stdin with a
+/// `CursorPos` key). Written in step with the live region, so the cursor
+/// rests at the end of the region's last row. Returns the region's geometry
+/// at that moment: (line index of its first visible row, visible rows).
+pub fn request_cursor_report() -> Option<(usize, usize)> {
+    if !can_draw() {
+        return None;
+    }
+    let mut out = std::io::stdout().lock();
+    let live = LIVE.lock().unwrap();
+    if live.drawn.is_empty() {
+        return None;
+    }
+    let visible = live.drawn.len();
+    let first = live.lines.len().saturating_sub(visible);
+    let _ = out.write_all(b"\x1b[6n");
+    let _ = out.flush();
+    Some((first, visible))
 }
 
 /// Mark a dialog as on screen. While set, `write_stdout` queues its text and
@@ -1270,6 +1382,8 @@ impl Drop for TurnInput {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        crate::panel::unfocus();
+        crate::panel::publish(Vec::new());
         if std::io::stdout().is_terminal() {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b"\x1b[?2004l");
@@ -1385,6 +1499,14 @@ mod tests {
         assert_eq!(decode(b"\x03"), Key::Ctrl('c'));
         assert_eq!(decode("é".as_bytes()), Key::Char('é'));
         assert_eq!(decode("日".as_bytes()), Key::Char('日'));
+    }
+
+    #[test]
+    fn decodes_mouse_and_cursor_reports() {
+        assert_eq!(decode(b"\x1b[<0;10;30M"), Key::Mouse { button: 0, col: 10, row: 30, press: true });
+        assert_eq!(decode(b"\x1b[<0;10;30m"), Key::Mouse { button: 0, col: 10, row: 30, press: false });
+        assert_eq!(decode(b"\x1b[<65;200;120M"), Key::Mouse { button: 65, col: 200, row: 120, press: true });
+        assert_eq!(decode(b"\x1b[31;1R"), Key::CursorPos { row: 31, col: 1 });
     }
 
     #[test]

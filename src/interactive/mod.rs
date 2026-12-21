@@ -60,6 +60,11 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     };
     let mut renderer = tokio::spawn(render_events(rx, opts));
     crate::input::set_turn_mode(mode_indicator(agent.permissions.current_mode(), true));
+    // The agent panel opens sessions from here while the turn runs. The
+    // session log has the main history; without one, snapshot it.
+    let log = agent.session.as_ref().map(|s| s.path.clone());
+    let snapshot: &[crate::provider::Message] = if log.is_some() { &[] } else { &agent.messages };
+    crate::panel::set_source(agent.state.clone(), &agent.runtime.cwd, color, log.as_deref(), snapshot);
     let interrupted = {
         let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
@@ -459,6 +464,11 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     }
                     Some(ComposerAction::Transcript) => {
                         if let Err(err) = handle_slash(&mut agent, "/transcript", color, verbose).await {
+                            write_out(&theme::status_err(&format!("{err:#}"), color));
+                        }
+                    }
+                    Some(ComposerAction::Agents) => {
+                        if let Err(err) = handle_slash(&mut agent, "/subagents", color, verbose).await {
                             write_out(&theme::status_err(&format!("{err:#}"), color));
                         }
                     }

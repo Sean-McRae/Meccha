@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod input;
 pub mod interactive;
 pub mod mcp;
+pub mod panel;
 pub mod permissions;
 pub mod provider;
 pub mod render;

@@ -16,6 +16,7 @@ use lines::{Doc, Event, Fold, RenderCtx};
 use pager::Hit;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use term::Key;
 
@@ -160,8 +161,13 @@ enum Flow {
     Quit,
 }
 
+/// Fresh subagent records for a live viewer (opened while agents run).
+pub type RecordSource = Box<dyn Fn() -> Vec<SubagentRecord>>;
+
 struct App {
     records: Vec<SubagentRecord>,
+    /// Live viewers re-read the records and follow running sessions.
+    source: Option<RecordSource>,
     /// Display order of records with nesting depth.
     order: Vec<(usize, usize)>,
     cwd: PathBuf,
@@ -172,7 +178,36 @@ struct App {
 impl App {
     fn new(records: Vec<SubagentRecord>, cwd: &Path, color: bool) -> Self {
         let order = lines::list_order(&records);
-        Self { records, order, cwd: cwd.to_path_buf(), color, stack: Vec::new() }
+        Self { records, source: None, order, cwd: cwd.to_path_buf(), color, stack: Vec::new() }
+    }
+
+    /// Re-read the records of a live viewer; true when anything changed.
+    /// Open sessions rebuild in place (a view resting at the bottom stays
+    /// there, following the agent).
+    fn refresh(&mut self) -> bool {
+        let Some(source) = self.source.as_ref() else { return false };
+        let fresh = source();
+        let fingerprint = |r: &SubagentRecord| {
+            (r.status.clone(), r.entries.len(), r.entries.last().map(|e| e.text.len()).unwrap_or(0), r.report.len(), r.duration_ms)
+        };
+        let same = fresh.len() == self.records.len()
+            && fresh.iter().zip(&self.records).all(|(a, b)| a.id == b.id && fingerprint(a) == fingerprint(b));
+        if same {
+            return false;
+        }
+        self.records = fresh;
+        self.order = lines::list_order(&self.records);
+        for view in &mut self.stack {
+            if let View::Doc(doc) = view {
+                if let DocKind::Subagent(i) = doc.kind {
+                    if let Some(record) = self.records.get(i) {
+                        doc.events = lines::subagent_events(record);
+                        doc.dirty = true;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn subagent_view(&self, record: usize) -> DocView {
@@ -776,6 +811,8 @@ fn run(mut app: App) {
     let mut keys = term::Keys::default();
     let mut last = (0usize, 0usize);
     let mut dirty = true;
+    let mut last_refresh = std::time::Instant::now();
+    CLOSE_REQUESTED.store(false, Ordering::SeqCst);
     loop {
         let size = term::size();
         if size != last {
@@ -787,7 +824,16 @@ fn run(mut app: App) {
             screen.draw(&rows, app.color);
             dirty = false;
         }
-        let Some(key) = keys.next(Duration::from_millis(150)) else { continue };
+        if CLOSE_REQUESTED.swap(false, Ordering::SeqCst) {
+            break;
+        }
+        let Some(key) = keys.next(Duration::from_millis(150)) else {
+            if app.source.is_some() && last_refresh.elapsed() >= Duration::from_millis(400) {
+                last_refresh = std::time::Instant::now();
+                dirty |= app.refresh();
+            }
+            continue;
+        };
         let (cols, rows) = term::size();
         if cols < MIN_COLS || rows < MIN_ROWS {
             if matches!(key, Key::Char('q') | Key::Esc | Key::Ctrl('c') | Key::Eof) {
@@ -801,6 +847,53 @@ fn run(mut app: App) {
         dirty = true;
     }
     drop(screen);
+}
+
+/// Set by [`request_close`]; the open viewer closes at its next tick.
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask an open viewer to close (a dialog needs the screen).
+pub fn request_close() {
+    CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Open one subagent's session while it may still be running: the view
+/// re-reads `source` and follows the session as it grows. Esc returns
+/// straight to the caller; ←/→ move between subagents. Returns false when
+/// the terminal cannot host the viewer or the agent is unknown.
+pub fn open_live_subagent(source: RecordSource, id: &str, cwd: &Path, color: bool) -> bool {
+    if !available() {
+        return false;
+    }
+    let records = source();
+    let Some(index) = records.iter().position(|r| r.id == id) else { return false };
+    let running = records[index].status == "running";
+    let mut app = App::new(records, cwd, color);
+    app.source = Some(source);
+    let mut view = app.subagent_view(index);
+    // A running agent opens at its latest step.
+    view.pin_end = running;
+    app.stack.push(View::Doc(view));
+    run(app);
+    true
+}
+
+/// Open the main transcript from a live turn; subagent sessions opened from
+/// it stay live.
+pub fn open_live_transcript(messages: &[Message], log: Option<&Path>, source: RecordSource, cwd: &Path, color: bool) -> bool {
+    if !available() {
+        return false;
+    }
+    let records = source();
+    let mut events = main_events(messages, log);
+    lines::link_subagents(&mut events, &records);
+    let mut app = App::new(records, cwd, color);
+    app.source = Some(source);
+    let mut view = DocView::new(DocKind::Transcript, events);
+    view.sel = view.events.iter().rposition(|e| matches!(e, Event::Tool(_) | Event::Meta(_)));
+    app.stack.push(View::Doc(view));
+    run(app);
+    true
 }
 
 /// Open the main-session transcript. Returns false when the terminal cannot
@@ -829,10 +922,23 @@ pub fn open_transcript(
 /// Open the subagent browser, optionally straight into one subagent (by its
 /// index in `records`). Returns false when the terminal cannot host it.
 pub fn open_subagents(records: Vec<SubagentRecord>, focus: Option<usize>, cwd: &Path, color: bool) -> bool {
+    open_subagents_live(records, None, focus, cwd, color)
+}
+
+/// [`open_subagents`], re-reading `source` so agents still running (in the
+/// background) update while the browser is open.
+pub fn open_subagents_live(
+    records: Vec<SubagentRecord>,
+    source: Option<RecordSource>,
+    focus: Option<usize>,
+    cwd: &Path,
+    color: bool,
+) -> bool {
     if !available() || records.is_empty() {
         return false;
     }
     let mut app = App::new(records, cwd, color);
+    app.source = source;
     let sel = focus.map(|i| app.position_in_order(i)).unwrap_or(0);
     app.stack.push(View::List(ListView { sel, top: 0 }));
     if let Some(record) = focus {

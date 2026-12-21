@@ -582,7 +582,7 @@ mod headless_tests {
 // ---------------------------------------------------------------------------
 
 use similar::{ChangeTag, TextDiff};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 
@@ -791,30 +791,6 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
         "Bash" => flat(input_str(input, "command")),
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
         _ => permission_target(name, input),
-    }
-}
-
-/// Compact activity label for subagent rows: `Read(src/a.rs)`.
-fn activity_label(name: &str, target: &str, cwd: &Path) -> String {
-    let verb = match name {
-        "Edit" | "MultiEdit" | "NotebookEdit" => "Update",
-        "Grep" => "Search",
-        "Glob" => "Find",
-        "WebFetch" => "Fetch",
-        "WebSearch" => "Web Search",
-        "Agent" => "Task",
-        "TodoWrite" => "Update Todos",
-        other => other,
-    };
-    let target = if is_path_tool(name) {
-        theme::display_path(target, cwd)
-    } else {
-        flat(target)
-    };
-    if target.is_empty() {
-        verb.to_string()
-    } else {
-        format!("{verb}({target})")
     }
 }
 
@@ -2503,14 +2479,27 @@ fn group_block(items: &[(bool, String)], width: usize, color: bool) -> Vec<Strin
 
 struct SubagentView {
     id: String,
+    parent_id: String,
     agent_type: String,
     description: String,
+    /// When it started running (reset when it leaves the queue).
     started: Instant,
     tool_uses: usize,
-    recent: VecDeque<String>,
-    thinking: bool,
     tool_id: Option<String>,
+    phase: crate::panel::Phase,
+    /// Plain-words activity for the panel: `Reading php_uri.c`.
+    activity: String,
+    /// Characters of activity seen, for a token estimate until the agent
+    /// reports exact counts.
+    seen_chars: usize,
+    tokens: Option<usize>,
+    /// When it finished: the panel shows ✓/✗ briefly, then collapses it.
+    done_at: Option<Instant>,
+    final_secs: u64,
 }
+
+/// How long a finished agent stays in the panel.
+const DONE_LINGER: Duration = Duration::from_millis(2500);
 
 struct ThinkingState {
     started: Instant,
@@ -2531,6 +2520,10 @@ struct InteractiveUi {
     thinking: Option<ThinkingState>,
     tools: Vec<ToolCall>,
     subagents: Vec<SubagentView>,
+    /// Scheduler states that arrived before their agent's start event.
+    pending_states: HashMap<String, crate::panel::Phase>,
+    /// Agents that finished and left the panel this turn.
+    finished_agents: usize,
     finished_agent_tools: HashSet<String>,
     prompt_active: bool,
     /// The last printed block, when it is a run of Read/search results.
@@ -2555,6 +2548,8 @@ impl InteractiveUi {
             thinking: None,
             tools: Vec::new(),
             subagents: Vec::new(),
+            pending_states: HashMap::new(),
+            finished_agents: 0,
             finished_agent_tools: HashSet::new(),
             prompt_active: false,
             read_group: None,
@@ -2923,7 +2918,9 @@ impl InteractiveUi {
 
     // ── Subagents ──
 
-    fn subagent_start(&mut self, id: String, agent_type: String, description: String) {
+    fn subagent_start(&mut self, id: String, agent_type: String, description: String, parent_id: String) {
+        // A resumed agent starts over.
+        self.subagents.retain(|s| s.id != id);
         let tool_id = self
             .tools
             .iter()
@@ -2943,41 +2940,78 @@ impl InteractiveUi {
                 self.retract_header(index);
             }
         }
+        let phase = self.pending_states.remove(&id).unwrap_or(crate::panel::Phase::Running);
         self.subagents.push(SubagentView {
             id,
+            parent_id,
             agent_type,
             description,
             started: Instant::now(),
             tool_uses: 0,
-            recent: VecDeque::new(),
-            thinking: false,
             tool_id,
+            phase,
+            activity: String::new(),
+            seen_chars: 0,
+            tokens: None,
+            done_at: None,
+            final_secs: 0,
         });
+    }
+
+    fn subagent_state(&mut self, id: &str, state: crate::agent::SubagentState) {
+        use crate::agent::SubagentState as S;
+        use crate::panel::Phase;
+        let phase = match state {
+            S::Queued { position } => Phase::Queued(position),
+            S::Running => Phase::Running,
+            S::Waiting => Phase::Waiting,
+        };
+        let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) else {
+            self.pending_states.insert(id.to_string(), phase);
+            return;
+        };
+        if view.done_at.is_some() {
+            return;
+        }
+        // Time counts from when it got a slot, not from when it queued.
+        if matches!(view.phase, Phase::Queued(_)) && !matches!(phase, Phase::Queued(_)) {
+            view.started = Instant::now();
+        }
+        view.phase = phase;
+    }
+
+    fn subagent_tokens(&mut self, id: &str, tokens: u64) {
+        if let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) {
+            view.tokens = Some(tokens as usize);
+        }
     }
 
     fn subagent_activity(&mut self, id: &str, kind: &str, name: Option<String>, text: &str, is_error: bool) {
         let cwd = self.cwd();
         let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) else { return };
+        view.seen_chars += text.chars().count();
+        // An agent that reports activity holds a slot.
+        if matches!(view.phase, crate::panel::Phase::Queued(_)) {
+            view.phase = crate::panel::Phase::Running;
+            view.started = Instant::now();
+        }
         match kind {
             "thinking" => {
-                view.thinking = true;
+                if view.activity.is_empty() || view.activity == "Starting" {
+                    view.activity = "Thinking".to_string();
+                }
                 // Subagent output counts toward the turn's streamed tokens.
                 self.streamed_chars += text.chars().count();
             }
             "tool_start" => {
-                view.thinking = false;
                 view.tool_uses += 1;
-                let label = activity_label(name.as_deref().unwrap_or("Tool"), text, &cwd);
-                view.recent.push_back(label);
-                while view.recent.len() > 3 {
-                    view.recent.pop_front();
-                }
+                let tool = name.as_deref().unwrap_or("Tool");
+                let target = if is_path_tool(tool) { theme::display_path(text, &cwd) } else { text.to_string() };
+                view.activity = crate::panel::activity_phrase(tool, &target);
             }
             "tool_result" if is_error => {
-                if let Some(last) = view.recent.back_mut() {
-                    if !last.ends_with(" ✗") {
-                        last.push_str(" ✗");
-                    }
+                if !view.activity.ends_with(" ✗") {
+                    view.activity.push_str(" ✗");
                 }
             }
             _ => {}
@@ -2986,11 +3020,18 @@ impl InteractiveUi {
 
     fn subagent_end(&mut self, id: &str, status: &str, summary: &str, duration_ms: u64, tool_calls: usize) {
         let Some(index) = self.subagents.iter().position(|s| s.id == id) else { return };
-        let view = self.subagents.remove(index);
+        if self.subagents[index].done_at.is_some() {
+            return;
+        }
         self.end_thinking();
         self.end_text();
-        let block = self.subagent_block(&view, status, summary, duration_ms, tool_calls);
-        if let Some(tool_id) = view.tool_id {
+        let block = self.subagent_block(&self.subagents[index], status, summary, duration_ms, tool_calls);
+        let view = &mut self.subagents[index];
+        // The panel shows ✓/✗ for a moment before the row collapses.
+        view.done_at = Some(Instant::now());
+        view.phase = crate::panel::Phase::Done { ok: status == "done" };
+        view.final_secs = duration_ms / 1000;
+        if let Some(tool_id) = view.tool_id.clone() {
             self.tools.retain(|t| t.id != tool_id);
             self.finished_agent_tools.insert(tool_id);
         }
@@ -3286,68 +3327,48 @@ impl InteractiveUi {
         rows
     }
 
-    fn subagent_rows(&self, width: usize, budget: usize) -> Vec<String> {
-        let color = self.color;
-        let mut rows = Vec::new();
+    /// The agent panel's view of the turn's subagents.
+    fn panel_agents(&self) -> Vec<crate::panel::AgentRow> {
+        self.subagents
+            .iter()
+            .map(|view| crate::panel::AgentRow {
+                id: view.id.clone(),
+                parent_id: view.parent_id.clone(),
+                agent_type: view.agent_type.clone(),
+                description: flat(&view.description),
+                phase: view.phase.clone(),
+                activity: view.activity.clone(),
+                elapsed_secs: if view.done_at.is_some() { view.final_secs } else { view.started.elapsed().as_secs() },
+                tokens: view.tokens.unwrap_or(view.seen_chars / 4),
+            })
+            .collect()
+    }
+
+    /// Panel rows (blank separator first) and the target of each row.
+    fn panel_rows(&mut self, width: usize, budget: usize) -> crate::panel::Layout {
+        // Finished agents linger briefly with ✓, then collapse into the
+        // summary count.
+        let before = self.subagents.len();
+        self.subagents.retain(|s| s.done_at.map(|t| t.elapsed() < DONE_LINGER).unwrap_or(true));
+        self.finished_agents += before - self.subagents.len();
         if self.subagents.is_empty() {
-            return rows;
+            return crate::panel::Layout::default();
         }
-        let blink = (self.turn_started.elapsed().as_millis() / 500) % 2 == 0;
-        let bullet = if blink { theme::MUTED } else { theme::SUBTLE };
-        let full_height = self.subagents.iter().map(|s| 3 + s.recent.len().min(3)).sum::<usize>();
-        if full_height <= budget {
-            for view in &self.subagents {
-                let mut header = header_line("Agent", "Task", &flat(&view.description), bullet, width.saturating_sub(theme::str_width(&view.agent_type) + 3), color);
-                if view.agent_type != "general-purpose" {
-                    header.push_str(&theme::paint_hex(theme::MUTED, &format!(" · {}", view.agent_type), color));
-                }
-                rows.push(String::new());
-                rows.push(header);
-                let mut body: Vec<String> = view
-                    .recent
-                    .iter()
-                    .map(|a| theme::paint_hex(theme::MUTED, &clip(a, width.saturating_sub(5)), color))
-                    .collect();
-                let status = if view.recent.is_empty() {
-                    let what = if view.thinking { "Thinking…" } else { "Starting…" };
-                    format!("{what} ({})", short_elapsed(view.started.elapsed().as_secs()))
-                } else {
-                    let hidden = view.tool_uses.saturating_sub(view.recent.len());
-                    let elapsed = short_elapsed(view.started.elapsed().as_secs());
-                    if hidden > 0 {
-                        format!("+{hidden} more tool uses ({elapsed})")
-                    } else {
-                        format!("Running… ({elapsed})")
-                    }
-                };
-                body.push(theme::paint_hex(theme::SUBTLE, &status, color));
-                rows.extend(under(body, color));
-            }
-        } else {
-            rows.push(String::new());
-            for view in self.subagents.iter().take(budget.saturating_sub(1).max(1)) {
-                let latest = if let Some(last) = view.recent.back() {
-                    last.clone()
-                } else if view.thinking {
-                    "Thinking…".to_string()
-                } else {
-                    "Starting…".to_string()
-                };
-                let line = format!(
-                    "{} {} {} {}",
-                    theme::paint_hex(bullet, "◦", color),
-                    theme::paint_hex(theme::TEXT, &format!("{} · {}", view.agent_type, flat(&view.description)), color),
-                    theme::paint_hex(theme::SUBTLE, "—", color),
-                    theme::paint_hex(
-                        theme::MUTED,
-                        &format!("{latest} ({})", short_elapsed(view.started.elapsed().as_secs())),
-                        color
-                    )
-                );
-                rows.push(clip(&line, width));
-            }
-        }
-        rows
+        let (focused, selected) = crate::panel::focus_state();
+        let frame = (self.turn_started.elapsed().as_millis() / 120) as usize;
+        let mut layout = crate::panel::layout(
+            &self.panel_agents(),
+            self.finished_agents,
+            budget,
+            width,
+            selected.as_ref(),
+            focused,
+            frame,
+            self.color,
+        );
+        layout.rows.insert(0, String::new());
+        layout.targets.insert(0, None);
+        layout
     }
 
     fn thinking_preview(&self, width: usize) -> Vec<String> {
@@ -3406,8 +3427,6 @@ impl InteractiveUi {
             rows.extend(preview.into_iter().skip(skip));
         }
         rows.extend(self.running_tool_rows(width));
-        let budget = height.saturating_sub(rows.len() + 8).max(3);
-        rows.extend(self.subagent_rows(width, budget));
         rows.push(String::new());
         rows.push(self.status_line(width));
         rows.extend(self.thinking_preview(width));
@@ -3417,9 +3436,32 @@ impl InteractiveUi {
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
         }
         let show_cursor = false;
+        // The agent panel sits under the composer and gets what is left of
+        // the screen, up to two fifths of it.
+        let composer_rows = if steer.is_some() { 5 } else { 0 };
+        let room = height.saturating_sub(2 + rows.len() + composer_rows + 1);
+        let budget = room.min((height * 2 / 5).max(4)).max(2);
+        let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
+        let (focused, _) = crate::panel::focus_state();
         if let Some((buffer, queued)) = steer {
-            rows.extend(turn_composer(&buffer, queued, width, color));
+            let hint = if focused {
+                Some("↑↓ select · enter to view · esc to go back")
+            } else if panel.rows.len() > 2 && buffer.is_empty() && queued == 0 {
+                Some("↓ to view agents")
+            } else {
+                None
+            };
+            rows.extend(turn_composer(&buffer, queued, width, color, hint, !focused));
         }
+        let first = rows.len();
+        let mut targets = Vec::new();
+        for (index, target) in panel.targets.into_iter().enumerate() {
+            if let Some(target) = target {
+                targets.push((first + index, target));
+            }
+        }
+        rows.extend(panel.rows);
+        crate::panel::publish(targets);
         if crate::input::set_live_region(rows, show_cursor) {
             crate::input::draw_bottom_line();
         }
@@ -3455,14 +3497,14 @@ impl InteractiveUi {
                 self.tool_result(&tool_use_id, &name, &output, is_error)
             }
             AgentEvent::Notice(message) => self.notice(&message),
-            AgentEvent::SubagentStart { id, agent_type, description, .. } => {
-                self.subagent_start(id, agent_type, description)
+            AgentEvent::SubagentStart { id, agent_type, description, parent_id, .. } => {
+                self.subagent_start(id, agent_type, description, parent_id)
             }
             AgentEvent::SubagentActivity { id, kind, name, text, is_error, .. } => {
                 self.subagent_activity(&id, &kind, name, &text, is_error)
             }
-            // Panel state: rendered by the agent panel (to be built).
-            AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } => {}
+            AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
+            AgentEvent::SubagentTokens { id, tokens } => self.subagent_tokens(&id, tokens),
             AgentEvent::SubagentEnd { id, status, summary, duration_ms, tool_calls, .. } => {
                 self.subagent_end(&id, &status, &summary, duration_ms, tool_calls)
             }
@@ -3569,10 +3611,15 @@ const TURN_PLACEHOLDER: &str = "Message Meccha while it works";
 /// always type, steer, or queue a follow-up: a blank line, a rule, the `❯`
 /// draft (wrapped, newest rows kept) with a drawn cursor, a rule, and a footer.
 /// The real cursor stays hidden; the live region owns the cursor position.
-pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bool) -> Vec<String> {
+/// `hint` replaces the footer's left side (the agent panel's keys);
+/// `cursor` is false while focus is in the agent panel.
+pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bool, hint: Option<&str>, cursor: bool) -> Vec<String> {
     const MAX_DRAFT_ROWS: usize = 4;
+    let draw_cursor = cursor;
     let cursor = |ch: &str| {
-        if color {
+        if !draw_cursor {
+            ch.to_string()
+        } else if color {
             format!("\x1b[7m{ch}\x1b[27m")
         } else {
             format!("\x1b[7m{ch}\x1b[0m")
@@ -3622,7 +3669,9 @@ pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bo
         }
     }
     rows.push(rule);
-    let left = if !buffer.trim().is_empty() {
+    let left = if let Some(hint) = hint {
+        hint
+    } else if !buffer.trim().is_empty() {
         "enter to send · ctrl+c to clear"
     } else if queued > 0 {
         "↑ to edit queued"
@@ -3649,20 +3698,20 @@ pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bo
 mod tests {
     #[test]
     fn turn_composer_is_always_drawn() {
-        let empty = super::turn_composer("", 0, 60, false);
+        let empty = super::turn_composer("", 0, 60, false, None, true);
         assert_eq!(empty.len(), 5, "{empty:#?}");
         assert!(empty[2].contains("Message Meccha while it works") || empty[2].contains("essage Meccha"));
-        let typed = super::turn_composer("fix the test", 0, 60, false);
+        let typed = super::turn_composer("fix the test", 0, 60, false, None, true);
         assert!(typed[2].starts_with("❯ fix the test"), "{typed:#?}");
         assert!(typed[4].contains("enter to send"));
-        let queued = super::turn_composer("", 2, 60, false);
+        let queued = super::turn_composer("", 2, 60, false, None, true);
         assert!(queued[4].contains("↑ to edit queued"));
     }
 
     #[test]
     fn turn_composer_keeps_the_newest_rows_of_a_long_draft() {
         let long = "word ".repeat(200);
-        let rows = super::turn_composer(&long, 0, 40, false);
+        let rows = super::turn_composer(&long, 0, 40, false, None, true);
         // blank, rule, at most 4 draft rows, rule, footer
         assert!(rows.len() <= 8, "{rows:#?}");
         assert!(rows[2].starts_with("… "), "{rows:#?}");
