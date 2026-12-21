@@ -501,7 +501,7 @@ pub(crate) fn expand_pastes(line: &str, pastes: &[String]) -> String {
 }
 
 /// Byte length of a paste chip that ends exactly at `pos`, for deleting it
-/// with one Backspace.
+/// with one Backspace (chips are ASCII, so bytes and chars agree).
 fn chip_before(line: &str, pos: usize, pastes: &[String]) -> Option<usize> {
     let before = line.get(..pos)?;
     pastes
@@ -509,7 +509,7 @@ fn chip_before(line: &str, pos: usize, pastes: &[String]) -> Option<usize> {
         .enumerate()
         .map(|(index, text)| paste_chip(index + 1, text))
         .find(|chip| before.ends_with(chip.as_str()))
-        .map(|chip| chip.chars().count())
+        .map(|chip| chip.len())
 }
 
 pub(crate) struct Shared {
@@ -858,19 +858,27 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
         }
         out.push(row);
     }
-    let action = match menu.kind {
-        MenuKind::Slash => "enter to run · tab to complete",
-        MenuKind::File => "tab to insert",
-    };
-    let more = if total > end - start {
-        format!("{} of {} · ", selected + 1, total)
-    } else {
-        String::new()
-    };
-    out.push(format!(
-        "  {}",
-        theme::paint_hex(theme::SUBTLE, &format!("{more}↑↓ navigate · {action}"), color)
-    ));
+    let mut parts: Vec<String> = Vec::new();
+    if total > end - start {
+        parts.push(format!("{} of {}", selected + 1, total));
+    }
+    parts.push("↑↓ navigate".into());
+    match menu.kind {
+        MenuKind::Slash => {
+            parts.push("enter to run".into());
+            parts.push("tab to complete".into());
+        }
+        MenuKind::File => parts.push("tab to insert".into()),
+    }
+    // Narrow terminals: drop the position, then the least essential hint.
+    while parts.len() > 2 && 2 + theme::str_width(&parts.join(" · ")) > width {
+        if parts[0].contains(" of ") {
+            parts.remove(0);
+        } else {
+            parts.pop();
+        }
+    }
+    out.push(format!("  {}", theme::paint_hex(theme::SUBTLE, &parts.join(" · "), color)));
     out
 }
 
@@ -1342,9 +1350,14 @@ impl ConditionalEventHandler for KeyHandler {
                 }
             }
             Key::Backspace => {
-                let pastes = shared.pastes.lock().unwrap();
-                let chars = chip_before(line, pos, &pastes)?;
-                Some(Cmd::Kill(Movement::BackwardChar(chars as RepeatCount)))
+                // One Backspace removes a whole paste chip. (A counted Kill
+                // would be reset to one char by rustyline's repeat logic.)
+                let len = chip_before(line, pos, &shared.pastes.lock().unwrap())?;
+                let start = pos - len;
+                let mut state = shared.state.lock().unwrap();
+                state.saved_input = Some((format!("{}{}", &line[..start], &line[pos..]), start));
+                state.action = Some(ComposerAction::Reenter);
+                Some(Cmd::Interrupt)
             }
             Key::Question => {
                 if !line.is_empty() {
@@ -1388,6 +1401,8 @@ fn finish_paste(shared: &Shared, text: String) -> Cmd {
         return Cmd::Noop;
     }
     if !is_large_paste(&text) {
+        // A copied line usually drags its newline along; don't keep it.
+        let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
         return Cmd::Insert(1, text);
     }
     let mut pastes = shared.pastes.lock().unwrap();
