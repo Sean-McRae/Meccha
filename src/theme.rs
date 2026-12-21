@@ -224,6 +224,19 @@ pub fn divider(width: usize) -> String {
     "─".repeat(width.max(1))
 }
 
+/// Format a count with thousands separators (for example 20076 -> "20,076").
+pub fn format_number(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
 /// Wrap plain text to `width` columns. Explicit line breaks are preserved and
 /// unbroken tokens longer than `width` (URLs, paths, shell commands) are split
 /// into width-sized chunks instead of overflowing the layout.
@@ -552,6 +565,14 @@ mod tests {
     fn wrap_preserves_explicit_newlines() {
         let lines = wrap_plain("first line\n\nthird line", 20);
         assert_eq!(lines, vec!["first line", "", "third line"]);
+    }
+
+    #[test]
+    fn formats_numbers_with_commas() {
+        assert_eq!(format_number(0), "0");
+        assert_eq!(format_number(999), "999");
+        assert_eq!(format_number(1000), "1,000");
+        assert_eq!(format_number(524288), "524,288");
     }
 
     #[test]

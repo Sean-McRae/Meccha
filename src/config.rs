@@ -110,6 +110,31 @@ pub fn default_context_window() -> usize {
     200_000
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProviderPricing {
+    /// USD per million input tokens.
+    #[serde(default)]
+    pub input_per_million: f64,
+    /// USD per million output tokens.
+    #[serde(default)]
+    pub output_per_million: f64,
+    /// USD per million cache-read tokens.
+    #[serde(default)]
+    pub cache_read_per_million: f64,
+    /// USD per million cache-creation tokens.
+    #[serde(default)]
+    pub cache_creation_per_million: f64,
+}
+
+impl ProviderPricing {
+    pub fn configured(&self) -> bool {
+        self.input_per_million > 0.0
+            || self.output_per_million > 0.0
+            || self.cache_read_per_million > 0.0
+            || self.cache_creation_per_million > 0.0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default)]
@@ -134,6 +159,9 @@ pub struct ProviderConfig {
     pub context_window: usize,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// Optional token prices so cost and --max-budget-usd are real estimates, not guesses.
+    #[serde(default)]
+    pub pricing: Option<ProviderPricing>,
 }
 
 impl Default for ProviderConfig {
@@ -149,6 +177,7 @@ impl Default for ProviderConfig {
             max_tokens: default_max_tokens(),
             context_window: default_context_window(),
             headers: HashMap::new(),
+            pricing: None,
         }
     }
 }
@@ -227,6 +256,7 @@ impl ProviderConfig {
             "max_tokens": self.max_tokens,
             "context_window": self.context_window,
             "auth": if self.resolved_api_key().is_some() { "configured" } else { "keyless" },
+            "pricing": self.pricing,
             "endpoint": self.endpoint(),
         })
     }
@@ -240,6 +270,8 @@ pub struct AppConfigFile {
     pub auto_verify: Option<bool>,
     #[serde(default)]
     pub max_turns: Option<usize>,
+    #[serde(default)]
+    pub fallback_model: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]

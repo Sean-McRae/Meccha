@@ -54,6 +54,39 @@ fn paint(code: &str, text: &str, color: bool) -> String {
     }
 }
 
+fn is_table_row(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
+}
+
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let mut cells: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    for ch in trimmed.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+            current.push(ch);
+        } else if ch == '|' && !in_code {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.trim().is_empty() {
+        cells.push(current.trim().to_string());
+    }
+    if trimmed.starts_with('|') && cells.first().map(|cell| cell.is_empty()).unwrap_or(false) {
+        cells.remove(0);
+    }
+    if trimmed.ends_with('|') && cells.last().map(|cell| cell.is_empty()).unwrap_or(false) {
+        cells.pop();
+    }
+    cells
+}
+
 fn one_line(text: &str, max: usize) -> String {
     let flat = text
         .replace('\n', " ")
@@ -443,6 +476,7 @@ struct InteractiveUi {
     text_line_buf: String,
     text_prefix_pending: bool,
     text_code_lang: Option<String>,
+    table_rows: Vec<String>,
     active_tools: HashMap<String, String>,
     sub_thinking: HashMap<String, SubThink>,
     sub_tags: HashMap<String, String>,
@@ -465,6 +499,7 @@ impl InteractiveUi {
             text_line_buf: String::new(),
             text_prefix_pending: true,
             text_code_lang: None,
+            table_rows: Vec::new(),
             active_tools: HashMap::new(),
             sub_thinking: HashMap::new(),
             sub_tags: HashMap::new(),
@@ -645,6 +680,7 @@ impl InteractiveUi {
                 || trimmed_start.starts_with("+ ")
                 || trimmed_start.starts_with("> ")
                 || trimmed_start.starts_with("```")
+                || trimmed_start.starts_with('|')
                 || split_numbered_item(trimmed_start).is_some();
             if !marker_line {
                 loop {
@@ -729,6 +765,13 @@ impl InteractiveUi {
             return;
         }
         let trimmed = line.trim();
+        if is_table_row(trimmed) {
+            self.table_rows.push(trimmed.to_string());
+            return;
+        }
+        if !self.table_rows.is_empty() {
+            self.flush_table();
+        }
         if trimmed.is_empty() {
             stdout_write("\n");
             return;
@@ -795,6 +838,7 @@ impl InteractiveUi {
             let line = std::mem::take(&mut self.text_line_buf);
             self.emit_text_line(&line);
         }
+        self.flush_table();
         if self.text_code_lang.is_some() {
             self.text_code_lang = None;
             stdout_write(&format!(
@@ -804,6 +848,98 @@ impl InteractiveUi {
         }
         self.text_active = false;
         self.text_prefix_pending = true;
+    }
+
+    fn flush_table(&mut self) {
+        if self.table_rows.is_empty() {
+            return;
+        }
+        let color = self.color();
+        let raw_lines: Vec<String> = self.table_rows.drain(..).collect();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for line in raw_lines {
+            let cells = split_table_cells(&line);
+            let is_separator = !cells.is_empty()
+                && cells.iter().all(|cell| {
+                    !cell.is_empty()
+                        && cell.contains('-')
+                        && cell.chars().all(|ch| ch == '-' || ch == ':' || ch.is_whitespace())
+                });
+            if is_separator {
+                continue;
+            }
+            rows.push(cells);
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let ncols = rows.iter().map(|row| row.len()).max().unwrap_or(1).max(1);
+        let mut widths = vec![2usize; ncols];
+        for row in &rows {
+            for col in 0..ncols {
+                let cell = row.get(col).map(String::as_str).unwrap_or("");
+                let width = theme::visible_width(&format_inline(cell, true));
+                widths[col] = widths[col].max(width.min(40));
+            }
+        }
+        let max_total = self
+            .width
+            .saturating_sub(8 + 3 * ncols.saturating_sub(1))
+            .max(ncols * 4);
+        let mut total: usize = widths.iter().sum();
+        while total > max_total {
+            let mut widest = 0usize;
+            let mut widest_index = 0usize;
+            for (index, width) in widths.iter().enumerate() {
+                if *width > widest {
+                    widest = *width;
+                    widest_index = index;
+                }
+            }
+            if widest <= 4 {
+                break;
+            }
+            widths[widest_index] -= 1;
+            total -= 1;
+        }
+        let border = |text: &str| theme::paint_hex(theme::SUBTLE, text, color);
+        for (row_index, row) in rows.iter().enumerate() {
+            let mut cells: Vec<String> = Vec::with_capacity(ncols);
+            for col in 0..ncols {
+                let cell = row.get(col).map(String::as_str).unwrap_or("");
+                let styled = if row_index == 0 {
+                    theme::paint_bold(
+                        theme::BRAND_BRIGHT,
+                        cell.trim_matches(['*', '`']),
+                        color,
+                    )
+                } else {
+                    format_inline(cell, color)
+                };
+                let fitted = theme::truncate_visible(&styled, widths[col]);
+                cells.push(theme::pad_visible(&fitted, widths[col]));
+            }
+            let prefix = if row_index == 0 {
+                self.assistant_prefix()
+            } else {
+                "  ".to_string()
+            };
+            stdout_write(&format!(
+                "{prefix}{}{}{}\n",
+                border("│ "),
+                cells.join(&border(" │ ")),
+                border(" │")
+            ));
+            if row_index == 0 {
+                let separator: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
+                stdout_write(&format!(
+                    "  {}{}{}\n",
+                    border("├─"),
+                    separator.join(&border("─┼─")),
+                    border("─┤")
+                ));
+            }
+        }
     }
 
     fn print_tool_start(&mut self, name: &str, input: &serde_json::Value) {
@@ -868,6 +1004,8 @@ impl InteractiveUi {
             "Glob" => self.print_paths_result("paths", out),
             "Grep" => self.print_grep_result(out),
             "Skill" => self.print_skill_result(out),
+            "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" => self.print_task_result(out),
+            "GoalUpdate" => self.print_goal_result(out),
             _ => self.print_generic_result(name, out),
         }
     }
@@ -1010,9 +1148,9 @@ impl InteractiveUi {
             .trim();
         let meta = match (mime.is_empty(), body_chars) {
             (true, 0) => String::new(),
-            (true, n) => format!("{n} chars"),
+            (true, n) => format!("{} chars", theme::format_number(n)),
             (false, 0) => mime.to_string(),
-            (false, n) => format!("{mime} · {n} chars"),
+            (false, n) => format!("{mime} · {} chars", theme::format_number(n)),
         };
         let header = if short_url.is_empty() {
             "Fetched page".to_string()
@@ -1176,6 +1314,195 @@ impl InteractiveUi {
                 "     {}\n",
                 theme::paint_dim(
                     &format!("… +{} more (use --verbose for more)", lines.len() - max),
+                    color
+                )
+            ));
+        }
+    }
+
+    fn print_task_result(&mut self, out: &str) {
+        let color = self.color();
+        let lines: Vec<&str> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let bullet = theme::paint_hex(theme::SUBTLE, "⎿", color);
+        // TaskList: every line starts with "- <id> [status] <subject>".
+        if lines.iter().all(|line| line.starts_with("- ")) {
+            let noun = if lines.len() == 1 { "task" } else { "tasks" };
+            stdout_write(&format!(
+                "  {bullet}  {}\n",
+                theme::paint_hex(theme::BRAND_BRIGHT, &format!("{} {noun}", lines.len()), color)
+            ));
+            let max = if self.opts.verbose { 20 } else { 8 };
+            let limit = self.width.saturating_sub(10).max(24);
+            for line in lines.iter().take(max) {
+                let rest = line.strip_prefix("- ").unwrap_or(line);
+                let (id, status, subject) = split_task_line(rest);
+                let (mark, col) = match status {
+                    "completed" => ("☒", theme::SUCCESS),
+                    "in_progress" | "running" => ("◐", theme::AMBER),
+                    "stopped" | "failed" => ("✗", theme::ERROR),
+                    _ => ("☐", theme::MUTED),
+                };
+                stdout_write(&format!(
+                    "     {} {} {}\n",
+                    theme::paint_hex(col, mark, color),
+                    theme::paint_hex(theme::AMBER, id, color),
+                    theme::paint_hex(theme::TEXT, &one_line(subject, limit), color)
+                ));
+            }
+            if lines.len() > max {
+                stdout_write(&format!(
+                    "     {}\n",
+                    theme::paint_dim(
+                        &format!("… +{} more tasks (use --verbose for more)", lines.len() - max),
+                        color
+                    )
+                ));
+            }
+            return;
+        }
+        // Created/Updated lines include a JSON body after the first line.
+        if let Some(rest) = lines[0].strip_prefix("Created task ") {
+            let (id, subject) = rest.split_once(": ").unwrap_or((rest, ""));
+            stdout_write(&format!(
+                "  {bullet}  {} {} · {}\n",
+                theme::paint_hex(theme::AMBER, id, color),
+                theme::paint_dim("created", color),
+                theme::paint_hex(theme::TEXT, &one_line(subject, self.width.saturating_sub(18).max(24)), color)
+            ));
+            return;
+        }
+        if let Some(rest) = lines[0].strip_prefix("Updated task ") {
+            let id = rest.trim_end_matches('.');
+            stdout_write(&format!(
+                "  {bullet}  {} {} updated\n",
+                theme::paint_dim("task", color),
+                theme::paint_hex(theme::AMBER, id, color)
+            ));
+            return;
+        }
+        // TaskGet returns the task as pretty JSON.
+        if lines[0].starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(out) {
+                let id = value.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+                let subject = value.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+                let description = value.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                stdout_write(&format!(
+                    "  {bullet}  {} {} {}\n",
+                    theme::paint_hex(theme::AMBER, id, color),
+                    theme::paint_dim(&format!("[{status}]"), color),
+                    theme::paint_hex(theme::TEXT, &one_line(subject, self.width.saturating_sub(20).max(24)), color)
+                ));
+                if !description.is_empty() {
+                    let width = self.width.saturating_sub(8).max(24);
+                    for part in theme::wrap_plain(description, width).into_iter().take(4) {
+                        stdout_write(&format!("     {}\n", theme::paint_dim(&part, color)));
+                    }
+                }
+                return;
+            }
+        }
+        self.print_generic_result("Task", out);
+    }
+
+    fn print_goal_result(&mut self, out: &str) {
+        let color = self.color();
+        let verbose = self.opts.verbose;
+        let lines: Vec<&str> = out
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let max = if verbose { 30 } else { 12 };
+        let limit = self.width.saturating_sub(8).max(24);
+        for (index, line) in lines.iter().take(max).enumerate() {
+            let prefix = if index == 0 {
+                format!("  {}  ", theme::paint_hex(theme::SUBTLE, "⎿", color))
+            } else {
+                "     ".to_string()
+            };
+            if let Some(rest) = line.strip_prefix("Mission: ") {
+                stdout_write(&format!(
+                    "{prefix}{} {}\n",
+                    theme::paint_dim("mission", color),
+                    theme::paint_bold(theme::BRAND_BRIGHT, &one_line(rest, limit), color)
+                ));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("Status: ") {
+                let col = if rest.starts_with("done") {
+                    theme::SUCCESS
+                } else if rest.starts_with("blocked") {
+                    theme::ERROR
+                } else {
+                    theme::AMBER
+                };
+                stdout_write(&format!(
+                    "{prefix}{} {}\n",
+                    theme::paint_dim("status", color),
+                    theme::paint_hex(col, &one_line(rest, limit), color)
+                ));
+                continue;
+            }
+            if line.ends_with(':') && !line.starts_with('[') && !line.starts_with('-') {
+                stdout_write(&format!(
+                    "{prefix}{}\n",
+                    theme::paint_hex(theme::LAVENDER, line, color)
+                ));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("[done]") {
+                stdout_write(&format!(
+                    "{prefix}{} {}\n",
+                    theme::paint_hex(theme::SUCCESS, "✓", color),
+                    theme::paint_dim(&one_line(rest.trim(), limit), color)
+                ));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("[in_progress]") {
+                stdout_write(&format!(
+                    "{prefix}{} {}\n",
+                    theme::paint_hex(theme::AMBER, "◐", color),
+                    theme::paint_hex(theme::TEXT, &one_line(rest.trim(), limit), color)
+                ));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("[blocked]") {
+                stdout_write(&format!(
+                    "{prefix}{} {}\n",
+                    theme::paint_hex(theme::ERROR, "✗", color),
+                    theme::paint_hex(theme::ERROR, &one_line(rest.trim(), limit), color)
+                ));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("[pending]") {
+                stdout_write(&format!(
+                    "{prefix}{} {}\n",
+                    theme::paint_hex(theme::MUTED, "☐", color),
+                    theme::paint_dim(&one_line(rest.trim(), limit), color)
+                ));
+                continue;
+            }
+            stdout_write(&format!(
+                "{prefix}{}\n",
+                theme::paint_dim(&one_line(line, limit), color)
+            ));
+        }
+        if lines.len() > max {
+            stdout_write(&format!(
+                "     {}\n",
+                theme::paint_dim(
+                    &format!("… +{} lines (use --verbose for more)", lines.len() - max),
                     color
                 )
             ));
@@ -1804,6 +2131,18 @@ fn tool_color(name: &str) -> &'static str {
     }
 }
 
+fn split_task_line(rest: &str) -> (&str, &str, &str) {
+    if let Some((id, after)) = rest.split_once(' ') {
+        let after = after.trim_start();
+        if let Some(after) = after.strip_prefix('[') {
+            if let Some((status, subject)) = after.split_once(']') {
+                return (id, status.trim(), subject.trim());
+            }
+        }
+    }
+    (rest, "pending", "")
+}
+
 fn split_numbered_item(text: &str) -> Option<(&str, &str)> {
     let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
     if digits == 0 {
@@ -1943,4 +2282,24 @@ pub fn format_turn_brief(result: &TurnResult) -> String {
         result.usage.output_tokens,
         result.subtype
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_table_rows() {
+        assert!(is_table_row("| A | B |"));
+        assert!(!is_table_row("A | B"));
+        assert!(!is_table_row("plain text"));
+    }
+
+    #[test]
+    fn splits_table_cells_with_inline_code_pipes() {
+        let cells = split_table_cells("| `a | b` | result |");
+        assert_eq!(cells, vec!["`a | b`".to_string(), "result".to_string()]);
+        let cells = split_table_cells("| A | B |");
+        assert_eq!(cells, vec!["A".to_string(), "B".to_string()]);
+    }
 }

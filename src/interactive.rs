@@ -8,7 +8,7 @@ use crate::permissions::permission_target;
 use crate::render::{format_inline, render_events, OutputFormat, RenderOptions};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::theme;
-use crate::tools::{list_background_tasks, undo_last_checkpoint, SubagentRecord};
+use crate::tools::{list_background_tasks, list_checkpoints, rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
 use crate::ui::{PermissionChoice, Prompter};
 use anyhow::{anyhow, Result};
 use rustyline::completion::{Completer, Pair};
@@ -272,6 +272,7 @@ const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/status", "Show session, model, permissions, context, and theme"),
     ("Session", "/theme [name|bg #hex]", "Switch appearance or set a custom background color"),
     ("Session", "/clear", "Start a fresh session"),
+    ("Session", "/rename <name>", "Rename the current session"),
     ("Session", "/exit", "Quit Meccha"),
     ("Model & permissions", "/model [id]", "List available models or switch model"),
     ("Model & permissions", "/provider", "Show resolved provider endpoint (secrets hidden)"),
@@ -286,11 +287,18 @@ const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Code & review", "/diff [path]", "Show the working-tree diff with colored lines"),
     ("Code & review", "/ux [focus]", "Audit the interface with an isolated ux-reviewer"),
     ("Code & review", "/init", "Analyze the repo and create or update MECCHA.md"),
-    ("Research", "/research <question>", "Investigate sources with web search and fetch, then report with citations"),
     ("Code & review", "/undo", "Restore the file changed by the last edit/write"),
+    ("Code & review", "/rewind [n]", "Restore the last n file mutations (default 1)"),
+    ("Code & review", "/checkpoints", "List file checkpoints available to rewind"),
     ("Code & review", "/sessions", "List recent sessions in this directory"),
     ("Code & review", "/resume [id]", "Resume a saved session by id or latest"),
     ("Code & review", "/export [path]", "Export this session as Markdown"),
+    ("Workflow", "/workflow", "Show optional workflow stations and when to use them"),
+    ("Workflow", "/goal [goal|status|clear]", "Persist a mission, keep working, and audit before finishing"),
+    ("Workflow", "/spec [task]", "Write a concise spec with acceptance criteria and non-goals"),
+    ("Workflow", "/research <question>", "Investigate sources with web search and fetch, then report with citations"),
+    ("Workflow", "/verify [focus]", "Run focused checks and report evidence, gaps, and residual risk"),
+    ("Workflow", "/ship [message]", "Verify, review, and create a clean local commit (add 'push' to push)"),
     ("Agents & tools", "/agents", "List available subagent types"),
     ("Agents & tools", "/subagents [id]", "Inspect spawned subagents, thinking, and reports"),
     ("Agents & tools", "/mcp", "Show MCP server status"),
@@ -504,18 +512,26 @@ impl Hinter for MecchaHelper {
         }
         let before = &line[..pos];
         if line.is_empty() && pos == 0 {
-            return Some(clip_hint(
+            let width = theme::terminal_width();
+            let text = if width >= 100 {
                 "Ask Meccha to build, fix, review, or explain…  (/ commands · @ files · ! shell · # remember)"
-                    .to_string(),
-            ));
+            } else if width >= 76 {
+                "Ask Meccha to build, fix, review…  (/ commands · @ files · ! shell)"
+            } else {
+                "Ask Meccha…  (/ commands · @ files)"
+            };
+            return Some(clip_hint(text.to_string()));
         }
         if before.starts_with('/') && !before.chars().any(char::is_whitespace) {
             let name = &before[1..];
             if name.is_empty() {
-                return Some(clip_hint(
+                let width = theme::terminal_width();
+                let text = if width >= 100 {
                     "  /help · /status · /model · /permissions · /subagents …  Enter opens palette · Tab completes"
-                        .to_string(),
-                ));
+                } else {
+                    "  /help · /status · /model · /subagents …  Enter opens palette · Tab completes"
+                };
+                return Some(clip_hint(text.to_string()));
             }
             let lower_name = name.to_ascii_lowercase();
             let matches: Vec<&SlashEntry> = self
@@ -803,14 +819,22 @@ fn print_banner(agent: &Agent, color: bool) {
         lines.push(format!("{left}  {right}"));
     }
     lines.push(String::new());
-    lines.push(format!(
-        "{} {}",
-        theme::paint_bold(theme::BRAND_BRIGHT, "Tips", color),
-        theme::paint_dim(
-            "/ commands · Tab complete · @ files · ! shell · # remember · ? shortcuts",
-            color
-        )
-    ));
+    let tips = if width >= 90 {
+        "/ commands · Tab complete · @ files · ! shell · # remember · ? shortcuts"
+    } else {
+        "/ commands · Tab complete · @ files · ! shell · # remember"
+    };
+    for (index, part) in theme::wrap_plain(tips, inner.saturating_sub(5).max(20)).iter().enumerate() {
+        if index == 0 {
+            lines.push(format!(
+                "{} {}",
+                theme::paint_bold(theme::BRAND_BRIGHT, "Tips", color),
+                theme::paint_dim(part, color)
+            ));
+        } else {
+            lines.push(format!("     {}", theme::paint_dim(part, color)));
+        }
+    }
     lines.push(format!(
         "     {}",
         theme::paint_dim("Ctrl+C interrupts · Ctrl+D exits", color)
@@ -828,6 +852,10 @@ fn print_banner(agent: &Agent, color: bool) {
 
 fn print_command_palette(agent: &Agent, color: bool) {
     let entries = all_slash_entries(agent);
+    let width = theme::terminal_width().min(112).max(48);
+    let cmd_width = 4usize;
+    let desc_indent = 4 + 22 + 2;
+    let desc_width = width.saturating_sub(desc_indent + 2).max(24);
     write_out(&format!(
         "\n  {}\n",
         theme::paint_bold(theme::BRAND_BRIGHT, "Meccha commands", color)
@@ -841,33 +869,120 @@ fn print_command_palette(agent: &Agent, color: bool) {
             ));
             last_group = &entry.group;
         }
+        let parts = theme::wrap_plain(&entry.description, desc_width);
+        for (index, part) in parts.iter().enumerate() {
+            if index == 0 {
+                write_out(&format!(
+                    "{}{}  {}\n",
+                    " ".repeat(cmd_width),
+                    theme::paint_bold(
+                        theme::BRAND_BRIGHT,
+                        &format!("{:<22}", entry.name),
+                        color
+                    ),
+                    theme::paint_dim(part, color)
+                ));
+            } else {
+                write_out(&format!(
+                    "{}{}\n",
+                    " ".repeat(desc_indent),
+                    theme::paint_dim(part, color)
+                ));
+            }
+        }
+    }
+    let hint = "Tab completes · / palette · @ files · ! shell · # remembers a lesson · Ctrl+C interrupts · Ctrl+D exits";
+    write_out("\n");
+    for part in theme::wrap_plain(hint, width.saturating_sub(4).max(24)) {
         write_out(&format!(
-            "    {}  {}\n",
-            theme::paint_bold(
-                theme::BRAND_BRIGHT,
-                &format!("{:<22}", entry.name),
-                color
-            ),
-            theme::paint_dim(&entry.description, color)
+            "  {}\n",
+            theme::paint_dim(&part, color)
         ));
     }
+    write_out("\n");
+}
+
+fn print_workflow_overview(color: bool) {
+    let width = theme::terminal_width().min(112).max(48);
+    let name_width = 20usize;
+    let indent = 4 + name_width + 2;
+    let desc_width = width.saturating_sub(indent + 2).max(24);
     write_out(&format!(
-        "\n  {}\n\n",
-        theme::paint_dim(
-            "Tab completes · / palette · @ files · ! shell · # remembers a lesson · Ctrl+C interrupts · Ctrl+D exits",
-            color
-        )
+        "\n  {}\n",
+        theme::paint_bold(theme::BRAND_BRIGHT, "Workflow toolkit", color)
     ));
+    for part in theme::wrap_plain(
+        "Optional, composable stations. Use only what the task needs; normal prompts stay free-form.",
+        width.saturating_sub(4).max(24),
+    ) {
+        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
+    }
+    write_out("\n");
+    let rows = [
+        ("/goal <mission>", "Persist a long-horizon mission with criteria, facts, and next steps; auto-continue and audit before finishing"),
+        ("/spec <task>", "Capture goal, constraints, non-goals, acceptance criteria, and test plan in .meccha/specs/"),
+        ("/plan [task]", "Enter plan mode, or ask for an implementation plan before editing"),
+        ("/research <question>", "Gather sources, cross-check claims, and report with citations"),
+        ("/review [focus]", "Independent code-reviewer pass over the current diff"),
+        ("/ux [focus]", "Interface UX audit with the ux-reviewer subagent"),
+        ("/verify [focus]", "Run focused checks and report evidence, gaps, and residual risk"),
+        ("/ship [message]", "Verify, review, and create a clean local commit (add 'push' to push)"),
+        ("/learn <lesson>", "Save a durable lesson for future sessions"),
+        ("/evolve [name]", "Turn a session into a reusable skill"),
+    ];
+    for (name, desc) in rows {
+        let parts = theme::wrap_plain(desc, desc_width);
+        for (index, part) in parts.iter().enumerate() {
+            if index == 0 {
+                write_out(&format!(
+                    "    {}  {}\n",
+                    theme::paint_bold(theme::BRAND_BRIGHT, &format!("{name:<name_width$}"), color),
+                    theme::paint_dim(part, color)
+                ));
+            } else {
+                write_out(&format!(
+                    "{}{}\n",
+                    " ".repeat(indent),
+                    theme::paint_dim(part, color)
+                ));
+            }
+        }
+    }
+    let footer = "No mandatory pipeline: reorder, skip, or mix stations freely. Subagents: Explore · Plan · researcher · code-reviewer · test-runner · ux-reviewer · file-picker · general-purpose.";
+    write_out("\n");
+    for part in theme::wrap_plain(footer, width.saturating_sub(4).max(24)) {
+        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
+    }
 }
 
 fn print_workflow_strip(agent: &Agent, color: bool) {
     let width = theme::terminal_width().min(100).max(48);
     let todos = agent.state.todos.lock().unwrap().clone();
+    let mission = agent.state.mission.lock().unwrap().clone();
     let sub_count = agent.state.subagents.lock().unwrap().len();
-    if todos.is_empty() && sub_count == 0 {
+    if todos.is_empty() && sub_count == 0 && mission.is_none() {
         return;
     }
     let mut parts: Vec<String> = Vec::new();
+    if let Some(mission) = &mission {
+        let (icon, col) = match mission.status.as_str() {
+            "blocked" => ("✗", theme::ERROR),
+            "done" => ("☒", theme::SUCCESS),
+            _ => ("◎", theme::AMBER),
+        };
+        let total = mission.criteria.len();
+        let done = mission.done_criteria();
+        let label = if total > 0 {
+            format!("goal {done}/{total} ({})", mission.status)
+        } else {
+            format!("goal ({})", mission.status)
+        };
+        parts.push(format!(
+            "{} {} · /goal",
+            theme::paint_hex(col, icon, color),
+            theme::paint_hex(col, &label, color)
+        ));
+    }
     if !todos.is_empty() {
         let mut done = 0usize;
         let mut active = 0usize;
@@ -928,6 +1043,198 @@ fn print_workflow_strip(agent: &Agent, color: bool) {
     write_out(&format!("  {}\n", parts.join("  ·  ")));
 }
 
+fn print_mission(agent: &Agent, color: bool) {
+    let state = agent.harness_state();
+    let width = theme::terminal_width().min(110).max(48);
+    let body_width = width.saturating_sub(6).max(28);
+    let Some(mission) = &state.mission else {
+        write_out("\n");
+        for part in theme::wrap_plain(
+            "No active long-horizon mission. Use /goal <goal> to persist a mission. Meccha will keep working through open criteria, survive compaction and resume, and run an independent read-only audit before treating it as complete.",
+            body_width,
+        ) {
+            write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
+        }
+        let open = state.open_work_lines();
+        if !open.is_empty() {
+            write_out(&format!(
+                "\n  {} {}\n",
+                theme::paint_dim("Session ledger:", color),
+                theme::paint_dim(&format!("{} open item(s) in todos/tasks", open.len()), color)
+            ));
+        }
+        write_out(&format!(
+            "  {}\n",
+            theme::paint_dim("Examples: /goal map the target's external attack surface · /goal status · /goal clear", color)
+        ));
+        return;
+    };
+    let (status_icon, status_col) = match mission.status.as_str() {
+        "blocked" => ("✗", theme::ERROR),
+        "done" => ("☒", theme::SUCCESS),
+        _ => ("◐", theme::AMBER),
+    };
+    write_out(&format!(
+        "\n  {} {} {}\n",
+        theme::paint_bold(theme::BRAND_BRIGHT, "Long-horizon mission", color),
+        theme::paint_hex(status_col, status_icon, color),
+        theme::paint_hex(status_col, &mission.status, color)
+    ));
+    for (index, part) in theme::wrap_plain(mission.goal.trim(), body_width).iter().enumerate() {
+        if index == 0 {
+            write_out(&format!(
+                "  {} {}\n",
+                theme::paint_hex(theme::MUTED, &format!("{:<11}", "goal"), color),
+                theme::paint_hex(theme::TEXT, part, color)
+            ));
+        } else {
+            write_out(&format!("  {} {}\n", " ".repeat(11), theme::paint_hex(theme::TEXT, part, color)));
+        }
+    }
+    let total = mission.criteria.len();
+    let done = mission.done_criteria();
+    let when = mission
+        .updated_at
+        .get(..16)
+        .unwrap_or(&mission.updated_at)
+        .replace('T', " ");
+    let progress = format!(
+        "{when} UTC · {done}/{total} criteria done · {} fact{} · {} artifact{}",
+        mission.facts.len(),
+        if mission.facts.len() == 1 { "" } else { "s" },
+        mission.artifacts.len(),
+        if mission.artifacts.len() == 1 { "" } else { "s" }
+    );
+    for (index, part) in theme::wrap_plain(&progress, width.saturating_sub(16).max(24)).iter().enumerate() {
+        if index == 0 {
+            write_out(&format!(
+                "  {} {}\n",
+                theme::paint_hex(theme::MUTED, &format!("{:<11}", "progress"), color),
+                theme::paint_dim(part, color)
+            ));
+        } else {
+            write_out(&format!("  {} {}\n", " ".repeat(11), theme::paint_dim(part, color)));
+        }
+    }
+    let write_items = |label: &str, items: &[String], color: bool| {
+        if items.is_empty() {
+            return;
+        }
+        write_out(&format!(
+            "  {}\n",
+            theme::paint_hex(theme::LAVENDER, &format!("{label}:"), color)
+        ));
+        for item in items.iter().take(12) {
+            for (index, part) in theme::wrap_plain(item, body_width.saturating_sub(4)).iter().enumerate() {
+                if index == 0 {
+                    write_out(&format!(
+                        "    {} {}\n",
+                        theme::paint_dim("·", color),
+                        theme::paint_hex(theme::TEXT, part, color)
+                    ));
+                } else {
+                    write_out(&format!("      {}\n", theme::paint_hex(theme::TEXT, part, color)));
+                }
+            }
+        }
+        if items.len() > 12 {
+            write_out(&format!(
+                "    {}\n",
+                theme::paint_dim(&format!("… +{} more", items.len() - 12), color)
+            ));
+        }
+    };
+    if !mission.criteria.is_empty() {
+        write_out(&format!(
+            "  {}\n",
+            theme::paint_hex(theme::LAVENDER, "Criteria:", color)
+        ));
+        for criterion in mission.criteria.iter().take(16) {
+            let (mark, col) = match criterion.status.as_str() {
+                "done" => ("✓", theme::SUCCESS),
+                "in_progress" => ("◐", theme::AMBER),
+                "blocked" => ("✗", theme::ERROR),
+                _ => ("☐", theme::MUTED),
+            };
+            let text = if criterion.evidence.trim().is_empty() {
+                criterion.text.clone()
+            } else {
+                format!("{} — {}", criterion.text, criterion.evidence)
+            };
+            for (index, part) in theme::wrap_plain(&text, body_width.saturating_sub(4)).iter().enumerate() {
+                if index == 0 {
+                    write_out(&format!(
+                        "    {} {}\n",
+                        theme::paint_hex(col, mark, color),
+                        theme::paint_hex(if criterion.status == "done" { theme::MUTED } else { theme::TEXT }, part, color)
+                    ));
+                } else {
+                    write_out(&format!("      {}\n", theme::paint_dim(part, color)));
+                }
+            }
+        }
+        if mission.criteria.len() > 16 {
+            write_out(&format!(
+                "    {}\n",
+                theme::paint_dim(&format!("… +{} more criteria", mission.criteria.len() - 16), color)
+            ));
+        }
+    }
+    write_items("Next steps", &mission.next_steps, color);
+    write_items("Blockers", &mission.blockers, color);
+    write_items("Facts and evidence", &mission.facts, color);
+    write_items("Artifacts", &mission.artifacts, color);
+    let open_todos: Vec<String> = state
+        .todos
+        .iter()
+        .filter(|todo| todo.get("status").and_then(|v| v.as_str()) != Some("completed"))
+        .map(|todo| {
+            format!(
+                "[{}] {}",
+                todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+                todo.get("content").and_then(|v| v.as_str()).unwrap_or("")
+            )
+        })
+        .filter(|line| !line.ends_with("[] "))
+        .collect();
+    let open_tasks: Vec<String> = state
+        .tasks
+        .iter()
+        .filter(|task| {
+            let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+            status != "completed" && status != "stopped"
+        })
+        .map(|task| {
+            format!(
+                "{} [{}] {}",
+                task.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                task.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
+                task.get("subject").and_then(|v| v.as_str()).unwrap_or("")
+            )
+        })
+        .collect();
+    if !open_todos.is_empty() || !open_tasks.is_empty() {
+        write_out(&format!(
+            "  {}\n",
+            theme::paint_hex(theme::LAVENDER, "Session ledger:", color)
+        ));
+        for line in open_todos.iter().chain(open_tasks.iter()).take(10) {
+            for (index, part) in theme::wrap_plain(line, body_width.saturating_sub(4)).iter().enumerate() {
+                if index == 0 {
+                    write_out(&format!("    {} {}\n", theme::paint_dim("·", color), theme::paint_hex(theme::TEXT, part, color)));
+                } else {
+                    write_out(&format!("      {}\n", theme::paint_hex(theme::TEXT, part, color)));
+                }
+            }
+        }
+    }
+    write_out("\n");
+    let footer = "Saved in this session's state.json · update with GoalUpdate · /goal clear removes this mission";
+    for part in theme::wrap_plain(footer, width.saturating_sub(4).max(24)) {
+        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
+    }
+}
+
 fn print_subagent_list(records: &[SubagentRecord], color: bool) {
     write_out(&format!(
         "\n  {}\n",
@@ -943,6 +1250,8 @@ fn print_subagent_list(records: &[SubagentRecord], color: bool) {
         theme::paint_dim(&format!("{:>7}", "TIME"), color),
         theme::paint_dim("DESCRIPTION", color)
     ));
+    let width = theme::terminal_width().min(112).max(48);
+    let desc_width = width.saturating_sub(52).max(16);
     for (index, record) in records.iter().enumerate() {
         let status_hex = match record.status.as_str() {
             "running" => theme::AMBER,
@@ -957,16 +1266,14 @@ fn print_subagent_list(records: &[SubagentRecord], color: bool) {
             theme::paint_dim(&format!("{:>5}", record.turns), color),
             theme::paint_dim(&format!("{:>5}", record.tool_calls), color),
             theme::paint_dim(&format!("{:>6.1}s", record.duration_ms as f64 / 1000.0), color),
-            theme::paint_dim(&shorten(&record.description, 48), color)
+            theme::paint_dim(&shorten(&record.description, desc_width), color)
         ));
     }
-    write_out(&format!(
-        "\n  {}\n",
-        theme::paint_dim(
-            "Use /subagents <number|id> to inspect cascading thinking, activity, and the final report.",
-            color
-        )
-    ));
+    let hint = "Use /subagents <number|id> to inspect cascading thinking, activity, and the final report.";
+    write_out("\n");
+    for part in theme::wrap_plain(hint, width.saturating_sub(4).max(24)) {
+        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
+    }
 }
 
 fn print_subagent_detail(record: &SubagentRecord, color: bool) {
@@ -1323,13 +1630,12 @@ fn print_theme_palette(color: bool) {
             theme::paint_dim(description, color)
         ));
     }
-    write_out(&format!(
-        "\n  {}\n",
-        theme::paint_dim(
-            "Custom: /theme bg #102a3a  ·  Default: /theme off  ·  Also try /theme midnight, graphite, forest, plum, ocean",
-            color
-        )
-    ));
+    let width = theme::terminal_width().min(110).max(48);
+    let hint = "Custom: /theme bg #102a3a  ·  Default: /theme off  ·  Also try /theme midnight, graphite, forest, plum, ocean";
+    write_out("\n");
+    for part in theme::wrap_plain(hint, width.saturating_sub(4).max(24)) {
+        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
+    }
 }
 
 fn print_git_diff(cwd: &Path, path: &str, color: bool) {
@@ -1397,7 +1703,10 @@ fn print_git_diff(cwd: &Path, path: &str, color: bool) {
             continue;
         }
         if line.starts_with("diff --git ") {
-            write_out(&format!("\n  {}\n", theme::paint_bold(theme::LAVENDER, line, color)));
+            write_out(&format!(
+                "\n  {}\n",
+                theme::paint_bold(theme::LAVENDER, &shorten(line, width.saturating_sub(4)), color)
+            ));
         } else if line.starts_with("index ") || line.starts_with("--- ") || line.starts_with("+++ ") {
             write_out(&format!(
                 "  {}\n",
@@ -1474,23 +1783,38 @@ async fn print_doctor(agent: &Agent, color: bool) {
         theme::paint_bold(theme::TEXT, &agent.model, color)
     ));
     match &models {
-        Ok(list) => write_out(&format!(
-            "  {} {}\n",
-            theme::paint_hex(theme::MUTED, &format!("{:<10}", "models"), color),
-            format!("{} model list reachable ({} models)", ok_mark(true), list.models.len())
-        )),
+        Ok(list) => {
+            let count = list.models.len();
+            write_out(&format!(
+                "  {} {}\n",
+                theme::paint_hex(theme::MUTED, &format!("{:<10}", "models"), color),
+                format!(
+                    "{} model list reachable ({count} {})",
+                    ok_mark(true),
+                    if count == 1 { "model" } else { "models" }
+                )
+            ));
+        }
         Err(err) => write_out(&format!(
             "  {} {}\n",
             theme::paint_hex(theme::MUTED, &format!("{:<10}", "models"), color),
             format!("{} model list unreachable — {err:#}", ok_mark(false))
         )),
     }
-    let estimate = estimate_tokens(&agent.system_prompt, &agent.messages);
+    let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
     let window = agent.runtime.context_window.max(1);
     write_out(&format!(
         "  {} {} {}\n",
         theme::paint_hex(theme::MUTED, &format!("{:<10}", "context"), color),
-        theme::paint_hex(theme::TEXT, &format!("~{} / {} tokens", estimate, window), color),
+        theme::paint_hex(
+            theme::TEXT,
+            &format!(
+                "~{} / {} tokens",
+                theme::format_number(estimate),
+                theme::format_number(window)
+            ),
+            color
+        ),
         context_bar(estimate, window, color)
     ));
     write_out(&format!(
@@ -1531,7 +1855,11 @@ async fn print_doctor(agent: &Agent, color: bool) {
 
 fn print_sessions(cwd: &Path, color: bool) {
     match list_sessions(Some(cwd)) {
-        Ok(infos) if infos.is_empty() => write_out("No saved sessions for this directory.\n"),
+        Ok(infos) if infos.is_empty() => write_out(&format!(
+            "\n  {} {}\n",
+            theme::paint_hex(theme::SUBTLE, "·", color),
+            theme::paint_dim("No saved sessions for this directory.", color)
+        )),
         Ok(infos) => {
             write_out(&paint("1", "Saved sessions in this directory:\n", color));
             for info in infos.into_iter().take(20) {
@@ -1658,7 +1986,7 @@ async fn handle_slash(
         }
         "status" => {
             let usage = agent.state.total_usage();
-            let estimate = estimate_tokens(&agent.system_prompt, &agent.messages);
+            let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
             let mode = agent.permissions.current_mode();
             let sub_count = agent.state.subagents.lock().unwrap().len();
             write_out(&format!(
@@ -1686,14 +2014,44 @@ async fn handle_slash(
                 theme::paint_hex(theme::MUTED, &format!("{:<13}", "permissions"), color),
                 theme::paint_hex(mode_color(mode), &mode.to_string(), color)
             ));
-            write_out(&format!(
-                "  {} ~{} / {} tokens ({} messages)  {}\n",
-                theme::paint_hex(theme::MUTED, &format!("{:<13}", "context"), color),
-                estimate,
-                agent.runtime.context_window,
-                agent.messages.len(),
-                context_bar(estimate, agent.runtime.context_window, color)
-            ));
+            if let Some(mission) = agent.state.mission.lock().unwrap().clone() {
+                let status_col = match mission.status.as_str() {
+                    "blocked" => theme::ERROR,
+                    "done" => theme::SUCCESS,
+                    _ => theme::AMBER,
+                };
+                let width_now = theme::terminal_width().min(112).max(48);
+                let goal_width = width_now.saturating_sub(34).max(20);
+                write_out(&format!(
+                    "  {} {} · {}\n",
+                    theme::paint_hex(theme::MUTED, &format!("{:<13}", "mission"), color),
+                    theme::paint_hex(status_col, &mission.status, color),
+                    theme::paint_hex(theme::TEXT, &shorten(mission.goal.trim(), goal_width), color)
+                ));
+            }
+            let width = theme::terminal_width().min(112).max(48);
+            let estimate_text = theme::format_number(estimate);
+            let window_text = theme::format_number(agent.runtime.context_window);
+            let value = format!(
+                "~{estimate_text} / {window_text} tokens ({} messages)",
+                agent.messages.len()
+            );
+            let bar = context_bar(estimate, agent.runtime.context_window, color);
+            let label = theme::paint_hex(theme::MUTED, &format!("{:<13}", "context"), color);
+            let value_plain_len = value.chars().count();
+            let bar_plain_len = theme::visible_width(&bar);
+            if 2 + 13 + 1 + value_plain_len + 2 + bar_plain_len <= width {
+                write_out(&format!(
+                    "  {label} {}  {bar}\n",
+                    theme::paint_hex(theme::TEXT, &value, color)
+                ));
+            } else {
+                write_out(&format!(
+                    "  {label} {}\n",
+                    theme::paint_hex(theme::TEXT, &value, color)
+                ));
+                write_out(&format!("  {} {}\n", " ".repeat(13), bar));
+            }
             write_out(&format!(
                 "  {} {} in / {} out tokens\n",
                 theme::paint_hex(theme::MUTED, &format!("{:<13}", "usage"), color),
@@ -1718,46 +2076,120 @@ async fn handle_slash(
             ));
         }
         "model" => {
+            let width = theme::terminal_width().min(110).max(48);
             if args.is_empty() {
                 match agent.runtime.provider.list_models().await {
                     Ok(list) if !list.models.is_empty() => {
                         write_out(&format!(
-                            "Model: {} (from {})\n",
-                            paint("36", &agent.model, color),
-                            agent.runtime.provider_source
+                            "\n  {} {}\n  {} {}\n\n",
+                            theme::paint_bold(theme::BRAND_BRIGHT, "Models", color),
+                            theme::paint_dim(&format!("from {}", agent.runtime.provider_source), color),
+                            theme::paint_hex(theme::MUTED, &format!("{:<13}", "current"), color),
+                            theme::paint_bold(theme::TEXT, &agent.model, color)
                         ));
                         for model in list.models {
-                            let marker = if model.id == agent.model { "*" } else { " " };
+                            let active = model.id == agent.model;
+                            let marker = if active { "●" } else { "○" };
+                            let marker_col = if active { theme::BRAND_BRIGHT } else { theme::MUTED };
                             let details = match (model.context_window, model.max_output) {
-                                (Some(c), Some(m)) => format!("  context {c} · max output {m}"),
+                                (Some(c), Some(m)) => format!(
+                                    "context {} · max output {}",
+                                    theme::format_number(c as usize),
+                                    theme::format_number(m as usize)
+                                ),
                                 _ => String::new(),
                             };
-                            write_out(&format!("  {marker} {}{}\n", model.id, details));
+                            write_out(&format!(
+                                "  {} {}  {}\n",
+                                theme::paint_hex(marker_col, marker, color),
+                                theme::paint_bold(if active { theme::TEXT } else { theme::INACTIVE }, &model.id, color),
+                                theme::paint_dim(&details, color)
+                            ));
                         }
                     }
-                    Ok(_) => write_out(&format!("Model: {} (provider listed no models)\n", agent.model)),
-                    Err(err) => write_out(&format!(
-                        "Model: {}\nCould not list models: {err:#}\n",
-                        agent.model
+                    Ok(_) => write_out(&format!(
+                        "\n  {} {}\n",
+                        theme::paint_hex(theme::MUTED, "·", color),
+                        theme::paint_dim(&format!("Model {} (provider listed no models)", agent.model), color)
                     )),
+                    Err(err) => {
+                        write_out(&format!(
+                            "\n  {} {}\n",
+                            theme::paint_hex(theme::ERROR, "✗", color),
+                            theme::paint_hex(theme::ERROR, &format!("Could not list models for {}", agent.model), color)
+                        ));
+                        for part in theme::wrap_plain(&format!("{err:#}"), width.saturating_sub(6).max(24)) {
+                            write_out(&format!("    {}\n", theme::paint_dim(&part, color)));
+                        }
+                    }
                 }
             } else {
                 agent.model = args.trim().to_string();
                 if let Some(session) = &mut agent.session {
                     session.meta.model = agent.model.clone();
                 }
-                write_out(&format!("Switched model to {}.\n", paint("36", &agent.model, color)));
+                write_out(&format!(
+                    "  {} Switched model to {}.\n",
+                    theme::paint_hex(theme::SUCCESS, "✓", color),
+                    theme::paint_bold(theme::TEXT, &agent.model, color)
+                ));
             }
         }
         "provider" => {
+            let summary = agent.runtime.provider.config.public_summary();
+            let width = theme::terminal_width().min(110).max(48);
+            let value_width = width.saturating_sub(18).max(24);
             write_out(&format!(
-                "{}\n",
-                serde_json::to_string_pretty(&agent.runtime.provider.config.public_summary())?
+                "\n  {}\n",
+                theme::paint_bold(theme::BRAND_BRIGHT, "Provider settings", color)
+            ));
+            for (label, key) in [
+                ("protocol", "protocol"),
+                ("base url", "base_url"),
+                ("endpoint", "endpoint"),
+                ("model", "model"),
+                ("small model", "small_model"),
+                ("max tokens", "max_tokens"),
+                ("context", "context_window"),
+                ("auth", "auth"),
+            ] {
+                let raw = summary.get(key).cloned().unwrap_or(serde_json::Value::Null);
+                let (display, dim) = match &raw {
+                    serde_json::Value::String(s) if !s.is_empty() => (s.clone(), false),
+                    serde_json::Value::Number(n) => {
+                        let value = n.as_u64().map(|v| theme::format_number(v as usize)).unwrap_or_else(|| n.to_string());
+                        (value, false)
+                    }
+                    serde_json::Value::Null => ("(not set)".to_string(), true),
+                    other => (other.to_string(), false),
+                };
+                let parts = theme::wrap_plain(&display, value_width);
+                for (index, part) in parts.iter().enumerate() {
+                    if index == 0 {
+                        write_out(&format!(
+                            "  {} {}\n",
+                            theme::paint_hex(theme::MUTED, &format!("{label:<14}"), color),
+                            if dim { theme::paint_dim(part, color) } else { theme::paint_hex(theme::TEXT, part, color) }
+                        ));
+                    } else {
+                        write_out(&format!(
+                            "  {} {}\n",
+                            " ".repeat(14),
+                            theme::paint_hex(theme::TEXT, part, color)
+                        ));
+                    }
+                }
+            }
+            write_out(&format!(
+                "\n  {}\n",
+                theme::paint_dim("Secrets are never shown. Edit with /provider or config.json.", color)
             ));
         }
         "permissions" | "permission" | "perms" => {
             if args.is_empty() {
                 let current = agent.permissions.current_mode();
+                let width = theme::terminal_width().min(110).max(48);
+                let desc_width = width.saturating_sub(25).max(24);
                 write_out(&format!(
                     "\n  {}\n\n",
                     theme::paint_bold(theme::BRAND_BRIGHT, "Permission mode", color)
@@ -1771,12 +2203,23 @@ async fn handle_slash(
                 ];
                 for (mode, desc) in modes {
                     let marker = if mode == current { "●" } else { "○" };
-                    write_out(&format!(
-                        "  {} {}  {}\n",
-                        theme::paint_hex(if mode == current { theme::BRAND_BRIGHT } else { theme::MUTED }, marker, color),
-                        theme::paint_hex(if mode == current { theme::TEXT } else { theme::INACTIVE }, &format!("{:<18}", mode.to_string()), color),
-                        theme::paint_dim(desc, color)
-                    ));
+                    let parts = theme::wrap_plain(desc, desc_width);
+                    for (index, part) in parts.iter().enumerate() {
+                        if index == 0 {
+                            write_out(&format!(
+                                "  {} {}  {}\n",
+                                theme::paint_hex(if mode == current { theme::BRAND_BRIGHT } else { theme::MUTED }, marker, color),
+                                theme::paint_hex(if mode == current { theme::TEXT } else { theme::INACTIVE }, &format!("{:<18}", mode.to_string()), color),
+                                theme::paint_dim(part, color)
+                            ));
+                        } else {
+                            write_out(&format!(
+                                "{}{}\n",
+                                " ".repeat(24),
+                                theme::paint_dim(part, color)
+                            ));
+                        }
+                    }
                 }
                 write_out(&format!(
                     "\n  {}\n",
@@ -1830,6 +2273,87 @@ async fn handle_slash(
                     args.trim()
                 );
                 run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            }
+        }
+        "workflow" | "stations" => print_workflow_overview(color),
+        "spec" => {
+            if args.trim().is_empty() {
+                write_out(&format!(
+                    "  {} Usage: /spec <task or feature>\n",
+                    theme::paint_hex(theme::ERROR, "✗", color)
+                ));
+            } else {
+                let prompt = format!(
+                    "Create a concise, implementation-ready specification for the request below.\n\nRequest: {}\n\nInspect the relevant repository files first so the spec is grounded in the actual codebase. Save it to `.meccha/specs/<short-slug>.md` (create the directory if needed), then summarize it briefly in your reply. Only ask the user a question if a missing decision truly blocks the spec; otherwise choose the smallest reasonable assumption and state it explicitly.\n\nInclude only what the task needs from:\n- Goal and user-visible outcome\n- Constraints and non-goals\n- Acceptance criteria (observable checks)\n- Affected components or files\n- Test and verification plan\n- Risks, edge cases, and open questions\n\nDo not implement code in this turn. Keep it minimal for small tasks and expand only when the work needs it.",
+                    args.trim()
+                );
+                run_one_interactive_turn(agent, &prompt, verbose, color).await;
+            }
+        }
+        "verify" => {
+            let focus = if args.trim().is_empty() {
+                "the current working-tree changes".to_string()
+            } else {
+                format!("the current changes, focusing on: {}", args.trim())
+            };
+            let prompt = format!(
+                "Verify {focus} in this repository.\n\n1. Inspect the working tree and recent changes to choose the smallest checks that prove behavior.\n2. Run the relevant build, tests, lint, and runtime checks; for UI/UX changes, exercise the actual interface and capture evidence.\n3. If a check fails because of the current changes, fix the cause and rerun that same check. Do not weaken tests, skip assertions, or hide errors to make a check pass.\n4. Use the test-runner or ux-reviewer Agent when isolation helps.\n5. Report exact commands run, what passed or failed, evidence paths or observed behavior, and what remains unverified or risky. Never claim a check passed unless you saw it pass."
+            );
+            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+        }
+        "ship" => {
+            let wants_push = args
+                .split_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("push"));
+            let message = if args.trim().is_empty() {
+                "Choose a concise factual commit message from the actual diff.".to_string()
+            } else {
+                args.trim().to_string()
+            };
+            let prompt = format!(
+                "Prepare and ship the current working changes.\n\nUser message (may include the desired commit message or focus): {message}\n\nSteps:\n1. Inspect `git status` and `git diff`; understand every changed file before committing.\n2. Run the smallest relevant build, tests, lint, and runtime checks. Fix failures caused by the changes and rerun the same checks.\n3. Review for secrets, debug output, unrelated edits, and missing docs or tests; remove accidental files.\n4. Stage only the files of this change and create one clean local commit with a factual 1-2 sentence message that explains why. Do not add co-authors or AI attribution. Do not create an empty commit.\n5. {}\n6. Report the commit hash, files changed, checks run, and anything not verified.\n\nIf there are no changes, say so and do not commit.",
+                if wants_push {
+                    "The user explicitly asked to push: push the current branch now."
+                } else {
+                    "Do not push; leave the commit local until the user asks."
+                }
+            );
+            run_one_interactive_turn(agent, &prompt, verbose, color).await;
+        }
+        "goal" | "mission" => {
+            let trimmed = args.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "" | "status" | "show" => print_mission(agent, color),
+                "clear" | "off" | "reset" | "stop" => {
+                    if agent.state.mission.lock().unwrap().is_none() {
+                        write_out(&format!(
+                            "  {} No active mission to clear.\n",
+                            theme::paint_dim("·", color)
+                        ));
+                    } else {
+                        agent.clear_mission()?;
+                        write_out(&format!(
+                            "  {} Mission cleared. Session todos and managed tasks remain.\n",
+                            theme::paint_hex(theme::SUCCESS, "✓", color)
+                        ));
+                    }
+                }
+                "help" => {
+                    write_out(&format!(
+                        "\n  {} /goal <goal> · /goal status · /goal clear\n  {}\n\n",
+                        theme::paint_bold(theme::BRAND_BRIGHT, "Mission:", color),
+                        theme::paint_dim("Open-ended goals persist across compaction and resume, auto-continue while work remains, and get an independent audit before finishing.", color)
+                    ));
+                }
+                _ => {
+                    agent.set_mission_goal(trimmed)?;
+                    write_out(&format!(
+                        "  {} Long-horizon mission set. Meccha will keep working through open criteria, survive compaction and resume, and run an independent read-only audit before finishing.\n",
+                        theme::paint_hex(theme::SUCCESS, "✓", color)
+                    ));
+                    print_mission(agent, color);
+                }
             }
         }
         "compact" => match agent.compact_now(&None).await {
@@ -1927,7 +2451,8 @@ async fn handle_slash(
             run_one_interactive_turn(agent, &prompt, verbose, color).await;
         }
         "context" => {
-            let estimate = estimate_tokens(&agent.system_prompt, &agent.messages);
+            let system_prompt = agent.effective_system_prompt();
+            let estimate = estimate_tokens(&system_prompt, &agent.messages);
             let window = agent.runtime.context_window.max(1);
             write_out(&format!(
                 "\n  {}\n",
@@ -1936,15 +2461,15 @@ async fn handle_slash(
             write_out(&format!(
                 "  {} ~{} tokens of {} · {} messages\n",
                 context_bar(estimate, window, color),
-                estimate,
-                window,
+                theme::format_number(estimate),
+                theme::format_number(window),
                 agent.messages.len()
             ));
             write_out(&format!(
                 "  {} ~{} tokens ({} chars)\n",
                 theme::paint_hex(theme::MUTED, &format!("{:<14}", "system prompt"), color),
-                agent.system_prompt.len() / 4,
-                agent.system_prompt.len()
+                theme::format_number(system_prompt.len() / 4),
+                theme::format_number(system_prompt.len())
             ));
             write_out(&format!(
                 "  {} {} memory · {} skills · {} commands · {} agents · {} MCP tools\n",
@@ -1963,67 +2488,135 @@ async fn handle_slash(
         "cost" => {
             let usage = agent.state.total_usage();
             write_out(&format!(
-                "Session tokens: {} input, {} output, {} cache read, {} cache write (total {})\nCost: $0.00 (provider pricing is not configured; no cost estimate is invented)\n",
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_input_tokens,
-                usage.cache_creation_input_tokens,
-                usage.total()
+                "\n  {}\n",
+                theme::paint_bold(theme::BRAND_BRIGHT, "Session tokens", color)
             ));
+            for (label, value) in [
+                ("input", usage.input_tokens),
+                ("output", usage.output_tokens),
+                ("cache read", usage.cache_read_input_tokens),
+                ("cache write", usage.cache_creation_input_tokens),
+                ("total", usage.total()),
+            ] {
+                write_out(&format!(
+                    "  {} {}\n",
+                    theme::paint_hex(theme::MUTED, &format!("{label:<13}"), color),
+                    theme::paint_hex(theme::TEXT, &theme::format_number(value as usize), color)
+                ));
+            }
+            let width = theme::terminal_width().min(110).max(48);
+            let price = if let Some(pricing) = agent.runtime.provider.config.pricing.as_ref() {
+                if pricing.configured() {
+                    format!("estimated ${:.4} from configured provider pricing", usage.cost_usd(pricing))
+                } else {
+                    "provider pricing is not configured; no cost estimate is invented".to_string()
+                }
+            } else {
+                "provider pricing is not configured; no cost estimate is invented".to_string()
+            };
+            for (index, part) in theme::wrap_plain(&price, width.saturating_sub(18).max(24)).iter().enumerate() {
+                if index == 0 {
+                    write_out(&format!(
+                        "  {} {}\n",
+                        theme::paint_hex(theme::MUTED, &format!("{:<13}", "price"), color),
+                        theme::paint_dim(part, color)
+                    ));
+                } else {
+                    write_out(&format!(
+                        "  {} {}\n",
+                        " ".repeat(13),
+                        theme::paint_dim(part, color)
+                    ));
+                }
+            }
         }
         "memory" => {
             if agent.runtime.loaded.memory_files.is_empty() {
-                write_out("No MECCHA.md/AGENTS.md/rules memory files are loaded.\n");
+                write_out(&format!(
+                    "\n  {} {}\n",
+                    theme::paint_hex(theme::SUBTLE, "·", color),
+                    theme::paint_dim("No MECCHA.md/AGENTS.md/rules memory files are loaded.", color)
+                ));
             } else {
-                write_out("Loaded memory files:\n");
+                write_out(&format!(
+                    "\n  {} {}\n",
+                    theme::paint_bold(theme::BRAND_BRIGHT, "Loaded memory files", color),
+                    theme::paint_dim(&format!("· {}", agent.runtime.loaded.memory_files.len()), color)
+                ));
                 for file in &agent.runtime.loaded.memory_files {
-                    write_out(&format!("  {file}\n"));
+                    write_out(&format!(
+                        "  {} {}\n",
+                        theme::paint_hex(theme::SUBTLE, "·", color),
+                        theme::paint_hex(theme::TEXT, file, color)
+                    ));
                 }
             }
         }
         "skills" => {
             if agent.runtime.loaded.skills.is_empty() {
-                write_out("No skills found. Create .meccha/skills/<name>/SKILL.md or run /evolve.\n");
+                write_out(&format!(
+                    "\n  {} {}\n",
+                    theme::paint_hex(theme::SUBTLE, "·", color),
+                    theme::paint_dim("No skills found. Create .meccha/skills/<name>/SKILL.md or run /evolve.", color)
+                ));
             } else {
+                let width = theme::terminal_width().min(110).max(48);
                 for skill in agent.runtime.loaded.skills.values() {
                     write_out(&format!(
-                        "  {} — {} ({})\n",
-                        paint("36", &skill.name, color),
-                        skill.description,
-                        skill.path.display()
+                        "  {} {}\n",
+                        theme::paint_hex(theme::LAVENDER, "◆", color),
+                        theme::paint_bold(theme::LAVENDER, &skill.name, color)
+                    ));
+                    for part in theme::wrap_plain(&skill.description, width.saturating_sub(6).max(24)) {
+                        write_out(&format!("    {}\n", theme::paint_dim(&part, color)));
+                    }
+                    write_out(&format!(
+                        "    {}\n",
+                        theme::paint_dim(&format!("{}", skill.path.display()), color)
                     ));
                 }
             }
         }
         "agents" => {
+            let width = theme::terminal_width().min(110).max(48);
+            let desc_width = width.saturating_sub(6).max(24);
+            let count = agent.runtime.loaded.agents.len();
             write_out(&format!(
-                "\n  {}\n",
-                theme::paint_bold(theme::BRAND_BRIGHT, "Available subagent types", color)
+                "\n  {} {}\n",
+                theme::paint_bold(theme::BRAND_BRIGHT, "Available subagent types", color),
+                theme::paint_dim(&format!("· {count}"), color)
             ));
             for agent_def in agent.runtime.loaded.agents.values() {
                 let tag = if agent_def.builtin { "built-in" } else { "custom" };
                 write_out(&format!(
-                    "  {} {}\n    {}\n",
+                    "  {} {}  {}\n",
                     theme::paint_hex(theme::LAVENDER, "◆", color),
                     theme::paint_bold(theme::LAVENDER, &agent_def.name, color),
-                    format!("{}", theme::paint_dim(&format!("[{tag}] {}", agent_def.description), color))
+                    theme::paint_dim(&format!("[{tag}]"), color)
                 ));
+                for part in theme::wrap_plain(&agent_def.description, desc_width) {
+                    write_out(&format!(
+                        "    {}\n",
+                        theme::paint_dim(&part, color)
+                    ));
+                }
             }
             write_out(&format!(
                 "\n  {}\n",
-                theme::paint_dim("Inspect runs from this session with /subagents.", color)
+                theme::paint_dim("Inspect runs from this session with /subagents; run /workflow for stations.", color)
             ));
         }
         "subagents" | "subagent" => {
             let records = agent.state.subagents.lock().unwrap().clone();
             if records.is_empty() {
-                write_out(&format!(
-                    "\n  {}\n",
-                    theme::paint_dim(
-                        "No subagents have been spawned in this session. Ask Meccha to delegate work with Explore, Plan, code-reviewer, test-runner, or general-purpose.",
-                        color
-                    )
-                ));
+                let width = theme::terminal_width().min(110).max(48);
+                write_out("\n");
+                for part in theme::wrap_plain(
+                    "No subagents have been spawned in this session. Ask Meccha to delegate work with Explore, Plan, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or general-purpose.",
+                    width.saturating_sub(4).max(24),
+                ) {
+                    write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
+                }
             } else {
                 let selected = if args.trim().is_empty() {
                     print_subagent_list(&records, color);
@@ -2054,7 +2647,11 @@ async fn handle_slash(
         "mcp" => {
             let statuses = agent.runtime.mcp.statuses();
             if statuses.is_empty() {
-                write_out("No MCP servers connected. Configure servers in .meccha/mcp.json or .meccha/settings.json.\n");
+                write_out(&format!(
+                    "\n  {} {}\n",
+                    theme::paint_hex(theme::SUBTLE, "·", color),
+                    theme::paint_dim("No MCP servers connected. Configure servers in .meccha/mcp.json or .meccha/settings.json.", color)
+                ));
             } else {
                 for status in statuses {
                     write_out(&format!(
@@ -2069,7 +2666,11 @@ async fn handle_slash(
         }
         "hooks" => {
             if agent.runtime.hooks.hooks.is_empty() {
-                write_out("No hooks configured. Add hooks under .meccha/settings.json.\n");
+                write_out(&format!(
+                    "\n  {} {}\n",
+                    theme::paint_hex(theme::SUBTLE, "·", color),
+                    theme::paint_dim("No hooks configured. Add hooks under .meccha/settings.json.", color)
+                ));
             } else {
                 let mut events: Vec<&String> = agent.runtime.hooks.hooks.keys().collect();
                 events.sort();
@@ -2082,7 +2683,11 @@ async fn handle_slash(
         "todos" | "todo" => {
             let todos = agent.state.todos.lock().unwrap().clone();
             if todos.is_empty() {
-                write_out("No todos. The task list appears when Meccha plans multi-step work.\n");
+                write_out(&format!(
+                    "\n  {} {}\n",
+                    theme::paint_hex(theme::SUBTLE, "·", color),
+                    theme::paint_dim("No todos. The task list appears when Meccha plans multi-step work.", color)
+                ));
             } else {
                 write_out(&format!(
                     "\n  {}\n",
@@ -2104,16 +2709,46 @@ async fn handle_slash(
             }
         }
         "tasks" => {
-            write_out(&format!("{}\n", list_background_tasks(&agent.state)));
+            let background = list_background_tasks(&agent.state);
             let tasks = agent.state.tasks.lock().unwrap().clone();
-            if !tasks.is_empty() {
-                write_out("Managed tasks:\n");
+            let no_background = background.trim() == "No background tasks.";
+            if no_background && tasks.is_empty() {
+                write_out(&format!(
+                    "\n  {} {}\n",
+                    theme::paint_hex(theme::SUBTLE, "·", color),
+                    theme::paint_dim("No background processes or managed tasks.", color)
+                ));
+            } else {
+                write_out(&format!(
+                    "\n  {}\n",
+                    theme::paint_bold(theme::BRAND_BRIGHT, "Tasks & processes", color)
+                ));
+                if !no_background {
+                    for line in background.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed == "Background tasks:" {
+                            continue;
+                        }
+                        write_out(&format!(
+                            "  {} {}\n",
+                            theme::paint_hex(theme::AMBER, "▸", color),
+                            theme::paint_dim(trimmed.trim_start_matches("- "), color)
+                        ));
+                    }
+                }
                 for task in tasks {
+                    let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+                    let (mark, col) = match status {
+                        "completed" => ("☒", theme::SUCCESS),
+                        "in_progress" | "running" => ("◐", theme::AMBER),
+                        "stopped" => ("✗", theme::ERROR),
+                        _ => ("☐", theme::MUTED),
+                    };
                     write_out(&format!(
-                        "  {} [{}] {}\n",
-                        task.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
-                        task.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
-                        task.get("subject").and_then(|v| v.as_str()).unwrap_or("")
+                        "  {} {} {}\n",
+                        theme::paint_hex(col, mark, color),
+                        theme::paint_hex(theme::AMBER, task.get("id").and_then(|v| v.as_str()).unwrap_or("?"), color),
+                        theme::paint_hex(theme::TEXT, task.get("subject").and_then(|v| v.as_str()).unwrap_or(""), color)
                     ));
                 }
             }
@@ -2123,6 +2758,43 @@ async fn handle_slash(
             match undo_last_checkpoint(&ctx) {
                 Ok(message) => write_out(&format!("{message}\n")),
                 Err(err) => write_out(&format!("Undo failed: {err:#}\n")),
+            }
+        }
+        "rewind" => {
+            let ctx = agent.tool_context();
+            let count = if args.trim().is_empty() {
+                1
+            } else {
+                match args.trim().parse::<usize>() {
+                    Ok(value) if value >= 1 => value,
+                    _ => {
+                        write_out("Usage: /rewind [positive number of checkpoints]\n");
+                        return Ok(false);
+                    }
+                }
+            };
+            match rewind_checkpoints(&ctx, count) {
+                Ok(message) => write_out(&format!("{message}\n")),
+                Err(err) => write_out(&format!("Rewind failed: {err:#}\n")),
+            }
+        }
+        "checkpoints" => {
+            let ctx = agent.tool_context();
+            write_out(&format!("{}\n", list_checkpoints(&ctx)));
+        }
+        "rename" => {
+            let name = args.trim();
+            if name.is_empty() {
+                let current = agent
+                    .session_meta()
+                    .and_then(|meta| meta.title.clone())
+                    .unwrap_or_else(|| "(untitled)".to_string());
+                write_out(&format!("Current session name: {current}\nUsage: /rename <name>\n"));
+            } else if let Some(session) = agent.session.as_mut() {
+                session.set_title(name)?;
+                write_out(&format!("Renamed session to: {name}\n"));
+            } else {
+                write_out("Session persistence is disabled (--no-persist); cannot rename.\n");
             }
         }
         "sessions" => print_sessions(&agent.runtime.cwd, color),

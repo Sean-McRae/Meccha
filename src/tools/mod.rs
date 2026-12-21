@@ -6,6 +6,7 @@ pub mod web;
 
 use crate::agent::{self, AgentEvent};
 use crate::config::{resolve_user_path, PermissionMode};
+use crate::harness::{self, Mission, SessionState};
 use crate::permissions::PermissionEngine;
 use crate::provider::{ToolDef, Usage};
 use crate::runtime::Runtime;
@@ -100,6 +101,7 @@ pub struct SubagentRecord {
 }
 
 pub struct AppState {
+    pub mission: Mutex<Option<Mission>>,
     pub todos: Mutex<Vec<Value>>,
     pub tasks: Mutex<Vec<Value>>,
     pub next_task_id: AtomicU64,
@@ -111,11 +113,13 @@ pub struct AppState {
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
     pub subagents: Mutex<Vec<SubagentRecord>>,
     pub usage: Mutex<Usage>,
+    pub loaded_tools: Mutex<HashSet<String>>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            mission: Mutex::new(None),
             todos: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             next_task_id: AtomicU64::new(1),
@@ -127,6 +131,7 @@ impl Default for AppState {
             edited_this_turn: Mutex::new(HashSet::new()),
             subagents: Mutex::new(Vec::new()),
             usage: Mutex::new(Usage::default()),
+            loaded_tools: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -160,6 +165,36 @@ impl AppState {
 
     pub fn total_usage(&self) -> Usage {
         self.usage.lock().unwrap().clone()
+    }
+
+    pub fn harness_state(&self) -> SessionState {
+        SessionState {
+            mission: self.mission.lock().unwrap().clone(),
+            todos: self.todos.lock().unwrap().clone(),
+            tasks: self.tasks.lock().unwrap().clone(),
+            next_task_id: self.next_task_id.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn has_subagent(&self, id: &str) -> bool {
+        self.subagents.lock().unwrap().iter().any(|record| record.id == id)
+    }
+
+    pub fn prepare_subagent_resume(&self, id: &str, agent_type: &str, description: &str, model: &str) {
+        let mut guard = self.subagents.lock().unwrap();
+        if let Some(record) = guard.iter_mut().find(|record| record.id == id) {
+            record.agent_type = agent_type.to_string();
+            record.description = description.to_string();
+            record.model = model.to_string();
+            record.status = "running".to_string();
+            record.started_at = chrono::Utc::now().to_rfc3339();
+            record.duration_ms = 0;
+            record.turns = 0;
+            record.tool_calls = 0;
+            record.thinking.clear();
+            record.report.clear();
+            record.entries.clear();
+        }
     }
 
     pub fn start_subagent(&self, record: SubagentRecord) {
@@ -291,6 +326,44 @@ pub fn undo_last_checkpoint(ctx: &ToolContext) -> anyhow::Result<String> {
     let Some(checkpoint) = checkpoint else {
         return Ok("No file checkpoints to undo.".to_string());
     };
+    restore_checkpoint(&checkpoint)
+}
+
+/// Roll back the last `count` file mutations, newest first.
+pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<String> {
+    let count = count.max(1);
+    let mut restored = Vec::new();
+    for _ in 0..count {
+        let checkpoint = ctx.state.checkpoints.lock().unwrap().pop();
+        let Some(checkpoint) = checkpoint else {
+            break;
+        };
+        restored.push(restore_checkpoint(&checkpoint)?);
+    }
+    if restored.is_empty() {
+        return Ok("No file checkpoints to rewind.".to_string());
+    }
+    Ok(format!("Rewound {} checkpoint(s):\n- {}", restored.len(), restored.join("\n- ")))
+}
+
+pub fn list_checkpoints(ctx: &ToolContext) -> String {
+    let checkpoints = ctx.state.checkpoints.lock().unwrap();
+    if checkpoints.is_empty() {
+        return "No file checkpoints in this session.".to_string();
+    }
+    let mut lines = vec![format!("File checkpoints ({}):", checkpoints.len())];
+    for (index, checkpoint) in checkpoints.iter().enumerate().rev() {
+        lines.push(format!(
+            "- #{} {} ({})",
+            index + 1,
+            checkpoint.path.display(),
+            if checkpoint.existed { "restore previous" } else { "remove created" }
+        ));
+    }
+    lines.join("\n")
+}
+
+fn restore_checkpoint(checkpoint: &Checkpoint) -> anyhow::Result<String> {
     if checkpoint.existed {
         let backup = checkpoint
             .backup
@@ -359,6 +432,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         "TaskList" => handle_task_list(ctx),
         "TaskUpdate" => handle_task_update(ctx, &value),
         "TaskStop" => handle_task_stop(ctx, &value),
+        "GoalUpdate" => handle_goal_update(ctx, &value),
         "BashOutput" => handle_bash_output(ctx, &value),
         "Skill" => handle_skill(ctx, &value),
         "AskUserQuestion" => handle_ask_user(ctx, &value),
@@ -376,6 +450,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 ToolOutcome::ok("Plan approved. Plan mode is off. You can now implement the plan.")
             }
         }
+        "ToolSearch" => handle_tool_search(ctx, &value),
         "ListMcpResourcesTool" => {
             let filter = value.get("server").and_then(|v| v.as_str());
             match ctx.runtime.mcp.list_resources(filter).await {
@@ -421,6 +496,7 @@ fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     *ctx.state.todos.lock().unwrap() = todos.clone();
+    let _ = persist_state(ctx);
     let mut lines = vec![format!("Updated {} todos:", todos.len())];
     for todo in todos {
         let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
@@ -458,10 +534,87 @@ fn handle_task_create(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         "metadata": input.get("metadata").cloned().unwrap_or_else(|| json!({})),
     });
     ctx.state.tasks.lock().unwrap().push(task.clone());
+    let _ = persist_state(ctx);
     ToolOutcome::ok(format!(
         "Created task {}: {}",
         id, subject
     ) + "\n" + &serde_json::to_string_pretty(&task).unwrap_or_default())
+}
+
+fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let query = input
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let max_results = input
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    if query.is_empty() {
+        return ToolOutcome::err("ToolSearch requires a non-empty 'query'.");
+    }
+    let mut catalog: Vec<ToolDef> = builtin_tool_defs();
+    catalog.extend(ctx.runtime.mcp.tool_defs());
+    let direct_names: Vec<String> = query
+        .strip_prefix("select:")
+        .map(|rest| {
+            rest.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let terms: Vec<String> = query
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut scored: Vec<(usize, ToolDef)> = Vec::new();
+    for def in catalog {
+        let name_lower = def.name.to_ascii_lowercase();
+        let description_lower = def.description.to_ascii_lowercase();
+        let mut score = 0usize;
+        if direct_names.iter().any(|want| want == &def.name) {
+            score += 1000;
+        }
+        if name_lower == query.to_ascii_lowercase() {
+            score += 500;
+        }
+        if name_lower.contains(&query.to_ascii_lowercase()) {
+            score += 100;
+        }
+        for term in &terms {
+            if name_lower.contains(term) {
+                score += 12;
+            }
+            if description_lower.contains(term) {
+                score += 3;
+            }
+        }
+        if score > 0 {
+            scored.push((score, def));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    if scored.is_empty() {
+        return ToolOutcome::ok(format!("No tools matched '{query}'."));
+    }
+    let mut loaded = ctx.state.loaded_tools.lock().unwrap();
+    let mut out = String::new();
+    for (_, def) in scored.into_iter().take(max_results) {
+        loaded.insert(def.name.clone());
+        out.push_str(&format!(
+            "## {}\n{}\nInput schema:\n{}\n\n",
+            def.name,
+            def.description,
+            serde_json::to_string_pretty(&def.input_schema).unwrap_or_default()
+        ));
+    }
+    ToolOutcome::ok(format!("Loaded tools (available on the next model call):\n\n{out}"))
 }
 
 fn handle_task_get(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -537,10 +690,41 @@ fn handle_task_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     let updated = task.clone();
+    drop(tasks);
+    let _ = persist_state(ctx);
     ToolOutcome::ok(format!(
         "Updated task {id}.\n{}",
         serde_json::to_string_pretty(&updated).unwrap_or_default()
     ))
+}
+
+pub fn capture_state(ctx: &ToolContext) -> SessionState {
+    SessionState {
+        mission: ctx.state.mission.lock().unwrap().clone(),
+        todos: ctx.state.todos.lock().unwrap().clone(),
+        tasks: ctx.state.tasks.lock().unwrap().clone(),
+        next_task_id: ctx.state.next_task_id.load(Ordering::SeqCst),
+    }
+}
+
+fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
+    capture_state(ctx).save(&ctx.session_dir)
+}
+
+fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let result = {
+        let mut mission = ctx.state.mission.lock().unwrap();
+        harness::apply_goal_update(&mut mission, input)
+    };
+    match result {
+        Ok(report) => match persist_state(ctx) {
+            Ok(()) => ToolOutcome::ok(report),
+            Err(err) => ToolOutcome::err(format!(
+                "Mission updated in memory but could not be saved: {err:#}"
+            )),
+        },
+        Err(err) => ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+    }
 }
 
 fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -570,6 +754,8 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         if let Some(object) = task.as_object_mut() {
             object.insert("status".to_string(), json!("stopped"));
         }
+        drop(tasks);
+        let _ = persist_state(ctx);
         return ToolOutcome::ok(format!("Marked task {id} as stopped."));
     }
     ToolOutcome::err(format!("No running task or background process with id '{id}'."))
@@ -826,16 +1012,20 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Agent",
-            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel. Types: general-purpose, Explore, Plan, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
+            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel, and read-only tool batches run concurrently. Types: general-purpose, Explore, Plan, security-auditor, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. Use output_schema to request a validated JSON result, skills to preload named skills, and resume with a returned agent id to continue the same subagent later with its prior context. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
             json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "Short 3-6 word description of the delegated task."},
-                    "prompt": {"type": "string", "description": "Complete task for the subagent."},
+                    "prompt": {"type": "string", "description": "Complete task for the subagent (or the next instruction when resuming)."},
                     "subagent_type": {"type": "string", "description": "Agent type name (default general-purpose)."},
-                    "model": {"type": "string", "description": "Optional model override; 'small' uses the configured small/fast model."}
+                    "model": {"type": "string", "description": "Optional model override; 'small' uses the configured small/fast model."},
+                    "output_schema": {"type": "object", "description": "Optional JSON Schema. The subagent's final answer must be valid JSON matching it, retried up to 2 times on mismatch."},
+                    "skills": {"type": "array", "items": {"type": "string"}, "description": "Optional skill names to preload into this subagent's context for this run."},
+                    "max_turns": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Optional model-turn cap for this subagent run."},
+                    "resume": {"type": "string", "description": "Agent id from a prior Agent result to continue with its saved conversation context."}
                 },
-                "required": ["description", "prompt", "subagent_type"]
+                "required": ["description", "subagent_type"]
             }),
         ),
         ToolDef::new(
@@ -900,6 +1090,34 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                     "addBlockedBy": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["taskId"]
+            }),
+        ),
+        ToolDef::new(
+            "GoalUpdate",
+            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark criteria done only with real evidence. Set status active, blocked, or done.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "Set or replace the mission goal. Required when no mission exists. A different goal starts a fresh mission."},
+                    "status": {"type": "string", "enum": ["active", "blocked", "done"], "description": "Mission status. done requires every criterion to be done with evidence; blocked requires at least one blocker."},
+                    "criteria": {
+                        "type": "array",
+                        "description": "Replace the acceptance criteria list. Mark items done only with evidence verified from the environment.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string", "description": "Concrete, verifiable criterion."},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked"]},
+                                "evidence": {"type": "string", "description": "Required when status is done: exact command/result, file path, or observation that proves it."}
+                            },
+                            "required": ["text"]
+                        }
+                    },
+                    "facts": {"type": "array", "items": {"type": "string"}, "description": "Append new durable facts or verified findings (deduplicated)."},
+                    "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Append created or modified files/artifacts (deduplicated)."},
+                    "nextSteps": {"type": "array", "items": {"type": "string"}, "description": "Replace the ordered next actions. Keep this current so work never stops short."},
+                    "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."}
+                }
             }),
         ),
         ToolDef::new(
@@ -978,6 +1196,18 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
             }),
         ),
         ToolDef::new(
+            "ToolSearch",
+            "Search the tool catalog and load deferred tools such as MCP tools into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords describing the capability, or select:Name1,Name2 for exact names."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum tools to load (default 5)."}
+                },
+                "required": ["query"]
+            }),
+        ),
+        ToolDef::new(
             "ListMcpResourcesTool",
             "List resources exposed by connected MCP servers. Optionally filter by server name.",
             json!({"type": "object", "properties": {"server": {"type": "string"}}}),
@@ -1041,6 +1271,7 @@ mod tests {
             server_version: None,
             model: "test".to_string(),
             small_model: None,
+            fallback_model: None,
             max_tokens: 1024,
             context_window: 100_000,
             cwd: cwd.to_path_buf(),
@@ -1055,6 +1286,8 @@ mod tests {
             verbose: false,
             interactive: false,
             max_turns: 5,
+            max_total_tokens: None,
+            max_budget_usd: None,
             app_config: AppConfigFile::default(),
             session_start_context: None,
             add_dirs: vec![],
@@ -1072,6 +1305,19 @@ mod tests {
             prompter: Arc::new(DenyPrompter),
             interactive: false,
             event_tx: None,
+        }
+    }
+
+    #[test]
+    fn agent_tool_schema_exposes_capabilities_without_background_or_worktree() {
+        let defs = builtin_tool_defs();
+        let agent = defs.iter().find(|d| d.name == "Agent").expect("Agent tool");
+        let props = agent.input_schema["properties"].as_object().expect("properties");
+        for key in ["resume", "output_schema", "skills", "max_turns", "subagent_type", "prompt"] {
+            assert!(props.contains_key(key), "missing Agent property {key}");
+        }
+        for absent in ["background", "run_in_background", "worktree", "isolation"] {
+            assert!(!props.contains_key(absent), "unexpected Agent property {absent}");
         }
     }
 
@@ -1095,6 +1341,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rewind_restores_multiple_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let write = execute_tool(&ctx, "Write", &json!({"file_path": "a.txt", "content": "v1\n"})).await;
+        assert!(!write.is_error, "{}", write.output);
+        let read = execute_tool(&ctx, "Read", &json!({"file_path": "a.txt"})).await;
+        assert!(!read.is_error, "{}", read.output);
+        let edit = execute_tool(&ctx, "Edit", &json!({"file_path": "a.txt", "old_string": "v1", "new_string": "v2"})).await;
+        assert!(!edit.is_error, "{}", edit.output);
+        let write2 = execute_tool(&ctx, "Write", &json!({"file_path": "b.txt", "content": "new\n"})).await;
+        assert!(!write2.is_error, "{}", write2.output);
+        assert!(list_checkpoints(&ctx).contains("a.txt"));
+        let rewind = rewind_checkpoints(&ctx, 3).unwrap();
+        assert!(rewind.contains("Rewound 3"), "{rewind}");
+        assert!(!dir.path().join("b.txt").exists());
+        // Rewinding all three also removes the originally created a.txt.
+        assert!(!dir.path().join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn tool_search_loads_matching_tool_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let result = execute_tool(&ctx, "ToolSearch", &json!({"query": "select:WebSearch"})).await;
+        assert!(!result.is_error, "{}", result.output);
+        assert!(result.output.contains("## WebSearch"));
+        assert!(result.output.contains("Input schema:"));
+        assert!(ctx.state.loaded_tools.lock().unwrap().contains("WebSearch"));
+    }
+
+    #[tokio::test]
     async fn env_files_are_blocked() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
@@ -1104,6 +1381,49 @@ mod tests {
         assert!(blocked.is_error);
         let allowed = execute_tool(&ctx, "Read", &json!({"file_path": ".env.example"})).await;
         assert!(!allowed.is_error, "{}", allowed.output);
+    }
+
+    #[tokio::test]
+    async fn goal_update_and_ledgers_persist_to_session_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let created = execute_tool(
+            &ctx,
+            "GoalUpdate",
+            &json!({
+                "goal": "Investigate the target",
+                "criteria": [{"text": "Map endpoints", "status": "pending"}],
+                "nextSteps": ["Enumerate routes"]
+            }),
+        )
+        .await;
+        assert!(!created.is_error, "{}", created.output);
+        let _ = execute_tool(&ctx, "TaskCreate", &json!({"subject": "Scan host", "description": "d"})).await;
+        let _ = execute_tool(
+            &ctx,
+            "TodoWrite",
+            &json!({"todos": [{"content": "Write notes", "status": "in_progress", "activeForm": "writing notes"}]}),
+        )
+        .await;
+        let saved = harness::SessionState::load(&ctx.session_dir);
+        assert_eq!(saved.mission.as_ref().unwrap().goal, "Investigate the target");
+        assert_eq!(saved.tasks.len(), 1);
+        assert_eq!(saved.todos.len(), 1);
+        assert_eq!(saved.next_task_id, 2);
+        let update = execute_tool(
+            &ctx,
+            "GoalUpdate",
+            &json!({
+                "criteria": [{"text": "Map endpoints", "status": "done", "evidence": "GET /health returned 200"}],
+                "facts": ["Service exposes /health"],
+                "nextSteps": [],
+                "status": "done"
+            }),
+        )
+        .await;
+        assert!(!update.is_error, "{}", update.output);
+        let saved = harness::SessionState::load(&ctx.session_dir);
+        assert_eq!(saved.mission.as_ref().unwrap().status, "done");
     }
 
     #[tokio::test]

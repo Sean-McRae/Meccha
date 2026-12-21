@@ -266,6 +266,13 @@ impl SessionStore {
         for message in messages {
             store.append_message(message)?;
         }
+        // Carry the persisted mission/task ledger into the forked session.
+        let source_state = self.files_dir().join(crate::harness::STATE_FILE);
+        if source_state.is_file() {
+            let target_dir = store.files_dir();
+            fs::create_dir_all(&target_dir)?;
+            let _ = fs::copy(&source_state, target_dir.join(crate::harness::STATE_FILE));
+        }
         Ok(store)
     }
 

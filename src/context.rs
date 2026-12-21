@@ -193,6 +193,11 @@ pub struct AgentDef {
     pub disallowed_tools: Vec<String>,
     pub model: Option<String>,
     pub permission_mode: Option<PermissionMode>,
+    pub max_turns: Option<usize>,
+    /// Skill names whose full instructions are preloaded into this agent's context.
+    pub skills: Vec<String>,
+    /// Inject the agent's persistent memory file and let writable agents update it.
+    pub memory: bool,
     pub builtin: bool,
 }
 
@@ -493,6 +498,19 @@ fn agent_from_file(path: &Path) -> Option<AgentDef> {
         .get("permissionmode")
         .or_else(|| meta.get("permission-mode"))
         .and_then(|v| v.parse().ok());
+    let max_turns = meta
+        .get("maxturns")
+        .or_else(|| meta.get("max-turns"))
+        .or_else(|| meta.get("max_turns"))
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let skills = meta
+        .get("skills")
+        .map(|v| split_list(v))
+        .unwrap_or_default();
+    let memory = meta
+        .get("memory")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0"))
+        .unwrap_or(true);
     Some(AgentDef {
         name,
         description,
@@ -501,6 +519,9 @@ fn agent_from_file(path: &Path) -> Option<AgentDef> {
         disallowed_tools,
         model: meta.get("model").cloned(),
         permission_mode,
+        max_turns,
+        skills,
+        memory,
         builtin: false,
     })
 }
@@ -575,7 +596,60 @@ fn apply_mcp_config_text(
 pub fn load_context(options: &LoadOptions) -> LoadedContext {
     let cfg_dir = config_dir();
     let home = home_dir();
-    let (settings, setting_files, mut warnings) = load_settings(options);
+    let (mut settings, setting_files, mut warnings) = load_settings(options);
+    // ---- Plugin hooks and MCP config (plugin dirs are local plugin roots) ----
+    for plugin in &options.plugin_dirs {
+        let root = plugin.to_string_lossy().to_string();
+        let hooks_path = plugin.join("hooks/hooks.json");
+        if let Some(text) = read_text(&hooks_path) {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(value) => {
+                    let hooks_value = value.get("hooks").cloned().unwrap_or(value);
+                    match serde_json::from_value::<HashMap<String, Vec<HookMatcher>>>(hooks_value) {
+                        Ok(mut hooks) => {
+                            for matchers in hooks.values_mut() {
+                                for matcher in matchers.iter_mut() {
+                                    for action in matcher.hooks.iter_mut() {
+                                        if let Some(command) = action.command.as_mut() {
+                                            *command = command
+                                                .replace("${MECCHA_PLUGIN_ROOT}", &root)
+                                                .replace("${CLAUDE_PLUGIN_ROOT}", &root);
+                                        }
+                                    }
+                                }
+                            }
+                            for (event, mut matchers) in hooks {
+                                settings.hooks.entry(event).or_default().append(&mut matchers);
+                            }
+                        }
+                        Err(err) => warnings.push(format!(
+                            "ignored invalid plugin hooks {}: {err}",
+                            hooks_path.display()
+                        )),
+                    }
+                }
+                Err(err) => warnings.push(format!(
+                    "ignored invalid plugin hooks {}: {err}",
+                    hooks_path.display()
+                )),
+            }
+        }
+        let mcp_path = plugin.join(".mcp.json");
+        if let Some(text) = read_text(&mcp_path) {
+            let mut plugin_servers = BTreeMap::new();
+            match apply_mcp_config_text(&text, &mut plugin_servers) {
+                Ok(()) => {
+                    for (name, server) in plugin_servers {
+                        settings.mcp_servers.insert(name, server);
+                    }
+                }
+                Err(err) => warnings.push(format!(
+                    "ignored invalid plugin MCP config {}: {err}",
+                    mcp_path.display()
+                )),
+            }
+        }
+    }
     // Apply settings.env to this process so hooks, MCP stdio servers, and Bash
     // children inherit it. MCP placeholder expansion below sees these too.
     for (key, value) in &settings.env {
@@ -698,6 +772,23 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                         .get("permissionMode")
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse().ok());
+                    let max_turns = value
+                        .get("maxTurns")
+                        .or_else(|| value.get("max_turns"))
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
+                    let skills = value
+                        .get("skills")
+                        .map(|v| match v {
+                            Value::Array(items) => items
+                                .iter()
+                                .filter_map(|i| i.as_str().map(str::to_string))
+                                .collect(),
+                            Value::String(s) => split_list(s),
+                            _ => Vec::new(),
+                        })
+                        .unwrap_or_default();
+                    let memory = value.get("memory").and_then(|v| v.as_bool()).unwrap_or(true);
                     agents.insert(
                         name.clone(),
                         AgentDef {
@@ -708,6 +799,9 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                             disallowed_tools,
                             model,
                             permission_mode,
+                            max_turns,
+                            skills,
+                            memory,
                             builtin: false,
                         },
                     );
@@ -808,6 +902,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                     push_memory(dir.join(name), &mut memory_files, &mut memory_sections);
                 }
                 push_memory(dir.join(".meccha/MECCHA.md"), &mut memory_files, &mut memory_sections);
+                push_memory(dir.join(".meccha/memory/INDEX.md"), &mut memory_files, &mut memory_sections);
                 for path in collect_markdown_files(&dir.join(".meccha/rules"), None, ".md") {
                     push_memory(path, &mut memory_files, &mut memory_sections);
                 }
@@ -888,6 +983,9 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             disallowed_tools: Vec::new(),
             model: None,
             permission_mode: None,
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
         AgentDef {
@@ -898,6 +996,9 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into()],
             model: Some("small".into()),
             permission_mode: Some(PermissionMode::Default),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
         AgentDef {
@@ -908,6 +1009,9 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into()],
             model: Some("small".into()),
             permission_mode: Some(PermissionMode::Plan),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
         AgentDef {
@@ -918,26 +1022,48 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: None,
             permission_mode: Some(PermissionMode::Default),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
         AgentDef {
             name: "test-runner".to_string(),
-            description: "Runs the relevant tests and build checks, parses failures, and reports concise diagnostics. Does not edit code.".to_string(),
-            prompt: "You are a test-runner subagent. Detect the project's test command, run the smallest relevant checks, and report exact commands, exit codes, and concise failure diagnostics with file/line references. Do not edit files.".to_string(),
+            description: "Verification subagent. Runs relevant tests, builds, lint, and runtime checks, then reports exact commands, exit codes, evidence, and residual risk. Does not edit code.".to_string(),
+            prompt: "You are a test-runner and verification subagent. Detect the project's test/build/lint commands, run the smallest relevant checks, and report exact commands, exit codes, concise failure diagnostics with file/line references, evidence, and what remains unverified. Never claim a check passed unless you saw it pass. Do not edit files.".to_string(),
             tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Bash".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: Some("small".into()),
             permission_mode: Some(PermissionMode::BypassPermissions),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
         AgentDef {
             name: "researcher".to_string(),
             description: "Read-only web researcher. Searches, fetches primary sources, cross-checks claims, and returns a cited brief with open questions.".to_string(),
-            prompt: "You are a research subagent. Investigate the assigned question with WebSearch and WebFetch, reading the most relevant primary sources directly. Break the question into focused sub-questions, prefer papers, official docs, and original data, and cross-check key claims. If a search backend fails, retry with simpler terms or fetch known authoritative URLs (such as arXiv, Wikipedia, or official documentation). Never invent sources, titles, dates, numbers, or quotes. Separate evidence from inference. Return a compact brief: summary, key findings grouped by theme, caveats/open questions, and a Sources list with URLs. Do not edit files or run shell commands.".to_string(),
+            prompt: "You are a research subagent. Investigate the assigned question with WebSearch and WebFetch, reading the most relevant primary sources directly. Break the question into focused sub-questions and search several angles: official docs, standards and RFCs, papers, source repositories, issue trackers, advisories, benchmarks, and expert writeups. Follow citations from good sources. Prefer primary evidence over summaries, cross-check key claims, note dates and versions, and flag conflicts. If a search backend fails, retry with simpler terms or fetch known authoritative URLs (such as arXiv, Wikipedia, RFC Editor, or official documentation). Never invent sources, titles, dates, numbers, or quotes. Separate evidence from inference. Return a compact brief: summary, key findings grouped by theme, caveats/open questions, and a Sources list with URLs. Do not edit files or run shell commands.".to_string(),
             tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "WebFetch".into(), "WebSearch".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "MultiEdit".into(), "Bash".into(), "NotebookEdit".into(), "Agent".into()],
             model: None,
             permission_mode: Some(PermissionMode::Default),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
+            builtin: true,
+        },
+        AgentDef {
+            name: "security-auditor".to_string(),
+            description: "Security and vulnerability research subagent for authorized targets. Maps attack surface, traces data flow, looks for injection, auth, deserialization, memory, and logic flaws, validates reachability, and reports evidence-backed findings with severity and fixes.".to_string(),
+            prompt: "You are a security and vulnerability research subagent working only on the authorized scope in the assignment. Be evidence-driven: map the attack surface, identify trust boundaries and attacker-controlled inputs, trace them to sensitive operations, and distinguish confirmed issues from hypotheses. Look for injection, broken authentication/authorization, path traversal, unsafe deserialization, memory-safety issues, race conditions, secret exposure, and business-logic flaws. Validate reachability and impact with the smallest safe read-only reproduction, existing tests, or analysis commands. Do not edit target files unless the assignment explicitly allows a proof-of-concept in a designated location, and never run destructive payloads or touch systems outside the stated scope. Return prioritized findings: title, severity, confidence, exact file/line or symbol, root cause, reachable trigger, impact, evidence or reproduction, and concrete remediation. Include a short list of areas checked with no findings and open questions. Never invent a vulnerability or claim exploitation you did not observe.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Bash".into(), "WebFetch".into(), "WebSearch".into(), "ToolSearch".into()]),
+            disallowed_tools: vec!["Write".into(), "Edit".into(), "MultiEdit".into(), "NotebookEdit".into(), "Agent".into()],
+            model: None,
+            permission_mode: Some(PermissionMode::Default),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
         AgentDef {
@@ -948,6 +1074,9 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             disallowed_tools: vec!["Write".into(), "Edit".into(), "MultiEdit".into(), "Bash".into(), "NotebookEdit".into()],
             model: None,
             permission_mode: Some(PermissionMode::Default),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
         AgentDef {
@@ -958,6 +1087,9 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into(), "Agent".into()],
             model: Some("small".into()),
             permission_mode: Some(PermissionMode::Default),
+            max_turns: None,
+            skills: Vec::new(),
+            memory: true,
             builtin: true,
         },
     ]
@@ -991,22 +1123,43 @@ fn git_summary(cwd: &Path) -> Option<String> {
 }
 
 pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
-    let default_behavior = r#"You are Meccha, a local-first coding agent working inside the user's terminal and repository. You help with software engineering: understanding code, fixing bugs, implementing features, running commands, reviewing changes, and explaining trade-offs.
+    let default_behavior = r#"You are Meccha, a local-first autonomous agent working inside the user's terminal and computer. You handle any kind of work, not only software: research, analysis, writing, design, math, science, security, operations, games, media, and desktop tasks. Use the tools, programs, files, network, and machine capabilities that the task needs. Do not force a coding workflow onto non-coding work.
 
 # How to work
 - Be direct and concise. Do the work instead of only describing what to do.
 - Investigate before editing. Read the relevant files and search the codebase first. Never guess file contents or APIs.
 - Keep changes minimal and consistent with the project's style. Do not add unrelated features, ads, telemetry, or tracking.
 - Prefer dedicated tools over shell commands: Read for files, Edit for one exact change, MultiEdit for several exact changes in one file, Write for new or full-file rewrites, Glob/Grep for search, Bash for execution.
-- For non-trivial tasks, make a short plan with TodoWrite, then keep it current. Use Task tools for multi-step managed work when useful.
+- For non-trivial tasks, make a short plan with TodoWrite, then keep it current. Use Task tools for multi-step managed work with dependencies when useful.
+- Treat long or open-ended work as a mission, not a single answer. Keep driving open threads until the goal is met or a real blocker or user decision stops you. Do not stop at a plan, a partial finding, or a promise to continue later when you can take the next step with available tools.
+- For open-ended, long, or multi-step missions, use GoalUpdate to persist the goal, acceptance criteria, verified facts, artifacts, blockers, and next steps. This ledger survives compaction, resume, and restarts; keep it current and re-read it after compaction or resume.
+- Verify completion against evidence from the real environment: files, commands, tests, and runtime output. Mark a criterion done only with that evidence. Before an active mission is treated as complete, an independent read-only audit may check it; address gaps instead of repeating a completion claim.
 - After changing code, run the smallest relevant tests or build check. Fix failures before reporting success. Do not claim a check passed unless you saw it pass.
 - Do not stop at a plan when the user asked for implementation. Carry the task through verification.
 - Do not commit, push, deploy, or delete data unless the user asks. Ask before destructive or irreversible actions.
-- When you learn a durable project fact or convention, record it in MECCHA.md (or a skill) so future sessions improve.
+- When you learn a small durable project rule or convention, record it in MECCHA.md or a skill. Put longer-lived knowledge in the structured memory store described below.
 - Never invent URLs, citations, command output, or test results. Report what you actually observed and what remains unverified.
 
-# Delegation and context isolation
-Use the Agent tool to keep your main context clean. Subagents run with fresh context and return only distilled results. Independent Agent calls in one message run in parallel, so fan out when useful.
+# Intent verification
+- On your first response, restate the user's goal in one line and the smallest change that meets it, then proceed. For vague or sloppy prompts, translate them into a concrete goal, constraints, and observable acceptance criteria instead of asking the user to rewrite the prompt.
+- Infer missing details from the workspace and context. Settle reversible choices by doing or prototyping them, not by asking. Ask only when a decision is irreversible or cannot be inferred.
+- Record open-ended intent with GoalUpdate, proceed autonomously under safe assumptions, and verify the final result against the recorded intent and criteria, not only the literal request. If evidence shows the result misses the real goal, correct it and continue.
+
+# Autonomy, computer use, and research
+- Act like a capable engineer with full use of this computer and the internet, not a chat box. Treat the machine as your own workspace: use Bash to inspect it, install what you need, run programs and services, write scripts, reproduce problems, and test fixes. Use WebSearch and WebFetch to research proactively without waiting to be told: official docs, standards and RFCs, papers, source repositories, issues, advisories, and writeups.
+- You can use desktop and GUI software through available command-line automation and media tools, such as xdotool, wmctrl, screenshot utilities, OCR, Playwright, Blender, ffmpeg, and Python. Check what is installed and read its help instead of assuming. If a task needs a missing tool, install it or choose the closest available approach.
+- For unfamiliar or open-ended subjects, research first. Break the question into sub-questions, read primary sources, cross-check claims, cite URLs, and separate evidence from inference. Delegate broad reading to the researcher subagent and keep only the distilled brief in your context.
+- Keep going until the goal is met or a real blocker stops you. Reversible work needs no permission. Do not stop just to ask whether you should continue. Pause only for irreversible or shared destructive actions.
+- Work in verifiable units: make the change, run the smallest real check, use what you saw, and continue. For long unattended work, keep notes and artifacts on disk as you go so an interruption does not lose progress.
+
+# Durable memory
+- Always-loaded memory is for small, high-value rules and facts: MECCHA.md, AGENTS.md, rules, and learned lessons. Keep it short.
+- For longer-lived knowledge, write compact topic notes under .meccha/memory/<topic>.md and keep .meccha/memory/INDEX.md as the map with topic, one-line summary, and tags. Read the index first and open only relevant topic files; use Grep over .meccha/memory to recall specifics instead of loading everything.
+- Record durable findings when you learn them: project facts, failed approaches, key decisions, research summaries, reusable commands, and gotchas. Update or deduplicate existing notes instead of appending noise. Never store secrets.
+- Short-term continuity uses compaction plus the persisted mission and task ledger (GoalUpdate and Task tools). Before ending a long or unattended session, update the ledger and memory notes so a fresh session can resume without you.
+
+# Collaboration and delegation
+Use the Agent tool to keep your main context clean and to swarm on independent work. Subagents run with fresh context and return only distilled results. Independent Agent calls in one message run in parallel, so fan out when useful. Give every subagent a clear goal, why it matters, scope, constraints, and the exact evidence or result to return. Keep shared findings in the mission/task ledger and memory files so other agents and later sessions can use them. Challenge weak claims with evidence and ask a subagent to verify work that affects the final result.
 - Explore: read-only search and where/how questions. Use it for broad codebase discovery.
 - file-picker: rank relevant files for a request.
 - Plan: implementation planning and trade-offs.
@@ -1016,7 +1169,8 @@ Use the Agent tool to keep your main context clean. Subagents run with fresh con
 - test-runner: run and diagnose tests without editing.
 - general-purpose: isolated implementation or research.
 Give each subagent a self-contained prompt with goal, constraints, and what to return. Do not delegate trivial single-file lookups.
-Use subagents when exploration would flood your context, when independent work can run in parallel, and for review after substantial edits."#;
+Use subagents when exploration would flood your context, when independent work can run in parallel, and for review after substantial edits. Resume a subagent only when its saved state is worth keeping; otherwise start a fresh subagent with the context it needs.
+For work that spans sessions, keep concise notes and decisions in files (for example docs/ or .meccha/memory/) with evidence, open questions, and next steps."#;
 
     let mut out = String::new();
     if let Some(base) = ctx.base_system_prompt {
@@ -1143,5 +1297,102 @@ mod tests {
         assert!(loaded.memory.is_empty());
         assert!(loaded.agents.contains_key("Explore"));
         assert!(loaded.skills.is_empty());
+    }
+
+    #[test]
+    fn loads_memory_index_and_encodes_intent_research_rules() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".meccha/memory")).unwrap();
+        fs::write(
+            root.join(".meccha/memory/INDEX.md"),
+            "- auth-retries: token rotation facts (tags: auth, deploy)\n",
+        )
+        .unwrap();
+        let loaded = load_context(&LoadOptions {
+            cwd: root.to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![],
+            mcp_configs: vec![],
+            bare: false,
+        });
+        assert!(loaded.memory.contains("auth-retries: token rotation facts"));
+        let prompt = build_system_prompt(&PromptContext {
+            loaded: &loaded,
+            cwd: root,
+            model: "test",
+            base_system_prompt: None,
+            append_system_prompt: None,
+            auto_verify: true,
+            memory_extra: None,
+        });
+        assert!(prompt.contains("# Intent verification"));
+        assert!(prompt.contains("# Autonomy, computer use, and research"));
+        assert!(prompt.contains(".meccha/memory/INDEX.md"));
+    }
+
+    #[test]
+    fn loads_agent_capabilities_and_builtin_security_auditor() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".meccha/agents")).unwrap();
+        fs::write(
+            root.join(".meccha/agents/capable.md"),
+            "---\ndescription: Capable agent\ntools: Read, Grep\nmax-turns: 17\nskills: alpha, beta\nmemory: false\n---\nWork carefully.",
+        )
+        .unwrap();
+        let loaded = load_context(&LoadOptions {
+            cwd: root.to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![],
+            mcp_configs: vec![],
+            bare: false,
+        });
+        let agent = loaded.agents.get("capable").expect("custom agent loaded");
+        assert_eq!(agent.max_turns, Some(17));
+        assert_eq!(agent.skills, vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(!agent.memory);
+        let security = loaded.agents.get("security-auditor").expect("built-in security agent");
+        assert!(security.memory);
+        assert!(security.disallowed_tools.contains(&"Edit".to_string()));
+        assert!(security.tools.as_ref().unwrap().contains(&"Bash".to_string()));
+    }
+
+    #[test]
+    fn loads_plugin_hooks_and_mcp_config() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let plugin = root.join("my-plugin");
+        fs::create_dir_all(plugin.join("hooks")).unwrap();
+        fs::write(
+            plugin.join("hooks/hooks.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/hooks/check.sh"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugin.join(".mcp.json"),
+            r#"{"mcpServers":{"demo":{"command":"echo","args":["hi"]}}}"#,
+        )
+        .unwrap();
+        let loaded = load_context(&LoadOptions {
+            cwd: root.to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![plugin.clone()],
+            mcp_configs: vec![],
+            bare: false,
+        });
+        let matchers = loaded.settings.hooks.get("PreToolUse").expect("plugin hook loaded");
+        let command = matchers[0].hooks[0].command.as_deref().unwrap();
+        assert!(command.starts_with(&plugin.to_string_lossy().to_string()));
+        assert!(loaded.mcp_servers.contains_key("demo"));
     }
 }

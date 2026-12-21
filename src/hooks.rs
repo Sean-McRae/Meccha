@@ -111,19 +111,40 @@ impl HookEngine {
                 continue;
             }
             for action in &matcher.hooks {
-                if let Some(kind) = action.kind.as_deref() {
-                    if !kind.eq_ignore_ascii_case("command") {
-                        outcome.warnings.push(format!(
-                            "hook action type '{kind}' for {event} is not supported; only command hooks run"
-                        ));
+                let kind = action.kind.as_deref().unwrap_or("command");
+                let timeout = Duration::from_secs(action.timeout.unwrap_or(default_timeout).max(1));
+                if kind.eq_ignore_ascii_case("http") {
+                    let Some(url) = action.url.as_deref() else {
+                        outcome.warnings.push(format!("HTTP hook for {event} has no url"));
                         continue;
+                    };
+                    match run_http_hook(url, &input, timeout).await {
+                        Ok((status, body)) => {
+                            if (200..300).contains(&status) {
+                                merge_output(&mut outcome, event, 0, &body, "");
+                            } else {
+                                outcome.warnings.push(format!(
+                                    "HTTP hook for {event} returned status {status}: {}",
+                                    body.chars().take(200).collect::<String>()
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            outcome.warnings.push(format!("HTTP hook for {event} failed: {err}"));
+                        }
                     }
+                    continue;
+                }
+                if !kind.eq_ignore_ascii_case("command") {
+                    outcome.warnings.push(format!(
+                        "hook action type '{kind}' for {event} is not supported at runtime; use a command or http hook"
+                    ));
+                    continue;
                 }
                 let Some(command) = action.command.as_deref() else {
                     outcome.warnings.push(format!("hook for {event} has no command"));
                     continue;
                 };
-                let timeout = Duration::from_secs(action.timeout.unwrap_or(default_timeout).max(1));
                 match run_command_hook(command, &input, &self.cwd, timeout).await {
                     Ok((exit_code, stdout, stderr)) => {
                         merge_output(&mut outcome, event, exit_code, &stdout, &stderr);
@@ -175,6 +196,14 @@ fn merge_output(outcome: &mut HookOutcome, event: &str, exit_code: i32, stdout: 
             outcome.system_messages.push(system.to_string());
         }
     }
+    if value.get("continue").and_then(|v| v.as_bool()) == Some(false) {
+        outcome.blocked = true;
+        outcome.reason = value
+            .get("stopReason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| Some(value.get("reason").and_then(|v| v.as_str()).unwrap_or("hook requested stop").to_string()));
+    }
     if value.get("decision").and_then(|v| v.as_str()) == Some("block") {
         outcome.blocked = true;
         outcome.reason = value
@@ -219,6 +248,22 @@ fn merge_output(outcome: &mut HookOutcome, event: &str, exit_code: i32, stdout: 
             }
         }
     }
+}
+
+async fn run_http_hook(url: &str, input: &Value, timeout: Duration) -> Result<(u16, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(format!("meccha/{}", crate::config::VERSION))
+        .build()?;
+    let response = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .json(input)
+        .send()
+        .await?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    Ok((status, body))
 }
 
 async fn run_command_hook(
@@ -299,6 +344,52 @@ mod tests {
             .await;
         assert!(outcome.denied());
         assert_eq!(outcome.denial_reason(), "no rm file");
+    }
+
+    #[tokio::test]
+    async fn http_hook_posts_payload_and_applies_decision() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"decision":"block","reason":"http policy says no","systemMessage":"audited"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        let mut matchers = HashMap::new();
+        matchers.insert(
+            "PreToolUse".to_string(),
+            vec![HookMatcher {
+                matcher: Some("Bash".to_string()),
+                hooks: vec![HookAction {
+                    kind: Some("http".to_string()),
+                    url: Some(format!("http://{addr}/hook")),
+                    timeout: Some(10),
+                    ..Default::default()
+                }],
+            }],
+        );
+        let engine = HookEngine::new(matchers, PathBuf::from("."), false);
+        let outcome = engine
+            .run(
+                "PreToolUse",
+                "session-1",
+                "default",
+                &tool_payload("Bash", &json!({"command": "ls"}), "call-1"),
+                Some("Bash"),
+            )
+            .await;
+        assert!(outcome.denied());
+        assert!(outcome.denial_reason().contains("http policy says no"));
+        assert!(outcome.system_messages.iter().any(|m| m == "audited"));
+        server.await.unwrap();
     }
 
     #[tokio::test]

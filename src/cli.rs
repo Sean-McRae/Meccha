@@ -66,6 +66,10 @@ pub struct Cli {
     #[arg(global = true, long = "small-model")]
     pub small_model: Option<String>,
 
+    /// Model to switch to if the primary model fails during a turn.
+    #[arg(global = true, long = "fallback-model", visible_alias = "fallbackModel")]
+    pub fallback_model: Option<String>,
+
     /// Maximum output tokens per model call.
     #[arg(global = true, long = "max-tokens")]
     pub max_tokens: Option<u32>,
@@ -125,6 +129,18 @@ pub struct Cli {
     /// Maximum model turns per user prompt.
     #[arg(long = "max-turns")]
     pub max_turns: Option<usize>,
+
+    /// Stop the turn after this many total tokens (input + output + cache) across the session.
+    #[arg(long = "max-total-tokens")]
+    pub max_total_tokens: Option<u64>,
+
+    /// Stop the turn when the estimated session cost reaches this USD amount (requires provider pricing).
+    #[arg(long = "max-budget-usd")]
+    pub max_budget_usd: Option<f64>,
+
+    /// Require the final answer to be JSON matching this schema (inline JSON or path to a schema file).
+    #[arg(long = "json-schema", visible_alias = "output-schema")]
+    pub json_schema: Option<String>,
 
     /// Use a named agent definition for the main session.
     #[arg(long = "agent")]

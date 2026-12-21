@@ -36,6 +36,15 @@ impl Usage {
     pub fn total(&self) -> u64 {
         self.input_tokens + self.output_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens
     }
+
+    /// Estimated USD cost from configured per-million token prices.
+    pub fn cost_usd(&self, pricing: &crate::config::ProviderPricing) -> f64 {
+        (self.input_tokens as f64 * pricing.input_per_million
+            + self.output_tokens as f64 * pricing.output_per_million
+            + self.cache_read_input_tokens as f64 * pricing.cache_read_per_million
+            + self.cache_creation_input_tokens as f64 * pricing.cache_creation_per_million)
+            / 1_000_000.0
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

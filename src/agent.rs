@@ -3,6 +3,7 @@
 
 use crate::config::PermissionMode;
 use crate::context::encode_project_dir;
+use crate::harness::{self, AuditVerdict, SessionState};
 use crate::hooks::tool_payload;
 use crate::permissions::{permission_target, Decision, PermissionEngine};
 use crate::provider::{Block, ChatRequest, Delta, Message, ProviderClient, ToolDef, Usage};
@@ -13,12 +14,12 @@ use crate::tools::{
     ToolOutcome,
 };
 use crate::ui::{DenyPrompter, PermissionChoice, Prompter};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -98,6 +99,8 @@ pub struct TurnResult {
     pub model_usage: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<Value>,
 }
 
 impl TurnResult {
@@ -115,6 +118,7 @@ impl TurnResult {
             usage: Usage::default(),
             model_usage: BTreeMap::new(),
             stop_reason: None,
+            structured_output: None,
         }
     }
 }
@@ -126,6 +130,12 @@ struct PreparedCall {
     input: Value,
     pre_outcome: Option<ToolOutcome>,
     context: Vec<String>,
+}
+
+enum MissionGateAction {
+    Finish,
+    Continue(String),
+    FinishWithNote(String),
 }
 
 pub struct Agent {
@@ -144,6 +154,7 @@ pub struct Agent {
     pub model: String,
     pub allowed_tools: Option<Vec<String>>,
     pub disallowed_tools: Vec<String>,
+    pub output_schema: Option<Value>,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
 }
@@ -216,6 +227,25 @@ fn tool_is_available(allowed: &Option<Vec<String>>, disallowed: &[String], name:
     true
 }
 
+/// Tools that are safe to execute concurrently in one batch. MCP tools are
+/// excluded because their side effects are unknown to the host.
+fn tool_is_read_only_for_parallel(name: &str) -> bool {
+    matches!(
+        name,
+        "Read"
+            | "Glob"
+            | "Grep"
+            | "WebFetch"
+            | "WebSearch"
+            | "ToolSearch"
+            | "ListMcpResourcesTool"
+            | "ReadMcpResourceTool"
+            | "TaskGet"
+            | "TaskList"
+            | "BashOutput"
+    )
+}
+
 impl Agent {
     /// Internal constructor shared by main and subagent setup.
     #[allow(clippy::too_many_arguments)]
@@ -252,6 +282,7 @@ impl Agent {
             model,
             allowed_tools,
             disallowed_tools,
+            output_schema: None,
             sent_init: false,
             event_tx: None,
         }
@@ -267,7 +298,19 @@ impl Agent {
 
     pub fn tool_definitions(&self) -> Vec<ToolDef> {
         let mut defs = builtin_tool_defs();
-        defs.extend(self.runtime.mcp.tool_defs());
+        let mcp_defs = self.runtime.mcp.tool_defs();
+        // Defer MCP schemas when the catalog grows large; ToolSearch loads them on demand.
+        let defer = mcp_defs.len() > 12;
+        if defer {
+            let loaded = self.state.loaded_tools.lock().unwrap();
+            defs.extend(
+                mcp_defs
+                    .into_iter()
+                    .filter(|def| loaded.contains(&def.name)),
+            );
+        } else {
+            defs.extend(mcp_defs);
+        }
         // Agent is not available to read-only built-in subagents because their
         // allow-lists do not include it.
         defs.into_iter()
@@ -282,6 +325,70 @@ impl Agent {
                 let _ = session.set_title(&title);
             }
         }
+    }
+
+    pub fn harness_state(&self) -> SessionState {
+        SessionState {
+            mission: self.state.mission.lock().unwrap().clone(),
+            todos: self.state.todos.lock().unwrap().clone(),
+            tasks: self.state.tasks.lock().unwrap().clone(),
+            next_task_id: self.state.next_task_id.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn effective_system_prompt(&self) -> String {
+        let block = self.harness_state().prompt_block();
+        if block.trim().is_empty() {
+            self.system_prompt.clone()
+        } else {
+            format!("{}\n\n{}", self.system_prompt.trim_end(), block.trim_end())
+        }
+    }
+
+    pub fn persist_harness_state(&self) -> Result<()> {
+        self.harness_state().save(&self.session_dir)
+    }
+
+    pub fn restore_harness_state(&mut self) {
+        let state = SessionState::load(&self.session_dir);
+        *self.state.mission.lock().unwrap() = state.mission;
+        *self.state.todos.lock().unwrap() = state.todos;
+        *self.state.tasks.lock().unwrap() = state.tasks;
+        self.state
+            .next_task_id
+            .store(state.next_task_id.max(1), Ordering::SeqCst);
+    }
+
+    fn clear_harness_state(&mut self) {
+        *self.state.mission.lock().unwrap() = None;
+        self.state.todos.lock().unwrap().clear();
+        self.state.tasks.lock().unwrap().clear();
+        self.state.next_task_id.store(1, Ordering::SeqCst);
+    }
+
+    pub fn set_mission_goal(&mut self, goal: &str) -> Result<()> {
+        let goal = goal.trim();
+        if goal.is_empty() {
+            return Err(anyhow!("mission goal must not be empty"));
+        }
+        {
+            let mut guard = self.state.mission.lock().unwrap();
+            match guard.as_mut() {
+                Some(existing) if existing.goal == goal => {
+                    existing.status = "active".to_string();
+                    existing.touch();
+                }
+                _ => {
+                    *guard = Some(harness::Mission::new(goal));
+                }
+            }
+        }
+        self.persist_harness_state()
+    }
+
+    pub fn clear_mission(&mut self) -> Result<()> {
+        *self.state.mission.lock().unwrap() = None;
+        self.persist_harness_state()
     }
 
     fn persist_message(&mut self, message: &Message) {
@@ -353,7 +460,7 @@ impl Agent {
     }
 
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
-        let estimated = estimate_tokens(&self.system_prompt, &self.messages);
+        let estimated = estimate_tokens(&self.effective_system_prompt(), &self.messages);
         let context_window = self.runtime.context_window.max(8_000);
         let threshold = context_window * 4 / 5;
         if estimated > threshold && self.messages.len() > 4 {
@@ -405,9 +512,15 @@ impl Agent {
         if transcript.chars().count() > max_chars {
             transcript = crate::tools::truncate_text(&transcript, max_chars);
         }
+        let state_block = self.harness_state().prompt_block();
+        let mut compact_system = "You compress long coding-agent conversations into high-signal handoff summaries for continuing long-horizon work. Preserve: the user's goals and constraints, decisions made, verified facts and evidence, files created/edited with exact paths, commands and test results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. Output concise Markdown with sections: Goal, Current state, Verified facts/evidence, Files/artifacts, Verification, Open issues/blockers, Next steps. A persisted mission/task ledger is the source of truth and survives compaction; preserve enough detail to continue its open work, and never mark work complete just because history was summarized.".to_string();
+        if !state_block.trim().is_empty() {
+            compact_system.push_str("\n\nPersisted state to carry forward:\n");
+            compact_system.push_str(state_block.trim());
+        }
         let request = ChatRequest {
             model: self.model.clone(),
-            system: "You compress long coding-agent conversations into high-signal handoff summaries. Preserve: the user's goals and constraints, decisions made, files created/edited with exact paths, important code facts, commands and test results (pass/fail), unresolved bugs, and the next concrete steps. Do not invent anything. Output concise Markdown with sections: Goal, Current state, Files, Verification, Open issues, Next steps.".to_string(),
+            system: compact_system,
             messages: vec![Message::user_text(format!(
                 "Summarize this conversation for continuity so another turn can continue without the full transcript:\n\n{transcript}"
             ))],
@@ -674,6 +787,54 @@ impl Agent {
             for context in &post.additional_context {
                 outcome.output.push_str(&format!("\n\nHook context: {context}"));
             }
+            // Task lifecycle hooks (TaskCreated / TaskCompleted).
+            if !outcome.is_error {
+                let task_event = if prepared.name == "TaskCreate" {
+                    Some("TaskCreated")
+                } else if prepared.name == "TaskUpdate"
+                    && prepared
+                        .input
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        == Some("completed")
+                {
+                    Some("TaskCompleted")
+                } else {
+                    None
+                };
+                if let Some(task_event) = task_event {
+                    let task_hook = self
+                        .runtime
+                        .hooks
+                        .run(
+                            task_event,
+                            &self.session_id,
+                            &mode,
+                            &json!({
+                                "tool_name": prepared.name,
+                                "tool_input": prepared.input,
+                                "tool_response": {"output": outcome.output, "is_error": false},
+                            }),
+                            None,
+                        )
+                        .await;
+                    for warning in &task_hook.warnings {
+                        self.emit_tx(tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
+                    }
+                    for message in &task_hook.system_messages {
+                        self.emit_tx(tx, AgentEvent::Notice(message.clone()));
+                    }
+                    if task_hook.denied() {
+                        outcome.output.push_str(&format!(
+                            "\n\nHook feedback ({task_event}): {}",
+                            task_hook.denial_reason()
+                        ));
+                    }
+                    for context in &task_hook.additional_context {
+                        outcome.output.push_str(&format!("\n\nHook context: {context}"));
+                    }
+                }
+            }
         }
         for context in &prepared.context {
             outcome
@@ -719,9 +880,12 @@ impl Agent {
             .map(|(index, _)| index)
             .collect();
         let parallel = ready_indices.len() > 1
-            && ready_indices
+            && (ready_indices
                 .iter()
-                .any(|index| prepared[*index].name == "Agent");
+                .any(|index| prepared[*index].name == "Agent")
+                || ready_indices
+                    .iter()
+                    .all(|index| tool_is_read_only_for_parallel(&prepared[*index].name)));
         let mut outcomes: Vec<Option<ToolOutcome>> = (0..prepared.len()).map(|_| None).collect();
         if parallel {
             let futures = ready_indices.iter().map(|index| {
@@ -750,6 +914,45 @@ impl Agent {
                 tool_use_id: call.id.clone(),
                 content: outcome.output,
                 is_error: outcome.is_error,
+            });
+        }
+        // PostToolBatch: one hook per batch, before the next model request.
+        let mode = self.permissions.current_mode().to_string();
+        let batch_tools: Vec<Value> = result_blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolResult { tool_use_id, content, is_error } => Some(json!({
+                    "tool_use_id": tool_use_id,
+                    "output": content,
+                    "is_error": is_error,
+                })),
+                _ => None,
+            })
+            .collect();
+        let batch = self
+            .runtime
+            .hooks
+            .run(
+                "PostToolBatch",
+                &self.session_id,
+                &mode,
+                &json!({"tools": batch_tools}),
+                None,
+            )
+            .await;
+        for warning in &batch.warnings {
+            self.emit_tx(tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
+        }
+        for message in &batch.system_messages {
+            self.emit_tx(tx, AgentEvent::Notice(message.clone()));
+        }
+        let mut batch_context = batch.additional_context.clone();
+        if batch.denied() {
+            batch_context.push(format!("PostToolBatch feedback: {}", batch.denial_reason()));
+        }
+        if !batch_context.is_empty() {
+            result_blocks.push(Block::Text {
+                text: format!("<post_tool_batch>\n{}\n</post_tool_batch>", batch_context.join("\n\n")),
             });
         }
         result_blocks
@@ -804,6 +1007,8 @@ impl Agent {
         let mut turns = 0usize;
         let mut model_usage: BTreeMap<String, Value> = BTreeMap::new();
         let mut stop_hook_blocks = 0usize;
+        let mut schema_retries = 0usize;
+        let mut fallback_used = false;
 
         self.emit_init_if_needed(tx);
         self.state.clear_edited_this_turn();
@@ -850,18 +1055,56 @@ impl Agent {
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
+        let mut mission_nudges = 0usize;
+        let mut mission_audits = 0usize;
+        let mut mission_note: Option<String> = None;
+        let mission_done_at_start = self
+            .state
+            .mission
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|mission| mission.status == "done")
+            .unwrap_or(false);
 
         loop {
             if turns >= max_turns {
                 subtype = "error_max_turns".to_string();
                 break;
             }
+            if let Some(limit) = self.runtime.max_total_tokens {
+                let used = self.state.total_usage().total();
+                if used >= limit {
+                    subtype = "error_max_budget".to_string();
+                    final_text = format!(
+                        "Stopped: {used} total tokens reached the configured budget of {limit}. Session and mission state are saved; resume or raise --max-total-tokens to continue."
+                    );
+                    break;
+                }
+            }
+            if let Some(limit) = self.runtime.max_budget_usd {
+                if let Some(pricing) = self.runtime.provider.config.pricing.as_ref() {
+                    let cost = self.state.total_usage().cost_usd(pricing);
+                    if cost >= limit {
+                        subtype = "error_max_budget".to_string();
+                        final_text = format!(
+                            "Stopped: estimated cost ${cost:.4} reached the configured budget of ${limit:.4}. Session and mission state are saved; resume or raise --max-budget-usd to continue."
+                        );
+                        break;
+                    }
+                }
+            }
             if let Err(err) = self.maybe_compact(tx).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
             }
+            let mut request_system = self.effective_system_prompt();
+            if let Some(schema) = &self.output_schema {
+                request_system.push_str("\n\n# Required final output (structured)\nYour final response must be ONLY a valid JSON value matching this JSON Schema. Do not wrap it in Markdown fences or add prose before or after it. Do the work with tools first; when you are done, emit the JSON object as your final message.\n\n");
+                request_system.push_str(&serde_json::to_string_pretty(schema).unwrap_or_default());
+            }
             let request = ChatRequest {
                 model: self.model.clone(),
-                system: self.system_prompt.clone(),
+                system: request_system,
                 messages: self.messages.clone(),
                 tools: self.tool_definitions(),
                 max_tokens: self.runtime.max_tokens,
@@ -878,6 +1121,24 @@ impl Agent {
             let response = match response {
                 Ok(r) => r,
                 Err(err) => {
+                    if !fallback_used {
+                        if let Some(fallback) = self.runtime.fallback_model.clone() {
+                            if fallback != self.model {
+                                fallback_used = true;
+                                self.emit_tx(
+                                    tx,
+                                    AgentEvent::Notice(format!(
+                                        "Model '{}' failed ({}); falling back to '{}'.",
+                                        self.model,
+                                        err.root_cause(),
+                                        fallback
+                                    )),
+                                );
+                                self.model = fallback;
+                                continue;
+                            }
+                        }
+                    }
                     subtype = "error_during_execution".to_string();
                     final_text = format!("Provider error: {err:#}");
                     break;
@@ -935,6 +1196,61 @@ impl Agent {
                     self.emit_tx(tx, AgentEvent::UserMessage(feedback));
                     continue;
                 }
+                if let Some(schema) = &self.output_schema {
+                    let parsed = serde_json::from_str::<Value>(final_text.trim()).ok();
+                    let errors = match &parsed {
+                        Some(value) => match crate::schema::validate(schema, value) {
+                            Ok(()) => Vec::new(),
+                            Err(errors) => errors,
+                        },
+                        None => vec!["the final response is not valid JSON".to_string()],
+                    };
+                    if !errors.is_empty() {
+                        if schema_retries < 2 {
+                            schema_retries += 1;
+                            let feedback = Message::user_text(format!(
+                                "Your final response did not match the required JSON Schema.\nErrors:\n- {}\n\nReturn ONLY a valid JSON value that fully satisfies the schema. Do not use Markdown fences or add prose. If you still need to change files or gather evidence, use tools before producing the final JSON.",
+                                errors.join("\n- ")
+                            ));
+                            self.messages.push(feedback.clone());
+                            self.persist_message(&feedback);
+                            self.emit_tx(tx, AgentEvent::UserMessage(feedback));
+                            continue;
+                        }
+                        subtype = "error_invalid_output".to_string();
+                        final_text = format!(
+                            "Final output did not match the required JSON Schema after {} attempt(s):\n- {}",
+                            schema_retries + 1,
+                            errors.join("\n- ")
+                        );
+                        break;
+                    }
+                }
+                if self.depth == 0 {
+                    match self
+                        .mission_gate(
+                            tx,
+                            &final_text,
+                            &mut mission_nudges,
+                            &mut mission_audits,
+                            mission_done_at_start,
+                        )
+                        .await
+                    {
+                        MissionGateAction::Continue(feedback) => {
+                            let feedback = Message::user_text(feedback);
+                            self.messages.push(feedback.clone());
+                            self.persist_message(&feedback);
+                            self.emit_tx(tx, AgentEvent::UserMessage(feedback));
+                            continue;
+                        }
+                        MissionGateAction::FinishWithNote(note) => {
+                            mission_note = Some(note);
+                            break;
+                        }
+                        MissionGateAction::Finish => break,
+                    }
+                }
                 break;
             }
 
@@ -964,11 +1280,28 @@ impl Agent {
         }
 
         self.state.clear_edited_this_turn();
+        if self.depth == 0 {
+            let _ = self.persist_harness_state();
+        }
         if subtype == "error_max_turns" {
             final_text = format!(
-                "Reached the maximum of {max_turns} model turns before the task finished. Continue with a higher --max-turns or resume the session.{}",
+                "Reached the maximum of {max_turns} model turns before the task finished. Mission and task state is saved. Resume the session or send another prompt to continue, or raise --max-turns.{}",
                 if final_text.is_empty() { String::new() } else { format!("\n\nLast assistant text:\n{final_text}") }
             );
+        }
+        let structured_output = if subtype == "success" {
+            self.output_schema
+                .as_ref()
+                .and_then(|_schema| serde_json::from_str::<Value>(final_text.trim()).ok())
+                .filter(|value| self.output_schema.as_ref().map(|schema| crate::schema::validate(schema, value).is_ok()).unwrap_or(false))
+        } else {
+            None
+        };
+        if let Some(note) = mission_note {
+            if !final_text.trim().is_empty() {
+                final_text.push_str("\n\n");
+            }
+            final_text.push_str(note.trim());
         }
         let mut result = TurnResult::new(&self.session_id, &subtype, subtype != "success");
         result.duration_ms = started.elapsed().as_millis() as u64;
@@ -976,11 +1309,153 @@ impl Agent {
         result.num_turns = turns;
         result.result = final_text;
         result.usage = self.state.total_usage();
+        result.total_cost_usd = self
+            .runtime
+            .provider
+            .config
+            .pricing
+            .as_ref()
+            .map(|pricing| result.usage.cost_usd(pricing))
+            .unwrap_or(0.0);
         result.model_usage = model_usage;
         result.stop_reason = stop_reason;
+        result.structured_output = structured_output;
         self.emit_tx(tx, AgentEvent::Result(result.clone()));
         self.event_tx = None;
         result
+    }
+
+    async fn run_mission_audit(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        final_text: &str,
+    ) -> Option<String> {
+        let state = self.harness_state();
+        let prompt = harness::audit_prompt(&state, final_text, &self.runtime.cwd);
+        let input = json!({
+            "description": "Audit long-horizon mission",
+            "prompt": prompt,
+            "subagent_type": "test-runner",
+        });
+        let review = Box::pin(run_subagent_from_agent(self, &input));
+        match review.await {
+            Ok(report) if !report.trim().is_empty() => Some(report),
+            Ok(_) => {
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(
+                        "Long-horizon audit returned no report; continuing without blocking.".to_string(),
+                    ),
+                );
+                None
+            }
+            Err(err) => {
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(format!("Long-horizon audit could not run: {err:#}")),
+                );
+                None
+            }
+        }
+    }
+
+    async fn mission_gate(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        final_text: &str,
+        nudges: &mut usize,
+        audits: &mut usize,
+        mission_done_at_start: bool,
+    ) -> MissionGateAction {
+        let state = self.harness_state();
+        let Some(mission) = state.mission.as_ref() else {
+            return MissionGateAction::Finish;
+        };
+        if mission.goal.trim().is_empty() || mission.status == "blocked" {
+            return MissionGateAction::Finish;
+        }
+        if mission_done_at_start && mission.status == "done" {
+            return MissionGateAction::Finish;
+        }
+        let open = state.open_work_lines();
+        if mission.status == "active" && !open.is_empty() {
+            if *nudges < 3 {
+                *nudges += 1;
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(format!(
+                        "Long-horizon mission: {} open item{} remain; continuing (nudge {} of 3)…",
+                        open.len(),
+                        if open.len() == 1 { "" } else { "s" },
+                        *nudges
+                    )),
+                );
+                return MissionGateAction::Continue(state.continuation_prompt(&open));
+            }
+            return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&open));
+        }
+        if *audits >= 2 {
+            return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&[
+                "Completion was not confirmed by the independent audit budget.".to_string(),
+            ]));
+        }
+        *audits += 1;
+        self.emit_tx(
+            tx,
+            AgentEvent::Notice(format!(
+                "Long-horizon audit: independently verifying the active mission (round {} of 2)…",
+                *audits
+            )),
+        );
+        let Some(report) = self.run_mission_audit(tx, final_text).await else {
+            return MissionGateAction::Finish;
+        };
+        match harness::parse_audit_verdict(&report) {
+            AuditVerdict::Complete => {
+                {
+                    let mut guard = self.state.mission.lock().unwrap();
+                    if let Some(current) = guard.as_mut() {
+                        current.status = "done".to_string();
+                        current.touch();
+                    }
+                }
+                let _ = self.persist_harness_state();
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(
+                        "Long-horizon audit confirmed the mission is complete.".to_string(),
+                    ),
+                );
+                MissionGateAction::Finish
+            }
+            AuditVerdict::Incomplete | AuditVerdict::Unknown => {
+                {
+                    let mut guard = self.state.mission.lock().unwrap();
+                    if let Some(current) = guard.as_mut() {
+                        if current.status == "done" {
+                            current.status = "active".to_string();
+                            current.touch();
+                        }
+                    }
+                }
+                let _ = self.persist_harness_state();
+                if *audits >= 2 {
+                    return MissionGateAction::FinishWithNote(format!(
+                        "Long-horizon note: the independent audit still reports gaps after {} rounds. Mission state is saved; send another prompt or resume this session to continue.\n\n{}",
+                        *audits,
+                        crate::tools::truncate_text(report.trim(), 1200)
+                    ));
+                }
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(
+                        "Long-horizon audit found gaps; feeding findings back for another pass."
+                            .to_string(),
+                    ),
+                );
+                MissionGateAction::Continue(harness::audit_feedback_prompt(&report))
+            }
+        }
     }
 
     pub fn start_fresh_session(&mut self) -> Result<()> {
@@ -992,6 +1467,7 @@ impl Agent {
         self.sent_init = false;
         self.state.checkpoints.lock().unwrap().clear();
         self.state.clear_edited_this_turn();
+        self.clear_harness_state();
         Ok(())
     }
 
@@ -1007,6 +1483,7 @@ impl Agent {
         self.sent_init = false;
         self.state.checkpoints.lock().unwrap().clear();
         self.state.clear_edited_this_turn();
+        self.restore_harness_state();
     }
 }
 
@@ -1039,7 +1516,7 @@ pub fn create_main_agent(
             .join(encode_project_dir(&runtime.cwd))
             .join(format!("{session_id}.files"))
     });
-    Ok(Agent::build(
+    let mut agent = Agent::build(
         runtime.clone(),
         runtime.permissions.clone(),
         Arc::new(AppState::default()),
@@ -1055,10 +1532,73 @@ pub fn create_main_agent(
         runtime.model.clone(),
         allowed_tools,
         disallowed_tools,
-    ))
+    );
+    if agent.session.is_some() {
+        agent.restore_harness_state();
+    }
+    Ok(agent)
 }
 
-fn subagent_system_prompt(runtime: &Runtime, def: &crate::context::AgentDef, description: &str) -> String {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SubagentMeta {
+    id: String,
+    agent_type: String,
+    description: String,
+    model: String,
+}
+
+fn agent_slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() { "agent".to_string() } else { trimmed }
+}
+
+fn agent_memory_path(cwd: &Path, agent_type: &str) -> PathBuf {
+    cwd.join(".meccha")
+        .join("agent-memory")
+        .join(format!("{}.md", agent_slug(agent_type)))
+}
+
+fn save_subagent_state(
+    dir: &Path,
+    meta: &SubagentMeta,
+    messages: &[Message],
+) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string_pretty(messages) {
+        let _ = std::fs::write(dir.join("messages.json"), text);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(meta) {
+        let _ = std::fs::write(dir.join("meta.json"), text);
+    }
+}
+
+fn load_subagent_meta(dir: &Path) -> Option<SubagentMeta> {
+    let text = std::fs::read_to_string(dir.join("meta.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn load_subagent_messages(dir: &Path) -> Result<Vec<Message>> {
+    let text = std::fs::read_to_string(dir.join("messages.json"))
+        .map_err(|e| anyhow!("saved subagent messages not found at {}: {e}", dir.display()))?;
+    serde_json::from_str(&text).context("parsing saved subagent messages")
+}
+
+fn subagent_system_prompt(
+    runtime: &Runtime,
+    def: &crate::context::AgentDef,
+    description: &str,
+    requested_skills: &[String],
+) -> String {
     let mut prompt = String::new();
     if def.prompt.trim().is_empty() {
         prompt.push_str("You are a focused subagent. Complete the assigned task and return a concise report.");
@@ -1070,10 +1610,55 @@ fn subagent_system_prompt(runtime: &Runtime, def: &crate::context::AgentDef, des
     prompt.push_str(&format!("- Working directory: {}\n", runtime.cwd.display()));
     prompt.push_str("- You have a fresh context. You cannot ask the user questions; make reasonable assumptions and state them in your report.\n");
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
+    prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
+    prompt.push_str("- If a persisted session mission/task ledger appears later in this prompt, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
     if !runtime.loaded.memory.is_empty() {
         prompt.push_str("\n# Project memory\n");
         prompt.push_str(&runtime.loaded.memory);
         prompt.push('\n');
+    }
+    // Preload skills from the agent definition and per-call request.
+    let mut skill_names: Vec<String> = Vec::new();
+    for name in def.skills.iter().chain(requested_skills.iter()) {
+        if !skill_names.contains(name) {
+            skill_names.push(name.clone());
+        }
+    }
+    for name in &skill_names {
+        match runtime.loaded.skills.get(name) {
+            Some(skill) => {
+                prompt.push_str(&format!(
+                    "\n\n# Preloaded skill: {}\nBase directory: {}\n\n{}\n",
+                    skill.name,
+                    skill.base_dir.display(),
+                    skill.body.trim()
+                ));
+            }
+            None => {
+                let available: Vec<String> = runtime.loaded.skills.keys().cloned().collect();
+                prompt.push_str(&format!(
+                    "\n\n# Missing requested skill\nSkill '{}' was not found. Continue without it. Available skills: {}.\n",
+                    name,
+                    available.join(", ")
+                ));
+            }
+        }
+    }
+    // Per-agent persistent memory file.
+    if def.memory {
+        let memory_path = agent_memory_path(&runtime.cwd, &def.name);
+        prompt.push_str(&format!(
+            "\n\n# Persistent memory for this agent type\nMemory file: {}\n",
+            memory_path.display()
+        ));
+        if let Ok(text) = std::fs::read_to_string(&memory_path) {
+            if !text.trim().is_empty() {
+                prompt.push_str("Treat this as prior notes from earlier runs of this agent type; verify stale facts before relying on them.\n\n");
+                prompt.push_str(&crate::tools::truncate_text(text.trim(), 40_000));
+                prompt.push('\n');
+            }
+        }
+        prompt.push_str("If you have Write or Edit, you may append or update durable findings here that will help future runs of this agent type. Do not store secrets. If you are read-only, mention suggested notes in your report instead.\n");
     }
     prompt
 }
@@ -1109,24 +1694,55 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
             "maximum subagent nesting depth (3) reached; finish this subtask and return to the parent"
         ));
     }
+    let resume_id = input
+        .get("resume")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    if let Some(id) = &resume_id {
+        if id.len() > 160
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(anyhow!("invalid subagent resume id '{id}'"));
+        }
+    }
+    let resuming = resume_id.is_some();
+    let resume_dir = resume_id
+        .as_ref()
+        .map(|id| ctx.session_dir.join("subagents").join(id));
+    let saved_meta = resume_dir.as_ref().and_then(|dir| load_subagent_meta(dir));
+    let saved_messages = match &resume_dir {
+        Some(dir) => Some(load_subagent_messages(dir)?),
+        None => None,
+    };
     let description = input
         .get("description")
         .and_then(|v| v.as_str())
-        .unwrap_or("delegated task")
-        .to_string();
-    let prompt = input
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Agent tool requires 'prompt'."))?;
+        .map(str::to_string)
+        .or_else(|| saved_meta.as_ref().map(|meta| meta.description.clone()))
+        .unwrap_or_else(|| "delegated task".to_string());
+    let prompt = match input.get("prompt").and_then(|v| v.as_str()) {
+        Some(value) if !value.trim().is_empty() => value.to_string(),
+        _ if resume_id.is_some() => {
+            "Continue from where you stopped and finish the remaining work.".to_string()
+        }
+        _ => return Err(anyhow!("Agent tool requires 'prompt'.")),
+    };
     let agent_type = input
         .get("subagent_type")
         .or_else(|| input.get("subagentType"))
         .and_then(|v| v.as_str())
-        .unwrap_or("general-purpose");
-    let Some(def) = ctx.runtime.agents.get(agent_type).cloned() else {
+        .map(str::to_string)
+        .or_else(|| saved_meta.as_ref().map(|meta| meta.agent_type.clone()))
+        .unwrap_or_else(|| "general-purpose".to_string());
+    let Some(def) = ctx.runtime.agents.get(&agent_type).cloned() else {
         let names: Vec<String> = ctx.runtime.agents.keys().cloned().collect();
         return Err(anyhow!(
-            "unknown subagent type '{agent_type}'. Available: {}",
+            "unknown subagent type '{}'. Available: {}",
+            agent_type,
             names.join(", ")
         ));
     };
@@ -1139,14 +1755,65 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     let child_permissions = Arc::new(ctx.permissions.child(child_mode));
     let requested_model = input.get("model").and_then(|v| v.as_str()).or(def.model.as_deref());
     let model = ctx.runtime.model_for(requested_model);
-    let suffix = format!(
-        "{}-{}",
-        SPAWN_COUNTER.fetch_add(1, Ordering::SeqCst),
-        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    let requested_skills: Vec<String> = match input.get("skills") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect(),
+        Some(Value::String(raw)) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let output_schema = match input.get("output_schema") {
+        Some(Value::Object(_)) => input.get("output_schema").cloned(),
+        Some(Value::String(raw)) => {
+            let text = std::fs::read_to_string(raw.trim())
+                .with_context(|| format!("reading subagent output schema '{}'", raw.trim()))?;
+            let schema: Value = serde_json::from_str(&text)
+                .context("parsing subagent output_schema file")?;
+            if !schema.is_object() {
+                return Err(anyhow!("subagent output_schema must be a JSON Schema object"));
+            }
+            Some(schema)
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(anyhow!(
+                "Agent output_schema must be a JSON Schema object or a path to one"
+            ))
+        }
+    };
+    let requested_max_turns = input
+        .get("max_turns")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(1, 500) as usize)
+        .or_else(|| def.max_turns.map(|v| v.clamp(1, 500)));
+    let child_max_turns = requested_max_turns
+        .map(|value| value.min(ctx.runtime.max_turns.max(1)))
+        .unwrap_or_else(|| ctx.runtime.max_turns.clamp(8, 30));
+    let (child_session_id, child_session_dir, child_messages) = if let Some(id) = resume_id {
+        let dir = resume_dir.expect("resume dir exists");
+        (id, dir, saved_messages.unwrap_or_default())
+    } else {
+        let suffix = format!(
+            "{}-{}",
+            SPAWN_COUNTER.fetch_add(1, Ordering::SeqCst),
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
+        );
+        let id = format!("{}-sub-{suffix}", ctx.session_id);
+        let dir = ctx.session_dir.join("subagents").join(&id);
+        (id, dir, Vec::new())
+    };
+    let system_prompt = subagent_system_prompt(
+        &ctx.runtime,
+        &def,
+        &description,
+        &requested_skills,
     );
-    let child_session_id = format!("{}-sub-{suffix}", ctx.session_id);
-    let child_session_dir = ctx.session_dir.join("subagents").join(&child_session_id);
-    let system_prompt = subagent_system_prompt(&ctx.runtime, &def, &description);
 
     let mode = parent_mode.to_string();
     let start_hook = ctx
@@ -1157,12 +1824,13 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
             &ctx.session_id,
             &mode,
             &json!({
-                "agent_id": child_session_id,
-                "agent_type": agent_type,
-                "description": description,
-                "prompt": prompt,
+                "agent_id": &child_session_id,
+                "agent_type": &agent_type,
+                "description": &description,
+                "prompt": &prompt,
+                "resumed": resuming,
             }),
-            Some(agent_type),
+            Some(agent_type.as_str()),
         )
         .await;
     for warning in &start_hook.warnings {
@@ -1179,28 +1847,32 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
         system_prompt.push_str(&format!("\n\n<hook_context>\n{context}\n</hook_context>"));
     }
 
-    let child_max_turns = ctx.runtime.max_turns.clamp(8, 30);
     let started_at = chrono::Utc::now().to_rfc3339();
-    ctx.state.start_subagent(SubagentRecord {
-        id: child_session_id.clone(),
-        agent_type: agent_type.to_string(),
-        description: description.clone(),
-        model: model.clone(),
-        parent_id: ctx.session_id.clone(),
-        status: "running".to_string(),
-        started_at,
-        duration_ms: 0,
-        turns: 0,
-        tool_calls: 0,
-        thinking: String::new(),
-        report: String::new(),
-        entries: Vec::new(),
-    });
+    if ctx.state.has_subagent(&child_session_id) {
+        ctx.state
+            .prepare_subagent_resume(&child_session_id, &agent_type, &description, &model);
+    } else {
+        ctx.state.start_subagent(SubagentRecord {
+            id: child_session_id.clone(),
+            agent_type: agent_type.clone(),
+            description: description.clone(),
+            model: model.clone(),
+            parent_id: ctx.session_id.clone(),
+            status: "running".to_string(),
+            started_at,
+            duration_ms: 0,
+            turns: 0,
+            tool_calls: 0,
+            thinking: String::new(),
+            report: String::new(),
+            entries: Vec::new(),
+        });
+    }
     emit_optional(
         &ctx.event_tx,
         AgentEvent::SubagentStart {
             id: child_session_id.clone(),
-            agent_type: agent_type.to_string(),
+            agent_type: agent_type.clone(),
             description: description.clone(),
             model: model.clone(),
             parent_id: ctx.session_id.clone(),
@@ -1213,22 +1885,23 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
         ctx.state.clone(),
         None,
         child_session_id.clone(),
-        child_session_dir,
-        Vec::new(),
+        child_session_dir.clone(),
+        child_messages,
         Arc::new(DenyPrompter),
         false,
         ctx.depth + 1,
         child_max_turns,
         system_prompt,
-        model,
+        model.clone(),
         def.tools.clone(),
         def.disallowed_tools.clone(),
     );
+    child.output_schema = output_schema;
     let (child_tx, mut child_rx) = unbounded_channel::<AgentEvent>();
     let state_forward = ctx.state.clone();
     let parent_tx_forward = ctx.event_tx.clone();
     let child_id_forward = child_session_id.clone();
-    let agent_type_forward = agent_type.to_string();
+    let agent_type_forward = agent_type.clone();
     let forward = tokio::spawn(async move {
         let mut last_was_text = false;
         let mut last_was_thinking = false;
@@ -1348,10 +2021,17 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
         }
     });
     let child_tx_opt = Some(child_tx);
-    let turn = child.run_turn(prompt, &child_tx_opt).await;
+    let turn = child.run_turn(&prompt, &child_tx_opt).await;
     child.event_tx = None;
     drop(child_tx_opt);
     let _ = forward.await;
+    let meta = SubagentMeta {
+        id: child_session_id.clone(),
+        agent_type: agent_type.clone(),
+        description: description.clone(),
+        model: model.clone(),
+    };
+    save_subagent_state(&child_session_dir, &meta, &child.messages);
     let tool_calls = ctx
         .state
         .subagents
@@ -1378,7 +2058,7 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
         &ctx.event_tx,
         AgentEvent::SubagentEnd {
             id: child_session_id.clone(),
-            agent_type: agent_type.to_string(),
+            agent_type: agent_type.clone(),
             description: description.clone(),
             status: status.to_string(),
             summary: report_for_record,
@@ -1396,13 +2076,13 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
             &ctx.session_id,
             &mode,
             &json!({
-                "agent_id": child_session_id,
-                "agent_type": agent_type,
-                "description": description,
-                "last_assistant_message": turn.result,
+                "agent_id": &child_session_id,
+                "agent_type": &agent_type,
+                "description": &description,
+                "last_assistant_message": &turn.result,
                 "is_error": turn.is_error,
             }),
-            Some(agent_type),
+            Some(agent_type.as_str()),
         )
         .await;
     for warning in &stop_hook.warnings {
@@ -1411,16 +2091,20 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     for message in &stop_hook.system_messages {
         emit_optional(&ctx.event_tx, AgentEvent::Notice(message.clone()));
     }
+    let resume_hint = format!("\n\n[agent_id: {}]", child_session_id);
     if turn.is_error {
         return Ok(format!(
-            "Subagent '{}' ended with {}: {}",
-            agent_type, turn.subtype, turn.result
+            "Subagent '{}' ended with {}: {}{}",
+            agent_type, turn.subtype, turn.result, resume_hint
         ));
     }
     if turn.result.trim().is_empty() {
-        Ok(format!("Subagent '{}' finished without a text report.", agent_type))
+        Ok(format!(
+            "Subagent '{}' finished without a text report.{}",
+            agent_type, resume_hint
+        ))
     } else {
-        Ok(turn.result)
+        Ok(format!("{}{}", turn.result, resume_hint))
     }
 }
 
@@ -1436,6 +2120,19 @@ mod tests {
         let one = estimate_tokens("system", &[Message::user_text("hello")]);
         let two = estimate_tokens("system", &[Message::user_text("hello"), Message::assistant_text("a longer reply")]);
         assert!(two > one);
+    }
+
+    #[test]
+    fn parallel_read_only_batch_rules_and_agent_slugs() {
+        assert!(tool_is_read_only_for_parallel("Read"));
+        assert!(tool_is_read_only_for_parallel("Grep"));
+        assert!(tool_is_read_only_for_parallel("WebSearch"));
+        assert!(!tool_is_read_only_for_parallel("Edit"));
+        assert!(!tool_is_read_only_for_parallel("Bash"));
+        assert!(!tool_is_read_only_for_parallel("Agent"));
+        assert!(!tool_is_read_only_for_parallel("mcp__demo__mutate"));
+        assert_eq!(agent_slug("Security Auditor"), "security-auditor");
+        assert_eq!(agent_slug("../evil"), "evil");
     }
 
     #[test]

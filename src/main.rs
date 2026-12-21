@@ -186,9 +186,21 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
     let max_turns = cli
         .max_turns
         .or(app.max_turns)
-        .unwrap_or(40)
+        .unwrap_or(120)
         .clamp(1, 500);
 
+    if cli.max_budget_usd.is_some()
+        && !resolved
+            .config
+            .pricing
+            .as_ref()
+            .map(|p| p.configured())
+            .unwrap_or(false)
+    {
+        return Err(anyhow!(
+            "--max-budget-usd requires provider.pricing in config.json (input_per_million, output_per_million, cache_read_per_million, cache_creation_per_million). Meccha does not invent prices."
+        ));
+    }
     let permissions = Arc::new(PermissionEngine::new(
         cwd.clone(),
         add_dirs.clone(),
@@ -309,6 +321,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         server_version: None,
         model: model.clone(),
         small_model,
+        fallback_model: cli.fallback_model.clone().or(app.fallback_model.clone()),
         max_tokens,
         context_window: resolved.config.context_window,
         cwd: cwd.clone(),
@@ -323,6 +336,8 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         verbose: cli.verbose,
         interactive,
         max_turns,
+        max_total_tokens: cli.max_total_tokens,
+        max_budget_usd: cli.max_budget_usd,
         app_config: app,
         session_start_context: hook_context,
         add_dirs,
@@ -437,7 +452,7 @@ fn run_config(action: ConfigAction, prepared: Option<&Prepared>) -> Result<()> {
                 );
                 println!(
                     "Max turns:   {}",
-                    app.max_turns.map(|v| v.to_string()).unwrap_or_else(|| "default (40)".to_string())
+                    app.max_turns.map(|v| v.to_string()).unwrap_or_else(|| "default (120)".to_string())
                 );
             }
             Ok(())
@@ -1158,6 +1173,20 @@ async fn run(mut cli: Cli) -> Result<i32> {
         persist,
     )?;
     apply_main_agent_option(&mut agent, &cli)?;
+    if let Some(raw) = &cli.json_schema {
+        let text = if raw.trim_start().starts_with('{') {
+            raw.clone()
+        } else {
+            std::fs::read_to_string(raw.trim())
+                .with_context(|| format!("reading JSON schema file '{}'", raw.trim()))?
+        };
+        let schema: Value = serde_json::from_str(&text)
+            .with_context(|| "parsing --json-schema (expected JSON object or path to JSON)")?;
+        if !schema.is_object() {
+            return Err(anyhow!("--json-schema must be a JSON Schema object"));
+        }
+        agent.output_schema = Some(schema);
+    }
 
     if interactive {
         for message in &startup_messages {

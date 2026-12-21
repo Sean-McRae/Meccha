@@ -17,9 +17,9 @@
 <h1 align="center">Meccha</h1>
 
 <p align="center"><strong>Local-first. Provider-agnostic. Self-evolving.</strong><br/>
-A terminal coding agent written entirely in Rust.</p>
+A terminal agent for any open-ended work, written entirely in Rust.</p>
 
-Meccha is a local-first terminal coding agent written entirely in Rust. It is a single native binary with streaming tool use, isolated subagents, layered permissions, lifecycle hooks, Model Context Protocol support, project memory, reusable skills and commands, resumable sessions, headless JSON/stream-JSON, interactive terminal UX, compaction, checkpoints, automatic code review, and self-evolution.
+Meccha is a local-first autonomous agent written entirely in Rust. It works on software, research, analysis, writing, math, science, design, security, desktop tasks, and other open-ended problems without forcing a coding workflow onto them. It is a single native binary with streaming tool use, isolated subagents and swarms, full machine and internet access through its tools, layered permissions, lifecycle hooks, Model Context Protocol support, structured long-term memory, reusable skills and commands, resumable sessions, headless JSON/stream-JSON, interactive terminal UX, compaction, checkpoints, automatic code review, and self-evolution.
 
 Meccha is its own project. It contains no advertising, telemetry, tracking, accounts, or references to other agent products. It ships with no contributors file.
 
@@ -50,10 +50,10 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 
 - **One native binary.** No runtime, no daemon, no package manager at run time. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
-- **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 24 built-in tools, plus MCP tools.
-- **Interactive terminal UX.** Rounded welcome banner with git branch, rule-bounded composer, selectable themes and custom background colors, grouped slash palette with live hints and Tab completion, `@` file completion, visible cascading thinking, colored diffs, boxed approval/question dialogs, live subagent COT trees, `/doctor`, `/diff`, and a `/subagents` inspector. Screenshots are in [Interactive mode](#interactive-mode).
+- **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 26 built-in tools, plus MCP tools with deferred `ToolSearch` loading.
+- **Interactive terminal UX.** Rounded welcome banner with git branch, rule-bounded composer, selectable themes and custom background colors, grouped slash palette with live hints and Tab completion, `@` file completion, visible cascading thinking, colored diffs, aligned markdown tables, boxed approval/question dialogs, live subagent COT trees, `/doctor`, `/diff`, a `/subagents` inspector, and an optional workflow toolkit (`/workflow`, `/goal`, `/spec`, `/verify`, `/ship`). Screenshots are in [Interactive mode](#interactive-mode).
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
-- **Autonomous when you want it.** Isolated subagents, parallel agent batches, automatic multi-file review, a `/research` workflow with cited sources, compaction, and self-evolution into reusable skills and durable lessons.
+- **Autonomous and domain-agnostic.** Meccha translates vague prompts into an explicit goal and acceptance criteria, restates the goal and smallest useful change, settles reversible choices without asking, and keeps working until the goal is met or a real blocker stops it. It uses the computer, installed programs, desktop automation utilities, and the internet through its tools. It supports isolated subagents and parallel swarms, shared mission and task state, an autonomous `/research` workflow with primary-source citations, persistent long-horizon missions with independent audits, compaction, and short-term plus topic-indexed long-term memory.
 - **Private by construction.** No accounts, no telemetry, no tracking, and no advertising. Config, sessions, and memory stay on your machine.
 - **Scriptable.** Headless text, JSON, and stream-JSON output; stream-JSON input; clear exit codes; `doctor --full` checks; and full session export.
 
@@ -244,7 +244,7 @@ Without a prompt and with a terminal on stdin, Meccha starts the interactive REP
 
 Text lines that are not valid JSON are treated as plain prompts. Unknown event types are ignored with a note on stderr.
 
-`json` output produces one `result` object. `stream-json` emits NDJSON events: `system/init`, `user` (prompts and tool results), `assistant` (complete messages with tool calls), `stream_event` (deltas when requested), `system/status` notices, and `result`. The `result` object includes `subtype`, `is_error`, `result`, `session_id`, `num_turns`, `duration_ms`, `duration_api_ms`, `stop_reason`, `usage`, and `modelUsage`.
+`json` output produces one `result` object. `stream-json` emits NDJSON events: `system/init`, `user` (prompts and tool results), `assistant` (complete messages with tool calls), `stream_event` (deltas when requested), `system/status` notices, and `result`. The `result` object includes `subtype`, `is_error`, `result`, `session_id`, `num_turns`, `duration_ms`, `duration_api_ms`, `stop_reason`, `usage`, `modelUsage`, `structured_output` (when `--json-schema` succeeds), and `total_cost_usd` (estimated only when `provider.pricing` is configured).
 
 Exit codes: `0` success; `1` runtime error, provider failure, failed `doctor`, or `error_max_turns`; `2` command-line parsing error from the argument parser.
 
@@ -257,7 +257,11 @@ Exit codes: `0` success; `1` runtime error, provider failure, failed `doctor`, o
 | `--api-key <KEY>` | Literal key (prefer env/config) |
 | `--model <ID>` | Model id |
 | `--small-model <ID>` | Small/fast model for lightweight subagents |
+| `--fallback-model <ID>` (alias `--fallbackModel`) | Switch to this model once if the primary model fails during a turn |
 | `--max-tokens <N>` | Max output tokens per model call |
+| `--max-total-tokens <N>` | Stop the turn when session token usage reaches `N` (`error_max_budget`) |
+| `--max-budget-usd <AMOUNT>` | Stop when estimated session cost reaches the amount; requires `provider.pricing` (Meccha never invents prices) |
+| `--json-schema <JSON\|PATH>` (alias `--output-schema`) | Require the final answer to be JSON matching the schema; validates and retries up to 2 times before `error_invalid_output` |
 | `--cwd <DIR>` | Agent working directory |
 | `--add-dir <DIR>` | Extra workspace directory; repeatable. Also contributes its `.meccha` context |
 | `--system-prompt <TEXT>` | Replace the behavioral system prompt |
@@ -265,10 +269,10 @@ Exit codes: `0` success; `1` runtime error, provider failure, failed `doctor`, o
 | `--bare` | Skip settings, memory, skills, commands, plugins, user/project MCP discovery |
 | `--settings <PATH\|JSON>` | Extra settings file or inline JSON, applied last |
 | `--setting-sources <user,project,local\|none>` | Select which setting/memory layers load |
-| `--plugin-dir <DIR>` | Load `skills/`, `commands/`, `agents/` from a plugin directory; repeatable |
+| `--plugin-dir <DIR>` | Load `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from a plugin directory; repeatable |
 | `--agents <JSON\|PATH>` | Additional agent definitions |
 | `--mcp-config <PATH\|JSON>` | Additional MCP server config; repeatable |
-| `--max-turns <N>` | Maximum model turns per prompt (default 40) |
+| `--max-turns <N>` | Maximum model turns per prompt (default 120, clamped 1-500) |
 | `--agent <NAME>` | Use a named agent definition for the main session |
 | `--auto-verify` / `--no-auto-verify` | Enable/disable automatic multi-file review (default on) |
 
@@ -365,6 +369,8 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 | Parallel Explore subagents with live tagged COT rails | `/subagents` inspector: thinking, activity, and final report |
 | ![Question dialog](docs/screenshots/question-dialog.png) | ![Completed subagent tree](docs/screenshots/subagent-complete.png) |
 | `AskUserQuestion` with numbered options | Subagent completion summary and status strip |
+| ![Workflow toolkit](docs/screenshots/workflow-toolkit.png) | ![Markdown table rendering](docs/screenshots/markdown-table.png) |
+| Optional `/workflow` stations with no mandatory pipeline | Markdown tables rendered with aligned borders |
 
 - `Ctrl+C` interrupts the current model turn and returns to the prompt; the session is kept.
 - `Ctrl+D` exits. `SessionEnd` hooks run on exit.
@@ -388,7 +394,12 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 | `/review [FOCUS]` | Review uncommitted changes with an isolated reviewer |
 | `/diff [PATH]` | Show the working-tree diff vs HEAD with colored added/removed lines |
 | `/ux [FOCUS]` | Audit interface UX with an isolated `ux-reviewer` subagent |
+| `/workflow` | Show optional workflow stations and when to use them |
+| `/goal [GOAL\|STATUS\|CLEAR]` | Set or inspect a persistent long-horizon mission; `clear` removes it |
+| `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
 | `/research <QUESTION>` | Investigate a question with web search and fetch, then report with citations |
+| `/verify [FOCUS]` | Run focused checks, fix failures caused by the changes, and report evidence, gaps, and residual risk |
+| `/ship [MESSAGE]` | Verify, review, and create a clean local commit; add `push` to push |
 | `/init` | Create/update `MECCHA.md` from the repository |
 | `/compact` | Summarize history into a handoff summary and persist a snapshot |
 | `/context` | Context usage bar, system prompt estimate, and loaded counts |
@@ -402,6 +413,9 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 | `/todos` | Current todo list |
 | `/tasks` | Background processes and managed tasks |
 | `/undo` | Restore the file from the last edit/write checkpoint |
+| `/rewind [N]` | Restore the newest `N` file checkpoints (default 1) |
+| `/checkpoints` | List the session file checkpoints available to rewind |
+| `/rename <NAME>` | Rename the current persisted session |
 | `/sessions` | Recent sessions in this directory |
 | `/resume [ID]` | Resume a session by id (or latest) |
 | `/export [PATH]` | Export this session as Markdown (default inside the working directory) |
@@ -412,9 +426,43 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 
 `/plan`, `/clear`, `/compact`, `/learn`, and `/evolve` are available only in the REPL.
 
+### Optional workflow toolkit (no lock-in)
+
+Meccha ships small, optional workflow stations as native commands instead of a mandatory pipeline. You can skip them, reorder them, or mix them with free-form prompts. No station restricts which tools the agent may use or forces a fixed process.
+
+| Station | Native entry points | Output |
+| --- | --- | --- |
+| Goal | `/goal`, `GoalUpdate`, specs in `.meccha/specs/` | Persistent mission ledger: goal, criteria with evidence, verified facts, artifacts, blockers, next steps |
+| Spec | `/spec`, `/plan`, specs in `.meccha/specs/` | Grounded goal, constraints, non-goals, acceptance criteria, affected files, test plan, risks |
+| Research | `/research`, `researcher` subagent, `WebSearch`/`WebFetch` | Cited brief with cross-checked claims, caveats, and open questions |
+| Build | Normal prompts, `MultiEdit`, checkpoints, `/undo` | Small verified edits with diffs and checkpoints |
+| Review | `/review` + `code-reviewer`, `/ux` + `ux-reviewer` | Severity-ranked code or interface findings with concrete fixes |
+| Verify | `/verify` + `test-runner` | Exact commands, exit codes, evidence paths or observed behavior, residual risk |
+| Ship | `/ship` | Clean local commit after verification; pushes only when `push` is requested |
+| Learn | `/learn`, `/evolve`, `MECCHA.md`, project skills | Durable lessons and reusable skills that compound across sessions |
+
+This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own tools, subagents, memory, and hooks, so teams can adopt any part without adopting an external framework or changing their existing workflow. Normal prompts remain free-form; autonomy is the default, and the stations are there when a task benefits from structure.
+
+### Long-horizon missions and memory
+
+Long or open-ended work often fails for two reasons: task state gets buried in a growing transcript, and the agent judges its own completion from plausible text instead of evidence. Meccha addresses both with a small local harness that stays agnostic and optional:
+
+- **Persistent mission ledger.** `/goal <goal>` or the native `GoalUpdate` tool creates a mission record in the session `.files/state.json` with the goal, acceptance criteria and their evidence, verified facts, artifacts, blockers, and next steps. It is injected into the system prompt every turn and survives context compaction, `--resume`, `/resume`, `/fork-session`, and restarts.
+- **Task persistence.** `TodoWrite`, `TaskCreate`, `TaskUpdate`, and `TaskStop` are saved to the same ledger, so session todos and managed tasks come back after resume instead of disappearing.
+- **Evidence-only completion.** A criterion cannot be marked done without evidence. A mission cannot be marked done while criteria remain open, or blocked without a recorded blocker.
+- **Bounded autonomy.** While an active mission has open criteria, next steps, todos, or tasks, Meccha nudges itself to continue (up to 3 times per turn) instead of stopping at a plan or partial result. A genuinely blocked mission stops and asks for the missing user input or authorization.
+- **Independent audit.** When the work looks complete, an isolated read-only `test-runner` audit inspects the real workspace against the mission and criteria. If it reports gaps, those findings go back to the agent for another pass (up to 2 audit rounds); if it confirms completion, the mission is marked done. Audit failure warns instead of pretending the work is verified.
+- **More room to work.** The default turn budget is 120 model turns per prompt (up to 500 with `--max-turns`), while automatic compaction preserves the ledger and its open work.
+
+Memory stays local and inspectable: project and user memory files, durable lessons (`.meccha/lessons.jsonl`), reusable skills, and the append-only facts/evidence inside the mission ledger. No embedding service, vector database, account, or external memory daemon is required. The design borrows proven long-horizon patterns: explicit task state outside execution, fresh-context verification, evidence-gated status updates, and recording facts/decisions next to their source instead of trusting a summary.
+
+![Persistent mission ledger at 80 columns](docs/screenshots/long-horizon-goal.png)
+
+<p align="center"><sub><code>/goal</code> shows the persisted mission, criteria with evidence, facts, artifacts, and open work; resumed sessions restore it from the session ledger.</sub></p>
+
 ## Built-in tools
 
-Meccha exposes 24 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`.
+Meccha exposes 26 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
 
 | Tool | Behavior |
 | --- | --- |
@@ -432,10 +480,12 @@ Meccha exposes 24 built-in tools. MCP tools are exposed alongside them as `mcp__
 | `Agent` | Run an isolated subagent and receive only its final report |
 | `Skill` | Load a skill's full instructions by name |
 | `TodoWrite` | Replace the session todo list |
-| `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process stop |
+| `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process stop; managed tasks persist across resume |
+| `GoalUpdate` | Persistent long-horizon mission ledger: goal, criteria with evidence, facts, artifacts, blockers, next steps |
 | `AskUserQuestion` | Ask one to four multiple-choice questions in interactive mode; unavailable headless |
 | `EnterPlanMode`, `ExitPlanMode` | Enter plan mode or request approval to leave it |
 | `ListMcpResourcesTool`, `ReadMcpResourceTool` | List/read resources across connected MCP servers |
+| `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred MCP tool schemas into context |
 
 Safety behavior:
 
@@ -505,7 +555,7 @@ Settings can add rules and extra directories:
 
 ## Hooks
 
-Hooks are shell commands configured under `hooks` in settings. Each hook receives one JSON object on stdin containing `session_id`, `cwd`, `hook_event_name`, `permission_mode`, and event-specific fields. Hooks run in the working directory. A non-zero exit is a warning unless it is `2` (blocking). A timeout is a warning. Bad hooks never panic the agent.
+Hooks are shell commands or HTTP POST endpoints configured under `hooks` in settings or in a plugin's `hooks/hooks.json`. Command hooks receive one JSON object on stdin; HTTP hooks receive the same JSON as a POST body and return a decision JSON body. Both contain `session_id`, `cwd`, `hook_event_name`, `permission_mode`, and event-specific fields. Command hooks run in the working directory. A non-zero exit is a warning unless it is `2` (blocking). A timeout or failed HTTP status is a warning. Bad hooks never panic the agent.
 
 Supported events:
 
@@ -519,6 +569,9 @@ Supported events:
 | `Notification` | When an interactive permission prompt is about to appear | tool name | `message`, `title`, `notification_type: permission_required` |
 | `SubagentStart` | Before a subagent runs | agent name | subagent prompt fields |
 | `SubagentStop` | After a subagent ends | agent name | result/error fields |
+| `TaskCreated` | After `TaskCreate` succeeds | — | tool fields plus `tool_response` |
+| `TaskCompleted` | After `TaskUpdate` sets status `completed` | — | tool fields plus `tool_response` |
+| `PostToolBatch` | Once after all tool calls in a batch resolve | — | `tools` array of results; returned context is appended before the next model call |
 | `Stop` | When the model thinks it is done; can force another turn | — | last assistant fields |
 | `PreCompact` | Before compaction | trigger (`manual`/`auto`) | `trigger` |
 | `PostCompact` | After compaction | trigger | `trigger`, `summary` |
@@ -532,6 +585,7 @@ Hook output handling:
 - Zero exit with JSON on stdout:
   - `systemMessage`: shown as a notice.
   - `decision: "block"` + optional `reason`.
+  - `continue: false` + optional `stopReason`: stops the turn (also blocks `PreToolUse`/`UserPromptSubmit`/`Stop`).
   - `additionalContext`: injected into the tool result (for tool hooks) or prompt/system context (for prompt/session hooks).
   - `hookSpecificOutput.permissionDecision`: `allow`, `deny`, or `ask`; `hookSpecificOutput.permissionDecisionReason`.
   - `hookSpecificOutput.updatedInput`: replaces tool input before permission checks/execution.
@@ -570,9 +624,9 @@ Example settings:
 }
 ```
 
-Only `type: "command"` hooks are supported; other action types produce a warning. Matchers accept a regex (tested with `Regex`) or a wildcard pattern.
+`type: "command"` and `type: "http"` hooks execute (`http` uses `url` and `timeout`). `prompt` and `agent` hook types are parsed but reported as unsupported runtime warnings. Matchers accept a regex (tested with `Regex`) or a wildcard pattern.
 
-Settings `env` is applied to the process before hooks, MCP stdio children, and Bash run, so hook scripts and commands inherit it.
+Settings `env` is applied to the process before hooks, MCP stdio children, and Bash run, so hook scripts and commands inherit it. Plugin hook commands can use `${MECCHA_PLUGIN_ROOT}` or `${CLAUDE_PLUGIN_ROOT}`.
 
 ## MCP
 
@@ -603,10 +657,20 @@ Configure servers in `.meccha/mcp.json`, `~/.config/meccha/mcp.json`, `settings.
 - Disabled servers are skipped. Connection failures become warnings and appear in `doctor` and `mcp list`; one bad server does not prevent startup.
 - Server statuses: `mcp list --json` returns `servers`, `tools`, and `warnings`. `doctor --json` includes `mcp_ok`, `mcp_servers`, and `mcp_configured`.
 - Resources are accessed with `ListMcpResourcesTool` and `ReadMcpResourceTool`. Tool results include text, image placeholders, embedded resources, resource links, and `structuredContent`.
+- When more than 12 MCP tools are connected, Meccha exposes only `ToolSearch` plus the tools loaded in this session; `ToolSearch` returns matching schemas and makes those tools available on the next model call.
 
 ## Subagents
 
-Subagents run with their own context and return only a final report. They cannot recurse past depth 3. When a batch has multiple tool calls and at least one is `Agent`, the ready calls run concurrently.
+Subagents run with their own context and return only a final report. They cannot recurse past depth 3. When a batch has multiple tool calls and at least one is `Agent`, the ready calls run concurrently; batches made only of read-only tools (`Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `ToolSearch`, MCP resource reads, task reads, `BashOutput`) also run concurrently.
+
+Agent capabilities are unlocked through the `Agent` tool itself, not new human commands:
+
+- **Structured results:** pass `output_schema` with a JSON Schema and the subagent's final answer is validated and retried up to 2 times, returning machine-readable JSON.
+- **Resume:** every result ends with `[agent_id: …]`. Call `Agent` with `resume` set to that id and a new prompt to continue the same subagent with its saved conversation (`messages.json` under the session's subagent folder).
+- **Skill preloading:** custom agents can list `skills:` in frontmatter, and any `Agent` call can pass `skills: [...]`; full skill instructions and base directories are injected into that subagent's context.
+- **Per-agent memory:** each agent type has `.meccha/agent-memory/<agent-name>.md`. Existing notes are loaded into its prompt; writable agents may update the file with durable findings (`memory: false` opts out in an agent definition).
+- **Shared long-horizon ledger:** subagents receive the parent session's persisted mission/task ledger as context and share the same ledger state, so delegated work sees open criteria, todos, and tasks.
+- **Turn control:** custom agents can set `max-turns`; an `Agent` call can override it with `max_turns` (capped by the session turn budget).
 
 Built-in agents:
 
@@ -615,10 +679,11 @@ Built-in agents:
 | `general-purpose` | All | Main | Multi-step coding/research with a clean context |
 | `Explore` | Read, Glob, Grep, WebFetch, WebSearch | Small | Fast read-only codebase exploration |
 | `Plan` | Read, Glob, Grep, WebFetch, WebSearch | Small | Architecture and implementation planning |
+| `security-auditor` | Read, Glob, Grep, Bash, WebFetch, WebSearch, ToolSearch | Main | Authorized security/vulnerability research: attack surface, data flow, validation, severity-ranked evidence-backed findings |
 | `code-reviewer` | Read, Glob, Grep, Bash | Main | Severity-ranked review of diffs/edited files |
 | `researcher` | Read, Glob, Grep, WebFetch, WebSearch | Main | Read-only web research: cited brief, cross-checked claims, open questions |
 | `ux-reviewer` | Read, Glob, Grep, WebFetch, WebSearch | Main | Interface review: hierarchy, contrast, copy, accessibility, interaction polish |
-| `test-runner` | Read, Glob, Grep, Bash | Main | Runs tests/build checks and reports diagnostics |
+| `test-runner` | Read, Glob, Grep, Bash | Main | Runs tests/build/lint/runtime checks and reports exact evidence and diagnostics |
 | `file-picker` | Read, Glob, Grep | Small | Ranks relevant files for a request |
 
 Custom agent file (`.meccha/agents/<file>.md` or `~/.config/meccha/agents/<file>.md`):
@@ -631,6 +696,9 @@ tools: Read, Glob, Grep
 disallowed-tools: Bash
 model: small
 permissionMode: default
+max-turns: 25
+skills: docs-review
+memory: true
 ---
 You are a documentation auditor. Compare README claims with the actual
 command-line flags and report concrete discrepancies with file paths.
@@ -638,8 +706,11 @@ command-line flags and report concrete discrepancies with file paths.
 
 - `model`: `small`, `fast`, `inherit`, `default`, or an explicit model id.
 - `permissionMode` or `permission-mode`: optional mode for subagent runs.
+- `max-turns` (or `maxTurns` in JSON): optional model-turn cap for that agent type.
+- `skills`: comma-separated skill names preloaded into the agent's context.
+- `memory`: set `false` to disable the per-agent persistent memory file (default on).
 - Custom agents replace built-ins with the same name.
-- `--agents` accepts a JSON object keyed by agent name with `description`, `prompt`, `tools`, `disallowedTools`, `model`, and `permissionMode`.
+- `--agents` accepts a JSON object keyed by agent name with `description`, `prompt`, `tools`, `disallowedTools`, `model`, `permissionMode`, `maxTurns`, `skills`, and `memory`.
 - `--agent <NAME>` uses a definition for the **main** session: its `tools` restrict available built-in tools, its `disallowedTools` are denied, its body is prepended to the system prompt, and its `permissionMode` applies unless a CLI mode was set.
 
 Automatic review (`--auto-verify`, on by default): after a turn edits two or more distinct files, the main agent launches an isolated `code-reviewer` subagent with the edited file list, emits an `Auto-review: N files changed; running an isolated code-reviewer subagent…` notice, and injects the severity-ranked report into the turn as feedback.
@@ -696,13 +767,15 @@ Extra instructions: $ARGUMENTS
 Memory sources, in load order:
 
 1. User: `~/.config/meccha/MECCHA.md`, `~/.config/meccha/rules/*.md`.
-2. Project: for each ancestor directory from filesystem root to `cwd`, `MECCHA.md`, `AGENTS.md`, `.meccha/MECCHA.md`, `.meccha/rules/*.md`.
+2. Project: for each ancestor directory from filesystem root to `cwd`, `MECCHA.md`, `AGENTS.md`, `.meccha/MECCHA.md`, `.meccha/memory/INDEX.md`, `.meccha/rules/*.md`.
 3. Extra directories from `--add-dir`: their `MECCHA.md` and `AGENTS.md`.
 4. Local: `<ancestor>/MECCHA.local.md`.
 5. Durable lessons: `<cwd>/.meccha/lessons.jsonl`.
 6. `SessionStart` hook `additionalContext`.
 
-Memory is capped (60 KB per memory file, 160 KB total) to protect context. `--bare` disables memory, skills, commands, agents discovery, settings, and discovery-based MCP config; built-in agents and built-in tools remain.
+Memory is capped (60 KB per memory file, 160 KB total) to protect context. For long-running work, keep always-loaded memory short and use the topic memory store: put compact knowledge notes in `.meccha/memory/<topic>.md`, and keep `.meccha/memory/INDEX.md` as a small map of topic, summary, and tags. The index loads automatically; topic files stay on disk and the agent reads or greps only what it needs, so memory can grow across long sessions without filling the context window. Short-term continuity uses the conversation, compaction, and the persisted mission/task ledger. Per-agent memory lives in `.meccha/agent-memory/<agent>.md`.
+
+`--bare` disables memory, skills, commands, agents discovery, settings, and discovery-based MCP config; built-in agents and built-in tools remain.
 
 Durable lessons:
 
@@ -735,7 +808,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - `--no-persist` keeps history in memory only. `/clear` ends the old transcript and creates a new session.
 - `/compact` calls the model with a transcript summary prompt (bounded by context window), emits `PreCompact`/`PostCompact` hooks, replaces older history with a `<conversation_summary>` user message plus an assistant acknowledgement, saves a snapshot/summary, and persists the new state. It refuses to compact when there are 2 or fewer messages.
 - Auto-compaction runs before a model call when the estimated token count exceeds 80% of `context_window` and there are more than 4 messages; failures are surfaced as a notice rather than killing the turn when non-strict.
-- Checkpoints: `Write`, `Edit`, and `NotebookEdit` back up the previous file (or record a newly created file) under the session `.files/` directory. `/undo` restores the most recent checkpoint and removes a file that did not exist before.
+- Checkpoints: `Write`, `Edit`, `MultiEdit`, and `NotebookEdit` back up the previous file (or record a newly created file) under the session `.files/` directory. `/undo` restores the most recent checkpoint; `/rewind N` rolls back the newest `N` file checkpoints in reverse order; `/checkpoints` lists them. A file that did not exist before is removed.
 
 ## Reliability and provider behavior
 
@@ -748,14 +821,19 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 
 ## Known limits
 
-- Provider pricing is not configured; `/cost` and `total_cost_usd` use `$0.00` rather than estimated prices.
+- Provider pricing is optional (`provider.pricing` in `config.json`). Without it `/cost` and `total_cost_usd` stay `$0.00` and `--max-budget-usd` refuses to run rather than inventing prices. Pricing is per-million input/output/cache-read/cache-creation tokens.
 - Legacy GET-only MCP SSE servers are not supported; use stdio or Streamable HTTP.
-- Only `type: "command"` hooks execute; prompt/HTTP hook action types are parsed but reported as unsupported warnings.
+- `type: "command"` and `type: "http"` hooks execute. `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported action types produce warnings. Hook events not listed above (such as `PermissionRequest`, `FileChanged`, `ConfigChange`, `PreModelSwitch`) are not emitted.
 - `AskUserQuestion` is unavailable in non-interactive mode and returns a guidance error; the model should assume and continue.
-- Checkpoints support single-step `/undo` (most recent edit/write), not multi-step rewind UI.
+- Checkpoints live in memory for the current session (backups are on disk). `/undo` and `/rewind` cover file mutations, not conversation history, and do not survive a process restart. There is no separate conversation-rewind UI.
 - Memory and context estimates use a character-based heuristic, not a provider-specific tokenizer.
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.
+- `ToolSearch` defers MCP schemas only when the connected MCP catalog exceeds 12 tools; built-in tool schemas always load upfront.
+- Plugin loading reads `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from explicit `--plugin-dir` roots. It does not install marketplaces, namespace plugin skills/commands automatically, or hot-reload plugins mid-session.
+- Fallback model switching happens once per turn after the primary model's retries fail. Model effort/reasoning-level settings and SDK-style programmatic custom tool callbacks are not exposed.
+- Subagents run synchronously from the caller's point of view: an `Agent` call waits for its result. Parallel `Agent` calls in one batch and resumable subagents are supported, but there is no background subagent that keeps running after the tool call returns, and no git-worktree isolation for subagents.
+- Subagent resume state is saved at the end of each subagent turn under the session directory. A crash before the end of the turn can lose that turn's subagent transcript.
 
 ## Verification
 

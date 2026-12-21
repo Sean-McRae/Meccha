@@ -244,6 +244,53 @@ Fixed and added:
 
 Limits: the live permission capture was at 84 columns and the WebSearch/WebFetch captures at 112 columns (truecolor); 256-color and other widths were not screenshot-reviewed. arXiv fallback was unit-tested with Atom fixtures and exercised live through WebSearch/headless runs, but DDG success path was not observable because DuckDuckGo timed out from this network.
 
+## UX polish round 4 and optional workflow toolkit verification
+
+Date: 2026-12-20. Build: `cargo test` 42/42 passed, `cargo build --release` succeeded, and the installed binary was updated (`meccha 0.2.0`).
+
+Screenshot and layout audit (tmux truecolor at 60, 80, 96, and 112 columns) found and fixed:
+
+- Banner tips clipped or wrapped an orphan word at 80 columns; tips now adapt to width and wrap with a hanging indent. Composer hints are width-aware and no longer clip mid-word.
+- `/help` had a duplicate `Code & review` group around `/research`; the palette is now grouped into Session, Model & permissions, Context & memory, Code & review, Workflow, Agents & tools, and Learning. Descriptions and palette footer wrap with aligned continuation indentation.
+- `/theme` footer, `/status` context line (including the percent sign), `/permissions` mode descriptions, `/cost` price line, `/provider` long values, `/context` token counts, `/agents` descriptions, `/skills`, `/subagents` empty/list copy, `/diff` file headers, and subagent list descriptions now wrap or shorten to the terminal width. Counts use thousands separators; `/doctor` reports `1 model` correctly.
+- Empty and low-frequency states are styled consistently: `/tasks`, `/todos`, `/memory`, `/skills`, `/mcp`, `/hooks`, `/sessions`, and `/subagents` no longer print raw column-zero text. `/cost`, `/provider`, `/model`, `/context`, and `/permissions` now use the same label/value visual language as `/status`.
+- Tool results: `TaskCreate`, `TaskGet`, `TaskList`, and `TaskUpdate` render compact task rows instead of raw JSON (created/updated labels, completion marks, singular/plural counts, wrapped descriptions).
+- New inline Markdown table renderer buffers table rows so streaming does not split cells; it aligns columns, styles headers/separators, ignores pipes inside inline code, truncates cells to the terminal width with a margin, and never overflows the pane. Unit tests cover table row detection and inline-code pipe splitting.
+
+Live workflow toolkit checks (native, optional, no external framework):
+
+- Added `/workflow`, `/spec`, `/verify`, and `/ship` plus a Workflow palette group (35 built-in commands, 8 built-in agents). `/workflow` lists all stations and states there is no mandatory pipeline; `test-runner` is described as the verification subagent that reports evidence and residual risk.
+- `/spec add a hello command` in a temporary git repo created `.meccha/specs/add-hello-command.md` with stated assumptions, non-goals, acceptance criteria, and a verification plan without implementing code.
+- `/verify run check.sh and confirm the change is safe` in a temporary git repo inspected status/diff, ran `sh -n`, `./check.sh`, `sh check.sh`, `bash check.sh`, `git diff --check`, compared committed vs working output, and reported a styled results table with exit codes, evidence, and residual risks.
+- `/ship polish greeting` in a temporary git repo verified the one-line change, created local commit `6ea2fce` (`Polish greeting text`), and left the working tree clean. No remote was configured, so nothing was pushed.
+- README documents the optional workflow stations and the no-lock-in guarantee. Screenshots refreshed or added: `slash-palette.png`, `question-dialog.png` (80 columns), `workflow-toolkit.png`, and `markdown-table.png`.
+
+Limits: `/ship push` was not exercised against a remote; 256-color and widths outside 60/80/96/112 columns were not screenshot-reviewed. The workflow layer is opt-in commands and existing subagents/skills; no mandatory pipeline or auto-enforced gates were added.
+
+## Long-horizon mission harness and memory verification (round 5)
+
+Date: 2026-12-20. Research covered two families of systems: long-horizon harnesses that keep task state outside the executing context and audit progress in a fresh read-only context, and memory layers that store extracted durable facts, keep evidence/metadata alongside them, and prioritize verified state over replaying transcripts. The implementation keeps the useful principles and drops external dependencies: explicit task state, evidence-gated completion, bounded autonomous continuation, independent auditing, persistence across compaction/resume, and local inspectable memory.
+
+Implemented:
+
+- New `harness` module with a persisted mission ledger (`state.json` in each session's `.files/` directory): goal, status, acceptance criteria with status and evidence, verified facts, artifacts, blockers, next steps, timestamps, and revision count. Writes are atomic (temp file + rename).
+- New native `GoalUpdate` tool (25 built-in tools total) and `/goal [goal|status|clear]` command (36 built-in commands total). A mission cannot mark a criterion done without evidence, cannot be marked done while criteria remain open, and cannot be marked blocked without a blocker.
+- `TodoWrite`, `TaskCreate`, `TaskUpdate`, and `TaskStop` now persist todos and managed tasks to the same ledger. `--resume`, `/resume`, `/fork-session`, and restarts restore the mission and task state; `/clear` starts a fresh ledger.
+- The active ledger is injected into the system prompt every turn and included in the compaction handoff prompt. `/status`, `/goal`, the workflow strip, and `/context` show mission state; the `/workflow` overview documents the optional goal station.
+- Bounded mission gate in the main agent loop: while an active mission has open criteria, next steps, todos, or tasks, Meccha nudges itself to continue (up to 3 times per turn). When no open work remains, an isolated read-only `test-runner` auditor checks the real workspace against the mission and criteria (up to 2 rounds per turn). `AUDIT: COMPLETE` marks the mission done; `AUDIT: INCOMPLETE` or unclear findings are fed back for another pass. Blocked missions stop for human input. A mission already done at the start of a later turn is not audited again.
+- Default `--max-turns` raised from 40 to 120 (still clamped 1-500 and configurable). Default prompt and compaction prompts now instruct the model to keep driving open threads, verify completion with evidence, and maintain the persisted ledger.
+- Styled `GoalUpdate` tool result rendering and responsive `/goal` output at 80 columns. Added screenshot `docs/screenshots/long-horizon-goal.png`.
+
+Verification:
+
+- `cargo test`: 50/50 passed, including mission validation (evidence required for done, blockers required for blocked), append-only fact deduplication, state roundtrip, stale next-step handling, audit marker parsing, and tool-level persistence of missions, todos, and tasks to `state.json`. `cargo build --release` succeeded and the binary was installed.
+- Live mission completion test in a temporary git repo: `/goal Create note.txt containing exactly hello and verify it exists`; the agent used `GoalUpdate`, wrote `note.txt` (`hello`, 5 bytes), verified it, and the independent `test-runner` audit inspected the file with `ls`, `cat`, `xxd`, and `cmp`, returned `AUDIT: COMPLETE`, and the mission was saved with status `done` (8 turns).
+- Live continuation test in a second temporary repo: goal required sections A, B, and C in `report.md`; the user prompt explicitly asked to do only section A and stop. `GoalUpdate` recorded the criteria, the gate emitted `Long-horizon mission: 6 open items remain; continuing (nudge 1 of 3)…`, the agent completed all sections, the audit verified headings A/B/C, and the mission ended `4/4 criteria done` with `AUDIT: COMPLETE` (10 turns).
+- Resume test: `--resume` restored the completed mission from `state.json`; `/goal` rendered at 80 columns with goal, status, timestamp, criteria/evidence, next steps, facts, and artifacts; `/status` showed the mission line. A follow-up `Reply with only: ok` finished in 1 turn without re-running the audit. `/goal clear` removed the mission and reported that todos/tasks were kept; `/goal` then showed the empty-state hint.
+- Follow-up fixes from live capture: stale `next_steps` no longer trigger continuation when a mission is already done; done missions are not re-audited on later unrelated turns; `/goal` progress and footer wrap cleanly at 80 columns.
+
+Limits: the audit-incomplete retry path and audit transport-failure path were unit-tested/parsed but not forced against a live model; the live audit used the local `test-runner` subagent with read-only instructions (it has Bash for checks, but its prompt forbids mutation). Todo/task restoration across resume is covered by unit persistence tests, not a separate live resume run. This is local session/ledger memory rather than a vector or graph memory service; no embeddings or external memory daemon were added.
+
 ## Context loading and plugins
 
 - `--cwd target/e2e/context doctor --json`: loaded `.meccha/MECCHA.md`, 1 skill, 1 command, 7 agents (6 built-in + 1 custom).
@@ -270,3 +317,98 @@ Limits: the live permission capture was at 84 columns and the WebSearch/WebFetch
 - MCP HTTP was tested against a local mock implementing Streamable HTTP JSON and SSE responses, not against a third-party server. Legacy GET-stream-only SSE MCP servers are not supported.
 - Visual review covered truecolor Chromium-rendered captures of tmux ANSI frames at 112 columns. The 256-color fallback, other terminal widths, Windows Terminal, macOS Terminal, and resizing while a prompt is active were not screenshot-reviewed.
 - Windows and macOS were not tested.
+
+## SDK parity round (latest)
+
+This round added the highest-value Agent-SDK-style capabilities that Meccha did not already have: schema-constrained final output, token/USD budget caps, primary-to-fallback model switching, deferred MCP tool schemas with `ToolSearch`, HTTP hooks, plugin hook/MCP loading, task/batch lifecycle hooks, multi-step file checkpoint rewind, and session rename. Earlier rounds already covered built-in tools, subagents, MCP transports, permissions, resumable/forked sessions, settings, skills/commands/agents, compaction, and command hooks.
+
+### Checks run
+
+- `cargo test`: **56/56 passed** (`/tmp/meccha-test2.log`). New tests cover schema validation and combinators, HTTP hook POST/decision/systemMessage handling, plugin `hooks/hooks.json` + `.mcp.json` loading with plugin-root expansion, multi-checkpoint rewind, and `ToolSearch` schema loading.
+- `cargo build --release` succeeded; installed to `/home/wsl/.cargo/bin/meccha` with the safe replace flow.
+- **Structured output, live model:** `mech -p --output-format json --json-schema schema.json ... 'Reply with only the JSON object {"status":"ok","n":2}...'` returned `subtype=success`, `is_error=false`, `structured_output={"n":2,"status":"ok"}`, `num_turns=1` (exit 0).
+- **Schema retry bound, deterministic local mock:** mock Anthropic server always returned plain text `this is not json`. With `--json-schema schema.json`, Meccha made exactly **3** requests (initial + 2 retries), then returned `subtype=error_invalid_output`, `turns=3`, `structured_output=null`, exit 1. An earlier attempt against Arcane with an intentionally unsatisfiable schema hit a transient provider stream error before validation; the deterministic mock verifies the retry/error path.
+- **Token budget:** `--max-total-tokens 1` returned `subtype=error_max_budget`, `is_error=true`, exit 1, with the saved-state/continue message. `--max-budget-usd 0.5` without configured pricing refused with a clear error and exit 1 rather than inventing prices.
+- **Fallback model, local mock:** mock server returned HTTP 404 for model `primary` and a valid SSE reply for model `fallback`. `--model primary --fallback-model fallback` returned `subtype=success`, `result='fallback-ok'`, `modelUsage` keyed by `fallback` (exit 0). A live Arcane check with an arbitrary unknown model did not exercise fallback because that server accepts any model id.
+- **ToolSearch + deferred MCP, live model:** a stdio MCP server exposed 13 tools (`mcp list --json`: `status=connected`, `tools=13`). With `--mcp-config` pointing at it, `mech -p ...` answered `Use ToolSearch to load mcp__many__tool13, then call it...` with `subtype=success`, `turns=3`, `result='MCP_TOOL_13_RESULT'`. This verifies the >12-MCP-tool deferral, ToolSearch schema load, and subsequent MCP call end to end.
+- **Interactive REPL, tmux:** in a fresh directory, `/rename sdk-parity-round` printed `Renamed session to: sdk-parity-round`, and `/checkpoints` printed `No file checkpoints in this session.` Screenshot: `docs/screenshots/sdk-parity-commands.png`.
+- **Unit-tested only:** HTTP hook execution (local TCP listener with decision/systemMessage), plugin hook and MCP loading, GitHub-style schema keywords, multi-step rewind semantics, and ToolSearch against the built-in catalog.
+
+### Known gaps after this round
+
+- `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported hook types produce warnings. Extra SDK events such as `PermissionRequest`, `PermissionDenied`, `FileChanged`, `ConfigChange`, `PreModelSwitch`, and `PostModelSwitch` are not emitted.
+- Checkpoints persist backups on disk but the in-memory checkpoint list does not survive a process restart, and rewind covers files, not conversation history.
+- Plugin loading uses explicit `--plugin-dir` roots only; marketplaces, automatic namespace prefixes, and mid-session hot reload are not implemented.
+- `ToolSearch` deferral activates only when more than 12 MCP tools are connected; built-in schemas always load upfront.
+- Provider pricing is opt-in via `provider.pricing`; a configured-price `--max-budget-usd` live run was not exercised (only the missing-pricing refusal and token budget were).
+- Effort/reasoning-level settings and programmatic custom tool callbacks (in-process SDK functions) are not exposed.
+
+## Agent capability round (latest)
+
+This round focused on agent-side capability, not new human commands. The main agent now gets more from its subagents without a more complex CLI.
+
+### Added
+
+- **Subagent structured output:** `Agent` accepts `output_schema` (object or path). The child validates and retries its final answer through the existing schema engine, so callers receive machine-readable JSON.
+- **Subagent resume:** subagent conversations and metadata are saved under `<session>.files/subagents/<agent_id>/` (`messages.json`, `meta.json`). Agent results include `[agent_id: …]`; a later `Agent` call with `resume` continues that subagent with its saved context. A prompt may be omitted on resume.
+- **Skill preloading:** agent definitions support `skills:` frontmatter (and `--agents` JSON `skills`), and `Agent` accepts a per-call `skills` array/string. Full skill instructions and base directories go into the child prompt; unknown names produce a clear note.
+- **Per-agent persistent memory:** each agent type maps to `.meccha/agent-memory/<slug>.md`, loaded into its prompt. Writable agents are told they may update it; `memory: false` opts out.
+- **Shared long-horizon state:** subagents receive the parent session's persisted mission/task ledger through the normal harness prompt injection (no duplicate block).
+- **Turn control:** agent definitions support `max-turns` / `maxTurns`; `Agent` accepts `max_turns`, capped by the session turn budget.
+- **Parallel read-only tools:** batches made only of safe read tools (`Read`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `ToolSearch`, MCP resource reads, task reads, `BashOutput`) run concurrently. Batches with `Agent` keep their existing parallel behavior. MCP tools with unknown side effects are not auto-parallelized.
+- **New built-in `security-auditor`:** read-only security/vulnerability research agent (Read, Glob, Grep, Bash, WebFetch, WebSearch, ToolSearch) for authorized targets, with evidence/severity/remediation rules. Built-in agents are now 9.
+
+### Checks run
+
+- `cargo test`: **58/58 passed** (`/tmp/agent-test2.log`). New tests cover custom agent parsing of `max-turns`, `skills`, `memory`, presence/constraints of built-in `security-auditor`, parallel read-only classification, and agent slug sanitization.
+- `cargo build --release` succeeded and was installed to `/home/wsl/.cargo/bin/meccha`.
+- **Skill preload + per-agent memory + custom agent, live:** a custom `demo-agent` with `skills: demo`, `max-turns: 12`, and `.meccha/agent-memory/demo-agent.md` was delegated a task by the main agent. Result: `SKILL_PRELOAD_MARKER_42\nAGENT_MEMORY_MARKER_99` (exit 0, 2 turns).
+- **Resume, live:** the saved `agent_id` from that run was resumed with `Agent resume=<id>`. The subagent recalled both markers from prior context and appended `RESUMED_OK`; saved `messages.json` grew from 2 to 4 messages.
+- **Structured subagent output, live:** an `Agent` call with an `output_schema` returned `{"skill": "SKILL_PRELOAD_MARKER_42", "resumed": true}` plus the agent id footer.
+- **Shared ledger, live:** after `TaskCreate` created `SHARED_TASK_MARKER_888`, a subagent asked to report the shared task subject returned it from the injected ledger. The first run showed the ledger duplicated because both the custom subagent prompt and the normal harness prompt injected it; the duplicate injection was removed, rebuilt, and a follow-up run confirmed the block appears **once** and still reports `SHARED_TASK_MARKER_888`.
+- `git diff --check` clean; no forbidden product names added.
+
+### Not verified live / limits
+
+- `security-auditor` was verified as a loaded built-in definition and tool restrictions in unit tests, not with a full live vulnerability audit.
+- Per-agent memory **writes** by a subagent were not exercised live; only memory loading was.
+- Parallel read-only concurrency was verified by unit classification of the tool set, not by timing a live batch.
+- `max_turns` parsing/override path was unit-tested, not measured against a live subagent that intentionally hits the cap.
+- Subagents remain synchronous from the caller's view: no background subagent that survives the tool result, and no worktree isolation.
+- Subagent transcript is saved at the end of its turn; a crash before then can lose that turn's subagent transcript.
+
+## Rigorous agent verification and general-autonomy round
+
+This round closed every item that was previously marked "not verified live" and extended Meccha beyond coding-only work without adding human CLI commands.
+
+### Live verification of previously unverified agent limits
+
+- **security-auditor full audit (live):** an authorized local Python test service with six planted flaws was audited by the `security-auditor` subagent through the main agent. The main run used 6 turns and independently re-ran key proofs. It reported 8 verified findings with file/line, evidence, impact, and fixes: OS command injection (Critical, `/ping` ran `id`), SQL injection (High, `id=1 OR 1=1` dumped all users), path traversal (High, `/download?file=../secret.txt` read the flag and `/etc/passwd`), hardcoded admin token (Medium, `/admin` returned 200 with `dev-admin-123`), reflected XSS (Medium, raw `<script>` in `/search`), plaintext credentials returned by the API (Medium), verbose error disclosure (Low), and missing security headers / stack fingerprint (Info). Areas checked with no findings were also reported.
+- **Subagent memory write (live):** a writable custom `memory-writer` agent appended `MEMORY_WRITE_MARKER_314: live write verified.` to `.meccha/agent-memory/memory-writer.md`, then read it back. The file on disk contained exactly that line.
+- **Parallel read-only tools (live timing):** deterministic local mock LLM returned two `WebFetch` calls in one batch against a local HTTP server that sleeps 1.2 s per request. Timestamps: both requests started within 0.0005 s, they overlapped, both completed in 1.202 s total (sequential would be 2.4 s), and both `SLOW_PAGE` results reached the next model request. `llm_requests=2`.
+- **Subagent max turns (live, deterministic mock):** custom `cap-agent` with `max-turns: 2` was told to call Bash forever. Mock request log showed order `parent -> child -> child -> parent`; the child made exactly 2 model requests and stopped. The Agent result contained `Subagent 'cap-agent' ended with error_max_turns: Reached the maximum of 2 model turns...`. Its transcript was saved under `.files/subagents/<id>/messages.json`.
+- **Synchronous subagents and absent background/worktree controls (live + unit):** the same request log showed the parent's next request only after both child requests completed. A schema test asserts `Agent` exposes `resume`, `output_schema`, `skills`, `max_turns`, `subagent_type`, and `prompt`, and does not expose `background`, `run_in_background`, `worktree`, or `isolation`.
+- **Mission state / ledger duplicate fix (live):** after the earlier deduplication fix, a subagent reported the shared task ledger block appears exactly once and still returned `SHARED_TASK_MARKER_888`.
+
+### General autonomy, intent, research, collaboration, and memory
+
+The built-in agent prompt now states domain-agnostic behavior instead of coding-only behavior. It adds:
+
+- **Intent verification:** restate the user's goal and the smallest useful change first; translate vague or sloppy prompts into a concrete goal, constraints, and acceptance criteria; infer reversible details and prototype instead of asking; ask only for irreversible or genuinely unknowable decisions; record open-ended intent with `GoalUpdate` and verify the result against that intent.
+- **Autonomy and full computer use:** treat the machine as the agent's own workspace; use Bash to inspect, install, run, test, and automate; use desktop/media tools available on the machine (`xdotool`, `wmctrl`, screenshots, OCR, Playwright, Blender, ffmpeg, Python); check installed tools and install missing ones instead of assuming. Keep working without asking whether to continue; pause only for irreversible or shared destructive actions.
+- **Autonomous research:** use WebSearch and WebFetch proactively without being told; search docs, RFCs, papers, source repositories, issues, advisories, and writeups; read primary sources, cross-check claims, cite URLs, separate evidence from inference, and delegate broad reading to the `researcher` subagent. The researcher prompt now explicitly searches several angles and follows citations.
+- **Collaboration and swarms:** thread goal, scope, constraints, and required evidence through every subagent brief; run independent Agent calls in parallel; keep shared findings in the mission/task ledger and memory; challenge weak claims and verify work that affects the result; resume only when saved subagent state is worth keeping; keep concise notes on disk for multi-session work.
+- **Tiered durable memory:** always-loaded memory stays small (`MECCHA.md`, `AGENTS.md`, rules, lessons). Longer-lived knowledge goes in `.meccha/memory/<topic>.md`, with `.meccha/memory/INDEX.md` as a small topic/summary/tag map that loads automatically. Topic files are recalled on demand with Read/Grep. Short-term continuity stays in the conversation, compaction, and the persisted mission/task ledger; per-agent memory remains in `.meccha/agent-memory/`.
+
+### Bible-scale live gauntlets
+
+- **Open-ended research from a sloppy prompt (live):** prompt: "ok so i keep hearing quic is the future but our datacenter team says it is slow under load or whatever. figure out whether that is real, what actually causes it, and what the current evidence says. write a short decision brief with citations in brief.md. do not ask me stuff, just figure it out." No tools or research method were named.
+  - The agent created a mission with 5 verifiable criteria and next steps, downloaded and read two primary papers, ran 3 subagents in parallel, built a todo list, recovered after the provider dropped long subagent streams by resuming the saved session and mission, and wrote `/tmp/research-gate/brief.md` (21.5 KB, 16 citation URLs).
+  - The saved mission ended `status=done`, `5/5 criteria done`, with 10 recorded facts and artifacts.
+  - Independent checks: 16 URLs resolved (ACM DOI links returned 403 to curl due to bot blocking; the agent verified those DOI titles through Crossref during the run); spot-check `curl` returned 200 for arXiv 2309.10516, arXiv 2309.16395, RFC 9000, arXiv 2505.09222, and arXiv 2505.21769.
+  - Limits observed: very large parallel subagent streams can end in `provider stream error: error decoding response body` when the provider drops a connection after output has started. Meccha did not retry after deltas were emitted; resuming the saved mission continued cleanly. The final post-completion mission audit ran past the test timeout, so the final audit verdict was not observed, although mission state and the brief were complete before that.
+- **Unit tests:** `cargo test` reports **60/60 passed**, including new tests for memory-index loading, intent/research prompt rules, and Agent schema capability fields.
+- **Creative open-ended gauntlet (live, non-security):** in an empty project the vague prompt "i want a tiny terminal game for my kid about a lighthouse and storms that is actually fun and not half baked. make it work, test it, and leave notes so we can keep building it. do not ask me questions, just make good choices." produced a working single-file Python game (`lighthouse.py`, ~35 KB) and a ~25 KB test suite covering simulation, storm/wind logic, screen rendering, input parsing, deterministic runs, and PTY end-to-end play. Independent run: **40/40 tests passed**.
+  - The main run hit repeated provider stream drops after long outputs and one model output that printed an XML-style `<tool_call>` block as text. The saved session, todo list, and files let each resume continue; the model then called Write/Edit correctly and produced the game.
+  - A fresh session in the same directory read the project without the old transcript, ran the tests, audited the code, and applied four real fixes (gust direction, sail/HUD overlap, narrow-terminal HUD, and a review-triggering loop) with regression tests. That session timed out before writing docs, so a follow-up session wrote `README.md` and `NOTES.md` (controls, run/test instructions, architecture, known gaps) in 8 turns and verified the 40-test suite. The auto-review subagent hit a provider error in that last run, so the docs were verified directly instead.
+- **Memory recall (live):** a workspace with `.meccha/memory/INDEX.md` plus a `deploy-token.md` topic file was asked "what do we know about the staging token rotation and canary port?". The agent read only the relevant topic file and returned the stored rotation schedule, manual command, and canary port in 3 turns.
