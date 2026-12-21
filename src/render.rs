@@ -1540,7 +1540,6 @@ fn parse_inline(text: &str, base: Style) -> StyledChars {
 
 fn parse_inline_into(chars: &[char], base: Style, out: &mut StyledChars) {
     let mut i = 0usize;
-    let is_word = |c: char| c.is_alphanumeric();
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' && i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() {
@@ -1567,9 +1566,10 @@ fn parse_inline_into(chars: &[char], base: Style, out: &mut StyledChars) {
         ] {
             if chars[i..].starts_with(marker)
                 && chars.get(i + 2).map(|n| !n.is_whitespace()).unwrap_or(false)
+                && (marker[0] != '_' || underscore_opens(chars, i))
             {
                 if let Some(end) = find_closing(chars, i + 2, marker) {
-                    if end > i + 2 {
+                    if end > i + 2 && (marker[0] != '_' || underscore_closes(chars, end + 2)) {
                         let mut style = base;
                         if apply == 0 {
                             style.bold = true;
@@ -1586,14 +1586,14 @@ fn parse_inline_into(chars: &[char], base: Style, out: &mut StyledChars) {
         }
         if (c == '*' || c == '_')
             && chars.get(i + 1).map(|n| !n.is_whitespace() && *n != c).unwrap_or(false)
-            && (c == '*' || i == 0 || !is_word(chars[i - 1]))
+            && (c == '*' || underscore_opens(chars, i))
         {
             let mut j = i + 1;
             let mut found = None;
             while j < chars.len() {
                 if chars[j] == c
                     && !chars[j - 1].is_whitespace()
-                    && (c == '*' || chars.get(j + 1).map(|n| !is_word(*n)).unwrap_or(true))
+                    && (c == '*' || underscore_closes(chars, j + 1))
                     && chars.get(j + 1) != Some(&c)
                 {
                     found = Some(j);
@@ -1641,6 +1641,23 @@ fn parse_inline_into(chars: &[char], base: Style, out: &mut StyledChars) {
         }
         out.push((c, base));
         i += 1;
+    }
+}
+
+/// Underscore emphasis never starts inside a word or path (`a_b`,
+/// `pkg/__init__.py`): the opener must follow whitespace or an opening bracket.
+fn underscore_opens(chars: &[char], i: usize) -> bool {
+    i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], '(' | '[' | '{' | '"' | '\'')
+}
+
+/// Underscore emphasis closes only where a word ends: not before a letter,
+/// digit, or a `.`/`/` that continues a path.
+fn underscore_closes(chars: &[char], after: usize) -> bool {
+    match chars.get(after) {
+        None => true,
+        Some(c) if c.is_alphanumeric() || *c == '_' => false,
+        Some('.' | '/') => !chars.get(after + 1).map(|n| n.is_alphanumeric()).unwrap_or(false),
+        Some(_) => true,
     }
 }
 
@@ -3113,6 +3130,23 @@ pub fn format_turn_brief(result: &TurnResult) -> String {
         result.usage.output_tokens,
         result.subtype
     )
+}
+
+// ── viewer exports ──
+// Thin wrappers so the transcript viewer speaks the same grammar as scrollback.
+
+/// Friendly verb and full target of a tool call: `("Update", "src/a.rs")`.
+pub fn tool_verb_target(name: &str, input: &serde_json::Value, cwd: &Path) -> (String, String) {
+    tool_label(name, input, cwd, false)
+}
+
+/// A unified diff as numbered, banded rows (never collapsed), with the
+/// number of added and removed lines.
+pub fn diff_rows(diff: &str, width: usize, color: bool) -> (usize, usize, Vec<String>) {
+    let rows = parse_unified_diff(diff);
+    let adds = rows.iter().filter(|r| matches!(r, DiffRow::Added(..))).count();
+    let dels = rows.iter().filter(|r| matches!(r, DiffRow::Removed(..))).count();
+    (adds, dels, render_diff(&rows, width, rows.len(), color))
 }
 
 fn split_numbered_item(text: &str) -> Option<(&str, &str)> {

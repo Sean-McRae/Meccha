@@ -34,7 +34,8 @@ pub fn position_label(top: usize, height: usize, total: usize) -> String {
     let first = top + 1;
     let last = (top + height).min(total);
     let max = max_top(total, height).max(1);
-    let pct = (top * 100 + max / 2) / max;
+    // Floor, so 100% means the very bottom.
+    let pct = top * 100 / max;
     format!("{first}–{last} of {total} · {}%", pct.min(100))
 }
 
