@@ -742,9 +742,11 @@ impl ResultCtx<'_> {
         theme::paint_hex(theme::MUTED, &clip(text, self.width), self.color)
     }
 
-    fn path(&self) -> String {
+    /// The call's file path, relative to the working directory and fitted to
+    /// `max` columns (keeping the file name).
+    fn path_within(&self, max: usize) -> String {
         let key = if self.name == "NotebookEdit" { "notebook_path" } else { "file_path" };
-        theme::fit_path(&theme::display_path(input_str(self.input, key), self.cwd), self.width / 2)
+        theme::fit_path(&theme::display_path(input_str(self.input, key), self.cwd), max.max(12))
     }
 }
 
@@ -769,9 +771,10 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
 }
 
 fn error_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
+    let cwd_prefix = format!("{}/", ctx.cwd.display());
     let lines: Vec<String> = out
         .lines()
-        .map(sanitize)
+        .map(|l| sanitize(&l.replace(&cwd_prefix, "")))
         .filter(|l| !l.trim().is_empty())
         .collect();
     if lines.is_empty() {
@@ -852,7 +855,7 @@ fn write_rows(ctx: &ResultCtx) -> Vec<String> {
         "Wrote {} {} to {}",
         bold_num(count, ctx.color),
         if count == 1 { "line" } else { "lines" },
-        theme::paint_bold(theme::TEXT, &ctx.path(), ctx.color)
+        theme::paint_bold(theme::TEXT, &ctx.path_within(ctx.width.saturating_sub(22)), ctx.color)
     )];
     let max = if ctx.verbose { 40 } else { 4 };
     rows.extend(code_preview(ctx, content, 1, max));
@@ -1105,12 +1108,13 @@ fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     if dels > 0 {
         counts.push(format!("{} {}", bold_num(dels, color), if dels == 1 { "removal" } else { "removals" }));
     }
-    let path = theme::paint_bold(theme::TEXT, &ctx.path(), color);
-    let summary = if counts.is_empty() {
-        format!("Updated {path} (no changes)")
+    let tail = if counts.is_empty() {
+        " (no changes)".to_string()
     } else {
-        format!("Updated {path} with {}", counts.join(" and "))
+        format!(" with {}", counts.join(" and "))
     };
+    let path = ctx.path_within(ctx.width.saturating_sub(8 + theme::visible_width(&tail)));
+    let summary = format!("Updated {}{tail}", theme::paint_bold(theme::TEXT, &path, color));
     let mut result = vec![summary];
     let max = if ctx.verbose { 200 } else { 16 };
     result.extend(render_diff(&rows, ctx.width, max, color));
@@ -2413,7 +2417,10 @@ impl InteractiveUi {
             verbose: self.opts.verbose,
             color: self.color,
         };
-        let rows = tool_result_rows(&ctx, output, is_error);
+        let rows: Vec<String> = tool_result_rows(&ctx, output, is_error)
+            .into_iter()
+            .map(|row| clip(&row, width))
+            .collect();
         let bullet = if is_error { theme::ERROR } else { theme::SUCCESS };
         let header = self.header_for(&tool, bullet);
         if tool.header_printed && self.last_header.as_deref() == Some(id) && !self.prompt_active {
@@ -2570,6 +2577,10 @@ impl InteractiveUi {
         if let Some(rest) = message.strip_prefix("Steering applied") {
             self.end_thinking();
             self.end_text();
+            if rest.contains("stopping") {
+                // The stopped tools never report a result; record them now.
+                self.flush_unfinished();
+            }
             let detail = rest.trim_start_matches(" · ").trim();
             let text = if detail.is_empty() {
                 "Steering applied".to_string()
