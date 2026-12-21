@@ -8,7 +8,7 @@ use crate::hooks::tool_payload;
 use crate::permissions::{permission_target, Decision, PermissionEngine};
 use crate::provider::{Block, ChatRequest, Delta, Message, ProviderClient, ToolDef, Usage};
 use crate::runtime::Runtime;
-use crate::sessions::{transcript_for_summary, SessionMeta, SessionStore};
+use crate::sessions::{SessionMeta, SessionStore};
 use crate::tools::{
     builtin_tool_defs, execute_tool, AppState, SubagentEntry, SubagentRecord, ToolContext,
     ToolOutcome,
@@ -613,11 +613,18 @@ impl Agent {
         }
     }
 
+    /// Estimated size of the next request: system prompt, history, and the
+    /// tool schemas (several thousand tokens on their own).
+    fn estimate_request_tokens(&self) -> usize {
+        let tools = serde_json::to_string(&self.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
+        estimate_tokens(&self.effective_system_prompt(), &self.messages) + tools
+    }
+
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
-        let estimated = estimate_tokens(&self.effective_system_prompt(), &self.messages);
+        let estimated = self.estimate_request_tokens();
         let context_window = self.runtime.context_window.max(8_000);
         let threshold = context_window * 4 / 5;
-        if estimated > threshold && self.messages.len() > 4 {
+        if estimated > threshold && self.messages.len() > 2 {
             self.emit_tx(
                 tx,
                 AgentEvent::Notice(format!(
@@ -625,6 +632,20 @@ impl Agent {
                 )),
             );
             self.compact_internal("auto", tx, true).await?;
+            // Last resort (a huge system prompt or tail): cut long tool
+            // outputs so the next request still fits.
+            if self.estimate_request_tokens() > threshold {
+                let cut = crate::compaction::trim_tool_results(&mut self.messages, 2_000);
+                if cut > 0 {
+                    if let Some(session) = &mut self.session {
+                        let _ = session.save_snapshot(&self.messages);
+                    }
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::Notice(format!("Context still large after compaction · trimmed {cut} long tool outputs")),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -633,12 +654,18 @@ impl Agent {
         self.compact_internal("manual", tx, false).await
     }
 
+    /// Replace older history with a summary and keep the most recent
+    /// messages verbatim. The user's requests and the files edited are
+    /// carried forward exactly (see `compaction`); the model writes the rest.
+    /// `auto` compaction never fails the run: when the summary request fails
+    /// or comes back empty, a summary-free fallback is used instead.
     async fn compact_internal(
         &mut self,
         trigger: &str,
         tx: &Option<UnboundedSender<AgentEvent>>,
-        throw_on_error: bool,
+        auto: bool,
     ) -> Result<String> {
+        use crate::compaction as cmp;
         if self.messages.len() <= 2 {
             return Ok("Conversation is too short to compact.".to_string());
         }
@@ -661,13 +688,20 @@ impl Agent {
             return Err(anyhow!("PreCompact hook blocked compaction: {}", pre.denial_reason()));
         }
 
-        let mut transcript = transcript_for_summary(&self.messages);
-        let max_chars = (self.runtime.context_window.max(16_000) * 3).min(600_000);
-        if transcript.chars().count() > max_chars {
-            transcript = crate::tools::truncate_text(&transcript, max_chars);
+        // Keep up to a fifth of the window verbatim, starting at an assistant
+        // message so tool calls stay paired with their results.
+        let context_window = self.runtime.context_window.max(8_000);
+        let mut split = cmp::tail_start(&self.messages, context_window / 5);
+        if split <= 1 {
+            split = self.messages.len();
         }
+        let prefix: Vec<Message> = self.messages[..split].to_vec();
+        let tail: Vec<Message> = self.messages[split..].to_vec();
+
+        let max_chars = (context_window * 3).min(600_000);
+        let transcript = cmp::transcript(&prefix, max_chars);
         let state_block = self.harness_state().prompt_block();
-        let mut compact_system = "You compress long coding-agent conversations into high-signal handoff summaries for continuing long-horizon work. Preserve: the user's goals and constraints, decisions made, verified facts and evidence, files created/edited with exact paths, commands and test results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. Output concise Markdown with sections: Goal, Current state, Verified facts/evidence, Files/artifacts, Verification, Open issues/blockers, Next steps. A persisted mission/task ledger is the source of truth and survives compaction; preserve enough detail to continue its open work, and never mark work complete just because history was summarized.".to_string();
+        let mut compact_system = cmp::SUMMARIZER_SYSTEM.to_string();
         if !state_block.trim().is_empty() {
             compact_system.push_str("\n\nPersisted state to carry forward:\n");
             compact_system.push_str(state_block.trim());
@@ -676,49 +710,63 @@ impl Agent {
             model: self.model.clone(),
             system: compact_system,
             messages: vec![Message::user_text(format!(
-                "Summarize this conversation for continuity so another turn can continue without the full transcript:\n\n{transcript}"
+                "Summarize this conversation for continuity so the work can continue without the full transcript:\n\n{transcript}"
             ))],
             tools: vec![],
             max_tokens: self.runtime.max_tokens.min(4096),
             temperature: None,
         };
-        let started = Instant::now();
-        let response = match self.runtime.provider.complete(&request).await {
-            Ok(r) => r,
-            Err(err) => {
-                let message = format!("Compaction failed: {err:#}");
-                if throw_on_error {
-                    self.emit_tx(tx, AgentEvent::Notice(message));
-                    return Ok(String::new());
+        let summary = match self.runtime.provider.complete(&request).await {
+            Ok(response) => {
+                self.state.add_usage(&response.usage);
+                let text = response.text().trim().to_string();
+                if text.is_empty() {
+                    Err("the summary came back empty".to_string())
+                } else {
+                    Ok(text)
                 }
-                return Err(anyhow!(message));
             }
+            Err(err) => Err(format!("{:#}", err)),
         };
-        let _ = started;
-        self.state.add_usage(&response.usage);
-        let summary = response.text().trim().to_string();
-        if summary.is_empty() {
-            let message = "Compaction returned an empty summary; history was left unchanged.".to_string();
-            if throw_on_error {
-                self.emit_tx(tx, AgentEvent::Notice(message));
-                return Ok(String::new());
+        let (summary, fell_back) = match summary {
+            Ok(text) => (text, false),
+            Err(reason) if auto => {
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(format!(
+                        "Compaction summary failed ({}) · dropped older messages and kept the recent ones",
+                        crate::tools::truncate_text(&reason, 200)
+                    )),
+                );
+                (cmp::fallback_summary(&prefix, &reason), true)
             }
-            return Err(anyhow!(message));
-        }
+            Err(reason) => return Err(anyhow!("Compaction failed: {reason}")),
+        };
 
-        let mut new_messages = vec![
-            Message::user_text(format!(
-                "<conversation_summary>\nThis summary replaces earlier messages. Treat it as accurate context.\n\n{summary}\n</conversation_summary>"
-            )),
-            Message::assistant_text("Understood. I will continue from this summary."),
-        ];
-        // Preserve a trailing plain user request (never a bare tool_result, which
-        // would be invalid without its matching assistant tool_use).
-        if let Some(last) = self.messages.last() {
-            if last.role == "user" && !last.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-                new_messages.push(last.clone());
+        let number = cmp::next_compaction_number(&prefix);
+        let requests = cmp::user_requests(&prefix);
+        let mut files: Vec<String> = self
+            .state
+            .edited_files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
+            .collect();
+        files.sort();
+        let summary_message = cmp::summary_message(number, &requests, &files, &summary);
+        let mut new_messages = vec![summary_message];
+        if tail.is_empty() {
+            let between_turns = prefix.last().map(|m| m.role == "assistant").unwrap_or(false);
+            if between_turns {
+                // The next prompt follows as a user message.
+                new_messages.push(Message::assistant_text("Understood. I will continue from this summary."));
+            } else if let Some(Block::Text { text }) = new_messages[0].content.first_mut() {
+                // Mid-turn: the request must end on a user message.
+                text.push_str("\n\nContinue the work from here.");
             }
         }
+        new_messages.extend(tail);
         self.messages = new_messages;
         if let Some(session) = &mut self.session {
             let _ = session.set_summary(&summary);
@@ -738,7 +786,12 @@ impl Agent {
         for message in &post.system_messages {
             self.emit_tx(tx, AgentEvent::Notice(message.clone()));
         }
-        Ok(format!("Compacted conversation into a {}-character summary.", summary.len()))
+        Ok(format!(
+            "Compacted conversation (compaction {number}){}: {} earlier messages summarized, {} recent kept verbatim.",
+            if fell_back { " without a model summary" } else { "" },
+            prefix.len(),
+            self.messages.len() - 1
+        ))
     }
 
     async fn prepare_tool_call(
@@ -1038,6 +1091,18 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             outcome
                 .output
                 .push_str(&format!("\n\nHook context: {context}"));
+        }
+        // One giant output must not blow the window: keep a preview inline
+        // and the full text in a file the model can page through.
+        let limit = crate::compaction::inline_output_limit(self.runtime.context_window);
+        if outcome.output.len() > limit {
+            match crate::compaction::spill_tool_output(&self.session_dir, &prepared.name, &outcome.output, limit) {
+                Some((preview, _)) => outcome.output = preview,
+                None if outcome.output.chars().count() > limit => {
+                    outcome.output = crate::tools::truncate_text(&outcome.output, limit)
+                }
+                None => {}
+            }
         }
         self.emit_tx(
             tx,
@@ -2583,6 +2648,102 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_server::{MockServer, Reply};
+
+    /// A main agent talking to a mock model server.
+    fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
+        let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
+        Agent::build(
+            runtime.clone(),
+            runtime.permissions.clone(),
+            Arc::new(AppState::default()),
+            None,
+            "mock-session".to_string(),
+            dir.join(".meccha-test/session"),
+            Vec::new(),
+            Arc::new(crate::ui::DenyPrompter),
+            false,
+            0,
+            usize::MAX,
+            "You are a test agent.".to_string(),
+            "test".to_string(),
+            None,
+            Vec::new(),
+        )
+    }
+
+    fn big_output_call(step: usize) -> Reply {
+        Reply::Tool {
+            name: "Bash".into(),
+            input: json!({"command": format!("echo step {step}; head -c 5000 /dev/zero | tr '\\0' a")}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_run_in_a_tiny_window_compacts_many_times_and_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script: Vec<Reply> = (0..40).map(big_output_call).collect();
+        script.push(Reply::Text("all 40 steps done".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        let result = agent.run_turn("Run the 40-step migration. Keep going until done.", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert_eq!(result.result.trim(), "all 40 steps done");
+        let compactions = server.summaries.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(compactions >= 5, "only {compactions} compactions");
+        // History stays bounded and starts with a summary that still holds
+        // the original request verbatim.
+        assert!(agent.messages.len() < 20, "{}", agent.messages.len());
+        let summary = agent.messages[0].text();
+        assert!(summary.contains(&format!("(compaction {compactions})")), "{summary}");
+        assert!(summary.contains("- Run the 40-step migration. Keep going until done."), "{summary}");
+        // Every request the model saw fit the window.
+        for body in server.bodies.lock().unwrap().iter() {
+            let tokens = body.to_string().len() / 4;
+            assert!(tokens < 8_000, "request of ~{tokens} tokens");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_summary_falls_back_instead_of_killing_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script: Vec<Reply> = (0..15).map(big_output_call).collect();
+        script.push(Reply::Text("finished anyway".into()));
+        let server = MockServer::start(script).await;
+        *server.summary.lock().unwrap() = Reply::Status { code: 400, headers: vec![], body: "{}".into() };
+        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        let result = agent.run_turn("Do the 15 steps.", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        let summary = agent.messages[0].text();
+        assert!(summary.contains("automatic summary was unavailable"), "{summary}");
+        assert!(summary.contains("- Do the 15 steps."));
+    }
+
+    #[tokio::test]
+    async fn giant_tool_outputs_are_spilled_to_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "seq 1 200000"}) },
+            Reply::Text("ok".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        let result = agent.run_turn("count", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let tool_result = agent
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(tool_result.chars().count() < 5_000, "{}", tool_result.len());
+        assert!(tool_result.contains("tool-output/bash-"), "{tool_result}");
+    }
+
 
     #[test]
     fn malformed_tool_input_is_rejected_before_asking() {

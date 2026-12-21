@@ -28,6 +28,16 @@ pub struct MockServer {
     pub hits: Arc<AtomicUsize>,
     /// Request bodies received (JSON), in order.
     pub bodies: Arc<Mutex<Vec<Value>>>,
+    /// Compaction (summary) requests are answered with this instead of the
+    /// script, so scripts only describe the agent's own turns.
+    pub summary: Arc<Mutex<Reply>>,
+    /// Summary requests received.
+    pub summaries: Arc<AtomicUsize>,
+}
+
+fn is_summary_request(body: &Value) -> bool {
+    body.get("tools").is_none()
+        && body.get("system").and_then(|v| v.as_str()).map(|s| s.contains("handoff notes")).unwrap_or(false)
 }
 
 fn sse(event: &Value) -> String {
@@ -99,16 +109,22 @@ impl MockServer {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hits = Arc::new(AtomicUsize::new(0));
         let bodies = Arc::new(Mutex::new(Vec::new()));
-        let (h, b) = (hits.clone(), bodies.clone());
+        let summary = Arc::new(Mutex::new(Reply::Text("## Goal\nMock summary of earlier work.".to_string())));
+        let summaries = Arc::new(AtomicUsize::new(0));
+        let (h, b, sm, sc) = (hits.clone(), bodies.clone(), summary.clone(), summaries.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { break };
-                let (h, b, queue) = (h.clone(), b.clone(), queue.clone());
+                let (h, b, queue, sm, sc) = (h.clone(), b.clone(), queue.clone(), sm.clone(), sc.clone());
                 tokio::spawn(async move {
                     let Some(body) = read_request(&mut stream).await else { return };
                     let n = h.fetch_add(1, Ordering::SeqCst) + 1;
+                    let summarize = is_summary_request(&body);
                     b.lock().unwrap().push(body);
-                    let reply = {
+                    let reply = if summarize {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                        Some(sm.lock().unwrap().clone())
+                    } else {
                         let mut q = queue.lock().unwrap();
                         if q.len() > 1 { q.pop_front() } else { q.front().cloned() }
                     };
@@ -132,6 +148,6 @@ impl MockServer {
                 });
             }
         });
-        Self { url, hits, bodies }
+        Self { url, hits, bodies, summary, summaries }
     }
 }

@@ -1291,7 +1291,7 @@ pub fn resolve(ctx: &ToolContext, raw: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{AppConfigFile, PermissionMode, ProviderConfig, ProviderOverrides};
     use crate::context::{LoadOptions, LoadedContext, SettingSources};
@@ -1302,14 +1302,41 @@ mod tests {
     use std::collections::BTreeMap;
 
     pub(crate) fn test_context(cwd: &std::path::Path) -> ToolContext {
+        let runtime = test_runtime(cwd, "http://127.0.0.1:9", 100_000, 5);
+        let permissions = runtime.permissions.clone();
+        ToolContext {
+            cwd: cwd.to_path_buf(),
+            config_dir: cwd.join(".meccha-test"),
+            session_dir: cwd.join(".meccha-test/session"),
+            session_id: "test-session".to_string(),
+            runtime,
+            permissions,
+            state: Arc::new(AppState::default()),
+            depth: 0,
+            prompter: Arc::new(DenyPrompter),
+            interactive: false,
+            event_tx: None,
+        }
+    }
+
+    /// A runtime against `base_url` (e.g. a `mock_server`), with fast retries.
+    pub(crate) fn test_runtime(
+        cwd: &std::path::Path,
+        base_url: &str,
+        context_window: usize,
+        max_turns: usize,
+    ) -> Arc<Runtime> {
         let provider_config = ProviderConfig {
             protocol: crate::config::Protocol::Anthropic,
-            base_url: "http://127.0.0.1:9".to_string(),
+            base_url: base_url.to_string(),
             model: "test".to_string(),
+            auth: Some("none".to_string()),
             ..Default::default()
         };
         let _ = ProviderOverrides::default();
-        let provider = ProviderClient::new(provider_config.clone()).unwrap();
+        let mut provider = ProviderClient::new(provider_config.clone()).unwrap();
+        provider.retry.base_delay = std::time::Duration::from_millis(5);
+        provider.retry.max_delay = std::time::Duration::from_millis(20);
         let loaded = LoadedContext {
             settings: Default::default(),
             memory: String::new(),
@@ -1330,7 +1357,7 @@ mod tests {
             &[],
             &[],
         ));
-        let runtime = Arc::new(Runtime {
+        Arc::new(Runtime {
             provider,
             provider_source: "test".to_string(),
             server_version: None,
@@ -1338,7 +1365,7 @@ mod tests {
             small_model: None,
             fallback_model: None,
             max_tokens: 1024,
-            context_window: 100_000,
+            context_window,
             cwd: cwd.to_path_buf(),
             config_dir: cwd.join(".meccha-test"),
             loaded,
@@ -1350,27 +1377,14 @@ mod tests {
             auto_verify: false,
             verbose: false,
             interactive: false,
-            max_turns: 5,
+            max_turns,
             max_total_tokens: None,
             max_budget_usd: None,
             app_config: AppConfigFile::default(),
             session_start_context: None,
             add_dirs: vec![],
             initial_permission_mode: PermissionMode::BypassPermissions,
-        });
-        ToolContext {
-            cwd: cwd.to_path_buf(),
-            config_dir: cwd.join(".meccha-test"),
-            session_dir: cwd.join(".meccha-test/session"),
-            session_id: "test-session".to_string(),
-            runtime,
-            permissions,
-            state: Arc::new(AppState::default()),
-            depth: 0,
-            prompter: Arc::new(DenyPrompter),
-            interactive: false,
-            event_tx: None,
-        }
+        })
     }
 
     #[test]
