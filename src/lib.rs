@@ -12,6 +12,7 @@ pub mod interactive;
 pub mod mcp;
 #[cfg(test)]
 pub mod mock_server;
+pub mod textcalls;
 pub mod panel;
 pub mod permissions;
 pub mod provider;

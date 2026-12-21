@@ -1883,7 +1883,9 @@ mod tests {
     #[tokio::test]
     async fn a_dead_port_retries_then_recovers_when_a_server_comes_back() {
         // Reserve a port, close it so connections are refused, then start
-        // a server on it after a few failed attempts.
+        // a server on it after a few failed attempts. No other test may bind
+        // a port meanwhile: the OS could hand it this one.
+        let _ports = crate::mock_server::PORT_LOCK.write().await;
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);

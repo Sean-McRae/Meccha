@@ -538,6 +538,57 @@ impl Agent {
         self.persist_message(&message);
     }
 
+    /// Turn tool calls a model wrote as text (`<function=Edit>…`) into real
+    /// calls. When the markup can't be parsed, the hidden text is shown after
+    /// all, so nothing silently disappears.
+    fn recover_text_tool_calls(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        response: &mut crate::provider::LlmResponse,
+        tools: &[crate::provider::ToolDef],
+    ) {
+        if response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+            return;
+        }
+        let mut recovered = Vec::new();
+        let mut content = Vec::with_capacity(response.content.len());
+        for block in std::mem::take(&mut response.content) {
+            match block {
+                Block::Text { text } => match crate::textcalls::extract(&text, tools) {
+                    Some((prose, calls)) => {
+                        if !prose.trim().is_empty() {
+                            content.push(Block::Text { text: prose });
+                        }
+                        recovered.extend(calls);
+                    }
+                    None => {
+                        // Hidden while streaming but not a call after all.
+                        if let Some(at) = ["<tool_call>", "<function=", "[TOOL_CALLS]"]
+                            .iter()
+                            .filter_map(|m| text.find(m))
+                            .min()
+                        {
+                            self.emit_tx(tx, AgentEvent::TextDelta(text[at..].to_string()));
+                        }
+                        content.push(Block::Text { text });
+                    }
+                },
+                other => content.push(other),
+            }
+        }
+        for call in recovered {
+            content.push(Block::ToolUse {
+                id: format!("toolu_text_{}", uuid::Uuid::new_v4().simple()),
+                name: call.name,
+                input: call.input,
+            });
+        }
+        if content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+            response.stop_reason = "tool_use".to_string();
+        }
+        response.content = content;
+    }
+
     fn persist_message(&mut self, message: &Message) {
         if let Some(session) = &mut self.session {
             let _ = session.append_message(message);
@@ -1723,12 +1774,25 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 temperature: None,
             };
             let tx_for_delta = tx.clone();
+            // Tool-call markup a local model writes as text never reaches the
+            // screen; it is turned into real calls below.
+            let markup_filter = Arc::new(std::sync::Mutex::new(crate::textcalls::StreamFilter::default()));
+            let filter_for_delta = markup_filter.clone();
             let on_delta = move |delta: Delta| match delta {
-                Delta::Text(text) => event_tx(&tx_for_delta, AgentEvent::TextDelta(text)),
+                Delta::Text(text) => {
+                    let shown = filter_for_delta.lock().unwrap().push(&text);
+                    if !shown.is_empty() {
+                        event_tx(&tx_for_delta, AgentEvent::TextDelta(shown));
+                    }
+                }
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
             let tx_for_retry = tx.clone();
+            let filter_for_retry = markup_filter.clone();
             let on_retry = move |retry: crate::provider::RetryStatus| {
+                if retry.discarded_partial {
+                    filter_for_retry.lock().unwrap().reset();
+                }
                 event_tx(
                     &tx_for_retry,
                     AgentEvent::Retrying {
@@ -1748,6 +1812,14 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             // its next step, like Claude Code.
             let response = self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry).await;
             api_ms += api_started.elapsed().as_millis() as u64;
+            let held = markup_filter.lock().unwrap().finish();
+            if !held.is_empty() {
+                self.emit_tx(tx, AgentEvent::TextDelta(held));
+            }
+            let response = response.map(|mut r| {
+                self.recover_text_tool_calls(tx, &mut r, &request.tools);
+                r
+            });
             let response = match response {
                 Ok(r) => r,
                 Err(err) => {
@@ -3293,6 +3365,36 @@ mod tests {
         assert_eq!(texts.matches("<repeat_warning>").count(), 2, "{texts}");
         // The history is valid for the next prompt: every call has a result.
         assert_eq!(agent.messages.last().unwrap().role, "user");
+    }
+
+    #[tokio::test]
+    async fn tool_calls_written_as_text_are_run_not_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, "x = 1\n").unwrap();
+        let markup = format!(
+            "Fixing it.\n<tool_call>\n<function=Edit>\n<parameter=file_path>\n{}\n</parameter>\n<parameter=old_string>\nx = 1\n</parameter>\n<parameter=new_string>\nwith p:\n    x = 2\n</parameter>\n</function>\n</tool_call>",
+            file.display()
+        );
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Read".into(), input: json!({"file_path": file.display().to_string()}) },
+            Reply::Text(markup),
+            Reply::Text("done".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = agent.run_turn("fix it", &Some(tx)).await;
+        assert_eq!(result.result, "done", "{}", result.result);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "with p:\n    x = 2\n");
+        let mut shown = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::TextDelta(t) = event {
+                shown.push_str(&t);
+            }
+        }
+        assert!(shown.contains("Fixing it."), "{shown}");
+        assert!(!shown.contains("<function="), "{shown}");
     }
 
     #[tokio::test]
