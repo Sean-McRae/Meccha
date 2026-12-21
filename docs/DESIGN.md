@@ -180,6 +180,15 @@ are clipped to the terminal width and the region to its height.
 
 A small rounded `BRAND` box sized to its content: `✻ Welcome to Meccha  vX`,
 then `model · provider host` and `cwd · branch` (muted, middle-ellipsized).
+The robot fox (`src/mascot.rs`, 20×16 hand-pixelled half-block art with its
+own fixed colors) sits on the left of the box with the text vertically
+centered beside it. While the composer is empty it idles: irregular blinks,
+an occasional glance or ear flick, and a slow eye/gem glow, repainted in
+place (one `write()` per changed frame, cursor saved and restored). It holds
+still while typing, searching, or pasting, and stops for good (resting frame)
+once anything is submitted, on a resize, or when it could have scrolled off
+screen. No fox without color or below 60 columns; a still fox when not a TTY
+or with `MECCHA_NO_ANIMATION=1`; 256-color terminals get the nearest colors.
 When the provider cannot work (built-in defaults with no key, or a hosted
 API without a key) the box ends with `⚠ No provider configured` and the next
 step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for

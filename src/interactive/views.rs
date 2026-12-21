@@ -176,23 +176,170 @@ fn needs_init(cwd: &Path) -> bool {
     !["MECCHA.md", "AGENTS.md", "CLAUDE.md"].iter().any(|name| cwd.join(name).is_file())
 }
 
-pub(crate) fn print_banner(agent: &Agent, color: bool) {
+/// Columns between the fox and the welcome text.
+const FOX_GAP: usize = 3;
+/// Narrowest text column worth showing next to the fox (the title is 27).
+const FOX_MIN_TEXT: usize = 30;
+
+/// Lay the fox's rows to the left of the welcome text: text vertically
+/// centered on the fox (or the fox on top when the text is taller).
+/// Returns the merged lines and the fox's first content row.
+pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)]) -> (Vec<(String, String)>, usize) {
+    let height = fox.len().max(text.len());
+    let text_top = (height - text.len()) / 2;
+    let fox_top = (height - fox.len()) / 2;
+    let blank = " ".repeat(crate::mascot::WIDTH);
+    let gap = " ".repeat(FOX_GAP);
+    let lines = (0..height)
+        .map(|row| {
+            let art = row.checked_sub(fox_top).and_then(|i| fox.get(i));
+            let (plain, styled) = row
+                .checked_sub(text_top)
+                .and_then(|i| text.get(i))
+                .cloned()
+                .unwrap_or_default();
+            (
+                format!("{blank}{gap}{plain}"),
+                format!("{}{gap}{styled}", art.map(String::as_str).unwrap_or(&blank)),
+            )
+        })
+        .collect();
+    (lines, fox_top)
+}
+
+/// Rows from the fox's top row down to the cursor after the welcome box:
+/// the fox starts on content row `fox_top`, and the cursor ends on the row
+/// after the bottom border.
+pub(crate) fn fox_rows_up(content_rows: usize, fox_top: usize) -> usize {
+    content_rows + 1 - fox_top
+}
+
+/// The fox in the welcome box. It starts moving once the composer is up and
+/// stops for good as soon as anything else is printed.
+#[derive(Default)]
+pub(crate) struct WelcomeFox {
+    spot: Option<FoxSpot>,
+    animator: Option<crate::mascot::Animator>,
+    /// Rows from the fox's top row down to the prompt row.
+    rows_up: usize,
+}
+
+struct FoxSpot {
+    /// Rows from the fox's top row down to the cursor.
+    rows_up: usize,
+    col: usize,
+    shown: Vec<String>,
+    painter: crate::mascot::Painter,
+}
+
+impl WelcomeFox {
+    /// `text` was printed after the welcome (it moves the fox up).
+    pub(crate) fn printed(&mut self, text: &str) {
+        if let Some(spot) = &mut self.spot {
+            spot.rows_up += crate::mascot::printed_rows(text, real_cols());
+        }
+    }
+
+    /// The composer is about to be drawn two rows below the cursor (the
+    /// spacer and top-rule rows): start or resume the animation.
+    pub(crate) fn before_prompt(&mut self, shared: &Arc<Shared>) {
+        if let Some(spot) = self.spot.take() {
+            self.rows_up = spot.rows_up + 2;
+            let place = crate::mascot::Placement { rows_up: self.rows_up, col: spot.col };
+            self.animator = crate::mascot::Animator::start(place, spot.painter, spot.shown, fox_gate(shared.clone()));
+        }
+        if let Some(animator) = &self.animator {
+            animator.resume();
+        }
+    }
+
+    /// The composer returned: hold still until the next prompt.
+    pub(crate) fn after_prompt(&self) {
+        if let Some(animator) = &self.animator {
+            animator.pause();
+        }
+    }
+
+    /// Stop for good, resting the fox first. `extra` is how many rows the
+    /// cursor sits below the prompt row.
+    pub(crate) fn settle(&mut self, extra: usize) {
+        self.rest(self.rows_up + extra);
+    }
+
+    /// Stop for good before printing between prompts (the cursor is back on
+    /// the spacer row, two rows above where the prompt was).
+    pub(crate) fn before_output(&mut self) {
+        self.rest(self.rows_up.saturating_sub(2));
+    }
+
+    fn rest(&mut self, rows_up: usize) {
+        self.spot = None;
+        if let Some(animator) = self.animator.take() {
+            animator.settle(rows_up);
+        }
+    }
+}
+
+/// What the animator needs to know about the composer.
+fn fox_gate(shared: Arc<Shared>) -> Box<dyn Fn() -> crate::mascot::Gate + Send + Sync> {
+    Box::new(move || {
+        let state = shared.state.lock().unwrap();
+        let line = &state.last_line;
+        let one_row = !line.contains('\n') && layout_end_row(&format!("{RAW_PROMPT}{line}"), real_cols()) == 0;
+        crate::mascot::Gate {
+            idle: line.is_empty() && !state.searching && state.paste.is_none(),
+            on_prompt_row: one_row && !state.searching && state.paste.is_none(),
+            extent: state.drawn_below,
+            key: format!(
+                "{line}\u{0}{}{}{}",
+                state.searching,
+                state.paste.is_some(),
+                state.show_shortcuts
+            ),
+        }
+    })
+}
+
+pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     let max_width = theme::content_width().saturating_sub(2).max(20);
-    let cwd = cwd_line(agent, max_width.saturating_sub(8));
+    let motion = crate::mascot::current_motion(color);
+    let text_width = max_width.saturating_sub(4 + crate::mascot::WIDTH + FOX_GAP);
+    let with_fox = motion != crate::mascot::Motion::Hidden && text_width >= FOX_MIN_TEXT;
+    let inner = if with_fox { text_width } else { max_width.saturating_sub(4) };
+    let cwd = cwd_line(agent, inner.saturating_sub(4));
     let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
     let problem_text = problem.as_ref().map(|p| (p.summary(), p.next_step()));
-    let lines = banner_lines(
+    let mut lines = banner_lines(
         &model_label(agent),
         &provider_host(agent),
         &cwd,
         problem_text.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
-        max_width.saturating_sub(4),
+        inner,
         color,
     );
+    let mut fox = WelcomeFox::default();
+    if with_fox {
+        let painter = crate::mascot::current_painter();
+        let rows = painter.rows(crate::mascot::Pose::default());
+        for (plain, styled) in lines.iter_mut() {
+            *styled = theme::truncate_visible(styled, text_width);
+            if theme::str_width(plain) > text_width {
+                *plain = theme::truncate_visible(plain, text_width);
+            }
+        }
+        let (merged, fox_top) = fox_beside(&rows, &lines);
+        let rows_up = fox_rows_up(merged.len(), fox_top);
+        lines = merged;
+        if motion == crate::mascot::Motion::Animated {
+            fox.spot = Some(FoxSpot { rows_up, col: 2, shown: rows, painter });
+        }
+    }
     write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
     if !agent.messages.is_empty() {
+        // The replayed transcript pushes the welcome out of reach.
+        fox.spot = None;
         print_resumed(agent, color);
-        return;
+        return fox;
     }
     let tip = if needs_init(&agent.runtime.cwd) {
         Some("/init to set up MECCHA.md · /help for commands")
@@ -203,7 +350,11 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) {
     };
     if let Some(tip) = tip {
         out_note(tip, color);
+        if let Some(spot) = &mut fox.spot {
+            spot.rows_up += theme::wrap_plain(tip, out_width().saturating_sub(4)).len();
+        }
     }
+    fox
 }
 
 /// One-line header used after Ctrl+L and /clear.
@@ -525,7 +676,8 @@ pub(crate) fn print_workflow_overview(color: bool) {
     out_note("Every station is optional. Use them in any order, or not at all.", color);
 }
 
-pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
+/// The open-work strip printed above the composer, if there is open work.
+pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let todos = agent.state.todos.lock().unwrap().clone();
     let mission = agent.state.mission.lock().unwrap().clone();
     // Only surface work that is still open; finished todos and subagents are
@@ -535,7 +687,7 @@ pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
         .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
     let active_mission = mission.as_ref().map(|m| m.status != "done").unwrap_or(false);
     if !open_todos && !active_mission {
-        return;
+        return None;
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(mission) = mission.as_ref().filter(|_| active_mission) {
@@ -554,10 +706,7 @@ pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
             .count();
         parts.push(format!("todos {done}/{}", todos.len()));
     }
-    write_out(&format!(
-        "\n{}",
-        theme::status_note(&parts.join(" · "), color)
-    ));
+    Some(format!("\n{}", theme::status_note(&parts.join(" · "), color)))
 }
 
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
@@ -1378,6 +1527,38 @@ pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn welcome_fox_sits_left_of_centered_text_and_is_measured() {
+        let fox: Vec<String> = (0..crate::mascot::ROWS).map(|i| format!("{i}").repeat(crate::mascot::WIDTH)).collect();
+        let text = vec![
+            ("title".to_string(), "title".to_string()),
+            (String::new(), String::new()),
+            ("  model".to_string(), "  model".to_string()),
+            ("  cwd".to_string(), "  cwd".to_string()),
+        ];
+        let (lines, fox_top) = fox_beside(&fox, &text);
+        assert_eq!(lines.len(), crate::mascot::ROWS);
+        assert_eq!(fox_top, 0);
+        // Text centered on the fox, after the art and a gap.
+        let pad = " ".repeat(crate::mascot::WIDTH + FOX_GAP);
+        assert_eq!(lines[2].1, format!("{}{}title", fox[2], " ".repeat(FOX_GAP)));
+        assert_eq!(lines[2].0, format!("{pad}title"));
+        assert_eq!(lines[0].0.trim(), "");
+        // Count rows from the fox's top row to the cursor in the real box.
+        let boxed = content_box(&lines, theme::BRAND, 100, false);
+        let start = boxed.find(&fox[0]).unwrap();
+        let below = boxed[start..].matches('\n').count();
+        assert_eq!(below, fox_rows_up(lines.len(), fox_top));
+        // Taller text (a provider problem): the fox is centered instead.
+        let tall: Vec<(String, String)> = (0..12).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
+        let (lines, fox_top) = fox_beside(&fox, &tall);
+        assert_eq!(lines.len(), 12);
+        assert_eq!(fox_top, (12 - crate::mascot::ROWS) / 2);
+        let boxed = content_box(&lines, theme::BRAND, 100, false);
+        let start = boxed.find(&fox[0]).unwrap();
+        assert_eq!(boxed[start..].matches('\n').count(), fox_rows_up(lines.len(), fox_top));
+    }
 
     #[test]
     fn checkpoints_group_by_prompt() {

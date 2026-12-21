@@ -291,14 +291,17 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     if color && theme_bg.is_some() {
         theme::clear_screen(color);
     }
-    print_banner(&agent, color);
-    print_config_warnings(&agent, color);
+    let mut fox = print_banner(&agent, color);
+    print_config_warnings(&agent, color, &mut fox);
     // Counts model turns only, so the placeholder changes after real work
     // and not after `/help` or `!ls`.
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
     loop {
-        print_workflow_strip(&agent, color);
+        if let Some(strip) = workflow_strip(&agent, color) {
+            fox.before_output();
+            write_out(&strip);
+        }
         let width = composer_width();
         let files = collect_project_files(&agent.runtime.cwd);
         {
@@ -330,7 +333,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         write_out("\n\n");
         let (initial, cursor) = pending.take().unwrap_or_default();
         let cursor = cursor.min(initial.len());
+        fox.before_prompt(&shared);
         let result = editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..]));
+        fox.after_prompt();
         let chosen_mode = {
             let mut state = shared.state.lock().unwrap();
             state.searching = false;
@@ -351,6 +356,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     erase_up(rows + 1);
                     continue;
                 }
+                fox.settle(rows - 1);
                 erase_up(rows);
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
                 let shown = override_line.unwrap_or(trimmed_raw);
@@ -418,6 +424,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 };
                 // rustyline leaves the cursor after the hint, then a newline.
                 let rows = layout_end_row(&format!("{RAW_PROMPT}{shown}{hint}"), cols) + 2;
+                if matches!(action, Some(ComposerAction::ClearScreen | ComposerAction::Transcript)) {
+                    fox.settle(rows - 1);
+                }
                 erase_up(rows + 1);
                 pending = saved_input;
                 match action {
@@ -440,6 +449,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
             }
             Err(ReadlineError::Eof) => {
                 let rows = layout_end_row(RAW_PROMPT, cols) + 2;
+                fox.settle(rows - 1);
                 erase_up(rows + 1);
                 break;
             }
@@ -717,9 +727,11 @@ pub(crate) fn shell_result_lines(
     lines
 }
 
-fn print_config_warnings(agent: &Agent, color: bool) {
+fn print_config_warnings(agent: &Agent, color: bool, fox: &mut WelcomeFox) {
     for warning in &agent.runtime.loaded.warnings {
-        write_out(&theme::status_warn(warning, color));
+        let text = theme::status_warn(warning, color);
+        write_out(&text);
+        fox.printed(&text);
     }
 }
 

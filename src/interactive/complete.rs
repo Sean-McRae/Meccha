@@ -440,6 +440,10 @@ pub(crate) struct ComposerState {
     pub(crate) paste: Option<String>,
     /// Width of the top rule last painted (0 before the first paint).
     pub(crate) rule_drawn: usize,
+    /// Most rows the composer has ever drawn below the prompt row (input
+    /// wrap plus hint, footer, and menus). The welcome fox uses it to know
+    /// how far the screen can have scrolled.
+    pub(crate) drawn_below: usize,
 }
 
 impl Default for ComposerState {
@@ -467,6 +471,7 @@ impl Default for ComposerState {
             searching: false,
             paste: None,
             rule_drawn: 0,
+            drawn_below: 0,
         }
     }
 }
@@ -959,6 +964,8 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     }
     // Nothing belongs below the footer: wipe what a resize re-wrapped there.
     out.push_str("\x1b[J");
+    let below = layout_end_row(&format!("{RAW_PROMPT}{line}"), real_cols()) + out.matches('\n').count();
+    state.drawn_below = state.drawn_below.max(below);
     let out = theme::paint_prompt_canvas(out, color);
     state.last_hint = out.clone();
     out
