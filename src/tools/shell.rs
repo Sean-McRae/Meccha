@@ -6,7 +6,6 @@ use std::fs;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Lines of a running command shown live (and kept when it is interrupted).
@@ -21,6 +20,22 @@ static PARTIAL_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 /// Take what the interrupted foreground command had printed (its last lines).
 pub fn take_partial_output() -> Option<String> {
     PARTIAL_OUTPUT.lock().unwrap().take()
+}
+
+/// The last `max` bytes of a file (empty when it can't be read).
+fn file_tail(path: &std::path::Path, max: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    let _ = file.take(max as u64).read_to_end(&mut buf);
+    buf
 }
 
 /// The last `max` non-empty lines of raw terminal output: carriage returns
@@ -143,7 +158,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .get("timeout")
         .and_then(|v| v.as_u64())
         .unwrap_or(120_000)
-        .clamp(1_000, 600_000);
+        .clamp(1_000, MAX_TIMEOUT_MS);
     let run_in_background = input
         .get("run_in_background")
         .and_then(|v| v.as_bool())
@@ -219,14 +234,28 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             child: child_slot,
             status,
             started_at: chrono::Utc::now().to_rfc3339(),
+            read_offset: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         ctx.state.background.lock().unwrap().insert(id.clone(), task);
         return ToolOutcome::ok(format!(
-            "Command started in the background.\nTask ID: {id}\nOutput: {}\nRead the output file with Read, or stop it with TaskStop(task_id=\"{id}\").",
+            "Command started in the background.\nTask ID: {id}\nOutput: {}\nCheck it with BashOutput(task_id=\"{id}\", wait=60) (only new output each time), or stop it with TaskStop(task_id=\"{id}\").",
             output_path.display()
         ));
     }
 
+    // stdout/stderr go to files, not memory: a long command can print
+    // gigabytes. Only a bounded head and tail are read back.
+    let out_dir = ctx.session_dir.join("tool-output");
+    if let Err(err) = fs::create_dir_all(&out_dir) {
+        return ToolOutcome::err(format!("Cannot create output directory: {err}"));
+    }
+    let stem = uuid::Uuid::new_v4().simple().to_string();
+    let stdout_path = out_dir.join(format!("bash-{stem}.stdout"));
+    let stderr_path = out_dir.join(format!("bash-{stem}.stderr"));
+    let (stdout_file, stderr_file) = match (fs::File::create(&stdout_path), fs::File::create(&stderr_path)) {
+        (Ok(o), Ok(e)) => (o, e),
+        (Err(err), _) | (_, Err(err)) => return ToolOutcome::err(format!("Cannot create output files: {err}")),
+    };
     let mut command_builder = Command::new("bash");
     command_builder
         .arg("-lc")
@@ -235,98 +264,97 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
         .kill_on_drop(true);
     let mut child = match command_builder.spawn() {
         Ok(c) => c,
-        Err(err) => return ToolOutcome::err(format!("Failed to start bash: {err}")),
+        Err(err) => {
+            let _ = fs::remove_file(&stdout_path);
+            let _ = fs::remove_file(&stderr_path);
+            return ToolOutcome::err(format!("Failed to start bash: {err}"));
+        }
     };
-    // Stream both pipes so the user sees the command's latest lines while it
-    // runs (main agent only), and so an interrupt keeps what it printed.
+    // While it runs, show the command's latest lines live (main agent only),
+    // read from the ends of its output files; an interrupt keeps them.
     let live = ctx.event_tx.clone();
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let (mut stdout, mut stderr, mut recent) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut out_buf, mut err_buf) = ([0u8; 8192], [0u8; 8192]);
-    let mut status = None;
-    let mut exited_at: Option<tokio::time::Instant> = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut shown: Vec<String> = Vec::new();
     if live.is_some() {
         *PARTIAL_OUTPUT.lock().unwrap() = None;
     }
-    let record = |recent: &mut Vec<u8>, chunk: &[u8]| {
-        recent.extend_from_slice(chunk);
-        if recent.len() > LIVE_TAIL_BYTES {
-            recent.drain(..recent.len() - LIVE_TAIL_BYTES);
-        }
-    };
-    loop {
-        if out_pipe.is_none() && err_pipe.is_none() && status.is_some() {
-            break;
-        }
-        // A background grandchild can hold the pipes open after the command
-        // itself exits: stop reading shortly after the exit.
-        let grace = exited_at.map(|at| at + Duration::from_secs(2));
-        tokio::select! {
-            read = async { out_pipe.as_mut().unwrap().read(&mut out_buf).await }, if out_pipe.is_some() => match read {
-                Ok(0) | Err(_) => out_pipe = None,
-                Ok(n) => {
-                    stdout.extend_from_slice(&out_buf[..n]);
-                    record(&mut recent, &out_buf[..n]);
-                }
-            },
-            read = async { err_pipe.as_mut().unwrap().read(&mut err_buf).await }, if err_pipe.is_some() => match read {
-                Ok(0) | Err(_) => err_pipe = None,
-                Ok(n) => {
-                    stderr.extend_from_slice(&err_buf[..n]);
-                    record(&mut recent, &err_buf[..n]);
-                }
-            },
-            exit = child.wait(), if status.is_none() => {
-                status = Some(exit);
-                exited_at = Some(tokio::time::Instant::now());
-            }
-            _ = tick.tick(), if live.is_some() => {
-                let tail = output_tail(&recent, LIVE_TAIL_LINES);
-                if tail != shown {
-                    *PARTIAL_OUTPUT.lock().unwrap() = Some(tail.join("\n"));
-                    if let Some(tx) = &live {
-                        let _ = tx.send(crate::agent::AgentEvent::ToolProgress { tail: tail.clone() });
+    let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut shown: Vec<String> = Vec::new();
+        loop {
+            tokio::select! {
+                exit = child.wait() => break exit,
+                _ = tick.tick(), if live.is_some() => {
+                    let mut recent = file_tail(&stdout_path, LIVE_TAIL_BYTES);
+                    recent.extend(file_tail(&stderr_path, LIVE_TAIL_BYTES / 2));
+                    let tail = output_tail(&recent, LIVE_TAIL_LINES);
+                    if tail != shown {
+                        *PARTIAL_OUTPUT.lock().unwrap() = Some(tail.join("\n"));
+                        if let Some(tx) = &live {
+                            let _ = tx.send(crate::agent::AgentEvent::ToolProgress { tail: tail.clone() });
+                        }
+                        shown = tail;
                     }
-                    shown = tail;
                 }
-            }
-            _ = async { tokio::time::sleep_until(grace.unwrap()).await }, if grace.is_some() => {
-                out_pipe = None;
-                err_pipe = None;
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                let _ = child.start_kill();
-                if live.is_some() {
-                    *PARTIAL_OUTPUT.lock().unwrap() = None;
-                }
-                return ToolOutcome::err(format!(
-                    "Command timed out after {} seconds and was terminated.",
-                    timeout_ms / 1000
-                ));
             }
         }
-    }
+    })
+    .await;
     if live.is_some() {
         *PARTIAL_OUTPUT.lock().unwrap() = None;
     }
-    match status {
-        Some(Ok(exit)) => {
-            let stdout = String::from_utf8_lossy(&stdout);
-            let stderr = String::from_utf8_lossy(&stderr);
-            format_process_output(ctx, command, &stdout, &stderr, exit.code())
-        }
-        Some(Err(err)) => ToolOutcome::err(format!("Command failed to run: {err}")),
-        None => ToolOutcome::err("Command failed to run.".to_string()),
+    if waited.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
+    let stdout = read_bounded(&stdout_path);
+    let stderr = read_bounded(&stderr_path);
+    let _ = fs::remove_file(&stdout_path);
+    let _ = fs::remove_file(&stderr_path);
+    match waited {
+        Ok(Ok(status)) => format_process_output(ctx, command, &stdout, &stderr, status.code()),
+        Ok(Err(err)) => ToolOutcome::err(format!("Command failed to run: {err}")),
+        Err(_) => {
+            let mut out = format_process_output(ctx, command, &stdout, &stderr, None);
+            out.output = format!(
+                "Command timed out after {} seconds and was terminated. For long builds, test suites or jobs, re-run it with run_in_background=true and check it with BashOutput (wait=...).\n\n{}",
+                timeout_ms / 1000,
+                out.output
+            );
+            out.is_error = true;
+            out
+        }
+    }
+}
+
+/// The longest a foreground command may run.
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
+/// Output read back from a finished command: everything up to this size,
+/// beyond it the head and tail (the full text is never held in memory).
+const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_bounded(path: &std::path::Path) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else { return String::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut buf = Vec::new();
+    if len <= MAX_CAPTURE_BYTES {
+        let _ = file.read_to_end(&mut buf);
+        return String::from_utf8_lossy(&buf).into_owned();
+    }
+    let half = MAX_CAPTURE_BYTES / 2;
+    let _ = (&mut file).take(half).read_to_end(&mut buf);
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    text.push_str(&format!("\n[… {} bytes omitted …]\n", len - 2 * half));
+    buf.clear();
+    if file.seek(SeekFrom::Start(len - half)).is_ok() {
+        let _ = file.read_to_end(&mut buf);
+    }
+    text.push_str(&String::from_utf8_lossy(&buf));
+    text
 }
 
 #[cfg(test)]
@@ -378,5 +406,41 @@ mod tests {
         let stopped = execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_1"})).await;
         assert!(!stopped.is_error, "{}", stopped.output);
         assert!(stopped.output.contains("Stopped"));
+    }
+
+    #[tokio::test]
+    async fn bash_output_returns_only_new_output_and_can_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let cmd = "echo fir''st; sleep 1; echo sec''ond";
+        let new_output = |out: &str| out.split("New output:").nth(1).unwrap_or("").to_string();
+        let started = execute_tool(&ctx, "Bash", &json!({"command": cmd, "run_in_background": true})).await;
+        assert!(!started.is_error, "{}", started.output);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let one = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1"})).await;
+        assert!(new_output(&one.output).contains("first") && !new_output(&one.output).contains("second"), "{}", one.output);
+        assert!(one.output.contains("[running"), "{}", one.output);
+        // Blocks until the next line (or exit) instead of returning at once.
+        let two = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1", "wait": 10})).await;
+        assert!(new_output(&two.output).contains("second") && !new_output(&two.output).contains("first"), "{}", two.output);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let three = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1"})).await;
+        assert!(three.output.contains("[exited 0"), "{}", three.output);
+        assert!(three.output.contains("(no new output"), "{}", three.output);
+    }
+
+    #[tokio::test]
+    async fn huge_foreground_output_is_bounded_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        // ~6.9 MB of output: only a bounded head/tail is read back.
+        let out = execute_tool(&ctx, "Bash", &json!({"command": "seq 1 1000000"})).await;
+        assert!(!out.is_error, "{}", &out.output[..200]);
+        assert!(out.output.len() < 40_000, "{}", out.output.len());
+        assert!(out.output.contains("bytes omitted") || out.output.contains("chars omitted"));
+        assert!(out.output.trim_end().contains("1000000"));
+        let timed = execute_tool(&ctx, "Bash", &json!({"command": "echo partial; sleep 5", "timeout": 1000})).await;
+        assert!(timed.is_error);
+        assert!(timed.output.contains("timed out") && timed.output.contains("partial"), "{}", timed.output);
     }
 }

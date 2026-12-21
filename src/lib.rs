@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod cli;
+pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod evolve;
@@ -9,6 +10,8 @@ pub mod input;
 pub mod mascot;
 pub mod interactive;
 pub mod mcp;
+#[cfg(test)]
+pub mod mock_server;
 pub mod panel;
 pub mod permissions;
 pub mod provider;

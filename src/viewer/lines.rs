@@ -180,7 +180,7 @@ impl EventBuilder {
             return;
         }
         // Hook context rides along after the prompt it belongs to.
-        match text.find("\n\n<hook_context>") {
+        match ["\n\n<hook_context>", "\n\n<session_resumed>"].iter().filter_map(|tag| text.find(tag)).min() {
             Some(pos) => {
                 self.events.push(Event::User(text[..pos].to_string()));
                 self.events.push(Event::Meta(text[pos..].trim().to_string()));
@@ -278,6 +278,22 @@ fn same_message(a: &Message, b: &Message) -> bool {
     serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
 }
 
+/// Indexes of `segment` (which starts with a summary) that repeat the end of
+/// `previous`: the messages a compaction kept verbatim. The summary may be
+/// followed by an acknowledgement before them.
+fn preserved_after_summary(previous: &[Message], segment: &[Message]) -> std::ops::Range<usize> {
+    for start in [1usize, 2] {
+        let rest = segment.get(start..).unwrap_or(&[]);
+        let longest = (1..=rest.len().min(previous.len()))
+            .rev()
+            .find(|&k| rest[..k].iter().zip(&previous[previous.len() - k..]).all(|(a, b)| same_message(a, b)));
+        if let Some(k) = longest {
+            return start..start + k;
+        }
+    }
+    0..0
+}
+
 /// Events for the whole main session. After a compaction the live history
 /// starts with a summary; the turns before it are recovered from the
 /// append-only session log, with a divider where each compaction happened.
@@ -289,22 +305,22 @@ pub fn session_events(current: &[Message], log: Option<&str>) -> Vec<Event> {
     // The last segment is the live history; `current` is authoritative.
     segments.pop();
     let mut builder = EventBuilder::default();
-    let mut previous_last: Option<Message> = None;
+    let mut previous: &[Message] = &[];
     for segment in segments.iter().map(Vec::as_slice).chain(std::iter::once(current)) {
-        let mut skip_preserved = false;
+        let mut preserved = 0..0;
         if starts_with_summary(segment) {
             builder.events.push(Event::Compacted);
-            // The request that was pending at compaction is kept after the
-            // summary; it was already shown before the divider.
-            skip_preserved = true;
+            // Recent messages (or the pending request) kept verbatim after
+            // the summary were already shown before the divider.
+            preserved = preserved_after_summary(previous, segment);
         }
         for (i, message) in segment.iter().enumerate() {
-            if skip_preserved && i == 2 && previous_last.as_ref().map(|p| same_message(p, message)).unwrap_or(false) {
+            if preserved.contains(&i) {
                 continue;
             }
             builder.message(message);
         }
-        previous_last = segment.last().cloned();
+        previous = segment;
     }
     mark_creates(&mut builder.events);
     builder.events
@@ -1854,6 +1870,35 @@ mod tests {
         assert_eq!(meta_label("system-reminder"), "System reminder");
         assert_eq!(meta_label("odd_tag"), "Odd tag");
         assert_eq!(meta_label("skill_content:pdf"), "Skill · pdf");
+    }
+
+    #[test]
+    fn messages_kept_verbatim_by_a_compaction_show_once() {
+        use crate::sessions::SessionRecord;
+        let first = Message::user_text("build it");
+        let a1 = Message::assistant_text("step one");
+        let a2 = Message::assistant_text("step two");
+        let summary = Message::user_text("<conversation_summary>\nThis summary replaces earlier messages (compaction 1).\n\n## Summary\nStarted.\n</conversation_summary>");
+        let after = Message::assistant_text("step three");
+        let record = |m: &Message| serde_json::to_string(&SessionRecord::Message { message: m.clone(), timestamp: String::new() }).unwrap();
+        let current = vec![summary.clone(), a1.clone(), a2.clone(), after.clone()];
+        let log = [
+            record(&first),
+            record(&a1),
+            record(&a2),
+            serde_json::to_string(&SessionRecord::Snapshot { messages: vec![summary, a1, a2] }).unwrap(),
+            record(&after),
+        ]
+        .join("\n");
+        let texts: Vec<String> = session_events(&current, Some(&log))
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text(t) => Some(t.clone()),
+                Event::Compacted => Some("|".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["step one", "step two", "|", "step three"]);
     }
 
     #[test]

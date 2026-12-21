@@ -8,7 +8,7 @@ use crate::hooks::tool_payload;
 use crate::permissions::{permission_target, Decision, PermissionEngine};
 use crate::provider::{Block, ChatRequest, Delta, Message, ProviderClient, ToolDef, Usage};
 use crate::runtime::Runtime;
-use crate::sessions::{transcript_for_summary, SessionMeta, SessionStore};
+use crate::sessions::{SessionMeta, SessionStore};
 use crate::swarm::{self, AgentReport};
 use crate::tools::{
     builtin_tool_defs, execute_tool, AppState, SubagentEntry, SubagentRecord, ToolContext,
@@ -54,6 +54,19 @@ pub enum AgentEvent {
         is_error: bool,
     },
     Notice(String),
+    /// A model request failed transiently (connection lost, timeout, 429,
+    /// 5xx, a stream cut off) and is retried after `delay_ms`. When
+    /// `discarded_partial`, text already streamed for this reply was thrown
+    /// away and will be requested again.
+    Retrying {
+        attempt: u32,
+        max_retries: Option<u32>,
+        delay_ms: u64,
+        reason: String,
+        error: String,
+        status: Option<u16>,
+        discarded_partial: bool,
+    },
     PromptActive(bool),
     SubagentStart {
         id: String,
@@ -234,6 +247,42 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Empty replies in a row before a turn stops (state saved).
+const MAX_EMPTY_RESPONSES: usize = 4;
+/// Identical call-and-result rounds in a row: nudges at the first two
+/// marks, a stop (state saved) at the last.
+const REPEAT_NUDGE_1: usize = 3;
+const REPEAT_NUDGE_2: usize = 5;
+const REPEAT_STOP: usize = 8;
+
+/// What makes two tool rounds "the same": every call and every result.
+fn repeat_signature(tool_uses: &[(String, String, Value)], results: &[Block]) -> String {
+    let mut out = String::new();
+    for (_, name, input) in tool_uses {
+        out.push_str(&format!("{name}:{input}\n"));
+    }
+    for block in results {
+        if let Block::ToolResult { content, is_error, .. } = block {
+            out.push_str(&format!("{is_error}:{content}\n"));
+        }
+    }
+    out
+}
+
+/// The note appended to a repeated round's results, if one is due.
+fn repeat_nudge(count: usize, names: &str) -> Option<String> {
+    let text = match count {
+        REPEAT_NUDGE_1 => format!(
+            "Repeated tool call: this exact {names} call returned the same result {count} times in a row. Repeating it will not change the outcome. Re-read the result, then try a different approach (another command, a fix, a smaller step), or wait on long work with BashOutput's wait parameter."
+        ),
+        REPEAT_NUDGE_2 => format!(
+            "Repeated tool call: {count} identical {names} calls with identical results. You appear stuck. Change approach now. If you are truly blocked, record the blocker (GoalUpdate / TodoWrite) and explain what you need instead of retrying. The turn stops at {REPEAT_STOP} repeats."
+        ),
+        _ => return None,
+    };
+    Some(format!("<repeat_warning>\n{text}\n</repeat_warning>"))
 }
 
 fn event_tx(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
@@ -492,6 +541,15 @@ impl Agent {
     fn persist_message(&mut self, message: &Message) {
         if let Some(session) = &mut self.session {
             let _ = session.append_message(message);
+        } else if self.depth > 0 {
+            // Subagents log as they go, so a crash mid-run stays resumable.
+            let _ = crate::sessions::append_log_record(
+                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+                &crate::sessions::SessionRecord::Message {
+                    message: message.clone(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                },
+            );
         }
     }
 
@@ -645,11 +703,22 @@ impl Agent {
         }
     }
 
+    /// Estimated size of the next request: system prompt, history, and the
+    /// tool schemas (several thousand tokens on their own).
+    fn estimate_request_tokens(&self) -> usize {
+        let tools = serde_json::to_string(&self.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
+        estimate_tokens(&self.effective_system_prompt(), &self.messages) + tools
+    }
+
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
-        let estimated = estimate_tokens(&self.effective_system_prompt(), &self.messages);
+        let estimated = self.estimate_request_tokens();
         let context_window = self.runtime.context_window.max(8_000);
         let threshold = context_window * 4 / 5;
-        if estimated > threshold && self.messages.len() > 4 {
+        // When the system prompt and tool schemas alone nearly fill the
+        // window, compacting a short history frees nothing: only compact
+        // once the history itself is a real share of the window.
+        let history = estimate_tokens("", &self.messages);
+        if estimated > threshold && self.messages.len() > 2 && history > context_window / 8 {
             self.emit_tx(
                 tx,
                 AgentEvent::Notice(format!(
@@ -657,6 +726,20 @@ impl Agent {
                 )),
             );
             self.compact_internal("auto", tx, true).await?;
+            // Last resort (a huge system prompt or tail): cut long tool
+            // outputs so the next request still fits.
+            if self.estimate_request_tokens() > threshold {
+                let cut = crate::compaction::trim_tool_results(&mut self.messages, 2_000);
+                if cut > 0 {
+                    if let Some(session) = &mut self.session {
+                        let _ = session.save_snapshot(&self.messages);
+                    }
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::Notice(format!("Context still large after compaction · trimmed {cut} long tool outputs")),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -665,12 +748,18 @@ impl Agent {
         self.compact_internal("manual", tx, false).await
     }
 
+    /// Replace older history with a summary and keep the most recent
+    /// messages verbatim. The user's requests and the files edited are
+    /// carried forward exactly (see `compaction`); the model writes the rest.
+    /// `auto` compaction never fails the run: when the summary request fails
+    /// or comes back empty, a summary-free fallback is used instead.
     async fn compact_internal(
         &mut self,
         trigger: &str,
         tx: &Option<UnboundedSender<AgentEvent>>,
-        throw_on_error: bool,
+        auto: bool,
     ) -> Result<String> {
+        use crate::compaction as cmp;
         if self.messages.len() <= 2 {
             return Ok("Conversation is too short to compact.".to_string());
         }
@@ -693,13 +782,20 @@ impl Agent {
             return Err(anyhow!("PreCompact hook blocked compaction: {}", pre.denial_reason()));
         }
 
-        let mut transcript = transcript_for_summary(&self.messages);
-        let max_chars = (self.runtime.context_window.max(16_000) * 3).min(600_000);
-        if transcript.chars().count() > max_chars {
-            transcript = crate::tools::truncate_text(&transcript, max_chars);
+        // Keep up to a fifth of the window verbatim, starting at an assistant
+        // message so tool calls stay paired with their results.
+        let context_window = self.runtime.context_window.max(8_000);
+        let mut split = cmp::tail_start(&self.messages, context_window / 5);
+        if split <= 1 {
+            split = self.messages.len();
         }
+        let prefix: Vec<Message> = self.messages[..split].to_vec();
+        let tail: Vec<Message> = self.messages[split..].to_vec();
+
+        let max_chars = (context_window * 3).min(600_000);
+        let transcript = cmp::transcript(&prefix, max_chars);
         let state_block = self.harness_state().prompt_block();
-        let mut compact_system = "You compress long coding-agent conversations into high-signal handoff summaries for continuing long-horizon work. Preserve: the user's goals and constraints, decisions made, verified facts and evidence, files created/edited with exact paths, commands and test results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. Output concise Markdown with sections: Goal, Current state, Verified facts/evidence, Files/artifacts, Verification, Open issues/blockers, Next steps. A persisted mission/task ledger is the source of truth and survives compaction; preserve enough detail to continue its open work, and never mark work complete just because history was summarized.".to_string();
+        let mut compact_system = cmp::SUMMARIZER_SYSTEM.to_string();
         if !state_block.trim().is_empty() {
             compact_system.push_str("\n\nPersisted state to carry forward:\n");
             compact_system.push_str(state_block.trim());
@@ -708,53 +804,72 @@ impl Agent {
             model: self.model.clone(),
             system: compact_system,
             messages: vec![Message::user_text(format!(
-                "Summarize this conversation for continuity so another turn can continue without the full transcript:\n\n{transcript}"
+                "Summarize this conversation for continuity so the work can continue without the full transcript:\n\n{transcript}"
             ))],
             tools: vec![],
             max_tokens: self.runtime.max_tokens.min(4096),
             temperature: None,
         };
-        let started = Instant::now();
-        let response = match self.runtime.provider.complete(&request).await {
-            Ok(r) => r,
-            Err(err) => {
-                let message = format!("Compaction failed: {err:#}");
-                if throw_on_error {
-                    self.emit_tx(tx, AgentEvent::Notice(message));
-                    return Ok(String::new());
+        let summary = match self.runtime.provider.complete(&request).await {
+            Ok(response) => {
+                self.state.add_usage(&response.usage);
+                let text = response.text().trim().to_string();
+                if text.is_empty() {
+                    Err("the summary came back empty".to_string())
+                } else {
+                    Ok(text)
                 }
-                return Err(anyhow!(message));
             }
+            Err(err) => Err(format!("{:#}", err)),
         };
-        let _ = started;
-        self.state.add_usage(&response.usage);
-        let summary = response.text().trim().to_string();
-        if summary.is_empty() {
-            let message = "Compaction returned an empty summary; history was left unchanged.".to_string();
-            if throw_on_error {
-                self.emit_tx(tx, AgentEvent::Notice(message));
-                return Ok(String::new());
+        let (summary, fell_back) = match summary {
+            Ok(text) => (text, false),
+            Err(reason) if auto => {
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(format!(
+                        "Compaction summary failed ({}) · dropped older messages and kept the recent ones",
+                        crate::tools::truncate_text(&reason, 200)
+                    )),
+                );
+                (cmp::fallback_summary(&prefix, &reason), true)
             }
-            return Err(anyhow!(message));
-        }
+            Err(reason) => return Err(anyhow!("Compaction failed: {reason}")),
+        };
 
-        let mut new_messages = vec![
-            Message::user_text(format!(
-                "<conversation_summary>\nThis summary replaces earlier messages. Treat it as accurate context.\n\n{summary}\n</conversation_summary>"
-            )),
-            Message::assistant_text("Understood. I will continue from this summary."),
-        ];
-        // Preserve a trailing plain user request (never a bare tool_result, which
-        // would be invalid without its matching assistant tool_use).
-        if let Some(last) = self.messages.last() {
-            if last.role == "user" && !last.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
-                new_messages.push(last.clone());
+        let number = cmp::next_compaction_number(&prefix);
+        let requests = cmp::user_requests(&prefix);
+        let mut files: Vec<String> = self
+            .state
+            .edited_files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
+            .collect();
+        files.sort();
+        let summary_message = cmp::summary_message(number, &requests, &files, &summary);
+        let mut new_messages = vec![summary_message];
+        if tail.is_empty() {
+            let between_turns = prefix.last().map(|m| m.role == "assistant").unwrap_or(false);
+            if between_turns {
+                // The next prompt follows as a user message.
+                new_messages.push(Message::assistant_text("Understood. I will continue from this summary."));
+            } else if let Some(Block::Text { text }) = new_messages[0].content.first_mut() {
+                // Mid-turn: the request must end on a user message.
+                text.push_str("\n\nContinue the work from here.");
             }
         }
+        new_messages.extend(tail);
         self.messages = new_messages;
         if let Some(session) = &mut self.session {
             let _ = session.set_summary(&summary);
             let _ = session.save_snapshot(&self.messages);
+        } else if self.depth > 0 {
+            let _ = crate::sessions::append_log_record(
+                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
+            );
         }
         let post = self
             .runtime
@@ -770,7 +885,12 @@ impl Agent {
         for message in &post.system_messages {
             self.emit_tx(tx, AgentEvent::Notice(message.clone()));
         }
-        Ok(format!("Compacted conversation into a {}-character summary.", summary.len()))
+        Ok(format!(
+            "Compacted conversation (compaction {number}){}: {} earlier messages summarized, {} recent kept verbatim.",
+            if fell_back { " without a model summary" } else { "" },
+            prefix.len(),
+            self.messages.len() - 1
+        ))
     }
 
     async fn prepare_tool_call(
@@ -1070,6 +1190,18 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             outcome
                 .output
                 .push_str(&format!("\n\nHook context: {context}"));
+        }
+        // One giant output must not blow the window: keep a preview inline
+        // and the full text in a file the model can page through.
+        let limit = crate::compaction::inline_output_limit(self.runtime.context_window);
+        if outcome.output.len() > limit {
+            match crate::compaction::spill_tool_output(&self.session_dir, &prepared.name, &outcome.output, limit) {
+                Some((preview, _)) => outcome.output = preview,
+                None if outcome.output.chars().count() > limit => {
+                    outcome.output = crate::tools::truncate_text(&outcome.output, limit)
+                }
+                None => {}
+            }
         }
         self.emit_tx(
             tx,
@@ -1484,6 +1616,15 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         // A previous run may have been killed mid-tool; close dangling calls
         // before appending the new user message so the request stays valid.
         self.repair_dangling_tool_uses("Interrupted before this tool finished.");
+        // First turn after restoring a session that died mid-turn: say so.
+        let resumed = self
+            .session
+            .as_mut()
+            .map(|session| std::mem::take(&mut session.resumed_mid_turn))
+            .unwrap_or(false);
+        if resumed {
+            effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
+        }
         let user_message = Message::user_text(effective_prompt);
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
@@ -1509,6 +1650,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
         let mut mission_nudges = 0usize;
+        let mut mission_open_seen = String::new();
         let mut mission_audits = 0usize;
         let mut mission_note: Option<String> = None;
         let mission_done_at_start = self
@@ -1585,11 +1727,26 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 Delta::Text(text) => event_tx(&tx_for_delta, AgentEvent::TextDelta(text)),
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
+            let tx_for_retry = tx.clone();
+            let on_retry = move |retry: crate::provider::RetryStatus| {
+                event_tx(
+                    &tx_for_retry,
+                    AgentEvent::Retrying {
+                        attempt: retry.attempt,
+                        max_retries: retry.max_retries,
+                        delay_ms: retry.delay.as_millis() as u64,
+                        reason: retry.reason,
+                        error: retry.error,
+                        status: retry.status,
+                        discarded_partial: retry.discarded_partial,
+                    },
+                )
+            };
             let api_started = Instant::now();
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
             // its next step, like Claude Code.
-            let response = self.runtime.provider.stream(&request, &on_delta).await;
+            let response = self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry).await;
             api_ms += api_started.elapsed().as_millis() as u64;
             let response = match response {
                 Ok(r) => r,
@@ -1626,23 +1783,32 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 Block::Thinking { .. } => false,
             });
             if !has_actionable {
-                if empty_response_retries < 1 {
-                    empty_response_retries += 1;
-                    // A stream that ends without a stop reason was cut off.
-                    let notice = if response.stop_reason.trim().is_empty() {
-                        "Connection lost · retrying…"
-                    } else {
-                        "The model returned an empty reply · retrying…"
-                    };
-                    self.emit_tx(tx, AgentEvent::Notice(notice.to_string()));
+                // Escalate: a fresh sample, then an explicit nudge, then stop
+                // with state saved rather than spin forever.
+                empty_response_retries += 1;
+                if empty_response_retries <= MAX_EMPTY_RESPONSES {
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::Notice(format!(
+                            "The model returned an empty reply · retrying ({empty_response_retries} of {MAX_EMPTY_RESPONSES})…"
+                        )),
+                    );
+                    if empty_response_retries >= 2 {
+                        let nudge = Message::user_text(
+                            "<empty_reply>\nYour last reply was empty. Continue the task: call the next tool, or give your final answer if the work is done.\n</empty_reply>",
+                        );
+                        self.messages.push(nudge.clone());
+                        self.persist_message(&nudge);
+                    }
                     continue;
                 }
                 subtype = "error_empty_response".to_string();
-                final_text =
-                    "Provider returned no usable assistant text or tool call after a retry."
-                        .to_string();
+                final_text = format!(
+                    "Stopped: the model returned {MAX_EMPTY_RESPONSES} empty replies in a row. Session, mission and task state are saved; send another prompt (or resume) to continue."
+                );
                 break;
             }
+            empty_response_retries = 0;
 
             let tool_uses: Vec<(String, String, Value)> = response
                 .content
@@ -1654,31 +1820,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                     _ => None,
                 })
                 .collect();
-            if !tool_uses.is_empty() {
-                let signature = tool_uses
-                    .iter()
-                    .map(|(_, name, input)| format!("{name}:{input}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if last_tool_signature.as_deref() == Some(signature.as_str()) {
-                    repeated_tool_calls += 1;
-                } else {
-                    last_tool_signature = Some(signature);
-                    repeated_tool_calls = 1;
-                }
-                if repeated_tool_calls >= 3 {
-                    let names = tool_uses
-                        .iter()
-                        .map(|(_, name, _)| name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    subtype = "error_repeated_tool_calls".to_string();
-                    final_text = format!(
-                        "Stopped: the model repeated the same tool call ({names}) {repeated_tool_calls} times in a row. It may be stuck. Send a steering message with new direction, or try again."
-                    );
-                    break;
-                }
-            } else {
+            if tool_uses.is_empty() {
                 last_tool_signature = None;
                 repeated_tool_calls = 0;
             }
@@ -1785,6 +1927,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                             tx,
                             &final_text,
                             &mut mission_nudges,
+                            &mut mission_open_seen,
                             &mut mission_audits,
                             mission_done_at_start,
                         )
@@ -1821,10 +1964,44 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 subtype = "interrupted".to_string();
                 break;
             }
+            // Stall check: the same calls giving the same results again and
+            // again. Polls whose result changes (a running task's status,
+            // new output) are progress. Escalating nudges, then a stop with
+            // state saved, so a stuck run never burns tokens forever.
+            let mut result_blocks = result_blocks;
+            let signature = repeat_signature(&tool_uses, &result_blocks);
+            if last_tool_signature.as_deref() == Some(signature.as_str()) {
+                repeated_tool_calls += 1;
+            } else {
+                last_tool_signature = Some(signature);
+                repeated_tool_calls = 1;
+            }
+            let names = tool_uses
+                .iter()
+                .map(|(_, name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let stuck = repeated_tool_calls >= REPEAT_STOP;
+            if let Some(nudge) = repeat_nudge(repeated_tool_calls, &names) {
+                self.emit_tx(
+                    tx,
+                    AgentEvent::Notice(format!(
+                        "Same {names} call and result {repeated_tool_calls} times in a row · nudging the model to change approach"
+                    )),
+                );
+                result_blocks.push(Block::Text { text: nudge });
+            }
             let tool_message = Message::user_blocks(result_blocks);
             self.messages.push(tool_message.clone());
             self.persist_message(&tool_message);
             self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
+            if stuck {
+                subtype = "error_repeated_tool_calls".to_string();
+                final_text = format!(
+                    "Stopped: the model made the same {names} call with the same result {repeated_tool_calls} times in a row, even after being told to change approach. Session, mission and task state are saved; send a prompt with new direction (or resume) to continue."
+                );
+                break;
+            }
         }
 
         self.state.clear_edited_this_turn();
@@ -1916,6 +2093,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         tx: &Option<UnboundedSender<AgentEvent>>,
         final_text: &str,
         nudges: &mut usize,
+        last_open: &mut String,
         audits: &mut usize,
         mission_done_at_start: bool,
     ) -> MissionGateAction {
@@ -1931,6 +2109,14 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         }
         let open = state.open_work_lines();
         if mission.status == "active" && !open.is_empty() {
+            // Progress since the last nudge (the open work changed) earns a
+            // fresh budget: long missions are not cut off after three
+            // stops, only stalls are.
+            let signature = open.join("\n");
+            if *last_open != signature {
+                *last_open = signature;
+                *nudges = 0;
+            }
             if *nudges < 3 {
                 *nudges += 1;
                 self.emit_tx(
@@ -2141,6 +2327,16 @@ fn load_subagent_meta(dir: &Path) -> Option<SubagentMeta> {
 }
 
 fn load_subagent_messages(dir: &Path) -> Result<Vec<Message>> {
+    // The incremental log is complete even when the run was killed before
+    // it could save messages.json.
+    let log = dir.join(crate::sessions::SUBAGENT_LOG);
+    if log.is_file() {
+        if let Ok(messages) = crate::sessions::read_message_log(&log) {
+            if !messages.is_empty() {
+                return Ok(messages);
+            }
+        }
+    }
     let text = std::fs::read_to_string(dir.join("messages.json"))
         .map_err(|e| anyhow!("saved subagent messages not found at {}: {e}", dir.display()))?;
     serde_json::from_str(&text).context("parsing saved subagent messages")
@@ -2163,6 +2359,7 @@ fn subagent_system_prompt(
     prompt.push_str(&format!("- Working directory: {}\n", runtime.cwd.display()));
     prompt.push_str("- You have a fresh context. You cannot ask the user questions; make reasonable assumptions and state them in your report.\n");
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
+    prompt.push_str("- Match effort to the assignment: a lookup takes a few calls; a large audit or implementation takes as long as it needs. Work through big assignments completely and do not stop early or return a partial report because the work is large; context is compacted automatically.\n");
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
     prompt.push_str("- If a persisted session mission/task ledger appears later in this prompt, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
     if !runtime.loaded.memory.is_empty() {
@@ -2824,6 +3021,27 @@ async fn run_subagent_inner(
                         },
                     );
                 }
+                // A subagent waiting out an outage says so in the panel
+                // instead of looking hung.
+                AgentEvent::Retrying { attempt, delay_ms, reason, discarded_partial, .. } => {
+                    let text = crate::render::retry_status_text(
+                        &reason,
+                        Some(delay_ms.div_ceil(1000)),
+                        attempt,
+                        discarded_partial,
+                    );
+                    emit_optional(
+                        &parent_tx_forward,
+                        AgentEvent::SubagentActivity {
+                            id: child_id_forward.clone(),
+                            agent_type: agent_type_forward.clone(),
+                            kind: "notice".to_string(),
+                            name: None,
+                            text,
+                            is_error: false,
+                        },
+                    );
+                }
                 AgentEvent::Notice(message) => {
                     last_was_thinking = false;
                     state_forward.record_subagent_entry(
@@ -2985,6 +3203,230 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_server::{MockServer, Reply};
+
+    /// A main agent talking to a mock model server.
+    fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
+        let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
+        Agent::build(
+            runtime.clone(),
+            runtime.permissions.clone(),
+            Arc::new(AppState::default()),
+            None,
+            "mock-session".to_string(),
+            dir.join(".meccha-test/session"),
+            Vec::new(),
+            Arc::new(crate::ui::DenyPrompter),
+            false,
+            0,
+            usize::MAX,
+            "You are a test agent.".to_string(),
+            "test".to_string(),
+            None,
+            Vec::new(),
+        )
+    }
+
+    fn big_output_call(step: usize) -> Reply {
+        Reply::Tool {
+            name: "Bash".into(),
+            input: json!({"command": format!("echo step {step}; head -c 5000 /dev/zero | tr '\\0' a")}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_run_in_a_tiny_window_compacts_many_times_and_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script: Vec<Reply> = (0..40).map(big_output_call).collect();
+        script.push(Reply::Text("all 40 steps done".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        let result = agent.run_turn("Run the 40-step migration. Keep going until done.", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert_eq!(result.result.trim(), "all 40 steps done");
+        let compactions = server.summaries.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(compactions >= 5, "only {compactions} compactions");
+        // History stays bounded and starts with a summary that still holds
+        // the original request verbatim.
+        assert!(agent.messages.len() < 20, "{}", agent.messages.len());
+        let summary = agent.messages[0].text();
+        assert!(summary.contains(&format!("(compaction {compactions})")), "{summary}");
+        assert!(summary.contains("- Run the 40-step migration. Keep going until done."), "{summary}");
+        // Every request the model saw fit the window.
+        for body in server.bodies.lock().unwrap().iter() {
+            let tokens = body.to_string().len() / 4;
+            assert!(tokens < 8_000, "request of ~{tokens} tokens");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_summary_falls_back_instead_of_killing_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script: Vec<Reply> = (0..15).map(big_output_call).collect();
+        script.push(Reply::Text("finished anyway".into()));
+        let server = MockServer::start(script).await;
+        *server.summary.lock().unwrap() = Reply::Status { code: 400, headers: vec![], body: "{}".into() };
+        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        let result = agent.run_turn("Do the 15 steps.", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        let summary = agent.messages[0].text();
+        assert!(summary.contains("automatic summary was unavailable"), "{summary}");
+        assert!(summary.contains("- Do the 15 steps."));
+    }
+
+    fn tool_texts(agent: &Agent) -> String {
+        agent.messages.iter().map(|m| m.text()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[tokio::test]
+    async fn a_stuck_call_is_nudged_then_stopped_with_state_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let stuck = Reply::Tool { name: "Bash".into(), input: json!({"command": "cat /nonexistent/file"}) };
+        let server = MockServer::start(vec![stuck]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("read it", &None).await;
+        assert_eq!(result.subtype, "error_repeated_tool_calls");
+        assert!(result.result.contains("state are saved"), "{}", result.result);
+        assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), REPEAT_STOP);
+        let texts = tool_texts(&agent);
+        assert_eq!(texts.matches("<repeat_warning>").count(), 2, "{texts}");
+        // The history is valid for the next prompt: every call has a result.
+        assert_eq!(agent.messages.last().unwrap().role, "user");
+    }
+
+    #[tokio::test]
+    async fn polling_with_changing_results_is_not_a_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script: Vec<Reply> = (0..12)
+            .map(|_| Reply::Tool { name: "Bash".into(), input: json!({"command": "date +%s%N"}) })
+            .collect();
+        script.push(Reply::Text("job finished".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("wait for the job", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert!(!tool_texts(&agent).contains("<repeat_warning>"));
+    }
+
+    #[tokio::test]
+    async fn empty_replies_are_retried_with_a_nudge_then_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text(String::new()), Reply::Text(String::new()), Reply::Text("done".into())]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("go", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert!(tool_texts(&agent).contains("<empty_reply>"));
+
+        let server = MockServer::start(vec![Reply::Text(String::new())]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("go", &None).await;
+        assert_eq!(result.subtype, "error_empty_response");
+        assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), MAX_EMPTY_RESPONSES + 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_died_mid_turn_resumes_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let mut store = SessionStore::create(cwd, "test", Some("resume-test-1".into()), None, None).unwrap();
+        store.append_message(&Message::user_text("Migrate the build to Bazel.")).unwrap();
+        store
+            .append_message(&Message::assistant_blocks(vec![Block::ToolUse {
+                id: "toolu_dead".into(),
+                name: "Bash".into(),
+                input: json!({"command": "make"}),
+            }]))
+            .unwrap();
+        // The process died here. Restart:
+        let (store, messages) = SessionStore::open(cwd, "resume-test-1").unwrap();
+        assert!(store.resumed_mid_turn);
+        let server = MockServer::start(vec![Reply::Text("resuming".into())]).await;
+        let mut agent = mock_agent(cwd, &server.url, 100_000);
+        agent.load_session(store, messages);
+        let result = agent.run_turn("continue", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let body = server.bodies.lock().unwrap()[0].clone();
+        let sent = body["messages"].to_string();
+        assert!(sent.contains("toolu_dead") && sent.contains("did not finish"), "{sent}");
+        assert!(sent.contains("continue") && sent.contains("session_resumed"), "{sent}");
+        // Only the first turn after the restore carries the note.
+        assert!(!agent.session.as_ref().unwrap().resumed_mid_turn);
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(cwd));
+    }
+
+    #[tokio::test]
+    async fn a_killed_subagent_can_be_resumed_from_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            Reply::Tool {
+                name: "Agent".into(),
+                input: json!({"description": "audit", "prompt": "Audit module A.", "subagent_type": "general-purpose"}),
+            },
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "echo finding-42"}) },
+            Reply::Text("Audit of A: finding-42.".into()),
+            Reply::Text("Parent done.".into()),
+        ])));
+        let server = MockServer::start_with(queue.clone()).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("audit", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let report = tool_texts(&agent);
+        let all: String = agent
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        let id = all.split("[agent_id: ").nth(1).and_then(|r| r.split(']').next()).unwrap().to_string();
+        let sub_dir = agent.session_dir.join("subagents").join(&id);
+        // Simulate a crash before the final save: only the live log remains.
+        let _ = std::fs::remove_file(sub_dir.join("messages.json"));
+        assert!(sub_dir.join(crate::sessions::SUBAGENT_LOG).is_file(), "{report}");
+        let start = server.hits.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut q = queue.lock().unwrap();
+            q.clear();
+            q.push_back(Reply::Tool { name: "Agent".into(), input: json!({"resume": id, "prompt": "Now audit module B."}) });
+            q.push_back(Reply::Text("Audit of B done.".into()));
+            q.push_back(Reply::Text("Parent done again.".into()));
+        }
+        let result = agent.run_turn("continue the audit", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        // The resumed subagent's request carried its earlier work.
+        let bodies = server.bodies.lock().unwrap();
+        let resumed = bodies[start + 1]["messages"].to_string();
+        assert!(resumed.contains("Audit module A.") && resumed.contains("finding-42"), "{resumed}");
+        assert!(resumed.contains("Now audit module B."), "{resumed}");
+    }
+
+    #[tokio::test]
+    async fn giant_tool_outputs_are_spilled_to_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "seq 1 200000"}) },
+            Reply::Text("ok".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        let result = agent.run_turn("count", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let tool_result = agent
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(tool_result.chars().count() < 5_000, "{}", tool_result.len());
+        assert!(tool_result.contains("tool-output/bash-"), "{tool_result}");
+    }
+
 
     #[test]
     fn malformed_tool_input_is_rejected_before_asking() {

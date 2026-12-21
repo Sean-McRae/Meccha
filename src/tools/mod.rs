@@ -58,6 +58,9 @@ pub struct BackgroundTask {
     pub child: Arc<Mutex<Option<Child>>>,
     pub status: Arc<Mutex<String>>,
     pub started_at: String,
+    /// Bytes of the log already returned by BashOutput (each poll returns
+    /// only what is new).
+    pub read_offset: Arc<AtomicU64>,
 }
 
 impl Clone for BackgroundTask {
@@ -69,6 +72,7 @@ impl Clone for BackgroundTask {
             child: self.child.clone(),
             status: self.status.clone(),
             started_at: self.started_at.clone(),
+            read_offset: self.read_offset.clone(),
         }
     }
 }
@@ -255,16 +259,19 @@ impl AppState {
     pub fn append_subagent_thinking(&self, id: &str, text: &str) {
         self.with_subagent(id, |record| {
             record.thinking.push_str(text);
+            keep_tail(&mut record.thinking, MAX_THINKING_BYTES);
             // Keep thinking interleaved with the rest of the trace too.
             if let Some(last) = record.entries.last_mut() {
                 if last.kind == "thinking" {
                     last.text.push_str(text);
+                    keep_tail(&mut last.text, MAX_ENTRY_BYTES);
                     return;
                 }
             }
             let mut entry = SubagentEntry::new("thinking", None, text.to_string(), false);
             entry.elapsed_ms = elapsed_since(&record.started_at);
             record.entries.push(entry);
+            bound_trace(record, LIVE_TRACE_BYTES);
         });
     }
 
@@ -281,12 +288,14 @@ impl AppState {
             if let Some(last) = record.entries.last_mut() {
                 if last.kind == "text" && !last.is_error {
                     last.text.push_str(text);
+                    keep_tail(&mut last.text, MAX_ENTRY_BYTES);
                     return;
                 }
             }
             let mut entry = SubagentEntry::new("text", None, text.to_string(), false);
             entry.elapsed_ms = elapsed_since(&record.started_at);
             record.entries.push(entry);
+            bound_trace(record, LIVE_TRACE_BYTES);
         });
     }
 
@@ -295,7 +304,9 @@ impl AppState {
             if entry.elapsed_ms == 0 {
                 entry.elapsed_ms = elapsed_since(&record.started_at);
             }
-            record.entries.push(entry)
+            keep_tail(&mut entry.text, MAX_ENTRY_BYTES);
+            record.entries.push(entry);
+            bound_trace(record, LIVE_TRACE_BYTES);
         });
     }
 
@@ -326,7 +337,97 @@ impl AppState {
             record.report = report;
             record.duration_ms = duration_ms;
             record.turns = turns;
+            bound_trace(record, FINISHED_TRACE_BYTES);
         });
+        // Across a weeks-long session thousands of subagents finish: once
+        // their traces outgrow the budget, the oldest are dropped from
+        // memory (their transcripts stay on disk).
+        let mut guard = self.subagents.lock().unwrap();
+        let mut total: usize = guard.iter().map(trace_bytes).sum();
+        for record in guard.iter_mut() {
+            if total <= ALL_TRACES_BYTES {
+                break;
+            }
+            if record.status == "running" {
+                continue;
+            }
+            let before = trace_bytes(record);
+            bound_trace(record, 0);
+            total -= before - trace_bytes(record);
+        }
+    }
+}
+
+/// In-memory budgets for subagent traces (the viewer's live view). Full
+/// transcripts are saved with each subagent; memory keeps the recent part.
+const MAX_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_THINKING_BYTES: usize = 256 * 1024;
+const LIVE_TRACE_BYTES: usize = 8 * 1024 * 1024;
+const FINISHED_TRACE_BYTES: usize = 1024 * 1024;
+const ALL_TRACES_BYTES: usize = 64 * 1024 * 1024;
+const TRIM_MARKER: &str = "earlier trace entries are not kept in memory";
+
+/// Drop the head of `text` so at most `max` bytes (on a char boundary) remain.
+fn keep_tail(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut cut = text.len() - max;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text.drain(..cut);
+}
+
+fn trace_bytes(record: &SubagentRecord) -> usize {
+    record.thinking.len() + record.entries.iter().map(|e| e.text.len() + 64).sum::<usize>()
+}
+
+/// Drop the oldest trace entries until the trace fits `max` bytes, keeping
+/// the newest entry and a marker that counts what was dropped.
+fn bound_trace(record: &mut SubagentRecord, max: usize) {
+    if trace_bytes(record) <= max {
+        return;
+    }
+    let has_marker = record
+        .entries
+        .first()
+        .map(|e| e.kind == "notice" && e.text.contains(TRIM_MARKER))
+        .unwrap_or(false);
+    let mut dropped: usize = if has_marker {
+        record.entries[0]
+            .text
+            .trim_start_matches('…')
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let first = usize::from(has_marker);
+    keep_tail(&mut record.thinking, max.min(MAX_THINKING_BYTES) / 4);
+    let mut total = trace_bytes(record);
+    let mut remove = 0;
+    while total > max && first + remove + 1 < record.entries.len() {
+        total -= record.entries[first + remove].text.len() + 64;
+        remove += 1;
+    }
+    if remove == 0 {
+        return;
+    }
+    record.entries.drain(first..first + remove);
+    dropped += remove;
+    let marker = SubagentEntry::new(
+        "notice",
+        None,
+        format!("… {dropped} {TRIM_MARKER} (the full transcript is saved with the subagent)"),
+        false,
+    );
+    if has_marker {
+        record.entries[0] = marker;
+    } else {
+        record.entries.insert(0, marker);
     }
 }
 
@@ -503,7 +604,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         "TaskStop" => handle_task_stop(ctx, &value),
         "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
         "GoalUpdate" => handle_goal_update(ctx, &value),
-        "BashOutput" => handle_bash_output(ctx, &value),
+        "BashOutput" => handle_bash_output(ctx, &value).await,
         "Skill" => handle_skill(ctx, &value),
         "AskUserQuestion" => handle_ask_user(ctx, &value),
         "EnterPlanMode" => {
@@ -835,7 +936,36 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ToolOutcome::err(format!("No running task or background process with id '{id}'."))
 }
 
-fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+/// Most of a background log returned by one BashOutput call.
+const BASH_OUTPUT_MAX_BYTES: u64 = 30_000;
+
+/// Read `[from, to)` of a file, at most the last `cap` bytes of it, without
+/// loading the rest (logs of week-long jobs can be gigabytes).
+fn read_log_range(path: &std::path::Path, from: u64, to: u64, cap: u64) -> (String, u64) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let start = from.max(to.saturating_sub(cap));
+    let skipped = start - from;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (String::new(), 0);
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (String::new(), 0);
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(to - start).read_to_end(&mut buf);
+    (String::from_utf8_lossy(&buf).into_owned(), skipped)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{b} B"),
+    }
+}
+
+async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let id = input
         .get("task_id")
         .or_else(|| input.get("taskId"))
@@ -850,23 +980,44 @@ fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(task) = task else {
         return ToolOutcome::err(format!("No background task with id '{id}'."));
     };
+    let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(600);
+    let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let offset = task.read_offset.load(Ordering::SeqCst);
+    // Wait (cheaply, without the model polling) for new output or the end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    while std::time::Instant::now() < deadline
+        && size(&task.output_path) <= offset
+        && task.status.lock().unwrap().as_str() == "running"
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
     let status = task.status.lock().unwrap().clone();
-    let content = std::fs::read_to_string(&task.output_path).unwrap_or_default();
-    let max_chars = 60_000usize;
-    let body = if content.chars().count() > max_chars {
-        let skip = content.chars().count() - max_chars;
-        let tail: String = content.chars().skip(skip).collect();
-        format!("[... earlier output truncated; showing last {max_chars} characters ...]\n{tail}")
+    let total = size(&task.output_path);
+    let (new_text, skipped) = read_log_range(&task.output_path, offset.min(total), total, BASH_OUTPUT_MAX_BYTES);
+    task.read_offset.store(total, Ordering::SeqCst);
+    let elapsed = chrono::DateTime::parse_from_rfc3339(&task.started_at)
+        .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
+        .unwrap_or(0);
+    let elapsed = if elapsed >= 3600 {
+        format!("{}h {:02}m", elapsed / 3600, elapsed % 3600 / 60)
     } else {
-        content
+        format!("{}m {:02}s", elapsed / 60, elapsed % 60)
     };
-    let body = if body.trim().is_empty() {
-        "(no output yet)".to_string()
+    let body = if new_text.trim().is_empty() {
+        "(no new output since the last check)".to_string()
+    } else if skipped > 0 {
+        format!("[… {} of earlier new output skipped; the full log is in the output file …]\n{new_text}", human_bytes(skipped))
     } else {
-        body
+        new_text
+    };
+    let hint = if status == "running" {
+        "\n\nStill running. Check again with a wait value to block until new output or exit, instead of polling rapidly."
+    } else {
+        ""
     };
     ToolOutcome::ok(format!(
-        "Task {id} [{status}]\nCommand: {}\nOutput file: {}\n\n{body}",
+        "Task {id} [{status} · {elapsed} elapsed · {} output]\nCommand: {}\nOutput file: {}\n\nNew output:\n{body}{hint}",
+        human_bytes(total),
         task.command,
         task.output_path.display()
     ))
@@ -1015,12 +1166,12 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Bash",
-            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. Default timeout 120000 ms, max 600000 ms. Set run_in_background=true for long-running servers; stop with TaskStop.",
+            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. Default timeout 120000 ms, max 3600000 ms (1 hour). For anything that may run longer than a few minutes (big builds, full test suites, data jobs) or never ends (servers), set run_in_background=true, then check it with BashOutput (use its wait parameter) and stop it with TaskStop.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
-                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 600000, "description": "Timeout in milliseconds."},
+                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Timeout in milliseconds (default 120000)."},
                     "description": {"type": "string", "description": "Short human-readable description of what the command does."},
                     "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id."}
                 },
@@ -1217,10 +1368,13 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "BashOutput",
-            "Read the status and output so far of a background Bash command started with run_in_background=true. Returns the captured stdout/stderr tail and whether the process is still running.",
+            "Check a background Bash command started with run_in_background=true: its status (running / exited N), elapsed time, and the output produced since the last check (the last 30 KB of it at most; the full log is in the output file). Set wait to block up to that many seconds until new output appears or the command exits; use it instead of polling rapidly while long builds, test suites, or jobs run.",
             json!({
                 "type": "object",
-                "properties": {"task_id": {"type": "string", "description": "Task id returned by a background Bash call."}},
+                "properties": {
+                    "task_id": {"type": "string", "description": "Task id returned by a background Bash call."},
+                    "wait": {"type": "integer", "minimum": 0, "maximum": 600, "description": "Seconds to wait for new output or exit before returning (default 0)."}
+                },
                 "required": ["task_id"]
             }),
         ),
@@ -1312,7 +1466,7 @@ pub fn resolve(ctx: &ToolContext, raw: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{AppConfigFile, PermissionMode, ProviderConfig, ProviderOverrides};
     use crate::context::{LoadOptions, LoadedContext, SettingSources};
@@ -1322,15 +1476,97 @@ mod tests {
     use crate::ui::DenyPrompter;
     use std::collections::BTreeMap;
 
+    fn record(id: &str) -> SubagentRecord {
+        SubagentRecord {
+            id: id.into(),
+            agent_type: "general-purpose".into(),
+            description: "d".into(),
+            model: "m".into(),
+            parent_id: "p".into(),
+            status: "running".into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            duration_ms: 0,
+            turns: 0,
+            tool_calls: 0,
+            thinking: String::new(),
+            report: String::new(),
+            entries: Vec::new(),
+            prompt: String::new(),
+            session_dir: String::new(),
+        }
+    }
+
+    #[test]
+    fn subagent_traces_stay_bounded_in_memory() {
+        let state = AppState::default();
+        let chunk = "x".repeat(10_000);
+        for n in 0..12 {
+            let id = format!("a{n}");
+            state.start_subagent(record(&id));
+            for i in 0..2_000 {
+                state.record_subagent_entry(&id, SubagentEntry::new("tool_result", None, chunk.clone(), false));
+                state.append_subagent_thinking(&id, &chunk);
+                if i % 100 == 0 {
+                    state.append_subagent_text(&id, "progress ");
+                }
+            }
+            {
+                let guard = state.subagents.lock().unwrap();
+                let live = guard.iter().find(|r| r.id == id).unwrap();
+                assert!(trace_bytes(live) <= LIVE_TRACE_BYTES + 300_000, "{}", trace_bytes(live));
+                assert!(live.entries[0].text.contains(TRIM_MARKER), "{}", live.entries[0].text);
+            }
+            state.finish_subagent(&id, "completed", "report".into(), 1, 1);
+        }
+        let guard = state.subagents.lock().unwrap();
+        let total: usize = guard.iter().map(trace_bytes).sum();
+        assert!(total <= ALL_TRACES_BYTES, "{total}");
+        for r in guard.iter() {
+            assert!(trace_bytes(r) <= FINISHED_TRACE_BYTES + 300_000);
+            assert_eq!(r.report, "report");
+            assert!(r.entries.last().map(|e| e.kind == "tool_result" || e.kind == "thinking" || e.kind == "notice").unwrap());
+        }
+        // The marker counts everything dropped so far.
+        let dropped: usize = guard[0].entries[0].text.trim_start_matches('…').split_whitespace().next().unwrap().parse().unwrap();
+        assert!(dropped > 3_000, "{dropped}");
+    }
+
     pub(crate) fn test_context(cwd: &std::path::Path) -> ToolContext {
+        let runtime = test_runtime(cwd, "http://127.0.0.1:9", 100_000, 5);
+        let permissions = runtime.permissions.clone();
+        ToolContext {
+            cwd: cwd.to_path_buf(),
+            config_dir: cwd.join(".meccha-test"),
+            session_dir: cwd.join(".meccha-test/session"),
+            session_id: "test-session".to_string(),
+            runtime,
+            permissions,
+            state: Arc::new(AppState::default()),
+            depth: 0,
+            prompter: Arc::new(DenyPrompter),
+            interactive: false,
+            event_tx: None,
+        }
+    }
+
+    /// A runtime against `base_url` (e.g. a `mock_server`), with fast retries.
+    pub(crate) fn test_runtime(
+        cwd: &std::path::Path,
+        base_url: &str,
+        context_window: usize,
+        max_turns: usize,
+    ) -> Arc<Runtime> {
         let provider_config = ProviderConfig {
             protocol: crate::config::Protocol::Anthropic,
-            base_url: "http://127.0.0.1:9".to_string(),
+            base_url: base_url.to_string(),
             model: "test".to_string(),
+            auth: Some("none".to_string()),
             ..Default::default()
         };
         let _ = ProviderOverrides::default();
-        let provider = ProviderClient::new(provider_config.clone()).unwrap();
+        let mut provider = ProviderClient::new(provider_config.clone()).unwrap();
+        provider.retry.base_delay = std::time::Duration::from_millis(5);
+        provider.retry.max_delay = std::time::Duration::from_millis(20);
         let loaded = LoadedContext {
             settings: Default::default(),
             memory: String::new(),
@@ -1351,7 +1587,7 @@ mod tests {
             &[],
             &[],
         ));
-        let runtime = Arc::new(Runtime {
+        Arc::new(Runtime {
             provider,
             provider_source: "test".to_string(),
             server_version: None,
@@ -1359,7 +1595,7 @@ mod tests {
             small_model: None,
             fallback_model: None,
             max_tokens: 1024,
-            context_window: 100_000,
+            context_window,
             cwd: cwd.to_path_buf(),
             config_dir: cwd.join(".meccha-test"),
             loaded,
@@ -1367,31 +1603,18 @@ mod tests {
             permissions: permissions.clone(),
             hooks: Arc::new(HookEngine::default()),
             mcp: Arc::new(McpManager::default()),
-            agents: BTreeMap::new(),
+            agents: crate::context::builtin_agents().into_iter().map(|a| (a.name.clone(), a)).collect(),
             auto_verify: false,
             verbose: false,
             interactive: false,
-            max_turns: 5,
+            max_turns,
             max_total_tokens: None,
             max_budget_usd: None,
             app_config: AppConfigFile::default(),
             session_start_context: None,
             add_dirs: vec![],
             initial_permission_mode: PermissionMode::BypassPermissions,
-        });
-        ToolContext {
-            cwd: cwd.to_path_buf(),
-            config_dir: cwd.join(".meccha-test"),
-            session_dir: cwd.join(".meccha-test/session"),
-            session_id: "test-session".to_string(),
-            runtime,
-            permissions,
-            state: Arc::new(AppState::default()),
-            depth: 0,
-            prompter: Arc::new(DenyPrompter),
-            interactive: false,
-            event_tx: None,
-        }
+        })
     }
 
     #[test]

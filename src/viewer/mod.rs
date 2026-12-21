@@ -51,8 +51,44 @@ fn doc_width(cols: usize) -> usize {
 /// Events of the main session: the live history, plus everything before a
 /// compaction recovered from the append-only session log at `log`.
 fn main_events(messages: &[Message], log: Option<&Path>) -> Vec<Event> {
-    let text = log.and_then(|path| std::fs::read_to_string(path).ok());
-    lines::session_events(messages, text.as_deref())
+    let tail = log.and_then(|path| read_log_tail(path, MAX_LOG_BYTES));
+    let mut events = lines::session_events(messages, tail.as_ref().map(|(text, _)| text.as_str()));
+    if let (Some((_, skipped)), Some(path)) = (&tail, log) {
+        if *skipped > 0 {
+            events.insert(
+                0,
+                Event::Notice(format!(
+                    "Earlier history ({} MB) is not shown · full log: {}",
+                    skipped / (1024 * 1024),
+                    path.display()
+                )),
+            );
+        }
+    }
+    events
+}
+
+/// The most of a session log the viewer loads: weeks-long sessions write
+/// gigabytes, and only the recent part is worth reading on screen.
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The last `max` bytes of a log, starting at a line boundary, and how many
+/// bytes before it were skipped.
+fn read_log_tail(path: &Path, max: u64) -> Option<(String, u64)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let mut skipped = start;
+    if start > 0 {
+        let cut = buf.iter().position(|&b| b == b'\n').map(|p| p + 1).unwrap_or(buf.len());
+        buf.drain(..cut);
+        skipped += cut as u64;
+    }
+    Some((String::from_utf8_lossy(&buf).into_owned(), skipped))
 }
 
 /// The whole transcript as lines for printing into scrollback.
@@ -954,6 +990,20 @@ mod tests {
     use super::*;
     use lines::ToolCall;
     use serde_json::json;
+
+    #[test]
+    fn huge_logs_are_read_from_the_tail_at_a_line_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let lines: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, &lines).unwrap();
+        let (text, skipped) = read_log_tail(&path, 1_000).unwrap();
+        assert!(text.len() <= 1_000);
+        assert!(text.starts_with("line ") && text.ends_with("line 9999\n"));
+        assert_eq!(skipped as usize + text.len(), lines.len());
+        let (all, none) = read_log_tail(&path, 1 << 30).unwrap();
+        assert_eq!((all.len(), none), (lines.len(), 0));
+    }
 
     fn transcript(n: usize) -> App {
         let mut events = Vec::new();

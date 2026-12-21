@@ -272,6 +272,23 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
 /// Headless text mode writes only the final answer to stdout. With
 /// `--verbose`, tool and subagent activity goes to stderr (colored when stderr
 /// is a terminal), so pipes stay clean.
+/// `Connection lost · retrying in 30s (attempt 7)`; `secs` None means the
+/// retry is under way.
+pub fn retry_status_text(reason: &str, secs: Option<u64>, attempt: u32, discarded_partial: bool) -> String {
+    let cut = if discarded_partial { " mid-reply (partial reply discarded)" } else { "" };
+    format!("{} (attempt {attempt})", retry_countdown(&format!("{reason}{cut}"), secs))
+}
+
+/// `Connection lost · retrying in 30s`.
+fn retry_countdown(reason: &str, secs: Option<u64>) -> String {
+    let when = match secs {
+        None | Some(0) => "retrying now".to_string(),
+        Some(s) if s < 120 => format!("retrying in {s}s"),
+        Some(s) => format!("retrying in {}m {:02}s", s / 60, s % 60),
+    };
+    format!("{reason} · {when}")
+}
+
 pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
     if opts.format == OutputFormat::Text && opts.interactive {
         render_interactive_events(rx, opts).await;
@@ -517,6 +534,28 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 _ => {}
             },
             AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } => {}
+            AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
+                match opts.format {
+                    // Always shown: otherwise a print run waiting out an
+                    // outage looks hung.
+                    OutputFormat::Text => stderr_write(&format!(
+                        "{}\n",
+                        muted(&format!("· {}", retry_status_text(&reason, Some(delay_ms.div_ceil(1000)), attempt, discarded_partial)))
+                    )),
+                    OutputFormat::StreamJson => emit_stream_json(&serde_json::json!({
+                        "type": "system",
+                        "subtype": "api_retry",
+                        "attempt": attempt,
+                        "max_retries": max_retries,
+                        "retry_delay_ms": delay_ms,
+                        "error_status": status,
+                        "error": error,
+                        "discarded_partial": discarded_partial,
+                        "session_id": session_id,
+                    })),
+                    OutputFormat::Json => {}
+                }
+            }
             AgentEvent::Notice(message) => match opts.format {
                 OutputFormat::Text => {
                     if opts.verbose {
@@ -2593,6 +2632,8 @@ struct InteractiveUi {
     read_group: Option<ReadGroup>,
     queued_steers: usize,
     composing: bool,
+    /// A model request is waiting to be retried: (reason, attempt, when).
+    retry: Option<(String, u32, Instant)>,
 }
 
 impl InteractiveUi {
@@ -2618,6 +2659,7 @@ impl InteractiveUi {
             read_group: None,
             queued_steers: 0,
             composing: false,
+            retry: None,
         }
     }
 
@@ -3170,6 +3212,25 @@ impl InteractiveUi {
 
     // ── Notices and results ──
 
+    /// A model request failed and waits to be retried: the status line
+    /// counts down. A reply cut off midway is marked as discarded so the
+    /// half-printed text above is not mistaken for the answer.
+    fn retrying(&mut self, attempt: u32, delay_ms: u64, reason: &str, discarded_partial: bool) {
+        if discarded_partial {
+            self.end_thinking();
+            self.end_text();
+            let color = self.color;
+            let text = format!("{reason} mid-reply · the partial reply above was discarded and will be regenerated");
+            let row = format!(
+                "  {} {}",
+                theme::paint_hex(theme::WARNING, theme::glyph::WARN, color),
+                theme::paint_hex(theme::MUTED, &clip(&text, self.width().saturating_sub(4)), color)
+            );
+            self.print_block(&[row]);
+        }
+        self.retry = Some((reason.to_string(), attempt, Instant::now() + Duration::from_millis(delay_ms)));
+    }
+
     fn notice(&mut self, message: &str) {
         let color = self.color;
         if let Some(text) = message.strip_prefix("Steer ▸") {
@@ -3344,6 +3405,15 @@ impl InteractiveUi {
         let glyph = frames[(elapsed_ms / 120) as usize % frames.len()];
         let verb = self.active_form.clone().unwrap_or_else(|| self.verb.clone());
         let verb = format!("{}…", verb.trim_end_matches('…').trim_end_matches("..."));
+        // Waiting out an outage: the reason and a countdown replace the verb.
+        let verb = match &self.retry {
+            Some((reason, _, at)) => {
+                let left = at.saturating_duration_since(Instant::now());
+                let secs = if left.is_zero() { None } else { Some(left.as_millis().div_ceil(1000) as u64) };
+                retry_countdown(reason, secs)
+            }
+            None => verb,
+        };
         let shimmer_pos = (elapsed_ms / 90) as usize % (verb.chars().count() + 12);
         let verb_styled: String = if color {
             verb.chars()
@@ -3368,6 +3438,9 @@ impl InteractiveUi {
         }
         if self.queued_steers > 0 {
             hints.push((4, format!("{} queued", self.queued_steers)));
+        }
+        if let Some((_, attempt, _)) = &self.retry {
+            hints.push((2, format!("attempt {attempt}")));
         }
         hints.push((1, "esc to interrupt".to_string()));
         let base_w = 2 + theme::str_width(&verb);
@@ -3598,9 +3671,16 @@ impl InteractiveUi {
                     self.prompt_active = false;
                 }
             }
-            AgentEvent::TextDelta(text) => self.feed_text(&text),
-            AgentEvent::ThinkingDelta(text) => self.feed_thinking(&text),
+            AgentEvent::TextDelta(text) => {
+                self.retry = None;
+                self.feed_text(&text)
+            }
+            AgentEvent::ThinkingDelta(text) => {
+                self.retry = None;
+                self.feed_thinking(&text)
+            }
             AgentEvent::AssistantMessage(message) => {
+                self.retry = None;
                 self.end_thinking();
                 if self.md.is_some() {
                     self.end_text();
@@ -3613,11 +3693,17 @@ impl InteractiveUi {
                     }
                 }
             }
-            AgentEvent::ToolStart { id, name, input } => self.tool_start(id, name, input),
+            AgentEvent::ToolStart { id, name, input } => {
+                self.retry = None;
+                self.tool_start(id, name, input)
+            }
             AgentEvent::ToolResult { tool_use_id, name, output, is_error } => {
                 self.tool_result(&tool_use_id, &name, &output, is_error)
             }
             AgentEvent::Notice(message) => self.notice(&message),
+            AgentEvent::Retrying { attempt, delay_ms, reason, discarded_partial, .. } => {
+                self.retrying(attempt, delay_ms, &reason, discarded_partial)
+            }
             AgentEvent::SubagentStart { id, agent_type, description, parent_id, .. } => {
                 self.subagent_start(id, agent_type, description, parent_id)
             }
@@ -3637,6 +3723,7 @@ impl InteractiveUi {
                 self.subagent_end(&id, &status, &summary, duration_ms, tool_calls)
             }
             AgentEvent::Result(result) => {
+                self.retry = None;
                 crate::input::clear_bottom_line();
                 self.print_result(&result);
                 return true;
