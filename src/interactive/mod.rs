@@ -18,7 +18,7 @@ use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::config::Configurer;
-use rustyline::{CompletionType, Context, Editor, Helper};
+use rustyline::{Context, Editor, Helper};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io::IsTerminal;
@@ -30,14 +30,6 @@ use walkdir::WalkDir;
 
 pub fn term_color_enabled(no_color: bool) -> bool {
     !no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
-
-pub(crate) fn paint(code: &str, text: &str, color: bool) -> String {
-    if color {
-        format!("\x1b[{code}m{text}\x1b[0m")
-    } else {
-        text.to_string()
-    }
 }
 
 pub(crate) fn write_out(text: &str) {
@@ -109,12 +101,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         }
     }
     if interrupted {
-        write_out(&format!(
-            "\n  {} {} {}\n",
-            theme::paint_hex(theme::AMBER, "■", color),
-            theme::paint_bold(theme::TEXT, "Interrupted.", color),
-            theme::paint_dim("Session kept · your next prompt can continue.", color)
-        ));
+        write_out(&interrupted_line(color));
     }
 }
 
@@ -141,21 +128,146 @@ pub(crate) async fn run_one_interactive_turn_with(
 }
 
 
+/// Move up `rows` rows and clear everything below: erases the composer so the
+/// transcript keeps only the user-turn echo.
+fn erase_up(rows: usize) {
+    if !std::io::stdout().is_terminal() {
+        return;
+    }
+    let seq = if rows > 0 {
+        format!("\x1b[{rows}A\r\x1b[J")
+    } else {
+        "\r\x1b[J".to_string()
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = std::io::Write::write_all(&mut out, seq.as_bytes());
+    let _ = std::io::Write::flush(&mut out);
+}
+
+/// Blend `hex` toward white by `amount` (0.0–1.0).
+fn lighten(hex: &str, amount: f64) -> String {
+    let hex = hex.trim_start_matches('#');
+    let channel = |i: usize| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0) as f64;
+    let mix = |c: f64| (c + (255.0 - c) * amount).round().clamp(0.0, 255.0) as u8;
+    format!("{:02x}{:02x}{:02x}", mix(channel(0)), mix(channel(2)), mix(channel(4)))
+}
+
+/// Background for the user-turn band: a faint lift of the canvas color. Only
+/// used on truecolor terminals that are not known to be light.
+fn echo_band() -> Option<String> {
+    if !theme::use_truecolor() {
+        return None;
+    }
+    if let Some(bg) = theme::active_background() {
+        return Some(lighten(&bg, 0.07));
+    }
+    let light = std::env::var("COLORFGBG")
+        .ok()
+        .and_then(|v| v.rsplit(';').next().and_then(|b| b.parse::<u8>().ok()))
+        .map(|b| b == 7 || b >= 9)
+        .unwrap_or(false);
+    if light { None } else { Some("373737".to_string()) }
+}
+
+/// The user turn as it stays in scrollback: `> prompt`, muted, on a faint band.
+pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool) -> String {
+    let width = theme::content_width();
+    let band = if color { echo_band() } else { None };
+    let mut out = String::new();
+    let body_w = width.saturating_sub(4).max(10);
+    let mut first = true;
+    for part in text.lines().flat_map(|l| theme::wrap_plain(l, body_w)) {
+        let lead = if first { marker } else { " " };
+        first = false;
+        let used = 2 + theme::str_width(&part);
+        let pad = " ".repeat(width.saturating_sub(used).min(width));
+        match &band {
+            Some(bg) => {
+                out.push_str(&theme::style_hex(Some(marker_hex), Some(bg), "", &format!("{lead} "), true));
+                out.push_str(&theme::style_hex(Some(theme::INACTIVE), Some(bg), "", &format!("{part}{pad}"), true));
+            }
+            None => {
+                out.push_str(&theme::paint_hex(marker_hex, &format!("{lead} "), color));
+                out.push_str(&theme::paint_hex(theme::INACTIVE, &part, color));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `  ⎿  Interrupted · What should Meccha do instead?`
+pub(crate) fn interrupted_line(color: bool) -> String {
+    format!(
+        "  {}  {}{}\n",
+        theme::paint_hex(theme::MUTED, theme::glyph::RESULT, color),
+        theme::paint_hex(theme::ERROR, "Interrupted", color),
+        theme::paint_hex(theme::MUTED, " · What should Meccha do instead?", color)
+    )
+}
+
+/// `  ⎿  first line` then continuation lines aligned under it.
+pub(crate) fn result_block(lines: &[String], color: bool) -> String {
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index == 0 {
+            out.push_str(&format!("  {}  {line}\n", theme::paint_hex(theme::MUTED, theme::glyph::RESULT, color)));
+        } else {
+            out.push_str(&format!("     {line}\n"));
+        }
+    }
+    out
+}
+
+const PLACEHOLDERS: &[&str] = &[
+    "how does @{file} work?",
+    "refactor @{file}",
+    "write a test for @{file}",
+    "fix lint errors",
+    "find and fix a bug in @{file}",
+    "explain this codebase",
+];
+
+fn placeholder(turn: usize, files: &[String]) -> String {
+    let file = files
+        .iter()
+        .find(|f| f.starts_with("src/main") || f.starts_with("src/lib"))
+        .or_else(|| files.iter().find(|f| !f.ends_with(".md") && !f.ends_with(".lock")))
+        .cloned();
+    let candidates: Vec<&str> = PLACEHOLDERS
+        .iter()
+        .copied()
+        .filter(|p| file.is_some() || !p.contains("{file}"))
+        .collect();
+    let pick = candidates[turn % candidates.len()];
+    format!("Try \"{}\"", pick.replace("{file}", file.as_deref().unwrap_or("")))
+}
+
+/// Context warning shown on the footer only when auto-compaction is near.
+fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
+    let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+    let used = estimate as f64 / agent.runtime.context_window.max(1) as f64;
+    let left = (((0.8 - used) / 0.8) * 100.0).clamp(0.0, 100.0).round() as usize;
+    if left > 20 {
+        return None;
+    }
+    let hex = if left <= 5 { theme::ERROR } else { theme::WARNING };
+    Some((format!("Context left until auto-compact: {left}%"), hex))
+}
+
 pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()> {
     let history_path = agent.runtime.config_dir.join("history.txt");
     if let Some(parent) = history_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut editor: Editor<MecchaHelper, DefaultHistory> = Editor::new()?;
-    editor.set_helper(Some(MecchaHelper::new(&agent, color)));
-    editor.set_completion_type(CompletionType::List);
+    let helper = MecchaHelper::new(&agent, color);
+    let shared = helper.shared.clone();
+    editor.set_helper(Some(helper));
     let _ = editor.load_history(&history_path);
-    // Treat a lone Esc as a key press quickly, and clear the input line on it.
+    // Treat a lone Esc as a key press quickly.
     editor.set_keyseq_timeout(Some(25));
-    let _ = editor.bind_sequence(
-        rustyline::KeyEvent::from('\x1b'),
-        rustyline::Cmd::Interrupt,
-    );
+    bind_composer_keys(&mut editor, &shared);
     let saved = &agent.runtime.app_config;
     let mut theme_name = saved.theme.clone().unwrap_or_else(|| "default".to_string());
     if theme_name == "default" && saved.background.is_some() {
@@ -173,181 +285,108 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         theme::clear_screen(color);
     }
     print_banner(&agent, color);
-    for warning in &agent.runtime.loaded.warnings {
-        write_out(&format!(
-            "  {} {}\n",
-            theme::paint_hex(theme::WARNING, "⚠", color),
-            theme::paint_hex(theme::WARNING, &format!("warning: {warning}"), color)
-        ));
-    }
+    print_config_warnings(&agent, color);
+    let mut turn = 0usize;
+    let mut pending: Option<(String, usize)> = None;
     loop {
-        let mode = agent.permissions.current_mode();
         print_workflow_strip(&agent, color);
-        let width = theme::terminal_width();
-        let border_hex = mode_color(mode);
-        let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
-        let ctx_pct = ((estimate as f64 / agent.runtime.context_window.max(1) as f64) * 100.0)
-            .round() as usize;
-        let header = format!(
-            "╭─ {}  ·  {}  ·  {}% ctx ",
-            mode_label(mode),
-            shorten(&agent.model, 20),
-            ctx_pct.min(100)
-        );
-        let header = shorten(&header, width.saturating_sub(1));
-        let fill = width.saturating_sub(theme::visible_width(&header));
-        write_out(&format!(
-            "\n{}{}\n",
-            theme::paint_hex(border_hex, &header, color),
-            theme::paint_hex(theme::SUBTLE, &"─".repeat(fill), color)
-        ));
-        let prompt_text = if color {
-            format!(
-                "{} {} ",
-                theme::paint_hex(theme::SUBTLE, "│", true),
-                theme::paint_bold(border_hex, "❯", true)
-            )
-        } else {
-            "│ ❯ ".to_string()
-        };
-        let prompt_text = theme::paint_prompt_canvas(prompt_text, color);
-        let bottom_border = format!(
-            "{}{}\n",
-            theme::paint_hex(border_hex, "╰", color),
-            theme::paint_hex(theme::SUBTLE, &"─".repeat(width.saturating_sub(1)), color)
-        );
-        match editor.readline(&prompt_text) {
+        let width = theme::content_width();
+        let files = collect_project_files(&agent.runtime.cwd);
+        {
+            let mode = agent.permissions.current_mode();
+            let mut state = shared.state.lock().unwrap();
+            state.mode = mode;
+            state.bypass_allowed = agent.runtime.initial_permission_mode
+                == PermissionMode::BypassPermissions
+                || mode == PermissionMode::BypassPermissions;
+            state.width = width;
+            state.placeholder = placeholder(turn, &files);
+            state.context_note = context_note(&agent);
+            state.show_shortcuts = false;
+            state.action = None;
+            state.accept_override = None;
+            state.menu_dismissed = None;
+            state.saved_input = None;
+            state.last_line = pending.as_ref().map(|(l, _)| l.clone()).unwrap_or_default();
+        }
+        *shared.files.lock().unwrap() = files;
+        turn += 1;
+        write_out("\n");
+        let raw_prompt = composer_prompt(width, "", false);
+        let (initial, cursor) = pending.take().unwrap_or_default();
+        let cursor = cursor.min(initial.len());
+        let result = editor.readline_with_initial(&raw_prompt, (&initial[..cursor], &initial[cursor..]));
+        let chosen_mode = shared.state.lock().unwrap().mode;
+        if chosen_mode != agent.permissions.current_mode() {
+            agent.permissions.set_mode(chosen_mode);
+        }
+        let cols = theme::terminal_width();
+        match result {
             Ok(line) => {
-                write_out(&bottom_border);
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+                let rows = layout_end_row(&format!("{raw_prompt}{line}"), cols) + 1;
+                let override_line = shared.state.lock().unwrap().accept_override.take();
+                let trimmed_raw = line.trim().to_string();
+                if trimmed_raw.is_empty() {
+                    erase_up(rows + 1);
                     continue;
                 }
-                let _ = editor.add_history_entry(trimmed);
+                erase_up(rows);
+                let _ = editor.add_history_entry(trimmed_raw.as_str());
+                let line = override_line.unwrap_or(trimmed_raw);
+                let trimmed = line.as_str();
                 if trimmed == "?" {
+                    write_out(&user_echo(trimmed, theme::glyph::USER, theme::MUTED, color));
                     print_command_palette(&agent, color);
                     continue;
                 }
                 if let Some(lesson) = trimmed.strip_prefix('#') {
-                    let lesson = lesson.trim();
-                    if lesson.is_empty() {
-                        write_out(&format!(
-                            "  {}\n",
-                            theme::paint_dim("Usage: # <durable lesson to remember>", color)
-                        ));
-                        continue;
-                    }
-                    match evolve::record_lesson(&agent.runtime.cwd, lesson) {
-                        Ok(_) => {
-                            agent
-                                .system_prompt
-                                .push_str(&format!("\n- Learned lesson: {lesson}\n"));
-                            write_out(&format!(
-                                "  {} {} {}\n",
-                                theme::paint_hex(theme::SUCCESS, "✓", color),
-                                theme::paint_bold(theme::TEXT, "Remembered:", color),
-                                theme::paint_hex(theme::TEXT, lesson, color)
-                            ));
-                            write_out(&format!(
-                                "  {}\n",
-                                theme::paint_dim(
-                                    "Saved to .meccha/lessons.jsonl · active now and in future sessions.",
-                                    color
-                                )
-                            ));
-                        }
-                        Err(err) => write_out(&format!(
-                            "  {} {}\n",
-                            theme::paint_hex(theme::ERROR, "✗", color),
-                            theme::paint_hex(theme::ERROR, &format!("Could not save lesson: {err:#}"), color)
-                        )),
-                    }
+                    remember(&mut agent, lesson.trim(), color);
                     continue;
                 }
                 if let Some(command) = trimmed.strip_prefix('!') {
-                    if command.trim().is_empty() {
-                        write_out("Usage: !<shell command>\n");
-                        continue;
-                    }
-                    let ctx = agent.tool_context();
-                    let input_json = json!({"command": command.trim(), "timeout": 120000});
-                    let input = crate::input::TurnInput::start(false);
-                    let session = input.as_ref().map(|input| input.session());
-                    let mut run = Box::pin(crate::tools::shell::run_bash(&ctx, &input_json));
-                    let mut outcome = None;
-                    let mut interrupted = false;
-                    if let Some(session) = session.as_ref() {
-                        tokio::select! {
-                            res = &mut run => { outcome = Some(res); }
-                            _ = session.wait_interrupt() => { interrupted = true; }
-                        }
-                    } else {
-                        tokio::select! {
-                            res = &mut run => { outcome = Some(res); }
-                            _ = tokio::signal::ctrl_c() => { interrupted = true; }
-                        }
-                    }
-                    drop(run);
-                    drop(input);
-                    if interrupted {
-                        write_out(&format!(
-                            "\n  {} {}\n",
-                            theme::paint_hex(theme::AMBER, "■", color),
-                            theme::paint_bold(theme::TEXT, "Command interrupted.", color)
-                        ));
-                        continue;
-                    }
-                    let Some(outcome) = outcome else {
-                        write_out(&format!(
-                            "  {} {}\n",
-                            theme::paint_hex(theme::ERROR, "✗", color),
-                            theme::paint_hex(theme::ERROR, "Command did not return a result.", color)
-                        ));
-                        continue;
-                    };
-                    if !outcome.output.is_empty() {
-                        let col = if outcome.is_error { theme::ERROR } else { theme::TEXT };
-                        let max_lines = 60usize;
-                        let lines: Vec<&str> = outcome.output.lines().collect();
-                        for output_line in lines.iter().take(max_lines) {
-                            write_out(&format!(
-                                "  {}\n",
-                                theme::paint_hex(col, output_line, color)
-                            ));
-                        }
-                        if lines.len() > max_lines {
-                            write_out(&format!(
-                                "  {}\n",
-                                theme::paint_dim(
-                                    &format!("… +{} lines", lines.len() - max_lines),
-                                    color
-                                )
-                            ));
-                        }
-                    }
+                    run_shell(&agent, command.trim(), color).await;
                     continue;
                 }
+                write_out(&user_echo(trimmed, theme::glyph::USER, theme::MUTED, color));
                 if trimmed.starts_with('/') {
                     match handle_slash(&mut agent, trimmed, color, verbose).await {
                         Ok(true) => break,
                         Ok(false) => {}
-                        Err(err) => write_out(&format!(
-                            "  {} {}\n",
-                            theme::paint_hex(theme::ERROR, "✗", color),
-                            theme::paint_hex(theme::ERROR, &format!("Error: {err:#}"), color)
-                        )),
+                        Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
                     }
                     continue;
                 }
                 run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
             }
             Err(ReadlineError::Interrupted) => {
-                write_out(&bottom_border);
-                write_out(&prompt_hint(color, "Input cancelled."));
-                continue;
+                let (action, saved_input, hint) = {
+                    let mut state = shared.state.lock().unwrap();
+                    (state.action.take(), state.saved_input.take(), state.last_hint.clone())
+                };
+                let saved_line = saved_input.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
+                let rows = layout_end_row(&format!("{raw_prompt}{saved_line}{hint}"), cols) + 1;
+                erase_up(rows + 1);
+                pending = saved_input;
+                match action {
+                    Some(ComposerAction::ClearScreen) => {
+                        if color && theme::active_background().is_some() {
+                            theme::clear_screen(color);
+                        } else {
+                            write_out("\x1b[2J\x1b[H");
+                        }
+                        print_banner_compact(&agent, color);
+                    }
+                    Some(ComposerAction::Transcript) => {
+                        if let Err(err) = handle_slash(&mut agent, "/transcript", color, verbose).await {
+                            write_out(&theme::status_err(&format!("{err:#}"), color));
+                        }
+                    }
+                    None => {}
+                }
             }
             Err(ReadlineError::Eof) => {
-                write_out(&bottom_border);
+                let rows = layout_end_row(&raw_prompt, cols) + 1;
+                erase_up(rows + 1);
                 break;
             }
             Err(err) => {
@@ -377,6 +416,94 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     }
     theme::reset_canvas();
     Ok(())
+}
+
+/// `# lesson`: save a durable lesson and confirm under the echo.
+fn remember(agent: &mut Agent, lesson: &str, color: bool) {
+    write_out(&user_echo(&format!("# {lesson}"), "#", theme::MODE_MEMORY, color));
+    if lesson.is_empty() {
+        write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a lesson after #, e.g. # run tests with cargo nextest", color)], color));
+        return;
+    }
+    match evolve::record_lesson(&agent.runtime.cwd, lesson) {
+        Ok(_) => {
+            agent
+                .system_prompt
+                .push_str(&format!("\n- Learned lesson: {lesson}\n"));
+            write_out(&result_block(
+                &[format!(
+                    "{} {}",
+                    theme::paint_hex(theme::TEXT, "Remembered", color),
+                    theme::paint_hex(theme::MUTED, "· saved to .meccha/lessons.jsonl", color)
+                )],
+                color,
+            ));
+        }
+        Err(err) => write_out(&result_block(
+            &[theme::paint_hex(theme::ERROR, &format!("Could not save lesson: {err:#}"), color)],
+            color,
+        )),
+    }
+}
+
+/// `! command`: run a shell command directly and show its output under the echo.
+async fn run_shell(agent: &Agent, command: &str, color: bool) {
+    write_out(&user_echo(&format!("! {command}"), "!", theme::MODE_SHELL, color));
+    if command.is_empty() {
+        write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a command after !, e.g. ! git status", color)], color));
+        return;
+    }
+    let ctx = agent.tool_context();
+    let input_json = json!({"command": command, "timeout": 120000});
+    let input = crate::input::TurnInput::start(false);
+    let session = input.as_ref().map(|input| input.session());
+    let mut run = Box::pin(crate::tools::shell::run_bash(&ctx, &input_json));
+    let mut outcome = None;
+    let mut interrupted = false;
+    if let Some(session) = session.as_ref() {
+        tokio::select! {
+            res = &mut run => { outcome = Some(res); }
+            _ = session.wait_interrupt() => { interrupted = true; }
+        }
+    } else {
+        tokio::select! {
+            res = &mut run => { outcome = Some(res); }
+            _ = tokio::signal::ctrl_c() => { interrupted = true; }
+        }
+    }
+    drop(run);
+    drop(input);
+    if interrupted {
+        write_out(&interrupted_line(color));
+        return;
+    }
+    let Some(outcome) = outcome else {
+        write_out(&result_block(&[theme::paint_hex(theme::ERROR, "Command did not return a result", color)], color));
+        return;
+    };
+    let width = theme::content_width().saturating_sub(5).max(20);
+    let hex = if outcome.is_error { theme::ERROR } else { theme::TEXT };
+    let all: Vec<&str> = outcome.output.trim_end().lines().collect();
+    if all.iter().all(|l| l.trim().is_empty()) {
+        write_out(&result_block(&[theme::paint_hex(theme::MUTED, "(No output)", color)], color));
+        return;
+    }
+    let max_lines = 30usize;
+    let mut lines: Vec<String> = all
+        .iter()
+        .take(max_lines)
+        .map(|l| theme::paint_hex(hex, &theme::truncate_visible(&l.replace('\t', "    "), width), color))
+        .collect();
+    if all.len() > max_lines {
+        lines.push(theme::paint_hex(theme::MUTED, &format!("… +{} lines", all.len() - max_lines), color));
+    }
+    write_out(&result_block(&lines, color));
+}
+
+fn print_config_warnings(agent: &Agent, color: bool) {
+    for warning in &agent.runtime.loaded.warnings {
+        write_out(&theme::status_warn(warning, color));
+    }
 }
 
 #[allow(dead_code)]

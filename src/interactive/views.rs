@@ -11,26 +11,6 @@ pub(crate) fn shorten(text: &str, max: usize) -> String {
     }
 }
 
-pub(crate) fn mode_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Default => "default",
-        PermissionMode::AcceptEdits => "accept edits",
-        PermissionMode::Plan => "plan",
-        PermissionMode::BypassPermissions => "bypass",
-        PermissionMode::DontAsk => "don't ask",
-    }
-}
-
-pub(crate) fn mode_color(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Default => theme::SUBTLE,
-        PermissionMode::AcceptEdits => theme::BRAND,
-        PermissionMode::Plan => theme::LAVENDER,
-        PermissionMode::BypassPermissions => theme::MAGENTA,
-        PermissionMode::DontAsk => theme::MUTED,
-    }
-}
-
 pub(crate) fn subagent_short(id: &str) -> String {
     let tail = id
         .rsplit(['-', '_'])
@@ -92,220 +72,174 @@ pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
     None
 }
 
-pub(crate) fn print_banner(agent: &Agent, color: bool) {
-    let width = theme::terminal_width().min(100).max(64);
-    let inner = width.saturating_sub(4);
-    let left_w = 18usize;
-    let right_max = inner.saturating_sub(left_w + 2).max(20);
-    let mascot = [
-        ("      ╱╲   ╱╲", theme::BRAND_BRIGHT),
-        ("     ╱  ╲ ╱  ╲", theme::BRAND),
-        ("    (  ●   ●  )", theme::BRAND_BRIGHT),
-        ("     ╲   ▄   ╱", theme::BRAND),
-        ("      ╲_____╱", theme::AMBER),
-    ];
-    let protocol = agent.runtime.provider.config.protocol.to_string();
-    let base = agent
+/// Provider host without scheme or trailing slash: `api.example.com`.
+fn provider_host(agent: &Agent) -> String {
+    agent
         .runtime
         .provider
         .config
         .base_url
         .trim_start_matches("http://")
         .trim_start_matches("https://")
-        .trim_end_matches('/');
-    let auth = if agent.runtime.provider.config.resolved_api_key().is_some() {
-        "auth configured"
-    } else {
-        "keyless"
-    };
-    let cwd = match git_branch(&agent.runtime.cwd) {
-        Some(branch) => format!("{} · git {branch}", theme::short_path(&agent.runtime.cwd)),
-        None => theme::short_path(&agent.runtime.cwd),
-    };
-    let mode = agent.permissions.current_mode();
-    let access = format!(
-        "{} · auto-review {}",
-        mode,
-        if agent.runtime.auto_verify { "on" } else { "off" }
+        .trim_end_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// `~/code/project · main`, shortened in the middle to fit `max` columns.
+fn cwd_line(agent: &Agent, max: usize) -> String {
+    let branch = git_branch(&agent.runtime.cwd);
+    let reserve = branch.as_ref().map(|b| theme::str_width(b) + 3).unwrap_or(0);
+    let path = middle_ellipsis(
+        &theme::short_path(&agent.runtime.cwd),
+        max.saturating_sub(reserve).max(12),
     );
-    let session_short: String = agent.session_id.chars().take(8).collect();
-    let rows: Vec<(&str, String)> = vec![
-        ("", "Welcome back · local-first coding agent".to_string()),
-        ("model", agent.model.clone()),
-        (
-            "provider",
-            format!("{protocol} · {base} · {auth}"),
-        ),
-        ("directory", cwd),
-        ("access", access),
-        ("theme", theme::theme_display()),
-        ("session", session_short),
-    ];
-    let count = mascot.len().max(rows.len());
-    let mut lines = Vec::new();
-    for i in 0..count {
-        let left = if i < mascot.len() {
-            let (text, hex) = mascot[i];
-            theme::pad_visible(&theme::paint_hex(hex, text, color), left_w)
-        } else {
-            " ".repeat(left_w)
-        };
-        let right = if i < rows.len() {
-            let (label, value) = &rows[i];
-            let shown = shorten(value, right_max);
-            if label.is_empty() {
-                theme::paint_bold(theme::TEXT, &shown, color)
-            } else {
-                format!(
-                    "{} {}",
-                    theme::paint_hex(theme::MUTED, &format!("{:<9}", label), color),
-                    theme::paint_hex(theme::TEXT, &shown, color)
-                )
-            }
-        } else {
-            String::new()
-        };
-        lines.push(format!("{left}  {right}"));
+    match branch {
+        Some(branch) => format!("{path} · {branch}"),
+        None => path,
     }
-    lines.push(String::new());
-    let tips = if width >= 90 {
-        "/ commands · Tab complete · @ files · ! shell · # remember · ? shortcuts"
+}
+
+/// The welcome lines inside the box, as (plain text, styled text) pairs.
+pub(crate) fn banner_lines(
+    model: &str,
+    host: &str,
+    cwd: &str,
+    color: bool,
+) -> Vec<(String, String)> {
+    let title_plain = format!("✻ Welcome to Meccha  v{VERSION}");
+    let title = format!(
+        "{} {}  {}",
+        theme::paint_hex(theme::BRAND, "✻", color),
+        theme::paint_bold(theme::TEXT, "Welcome to Meccha", color),
+        theme::paint_hex(theme::MUTED, &format!("v{VERSION}"), color)
+    );
+    let model_line = if host.is_empty() {
+        model.to_string()
     } else {
-        "/ commands · Tab complete · @ files · ! shell · # remember"
+        format!("{model} · {host}")
     };
-    for (index, part) in theme::wrap_plain(tips, inner.saturating_sub(5).max(20)).iter().enumerate() {
-        if index == 0 {
-            lines.push(format!(
-                "{} {}",
-                theme::paint_bold(theme::BRAND_BRIGHT, "Tips", color),
-                theme::paint_dim(part, color)
-            ));
-        } else {
-            lines.push(format!("     {}", theme::paint_dim(part, color)));
-        }
+    vec![
+        (title_plain, title),
+        (String::new(), String::new()),
+        (format!("  {model_line}"), format!("  {}", theme::paint_hex(theme::MUTED, &model_line, color))),
+        (format!("  {cwd}"), format!("  {}", theme::paint_hex(theme::MUTED, cwd, color))),
+    ]
+}
+
+/// A plain rounded box sized to its content, never wider than `max_width`.
+pub(crate) fn content_box(lines: &[(String, String)], border: &str, max_width: usize, color: bool) -> String {
+    let content_w = lines.iter().map(|(p, _)| theme::str_width(p)).max().unwrap_or(0);
+    let width = (content_w + 4).max(44).min(max_width.max(20));
+    let inner = width - 4;
+    let mut out = String::new();
+    out.push_str(&theme::paint_hex(border, &format!("╭{}╮", "─".repeat(width - 2)), color));
+    out.push('\n');
+    for (_, styled) in lines {
+        let cut = theme::truncate_visible(styled, inner);
+        out.push_str(&theme::paint_hex(border, "│ ", color));
+        out.push_str(&theme::pad_visible(&cut, inner));
+        out.push_str(&theme::paint_hex(border, " │", color));
+        out.push('\n');
     }
-    lines.push(format!(
-        "     {}",
-                    theme::paint_dim("Esc cancels input · Ctrl+C interrupts turns · type while working to steer · Ctrl+D exits", color)
+    out.push_str(&theme::paint_hex(border, &format!("╰{}╯", "─".repeat(width - 2)), color));
+    out.push('\n');
+    out
+}
+
+pub(crate) fn print_banner(agent: &Agent, color: bool) {
+    let max_width = theme::content_width();
+    let cwd = cwd_line(agent, max_width.saturating_sub(8).min(56));
+    let lines = banner_lines(&agent.model, &provider_host(agent), &cwd, color);
+    write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
+}
+
+/// One-line header used after Ctrl+L and /clear.
+pub(crate) fn print_banner_compact(agent: &Agent, color: bool) {
+    let width = theme::content_width();
+    let lead = format!("✻ Meccha v{VERSION} · {} · ", agent.model);
+    let cwd = cwd_line(agent, width.saturating_sub(theme::str_width(&lead) + 2));
+    write_out(&format!(
+        "{} {}\n",
+        theme::paint_hex(theme::BRAND, "✻", color),
+        theme::paint_hex(
+            theme::MUTED,
+            &format!("Meccha v{VERSION} · {} · {cwd}", agent.model),
+            color
+        )
     ));
-    let banner = theme::rounded_box(
-        &format!("Meccha v{VERSION}"),
-        &lines,
-        theme::BRAND,
-        theme::BRAND_BRIGHT,
-        color,
-        width,
-    );
-    write_out(&format!("\n{banner}"));
 }
 
 pub(crate) fn print_command_palette(agent: &Agent, color: bool) {
     let entries = all_slash_entries(agent);
-    let width = theme::terminal_width().min(112).max(48);
-    let cmd_width = 4usize;
-    let desc_indent = 4 + 22 + 2;
-    let desc_width = width.saturating_sub(desc_indent + 2).max(24);
-    write_out(&format!(
-        "\n  {}\n",
-        theme::paint_bold(theme::BRAND_BRIGHT, "Meccha commands", color)
-    ));
-    let mut last_group = "";
+    let mut groups: Vec<(&str, Vec<&SlashEntry>)> = Vec::new();
     for entry in &entries {
-        if entry.group != last_group {
-            write_out(&format!(
-                "\n  {}\n",
-                theme::paint_bold(theme::LAVENDER, &entry.group, color)
-            ));
-            last_group = &entry.group;
-        }
-        let parts = theme::wrap_plain(&entry.description, desc_width);
-        for (index, part) in parts.iter().enumerate() {
-            if index == 0 {
-                write_out(&format!(
-                    "{}{}  {}\n",
-                    " ".repeat(cmd_width),
-                    theme::paint_bold(
-                        theme::BRAND_BRIGHT,
-                        &format!("{:<22}", entry.name),
-                        color
-                    ),
-                    theme::paint_dim(part, color)
-                ));
-            } else {
-                write_out(&format!(
-                    "{}{}\n",
-                    " ".repeat(desc_indent),
-                    theme::paint_dim(part, color)
-                ));
-            }
+        match groups.iter_mut().find(|(g, _)| *g == entry.group) {
+            Some((_, list)) => list.push(entry),
+            None => groups.push((&entry.group, vec![entry])),
         }
     }
-    let hint = "Tab completes · / palette · @ files · ! shell · # remembers a lesson · Esc cancels input · Ctrl+C interrupts turns · type while working to steer · Ctrl+D exits";
-    write_out("\n");
-    for part in theme::wrap_plain(hint, width.saturating_sub(4).max(24)) {
-        write_out(&format!(
-            "  {}\n",
-            theme::paint_dim(&part, color)
-        ));
+    let name_w = entries
+        .iter()
+        .map(|e| theme::str_width(&e.name))
+        .max()
+        .unwrap_or(0)
+        .min(24);
+    for (index, (group, list)) in groups.iter().enumerate() {
+        if index > 0 {
+            write_out("\n");
+        }
+        out_heading(group, color);
+        let rows: Vec<(String, String, String)> = list
+            .iter()
+            .map(|e| {
+                let name = format!(
+                    "{}{}",
+                    theme::paint_hex(theme::TEXT, e.command(), color),
+                    if e.args().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", theme::paint_hex(theme::MUTED, e.args(), color))
+                    }
+                );
+                (String::new(), theme::pad_visible(&name, name_w), e.description.clone())
+            })
+            .collect();
+        out_list(&rows, color);
     }
     write_out("\n");
+    out_heading("Shortcuts", color);
+    for row in shortcuts_panel(out_width().saturating_sub(2), color) {
+        write_out(&format!("  {row}\n"));
+    }
 }
 
 pub(crate) fn print_workflow_overview(color: bool) {
-    let width = theme::terminal_width().min(112).max(48);
-    let name_width = 20usize;
-    let indent = 4 + name_width + 2;
-    let desc_width = width.saturating_sub(indent + 2).max(24);
-    write_out(&format!(
-        "\n  {}\n",
-        theme::paint_bold(theme::BRAND_BRIGHT, "Workflow toolkit", color)
-    ));
-    for part in theme::wrap_plain(
-        "Optional, composable stations. Use only what the task needs; normal prompts stay free-form.",
-        width.saturating_sub(4).max(24),
-    ) {
-        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
-    }
-    write_out("\n");
+    out_heading("Workflow", color);
     let rows = [
-        ("/goal <mission>", "Persist a long-horizon mission with criteria, facts, and next steps; auto-continue and audit before finishing"),
-        ("/spec <task>", "Capture goal, constraints, non-goals, acceptance criteria, and test plan in .meccha/specs/"),
-        ("/plan [task]", "Enter plan mode, or ask for an implementation plan before editing"),
-        ("/research <question>", "Gather sources, cross-check claims, and report with citations"),
-        ("/review [focus]", "Independent code-reviewer pass over the current diff"),
-        ("/ux [focus]", "Interface UX audit with the ux-reviewer subagent"),
-        ("/verify [focus]", "Run focused checks and report evidence, gaps, and residual risk"),
-        ("/ship [message]", "Verify, review, and create a clean local commit (add 'push' to push)"),
-        ("/learn <lesson>", "Save a durable lesson for future sessions"),
-        ("/evolve [name]", "Turn a session into a reusable skill"),
+        ("/goal <mission>", "Persist a mission; keep working and audit before finishing"),
+        ("/spec <task>", "Write goal, constraints, and acceptance criteria"),
+        ("/plan [task]", "Plan before editing"),
+        ("/research <question>", "Gather and cross-check sources, cite them"),
+        ("/review [focus]", "Independent review of the current diff"),
+        ("/ux [focus]", "Interface audit with the ux-reviewer"),
+        ("/verify [focus]", "Run focused checks and report evidence"),
+        ("/ship [message]", "Verify, review, and commit"),
+        ("/learn <lesson>", "Save a lesson for future sessions"),
+        ("/evolve [name]", "Turn this session into a reusable skill"),
     ];
-    for (name, desc) in rows {
-        let parts = theme::wrap_plain(desc, desc_width);
-        for (index, part) in parts.iter().enumerate() {
-            if index == 0 {
-                write_out(&format!(
-                    "    {}  {}\n",
-                    theme::paint_bold(theme::BRAND_BRIGHT, &format!("{name:<name_width$}"), color),
-                    theme::paint_dim(part, color)
-                ));
-            } else {
-                write_out(&format!(
-                    "{}{}\n",
-                    " ".repeat(indent),
-                    theme::paint_dim(part, color)
-                ));
-            }
-        }
-    }
-    let footer = "No mandatory pipeline: reorder, skip, or mix stations freely. Subagents: Explore · Plan · researcher · code-reviewer · test-runner · ux-reviewer · file-picker · general-purpose.";
+    let list: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|(name, desc)| (String::new(), theme::paint_hex(theme::TEXT, name, color), desc.to_string()))
+        .collect();
+    out_list(&list, color);
     write_out("\n");
-    for part in theme::wrap_plain(footer, width.saturating_sub(4).max(24)) {
-        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
-    }
+    out_note("Every station is optional. Use them in any order, or not at all.", color);
 }
 
 pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
-    let width = theme::terminal_width().min(100).max(48);
     let todos = agent.state.todos.lock().unwrap().clone();
     let mission = agent.state.mission.lock().unwrap().clone();
     let sub_count = agent.state.subagents.lock().unwrap().len();
@@ -314,274 +248,101 @@ pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(mission) = &mission {
-        let (icon, col) = match mission.status.as_str() {
-            "blocked" => ("✗", theme::ERROR),
-            "done" => ("☒", theme::SUCCESS),
-            _ => ("◎", theme::AMBER),
-        };
         let total = mission.criteria.len();
         let done = mission.done_criteria();
-        let label = if total > 0 {
-            format!("goal {done}/{total} ({})", mission.status)
+        parts.push(if total > 0 {
+            format!("goal {done}/{total} · {}", mission.status)
         } else {
-            format!("goal ({})", mission.status)
-        };
-        parts.push(format!(
-            "{} {} · /goal",
-            theme::paint_hex(col, icon, color),
-            theme::paint_hex(col, &label, color)
-        ));
+            format!("goal · {}", mission.status)
+        });
     }
     if !todos.is_empty() {
-        let mut done = 0usize;
-        let mut active = 0usize;
-        let mut pending = 0usize;
-        let mut active_text = String::new();
-        for todo in &todos {
-            let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-            match status {
-                "completed" => done += 1,
-                "in_progress" => {
-                    active += 1;
-                    active_text = todo
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
-                _ => pending += 1,
-            }
-        }
-        parts.push(format!(
-            "{} {}",
-            theme::paint_hex(theme::SUCCESS, "☒", color),
-            theme::paint_dim(&format!("{done} done"), color)
-        ));
-        if active > 0 {
-            parts.push(format!(
-                "{} {}",
-                theme::paint_hex(theme::AMBER, "◐", color),
-                theme::paint_hex(theme::TEXT, &format!("{active} active"), color)
-            ));
-            if !active_text.trim().is_empty() {
-                parts.push(theme::paint_dim(&shorten(&active_text, width / 3), color));
-            }
-        }
-        if pending > 0 {
-            parts.push(format!(
-                "{} {}",
-                theme::paint_hex(theme::MUTED, "☐", color),
-                theme::paint_dim(&format!("{pending} pending"), color)
-            ));
-        }
-        parts.push(theme::paint_dim("/todos", color));
+        let done = todos
+            .iter()
+            .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
+            .count();
+        parts.push(format!("todos {done}/{}", todos.len()));
     }
     if sub_count > 0 {
-        parts.push(format!(
-            "{} {}",
-            theme::paint_hex(theme::LAVENDER, "◆", color),
-            theme::paint_dim(
-                &format!(
-                    "{sub_count} subagent{} · /subagents",
-                    if sub_count == 1 { "" } else { "s" }
-                ),
-                color
-            )
-        ));
+        parts.push(format!("{sub_count} subagent{}", if sub_count == 1 { "" } else { "s" }));
     }
-    write_out(&format!("  {}\n", parts.join("  ·  ")));
+    write_out(&format!(
+        "\n{}",
+        theme::status_note(&parts.join(" · "), color)
+    ));
 }
 
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
     let state = agent.harness_state();
-    let width = theme::terminal_width().min(110).max(48);
-    let body_width = width.saturating_sub(6).max(28);
     let Some(mission) = &state.mission else {
-        write_out("\n");
-        for part in theme::wrap_plain(
-            "No active long-horizon mission. Use /goal <goal> to persist a mission. Meccha will keep working through open criteria, survive compaction and resume, and run an independent read-only audit before treating it as complete.",
-            body_width,
-        ) {
-            write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
-        }
-        let open = state.open_work_lines();
-        if !open.is_empty() {
-            write_out(&format!(
-                "\n  {} {}\n",
-                theme::paint_dim("Session ledger:", color),
-                theme::paint_dim(&format!("{} open item(s) in todos/tasks", open.len()), color)
-            ));
-        }
-        write_out(&format!(
-            "  {}\n",
-            theme::paint_dim("Examples: /goal map the target's external attack surface · /goal status · /goal clear", color)
-        ));
+        out_note("No active mission. /goal <goal> sets one; Meccha keeps working through its criteria and audits before finishing.", color);
         return;
     };
-    let (status_icon, status_col) = match mission.status.as_str() {
-        "blocked" => ("✗", theme::ERROR),
-        "done" => ("☒", theme::SUCCESS),
-        _ => ("◐", theme::AMBER),
+    let status_hex = match mission.status.as_str() {
+        "blocked" => theme::ERROR,
+        "done" => theme::SUCCESS,
+        _ => theme::WARNING,
     };
-    write_out(&format!(
-        "\n  {} {} {}\n",
-        theme::paint_bold(theme::BRAND_BRIGHT, "Long-horizon mission", color),
-        theme::paint_hex(status_col, status_icon, color),
-        theme::paint_hex(status_col, &mission.status, color)
-    ));
-    for (index, part) in theme::wrap_plain(mission.goal.trim(), body_width).iter().enumerate() {
-        if index == 0 {
-            write_out(&format!(
-                "  {} {}\n",
-                theme::paint_hex(theme::MUTED, &format!("{:<11}", "goal"), color),
-                theme::paint_hex(theme::TEXT, part, color)
-            ));
-        } else {
-            write_out(&format!("  {} {}\n", " ".repeat(11), theme::paint_hex(theme::TEXT, part, color)));
-        }
-    }
+    out_heading("Mission", color);
     let total = mission.criteria.len();
     let done = mission.done_criteria();
-    let when = mission
-        .updated_at
-        .get(..16)
-        .unwrap_or(&mission.updated_at)
-        .replace('T', " ");
-    let progress = format!(
-        "{when} UTC · {done}/{total} criteria done · {} fact{} · {} artifact{}",
-        mission.facts.len(),
-        if mission.facts.len() == 1 { "" } else { "s" },
-        mission.artifacts.len(),
-        if mission.artifacts.len() == 1 { "" } else { "s" }
-    );
-    for (index, part) in theme::wrap_plain(&progress, width.saturating_sub(16).max(24)).iter().enumerate() {
-        if index == 0 {
-            write_out(&format!(
-                "  {} {}\n",
-                theme::paint_hex(theme::MUTED, &format!("{:<11}", "progress"), color),
-                theme::paint_dim(part, color)
-            ));
-        } else {
-            write_out(&format!("  {} {}\n", " ".repeat(11), theme::paint_dim(part, color)));
-        }
+    let mut rows: Vec<(&str, String)> = vec![
+        ("goal", mission.goal.trim().to_string()),
+        ("status", theme::paint_hex(status_hex, &mission.status, color)),
+    ];
+    if total > 0 {
+        rows.push(("criteria", format!("{done} of {total} done")));
     }
-    let write_items = |label: &str, items: &[String], color: bool| {
-        if items.is_empty() {
-            return;
-        }
-        write_out(&format!(
-            "  {}\n",
-            theme::paint_hex(theme::LAVENDER, &format!("{label}:"), color)
+    if !mission.facts.is_empty() || !mission.artifacts.is_empty() {
+        rows.push((
+            "evidence",
+            format!(
+                "{} fact{} · {} artifact{}",
+                mission.facts.len(),
+                if mission.facts.len() == 1 { "" } else { "s" },
+                mission.artifacts.len(),
+                if mission.artifacts.len() == 1 { "" } else { "s" }
+            ),
         ));
-        for item in items.iter().take(12) {
-            for (index, part) in theme::wrap_plain(item, body_width.saturating_sub(4)).iter().enumerate() {
-                if index == 0 {
-                    write_out(&format!(
-                        "    {} {}\n",
-                        theme::paint_dim("·", color),
-                        theme::paint_hex(theme::TEXT, part, color)
-                    ));
-                } else {
-                    write_out(&format!("      {}\n", theme::paint_hex(theme::TEXT, part, color)));
-                }
-            }
-        }
-        if items.len() > 12 {
-            write_out(&format!(
-                "    {}\n",
-                theme::paint_dim(&format!("… +{} more", items.len() - 12), color)
-            ));
-        }
-    };
+    }
+    out_kv(&rows, color);
+    let width = out_width().saturating_sub(8);
     if !mission.criteria.is_empty() {
-        write_out(&format!(
-            "  {}\n",
-            theme::paint_hex(theme::LAVENDER, "Criteria:", color)
-        ));
-        for criterion in mission.criteria.iter().take(16) {
-            let (mark, col) = match criterion.status.as_str() {
-                "done" => ("✓", theme::SUCCESS),
-                "in_progress" => ("◐", theme::AMBER),
-                "blocked" => ("✗", theme::ERROR),
-                _ => ("☐", theme::MUTED),
+        write_out("\n");
+        for criterion in mission.criteria.iter().take(12) {
+            let (mark, hex) = match criterion.status.as_str() {
+                "done" => (theme::glyph::CHECK, theme::SUCCESS),
+                "blocked" => (theme::glyph::CROSS, theme::ERROR),
+                "in_progress" => (theme::glyph::TODO_ACTIVE, theme::WARNING),
+                _ => (theme::glyph::TODO_OPEN, theme::MUTED),
             };
-            let text = if criterion.evidence.trim().is_empty() {
-                criterion.text.clone()
-            } else {
-                format!("{} — {}", criterion.text, criterion.evidence)
-            };
-            for (index, part) in theme::wrap_plain(&text, body_width.saturating_sub(4)).iter().enumerate() {
-                if index == 0 {
-                    write_out(&format!(
-                        "    {} {}\n",
-                        theme::paint_hex(col, mark, color),
-                        theme::paint_hex(if criterion.status == "done" { theme::MUTED } else { theme::TEXT }, part, color)
-                    ));
-                } else {
-                    write_out(&format!("      {}\n", theme::paint_dim(part, color)));
-                }
-            }
-        }
-        if mission.criteria.len() > 16 {
+            let text_hex = if criterion.status == "done" { theme::MUTED } else { theme::TEXT };
             write_out(&format!(
-                "    {}\n",
-                theme::paint_dim(&format!("… +{} more criteria", mission.criteria.len() - 16), color)
+                "    {} {}\n",
+                theme::paint_hex(hex, mark, color),
+                theme::paint_hex(text_hex, &theme::truncate_visible(&criterion.text, width), color)
             ));
         }
+        if mission.criteria.len() > 12 {
+            write_out(&theme::status_note(&format!("  … +{} more", mission.criteria.len() - 12), color));
+        }
     }
-    write_items("Next steps", &mission.next_steps, color);
-    write_items("Blockers", &mission.blockers, color);
-    write_items("Facts and evidence", &mission.facts, color);
-    write_items("Artifacts", &mission.artifacts, color);
-    let open_todos: Vec<String> = state
-        .todos
-        .iter()
-        .filter(|todo| todo.get("status").and_then(|v| v.as_str()) != Some("completed"))
-        .map(|todo| {
-            format!(
-                "[{}] {}",
-                todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
-                todo.get("content").and_then(|v| v.as_str()).unwrap_or("")
-            )
-        })
-        .filter(|line| !line.ends_with("[] "))
-        .collect();
-    let open_tasks: Vec<String> = state
-        .tasks
-        .iter()
-        .filter(|task| {
-            let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-            status != "completed" && status != "stopped"
-        })
-        .map(|task| {
-            format!(
-                "{} [{}] {}",
-                task.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
-                task.get("status").and_then(|v| v.as_str()).unwrap_or("pending"),
-                task.get("subject").and_then(|v| v.as_str()).unwrap_or("")
-            )
-        })
-        .collect();
-    if !open_todos.is_empty() || !open_tasks.is_empty() {
-        write_out(&format!(
-            "  {}\n",
-            theme::paint_hex(theme::LAVENDER, "Session ledger:", color)
-        ));
-        for line in open_todos.iter().chain(open_tasks.iter()).take(10) {
-            for (index, part) in theme::wrap_plain(line, body_width.saturating_sub(4)).iter().enumerate() {
-                if index == 0 {
-                    write_out(&format!("    {} {}\n", theme::paint_dim("·", color), theme::paint_hex(theme::TEXT, part, color)));
-                } else {
-                    write_out(&format!("      {}\n", theme::paint_hex(theme::TEXT, part, color)));
-                }
-            }
+    for (label, items) in [("Next", &mission.next_steps), ("Blocked by", &mission.blockers)] {
+        if items.is_empty() {
+            continue;
+        }
+        write_out("\n");
+        out_heading(label, color);
+        for item in items.iter().take(5) {
+            write_out(&format!(
+                "    {} {}\n",
+                theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
+                theme::truncate_visible(item, width)
+            ));
         }
     }
     write_out("\n");
-    let footer = "Saved in this session's state.json · update with GoalUpdate · /goal clear removes this mission";
-    for part in theme::wrap_plain(footer, width.saturating_sub(4).max(24)) {
-        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
-    }
+    out_note("/goal clear removes the mission", color);
 }
 
 pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {
@@ -900,56 +661,53 @@ pub(crate) fn suggest_command(name: &str, entries: &[SlashEntry]) -> Option<Stri
 pub(crate) fn context_bar(estimate: usize, window: usize, color: bool) -> String {
     let window = window.max(1);
     let ratio = (estimate as f64 / window as f64).clamp(0.0, 1.0);
-    let cells = 24usize;
+    let cells = 20usize;
     let filled = ((ratio * cells as f64).round() as usize).min(cells);
-    let col = if ratio >= 0.8 {
+    let hex = if ratio >= 0.7 {
         theme::ERROR
     } else if ratio >= 0.5 {
-        theme::AMBER
+        theme::WARNING
     } else {
         theme::BRAND
     };
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(cells - filled));
-    format!("{} {:.1}%", theme::paint_hex(col, &bar, color), ratio * 100.0)
+    format!(
+        "{}{}",
+        theme::paint_hex(hex, &"━".repeat(filled), color),
+        theme::paint_hex(theme::SUBTLE, &"━".repeat(cells - filled), color)
+    )
 }
 
 pub(crate) fn print_theme_palette(color: bool) {
-    write_out(&format!(
-        "\n  {}\n",
-        theme::paint_bold(theme::BRAND_BRIGHT, "Appearance", color)
-    ));
-    write_out(&format!(
-        "  {} {}  {}\n\n",
-        theme::paint_hex(theme::MUTED, &format!("{:<12}", "current"), color),
-        theme::paint_hex(theme::TEXT, &theme::theme_display(), color),
-        theme::paint_dim("saved in config.json", color)
-    ));
+    out_heading("Theme", color);
     let current = theme::active_theme_name();
-    for (name, description, background) in theme::THEME_PRESETS {
-        let active = *name == current;
-        let marker = if active {
-            theme::paint_hex(theme::BRAND_BRIGHT, "●", color)
-        } else {
-            theme::paint_hex(theme::MUTED, "○", color)
-        };
-        let swatch = match background {
-            Some(hex) => theme::paint_bg(theme::TEXT, hex, "      ", color),
-            None => theme::paint_hex(theme::MUTED, "▒▒▒▒▒▒", color),
-        };
-        write_out(&format!(
-            "  {} {} {}  {}\n",
-            marker,
-            swatch,
-            theme::paint_bold(if active { theme::TEXT } else { theme::INACTIVE }, &format!("{name:<10}"), color),
-            theme::paint_dim(description, color)
-        ));
-    }
-    let width = theme::terminal_width().min(110).max(48);
-    let hint = "Custom: /theme bg #102a3a  ·  Default: /theme off  ·  Also try /theme midnight, graphite, forest, plum, ocean";
+    let rows: Vec<(String, String, String)> = theme::THEME_PRESETS
+        .iter()
+        .map(|(name, description, background)| {
+            let active = *name == current;
+            let marker = if active {
+                theme::paint_hex(theme::BRAND, theme::glyph::BULLET, color)
+            } else {
+                theme::paint_hex(theme::SUBTLE, theme::glyph::RADIO_OFF, color)
+            };
+            let swatch = match background {
+                Some(hex) => theme::paint_bg(theme::TEXT, hex, "  ", color),
+                None => "  ".to_string(),
+            };
+            let name = format!(
+                "{} {}",
+                swatch,
+                if active {
+                    theme::paint_bold(theme::TEXT, name, color)
+                } else {
+                    theme::paint_hex(theme::TEXT, name, color)
+                }
+            );
+            (marker, name, description.to_string())
+        })
+        .collect();
+    out_list(&rows, color);
     write_out("\n");
-    for part in theme::wrap_plain(hint, width.saturating_sub(4).max(24)) {
-        write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
-    }
+    out_note("/theme <name> to switch · /theme bg #102a3a for a custom background", color);
 }
 
 pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
@@ -970,45 +728,43 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
     let output = match command.output() {
         Ok(output) => output,
         Err(err) => {
-            write_out(&format!(
-                "  {} {}\n",
-                theme::paint_hex(theme::ERROR, "✗", color),
-                theme::paint_hex(theme::ERROR, &format!("Could not run git: {err}"), color)
-            ));
+            out_err(&format!("Could not run git: {err}"), color);
             return;
         }
     };
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        write_out(&format!(
-            "  {} {}\n",
-            theme::paint_hex(theme::ERROR, "✗", color),
-            theme::paint_hex(
-                theme::ERROR,
-                if message.is_empty() { "git diff failed." } else { &message },
-                color
-            )
-        ));
+        let first = message.lines().next().unwrap_or("git diff failed").to_string();
+        out_err(&first, color);
         return;
     }
     let text = String::from_utf8_lossy(&output.stdout);
     if text.trim().is_empty() {
-        write_out(&format!(
-            "\n  {}\n",
-            theme::paint_dim("No changes relative to HEAD in the working tree.", color)
-        ));
+        out_note("No changes in the working tree", color);
         return;
     }
-    let width = theme::terminal_width().min(110).max(48);
-    write_out(&format!(
-        "\n  {}{}\n",
-        theme::paint_bold(theme::BRAND_BRIGHT, "Working tree diff", color),
-        theme::paint_dim(
-            &format!("  {}", path),
-            color
-        )
-    ));
-    let max_lines = 220usize;
+    let width = out_width().saturating_sub(4);
+    let (mut adds, mut dels, mut files) = (0usize, 0usize, 0usize);
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            adds += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            dels += 1;
+        }
+    }
+    out_heading_with(
+        "Diff",
+        &format!(
+            "{files} file{} · {} · {}",
+            if files == 1 { "" } else { "s" },
+            format!("+{adds}"),
+            format!("-{dels}")
+        ),
+        color,
+    );
+    let max_lines = 200usize;
     let mut shown = 0usize;
     let mut skipped = 0usize;
     for line in text.lines() {
@@ -1016,178 +772,161 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
             skipped += 1;
             continue;
         }
-        if line.starts_with("diff --git ") {
-            write_out(&format!(
-                "\n  {}\n",
-                theme::paint_bold(theme::LAVENDER, &shorten(line, width.saturating_sub(4)), color)
-            ));
-        } else if line.starts_with("index ") || line.starts_with("--- ") || line.starts_with("+++ ") {
-            write_out(&format!(
-                "  {}\n",
-                theme::paint_dim(&shorten(line, width.saturating_sub(4)), color)
-            ));
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let name = rest.split(" b/").last().unwrap_or(rest);
+            write_out(&format!("\n    {}\n", theme::paint_bold(theme::TEXT, name, color)));
+        } else if line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("new file mode")
+            || line.starts_with("deleted file mode")
+        {
+            continue;
         } else if line.starts_with("@@") {
-            write_out(&format!(
-                "  {}\n",
-                theme::paint_hex(theme::LAVENDER, &shorten(line, width.saturating_sub(4)), color)
-            ));
+            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &shorten(line, width), color)));
         } else if let Some(rest) = line.strip_prefix('+') {
-            let content = shorten(&format!("+ {rest}"), width.saturating_sub(4));
+            let content = theme::pad_visible(&shorten(&format!("+ {rest}"), width), width);
             write_out(&format!(
-                "  {}\n",
-                theme::style_hex(Some("bbf7d0"), Some(theme::DIFF_ADD_BG), "", &content, color)
+                "    {}\n",
+                theme::style_hex(Some(theme::TEXT), Some(theme::DIFF_ADD_BG), "", &content, color)
             ));
         } else if let Some(rest) = line.strip_prefix('-') {
-            let content = shorten(&format!("- {rest}"), width.saturating_sub(4));
+            let content = theme::pad_visible(&shorten(&format!("- {rest}"), width), width);
             write_out(&format!(
-                "  {}\n",
-                theme::style_hex(Some("fecdd3"), Some(theme::DIFF_DEL_BG), "", &content, color)
+                "    {}\n",
+                theme::style_hex(Some(theme::TEXT), Some(theme::DIFF_DEL_BG), "", &content, color)
             ));
         } else {
-            write_out(&format!(
-                "  {}\n",
-                theme::paint_dim(&shorten(line, width.saturating_sub(4)), color)
-            ));
+            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &shorten(line, width), color)));
         }
         shown += 1;
     }
     if skipped > 0 {
-        write_out(&format!(
-            "\n  {}\n",
-            theme::paint_dim(&format!("… +{skipped} diff lines hidden"), color)
-        ));
+        write_out("\n");
+        out_note(&format!("… +{skipped} lines"), color);
     }
 }
 
 pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
-    let ok_mark = |ok: bool| {
+    let check = |ok: bool| {
         if ok {
-            theme::paint_hex(theme::SUCCESS, "✓", color)
+            theme::paint_hex(theme::SUCCESS, theme::glyph::CHECK, color)
         } else {
-            theme::paint_hex(theme::ERROR, "✗", color)
+            theme::paint_hex(theme::ERROR, theme::glyph::CROSS, color)
         }
-    };
-    let protocol = agent.runtime.provider.config.protocol.to_string();
-    let endpoint = agent.runtime.provider.endpoint();
-    let auth = if agent.runtime.provider.config.resolved_api_key().is_some() {
-        "configured"
-    } else {
-        "keyless"
     };
     let models = agent.runtime.provider.list_models().await;
-    write_out(&format!(
-        "\n  {}\n",
-        theme::paint_bold(theme::BRAND_BRIGHT, "Meccha doctor", color)
-    ));
-    write_out(&format!(
-        "  {} {}  ·  {}/{}\n",
-        theme::paint_hex(theme::MUTED, &format!("{:<10}", "version"), color),
-        theme::paint_hex(theme::TEXT, &format!("meccha {VERSION}"), color),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    ));
-    write_out(&format!(
-        "  {} {}\n",
-        theme::paint_hex(theme::MUTED, &format!("{:<10}", "provider"), color),
-        theme::paint_hex(theme::TEXT, &format!("{protocol} · {endpoint} · {auth}"), color)
-    ));
-    write_out(&format!(
-        "  {} {}\n",
-        theme::paint_hex(theme::MUTED, &format!("{:<10}", "model"), color),
-        theme::paint_bold(theme::TEXT, &agent.model, color)
-    ));
-    match &models {
-        Ok(list) => {
-            let count = list.models.len();
-            write_out(&format!(
-                "  {} {}\n",
-                theme::paint_hex(theme::MUTED, &format!("{:<10}", "models"), color),
-                format!(
-                    "{} model list reachable ({count} {})",
-                    ok_mark(true),
-                    if count == 1 { "model" } else { "models" }
-                )
-            ));
-        }
-        Err(err) => write_out(&format!(
-            "  {} {}\n",
-            theme::paint_hex(theme::MUTED, &format!("{:<10}", "models"), color),
-            format!("{} model list unreachable — {err:#}", ok_mark(false))
-        )),
-    }
     let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
     let window = agent.runtime.context_window.max(1);
-    write_out(&format!(
-        "  {} {} {}\n",
-        theme::paint_hex(theme::MUTED, &format!("{:<10}", "context"), color),
-        theme::paint_hex(
-            theme::TEXT,
-            &format!(
-                "~{} / {} tokens",
-                theme::format_number(estimate),
-                theme::format_number(window)
-            ),
-            color
+    let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
+    let auth = agent.runtime.provider.config.resolved_api_key().is_some();
+    let model_listed = models
+        .as_ref()
+        .map(|list| list.models.is_empty() || list.models.iter().any(|m| m.id == agent.model))
+        .unwrap_or(false);
+    out_heading_with(
+        "Doctor",
+        &format!("meccha {VERSION} · {}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        color,
+    );
+    let provider_value = match &models {
+        Ok(list) => format!(
+            "{} {} · {} model{}",
+            check(true),
+            agent.runtime.provider.endpoint(),
+            list.models.len(),
+            if list.models.len() == 1 { "" } else { "s" }
         ),
-        context_bar(estimate, window, color)
-    ));
-    write_out(&format!(
-        "  {} {} memory · {} skills · {} commands · {} agents · {} MCP tools\n",
-        theme::paint_hex(theme::MUTED, &format!("{:<10}", "loaded"), color),
-        agent.runtime.loaded.memory_files.len(),
-        agent.runtime.loaded.skills.len(),
-        agent.runtime.loaded.commands.len(),
-        agent.runtime.loaded.agents.len(),
-        agent.runtime.mcp.tool_defs().len()
-    ));
-    write_out(&format!(
-        "  {} {} · auto-review {} · theme {}\n",
-        theme::paint_hex(theme::MUTED, &format!("{:<10}", "session"), color),
-        agent.permissions.current_mode(),
-        if agent.runtime.auto_verify { "on" } else { "off" },
-        theme::theme_display()
-    ));
+        Err(err) => format!(
+            "{} {}",
+            check(false),
+            theme::paint_hex(theme::ERROR, &format!("unreachable: {}", shorten(&format!("{err:#}"), 80)), color)
+        ),
+    };
+    let rows: Vec<(&str, String)> = vec![
+        ("provider", provider_value),
+        (
+            "model",
+            format!(
+                "{} {}{}",
+                check(models.is_ok() && model_listed),
+                agent.model,
+                if models.is_ok() && !model_listed {
+                    theme::paint_hex(theme::WARNING, " · not in the provider's model list", color)
+                } else {
+                    String::new()
+                }
+            ),
+        ),
+        (
+            "auth",
+            format!("{} {}", check(true), if auth { "key configured" } else { "keyless" }),
+        ),
+        (
+            "context",
+            format!(
+                "{} {pct}% used · {} of {} tokens",
+                check(pct < 80),
+                theme::format_tokens(estimate),
+                theme::format_tokens(window)
+            ),
+        ),
+        (
+            "config",
+            format!(
+                "{} {}",
+                check(agent.runtime.loaded.warnings.is_empty()),
+                if agent.runtime.loaded.warnings.is_empty() {
+                    "no warnings".to_string()
+                } else {
+                    format!("{} warning(s)", agent.runtime.loaded.warnings.len())
+                }
+            ),
+        ),
+    ];
+    out_kv(&rows, color);
     if !agent.runtime.loaded.warnings.is_empty() {
-        write_out(&format!(
-            "\n  {}\n",
-            theme::paint_bold(theme::WARNING, "Warnings", color)
-        ));
+        write_out("\n");
         for warning in &agent.runtime.loaded.warnings {
-            write_out(&format!(
-                "  {} {}\n",
-                theme::paint_hex(theme::WARNING, "!", color),
-                theme::paint_hex(theme::WARNING, warning, color)
-            ));
+            write_out(&theme::status_warn(warning, color));
         }
     }
-    write_out(&format!(
-        "\n  {} {}\n",
-        ok_mark(models.is_ok()),
-        theme::paint_dim("Use /model to list models, /status for session details.", color)
-    ));
 }
 
-pub(crate) fn print_sessions(cwd: &Path, color: bool) {
+pub(crate) fn print_sessions(cwd: &Path, current: &str, color: bool) {
     match list_sessions(Some(cwd)) {
-        Ok(infos) if infos.is_empty() => write_out(&format!(
-            "\n  {} {}\n",
-            theme::paint_hex(theme::SUBTLE, "·", color),
-            theme::paint_dim("No saved sessions for this directory.", color)
-        )),
+        Ok(infos) if infos.is_empty() => out_note("No saved sessions in this directory", color),
         Ok(infos) => {
-            write_out(&paint("1", "Saved sessions in this directory:\n", color));
-            for info in infos.into_iter().take(20) {
-                let title: String = info.title.chars().take(60).collect();
-                write_out(&format!(
-                    "  {}  {}  {} msgs  {}\n",
-                    paint("36", &info.id, color),
-                    info.updated_at,
-                    info.message_count,
-                    title
-                ));
-            }
+            out_heading("Sessions", color);
+            let rows: Vec<(String, String, String)> = infos
+                .iter()
+                .take(12)
+                .map(|info| {
+                    let id: String = info.id.chars().take(8).collect();
+                    let marker = if info.id == current {
+                        theme::paint_hex(theme::BRAND, theme::glyph::BULLET, color)
+                    } else {
+                        String::new()
+                    };
+                    let name = format!(
+                        "{}  {}",
+                        theme::paint_hex(theme::MUTED, &id, color),
+                        theme::paint_hex(theme::TEXT, &shorten(&info.title, 48), color)
+                    );
+                    let desc = format!(
+                        "{} · {} message{}",
+                        relative_time(&info.updated_at),
+                        info.message_count,
+                        if info.message_count == 1 { "" } else { "s" }
+                    );
+                    (marker, name, desc)
+                })
+                .collect();
+            out_list(&rows, color);
+            write_out("\n");
+            out_note("/resume <id> to continue a session", color);
         }
-        Err(err) => write_out(&format!("Could not list sessions: {err:#}\n")),
+        Err(err) => out_err(&format!("Could not list sessions: {err:#}"), color),
     }
 }
 
@@ -1210,3 +949,125 @@ pub(crate) fn skill_invocation_prompt(skill: &crate::context::Skill, args: &str)
     )
 }
 
+
+// ── Output grammar for slash commands ───────────────────────────────────────
+//
+//   Heading                      bold, two-space indent
+//     key        value           kv rows, values wrap under the value column
+//     name       description     two-column lists, one line each
+//   note                         muted, two-space indent
+
+/// Usable width for command output.
+pub(crate) fn out_width() -> usize {
+    theme::content_width().max(40)
+}
+
+pub(crate) fn out_heading(title: &str, color: bool) {
+    write_out(&theme::heading(title, color));
+}
+
+/// Like `out_heading`, with a muted suffix: `Models  from config.json`.
+pub(crate) fn out_heading_with(title: &str, detail: &str, color: bool) {
+    write_out(&format!(
+        "{}{}  {}\n",
+        theme::INDENT,
+        theme::paint_bold(theme::TEXT, title, color),
+        theme::paint_hex(theme::MUTED, detail, color)
+    ));
+}
+
+/// Key/value rows. Plain values wrap with a hanging indent at the value
+/// column; styled values (containing ANSI) are truncated instead.
+pub(crate) fn out_kv(rows: &[(&str, String)], color: bool) {
+    let key_w = rows.iter().map(|(k, _)| theme::str_width(k)).max().unwrap_or(0);
+    let value_col = 4 + key_w + 2;
+    let avail = out_width().saturating_sub(value_col).max(16);
+    let mut out = String::new();
+    for (key, value) in rows {
+        let pad = " ".repeat(key_w.saturating_sub(theme::str_width(key)) + 2);
+        let parts: Vec<String> = if value.contains('\x1b') {
+            vec![theme::truncate_visible(value, avail)]
+        } else {
+            theme::wrap_plain(value, avail)
+                .into_iter()
+                .map(|p| theme::paint_hex(theme::TEXT, &p, color))
+                .collect()
+        };
+        for (index, part) in parts.iter().enumerate() {
+            if index == 0 {
+                out.push_str(&format!("    {}{pad}{part}\n", theme::paint_hex(theme::MUTED, key, color)));
+            } else {
+                out.push_str(&format!("{}{part}\n", " ".repeat(value_col)));
+            }
+        }
+    }
+    write_out(&out);
+}
+
+/// Two-column `name  description` rows; `marker` is an optional styled
+/// one-column prefix (e.g. `●`). Descriptions are cut to one line.
+pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
+    let name_w = rows
+        .iter()
+        .map(|(_, n, _)| theme::visible_width(n))
+        .max()
+        .unwrap_or(0)
+        .min(26);
+    let has_marker = rows.iter().any(|(m, _, _)| !m.is_empty());
+    let lead = if has_marker { 6 } else { 4 };
+    let avail = out_width().saturating_sub(lead + name_w + 2);
+    let mut out = String::new();
+    for (marker, name, desc) in rows {
+        let prefix = if has_marker {
+            format!("    {} ", if marker.is_empty() { " ".to_string() } else { marker.clone() })
+        } else {
+            "    ".to_string()
+        };
+        let name_cell = theme::pad_visible(&theme::truncate_visible(name, name_w), name_w);
+        let desc = if avail >= 12 && !desc.is_empty() {
+            format!("  {}", theme::paint_hex(theme::MUTED, &theme::truncate_visible(desc, avail), color))
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("{prefix}{name_cell}{desc}\n"));
+    }
+    write_out(&out);
+}
+
+/// A muted note, wrapped, two-space indent.
+pub(crate) fn out_note(text: &str, color: bool) {
+    for part in theme::wrap_plain(text, out_width().saturating_sub(4)) {
+        write_out(&theme::status_note(&part, color));
+    }
+}
+
+pub(crate) fn out_ok(text: &str, color: bool) {
+    write_out(&theme::status_ok(text, color));
+}
+
+pub(crate) fn out_err(text: &str, color: bool) {
+    write_out(&theme::status_err(text, color));
+}
+
+pub(crate) fn out_usage(usage: &str, color: bool) {
+    write_out(&theme::status_note(&format!("Usage: {usage}"), color));
+}
+
+/// `3h ago` style relative time from an RFC 3339 timestamp.
+pub(crate) fn relative_time(rfc3339: &str) -> String {
+    let Ok(then) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {
+        return rfc3339.to_string();
+    };
+    let secs = (chrono::Utc::now() - then.with_timezone(&chrono::Utc)).num_seconds().max(0);
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
+/// Display a path for output: relative to the working directory, `~` for home.
+pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
+    theme::display_path(&path.display().to_string(), cwd)
+}
