@@ -227,6 +227,22 @@ pub enum ProviderError {
     Stream(String),
 }
 
+/// reqwest hides the root cause ("Connection refused", "dns error") behind
+/// "error sending request"; append it so users can act on the message.
+fn network_error_text(err: &reqwest::Error) -> String {
+    let text = err.to_string();
+    let mut root = None;
+    let mut source = std::error::Error::source(err);
+    while let Some(inner) = source {
+        root = Some(inner.to_string());
+        source = inner.source();
+    }
+    match root {
+        Some(root) if !text.contains(&root) => format!("{text}: {root}"),
+        _ => text,
+    }
+}
+
 impl ProviderError {
     fn retryable(&self) -> bool {
         match self {
@@ -414,7 +430,7 @@ impl ProviderClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(network_error_text(&e)))?;
         let status = response.status();
         if !status.is_success() {
             let code = status.as_u16();
@@ -1063,7 +1079,7 @@ impl ProviderClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(network_error_text(&e)))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
