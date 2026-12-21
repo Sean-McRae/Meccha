@@ -5,7 +5,7 @@ use crate::agent::{estimate_tokens, Agent, AgentEvent};
 use crate::config::{load_app_config, save_app_config, PermissionMode, VERSION};
 use crate::evolve;
 use crate::permissions::permission_target;
-use crate::render::{format_inline, render_events, OutputFormat, RenderOptions};
+use crate::render::{render_events, OutputFormat, RenderOptions};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::theme;
 use crate::tools::{list_background_tasks, list_checkpoints, rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
@@ -34,10 +34,6 @@ pub fn term_color_enabled(no_color: bool) -> bool {
 
 pub(crate) fn write_out(text: &str) {
     crate::input::write_stdout(text);
-}
-
-pub(crate) fn prompt_hint(color: bool, hint: &str) -> String {
-    format!("  {}\n", theme::paint_dim(hint, color))
 }
 
 

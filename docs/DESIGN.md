@@ -224,13 +224,31 @@ Permission and question dialogs are arrow-key menus:
 ## Transcript viewer and subagents
 
 `Ctrl+O` (and `/transcript`) opens a full-screen viewer on the terminal's
-alternate screen. `/subagents` opens the subagent browser:
+alternate screen. `/subagents` opens the subagent browser; `/subagents <id>`
+jumps straight to one. Chrome is one title line and one footer line of key
+hints (least important hints drop first on narrow terminals; how to leave
+never drops). Content uses the transcript grammar above, capped at the
+content width, with a two-column gutter for the `❯` selection pointer.
 
-- A list of subagents with status, type, description, tool count, duration.
-  ↑/↓ select, Enter opens the subagent's full session (thinking, prose, every
-  tool call and result), Esc/q goes back, `/` searches.
-- Viewers scroll with ↑/↓, PgUp/PgDn, g/G, and restore the screen exactly on
-  exit.
+- List rows: `● status · type · description · N tool uses · 41s`, only the
+  bullet carries status color, with a muted `⎿` line under each (first line
+  of the report, or the prompt). Nested subagents indent under their parent.
+  ↑/↓ or j/k select, Enter/→ opens, 1–9 open directly, Esc/q closes.
+- Subagent session: description, one muted facts line, the id; then the
+  prompt as a user turn, full thinking, prose, every tool call with full
+  input and untruncated result, and the final `Report`. ↑/↓/j/k scroll,
+  PgUp/PgDn/space/b page, g/G or Home/End jump, ←/→ (Tab/Shift+Tab) move to
+  the previous/next subagent, Esc/q back.
+- Transcript: opens at the bottom with the last tool call selected. ↑/↓
+  move the selection between tool calls that are on screen and otherwise
+  scroll a line; j/k always scroll. Long results start collapsed; Enter
+  expands/collapses the selected call, `e` expands everything, and Enter on
+  a subagent call opens its session (Esc returns).
+- `/` searches incrementally (smart case), `n`/`N` cycle, hits are
+  highlighted in place. The footer shows `42–80 of 310 · 25%`.
+- Without a TTY the same lines print inline. The terminal is restored on
+  every exit path, including Ctrl+C and panics, and pending input is
+  discarded so nothing leaks into the composer.
 
 ## Writing
 

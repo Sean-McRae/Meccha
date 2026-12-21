@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/help", "Show commands and shortcuts"),
     ("Session", "/status", "Show model, provider, permissions, and context"),
-    ("Session", "/transcript", "Open the full transcript viewer"),
+    ("Session", "/transcript", "Open the full transcript viewer (ctrl+o)"),
     ("Session", "/clear", "Start a fresh session"),
     ("Session", "/rename <name>", "Rename the current session"),
     ("Session", "/sessions", "List recent sessions in this directory"),
@@ -49,7 +49,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/verify [focus]", "Run focused checks and report evidence"),
     ("Workflow", "/ship [message]", "Verify, review, and commit (add 'push' to push)"),
     ("Agents & tools", "/agents", "List available subagent types"),
-    ("Agents & tools", "/subagents [id]", "Browse subagents spawned in this session"),
+    ("Agents & tools", "/subagents [id]", "Browse subagents and read each one's full session"),
     ("Agents & tools", "/skills", "List available skills"),
     ("Agents & tools", "/mcp", "Show MCP server status"),
     ("Agents & tools", "/hooks", "Show configured hooks"),
