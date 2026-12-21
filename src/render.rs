@@ -164,10 +164,23 @@ pub fn friendly_error(message: &str) -> String {
                 c if c >= 500 => format!("Provider error (HTTP {c})"),
                 _ => format!("HTTP {code}"),
             };
+            if code == "401" && is_missing_key(&msg) {
+                return "No API key configured".to_string();
+            }
             return if msg.trim().is_empty() { lead } else { format!("{lead}: {}", msg.trim()) };
         }
     }
     text
+}
+
+/// A 401 body that means no key was sent at all (rather than a wrong one).
+fn is_missing_key(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("header is required")
+        || m.contains("didn't provide an api key")
+        || m.contains("missing api key")
+        || m.contains("no api key")
+        || m.contains("missing authentication")
 }
 
 fn capitalize(text: &str) -> String {
@@ -553,7 +566,9 @@ mod headless_tests {
     #[test]
     fn http_json_bodies_are_reduced_to_their_message() {
         let raw = r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"}}"#;
-        assert_eq!(friendly_error(raw), "Authentication failed: x-api-key header is required");
+        assert_eq!(friendly_error(raw), "No API key configured");
+        let wrong = r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        assert_eq!(friendly_error(wrong), "Authentication failed: invalid x-api-key");
         assert!(error_hint(raw).unwrap().contains("ANTHROPIC_API_KEY"));
         assert_eq!(friendly_error("HTTP 500: oops"), "Provider error (HTTP 500): oops");
     }
@@ -3139,10 +3154,7 @@ impl InteractiveUi {
                 })
                 .collect();
             if !hint.is_empty() {
-                let hint_rows = theme::wrap_plain(&hint, self.width().saturating_sub(5).max(20))
-                    .into_iter()
-                    .map(|part| theme::paint_hex(theme::MUTED, &part, color))
-                    .collect();
+                let hint_rows = theme::hint_rows(&hint, self.width().saturating_sub(5).max(20), color);
                 rows.extend(under(hint_rows, color));
             }
             self.print_block(&rows);
