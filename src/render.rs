@@ -1167,7 +1167,9 @@ fn render_diff_row(
         return format!("{num} {}", theme::paint_hex(fg, &body, color));
     }
     let pad = body_width.saturating_sub(theme::str_width(&body));
-    let mut out = String::new();
+    // The band spans the whole row: line number, sign, text, and padding to
+    // the content width, so every changed row is one solid bar.
+    let mut out = theme::style_hex(Some(theme::MUTED), Some(bg), "", &format!("{number:>gutter$} "), color);
     // Emphasis offsets are relative to `text`; the body starts with "± ".
     let mut current_word = None;
     let mut run = String::new();
@@ -1186,8 +1188,11 @@ fn render_diff_row(
         out.push_str(&theme::style_hex(None, Some(b), "", &run, color));
     }
     out.push_str(&theme::style_hex(None, Some(bg), "", &" ".repeat(pad), color));
-    format!("{num} {out}")
+    out
 }
+
+/// Minimum width of the diff line-number column.
+const DIFF_GUTTER: usize = 4;
 
 fn render_diff(rows: &[DiffRow], width: usize, max: usize, color: bool) -> Vec<String> {
     let gutter = rows
@@ -1199,7 +1204,9 @@ fn render_diff(rows: &[DiffRow], width: usize, max: usize, color: bool) -> Vec<S
         .max()
         .unwrap_or(1)
         .to_string()
-        .len();
+        .len()
+        // A stable minimum keeps the +/- column in place from edit to edit.
+        .max(DIFF_GUTTER);
     let mut emphasis: Vec<Vec<(usize, usize)>> = vec![Vec::new(); rows.len()];
     let mut i = 0;
     while i < rows.len() {
@@ -1244,6 +1251,11 @@ fn render_diff(rows: &[DiffRow], width: usize, max: usize, color: bool) -> Vec<S
         })
         .collect();
     collapse(rendered, max, color)
+}
+
+/// Numbered, banded rows for one file's unified diff (`@@` hunks), uncollapsed.
+pub fn unified_diff_lines(diff: &str, width: usize, color: bool) -> Vec<String> {
+    render_diff(&parse_unified_diff(diff), width, usize::MAX, color)
 }
 
 fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {

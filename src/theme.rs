@@ -63,13 +63,97 @@ pub fn use_truecolor() -> bool {
     colorterm.contains("truecolor") || colorterm.contains("24bit")
 }
 
+// ── Palette ─────────────────────────────────────────────────────────────────
+//
+// The constants above are the dark palette and double as token names: every
+// paint call routes its hex through `palette`, which swaps in the light
+// palette on light terminals. Call sites never change.
+
+/// Light-background equivalents of the dark tokens.
+const LIGHT_PALETTE: &[(&str, &str)] = &[
+    (BRAND, "0f766e"),
+    (BRAND_BRIGHT, "0d9488"),
+    (AMBER, "b45309"),
+    (LAVENDER, "5b5bd6"),
+    (MAGENTA, "bf3989"),
+    (SUCCESS, "1a7f37"),
+    (ERROR, "cf222e"),
+    (WARNING, "9a6700"),
+    (INACTIVE, "57606a"),
+    (MUTED, "6b7280"),
+    (SUBTLE, "d0d7de"),
+    (DIFF_ADD_BG, "dafbe1"),
+    (DIFF_DEL_BG, "ffebe9"),
+    (DIFF_ADD_WORD, "aceebb"),
+    (DIFF_DEL_WORD, "ffcecb"),
+    (DIFF_ADD_DIM, "eef6f0"),
+    (DIFF_DEL_DIM, "fbf0ef"),
+    (MODE_PLAN, "0f766e"),
+    (MODE_ACCEPT, "8250df"),
+    (CODE_KEYWORD, "8250df"),
+    (CODE_STRING, "116329"),
+    (CODE_NUMBER, "953800"),
+];
+
+static LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// True when the terminal has a light background: `MECCHA_THEME=light|dark`
+/// decides when set, otherwise `COLORFGBG` (`fg;bg`, background 7 or 9–15 is
+/// light). Unknown means dark.
+pub fn light_background() -> bool {
+    *LIGHT.get_or_init(|| {
+        detect_light(
+            std::env::var("MECCHA_THEME").ok().as_deref(),
+            std::env::var("COLORFGBG").ok().as_deref(),
+        )
+    })
+}
+
+/// Force the light or dark palette (e.g. from config) before anything paints.
+pub fn set_light_background(light: bool) {
+    let _ = LIGHT.set(light);
+}
+
+fn detect_light(theme: Option<&str>, colorfgbg: Option<&str>) -> bool {
+    match theme.map(|t| t.trim().to_ascii_lowercase()) {
+        Some(t) if t == "light" => return true,
+        Some(t) if t == "dark" => return false,
+        _ => {}
+    }
+    colorfgbg
+        .and_then(|v| v.rsplit(';').next())
+        .and_then(|bg| bg.trim().parse::<u8>().ok())
+        .map(|bg| bg == 7 || (9..=15).contains(&bg))
+        .unwrap_or(false)
+}
+
+/// The hex to paint for a token on this terminal.
+pub fn palette(hex: &str) -> &str {
+    if light_background() {
+        if let Some((_, light)) = LIGHT_PALETTE.iter().find(|(dark, _)| *dark == hex) {
+            return light;
+        }
+    }
+    hex
+}
+
+/// Diff bands are unreadable below truecolor; there they become a colored
+/// foreground instead (DESIGN.md: color only the sign and text).
+fn band_foreground(bg: &str) -> Option<&'static str> {
+    match bg {
+        DIFF_ADD_BG | DIFF_ADD_WORD | DIFF_ADD_DIM => Some(SUCCESS),
+        DIFF_DEL_BG | DIFF_DEL_WORD | DIFF_DEL_DIM => Some(ERROR),
+        _ => None,
+    }
+}
+
 fn fg_seq(hex: &str) -> String {
     // Primary text follows the terminal's own foreground so light and dark
     // terminals both stay readable.
     if hex == TEXT {
         return "39".to_string();
     }
-    let (r, g, b) = hex_rgb(hex);
+    let (r, g, b) = hex_rgb(palette(hex));
     if use_truecolor() {
         format!("38;2;{r};{g};{b}")
     } else {
@@ -78,7 +162,7 @@ fn fg_seq(hex: &str) -> String {
 }
 
 fn bg_seq(hex: &str) -> String {
-    let (r, g, b) = hex_rgb(hex);
+    let (r, g, b) = hex_rgb(palette(hex));
     if use_truecolor() {
         format!("48;2;{r};{g};{b}")
     } else {
@@ -96,6 +180,13 @@ pub fn style_hex(
     if !color {
         return text.to_string();
     }
+    let (fg, bg) = match bg.and_then(band_foreground) {
+        Some(band_fg) if !use_truecolor() => (
+            Some(fg.filter(|f| *f != TEXT).unwrap_or(band_fg)),
+            None,
+        ),
+        _ => (fg, bg),
+    };
     let mut codes: Vec<String> = Vec::new();
     if !attrs.is_empty() {
         codes.push(attrs.to_string());
@@ -825,6 +916,16 @@ mod design_tests {
         assert_eq!(display_path("/work/proj/src/a.rs", cwd), "src/a.rs");
         assert_eq!(display_path("src/a.rs", cwd), "src/a.rs");
         assert_eq!(fit_path("a/b/c/d/file.rs", 12), "…/d/file.rs");
+    }
+
+    #[test]
+    fn light_background_detection() {
+        assert!(detect_light(None, Some("0;15")));
+        assert!(detect_light(None, Some("0;default;7")));
+        assert!(!detect_light(None, Some("15;0")));
+        assert!(!detect_light(None, None));
+        assert!(detect_light(Some("light"), Some("15;0")));
+        assert!(!detect_light(Some("dark"), Some("0;15")));
     }
 
     #[test]
