@@ -15,6 +15,7 @@ pub mod runtime;
 pub mod schema;
 pub mod select;
 pub mod sessions;
+pub mod setup;
 pub mod theme;
 pub mod tools;
 pub mod ui;

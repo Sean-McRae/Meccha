@@ -470,9 +470,10 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
         }
         SessionsAction::Export { id, output } => {
             let (store, messages) = latest_or(cwd, id)?;
-            let path = output.unwrap_or_else(|| {
-                cwd.join(format!("meccha-session-{}.md", short_id(store.id())))
-            });
+            let path = output.unwrap_or_else(|| meccha::sessions::default_export_path(&store.meta));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            }
             std::fs::write(&path, export_markdown(&messages, Some(&store.meta)))
                 .with_context(|| format!("writing {}", path.display()))?;
             print!(
@@ -697,21 +698,6 @@ fn mcp_failure(warning: &str) -> Option<(String, String)> {
     Some((name.to_string(), reason.to_string()))
 }
 
-/// Hint under a failed provider check.
-fn provider_hint(message: &str, source: &str) -> String {
-    if source == "built-in" {
-        return "No provider is configured. Set one with:\nmeccha config set-provider --base-url <URL> --model <MODEL>".to_string();
-    }
-    let m = message.to_ascii_lowercase();
-    if m.contains("401") || m.contains("403") || m.contains("auth") || m.contains("api key") || m.contains("api-key") {
-        return "Set an API key with:\nmeccha config set-provider --api-key-env <VAR>".to_string();
-    }
-    if m.contains("http 404") {
-        return "Check the base URL; OpenAI-compatible servers usually end in /v1".to_string();
-    }
-    "Start the server, or point Meccha elsewhere with:\nmeccha config set-provider --base-url <URL>".to_string()
-}
-
 async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool) -> Result<bool> {
     let runtime = &prepared.runtime;
     let provider = &runtime.provider;
@@ -726,14 +712,14 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
     if !json_out {
         println!(
             "  {} {}",
-            theme::paint_bold(theme::TEXT, "Meccha doctor", color),
-            cli_out::muted(&format!("· {VERSION} · {}/{}", std::env::consts::OS, std::env::consts::ARCH), color)
+            theme::paint_bold(theme::TEXT, "Doctor", color),
+            cli_out::muted(&format!("· Meccha v{VERSION} · {}/{}", std::env::consts::OS, std::env::consts::ARCH), color)
         );
         println!();
         let small = runtime.small_model.as_deref().filter(|s| *s != runtime.model);
         let model = match small {
             Some(small) => format!("{} {}", runtime.model, cli_out::muted(&format!("· small {small}"), color)),
-            None => runtime.model.clone(),
+            None => meccha::setup::shown_model(&runtime.model).unwrap_or("not set").to_string(),
         };
         print!(
             "{}",
@@ -749,7 +735,10 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
                     ),
                     ("endpoint", provider.endpoint()),
                     ("model", model),
-                    ("auth", if provider.config.resolved_api_key().is_some() { "API key set".into() } else { "none".into() }),
+                    ("auth", {
+                        let (ok, text) = meccha::setup::auth_status(&provider.config, &prepared.resolved.source);
+                        if ok { text } else { theme::paint_hex(theme::ERROR, &text, color) }
+                    }),
                     ("config", fit_for_kv(&theme::short_path(&config_file()))),
                     ("directory", fit_for_kv(&theme::short_path(&runtime.cwd))),
                 ],
@@ -781,46 +770,57 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
         }
     }
 
-    // Provider reachable / model list
-    let spin = cli_out::Spinner::start("Connecting to provider", live);
-    let t = Instant::now();
-    let list_result = provider.list_models().await;
-    let list_ms = t.elapsed().as_millis() as u64;
-    spin.stop();
-    match list_result {
-        Ok(list) => {
-            model_list_ok = true;
-            models = list.models;
-            server_version = list.server_version;
+    // A provider that cannot work (nothing configured, no key for a hosted
+    // API) fails here with the next step, before any network round trip.
+    let problem = meccha::setup::provider_problem(&provider.config, &prepared.resolved.source);
+    if let Some(problem) = &problem {
+        row(cli_out::Check::Fail, "Provider", None, &problem.summary());
+        if !json_out {
+            print!("{}", cli_out::check_detail(&problem.next_step(), false, color));
         }
-        Err(err) => model_error = Some(format!("{err:#}")),
-    }
-    if model_list_ok {
-        let detail = server_version.as_ref().map(|v| format!("server {v}")).unwrap_or_default();
-        row(cli_out::Check::Ok, "Provider reachable", Some(list_ms), &detail);
-        if !models.is_empty() {
-            let listed = models.iter().any(|m| m.id == runtime.model);
-            let names: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-            if listed {
-                let info = models.iter().find(|m| m.id == runtime.model);
-                let detail = match info.and_then(|m| m.context_window) {
-                    Some(ctx) => format!("{} · {} context", runtime.model, theme::format_tokens(ctx as usize)),
-                    None => runtime.model.clone(),
-                };
-                row(cli_out::Check::Ok, "Model available", None, &detail);
-            } else {
-                row(cli_out::Check::Warn, "Model available", None, &format!("'{}' is not listed", runtime.model));
-                if !json_out {
-                    print!("{}", cli_out::check_detail(&format!("Provider lists: {}", names.join(", ")), false, color));
+        model_error = Some(problem.summary());
+    } else {
+        // Provider reachable / model list
+        let spin = cli_out::Spinner::start("Connecting to provider", live);
+        let t = Instant::now();
+        let list_result = provider.list_models().await;
+        let list_ms = t.elapsed().as_millis() as u64;
+        spin.stop();
+        match list_result {
+            Ok(list) => {
+                model_list_ok = true;
+                models = list.models;
+                server_version = list.server_version;
+            }
+            Err(err) => model_error = Some(format!("{err:#}")),
+        }
+        if model_list_ok {
+            let detail = server_version.as_ref().map(|v| format!("server {v}")).unwrap_or_default();
+            row(cli_out::Check::Ok, "Provider reachable", Some(list_ms), &detail);
+            if !models.is_empty() {
+                let listed = models.iter().any(|m| m.id == runtime.model);
+                let names: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+                if listed {
+                    let info = models.iter().find(|m| m.id == runtime.model);
+                    let detail = match info.and_then(|m| m.context_window) {
+                        Some(ctx) => format!("{} · {} context", runtime.model, theme::format_tokens(ctx as usize)),
+                        None => runtime.model.clone(),
+                    };
+                    row(cli_out::Check::Ok, "Model available", None, &detail);
+                } else {
+                    row(cli_out::Check::Warn, "Model available", None, &format!("'{}' is not listed", runtime.model));
+                    if !json_out {
+                        print!("{}", cli_out::check_detail(&format!("Provider lists: {}", names.join(", ")), false, color));
+                    }
                 }
             }
-        }
-    } else {
-        let raw = model_error.clone().unwrap_or_default();
-        row(cli_out::Check::Fail, "Provider reachable", Some(list_ms), "");
-        if !json_out {
-            print!("{}", cli_out::check_detail(&meccha::render::friendly_error(&raw), true, color));
-            print!("{}", cli_out::check_detail(&provider_hint(&raw, &prepared.resolved.source), false, color));
+        } else {
+            let raw = model_error.clone().unwrap_or_default();
+            row(cli_out::Check::Fail, "Provider reachable", Some(list_ms), "");
+            if !json_out {
+                print!("{}", cli_out::check_detail(&meccha::render::friendly_error(&raw), true, color));
+                print!("{}", cli_out::check_detail(&meccha::setup::provider_hint(&raw, &prepared.resolved.source), false, color));
+            }
         }
     }
 
@@ -1359,12 +1359,92 @@ async fn run_session_end(agent: &Agent, reason: &str, verbose: bool) {
 
 async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions) -> TurnResult {
     let (tx, rx) = unbounded_channel();
-    let renderer = tokio::spawn(render_events(rx, opts));
+    // Plain `-p` is silent on stderr until the answer; on a terminal, show a
+    // self-erasing status line so long runs do not look hung. stdout stays
+    // byte-clean, and pipes or redirected stderr never see it.
+    let status_line = opts.format == OutputFormat::Text
+        && !opts.verbose
+        && std::io::stderr().is_terminal();
+    let renderer = if status_line {
+        let (forward_tx, forward_rx) = unbounded_channel();
+        let color = opts.color;
+        let render = tokio::spawn(render_events(forward_rx, opts));
+        tokio::spawn(async move {
+            headless_status(rx, forward_tx, color).await;
+            let _ = render.await;
+        })
+    } else {
+        tokio::spawn(render_events(rx, opts))
+    };
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
     drop(maybe_tx);
     let _ = renderer.await;
     result
+}
+
+/// `✻ Working… (1m 12s · 3 tool uses)` for headless runs.
+fn headless_status_text(elapsed_ms: u64, tool_uses: usize) -> String {
+    let mut detail = theme::format_duration(elapsed_ms);
+    if tool_uses > 0 {
+        detail.push_str(&format!(" · {tool_uses} tool use{}", if tool_uses == 1 { "" } else { "s" }));
+    }
+    format!("✻ Working… ({detail})")
+}
+
+/// Forward render events while keeping one status line on stderr, rewritten
+/// in place each second and erased before the result is printed.
+async fn headless_status(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    forward: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    color: bool,
+) {
+    use std::io::Write as _;
+    let started = Instant::now();
+    let mut tool_uses = 0usize;
+    let mut shown = false;
+    let mut done = false;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
+    let clear = |shown: &mut bool| {
+        if *shown {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(b"\r\x1b[2K");
+            let _ = err.flush();
+            *shown = false;
+        }
+    };
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                let Some(event) = event else { break };
+                match &event {
+                    AgentEvent::ToolStart { .. } => tool_uses += 1,
+                    AgentEvent::Result(_) => {
+                        clear(&mut shown);
+                        done = true;
+                    }
+                    _ => {}
+                }
+                if forward.send(event).is_err() {
+                    break;
+                }
+            }
+            _ = tick.tick() => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                if done || elapsed < 1500 {
+                    continue;
+                }
+                let text = headless_status_text(elapsed, tool_uses);
+                let width = theme::terminal_width().saturating_sub(1).max(10);
+                let line = theme::paint_hex(theme::MUTED, &theme::truncate_visible(&text, width), color);
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = err.flush();
+                shown = true;
+            }
+        }
+    }
+    clear(&mut shown);
 }
 
 fn extract_stream_prompt(value: &Value) -> Option<String> {
@@ -1455,7 +1535,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
             let cwd = resolve_cwd(&cli)?;
             match command {
                 Some(CliCommand::Sessions { action }) => run_sessions(action, &cwd, color)?,
-                Some(CliCommand::Config { action }) => run_config(action, &cli, color)?,
+                Some(CliCommand::Config { action }) => {
+                    run_config(action.unwrap_or(ConfigAction::Show { json: false }), &cli, color)?
+                }
                 _ => unreachable!(),
             }
             return Ok(0);
@@ -1695,7 +1777,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         buffer.trim().to_string()
     };
     if prompt.trim().is_empty() {
-        return Err(anyhow!("prompt is empty"));
+        return Err(anyhow!("prompt is empty · pass one with meccha -p \"…\", or pipe text on stdin"));
     }
     let result = run_headless_turn(&mut agent, &prompt, render_opts).await;
     let is_error = result.is_error;
