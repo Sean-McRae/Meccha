@@ -277,7 +277,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     editor.set_helper(Some(helper));
     let _ = editor.load_history(&history_path);
     // Treat a lone Esc as a key press quickly.
-    editor.set_keyseq_timeout(Some(25));
+    editor.set_keyseq_timeout(Some(75));
     bind_composer_keys(&mut editor, &shared);
     let saved = &agent.runtime.app_config;
     let mut theme_name = saved.theme.clone().unwrap_or_else(|| "default".to_string());

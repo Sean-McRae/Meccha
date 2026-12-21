@@ -219,9 +219,14 @@ fn read_raw_byte(timeout_ms: i32) -> RawRead {
 /// apart from an escape sequence by the short gap after it.
 fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
     const SEQ_GAP_MS: i32 = 30;
+    // A lone Esc interrupts the turn, so be generous before deciding an Esc
+    // stands alone: Windows Terminal/ConPTY (WSL) and SSH can deliver an
+    // arrow key's `ESC [ A` in pieces, and a split sequence must never read as
+    // Esc. 75ms is still well below what a person perceives as lag.
+    const ESC_ALONE_MS: i32 = 75;
     match first {
         0x1b => {
-            let Some(second) = next(SEQ_GAP_MS) else {
+            let Some(second) = next(ESC_ALONE_MS) else {
                 return Key::Esc;
             };
             match second {
