@@ -538,17 +538,11 @@ impl Agent {
         self.persist_message(&message);
     }
 
-    /// Turn tool calls a model wrote as text (`<function=Edit>…`) into real
-    /// calls. When the markup can't be parsed, the hidden text is shown after
-    /// all, so nothing silently disappears.
-    fn recover_text_tool_calls(
-        &self,
-        tx: &Option<UnboundedSender<AgentEvent>>,
-        response: &mut crate::provider::LlmResponse,
-        tools: &[crate::provider::ToolDef],
-    ) {
+    /// Turn tool calls a model wrote as text (any dialect, see `textcalls`)
+    /// into real calls. Returns whether any were found.
+    fn recover_text_tool_calls(response: &mut crate::provider::LlmResponse, tools: &[crate::provider::ToolDef]) -> bool {
         if response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
-            return;
+            return false;
         }
         let mut recovered = Vec::new();
         let mut content = Vec::with_capacity(response.content.len());
@@ -561,17 +555,7 @@ impl Agent {
                         }
                         recovered.extend(calls);
                     }
-                    None => {
-                        // Hidden while streaming but not a call after all.
-                        if let Some(at) = ["<tool_call>", "<function=", "[TOOL_CALLS]"]
-                            .iter()
-                            .filter_map(|m| text.find(m))
-                            .min()
-                        {
-                            self.emit_tx(tx, AgentEvent::TextDelta(text[at..].to_string()));
-                        }
-                        content.push(Block::Text { text });
-                    }
+                    None => content.push(Block::Text { text }),
                 },
                 other => content.push(other),
             }
@@ -583,10 +567,12 @@ impl Agent {
                 input: call.input,
             });
         }
-        if content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+        let found = content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
+        if found {
             response.stop_reason = "tool_use".to_string();
         }
         response.content = content;
+        found
     }
 
     fn persist_message(&mut self, message: &Message) {
@@ -1813,11 +1799,11 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             let response = self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry).await;
             api_ms += api_started.elapsed().as_millis() as u64;
             let held = markup_filter.lock().unwrap().finish();
-            if !held.is_empty() {
-                self.emit_tx(tx, AgentEvent::TextDelta(held));
-            }
             let response = response.map(|mut r| {
-                self.recover_text_tool_calls(tx, &mut r, &request.tools);
+                // Held text that was not a call after all is shown now.
+                if !Self::recover_text_tool_calls(&mut r, &request.tools) && !held.is_empty() {
+                    self.emit_tx(tx, AgentEvent::TextDelta(held.clone()));
+                }
                 r
             });
             let response = match response {
