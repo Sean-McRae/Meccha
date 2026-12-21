@@ -4,11 +4,33 @@
 use anyhow::Result;
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionChoice {
     Allow,
+    /// Allow and remember the scope from `permissions::session_grant`.
     AllowAlways,
     Deny,
+    /// Deny, with the user's note on what to do instead.
+    DenyWithFeedback(String),
+    /// Deny and interrupt the running turn (Ctrl+C in the dialog).
+    Interrupt,
+}
+
+/// Prefix of every tool result produced by a user's denial. The renderer
+/// relies on it to avoid repeating the dialog's own outcome line.
+pub const USER_DENIED_PREFIX: &str = "User denied";
+
+/// Tool result text sent to the model when the user denies a call.
+pub fn denial_message(tool: &str, feedback: Option<&str>) -> String {
+    match feedback.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(note) => format!(
+            "{USER_DENIED_PREFIX} {tool}: the tool did not run. The user said: {note}"
+        ),
+        None => format!(
+            "{USER_DENIED_PREFIX} {tool}: the tool did not run. Do not retry the same call; \
+continue without it if possible, or ask the user how to proceed."
+        ),
+    }
 }
 
 pub trait Prompter: Send + Sync {

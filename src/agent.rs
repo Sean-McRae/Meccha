@@ -130,6 +130,8 @@ struct PreparedCall {
     input: Value,
     pre_outcome: Option<ToolOutcome>,
     context: Vec<String>,
+    /// ToolStart was already emitted (before its permission dialog).
+    announced: bool,
 }
 
 enum MissionGateAction {
@@ -690,6 +692,7 @@ impl Agent {
                     pre.denial_reason()
                 ))),
                 context: pre_context,
+                announced: false,
             };
         }
         let mut decision = self.permissions.check(name, &input);
@@ -717,6 +720,7 @@ impl Agent {
                 input,
                 pre_outcome: None,
                 context: pre_context,
+                announced: false,
             },
             Decision::Deny(reason) => PreparedCall {
                 id: id.to_string(),
@@ -724,6 +728,7 @@ impl Agent {
                 input,
                 pre_outcome: Some(ToolOutcome::err(format!("Permission denied: {reason}"))),
                 context: pre_context,
+                announced: false,
             },
             Decision::Ask(reason) => {
                 if !self.interactive && self.prompter.ask_permission(name, &input, &reason) == PermissionChoice::Deny {
@@ -738,6 +743,7 @@ impl Agent {
                             "Permission needed for {label} ({reason}), but interactive approval is unavailable. Pass --allowedTools, set a permission rule, or use --permission-mode bypassPermissions."
                         ))),
                         context: pre_context,
+                        announced: false,
                     };
                 }
                 if self.interactive {
@@ -763,16 +769,27 @@ impl Agent {
                         self.emit_tx(tx, AgentEvent::Notice(message.clone()));
                     }
                 }
+                // Show the tool header above the dialog so its outcome line
+                // lands under the call it decides.
+                self.emit_tx(
+                    tx,
+                    AgentEvent::ToolStart {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input: input.clone(),
+                    },
+                );
                 event_tx(tx, AgentEvent::PromptActive(true));
                 let choice = self.prompter.ask_permission(name, &input, &reason);
                 event_tx(tx, AgentEvent::PromptActive(false));
-                match choice {
+                let mut call = match choice {
                     PermissionChoice::Allow => PreparedCall {
                         id: id.to_string(),
                         name: name.to_string(),
                         input,
                         pre_outcome: None,
                         context: pre_context,
+                        announced: false,
                     },
                     PermissionChoice::AllowAlways => {
                         self.permissions.remember_session(name, &input);
@@ -782,18 +799,31 @@ impl Agent {
                             input,
                             pre_outcome: None,
                             context: pre_context,
+                            announced: false,
                         }
                     }
-                    PermissionChoice::Deny => PreparedCall {
+                    PermissionChoice::Deny | PermissionChoice::Interrupt => PreparedCall {
                         id: id.to_string(),
                         name: name.to_string(),
                         input,
-                        pre_outcome: Some(ToolOutcome::err(format!(
-                            "Permission denied for {name}.",
+                        pre_outcome: Some(ToolOutcome::err(crate::ui::denial_message(name, None))),
+                        context: pre_context,
+                        announced: false,
+                    },
+                    PermissionChoice::DenyWithFeedback(feedback) => PreparedCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input,
+                        pre_outcome: Some(ToolOutcome::err(crate::ui::denial_message(
+                            name,
+                            Some(&feedback),
                         ))),
                         context: pre_context,
+                        announced: false,
                     },
-                }
+                };
+                call.announced = true;
+                call
             }
         }
     }
@@ -926,7 +956,7 @@ impl Agent {
         for (id, name, input) in tool_uses {
             prepared.push(self.prepare_tool_call(tx, id, name, input).await);
         }
-        for call in &prepared {
+        for call in prepared.iter().filter(|call| !call.announced) {
             self.emit_tx(
                 tx,
                 AgentEvent::ToolStart {
