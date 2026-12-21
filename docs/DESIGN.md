@@ -35,6 +35,12 @@ document disagree, fix one of them.
 | `LAVENDER` | Questions and dialogs that need the user |
 | `DIFF_ADD_BG` / `DIFF_DEL_BG` | Diff line backgrounds |
 
+Tokens are named by their dark-terminal value; every paint call goes through
+`theme::palette`, which swaps in a light palette (pale diff bands, darker
+teal, lavender, and greys) when the terminal background is light
+(`MECCHA_THEME=light|dark`, else `COLORFGBG`). Below truecolor, diff bands
+become a green/red foreground instead of a background.
+
 Glyphs live in `theme::glyph`. Never hard-code a bullet or check mark.
 Layout width is `theme::content_width()` (terminal width capped at 120).
 Paths are shown with `theme::display_path` (relative to the working
@@ -76,26 +82,44 @@ happens, then collapses to one line in scrollback (omitted when it took under
 transcript viewer (and printed inline with `--verbose`).
 
 Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
-("Interrupted" in `ERROR`, the rest muted). Edit headers say `Update(path)`,
-or `Create(path)` for new files. Read results say `Read N lines`; Write says
-`Wrote N lines to path` followed by a short preview; Edit says
-`Updated path with N additions and M removals`. Diffs use a line-number
-gutter, a `+`/`-` sign, and full-row `DIFF_ADD_BG`/`DIFF_DEL_BG` bands with
-word-level emphasis (`DIFF_*_WORD`) on paired lines. On 256-color or
-16-color terminals, drop backgrounds and color only the sign and text.
+("Interrupted" in `ERROR`, the rest muted), hanging under an unfinished tool
+call, or as its own block (after a blank line) after anything else. Edit and
+Write headers say `Update(path)`, or `Create(path)` when the file did not
+exist. Read results say `Read N lines` (`Read 2,000 of 200,000 lines` when
+partial); a new file says `Wrote N lines to path` followed by a short
+preview; edits and overwrites say `Updated path with N additions and M
+removals` and show the diff. Diffs use a line-number gutter (at least four
+columns, so the sign column never shifts), a `+`/`-` sign, and `DIFF_ADD_BG`/
+`DIFF_DEL_BG` bands spanning the whole row (number to content width) with
+word-level emphasis (`DIFF_*_WORD`) on paired lines. On 256-color or 16-color
+terminals, drop backgrounds and color only the sign and text.
 
 - The bullet of a tool call is muted while running, green on success, red on
   error. Assistant prose bullets are `BRAND`.
 - Tool headers use the friendly verb where one exists (`Update` for
-  Edit/MultiEdit, `Write`, `Read`, `Search` for Grep/Glob, `Fetch`, `Web
-  Search`, `Task` for Agent) followed by the target in parentheses.
+  Edit/MultiEdit and overwrites, `Create`, `Read`, `Search(pattern in path)`
+  for Grep, `Find(**/*.py)` for Glob, `Fetch`, `Web Search`, `Task` for Agent)
+  followed by the target in parentheses. Subagent rows use the same labels.
+- A header shown above a permission dialog stays in place when the dialog
+  leaves nothing under it, and its bullet turns green/red with the result.
+  If anything else must print first, the header is taken back and the call
+  prints as one block when it finishes: a header is never printed twice.
+- Adjacent successful Read/search calls merge into one block:
+  `● Read 3 files, searched 1 pattern` / `⎿  a.py, b.py, … (ctrl+o to expand)`.
+- Bash results show the tail of long or failing output (the verdict lives
+  there) under `… +N lines (ctrl+o to expand)`; `Exit code N` comes first, in
+  `ERROR`, and stderr lines are `ERROR` too.
 - Results show at most a few lines and end with
   `… +N lines (ctrl+o to expand)` when collapsed.
 - Errors render in `ERROR` under `⎿` with the first meaningful line.
 - A blank line separates top-level blocks; nothing inside a block.
 - Subagents print one finished block each, in completion order:
-  `● Task(description) · type`, `⎿  Done (N tool uses · 41s)` (or `Failed`
-  in `ERROR`), the report's first line muted, and the collapse hint. Their
+  `● Task(description) · type`, `⎿  Done (N tool uses · 41s)` (or `Failed` /
+  `Interrupted` in `ERROR`), the report's first sentence of substance muted
+  (headings and filler like "I have everything I need." are skipped), and the
+  collapse hint. Auto-review (when enabled) runs once at the end of a turn
+  that changed two or more files and has no open todos, as an ordinary
+  `● Task(Review changes) · code-reviewer` block. Their
   live progress never reaches scrollback, so parallel agents cannot
   interleave.
 - Prose markdown: headings bold (H1 underlined), lists hang-indent under
@@ -103,10 +127,13 @@ word-level emphasis (`DIFF_*_WORD`) on paired lines. On 256-color or
   get a `SUBTLE` `▎` bar in muted italic, links read `text (url)`, inline
   code is `CODE_INLINE`. Fenced code is indented two columns with a light
   keyword/string/number/comment tint and no border. Tables have a bold
-  header, a `─┼─` rule, `│` between columns, and wrap cells to fit.
+  header, a `─┼─` rule, `│` between columns, and wrap cells between words to
+  fit; when columns would shrink under ~8 columns the table becomes one
+  `Header: value` record per row.
 - Turn end prints nothing for short turns; turns of 30s or more end with a
-  muted `✻ Worked for 54s`. Turn errors read `● <message>` in `ERROR` with an
-  actionable `⎿` hint. Notices are `  · message` (muted) or
+  muted `✻ Worked for 54s`. Turn errors lead with the cause and wrap
+  (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
+  failed: <provider message>`) in `ERROR`, with one actionable `⎿` hint. Notices are `  · message` (muted) or
   `  ⚠ message` for warnings; steering echoes as `> text` followed by
   `  ⎿  Steering applied · …`.
 
@@ -127,8 +154,11 @@ once, permanently, into scrollback.
 Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
 parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
 elapsed time always stays. The verb is a random whimsical word per turn, or
-the active todo's `activeForm`. `thinking` and `N queued` join the hints
-when they apply. When the user types while a turn runs, the status line keeps
+the `activeForm` of the todo currently in progress. `thinking` and `N
+queued` join the hints when they apply; hints drop lowest priority first
+(thinking, queued, tokens, enter to queue) and `esc to interrupt` stays until
+only the elapsed time fits. Token counts include subagents. Queued steering
+messages wait under the status line as dim `↳ queued: text` rows. When the user types while a turn runs, the status line keeps
 spinning, gains `enter to queue`, and the steering composer appears as the
 last row of the live region with the cursor after the text:
 
