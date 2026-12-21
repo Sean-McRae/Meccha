@@ -131,7 +131,7 @@ pub fn meta_label(tag: &str) -> String {
 
 /// Instructions addressed to the model at the start of some injected blocks;
 /// the viewer shows only the findings.
-fn strip_preamble(tag: &str, body: &str) -> String {
+pub fn strip_preamble(tag: &str, body: &str) -> String {
     let skip = matches!(tag, "auto_verify" | "conversation_summary");
     match body.split_once("\n\n") {
         Some((_, rest)) if skip && !rest.trim().is_empty() => rest.trim().to_string(),

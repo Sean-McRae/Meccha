@@ -180,6 +180,8 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "Write" => with("Writing", file_name(&target).to_string()),
         "Grep" => with("Searching", pattern()),
         "Glob" => with("Finding", pattern()),
+        // A command's own description (`Run the test suite`) reads as is.
+        "Bash" if is_description(&target) => target,
         "Bash" => with("Running", target),
         "WebFetch" => {
             let host = target.split("://").nth(1).unwrap_or(&target).split('/').next().unwrap_or("").to_string();
@@ -197,6 +199,15 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
             format!("Using {name}")
         }
     }
+}
+
+/// A command's description (`Run the test suite`) rather than a command
+/// line: a capitalized first word made of letters, which commands rarely
+/// start with.
+fn is_description(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    let mut chars = first.chars();
+    chars.next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) && chars.all(|c| c.is_ascii_lowercase())
 }
 
 // ── Layout ──────────────────────────────────────────────────────────────────
@@ -367,7 +378,7 @@ pub fn layout(
             }
             Phase::Done { ok } => ((if *ok { "Done" } else { "Failed" }).to_string(), theme::MUTED),
             Phase::Running => (
-                if agent.activity.is_empty() { "Starting".to_string() } else { agent.activity.clone() },
+                if agent.activity.is_empty() { "Waiting for model".to_string() } else { agent.activity.clone() },
                 theme::MUTED,
             ),
         };

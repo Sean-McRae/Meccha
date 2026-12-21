@@ -99,15 +99,24 @@ terminals, drop backgrounds and color only the sign and text.
   Edit/MultiEdit and overwrites, `Create`, `Read`, `Search(pattern in path)`
   for Grep, `Find(**/*.py)` for Glob, `Fetch`, `Web Search`, `Task` for Agent)
   followed by the target in parentheses. Subagent rows use the same labels.
+- A header is one row, never wrapped: a target that does not fit is cut
+  with `…` (paths keep their file name), or replaced by the call's own
+  `description` argument when it has one. Bash headers drop a leading
+  `cd <dir> &&` when `<dir>` is the working directory.
 - A header shown above a permission dialog stays in place when the dialog
   leaves nothing under it, and its bullet turns green/red with the result.
   If anything else must print first, the header is taken back and the call
   prints as one block when it finishes: a header is never printed twice.
 - Adjacent successful Read/search calls merge into one block:
   `● Read 3 files, searched 1 pattern` / `⎿  a.py, b.py, … (ctrl+o to expand)`.
+  The detail row lists the files read (patterns are only counted; a run of
+  searches alone lists its patterns), as many as fit the width.
 - Bash results show the tail of long or failing output (the verdict lives
-  there) under `… +N lines (ctrl+o to expand)`; `Exit code N` comes first, in
-  `ERROR`, and stderr lines are `ERROR` too.
+  there) under `… +N lines (ctrl+o to expand)`. A failed command gets a red
+  bullet and `Error: Exit code N` first, in `ERROR`, with its stderr lines in
+  `ERROR` too; stderr of a command that succeeded is muted, and a non-zero
+  exit that is not a failure (grep finding nothing) reads `Exit code 1`
+  muted.
 - Results show at most a few lines and end with
   `… +N lines (ctrl+o to expand)` when collapsed.
 - Errors render in `ERROR` under `⎿` with the first meaningful line.
@@ -156,9 +165,12 @@ Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
 parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
 elapsed time always stays. The verb is a random whimsical word per turn, or
 the `activeForm` of the todo currently in progress. `thinking` and `N
-queued` join the hints when they apply; hints drop lowest priority first
-(thinking, queued, tokens) and `esc to interrupt` stays until
-only the elapsed time fits. Token counts include subagents. Queued steering
+queued` join the hints when they apply; when nothing has arrived for 4s
+(no token, tool call or result) and no tool or subagent is running,
+`waiting for model` joins them instead of a token count that looks frozen.
+Hints drop lowest priority first (thinking, queued, tokens, waiting); a
+long verb is cut with `…` (to about a word) before `esc to interrupt`
+goes, and the elapsed time always stays. Token counts include subagents. Queued steering
 messages wait under the status line as dim `↳ queued: text` rows.
 
 While a model request waits to be retried after a transient failure, the
@@ -254,8 +266,10 @@ height.
   and 14 columns, numbered when they collide; the agent type when there is
   no description. Children indent two columns under their parent.
 - Activity: `Reading file.rs`, `Editing file.rs`, `Searching pattern`,
-  `Finding **/*.py`, `Running cargo test`, `Fetching host`, `Thinking`,
-  `Starting`; ` ✗` is appended when the last tool failed. Tokens are the
+  `Finding **/*.py`, `Running cargo test` (or the command's description),
+  `Fetching host`, `Thinking`, `Waiting for model` (before its first step,
+  and 4s after a tool returned with nothing new); ` ✗` is appended when the
+  last tool failed. Tokens are the
   scheduler's exact count when reported, else estimated from activity.
 - Budget: up to two fifths of the terminal height (at least `main` and one
   more row). When agents do not fit, the most relevant are shown (running,
@@ -321,11 +335,18 @@ project nothing suggests `/init` or "explain this codebase": the home
 directory gets `You're in your home directory · start Meccha in a project
 folder for best results`, a folder without code `No code in this folder yet
 · /help for commands`. A resumed session (`-c`, `-r`, `/resume`) replays its last six
-prompts in the transcript grammar (results collapsed), then
+prompts through the same block renderers as a live turn (headers, result
+summaries, merged reads, `Denied · "note"`, subagent `Done` blocks; a
+compacted session shows `Conversation compacted` and the summary's first
+lines), then
 `Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
 header instead: `✻ Meccha vX · model · cwd · branch`. When it does not fit,
 segments drop (version, then branch, then model) before the path is
 shortened below ~28 columns.
+
+While todos are open, one muted line above the composer names them so it
+reads on its own: `2 of 4 todos done · next: <todo> · /todos` (the todo is
+cut to the width; an active `/goal` leads the line).
 
 ## Composer
 
@@ -458,7 +479,8 @@ Permission and question dialogs are arrow-key menus:
   when overwriting); plans render light markdown in full. Long previews end
   with `… +N lines (ctrl+o to expand)`; Ctrl+O shows the whole preview in a
   scrollable window (↑↓/PgUp/PgDn scroll, `12–40 of 52` status, Esc or
-  Ctrl+O collapses). The dialog always fits the screen height.
+  Ctrl+O collapses); the footer then reads `↑↓ to scroll · … · esc to
+  collapse`, so the mode is visible. The dialog always fits the screen height.
 - Focus starts on `Yes`; the pointer `❯` and focused label are `BRAND_BRIGHT`,
   numbers and descriptions `MUTED`.
 - ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`
