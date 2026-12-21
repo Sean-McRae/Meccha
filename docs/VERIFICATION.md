@@ -454,3 +454,9 @@ Focused fixes for keyboard control and live steering in interactive mode, verifi
 - **Dangling tool repair:** each new turn closes a trailing assistant tool call with synthetic error results before appending the user prompt, so a session saved by a killed process still sends a valid request.
 - **Visual composer overhaul:** the idle composer is now a bordered box with `╭─ mode · model · N% ctx` header, `│ ❯` prompt, and `╰─` footer; the bottom status line remains the live steering composer during turns.
 - **Unit tests:** `cargo test` reports **60/60 passed** after these fixes.
+
+## Release v0.3.0 verification
+
+Date: 2026-12-21. Full interactive UX overhaul (see `docs/DESIGN.md`): shared design system, one `● Verb(target)` / `⎿ result` transcript grammar, arrow-key permission and question dialogs that erase themselves, rejecting a tool stops the turn, subagent approvals through the parent dialog, live subagent rows and a full-screen `/subagents` session browser, a `Ctrl+O` transcript viewer with search that survives `/compact`, a resize-safe composer with paste chips, `!` output shared with the model, `/commands` and `Ctrl+O` queued during a turn, first-run guidance, a shared doctor, resume replay, and pickers for `/model`, `/theme`, `/permissions`, `/resume` and `/rewind`.
+
+Build: `cargo test` 190 passed, 0 failed; `cargo build --release` produced `meccha 0.3.0 (linux/x86_64)` with no warnings. Play-tested end to end in tmux against the live `crucible` model at 40, 50, 60, 80 and 110 columns, with and without `NO_COLOR`, by four critical play-testers and five fix agents. Screenshots were rendered for each fix.
