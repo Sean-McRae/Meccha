@@ -16,9 +16,9 @@ document disagree, fix one of them.
 4. **Terminal-native text.** Primary text uses the terminal's own foreground
    (`theme::TEXT` emits SGR 39), so light and dark terminals both work.
    Secondary text is `MUTED`; structure (rules, gutters) is `SUBTLE`.
-5. **Every interaction is reversible or confirmed.** Dialogs default to the
-   safe choice, show exactly what will happen, and collapse to one line
-   recording the decision.
+5. **Every interaction is reversible or confirmed.** Dialogs show exactly
+   what will happen, say exactly what "don't ask again" covers, and collapse
+   to one line recording the decision.
 6. **Respect the terminal.** Honor `NO_COLOR`, non-TTY output, narrow widths
    (down to 40 columns), resizes, and wide (CJK/emoji) characters. Never
    leave the cursor hidden or the terminal in raw mode.
@@ -150,10 +150,34 @@ Permission and question dialogs are arrow-key menus:
 ╰──────────────────────────────────────────────────────────────────────╯
 ```
 
-- ↑/↓ (or j/k) move, Enter confirms, number keys choose directly, Esc denies.
-- Edit/Write dialogs preview the diff or new file content.
-- After answering, the dialog is erased and replaced with one line, e.g.
-  `  ⎿  Allowed once` / `  ⎿  Denied`.
+- One layout for every dialog: `LAVENDER` frame titled by kind (`Bash
+  command`, `Edit file`, `Create file`, `Overwrite file`, `Fetch`, `Web
+  search`, `Subagent`, `MCP tool`, `Ready to code?`), the minimum content to
+  decide, a bold question, numbered choices. No "requires approval" line: the
+  frame already says it. Only informative reasons (ask rules, writes outside
+  the workspace, hook reasons) appear, in `WARNING`.
+- Previews: Bash shows the command and its description (muted); Edit shows a
+  numbered diff with `DIFF_*_BG` bands; Write shows the new file (or a diff
+  when overwriting); plans render light markdown. Long previews end with
+  `… +N lines`, and the dialog always fits the screen height.
+- Focus starts on `Yes`; the pointer `❯` and focused label are `BRAND_BRIGHT`,
+  numbers and descriptions `MUTED`.
+- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`/`n`
+  jump to Yes/No, Esc denies, Ctrl+C denies and interrupts the turn.
+- Option 2 names the exact session grant: `for cargo test commands`, `for
+  this exact command` (pipes, lists, redirects), `Yes, allow all edits this
+  session` (workspace files), `for fetches from docs.rs`.
+- Option 3 is editable: typing (or focusing it) opens an inline note that is
+  returned to the model with the denial (tool result starts `User denied`).
+- Questions (AskUserQuestion) use the same frame: header as title, `1/3`
+  progress on the right, options with muted descriptions, multi-select
+  checkboxes (`☐`/`☒`, space toggles), and an `Other` row for free text. A
+  key-hint footer sits under the frame.
+- After answering, the dialog is erased and replaced with one line:
+  `  ⎿  Allowed once`, `  ⎿  Allowed · won't ask again for cargo test
+  commands`, `  ⎿  Denied · "use pnpm instead"`, `  ⎿  Auth: OAuth`.
+- Without a TTY (or when raw mode is unavailable) dialogs fall back to a plain
+  numbered prompt.
 
 ## Keyboard
 

@@ -22,7 +22,18 @@ pub const USER_DENIED_PREFIX: &str = "User denied";
 
 /// Tool result text sent to the model when the user denies a call.
 pub fn denial_message(tool: &str, feedback: Option<&str>) -> String {
-    match feedback.map(str::trim).filter(|f| !f.is_empty()) {
+    let note = feedback.map(str::trim).filter(|f| !f.is_empty());
+    if tool == "ExitPlanMode" {
+        let base = format!(
+            "{USER_DENIED_PREFIX} ExitPlanMode: the plan was not approved and plan mode stays on. \
+Refine the plan"
+        );
+        return match note {
+            Some(note) => format!("{base}. The user said: {note}"),
+            None => format!("{base}, or ask the user what to change."),
+        };
+    }
+    match note {
         Some(note) => format!(
             "{USER_DENIED_PREFIX} {tool}: the tool did not run. The user said: {note}"
         ),

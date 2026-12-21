@@ -215,7 +215,7 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
         "ExitPlanMode" => {
             let plan = str_field(input, "plan");
             if !plan.trim().is_empty() {
-                push_wrapped(&mut lines, plan.trim(), &text, PREVIEW_LINES);
+                lines.extend(markdown_preview(plan.trim(), width, color));
             }
         }
         _ => {
@@ -230,6 +230,54 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
             lines.push(String::new());
         }
         push_wrapped(&mut lines, &reason, &|s: &str| theme::paint_hex(theme::WARNING, s, color), 3);
+    }
+    lines
+}
+
+/// Light markdown for plan previews: headings bold, list items with a
+/// hanging indent, inline `code`/**bold** styled.
+fn markdown_preview(source: &str, width: usize, color: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in source.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            if lines.last().is_some_and(|l: &String| !l.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(heading) = trimmed.strip_prefix('#') {
+            let heading = heading.trim_start_matches('#').trim();
+            for part in theme::wrap_plain(heading, width) {
+                lines.push(theme::paint_bold(theme::TEXT, &part, color));
+            }
+            continue;
+        }
+        let lead = line.len() - trimmed.len();
+        let marker_len = if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            2
+        } else {
+            trimmed
+                .find(". ")
+                .filter(|&i| i > 0 && i <= 3 && trimmed[..i].chars().all(|c| c.is_ascii_digit()))
+                .map(|i| i + 2)
+                .unwrap_or(0)
+        };
+        let indent = lead.min(8) + marker_len;
+        let (marker, body) = trimmed.split_at(marker_len);
+        let marker = if marker.starts_with(['-', '*']) { "• " } else { marker };
+        for (i, part) in theme::wrap_plain(body, width.saturating_sub(indent).max(10)).iter().enumerate() {
+            let styled = crate::render::format_inline(part, color);
+            if i == 0 {
+                lines.push(format!("{}{}{styled}", " ".repeat(lead.min(8)), theme::paint_hex(theme::MUTED, marker, color)));
+            } else {
+                lines.push(format!("{}{styled}", " ".repeat(indent)));
+            }
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
     }
     lines
 }
@@ -443,7 +491,11 @@ impl Prompter for InteractivePrompter {
 
         let outcome = dialog.select(&spec);
         let muted = |s: &str| theme::paint_hex(theme::MUTED, s, color);
-        let denied = theme::paint_hex(theme::ERROR, "Denied", color);
+        let denied = if tool == "ExitPlanMode" {
+            muted("Kept planning")
+        } else {
+            theme::paint_hex(theme::ERROR, "Denied", color)
+        };
         let (choice, line) = match outcome {
             SelectOutcome::Chosen { index: 0, .. } => (
                 PermissionChoice::Allow,
