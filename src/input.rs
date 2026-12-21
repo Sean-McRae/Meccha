@@ -413,7 +413,10 @@ impl SessionState {
                     buffer.clear();
                     trimmed
                 };
-                if !message.is_empty() {
+                if message.starts_with('/') {
+                    // Slash commands run after the turn; never sent to the model.
+                    QUEUED_COMMANDS.lock().unwrap().push(message);
+                } else if !message.is_empty() {
                     self.steers.lock().unwrap().push_back(message);
                     self.steers_notify.notify_one();
                 }
@@ -438,6 +441,19 @@ impl SessionState {
 
 /// Set when Ctrl+O is pressed during a turn (outside a dialog).
 static TRANSCRIPT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// `/command` lines typed during a turn, in order.
+static QUEUED_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Drain the `/command` lines typed during the turn, oldest first.
+pub fn take_queued_commands() -> Vec<String> {
+    std::mem::take(&mut *QUEUED_COMMANDS.lock().unwrap())
+}
+
+/// How many `/command` lines are waiting for the turn to end.
+pub fn queued_command_count() -> usize {
+    QUEUED_COMMANDS.lock().unwrap().len()
+}
 
 /// True once after Ctrl+O was pressed during a turn: the composer opens the
 /// transcript when the turn ends.
@@ -1071,6 +1087,19 @@ pub fn clear_bottom_line() {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+
+    #[test]
+    fn slash_lines_typed_mid_turn_are_queued_as_commands() {
+        let session = InputSession::new(true);
+        for ch in "/checkpoints".chars() {
+            session.state.handle_key(KeyInput::Key(Key::Char(ch)));
+        }
+        session.state.handle_key(KeyInput::Key(Key::Enter));
+        assert!(!session.has_pending_steer());
+        assert_eq!(queued_command_count(), 1);
+        assert_eq!(take_queued_commands(), vec!["/checkpoints".to_string()]);
+        assert_eq!(queued_command_count(), 0);
+    }
 
     #[test]
     fn ctrl_o_during_a_turn_requests_the_transcript() {

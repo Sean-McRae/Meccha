@@ -2518,6 +2518,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_tool_input_is_rejected_before_asking() {
+        let bad = |name: &str, input: Value| invalid_tool_input(name, &input);
+        assert_eq!(bad("Write", json!({"file_path": "", "content": "x"})).as_deref(), Some("`file_path` is empty"));
+        assert_eq!(bad("Write", json!({"content": "x"})).as_deref(), Some("missing required field `file_path`"));
+        assert_eq!(bad("Bash", json!({"command": "  "})).as_deref(), Some("`command` is empty"));
+        assert_eq!(bad("Edit", json!({"file_path": 3, "old_string": "a", "new_string": "b"})).as_deref(), Some("`file_path` must be a string"));
+        // Empty content and replacement strings are legitimate.
+        assert_eq!(bad("Write", json!({"file_path": "a.txt", "content": ""})), None);
+        assert_eq!(bad("Edit", json!({"file_path": "a", "old_string": "x", "new_string": ""})), None);
+        assert_eq!(bad("mcp__x__y", json!({})), None);
+    }
+
+    #[test]
+    fn rejected_calls_tell_the_model_to_wait() {
+        let message = crate::ui::interrupted_denial_message("Bash");
+        assert!(message.starts_with(crate::ui::USER_DENIED_PREFIX));
+        assert!(message.contains("wait for the user's next message"));
+    }
+
+    #[test]
     fn token_estimate_grows_with_messages() {
         let one = estimate_tokens("system", &[Message::user_text("hello")]);
         let two = estimate_tokens("system", &[Message::user_text("hello"), Message::assistant_text("a longer reply")]);

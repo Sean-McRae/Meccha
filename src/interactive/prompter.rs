@@ -62,7 +62,7 @@ struct PermissionView {
 
 /// The deny row. Enter (or Esc) with no note stops the turn so the user can
 /// answer in the prompt; a typed note is sent to the model instead.
-const NOTE_PLACEHOLDER: &str = "Optional note for Meccha · leave empty to stop and reply";
+const NOTE_PLACEHOLDER: &str = "Optional note · enter alone stops the turn";
 
 impl PermissionView {
     /// Approving options in order, with what each one means.
