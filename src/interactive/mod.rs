@@ -244,6 +244,7 @@ fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
 }
 
 pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()> {
+    crate::input::install_exit_handlers();
     let history_path = agent.runtime.config_dir.join("history.txt");
     if let Some(parent) = history_path.parent() {
         let _ = std::fs::create_dir_all(parent);

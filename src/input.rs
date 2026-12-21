@@ -56,6 +56,92 @@ impl Drop for TermiosGuard {
     }
 }
 
+// ── Terminal restore on exit signals ────────────────────────────────────────
+
+/// Terminal attributes from before Meccha changed anything.
+static STARTUP_TERMIOS: OnceLock<Option<libc::termios>> = OnceLock::new();
+/// Bracketed paste is on (a turn is running).
+static PASTE_ON: AtomicBool = AtomicBool::new(false);
+/// Write end of the pipe the signal handler pokes.
+static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Put the terminal back the way the user had it: leave the viewer's
+/// alternate screen, reset attributes, turn bracketed paste off, show the
+/// cursor, restore the startup termios, and end on a fresh line. Safe to
+/// call from any exit path.
+pub fn restore_terminal() {
+    if std::io::stdout().is_terminal() {
+        let mut seq = String::new();
+        if crate::viewer::term::is_active() {
+            seq.push_str("\x1b[?7h\x1b[?1049l");
+        }
+        seq.push_str("\x1b[0m\x1b[?2026l");
+        if PASTE_ON.load(Ordering::SeqCst) {
+            seq.push_str("\x1b[?2004l");
+        }
+        seq.push_str("\x1b[?25h\r\n");
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
+    }
+    if let Some(Some(termios)) = STARTUP_TERMIOS.get() {
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, termios);
+        }
+    }
+}
+
+extern "C" fn on_exit_signal(signal: libc::c_int) {
+    // Async-signal-safe: hand the signal to the watcher thread.
+    let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
+    let byte = signal as u8;
+    unsafe {
+        libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+    }
+}
+
+/// Restore the terminal and exit with 128 + signal number on SIGTERM,
+/// SIGHUP, or SIGQUIT, even while a dialog or turn holds the terminal in raw
+/// mode with the cursor hidden. Call once at interactive startup.
+pub fn install_exit_handlers() {
+    if STARTUP_TERMIOS.get().is_some() {
+        return;
+    }
+    let saved = std::io::stdin().is_terminal().then(|| {
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut termios) } == 0).then_some(termios)
+    });
+    let _ = STARTUP_TERMIOS.set(saved.flatten());
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    SIGNAL_PIPE.store(fds[1], Ordering::SeqCst);
+    let read_fd = fds[0];
+    std::thread::spawn(move || {
+        let mut byte = 0u8;
+        loop {
+            let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+            if n == 1 {
+                restore_terminal();
+                std::process::exit(128 + byte as i32);
+            }
+            if n == 0 || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
+                return;
+            }
+        }
+    });
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_exit_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
 /// One decoded key press. Escape sequences (arrows, Home/End, Shift+Tab),
 /// UTF-8 characters, and bracketed pastes arrive as a single value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,6 +403,8 @@ impl SessionState {
         }
         match key {
             Key::Esc | Key::Ctrl('c') => self.request_interrupt(),
+            // Ctrl+O: open the transcript once the turn ends.
+            Key::Ctrl('o') => TRANSCRIPT_REQUESTED.store(true, Ordering::SeqCst),
             _ if !self.steer_enabled.load(Ordering::SeqCst) => {}
             Key::Enter => {
                 let message = {
@@ -346,6 +434,15 @@ impl SessionState {
             _ => {}
         }
     }
+}
+
+/// Set when Ctrl+O is pressed during a turn (outside a dialog).
+static TRANSCRIPT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// True once after Ctrl+O was pressed during a turn: the composer opens the
+/// transcript when the turn ends.
+pub fn take_transcript_request() -> bool {
+    TRANSCRIPT_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 /// Byte index where Ctrl+W should cut when the cursor is at byte `cursor`:
@@ -976,6 +1073,22 @@ mod live_tests {
     use super::*;
 
     #[test]
+    fn ctrl_o_during_a_turn_requests_the_transcript() {
+        let session = InputSession::new(true);
+        session.state.handle_key(KeyInput::Key(Key::Ctrl('o')));
+        assert!(session.state.steer_buffer.lock().unwrap().is_empty());
+        assert!(take_transcript_request());
+        assert!(!take_transcript_request());
+    }
+
+    #[test]
+    fn clear_below_never_erases_from_the_corner() {
+        // Row cleared on its own; erase-below runs one row down.
+        assert!(CLEAR_BELOW.starts_with("\x1b[2K"));
+        assert!(!CLEAR_BELOW.starts_with("\x1b[J"));
+    }
+
+    #[test]
     fn drawn_rows_account_for_rewrap() {
         assert_eq!(drawn_rows(&[10, 0, 5], 80), 3);
         assert_eq!(drawn_rows(&[100], 40), 3);
@@ -999,6 +1112,7 @@ impl TurnInput {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b"\x1b[?2004h");
             let _ = out.flush();
+            PASTE_ON.store(true, Ordering::SeqCst);
         }
         let session = Arc::new(InputSession::new(steer_enabled));
         *active_slot().lock().unwrap() = Some(session.clone());
@@ -1032,6 +1146,7 @@ impl Drop for TurnInput {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b"\x1b[?2004l");
             let _ = out.flush();
+            PASTE_ON.store(false, Ordering::SeqCst);
         }
         self.guard.take();
         {
