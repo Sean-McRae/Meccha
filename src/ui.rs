@@ -61,3 +61,4 @@ impl Prompter for DenyPrompter {
         Err("interactive questions are unavailable in this mode; make a reasonable assumption or ask in the final response".to_string())
     }
 }
+

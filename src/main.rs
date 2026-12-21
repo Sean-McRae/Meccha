@@ -1208,6 +1208,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         verbose: cli.verbose,
         interactive: false,
         color: false,
+        cwd: runtime.cwd.clone(),
     };
     if cli.verbose && cli.output_format == OutputFormat::Text {
         for message in &startup_messages {

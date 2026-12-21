@@ -71,7 +71,8 @@ directory) and fitted with `theme::fit_path`.
 ```
 
 Thinking streams as a dim, rolling preview in the live region while it
-happens, then collapses to one line in scrollback. Full thinking is in the
+happens, then collapses to one line in scrollback (omitted when it took under
+3s, so quick steps stay quiet). Full thinking is in the
 transcript viewer (and printed inline with `--verbose`).
 
 Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
@@ -92,6 +93,22 @@ word-level emphasis (`DIFF_*_WORD`) on paired lines. On 256-color or
   `… +N lines (ctrl+o to expand)` when collapsed.
 - Errors render in `ERROR` under `⎿` with the first meaningful line.
 - A blank line separates top-level blocks; nothing inside a block.
+- Subagents print one finished block each, in completion order:
+  `● Task(description) · type`, `⎿  Done (N tool uses · 41s)` (or `Failed`
+  in `ERROR`), the report's first line muted, and the collapse hint. Their
+  live progress never reaches scrollback, so parallel agents cannot
+  interleave.
+- Prose markdown: headings bold (H1 underlined), lists hang-indent under
+  their marker (`•`, `◦`, `▪`; numbers kept; `☐`/`☒` for task lists), quotes
+  get a `SUBTLE` `▎` bar in muted italic, links read `text (url)`, inline
+  code is `CODE_INLINE`. Fenced code is indented two columns with a light
+  keyword/string/number/comment tint and no border. Tables have a bold
+  header, a `─┼─` rule, `│` between columns, and wrap cells to fit.
+- Turn end prints nothing for short turns; turns of 30s or more end with a
+  muted `✻ Worked for 54s`. Turn errors read `● <message>` in `ERROR` with an
+  actionable `⎿` hint. Notices are `  · message` (muted) or
+  `  ⚠ message` for warnings; steering echoes as `> text` followed by
+  `  ⎿  Steering applied · …`.
 
 ## Live region
 
@@ -107,9 +124,27 @@ once, permanently, into scrollback.
 ✻ Reticulating… (12s · ↓ 1.4k tokens · esc to interrupt)
 ```
 
-Spinner glyph and verb in `BRAND`; parenthetical `MUTED`. When the user types
-while a turn runs, the status line yields to the steering composer:
-`❯ typed text   enter to queue · esc to interrupt`.
+Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
+parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
+elapsed time always stays. The verb is a random whimsical word per turn, or
+the active todo's `activeForm`. `thinking` and `N queued` join the hints
+when they apply. When the user types while a turn runs, the status line keeps
+spinning, gains `enter to queue`, and the steering composer appears as the
+last row of the live region with the cursor after the text:
+
+```
+✻ Reticulating… (12s · ↓ 1.4k tokens · enter to queue · esc to interrupt)
+
+❯ also handle the empty case
+```
+
+Live region layout, top to bottom: the partial line of prose being streamed,
+running tools (`● Bash(cargo test)` with a muted, blinking bullet and
+`⎿  Running… (12s)` after 2s), running subagents (header, last three
+activities, `+N more tool uses (12s)`; one `◦ type · description — latest
+(12s)` row each when they would not fit), a blank row, the status line, the
+thinking preview (`⎿` + last two dim italic lines), and the composer. Rows
+are clipped to the terminal width and the region to its height.
 
 ## Welcome
 

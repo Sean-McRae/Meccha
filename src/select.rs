@@ -131,10 +131,11 @@ impl Dialog {
             return None;
         }
         let lock = DIALOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        crate::input::set_dialog_active(true);
         // Let the renderer print the pending tool header and clear its live
-        // region before the dialog claims the bottom of the screen.
+        // region first: once the dialog flag is up, renderer output is
+        // deferred, which would push the header below the dialog.
         crate::input::wait_prompt_ready(Duration::from_millis(250));
+        crate::input::set_dialog_active(true);
         crate::input::clear_bottom_line();
         let Some(reader) = KeyReader::open() else {
             crate::input::set_dialog_active(false);

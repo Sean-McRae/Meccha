@@ -55,6 +55,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         verbose,
         interactive: true,
         color,
+        cwd: agent.runtime.cwd.clone(),
     };
     let mut renderer = tokio::spawn(render_events(rx, opts));
     let interrupted = {
@@ -97,7 +98,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         }
     }
     if interrupted {
-        write_out(&interrupted_line(color));
+        write_out(&crate::render::interrupted_line(color));
     }
 }
 
@@ -193,14 +194,6 @@ pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool)
 }
 
 /// `  ⎿  Interrupted · What should Meccha do instead?`
-pub(crate) fn interrupted_line(color: bool) -> String {
-    format!(
-        "  {}  {}{}\n",
-        theme::paint_hex(theme::MUTED, theme::glyph::RESULT, color),
-        theme::paint_hex(theme::ERROR, "Interrupted", color),
-        theme::paint_hex(theme::MUTED, " · What should Meccha do instead?", color)
-    )
-}
 
 /// `  ⎿  first line` then continuation lines aligned under it.
 pub(crate) fn result_block(lines: &[String], color: bool) -> String {
@@ -474,7 +467,7 @@ async fn run_shell(agent: &Agent, command: &str, color: bool) {
     drop(run);
     drop(input);
     if interrupted {
-        write_out(&interrupted_line(color));
+        write_out(&crate::render::interrupted_line(color));
         return;
     }
     let Some(outcome) = outcome else {
