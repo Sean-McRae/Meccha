@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.2.0-a78bfa?style=for-the-badge" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/version-v0.3.0-a78bfa?style=for-the-badge" alt="Version 0.3.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -51,7 +51,7 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 - **One native binary.** No runtime, no daemon, no package manager at run time. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
 - **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 26 built-in tools, plus MCP tools with deferred `ToolSearch` loading.
-- **Interactive terminal UX.** Rounded welcome banner with git branch, rule-bounded composer, selectable themes and custom background colors, grouped slash palette with live hints and Tab completion, `@` file completion, visible cascading thinking, colored diffs, aligned markdown tables, boxed approval/question dialogs, live subagent COT trees, `/doctor`, `/diff`, a `/subagents` inspector, and an optional workflow toolkit (`/workflow`, `/goal`, `/spec`, `/verify`, `/ship`). Screenshots are in [Interactive mode](#interactive-mode).
+- **Interactive terminal UX.** A calm inline UI in the spirit of Claude Code: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
 - **Autonomous and domain-agnostic.** Meccha translates vague prompts into an explicit goal and acceptance criteria, restates the goal and smallest useful change, settles reversible choices without asking, and keeps working until the goal is met or a real blocker stops it. It uses the computer, installed programs, desktop automation utilities, and the internet through its tools. It supports isolated subagents and parallel swarms, shared mission and task state, an autonomous `/research` workflow with primary-source citations, persistent long-horizon missions with independent audits, compaction, and short-term plus topic-indexed long-term memory.
 - **Private by construction.** No accounts, no telemetry, no tracking, and no advertising. Config, sessions, and memory stay on your machine.
@@ -326,75 +326,50 @@ meccha version
 
 ## Interactive mode
 
-The REPL opens with a teal rounded banner and a rule-bounded input composer. Type `/` for live command hints, press `Tab` for completion (press `Tab` twice for the full list), press `?` then Enter or run `/help` for the grouped command palette, mention files with `@` (Tab completes paths), run `!cmd` for direct shell, and start a line with `#` to remember a durable lesson.
+Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code: one calm, left-aligned column in your normal scrollback, with live state redrawn in place at the bottom. The full visual contract lives in [`docs/DESIGN.md`](docs/DESIGN.md).
 
-- **Welcome banner** — rounded teal frame with mascot, model, provider endpoint, working directory and git branch, permission mode, theme, session id, and tips.
-- **Composer** — rule-bounded `❯` prompt; its accent color reflects the active permission mode. Hints are dimmed and clipped to the terminal width. While Meccha works, the same composer stays live: type a message and press Enter to steer the running turn. Steering interrupts an in-flight model stream or running tool immediately, is shown in the bottom status line, and is applied at the next model step.
-- **Themes and custom background** — `/theme` shows presets with color swatches (`default`, `midnight`, `graphite`, `forest`, `plum`, `ocean`); `/theme <name>`, `/theme bg #102a3a`, `/theme off`, and `/background #102a3a` switch appearance and save it in `config.json`. Canvas backgrounds paint every output line and clear the viewport when changed.
-- **Status and diagnostics** — `/status` and `/context` show a colored context-usage bar; `/doctor` checks the provider, model list, context, loaded counts, and warnings; `/diff [path]` renders the working-tree diff with colored added/removed lines.
-- **Slash palette and completion** — grouped `/help` palette, live hints while typing `/…`, styled completion candidates, and “Did you mean …?” suggestions for near-miss commands.
-- **Cascading thinking** — visible as a tree with a bordered rail, nested `◆` branches, and a `Thought for Xs · N lines` footer.
-- **Tool activity** — `⏺` tool rows with `⎿` results, colored diff hunks for edits, bash output, and todo checklists.
-- **Live subagents** — each subagent gets a `╭─ ◆` tree with its own COT rail, tool activity, and completion summary. The strip above the composer summarizes todos and subagents. Use `/subagents` to pick one by number or id and inspect its cascading thinking, activity, and report.
-- **Dialogs** — permission approvals and `AskUserQuestion` choices use boxed lavender dialogs with numbered options. `Esc` cancels a dialog; `Ctrl+C` interrupts the turn.
-- **Turn footer** — turns, duration, token usage, and short session id after each turn.
+- **Welcome** — a compact card with the version, model and provider host, working directory and git branch. With no usable provider it says so and tells you how to fix it; in a project without `MECCHA.md` it suggests `/init`.
+- **Composer** — a `❯` prompt between two rules with a footer: `? for shortcuts` on the left, the permission mode on the right (`⏵⏵ accept edits on`, `⏸ plan mode on`). The rules turn pink for `!` shell mode and lavender for `#` memory mode. Placeholders suggest real files from your project. Large pastes collapse into `[Pasted text #1 +150 lines]` chips.
+- **Transcript** — every tool call uses one grammar: `● Verb(target)` with paths relative to your project, then `⎿` and a one-line summary (`Read 214 lines`, `Updated src/x.rs with 3 additions and 1 removal`) and at most a short preview. Edits show numbered diffs with colored bands and word-level emphasis. The bullet turns green on success and red on failure. Long output collapses to `… +N lines (ctrl+o to expand)`.
+- **Live region** — the spinner (`✻ Verb… (12s · ↓ 1.4k tokens · esc to interrupt)`), a rolling thinking preview, running tools, and one live row per running subagent are redrawn in place and never clutter scrollback. Thinking collapses to `✻ Thought for 4s` when it ends.
+- **Subagents** — each subagent shows a live tree while it works and prints one finished block (`⎿  Done (8 tool uses · 41s)`) when it completes; parallel subagents never interleave. `/subagents` opens a full-screen browser: arrow to any subagent and press Enter to read its entire session.
+- **Transcript viewer** — `Ctrl+O` opens the whole conversation full screen with every tool input and untruncated output. Arrow between tool calls, Enter to expand one or open a subagent's session, `/` to search, `Esc` to return. History survives `/compact`.
+- **Dialogs** — permission and question dialogs are arrow-key menus that show exactly what will happen (the command, or a diff of the edit) and erase themselves after you answer. `Esc` (or "No" with no note) stops the turn so you can say what to do instead; typing a note denies with feedback and lets Meccha continue. Subagents ask through the same dialog.
+- **Steering** — type while Meccha works and press Enter to steer the running turn. `/commands` typed mid-turn run when it ends.
+- **Pickers** — bare `/model`, `/theme`, `/permissions`, `/resume`, and `/rewind` open arrow-key pickers.
+- **Resume** — `meccha -c`, `meccha -r`, and `/resume` replay the last exchanges so you can see where you left off.
 
-<p align="center">
-  <img src="docs/screenshots/welcome.png" alt="Meccha welcome banner and composer" width="92%" />
-</p>
-<p align="center"><sub>The welcome banner and rule-bounded composer. The accent and mode label follow the active permission mode.</sub></p>
-
-<p align="center">
-  <img src="docs/screenshots/slash-palette.png" alt="Meccha grouped command palette" width="92%" />
-</p>
-<p align="center"><sub><code>/help</code> opens the grouped command palette; <code>/</code> gives live hints, <code>Tab</code> completes, and <code>?</code> opens the same palette.</sub></p>
-
-<p align="center">
-  <img src="docs/screenshots/theme-palette.png" alt="Meccha theme palette with background swatches" width="92%" />
-</p>
-<p align="center"><sub><code>/theme</code> lists presets with background swatches; <code>/theme midnight</code> or <code>/theme bg #102a3a</code> applies a canvas and saves it.</sub></p>
-
-| | |
+| Key | Action |
 | --- | --- |
-| ![Midnight theme canvas](docs/screenshots/theme-midnight.png) | ![Custom background color](docs/screenshots/theme-custom.png) |
-| Midnight theme with full-width canvas background | Custom background color saved across sessions |
-| ![Inline doctor](docs/screenshots/doctor.png) | ![Colored git diff](docs/screenshots/git-diff.png) |
-| `/doctor` checks provider, models, context bar, and loaded counts | `/diff` renders the working-tree diff with colored lines |
-| --- | --- |
-| ![Colored edit diff with cascading thinking](docs/screenshots/edit-diff.png) | ![Permission approval dialog with wrapped long command](docs/screenshots/permission-dialog.png) |
-| Edit diff, inline code styling, and cascading thinking | Boxed approval with the full command wrapped inside the border |
-| ![WebSearch results](docs/screenshots/websearch-result.png) | ![WebFetch summary](docs/screenshots/webfetch-result.png) |
-| Clean numbered WebSearch results with title, URL, and snippet | Compact WebFetch header, page title, and readable excerpt |
-| ![Parallel subagents live](docs/screenshots/subagents-live.png) | ![Subagent inspector](docs/screenshots/subagent-inspector.png) |
-| Parallel Explore subagents with live tagged COT rails | `/subagents` inspector: thinking, activity, and final report |
-| ![Question dialog](docs/screenshots/question-dialog.png) | ![Completed subagent tree](docs/screenshots/subagent-complete.png) |
-| `AskUserQuestion` with numbered options | Subagent completion summary and status strip |
-| ![Workflow toolkit](docs/screenshots/workflow-toolkit.png) | ![Markdown table rendering](docs/screenshots/markdown-table.png) |
-| Optional `/workflow` stations with no mandatory pipeline | Markdown tables rendered with aligned borders |
-
-- `Esc` clears the current input line and cancels dialogs or selections. During a turn it interrupts the current turn.
-- `Ctrl+C` interrupts the current model turn, `!<command>` run, or dialog and returns to the prompt; the session is kept and dangling tool calls are closed safely.
-- Type while Meccha is working and press Enter to send a steering message. Steering interrupts an in-flight stream or tool immediately and restarts the turn with your message; `Ctrl+U` clears the steer line and `Ctrl+W` deletes the last word.
-- `Ctrl+D` exits when the input line is empty. `SessionEnd` hooks run on exit.
-- `!<command>` runs a shell command directly and prints its output; `Esc` or `Ctrl+C` stops it.
-- `# <lesson>` saves a durable lesson to `.meccha/lessons.jsonl`, applies it to the current system prompt, and reloads it in future sessions.
-- Unknown `/name` first checks custom commands in `.meccha/commands/`, then skills in `.meccha/skills/`.
-- Thinking is visible by default; subagent traces are captured per session and stay available through `/subagents` after completion.
+| `Enter` | Send (or steer a running turn) |
+| `\` + `Enter`, `Alt+Enter`, `Ctrl+J` | New line |
+| `Esc` | Interrupt a running turn · press twice to clear the input |
+| `Ctrl+C` | Interrupt or clear · press twice on an empty line to exit |
+| `Ctrl+D` | Exit on an empty line |
+| `Shift+Tab` | Cycle permission mode (default → accept edits → plan) |
+| `Ctrl+O` | Open the transcript viewer |
+| `Ctrl+R` | Search history |
+| `Ctrl+L` | Clear the screen |
+| `?` | Shortcuts |
+| `@` | Complete a file path |
+| `!` | Run a shell command (its output is shared with Meccha) |
+| `#` | Remember a lesson |
 
 ### Built-in slash commands
 
 | Command | Purpose |
 | --- | --- |
-| `/help` | Show the grouped command palette (same as `?` + Enter) |
+| `/help [all]` | Show the essential commands; `/help all` lists everything |
+| `/transcript` | Full-screen transcript viewer (also `Ctrl+O`) |
 | `/status` | Session id, model, provider, permission mode, context bar, token usage, working directory, theme, auto-review state |
-| `/theme [NAME\|bg #HEX\|off]` | List appearance presets or switch theme / custom background (aliases `/background`, `/appearance`) |
-| `/model [ID]` | List models from the provider, or switch model |
+| `/theme [NAME\|bg #HEX\|off]` | Pick an appearance preset, or set a theme / custom background directly (aliases `/background`, `/appearance`) |
+| `/model [ID]` | Pick a model from the provider, or switch directly |
 | `/provider` | Show resolved provider settings (secrets hidden) |
-| `/permissions [MODE]` | Show or change permission mode |
+| `/permissions [MODE]` | Pick or set the permission mode (also `Shift+Tab`) |
 | `/plan [TASK]` | Enter plan mode, or ask for a plan with plan mode on |
 | `/doctor` | Check provider endpoint, model list reachability, context bar, loaded counts, and warnings |
 | `/review [FOCUS]` | Review uncommitted changes with an isolated reviewer |
-| `/diff [PATH]` | Show the working-tree diff vs HEAD with colored added/removed lines |
+| `/diff [PATH]` | Per-file summary and numbered diff vs HEAD, including untracked files |
 | `/ux [FOCUS]` | Audit interface UX with an isolated `ux-reviewer` subagent |
 | `/workflow` | Show optional workflow stations and when to use them |
 | `/goal [GOAL\|STATUS\|CLEAR]` | Set or inspect a persistent long-horizon mission; `clear` removes it |
@@ -405,22 +380,22 @@ The REPL opens with a teal rounded banner and a rule-bounded input composer. Typ
 | `/init` | Create/update `MECCHA.md` from the repository |
 | `/compact` | Summarize history into a handoff summary and persist a snapshot |
 | `/context` | Context usage bar, system prompt estimate, and loaded counts |
-| `/cost` | Session token usage; reports `$0.00` unless provider pricing is configured (Meccha does not invent cost estimates) |
-| `/memory` | List loaded memory files |
+| `/cost` | Session token usage in one line (Meccha does not invent cost estimates) |
+| `/memory` | List loaded memory files and saved lessons |
 | `/skills` | List skills |
 | `/agents` | List agents |
-| `/subagents [ID]` | List spawned subagents, then inspect one by number or id (cascading thinking, activity, final report) |
+| `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
 | `/mcp` | MCP server status |
 | `/hooks` | Configured hook events |
 | `/todos` | Current todo list |
 | `/tasks` | Background processes and managed tasks |
 | `/undo` | Restore the file from the last edit/write checkpoint |
-| `/rewind [N]` | Restore the newest `N` file checkpoints (default 1) |
-| `/checkpoints` | List the session file checkpoints available to rewind |
+| `/rewind [N]` | Pick a prompt to rewind file changes to (with confirmation), or rewind the newest `N` |
+| `/checkpoints` | List file checkpoints, grouped by prompt |
 | `/rename <NAME>` | Rename the current persisted session |
 | `/sessions` | Recent sessions in this directory |
-| `/resume [ID]` | Resume a session by id (or latest) |
-| `/export [PATH]` | Export this session as Markdown (default inside the working directory) |
+| `/resume [ID]` | Pick a recent session (or give an id); the last exchanges are replayed |
+| `/export [PATH]` | Export this session as readable Markdown (default: Meccha's exports folder) |
 | `/clear` / `/new` | End the current session and start a fresh one; `SessionEnd` then `SessionStart` hooks run |
 | `/learn <LESSON>` | Append a durable lesson now and in future sessions |
 | `/evolve [NAME]` | Turn this session into `.meccha/skills/<name>/SKILL.md` |

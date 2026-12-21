@@ -1,0 +1,364 @@
+# Meccha interface design
+
+This is the contract every terminal surface follows. When code and this
+document disagree, fix one of them.
+
+## Principles
+
+1. **One calm column.** Everything is left-aligned at two columns under a
+   bullet. No centered text, no decorative boxes around ordinary output.
+2. **Quiet by default, detail on demand.** Show the one line that matters;
+   collapse the rest behind `… +N lines (ctrl+o to expand)`. Full detail is
+   always one keystroke away, in the transcript viewer.
+3. **Accent means Meccha.** The brand teal marks Meccha's own voice: the
+   assistant bullet, the prompt chevron, the selection pointer, and the
+   spinner. Status colors (green/red/amber) mean status and nothing else.
+4. **Terminal-native text.** Primary text uses the terminal's own foreground
+   (`theme::TEXT` emits SGR 39), so light and dark terminals both work.
+   Secondary text is `MUTED`; structure (rules, gutters) is `SUBTLE`.
+5. **Every interaction is reversible or confirmed.** Dialogs show exactly
+   what will happen, say exactly what "don't ask again" covers, and collapse
+   to one line recording the decision.
+6. **Respect the terminal.** Honor `NO_COLOR`, non-TTY output, narrow widths
+   (down to 40 columns), resizes, and wide (CJK/emoji) characters. Never
+   leave the cursor hidden or the terminal in raw mode.
+
+## Tokens (`src/theme.rs`)
+
+| Token | Use |
+| --- | --- |
+| `BRAND` / `BRAND_BRIGHT` | Meccha's voice: assistant bullet, chevron, pointer, spinner |
+| `TEXT` | Primary text (terminal default foreground) |
+| `MUTED` | Secondary text, hints, metadata, collapsed counts |
+| `SUBTLE` | Rules, gutters, borders, tree connectors |
+| `SUCCESS` / `ERROR` / `WARNING` | Status only |
+| `LAVENDER` | Questions and dialogs that need the user |
+| `DIFF_ADD_BG` / `DIFF_DEL_BG` | Diff line backgrounds |
+
+Glyphs live in `theme::glyph`. Never hard-code a bullet or check mark.
+Layout width is `theme::content_width()` (terminal width capped at 120).
+Paths are shown with `theme::display_path` (relative to the working
+directory) and fitted with `theme::fit_path`.
+
+## Transcript grammar
+
+```
+> refactor the parser and run the tests          user turn (muted, on a faint band)
+
+● I'll start by reading the parser.              assistant prose (● in BRAND)
+
+● Read(src/parser.rs)                            tool call: ● Name(target)
+  ⎿  Read 214 lines                              result summary under ⎿
+
+● Update(src/parser.rs)
+  ⎿  Updated src/parser.rs with 3 additions and 1 removal
+      41    fn parse(&self) {                     diff: line numbers + colored bands
+      42 -    let x = old();
+      42 +    let x = new();
+      43 +    check(x);
+
+● Bash(cargo test)
+  ⎿  test result: ok. 63 passed
+     … +12 lines (ctrl+o to expand)
+
+● Task(Audit error handling)                     subagent: live tree, then summary
+  ⎿  Read(src/error.rs)
+     Grep(unwrap\()
+     +6 more tool uses
+  ⎿  Done (8 tool uses · 41s)
+
+✻ Thought for 4s (ctrl+o to show thinking)        thinking, collapsed after it ends
+```
+
+Thinking streams as a dim, rolling preview in the live region while it
+happens, then collapses to one line in scrollback (omitted when it took under
+3s, so quick steps stay quiet). Full thinking is in the
+transcript viewer (and printed inline with `--verbose`).
+
+Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
+("Interrupted" in `ERROR`, the rest muted). Edit headers say `Update(path)`,
+or `Create(path)` for new files. Read results say `Read N lines`; Write says
+`Wrote N lines to path` followed by a short preview; Edit says
+`Updated path with N additions and M removals`. Diffs use a line-number
+gutter, a `+`/`-` sign, and full-row `DIFF_ADD_BG`/`DIFF_DEL_BG` bands with
+word-level emphasis (`DIFF_*_WORD`) on paired lines. On 256-color or
+16-color terminals, drop backgrounds and color only the sign and text.
+
+- The bullet of a tool call is muted while running, green on success, red on
+  error. Assistant prose bullets are `BRAND`.
+- Tool headers use the friendly verb where one exists (`Update` for
+  Edit/MultiEdit, `Write`, `Read`, `Search` for Grep/Glob, `Fetch`, `Web
+  Search`, `Task` for Agent) followed by the target in parentheses.
+- Results show at most a few lines and end with
+  `… +N lines (ctrl+o to expand)` when collapsed.
+- Errors render in `ERROR` under `⎿` with the first meaningful line.
+- A blank line separates top-level blocks; nothing inside a block.
+- Subagents print one finished block each, in completion order:
+  `● Task(description) · type`, `⎿  Done (N tool uses · 41s)` (or `Failed`
+  in `ERROR`), the report's first line muted, and the collapse hint. Their
+  live progress never reaches scrollback, so parallel agents cannot
+  interleave.
+- Prose markdown: headings bold (H1 underlined), lists hang-indent under
+  their marker (`•`, `◦`, `▪`; numbers kept; `☐`/`☒` for task lists), quotes
+  get a `SUBTLE` `▎` bar in muted italic, links read `text (url)`, inline
+  code is `CODE_INLINE`. Fenced code is indented two columns with a light
+  keyword/string/number/comment tint and no border. Tables have a bold
+  header, a `─┼─` rule, `│` between columns, and wrap cells to fit.
+- Turn end prints nothing for short turns; turns of 30s or more end with a
+  muted `✻ Worked for 54s`. Turn errors read `● <message>` in `ERROR` with an
+  actionable `⎿` hint. Notices are `  · message` (muted) or
+  `  ⚠ message` for warnings; steering echoes as `> text` followed by
+  `  ⎿  Steering applied · …`.
+
+## Live region
+
+Everything that is still happening lives in a live region at the bottom of
+the screen, redrawn in place, never in scrollback: the spinner, a rolling
+thinking preview, running subagents (one row each with their latest
+activity), and the steering composer. When something finishes it is printed
+once, permanently, into scrollback.
+
+## Live status line
+
+```
+✻ Reticulating… (12s · ↓ 1.4k tokens · esc to interrupt)
+```
+
+Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
+parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
+elapsed time always stays. The verb is a random whimsical word per turn, or
+the active todo's `activeForm`. `thinking` and `N queued` join the hints
+when they apply. When the user types while a turn runs, the status line keeps
+spinning, gains `enter to queue`, and the steering composer appears as the
+last row of the live region with the cursor after the text:
+
+```
+✻ Reticulating… (12s · ↓ 1.4k tokens · enter to queue · esc to interrupt)
+
+❯ also handle the empty case
+```
+
+Live region layout, top to bottom: the partial line of prose being streamed,
+running tools (`● Bash(cargo test)` with a muted, blinking bullet and
+`⎿  Running… (12s)` after 2s), running subagents (header, last three
+activities, `+N more tool uses (12s)`; one `◦ type · description — latest
+(12s)` row each when they would not fit), a blank row, the status line, the
+thinking preview (`⎿` + last two dim italic lines), and the composer. Rows
+are clipped to the terminal width and the region to its height.
+
+## Welcome
+
+A small rounded `BRAND` box sized to its content: `✻ Welcome to Meccha  vX`,
+then `model · provider host` and `cwd · branch` (muted, middle-ellipsized).
+When the provider cannot work (built-in defaults with no key, or a hosted
+API without a key) the box ends with `⚠ No provider configured` and the next
+step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
+commands`). A resumed session (`-c`, `-r`, `/resume`) replays its last six
+prompts in the transcript grammar (results collapsed), then
+`Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
+header instead: `✻ Meccha vX · model · cwd`.
+
+## Composer
+
+```
+──────────────────────────────────────────────────────────────────────
+❯ Try "refactor @src/main.rs"
+──────────────────────────────────────────────────────────────────────
+  ? for shortcuts                    ⏵⏵ accept edits on (shift+tab to cycle)
+```
+
+- `─` rules above and below at content width (`SUBTLE`), no side borders, so
+  the frame renders reliably inside rustyline. Both rules and the footer are
+  visible while typing. The chevron is `BRAND`; rules and chevron tint
+  `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for `#`.
+- Footer: `? for shortcuts` on the left (or `! for shell mode`,
+  `# to remember`, `Press ctrl+c again to exit`, `Press esc again to clear`;
+  these two stay until another key is pressed, no timers); permission mode on the
+  right when it is not default (`⏵⏵ accept edits on`, `⏸ plan mode on`,
+  `⏵⏵ bypass permissions on` in `MODE_*`), and
+  `Context left until auto-compact: N%` only below 20%.
+- The placeholder rotates (after model turns only) through example prompts
+  that fit any project, naming the most recently edited source file.
+- Typing `/` replaces the footer with a live menu (max 8 rows): `›` pointer
+  (not `❯`, which is the prompt right above), command name padded, muted
+  description, footer `↑↓ navigate · enter to run · tab to complete`. No
+  match shows `No matching commands · did you mean /x? tab to use it`; Enter
+  then keeps the text instead of running it. Esc hides the menu. After
+  `/cmd ` the footer shows the command's argument signature. `@` shows files.
+- Esc on a draft arms (`Press esc again to clear`); the second Esc clears it
+  and puts it in history, so ↑ brings it back.
+- Pastes over 8 lines or 800 chars collapse to a muted
+  `[Pasted text #N +M lines]` chip (one Backspace deletes it) that expands on
+  submit; the echo keeps the chip.
+- Ctrl+R keeps the frame: the prompt row reads `❯ search history: query  ›
+  match`, the footer `enter to run · tab to edit · esc to cancel`.
+- Implementation: rustyline's prompt is only `❯ `; the top rule is repainted
+  on the row above with cursor moves, so resizes and Ctrl+R never disturb the
+  layout math.
+- `?` on an empty line swaps the footer for a two-column shortcuts panel.
+- After submit, the composer is erased and replaced by the user turn echo:
+  `> prompt` (or `! cmd` / `# lesson` with a tinted marker) in muted text on a
+  faint full-width band. Slash-command output follows after one blank line.
+
+## Command output
+
+Every slash command uses the same grammar (`views.rs`): a bold heading,
+key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
+value column) or two-column lists (`out_list`, one line each), and at most one
+muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
+muted line (`No todos · …`). Commands that choose one thing (`/model`,
+`/theme`, `/permissions`, `/resume`, `/rewind`) open an arrow-key picker with
+the current item marked `✓`; Esc changes nothing. Slow commands (`/compact`)
+show a live `✻ … (12s · esc to cancel)` row. `!` shell output and `#`
+confirmations sit under the echo with `⎿`. While a `!` command runs, a live
+row shows `⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupted`.
+Output shows the first lines (stderr tail kept), `… +N lines`, `Exit code N`
+in `ERROR` when non-zero, and `Full output: <path>` when it was saved.
+
+## Dialogs
+
+Permission and question dialogs are arrow-key menus:
+
+```
+╭─ Bash command ───────────────────────────────────────────────────────╮
+│                                                                      │
+│   cargo test --all                                                   │
+│   Run the full test suite                                            │
+│                                                                      │
+│   Do you want to proceed?                                            │
+│ ❯ 1. Yes                                                             │
+│   2. Yes, and don't ask again for cargo test commands                │
+│   3. No, and tell Meccha what to do differently (esc)                │
+│                                                                      │
+╰──────────────────────────────────────────────────────────────────────╯
+```
+
+- One layout for every dialog: `LAVENDER` frame titled by kind (`Bash
+  command`, `Edit file`, `Create file`, `Overwrite file`, `Fetch`, `Web
+  search`, `Subagent`, `MCP tool`, `Ready to code?`), the minimum content to
+  decide, a bold question, numbered choices. No "requires approval" line: the
+  frame already says it. Only informative reasons (ask rules, writes outside
+  the workspace, hook reasons) appear, in `WARNING`.
+- Previews: Bash shows the command and its description (muted); Edit shows a
+  numbered diff with `DIFF_*_BG` bands; Write shows the new file (or a diff
+  when overwriting); plans render light markdown in full. Long previews end
+  with `… +N lines (ctrl+o to expand)`; Ctrl+O shows the whole preview in a
+  scrollable window (↑↓/PgUp/PgDn scroll, `12–40 of 52` status, Esc or
+  Ctrl+O collapses). The dialog always fits the screen height.
+- Focus starts on `Yes`; the pointer `❯` and focused label are `BRAND_BRIGHT`,
+  numbers and descriptions `MUTED`.
+- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`
+  chooses Yes. Other letters (including `n`) jump to the note on the last
+  row and are typed into it.
+- Option 2 names the exact session grant: `for cargo test commands`, `for
+  python3 -m pytest commands` (also when piped into read-only filters such
+  as `| tail -20`), `for this exact command` (chains, redirects), `Yes,
+  allow all edits this session` (workspace files), `for fetches from
+  docs.rs`. Plans offer `Yes, and auto-accept edits` / `Yes, and manually
+  approve edits` / `No, keep planning`.
+- The last row, `No, and tell Meccha what to do differently (esc)`, opens an
+  optional note. Enter with no note, Esc, or Ctrl+C rejects the call **and
+  stops the turn**: the transcript shows `⎿  Interrupted · What should Meccha
+  do instead?` and the composer takes the user's instruction (the model is
+  told the call was rejected and to wait). Enter with a note denies the call
+  and the turn continues with the note (tool result starts `User denied`).
+- Calls that cannot run in parallel go dialog → run → result one at a time.
+  Subagents use the same dialog, titled `Bash command · Explore subagent`.
+- Questions (AskUserQuestion) use the same frame: header as title, `1/3`
+  progress on the right, options with muted descriptions, multi-select
+  checkboxes (`☐`/`☒`, space toggles), and an `Other` row whose answer is
+  typed on the line under it. A key-hint footer sits under the frame; at
+  narrow widths the least important hints drop first and `esc dismiss`
+  always stays.
+- After answering, the dialog is erased. Approvals leave nothing (the tool
+  header's bullet turns green with the result); a note leaves
+  `  ⎿  Denied · "use pnpm instead"`; questions leave `  ⎿  Auth: OAuth`.
+- Resizes: the dialog redraws at the new width; the old frame's rows are
+  recomputed for the reflowed width and cleared row by row (never "erase
+  below" from the top-left corner, which tmux turns into scrollback).
+- SIGTERM/SIGHUP/SIGQUIT restore the terminal (cursor, termios, bracketed
+  paste, alt screen) before exiting with 128+signal.
+- Without a TTY (or when raw mode is unavailable) dialogs fall back to a plain
+  numbered prompt.
+
+## Keyboard
+
+| Key | Where | Action |
+| --- | --- | --- |
+| Enter | composer | send |
+| \ + Enter, Alt+Enter, Ctrl+J | composer | newline |
+| Esc | running turn | interrupt |
+| Esc, Esc | composer | clear input (recoverable with ↑) |
+| Ctrl+C | composer | clear input; press again on empty input to exit |
+| Ctrl+D | composer (empty) | exit |
+| Shift+Tab | composer | cycle permission mode |
+| Ctrl+O | composer | open transcript viewer |
+| Ctrl+L | composer | clear screen |
+| Ctrl+R | composer | search history |
+| ↑ / ↓ | composer | history |
+| Tab | composer | complete command or @file |
+| ? | empty composer | shortcuts |
+
+## Transcript viewer and subagents
+
+`Ctrl+O` (and `/transcript`) opens a full-screen viewer on the terminal's
+alternate screen. `/subagents` opens the subagent browser; `/subagents <id>`
+jumps straight to one. Chrome is one title line and one footer line of key
+hints (least important hints drop first on narrow terminals; how to leave
+never drops). Content uses the transcript grammar above, capped at the
+content width, with a two-column gutter for the `❯` selection pointer.
+
+- List rows: `● status · type · description · N tool uses · 41s`, only the
+  bullet carries status color, with a muted `⎿` line under each (first line
+  of the report, or the prompt). Nested subagents indent under their parent.
+  ↑/↓ or j/k select, Enter/→ opens, 1–9 open directly, Esc/q closes.
+- Subagent session: description, one muted facts line, the id; then the
+  prompt as a user turn, full thinking, prose, every tool call with full
+  input and untruncated result, and the final `Report`. ↑/↓/j/k scroll,
+  PgUp/PgDn/space/b page, g/G or Home/End jump, ←/→ (Tab/Shift+Tab) move to
+  the previous/next subagent, Esc/q back.
+- Transcript: opens at the bottom with the last tool call selected. ↑/↓
+  move the selection between tool calls that are on screen and otherwise
+  scroll a line; j/k always scroll. Long results start collapsed; Enter
+  expands/collapses the selected call, `e` expands everything, and Enter on
+  a subagent call opens its session (Esc returns).
+- `/` searches incrementally (smart case), `n`/`N` cycle, hits are
+  highlighted in place. The footer shows `42–80 of 310 · 25%`.
+- Without a TTY the same lines print inline. The terminal is restored on
+  every exit path, including Ctrl+C and panics, and pending input is
+  discarded so nothing leaks into the composer.
+
+## Command-line output
+
+Subcommands (`doctor`, `config`, `sessions`, `mcp`, `agents`, `skills`,
+`init`, `evolve`, `update`) and errors follow the same grammar outside the
+REPL:
+
+```
+  ✓ Provider reachable    38ms  server 0.42.11      check rows: glyph, label,
+  ✗ MCP broken                  not connected       time, muted detail
+    spawning MCP command '/nonexistent/bin'         error detail (ERROR)
+    Start the server, or …                          hint (MUTED)
+
+  ✓ Ready · 4 checks passed · 627ms                 one summary line
+
+  ✗ Session 'x' was not found                       top-level error (stderr)
+    See saved sessions with `meccha sessions list`  hint when one is known
+```
+
+- Quiet success: one `✓` line, optionally one muted follow-up line.
+- Lists are aligned tables with a muted header row; ids are shortened,
+  times are relative (`2h ago`), long text is cut to the content width on
+  a terminal and left whole when piped.
+- Color only when stdout (or stderr, for errors) is a terminal and neither
+  `NO_COLOR` nor `--no-color` is set. `--json` and `-p` outputs never
+  contain ANSI, and `-p` writes only the answer to stdout.
+- `--help` headers use `BRAND`, flags are bold, placeholders muted; every
+  command ends with an Examples block where one helps.
+
+## Writing
+
+- Sentence case. No trailing periods on labels, hints, or headers.
+- Verbs first: "Allowed once", "Saved to MECCHA.md", "Interrupted".
+- Never blame the user. Errors say what happened and what to do next.
+- Hints use lower-case key names: `esc to interrupt`, `ctrl+o to expand`.

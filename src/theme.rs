@@ -3,8 +3,6 @@
 //! Meccha uses a teal/amber identity inspired by its banner art, with
 //! lavender for interactive questions and warm signals for status.
 
-use std::io::IsTerminal;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -18,11 +16,25 @@ pub const ERROR: &str = "ff6b80";
 pub const WARNING: &str = "ffc107";
 pub const TEXT: &str = "f8fafc";
 pub const INACTIVE: &str = "9ca3af";
-pub const MUTED: &str = "6b7280";
-pub const SUBTLE: &str = "4b5563";
+pub const MUTED: &str = "8b8f98";
+pub const SUBTLE: &str = "505662";
 
-pub const DIFF_ADD_BG: &str = "163d25";
-pub const DIFF_DEL_BG: &str = "4a202a";
+pub const DIFF_ADD_BG: &str = "225c2b";
+pub const DIFF_DEL_BG: &str = "7a2936";
+/// Word-level emphasis inside a changed line.
+pub const DIFF_ADD_WORD: &str = "38a660";
+pub const DIFF_DEL_WORD: &str = "b3596b";
+/// Dimmed diff backgrounds for rejected or superseded changes.
+pub const DIFF_ADD_DIM: &str = "47584a";
+pub const DIFF_DEL_DIM: &str = "69484d";
+
+/// Permission-mode signal colors (composer border and footer).
+pub const MODE_PLAN: &str = "48968c";
+pub const MODE_ACCEPT: &str = "af87ff";
+pub const MODE_BYPASS: &str = "ff6b80";
+/// Composer border for `!` shell mode and `#` memory mode.
+pub const MODE_SHELL: &str = "fd5db1";
+pub const MODE_MEMORY: &str = "b1b9f9";
 
 fn hex_rgb(hex: &str) -> (u8, u8, u8) {
     let hex = hex.trim_start_matches('#');
@@ -52,6 +64,11 @@ pub fn use_truecolor() -> bool {
 }
 
 fn fg_seq(hex: &str) -> String {
+    // Primary text follows the terminal's own foreground so light and dark
+    // terminals both stay readable.
+    if hex == TEXT {
+        return "39".to_string();
+    }
     let (r, g, b) = hex_rgb(hex);
     if use_truecolor() {
         format!("38;2;{r};{g};{b}")
@@ -142,9 +159,19 @@ pub fn visible_width(text: &str) -> usize {
         if ch == '\r' || ch == '\n' {
             continue;
         }
-        width += 1;
+        width += char_width(ch);
     }
     width
+}
+
+/// Display columns for one character (wide CJK/emoji take 2, combining marks 0).
+pub fn char_width(ch: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+/// Display columns of plain text (no ANSI).
+pub fn str_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
 }
 
 pub fn pad_visible(text: &str, target: usize) -> String {
@@ -156,49 +183,42 @@ pub fn pad_visible(text: &str, target: usize) -> String {
     }
 }
 
+fn ioctl_width(fd: libc::c_int) -> Option<usize> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0;
+    (ok && ws.ws_col > 0).then_some(ws.ws_col as usize)
+}
+
 fn query_terminal_width() -> usize {
-    let from_env = std::env::var("COLUMNS")
+    // Ask the kernel directly: no subprocesses, correct after resizes.
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
+        if let Some(width) = ioctl_width(fd) {
+            return width.max(MIN_WIDTH);
+        }
+    }
+    if let Ok(tty) = std::fs::File::open("/dev/tty") {
+        use std::os::unix::io::AsRawFd;
+        if let Some(width) = ioctl_width(tty.as_raw_fd()) {
+            return width.max(MIN_WIDTH);
+        }
+    }
+    std::env::var("COLUMNS")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok());
-    if let Some(width) = from_env {
-        if width >= 40 {
-            return width.clamp(48, 120);
-        }
-    }
-    if std::io::stdout().is_terminal() {
-        // Ask the controlling terminal directly. Piped `tput cols` only
-        // reports the terminfo default (usually 80), not the real pane size.
-        if let Ok(tty) = std::fs::File::open("/dev/tty") {
-            if let Ok(output) = Command::new("stty")
-                .arg("size")
-                .stdin(Stdio::from(tty))
-                .output()
-            {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    if let Some(value) = text
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|v| v.parse::<usize>().ok())
-                    {
-                        if value >= 40 {
-                            return value.clamp(48, 120);
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(output) = Command::new("tput").arg("cols").output() {
-            if output.status.success() {
-                if let Ok(value) = String::from_utf8_lossy(&output.stdout).trim().parse::<usize>() {
-                    if value >= 40 {
-                        return value.clamp(48, 120);
-                    }
-                }
-            }
-        }
-    }
-    80
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|w| *w > 0)
+        .map(|w| w.max(MIN_WIDTH))
+        .unwrap_or(80)
+}
+
+/// Narrowest layout Meccha renders for; smaller terminals simply wrap.
+pub const MIN_WIDTH: usize = 40;
+/// Widest column prose, boxes, and rules use, for readability on wide screens.
+pub const MAX_CONTENT_WIDTH: usize = 120;
+
+/// Width for boxes, rules, and wrapped prose: the terminal width capped at
+/// [`MAX_CONTENT_WIDTH`]. Use this instead of `terminal_width()` for layout.
+pub fn content_width() -> usize {
+    terminal_width().min(MAX_CONTENT_WIDTH)
 }
 
 static WIDTH_CACHE: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
@@ -208,7 +228,7 @@ static WIDTH_CACHE: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
 pub fn terminal_width() -> usize {
     if let Ok(mut cache) = WIDTH_CACHE.lock() {
         if let Some((at, width)) = *cache {
-            if at.elapsed() < Duration::from_millis(400) {
+            if at.elapsed() < Duration::from_millis(150) {
                 return width;
             }
         }
@@ -256,18 +276,29 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
             let mut chars: Vec<char> = word.chars().collect();
             while !chars.is_empty() {
                 let space = usize::from(!current.is_empty());
-                let room = width.saturating_sub(current.chars().count() + space);
+                let room = width.saturating_sub(str_width(&current) + space);
                 if room == 0 {
                     lines.push(std::mem::take(&mut current));
                     continue;
                 }
-                if chars.len() <= room {
+                let word_w: usize = chars.iter().map(|c| char_width(*c)).sum();
+                if word_w <= room {
                     if space == 1 {
                         current.push(' ');
                     }
                     current.extend(chars.drain(..));
                 } else if current.is_empty() {
-                    current.extend(chars.drain(..room));
+                    let mut used = 0usize;
+                    let mut take = 0usize;
+                    for c in &chars {
+                        let w = char_width(*c);
+                        if used + w > room && take > 0 {
+                            break;
+                        }
+                        used += w;
+                        take += 1;
+                    }
+                    current.extend(chars.drain(..take));
                     if !chars.is_empty() {
                         lines.push(std::mem::take(&mut current));
                     }
@@ -317,11 +348,12 @@ pub fn truncate_visible(text: &str, max: usize) -> String {
         if ch == '\r' || ch == '\n' {
             continue;
         }
-        if width + 1 >= max {
+        let w = char_width(ch);
+        if width + w + 1 > max {
             break;
         }
         out.push(ch);
-        width += 1;
+        width += w;
     }
     out.push('…');
     if has_escape {
@@ -527,15 +559,23 @@ pub fn paint_prompt_canvas(text: String, color: bool) -> String {
 
 /// Clear the viewport with the active background so the whole screen matches
 /// the selected theme.
+/// Clear the screen (Ctrl+L), painting the canvas color when one is set.
+/// The visible rows are first scrolled into scrollback, so nothing is lost.
 pub fn clear_screen(color: bool) {
-    if !color {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         return;
     }
     let mut out = std::io::stdout().lock();
-    let bg = active_background()
-        .map(|hex| format!("\x1b[{}m", bg_seq(&hex)))
-        .unwrap_or_default();
-    let _ = std::io::Write::write_all(&mut out, format!("\x1b[0m{bg}\x1b[2J\x1b[H").as_bytes());
+    let bg = if color {
+        active_background()
+            .map(|hex| format!("\x1b[{}m", bg_seq(&hex)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let push = "\n".repeat(crate::input::terminal_height());
+    let reset = if color { "\x1b[0m" } else { "" };
+    let _ = std::io::Write::write_all(&mut out, format!("{reset}{push}{bg}\x1b[H\x1b[2J").as_bytes());
     let _ = std::io::Write::flush(&mut out);
 }
 
@@ -595,3 +635,222 @@ pub fn short_path(path: &std::path::Path) -> String {
     }
     raw
 }
+
+// ───────────────────────────────────────────────────────────────────────────
+// Design system
+//
+// Every interactive surface speaks the same visual grammar:
+//
+//   ● Tool(target)            tool call header; bullet color = state
+//     ⎿  result summary       result, indented under the call
+//   ● assistant prose         assistant message, wrapped to content width
+//   > user prompt             user turn echo (muted)
+//   ✓ / ✗ / ⚠ / · message     status lines, two-space indented
+//
+// Text is the terminal's own foreground (`TEXT`); secondary information is
+// `MUTED`; structure (rules, gutters, borders) is `SUBTLE`. The accent
+// (`BRAND`) is reserved for Meccha's own voice: the assistant bullet, the
+// prompt chevron, selections, and the spinner. Everything is left-aligned at
+// two columns, so the transcript reads as one calm column.
+// ───────────────────────────────────────────────────────────────────────────
+
+/// Canonical glyphs. Use these instead of literal characters so the whole UI
+/// stays consistent.
+pub mod glyph {
+    /// Assistant message and tool call bullet.
+    pub const BULLET: &str = "●";
+    /// Connector under a tool call that introduces its result.
+    pub const RESULT: &str = "⎿";
+    /// Prompt chevron and selected-row pointer.
+    pub const POINTER: &str = "❯";
+    /// User turn echo marker in the transcript.
+    pub const USER: &str = ">";
+    pub const CHECK: &str = "✓";
+    pub const CROSS: &str = "✗";
+    pub const WARN: &str = "⚠";
+    pub const INFO: &str = "ℹ";
+    pub const DOT: &str = "·";
+    pub const ELLIPSIS: &str = "…";
+    pub const ARROW: &str = "→";
+    pub const STOP: &str = "■";
+    pub const TODO_OPEN: &str = "☐";
+    pub const TODO_DONE: &str = "☒";
+    pub const TODO_ACTIVE: &str = "◼";
+    pub const RADIO_ON: &str = "◉";
+    pub const RADIO_OFF: &str = "○";
+    pub const CHECKBOX_ON: &str = "☒";
+    pub const CHECKBOX_OFF: &str = "☐";
+    /// Spinner frames, ping-ponged.
+    pub const SPINNER: &[&str] = &["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+}
+
+/// Two-column left margin used by every block under a bullet.
+pub const INDENT: &str = "  ";
+
+/// `  ✓ message` in success color.
+pub fn status_ok(message: &str, color: bool) -> String {
+    format!("{INDENT}{} {}\n", paint_hex(SUCCESS, glyph::CHECK, color), message)
+}
+
+/// `  ✗ message` in error color.
+pub fn status_err(message: &str, color: bool) -> String {
+    format!(
+        "{INDENT}{} {}\n",
+        paint_hex(ERROR, glyph::CROSS, color),
+        paint_hex(ERROR, message, color)
+    )
+}
+
+/// `  ⚠ message` in warning color.
+pub fn status_warn(message: &str, color: bool) -> String {
+    format!(
+        "{INDENT}{} {}\n",
+        paint_hex(WARNING, glyph::WARN, color),
+        paint_hex(WARNING, message, color)
+    )
+}
+
+/// `  message` muted: hints, usage, and secondary notes.
+pub fn status_note(message: &str, color: bool) -> String {
+    format!("{INDENT}{}\n", paint_hex(MUTED, message, color))
+}
+
+/// A section heading: bold text, no decoration.
+pub fn heading(title: &str, color: bool) -> String {
+    format!("{INDENT}{}\n", paint_bold(TEXT, title, color))
+}
+
+/// Aligned `key  value` rows under a heading. Keys are muted, values plain.
+pub fn kv_rows(rows: &[(&str, String)], color: bool) -> String {
+    let key_w = rows.iter().map(|(k, _)| str_width(k)).max().unwrap_or(0);
+    let mut out = String::new();
+    for (key, value) in rows {
+        let pad = " ".repeat(key_w.saturating_sub(str_width(key)) + 2);
+        out.push_str(&format!(
+            "{INDENT}{INDENT}{}{pad}{}\n",
+            paint_hex(MUTED, key, color),
+            value
+        ));
+    }
+    out
+}
+
+/// Keyboard hint fragments like `enter to confirm · esc to cancel`, muted with
+/// the key names emphasized.
+pub fn key_hints(pairs: &[(&str, &str)], color: bool) -> String {
+    pairs
+        .iter()
+        .map(|(key, action)| {
+            format!(
+                "{} {}",
+                style_hex(Some(INACTIVE), None, "1", key, color),
+                paint_hex(MUTED, action, color)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(&paint_hex(SUBTLE, " · ", color))
+}
+
+/// Display a path relative to `cwd` when it lives inside it, `~/…` when under
+/// the home directory, and absolute otherwise.
+pub fn display_path(path: &str, cwd: &std::path::Path) -> String {
+    let p = std::path::Path::new(path);
+    if p.is_absolute() {
+        if let Ok(rel) = p.strip_prefix(cwd) {
+            let shown = rel.display().to_string();
+            return if shown.is_empty() { ".".to_string() } else { shown };
+        }
+        return short_path(p);
+    }
+    path.to_string()
+}
+
+/// Shorten a path from the left to fit `max` columns, keeping the file name:
+/// `…/deep/dir/file.rs`.
+pub fn fit_path(path: &str, max: usize) -> String {
+    if str_width(path) <= max || max < 6 {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 2usize; // "…/"
+    for part in parts.iter().rev() {
+        let w = str_width(part) + usize::from(!kept.is_empty());
+        if used + w > max {
+            break;
+        }
+        used += w;
+        kept.push(part);
+    }
+    if kept.is_empty() {
+        return truncate_visible(path, max);
+    }
+    kept.reverse();
+    format!("…/{}", kept.join("/"))
+}
+
+/// Human duration: `840ms`, `4.2s`, `1m 05s`, `1h 02m`.
+pub fn format_duration(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    let secs = ms / 1000;
+    if secs < 60 {
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    if secs < 3600 {
+        return format!("{}m {:02}s", secs / 60, secs % 60);
+    }
+    format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+}
+
+/// Compact token counts: `812`, `4.2k`, `1.3M`.
+pub fn format_tokens(n: usize) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        let k = n as f64 / 1000.0;
+        if k < 10.0 { format!("{k:.1}k") } else { format!("{}k", k.round() as usize) }
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    }
+}
+
+#[cfg(test)]
+mod design_tests {
+    use super::*;
+
+    #[test]
+    fn wide_chars_count_two_columns() {
+        assert_eq!(visible_width("日本"), 4);
+        assert_eq!(visible_width("\x1b[1mab\x1b[0m"), 2);
+        assert_eq!(wrap_plain("日本語のテキスト", 6), vec!["日本語", "のテキ", "スト"]);
+    }
+
+    #[test]
+    fn paths_are_shown_relative_and_fit() {
+        let cwd = std::path::Path::new("/work/proj");
+        assert_eq!(display_path("/work/proj/src/a.rs", cwd), "src/a.rs");
+        assert_eq!(display_path("src/a.rs", cwd), "src/a.rs");
+        assert_eq!(fit_path("a/b/c/d/file.rs", 12), "…/d/file.rs");
+    }
+
+    #[test]
+    fn durations_and_tokens_are_compact() {
+        assert_eq!(format_duration(840), "840ms");
+        assert_eq!(format_duration(4200), "4.2s");
+        assert_eq!(format_duration(65_000), "1m 05s");
+        assert_eq!(format_tokens(812), "812");
+        assert_eq!(format_tokens(4210), "4.2k");
+        assert_eq!(format_tokens(42_100), "42k");
+    }
+}
+
+// ── transcript additions ──
+
+/// Inline `code` in assistant prose.
+pub const CODE_INLINE: &str = "b1b9f9";
+/// Light syntax tint for fenced code blocks.
+pub const CODE_KEYWORD: &str = "c792ea";
+pub const CODE_STRING: &str = "c3e88d";
+pub const CODE_NUMBER: &str = "f78c6c";

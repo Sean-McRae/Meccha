@@ -1,0 +1,1434 @@
+//! Read-only views printed by slash commands: banner, palette, status, doctor, diff, subagents.
+
+use super::*;
+use crate::provider::Message;
+
+pub(crate) fn shorten(text: &str, max: usize) -> String {
+    let flat = text.replace(['\n', '\r', '\t'], " ");
+    if flat.chars().count() > max {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+pub(crate) fn subagent_short(id: &str) -> String {
+    let tail = id
+        .rsplit(['-', '_'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(id);
+    tail.chars().take(6).collect()
+}
+
+pub(crate) fn pick_subagent(records: &[SubagentRecord], raw: &str) -> Option<SubagentRecord> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(index) = trimmed.parse::<usize>() {
+        if index >= 1 && index <= records.len() {
+            return Some(records[index - 1].clone());
+        }
+    }
+    records
+        .iter()
+        .find(|record| {
+            record.id == trimmed
+                || record.id.starts_with(trimmed)
+                || subagent_short(&record.id).eq_ignore_ascii_case(trimmed)
+                || record.agent_type.eq_ignore_ascii_case(trimmed)
+        })
+        .cloned()
+}
+
+pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
+    let mut dir: Option<&Path> = Some(cwd);
+    while let Some(current) = dir {
+        let git = current.join(".git");
+        if git.is_dir() {
+            let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+            let head = head.trim();
+            if let Some(rest) = head.strip_prefix("ref: refs/heads/") {
+                return Some(rest.to_string());
+            }
+            if !head.is_empty() {
+                return Some(head.chars().take(7).collect());
+            }
+        } else if git.is_file() {
+            let text = std::fs::read_to_string(&git).ok()?;
+            let gitdir = text.strip_prefix("gitdir:")?.trim();
+            let gitdir_path = if Path::new(gitdir).is_absolute() {
+                PathBuf::from(gitdir)
+            } else {
+                current.join(gitdir)
+            };
+            let head = std::fs::read_to_string(gitdir_path.join("HEAD")).ok()?;
+            let head = head.trim();
+            if let Some(rest) = head.strip_prefix("ref: refs/heads/") {
+                return Some(rest.to_string());
+            }
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// Provider host without scheme or trailing slash: `api.example.com`.
+fn provider_host(agent: &Agent) -> String {
+    agent
+        .runtime
+        .provider
+        .config
+        .base_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// `~/code/project · main`, shortened in the middle to fit `max` columns.
+fn cwd_line(agent: &Agent, max: usize) -> String {
+    let branch = git_branch(&agent.runtime.cwd);
+    let reserve = branch.as_ref().map(|b| theme::str_width(b) + 3).unwrap_or(0);
+    let path = middle_ellipsis(
+        &theme::short_path(&agent.runtime.cwd),
+        max.saturating_sub(reserve).max(12),
+    );
+    match branch {
+        Some(branch) => format!("{path} · {branch}"),
+        None => path,
+    }
+}
+
+/// The model to show: the configured id, or the protocol when the model is
+/// the `default` placeholder (which is not a real model id).
+pub(crate) fn model_label(agent: &Agent) -> String {
+    match crate::setup::shown_model(&agent.model) {
+        Some(model) => model.to_string(),
+        None => agent.runtime.provider.config.protocol.to_string(),
+    }
+}
+
+/// The welcome lines inside the box, as (plain text, styled text) pairs.
+/// `problem` is a provider problem and its next step, shown as a warning.
+pub(crate) fn banner_lines(
+    model: &str,
+    host: &str,
+    cwd: &str,
+    problem: Option<(&str, &str)>,
+    inner: usize,
+    color: bool,
+) -> Vec<(String, String)> {
+    let title_plain = format!("✻ Welcome to Meccha  v{VERSION}");
+    let title = format!(
+        "{} {}  {}",
+        theme::paint_hex(theme::BRAND, "✻", color),
+        theme::paint_bold(theme::TEXT, "Welcome to Meccha", color),
+        theme::paint_hex(theme::MUTED, &format!("v{VERSION}"), color)
+    );
+    let model_line = if host.is_empty() {
+        model.to_string()
+    } else {
+        format!("{model} · {host}")
+    };
+    let mut lines = vec![
+        (title_plain, title),
+        (String::new(), String::new()),
+        (format!("  {model_line}"), format!("  {}", theme::paint_hex(theme::MUTED, &model_line, color))),
+        (format!("  {cwd}"), format!("  {}", theme::paint_hex(theme::MUTED, cwd, color))),
+    ];
+    if let Some((summary, next)) = problem {
+        let warn = format!("{} {summary}", theme::glyph::WARN);
+        lines.push((String::new(), String::new()));
+        lines.push((format!("  {warn}"), format!("  {}", theme::paint_hex(theme::WARNING, &warn, color))));
+        for part in theme::wrap_plain(next, inner.saturating_sub(4).max(16)) {
+            lines.push((format!("    {part}"), format!("    {}", theme::paint_hex(theme::MUTED, &part, color))));
+        }
+    }
+    lines
+}
+
+/// A plain rounded box sized to its content, never wider than `max_width`.
+pub(crate) fn content_box(lines: &[(String, String)], border: &str, max_width: usize, color: bool) -> String {
+    let content_w = lines.iter().map(|(p, _)| theme::str_width(p)).max().unwrap_or(0);
+    let width = (content_w + 4).max(44).min(max_width.max(20));
+    let inner = width - 4;
+    let mut out = String::new();
+    out.push_str(&theme::paint_hex(border, &format!("╭{}╮", "─".repeat(width - 2)), color));
+    out.push('\n');
+    for (_, styled) in lines {
+        let cut = theme::truncate_visible(styled, inner);
+        out.push_str(&theme::paint_hex(border, "│ ", color));
+        out.push_str(&theme::pad_visible(&cut, inner));
+        out.push_str(&theme::paint_hex(border, " │", color));
+        out.push('\n');
+    }
+    out.push_str(&theme::paint_hex(border, &format!("╰{}╯", "─".repeat(width - 2)), color));
+    out.push('\n');
+    out
+}
+
+/// True when the project has no memory file yet.
+fn needs_init(cwd: &Path) -> bool {
+    !["MECCHA.md", "AGENTS.md", "CLAUDE.md"].iter().any(|name| cwd.join(name).is_file())
+}
+
+pub(crate) fn print_banner(agent: &Agent, color: bool) {
+    let max_width = theme::content_width().saturating_sub(2).max(20);
+    let cwd = cwd_line(agent, max_width.saturating_sub(8));
+    let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
+    let problem_text = problem.as_ref().map(|p| (p.summary(), p.next_step()));
+    let lines = banner_lines(
+        &model_label(agent),
+        &provider_host(agent),
+        &cwd,
+        problem_text.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+        max_width.saturating_sub(4),
+        color,
+    );
+    write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
+    if !agent.messages.is_empty() {
+        print_resumed(agent, color);
+        return;
+    }
+    let tip = if needs_init(&agent.runtime.cwd) {
+        Some("/init to set up MECCHA.md · /help for commands")
+    } else if list_sessions(None).map(|s| s.is_empty()).unwrap_or(false) {
+        Some("/help for commands · ? for shortcuts")
+    } else {
+        None
+    };
+    if let Some(tip) = tip {
+        out_note(tip, color);
+    }
+}
+
+/// One-line header used after Ctrl+L and /clear.
+pub(crate) fn print_banner_compact(agent: &Agent, color: bool) {
+    let width = theme::content_width();
+    let model = model_label(agent);
+    let lead = format!("✻ Meccha v{VERSION} · {model} · ");
+    let cwd = cwd_line(agent, width.saturating_sub(theme::str_width(&lead) + 2));
+    write_out(&format!(
+        "{} {}\n",
+        theme::paint_hex(theme::BRAND, "✻", color),
+        theme::paint_hex(theme::MUTED, &format!("Meccha v{VERSION} · {model} · {cwd}"), color)
+    ));
+}
+
+// ── Resumed conversations ───────────────────────────────────────────────────
+
+/// Prompts replayed into scrollback when a session is resumed.
+const REPLAY_PROMPTS: usize = 6;
+/// Tool result lines kept under each replayed tool call.
+const REPLAY_RESULT_LINES: usize = 2;
+
+static RESUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when this session was resumed in this process (usage counts start
+/// at the resume, not at the session's beginning).
+pub(crate) fn was_resumed() -> bool {
+    RESUMED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_resumed(value: bool) {
+    RESUMED.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Keep a replayed tool block short: the header, the first result lines, and
+/// a collapse hint pointing at the transcript viewer.
+fn compact_tool_lines(lines: Vec<String>, color: bool) -> Vec<String> {
+    let result_at = lines
+        .iter()
+        .position(|l| crate::viewer::lines::strip_ansi(l).trim_start().starts_with(theme::glyph::RESULT));
+    let Some(start) = result_at else {
+        return lines;
+    };
+    let keep = (start + REPLAY_RESULT_LINES).min(lines.len());
+    // Lines the viewer already folded (`… +N lines (enter to expand)`).
+    let folded: usize = lines[keep..]
+        .iter()
+        .filter_map(|l| {
+            let plain = crate::viewer::lines::strip_ansi(l);
+            let rest = plain.trim().strip_prefix(theme::glyph::ELLIPSIS)?.trim().strip_prefix('+')?.to_string();
+            rest.split_whitespace().next()?.parse::<usize>().ok()
+        })
+        .sum();
+    let hidden_rows = lines[keep..]
+        .iter()
+        .filter(|l| !crate::viewer::lines::strip_ansi(l).trim().starts_with(theme::glyph::ELLIPSIS))
+        .count();
+    let hidden = hidden_rows + folded;
+    let mut out: Vec<String> = lines[..keep].to_vec();
+    if hidden > 0 {
+        out.push(format!("     {}", theme::paint_hex(
+            theme::MUTED,
+            &format!("{} +{hidden} lines (ctrl+o to expand)", theme::glyph::ELLIPSIS),
+            color,
+        )));
+    }
+    out
+}
+
+/// A tool call with its result shortened the way the live transcript
+/// summarizes it: `Read N lines`, and only the first line of an edit result.
+fn replay_call(call: &crate::viewer::lines::ToolCall) -> crate::viewer::lines::ToolCall {
+    let mut call = call.clone();
+    if call.is_error {
+        return call;
+    }
+    if let Some(result) = &call.result {
+        let summary = match call.name.as_str() {
+            "Read" => Some(format!("Read {}", pluralize(result.lines().count(), "line"))),
+            "Edit" | "MultiEdit" | "NotebookEdit" => result.lines().next().map(|l| l.trim_end_matches('.').to_string()),
+            _ => None,
+        };
+        if summary.is_some() {
+            call.result = summary;
+        }
+    }
+    call
+}
+
+/// The tail of a conversation in the transcript grammar: the last few user
+/// prompts and everything after them, tool results collapsed. Returns the
+/// lines and how many earlier prompts were left out.
+pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd: &Path, width: usize, color: bool) -> (Vec<String>, usize) {
+    use crate::viewer::lines::{events_from_messages, link_subagents, prose_block, tool_block, Event, RenderCtx};
+    let mut events = events_from_messages(messages);
+    link_subagents(&mut events, records);
+    let prompts: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::User(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let skipped = prompts.len().saturating_sub(REPLAY_PROMPTS);
+    let start = if skipped > 0 { prompts[skipped] } else { 0 };
+    let ctx = RenderCtx { width, color, cwd, subagents: records };
+    let mut out: Vec<String> = Vec::new();
+    for event in &events[start..] {
+        let block: Vec<String> = match event {
+            Event::User(text) => user_echo(text.trim(), theme::glyph::USER, theme::MUTED, color)
+                .lines()
+                .map(str::to_string)
+                .collect(),
+            Event::Text(text) => prose_block(text, &ctx),
+            Event::Tool(call) => {
+                compact_tool_lines(tool_block(&replay_call(call), true, &ctx).0, color)
+            }
+            Event::Meta(_) | Event::Thinking(_) | Event::Notice(_) | Event::Report(_) | Event::Compacted => continue,
+        };
+        // The user echo carries its own spacing in the live transcript: a
+        // blank line before it, none between it and the reply's first block.
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.extend(block);
+    }
+    (out, skipped)
+}
+
+/// Replay a resumed conversation into scrollback, then one muted line naming
+/// the session.
+pub(crate) fn print_resumed(agent: &Agent, color: bool) {
+    set_resumed(true);
+    let records = agent.state.subagents.lock().unwrap().clone();
+    let (lines, skipped) = replay_lines(&agent.messages, &records, &agent.runtime.cwd, theme::content_width(), color);
+    write_out("\n");
+    if skipped > 0 {
+        out_note(
+            &format!(
+                "{} {skipped} earlier prompt{} · ctrl+o to view all",
+                theme::glyph::ELLIPSIS,
+                if skipped == 1 { "" } else { "s" }
+            ),
+            color,
+        );
+        write_out("\n");
+    }
+    for line in lines {
+        write_out(&format!("{line}\n"));
+    }
+    let title = agent
+        .session_meta()
+        .and_then(|m| m.title.clone())
+        .unwrap_or_else(|| agent.session_id.chars().take(8).collect());
+    let count = agent.messages.len();
+    write_out("\n");
+    out_note(
+        &format!("Resumed \"{}\" · {count} message{}", shorten(&title, 60), if count == 1 { "" } else { "s" }),
+        color,
+    );
+}
+
+/// The commands `/help` shows by default, grouped. Everything else is under
+/// `/help all` (and the `/` menu).
+const ESSENTIALS: &[(&str, &[&str])] = &[
+    ("Get started", &["/init", "/model", "/permissions", "/doctor"]),
+    ("Session", &["/resume", "/clear", "/compact", "/context", "/export"]),
+    ("Code", &["/diff", "/review", "/rewind"]),
+];
+
+/// Commands that stay callable but are not listed in `/help all`.
+const HIDDEN_COMMANDS: &[&str] = &["/ux"];
+
+fn help_rows(entries: &[&SlashEntry], name_w: usize, color: bool) -> Vec<(String, String, String)> {
+    entries
+        .iter()
+        .map(|e| {
+            let name = format!(
+                "{}{}",
+                theme::paint_hex(theme::TEXT, e.command(), color),
+                if e.args().is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", theme::paint_hex(theme::MUTED, e.args(), color))
+                }
+            );
+            (String::new(), theme::pad_visible(&name, name_w), e.description.clone())
+        })
+        .collect()
+}
+
+/// `/help` and `?`: a short, grouped list of the essentials.
+pub(crate) fn print_command_palette(agent: &Agent, color: bool) {
+    let entries = all_slash_entries(agent);
+    let name_w = ESSENTIALS
+        .iter()
+        .flat_map(|(_, names)| names.iter())
+        .filter_map(|name| entries.iter().find(|e| e.command() == *name))
+        .map(|e| theme::str_width(&e.name))
+        .max()
+        .unwrap_or(0);
+    for (index, (group, names)) in ESSENTIALS.iter().enumerate() {
+        if index > 0 {
+            write_out("\n");
+        }
+        out_heading(group, color);
+        let list: Vec<&SlashEntry> = names
+            .iter()
+            .filter_map(|name| entries.iter().find(|e| e.command() == *name))
+            .collect();
+        out_list(&help_rows(&list, name_w, color), color);
+    }
+    write_out("\n");
+    out_note("/help all lists every command · ? for shortcuts · ! runs shell · # remembers", color);
+}
+
+/// `/help all`: every command by group, then the shortcuts.
+pub(crate) fn print_all_commands(agent: &Agent, color: bool) {
+    let entries: Vec<SlashEntry> = all_slash_entries(agent)
+        .into_iter()
+        .filter(|e| !HIDDEN_COMMANDS.contains(&e.command()))
+        .collect();
+    let mut groups: Vec<(&str, Vec<&SlashEntry>)> = Vec::new();
+    for entry in &entries {
+        match groups.iter_mut().find(|(g, _)| *g == entry.group) {
+            Some((_, list)) => list.push(entry),
+            None => groups.push((&entry.group, vec![entry])),
+        }
+    }
+    let name_w = entries
+        .iter()
+        .map(|e| theme::str_width(&e.name))
+        .max()
+        .unwrap_or(0)
+        .min(24);
+    for (index, (group, list)) in groups.iter().enumerate() {
+        if index > 0 {
+            write_out("\n");
+        }
+        out_heading(group, color);
+        out_list(&help_rows(list, name_w, color), color);
+    }
+    write_out("\n");
+    out_heading("Shortcuts", color);
+    for row in shortcuts_panel(out_width().saturating_sub(2), color) {
+        write_out(&format!("  {row}\n"));
+    }
+}
+
+// ── Pickers ─────────────────────────────────────────────────────────────────
+
+/// Result of an arrow-key picker.
+pub(crate) enum Picked {
+    Chosen(usize),
+    Cancelled,
+    /// No interactive terminal: the caller prints a static list instead.
+    Unavailable,
+}
+
+/// An arrow-key picker (`crate::select`) titled `title`. Rows are
+/// (label, description); `current` is focused first and marked with ✓.
+pub(crate) fn pick(title: &str, rows: &[(String, String)], current: Option<usize>, color: bool) -> Picked {
+    pick_with(title, None, rows, current, color)
+}
+
+/// `pick` with a bold question above the choices.
+pub(crate) fn pick_with(
+    title: &str,
+    question: Option<&str>,
+    rows: &[(String, String)],
+    current: Option<usize>,
+    color: bool,
+) -> Picked {
+    let Some(mut dialog) = crate::select::Dialog::open(color) else {
+        return Picked::Unavailable;
+    };
+    let choices: Vec<crate::select::Choice> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (label, description))| {
+            let label = if Some(index) == current {
+                format!("{label} {}", theme::glyph::CHECK)
+            } else {
+                label.clone()
+            };
+            crate::select::Choice::new(label).describe(description.clone())
+        })
+        .collect();
+    let mut spec = crate::select::SelectSpec::new(choices, color);
+    spec.title = Some(title.to_string());
+    spec.question = question.map(str::to_string);
+    spec.initial = current.unwrap_or(0);
+    spec.hints = vec![("↑↓", "to move"), ("enter", "to select"), ("esc", "to cancel")];
+    match dialog.select(&spec) {
+        crate::select::SelectOutcome::Chosen { index, .. } => Picked::Chosen(index),
+        _ => Picked::Cancelled,
+    }
+}
+
+pub(crate) fn print_workflow_overview(color: bool) {
+    out_heading("Workflow", color);
+    let rows = [
+        ("/goal <mission>", "Persist a mission; keep working and audit before finishing"),
+        ("/spec <task>", "Write goal, constraints, and acceptance criteria"),
+        ("/plan [task]", "Plan before editing"),
+        ("/research <question>", "Gather and cross-check sources, cite them"),
+        ("/review [focus]", "Independent review of the current diff"),
+        ("/ux [focus]", "Interface audit with the ux-reviewer"),
+        ("/verify [focus]", "Run focused checks and report evidence"),
+        ("/ship [message]", "Verify, review, and commit"),
+        ("/learn <lesson>", "Save a lesson for future sessions"),
+        ("/evolve [name]", "Turn this session into a reusable skill"),
+    ];
+    let list: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|(name, desc)| (String::new(), theme::paint_hex(theme::TEXT, name, color), desc.to_string()))
+        .collect();
+    out_list(&list, color);
+    write_out("\n");
+    out_note("Every station is optional. Use them in any order, or not at all.", color);
+}
+
+pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
+    let todos = agent.state.todos.lock().unwrap().clone();
+    let mission = agent.state.mission.lock().unwrap().clone();
+    // Only surface work that is still open; finished todos and subagents are
+    // already in the transcript (and in /todos, /subagents).
+    let open_todos = todos
+        .iter()
+        .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
+    let active_mission = mission.as_ref().map(|m| m.status != "done").unwrap_or(false);
+    if !open_todos && !active_mission {
+        return;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(mission) = mission.as_ref().filter(|_| active_mission) {
+        let total = mission.criteria.len();
+        let done = mission.done_criteria();
+        parts.push(if total > 0 {
+            format!("goal {done}/{total} · {}", mission.status)
+        } else {
+            format!("goal · {}", mission.status)
+        });
+    }
+    if open_todos {
+        let done = todos
+            .iter()
+            .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
+            .count();
+        parts.push(format!("todos {done}/{}", todos.len()));
+    }
+    write_out(&format!(
+        "\n{}",
+        theme::status_note(&parts.join(" · "), color)
+    ));
+}
+
+pub(crate) fn print_mission(agent: &Agent, color: bool) {
+    let state = agent.harness_state();
+    let Some(mission) = &state.mission else {
+        out_note("No active mission · /goal <goal> sets one", color);
+        return;
+    };
+    let status_hex = match mission.status.as_str() {
+        "blocked" => theme::ERROR,
+        "done" => theme::SUCCESS,
+        _ => theme::WARNING,
+    };
+    out_heading("Mission", color);
+    let total = mission.criteria.len();
+    let done = mission.done_criteria();
+    let mut rows: Vec<(&str, String)> = vec![
+        ("goal", mission.goal.trim().to_string()),
+        ("status", theme::paint_hex(status_hex, &mission.status, color)),
+    ];
+    if total > 0 {
+        rows.push(("criteria", format!("{done} of {total} done")));
+    }
+    if !mission.facts.is_empty() || !mission.artifacts.is_empty() {
+        rows.push((
+            "evidence",
+            format!(
+                "{} fact{} · {} artifact{}",
+                mission.facts.len(),
+                if mission.facts.len() == 1 { "" } else { "s" },
+                mission.artifacts.len(),
+                if mission.artifacts.len() == 1 { "" } else { "s" }
+            ),
+        ));
+    }
+    out_kv(&rows, color);
+    let width = out_width().saturating_sub(8);
+    if !mission.criteria.is_empty() {
+        write_out("\n");
+        for criterion in mission.criteria.iter().take(12) {
+            let (mark, hex) = match criterion.status.as_str() {
+                "done" => (theme::glyph::CHECK, theme::SUCCESS),
+                "blocked" => (theme::glyph::CROSS, theme::ERROR),
+                "in_progress" => (theme::glyph::TODO_ACTIVE, theme::WARNING),
+                _ => (theme::glyph::TODO_OPEN, theme::MUTED),
+            };
+            let text_hex = if criterion.status == "done" { theme::MUTED } else { theme::TEXT };
+            write_out(&format!(
+                "    {} {}\n",
+                theme::paint_hex(hex, mark, color),
+                theme::paint_hex(text_hex, &theme::truncate_visible(&criterion.text, width), color)
+            ));
+        }
+        if mission.criteria.len() > 12 {
+            write_out(&theme::status_note(&format!("  … +{} more", mission.criteria.len() - 12), color));
+        }
+    }
+    for (label, items) in [("Next", &mission.next_steps), ("Blocked by", &mission.blockers)] {
+        if items.is_empty() {
+            continue;
+        }
+        write_out("\n");
+        out_heading(label, color);
+        for item in items.iter().take(5) {
+            write_out(&format!(
+                "    {} {}\n",
+                theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
+                theme::truncate_visible(item, width)
+            ));
+        }
+    }
+    write_out("\n");
+    out_note("/goal clear removes the mission", color);
+}
+
+pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {
+    let width = theme::content_width();
+    write_out(&format!(
+        "\n  {} {}\n\n",
+        theme::paint_bold(theme::TEXT, "Subagents", color),
+        theme::paint_hex(theme::MUTED, &format!("({})", records.len()), color)
+    ));
+    for line in crate::viewer::subagent_list_lines(records, width, color) {
+        write_out(&format!("{line}\n"));
+    }
+    write_out(&format!(
+        "\n{}",
+        theme::status_note("/subagents <number|id> prints one subagent's full session", color)
+    ));
+}
+
+pub(crate) fn print_subagent_detail(record: &SubagentRecord, records: &[SubagentRecord], cwd: &Path, color: bool) {
+    let width = theme::content_width().saturating_sub(2);
+    write_out("\n");
+    for line in crate::viewer::subagent_lines(record, records, cwd, width, color) {
+        write_out(&format!("  {line}\n"));
+    }
+}
+
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+pub(crate) fn suggest_command(name: &str, entries: &[SlashEntry]) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for entry in entries {
+        let candidate = entry.command_plain();
+        let distance = edit_distance(name, candidate);
+        if distance <= 2 && best.as_ref().map(|(d, _)| distance < *d).unwrap_or(true) {
+            best = Some((distance, entry.command().to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+pub(crate) fn context_bar(estimate: usize, window: usize, color: bool) -> String {
+    let window = window.max(1);
+    let ratio = (estimate as f64 / window as f64).clamp(0.0, 1.0);
+    let cells = 20usize;
+    let filled = ((ratio * cells as f64).round() as usize).min(cells);
+    let hex = if ratio >= 0.7 {
+        theme::ERROR
+    } else if ratio >= 0.5 {
+        theme::WARNING
+    } else {
+        theme::BRAND
+    };
+    format!(
+        "{}{}",
+        theme::paint_hex(hex, &"━".repeat(filled), color),
+        theme::paint_hex(theme::SUBTLE, &"━".repeat(cells - filled), color)
+    )
+}
+
+pub(crate) fn print_theme_palette(color: bool) {
+    out_heading("Theme", color);
+    let current = theme::active_theme_name();
+    let rows: Vec<(String, String, String)> = theme::THEME_PRESETS
+        .iter()
+        .map(|(name, description, background)| {
+            let active = *name == current;
+            let marker = if active {
+                theme::paint_hex(theme::BRAND, theme::glyph::BULLET, color)
+            } else {
+                String::new()
+            };
+            let name = if active {
+                theme::paint_bold(theme::TEXT, name, color)
+            } else {
+                theme::paint_hex(theme::TEXT, name, color)
+            };
+            (marker, name, theme_description(description, *background))
+        })
+        .collect();
+    out_list(&rows, color);
+    write_out("\n");
+    out_note("/theme <name> to switch · /theme bg #102a3a for a custom background", color);
+}
+
+/// `Deep navy canvas · #0b1220`: dark swatches are invisible on dark
+/// terminals, so the hex says what the canvas is.
+pub(crate) fn theme_description(description: &str, background: Option<&str>) -> String {
+    match background {
+        Some(hex) => format!("{description} · #{hex}"),
+        None => description.to_string(),
+    }
+}
+
+// ── /diff ───────────────────────────────────────────────────────────────────
+
+/// One file of a working-tree diff.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FileDiff {
+    pub path: String,
+    /// `M`, `A`, `D`, or `R`.
+    pub status: char,
+    pub adds: usize,
+    pub dels: usize,
+    /// Hunks from the first `@@` on (empty for binary files).
+    pub body: String,
+    pub binary: bool,
+}
+
+/// Split `git diff` output into files.
+pub(crate) fn parse_git_diff(text: &str) -> Vec<FileDiff> {
+    let mut files: Vec<FileDiff> = Vec::new();
+    for chunk in text.split("diff --git ").skip(1) {
+        let mut lines = chunk.lines();
+        let header = lines.next().unwrap_or("");
+        let mut file = FileDiff {
+            path: header.rsplit(" b/").next().unwrap_or(header).to_string(),
+            status: 'M',
+            adds: 0,
+            dels: 0,
+            body: String::new(),
+            binary: false,
+        };
+        let mut in_hunks = false;
+        for line in lines {
+            if in_hunks || line.starts_with("@@") {
+                in_hunks = true;
+                if line.starts_with('+') {
+                    file.adds += 1;
+                } else if line.starts_with('-') {
+                    file.dels += 1;
+                }
+                file.body.push_str(line);
+                file.body.push('\n');
+            } else if line.starts_with("new file mode") {
+                file.status = 'A';
+            } else if line.starts_with("deleted file mode") {
+                file.status = 'D';
+            } else if line.starts_with("rename from") {
+                file.status = 'R';
+            } else if line.starts_with("Binary files") {
+                file.binary = true;
+            }
+        }
+        files.push(file);
+    }
+    files
+}
+
+/// An untracked file as an all-additions diff.
+fn untracked_diff(cwd: &Path, path: &str) -> FileDiff {
+    let bytes = std::fs::read(cwd.join(path)).unwrap_or_default();
+    let mut file = FileDiff {
+        path: path.to_string(),
+        status: 'A',
+        adds: 0,
+        dels: 0,
+        body: String::new(),
+        binary: false,
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => {
+            let count = text.lines().count();
+            if count > 0 {
+                file.body = format!("@@ -0,0 +1,{count} @@\n");
+                for line in text.lines() {
+                    file.body.push('+');
+                    file.body.push_str(line);
+                    file.body.push('\n');
+                }
+            }
+            file.adds = count;
+        }
+        _ => file.binary = true,
+    }
+    file
+}
+
+fn git_output(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .map_err(|err| format!("Could not run git: {err}"))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let first = message.lines().next().unwrap_or("git failed").trim_start_matches("fatal: ").to_string();
+        return Err(first);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Tracked changes against HEAD plus untracked files, optionally limited to `path`.
+pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<Vec<FileDiff>, String> {
+    let has_head = git_output(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
+    if has_head {
+        args.push("HEAD");
+    }
+    if !path.is_empty() {
+        args.extend(["--", path]);
+    }
+    let mut files = parse_git_diff(&git_output(cwd, &args)?);
+    let mut untracked_args = vec!["ls-files", "--others", "--exclude-standard"];
+    if !path.is_empty() {
+        untracked_args.extend(["--", path]);
+    }
+    if let Ok(list) = git_output(cwd, &untracked_args) {
+        for name in list.lines().filter(|l| !l.trim().is_empty()) {
+            files.push(untracked_diff(cwd, name));
+        }
+    }
+    Ok(files)
+}
+
+/// Diffs longer than this many rows print the summary only.
+const DIFF_INLINE_ROWS: usize = 120;
+
+fn diff_counts(adds: usize, dels: usize, binary: bool, color: bool) -> String {
+    if binary {
+        return theme::paint_hex(theme::MUTED, "binary", color);
+    }
+    let mut parts = Vec::new();
+    if adds > 0 || dels == 0 {
+        parts.push(theme::paint_hex(theme::SUCCESS, &format!("+{adds}"), color));
+    }
+    if dels > 0 {
+        parts.push(theme::paint_hex(theme::ERROR, &format!("-{dels}"), color));
+    }
+    parts.join(" ")
+}
+
+pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
+    let files = match working_tree_diff(cwd, path) {
+        Ok(files) => files,
+        Err(err) => {
+            out_err(&err, color);
+            return;
+        }
+    };
+    if files.is_empty() {
+        out_note(
+            &if path.is_empty() {
+                "No changes in the working tree".to_string()
+            } else {
+                format!("No changes in {path}")
+            },
+            color,
+        );
+        return;
+    }
+    let width = out_width();
+    let adds: usize = files.iter().map(|f| f.adds).sum();
+    let dels: usize = files.iter().map(|f| f.dels).sum();
+    out_heading_with(
+        "Diff",
+        &format!(
+            "{} · {}",
+            pluralize(files.len(), "file"),
+            crate::viewer::lines::strip_ansi(&diff_counts(adds, dels, false, false))
+        ),
+        color,
+    );
+    // Summary: `M  src/x.py  +12 -3`.
+    let path_w = files
+        .iter()
+        .map(|f| theme::str_width(&f.path))
+        .max()
+        .unwrap_or(0)
+        .min(width.saturating_sub(20).max(12));
+    for file in &files {
+        let hex = match file.status {
+            'A' => theme::SUCCESS,
+            'D' => theme::ERROR,
+            _ => theme::WARNING,
+        };
+        write_out(&format!(
+            "    {}  {}  {}\n",
+            theme::paint_hex(hex, &file.status.to_string(), color),
+            theme::pad_visible(&theme::paint_hex(theme::TEXT, &theme::fit_path(&file.path, path_w), color), path_w),
+            diff_counts(file.adds, file.dels, file.binary, color)
+        ));
+    }
+    let body_width = width.saturating_sub(4).max(20);
+    let rendered: Vec<(&FileDiff, Vec<String>)> = files
+        .iter()
+        .filter(|f| !f.body.is_empty())
+        .map(|f| (f, crate::render::unified_diff_lines(&f.body, body_width, color)))
+        .collect();
+    if rendered.is_empty() {
+        return;
+    }
+    // Print whole files while they fit the budget; name the rest so one
+    // `/diff <path>` shows each in full. A single path is never cut.
+    let mut budget = if path.is_empty() { DIFF_INLINE_ROWS } else { usize::MAX };
+    let mut skipped: Vec<&FileDiff> = Vec::new();
+    for (file, lines) in rendered {
+        if lines.len() + 2 > budget {
+            skipped.push(file);
+            budget = 0;
+            continue;
+        }
+        budget -= lines.len() + 2;
+        write_out(&format!(
+            "\n    {}  {}\n",
+            theme::paint_bold(theme::TEXT, &theme::fit_path(&file.path, body_width.saturating_sub(12)), color),
+            diff_counts(file.adds, file.dels, false, color)
+        ));
+        for line in lines {
+            write_out(&format!("    {line}\n"));
+        }
+    }
+    if let Some(first) = skipped.first() {
+        let names: Vec<&str> = skipped.iter().map(|f| f.path.as_str()).collect();
+        write_out("\n");
+        out_note(
+            &format!(
+                "Not shown: {} · /diff {} shows a file in full",
+                shorten(&names.join(", "), 60),
+                first.path
+            ),
+            color,
+        );
+    }
+}
+
+// ── /doctor ─────────────────────────────────────────────────────────────────
+
+pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
+    let check = |ok: bool| {
+        if ok {
+            theme::paint_hex(theme::SUCCESS, theme::glyph::CHECK, color)
+        } else {
+            theme::paint_hex(theme::ERROR, theme::glyph::CROSS, color)
+        }
+    };
+    let config = &agent.runtime.provider.config;
+    let source = agent.runtime.provider_source.as_str();
+    let problem = crate::setup::provider_problem(config, source);
+    // Without a usable provider there is nothing to ask the network.
+    let models = match &problem {
+        Some(problem) => Err(problem.summary()),
+        None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
+    };
+    let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+    let window = agent.runtime.context_window.max(1);
+    let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
+    let shown_model = crate::setup::shown_model(&agent.model);
+    let model_listed = models
+        .as_ref()
+        .map(|list| list.models.is_empty() || list.models.iter().any(|m| m.id == agent.model))
+        .unwrap_or(false);
+    out_heading_with(
+        "Doctor",
+        &format!("Meccha v{VERSION} · {}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        color,
+    );
+    let provider_value = match &models {
+        Ok(list) => format!(
+            "{} {} · {} · {} model{}",
+            check(true),
+            config.protocol,
+            provider_host(agent),
+            list.models.len(),
+            if list.models.len() == 1 { "" } else { "s" }
+        ),
+        Err(err) => format!(
+            "{} {}",
+            check(false),
+            theme::paint_hex(theme::ERROR, &shorten(&crate::render::friendly_error(err), 80), color)
+        ),
+    };
+    let (auth_ok, auth_text) = crate::setup::auth_status(config, source);
+    let warnings = &agent.runtime.loaded.warnings;
+    let rows: Vec<(&str, String)> = vec![
+        ("provider", provider_value),
+        (
+            "model",
+            match shown_model {
+                Some(model) => format!(
+                    "{} {model}{}",
+                    check(models.is_ok() && model_listed),
+                    if models.is_ok() && !model_listed {
+                        theme::paint_hex(theme::WARNING, " · not in the provider's model list", color)
+                    } else {
+                        String::new()
+                    }
+                ),
+                None => format!("{} {}", check(false), theme::paint_hex(theme::ERROR, "not set", color)),
+            },
+        ),
+        (
+            "auth",
+            format!(
+                "{} {}",
+                check(auth_ok),
+                if auth_ok { auth_text } else { theme::paint_hex(theme::ERROR, &auth_text, color) }
+            ),
+        ),
+        (
+            "context",
+            format!(
+                "{} {pct}% used · {} of {} tokens",
+                check(pct < 80),
+                theme::format_tokens(estimate),
+                theme::format_tokens(window)
+            ),
+        ),
+        (
+            "config",
+            format!(
+                "{} {}",
+                check(warnings.is_empty()),
+                match warnings.len() {
+                    0 => "no warnings".to_string(),
+                    1 => "1 warning".to_string(),
+                    n => format!("{n} warnings"),
+                }
+            ),
+        ),
+    ];
+    out_kv(&rows, color);
+    let hint = match (&problem, &models) {
+        (Some(problem), _) => Some(problem.next_step()),
+        (None, Err(err)) => Some(crate::setup::provider_hint(err, source).replace('\n', " ")),
+        _ => None,
+    };
+    if let Some(hint) = hint {
+        write_out("\n");
+        out_note(&hint, color);
+    }
+    if !warnings.is_empty() {
+        write_out("\n");
+        for warning in warnings {
+            write_out(&theme::status_warn(warning, color));
+        }
+    }
+}
+
+// ── Checkpoints ─────────────────────────────────────────────────────────────
+
+/// File checkpoints made while answering one user prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CheckpointGroup {
+    /// The prompt, or `None` for changes made before any recorded prompt.
+    pub prompt: Option<String>,
+    pub time: chrono::DateTime<chrono::Utc>,
+    /// Index of the group's first checkpoint; rewinding to this group
+    /// restores every checkpoint from here on.
+    pub first: usize,
+    /// Files touched, in order, without repeats; `true` when created.
+    pub files: Vec<(PathBuf, bool)>,
+}
+
+/// Group chronological checkpoints `(time, path, existed)` by the latest
+/// prompt sent at or before each one. Oldest group first.
+pub(crate) fn group_checkpoints(
+    checkpoints: &[(chrono::DateTime<chrono::Utc>, PathBuf, bool)],
+    prompts: &[(chrono::DateTime<chrono::Utc>, String)],
+) -> Vec<CheckpointGroup> {
+    let mut groups: Vec<(Option<usize>, CheckpointGroup)> = Vec::new();
+    for (index, (time, path, existed)) in checkpoints.iter().enumerate() {
+        let owner = prompts.iter().rposition(|(sent, _)| sent <= time);
+        match groups.last_mut().filter(|(o, _)| *o == owner) {
+            Some((_, group)) => {
+                if !group.files.iter().any(|(p, _)| p == path) {
+                    group.files.push((path.clone(), !existed));
+                }
+            }
+            None => groups.push((
+                owner,
+                CheckpointGroup {
+                    prompt: owner.map(|i| prompts[i].1.clone()),
+                    time: owner.map(|i| prompts[i].0).unwrap_or(*time),
+                    first: index,
+                    files: vec![(path.clone(), !existed)],
+                },
+            )),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+/// Checkpoint groups of the current session.
+pub(crate) fn checkpoint_groups(agent: &Agent) -> Vec<CheckpointGroup> {
+    let checkpoints: Vec<(chrono::DateTime<chrono::Utc>, PathBuf, bool)> = agent
+        .state
+        .checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let time = chrono::DateTime::parse_from_rfc3339(&c.created_at)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            (time, c.path.clone(), c.existed)
+        })
+        .collect();
+    let prompts = agent
+        .session
+        .as_ref()
+        .map(|s| crate::sessions::prompt_timeline(&s.path))
+        .unwrap_or_default();
+    group_checkpoints(&checkpoints, &prompts)
+}
+
+/// `14:02`, or `Dec 20 14:02` when not today.
+pub(crate) fn clock_time(time: &chrono::DateTime<chrono::Utc>) -> String {
+    let local = time.with_timezone(&chrono::Local);
+    if local.date_naive() == chrono::Local::now().date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%b %d %H:%M").to_string()
+    }
+}
+
+/// `src/x.py, tests/new.py (new)`, fitted to `max` columns.
+pub(crate) fn files_summary(files: &[(PathBuf, bool)], cwd: &Path, max: usize) -> String {
+    let names: Vec<String> = files
+        .iter()
+        .map(|(path, created)| {
+            let shown = nice_path(path, cwd);
+            if *created { format!("{shown} (new)") } else { shown }
+        })
+        .collect();
+    let all = names.join(", ");
+    if theme::str_width(&all) <= max {
+        return all;
+    }
+    let first = theme::fit_path(&names[0], max.saturating_sub(12).max(8));
+    format!("{first} +{} more", names.len() - 1)
+}
+
+/// `restored 2 files · removed 1 new file`.
+pub(crate) fn pluralize(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+pub(crate) fn print_sessions(cwd: &Path, current: &str, color: bool) {
+    match list_sessions(Some(cwd)) {
+        Ok(infos) if infos.is_empty() => out_note("No saved sessions in this directory", color),
+        Ok(infos) => {
+            out_heading("Sessions", color);
+            let rows: Vec<(String, String, String)> = infos
+                .iter()
+                .take(12)
+                .map(|info| {
+                    let id: String = info.id.chars().take(8).collect();
+                    let marker = if info.id == current {
+                        theme::paint_hex(theme::BRAND, theme::glyph::BULLET, color)
+                    } else {
+                        String::new()
+                    };
+                    let name = theme::paint_hex(theme::TEXT, &shorten(&info.title, 44), color);
+                    let desc = format!(
+                        "{id} · {} · {} message{}",
+                        relative_time(&info.updated_at),
+                        info.message_count,
+                        if info.message_count == 1 { "" } else { "s" }
+                    );
+                    (marker, name, desc)
+                })
+                .collect();
+            out_list(&rows, color);
+            write_out("\n");
+            out_note("/resume <id> to continue a session", color);
+        }
+        Err(err) => out_err(&format!("Could not list sessions: {err:#}"), color),
+    }
+}
+
+pub(crate) fn expand_command_body(body: &str, args: &str) -> String {
+    let mut prompt = body.replace("$ARGUMENTS", args.trim());
+    for i in 1..=9 {
+        let value = args.split_whitespace().nth(i - 1).unwrap_or("");
+        prompt = prompt.replace(&format!("${i}"), value);
+    }
+    prompt
+}
+
+pub(crate) fn skill_invocation_prompt(skill: &crate::context::Skill, args: &str) -> String {
+    format!(
+        "<skill_content name=\"{}\">\nBase directory: {}\nArguments: {}\n\n{}\n\nPaths inside this skill resolve from the base directory above.\n</skill_content>",
+        skill.name,
+        skill.base_dir.display(),
+        args.trim(),
+        skill.body
+    )
+}
+
+
+// ── Output grammar for slash commands ───────────────────────────────────────
+//
+//   Heading                      bold, two-space indent
+//     key        value           kv rows, values wrap under the value column
+//     name       description     two-column lists, one line each
+//   note                         muted, two-space indent
+
+/// Usable width for command output.
+pub(crate) fn out_width() -> usize {
+    theme::content_width().max(40)
+}
+
+pub(crate) fn out_heading(title: &str, color: bool) {
+    write_out(&theme::heading(title, color));
+}
+
+/// Like `out_heading`, with a muted suffix: `Models  from config.json`.
+pub(crate) fn out_heading_with(title: &str, detail: &str, color: bool) {
+    write_out(&format!(
+        "{}{}  {}\n",
+        theme::INDENT,
+        theme::paint_bold(theme::TEXT, title, color),
+        theme::paint_hex(theme::MUTED, detail, color)
+    ));
+}
+
+/// Key/value rows. Plain values wrap with a hanging indent at the value
+/// column; styled values (containing ANSI) are truncated instead.
+pub(crate) fn out_kv(rows: &[(&str, String)], color: bool) {
+    let key_w = rows.iter().map(|(k, _)| theme::str_width(k)).max().unwrap_or(0);
+    let value_col = 4 + key_w + 2;
+    let avail = out_width().saturating_sub(value_col).max(16);
+    let mut out = String::new();
+    for (key, value) in rows {
+        let pad = " ".repeat(key_w.saturating_sub(theme::str_width(key)) + 2);
+        let parts: Vec<String> = if value.contains('\x1b') {
+            vec![theme::truncate_visible(value, avail)]
+        } else if !value.contains(char::is_whitespace) {
+            // Paths and identifiers: shorten in the middle rather than wrap.
+            vec![theme::paint_hex(theme::TEXT, &middle_ellipsis(value, avail), color)]
+        } else {
+            theme::wrap_plain(value, avail)
+                .into_iter()
+                .map(|p| theme::paint_hex(theme::TEXT, &p, color))
+                .collect()
+        };
+        for (index, part) in parts.iter().enumerate() {
+            if index == 0 {
+                out.push_str(&format!("    {}{pad}{part}\n", theme::paint_hex(theme::MUTED, key, color)));
+            } else {
+                out.push_str(&format!("{}{part}\n", " ".repeat(value_col)));
+            }
+        }
+    }
+    write_out(&out);
+}
+
+/// Two-column `name  description` rows; `marker` is an optional styled
+/// one-column prefix (e.g. `●`). Descriptions are cut to one line.
+pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
+    let name_w = rows
+        .iter()
+        .map(|(_, n, _)| theme::visible_width(n))
+        .max()
+        .unwrap_or(0)
+        .min(out_width() / 2);
+    let has_marker = rows.iter().any(|(m, _, _)| !m.is_empty());
+    let lead = if has_marker { 6 } else { 4 };
+    let avail = out_width().saturating_sub(lead + name_w + 2);
+    let mut out = String::new();
+    for (marker, name, desc) in rows {
+        let prefix = if has_marker {
+            format!("    {} ", if marker.is_empty() { " ".to_string() } else { marker.clone() })
+        } else {
+            "    ".to_string()
+        };
+        let name_cell = theme::pad_visible(&theme::truncate_visible(name, name_w), name_w);
+        let desc = if avail >= 12 && !desc.is_empty() {
+            format!("  {}", theme::paint_hex(theme::MUTED, &theme::truncate_visible(desc, avail), color))
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("{prefix}{name_cell}{desc}\n"));
+    }
+    write_out(&out);
+}
+
+/// A muted note, wrapped, two-space indent.
+pub(crate) fn out_note(text: &str, color: bool) {
+    for part in theme::wrap_plain(text, out_width().saturating_sub(4)) {
+        write_out(&theme::status_note(&part, color));
+    }
+}
+
+pub(crate) fn out_ok(text: &str, color: bool) {
+    write_out(&theme::status_ok(text, color));
+}
+
+/// `✓ text · hint` with the hint muted, or the hint on its own muted line
+/// under the check when both do not fit on one line.
+pub(crate) fn out_ok_hint(text: &str, hint: &str, color: bool) {
+    let room = out_width().saturating_sub(4);
+    if theme::str_width(text) + 3 + theme::str_width(hint) <= room {
+        out_ok(&format!("{text} {}", theme::paint_hex(theme::MUTED, &format!("· {hint}"), color)), color);
+    } else {
+        out_ok(text, color);
+        for part in theme::wrap_plain(hint, room.saturating_sub(2)) {
+            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &part, color)));
+        }
+    }
+}
+
+pub(crate) fn out_err(text: &str, color: bool) {
+    write_out(&theme::status_err(text, color));
+}
+
+pub(crate) fn out_usage(usage: &str, color: bool) {
+    write_out(&theme::status_note(&format!("Usage: {usage}"), color));
+}
+
+/// `3h ago` style relative time from an RFC 3339 timestamp.
+pub(crate) fn relative_time(rfc3339: &str) -> String {
+    let Ok(then) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {
+        return rfc3339.to_string();
+    };
+    let secs = (chrono::Utc::now() - then.with_timezone(&chrono::Utc)).num_seconds().max(0);
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
+/// Display a path for output: relative to the working directory, `~` for home.
+pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
+    theme::display_path(&path.display().to_string(), cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn checkpoints_group_by_prompt() {
+        let t = |s: i64| Utc.timestamp_opt(1_700_000_000 + s, 0).unwrap();
+        let prompts = vec![(t(10), "first".to_string()), (t(100), "second".to_string())];
+        let cps = vec![
+            (t(5), PathBuf::from("/w/early.rs"), true),
+            (t(20), PathBuf::from("/w/a.rs"), true),
+            (t(30), PathBuf::from("/w/a.rs"), true),
+            (t(40), PathBuf::from("/w/new.rs"), false),
+            (t(120), PathBuf::from("/w/b.rs"), true),
+        ];
+        let groups = group_checkpoints(&cps, &prompts);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].prompt, None);
+        assert_eq!(groups[1].prompt.as_deref(), Some("first"));
+        assert_eq!(groups[1].first, 1);
+        assert_eq!(groups[1].files, vec![(PathBuf::from("/w/a.rs"), false), (PathBuf::from("/w/new.rs"), true)]);
+        assert_eq!(groups[2].first, 4);
+        assert_eq!(files_summary(&groups[1].files, Path::new("/w"), 80), "a.rs, new.rs (new)");
+    }
+
+    #[test]
+    fn git_diff_is_split_per_file() {
+        let text = "diff --git a/src/x.py b/src/x.py\nindex 1..2 100644\n--- a/src/x.py\n+++ b/src/x.py\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n+d\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n";
+        let files = parse_git_diff(text);
+        assert_eq!(files.len(), 2);
+        assert_eq!((files[0].path.as_str(), files[0].status, files[0].adds, files[0].dels), ("src/x.py", 'M', 2, 1));
+        assert!(files[0].body.starts_with("@@"));
+        assert_eq!((files[1].path.as_str(), files[1].status, files[1].adds), ("new.txt", 'A', 1));
+    }
+
+    #[test]
+    fn replay_summarizes_reads_and_edits() {
+        use crate::viewer::lines::ToolCall;
+        let read = ToolCall { name: "Read".into(), result: Some("a\nb\nc".into()), ..ToolCall::default() };
+        assert_eq!(replay_call(&read).result.as_deref(), Some("Read 3 lines"));
+        let edit = ToolCall { name: "Edit".into(), result: Some("Updated x.\n--- before".into()), ..ToolCall::default() };
+        assert_eq!(replay_call(&edit).result.as_deref(), Some("Updated x"));
+    }
+
+    #[test]
+    fn replay_keeps_the_last_prompts() {
+        let mut messages = Vec::new();
+        for i in 0..9 {
+            messages.push(Message::user_text(format!("prompt {i}")));
+            messages.push(Message::assistant_text(format!("answer {i}")));
+        }
+        let (lines, skipped) = replay_lines(&messages, &[], Path::new("/"), 80, false);
+        assert_eq!(skipped, 3);
+        let text = lines.join("\n");
+        assert!(!text.contains("prompt 2") && text.contains("prompt 3") && text.contains("answer 8"));
+    }
+}

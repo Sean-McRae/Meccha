@@ -75,12 +75,32 @@ impl Clone for BackgroundTask {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubagentEntry {
+    /// `text`, `thinking`, `tool`, `tool_result`, or `notice`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub text: String,
     #[serde(default)]
     pub is_error: bool,
+    /// Full tool input for `tool` entries, so viewers can show every argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    /// Milliseconds since the subagent started when this entry was recorded.
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+impl SubagentEntry {
+    pub fn new(kind: &str, name: Option<String>, text: String, is_error: bool) -> Self {
+        Self {
+            kind: kind.to_string(),
+            name,
+            text,
+            is_error,
+            input: None,
+            elapsed_ms: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +118,22 @@ pub struct SubagentRecord {
     pub thinking: String,
     pub report: String,
     pub entries: Vec<SubagentEntry>,
+    /// The task the parent gave this subagent.
+    #[serde(default)]
+    pub prompt: String,
+    /// Directory holding the subagent's saved `messages.json` once it ends.
+    #[serde(default)]
+    pub session_dir: String,
+}
+
+fn elapsed_since(started_at: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(started_at)
+        .map(|start| {
+            (chrono::Utc::now() - start.with_timezone(&chrono::Utc))
+                .num_milliseconds()
+                .max(0) as u64
+        })
+        .unwrap_or(0)
 }
 
 pub struct AppState {
@@ -194,7 +230,12 @@ impl AppState {
             record.thinking.clear();
             record.report.clear();
             record.entries.clear();
+            record.prompt.clear();
         }
+    }
+
+    pub fn set_subagent_prompt(&self, id: &str, prompt: &str) {
+        self.with_subagent(id, |record| record.prompt = prompt.to_string());
     }
 
     pub fn start_subagent(&self, record: SubagentRecord) {
@@ -209,7 +250,19 @@ impl AppState {
     }
 
     pub fn append_subagent_thinking(&self, id: &str, text: &str) {
-        self.with_subagent(id, |record| record.thinking.push_str(text));
+        self.with_subagent(id, |record| {
+            record.thinking.push_str(text);
+            // Keep thinking interleaved with the rest of the trace too.
+            if let Some(last) = record.entries.last_mut() {
+                if last.kind == "thinking" {
+                    last.text.push_str(text);
+                    return;
+                }
+            }
+            let mut entry = SubagentEntry::new("thinking", None, text.to_string(), false);
+            entry.elapsed_ms = elapsed_since(&record.started_at);
+            record.entries.push(entry);
+        });
     }
 
     pub fn break_subagent_thinking(&self, id: &str) {
@@ -228,17 +281,29 @@ impl AppState {
                     return;
                 }
             }
-            record.entries.push(SubagentEntry {
-                kind: "text".to_string(),
-                name: None,
-                text: text.to_string(),
-                is_error: false,
-            });
+            let mut entry = SubagentEntry::new("text", None, text.to_string(), false);
+            entry.elapsed_ms = elapsed_since(&record.started_at);
+            record.entries.push(entry);
         });
     }
 
-    pub fn record_subagent_entry(&self, id: &str, entry: SubagentEntry) {
-        self.with_subagent(id, |record| record.entries.push(entry));
+    pub fn record_subagent_entry(&self, id: &str, mut entry: SubagentEntry) {
+        self.with_subagent(id, |record| {
+            if entry.elapsed_ms == 0 {
+                entry.elapsed_ms = elapsed_since(&record.started_at);
+            }
+            record.entries.push(entry)
+        });
+    }
+
+    /// Mark a subagent that never reported back (its turn was interrupted).
+    pub fn abandon_subagent(&self, id: &str) {
+        self.with_subagent(id, |record| {
+            if record.status == "running" {
+                record.status = "interrupted".to_string();
+                record.duration_ms = elapsed_since(&record.started_at);
+            }
+        });
     }
 
     pub fn increment_subagent_tools(&self, id: &str) {

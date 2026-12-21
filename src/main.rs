@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context as _, Result};
-use clap::Parser;
+
 use meccha::agent::{create_main_agent, estimate_tokens, Agent, AgentEvent, TurnResult};
 use meccha::cli::{
     Cli, CliCommand, ConfigAction, EvolveArgs, McpAction, SessionsAction, SetProviderArgs,
@@ -21,6 +21,7 @@ use meccha::render::{render_events, InputFormat, OutputFormat, RenderOptions};
 use meccha::runtime::{resolved_provider_summary, Runtime};
 use meccha::sessions::{export_markdown, list_sessions, SessionStore};
 use meccha::ui::{DenyPrompter, Prompter};
+use meccha::theme;
 use meccha::tools::AppState;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -79,20 +80,7 @@ fn split_tool_patterns(values: &[String]) -> Vec<String> {
 
 async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
     let process_cwd = std::env::current_dir().context("getting current directory")?;
-    let raw_cwd = match &cli.cwd {
-        Some(path) => {
-            if path.is_absolute() {
-                path.clone()
-            } else {
-                process_cwd.join(path)
-            }
-        }
-        None => process_cwd.clone(),
-    };
-    let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
-    if !cwd.is_dir() {
-        return Err(anyhow!("working directory does not exist: {}", cwd.display()));
-    }
+    let cwd = resolve_cwd(cli)?;
     // Auxiliary CLI paths are relative to the directory the user invoked
     // Meccha from, not to --cwd (which only sets the agent's workspace).
     let add_dirs: Vec<PathBuf> = cli
@@ -107,15 +95,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         .map(|p| resolve_user_path(&p.to_string_lossy(), &process_cwd))
         .collect();
 
-    let overrides = ProviderOverrides {
-        protocol: cli.protocol,
-        base_url: cli.base_url.clone(),
-        api_key: cli.api_key.clone(),
-        model: cli.model.clone(),
-        small_model: cli.small_model.clone(),
-        max_tokens: cli.max_tokens,
-    };
-    let resolved = resolve_provider(&overrides)?;
+    let resolved = resolve_provider(&provider_overrides(cli))?;
     let app: AppConfigFile = load_app_config().unwrap_or_default();
 
     let stdin_is_tty = std::io::stdin().is_terminal();
@@ -237,14 +217,14 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         if resume_mode {
             let (base_store, base_messages) = if cli.continue_session {
                 SessionStore::latest(&cwd)?
-                    .ok_or_else(|| anyhow!("No previous session found in this directory."))?
+                    .ok_or_else(|| anyhow!("no previous session in this directory"))?
             } else {
                 let requested = cli.resume.as_deref().unwrap_or("");
                 if requested.trim().is_empty() {
                     SessionStore::latest(&cwd)?
-                        .ok_or_else(|| anyhow!("No previous session found in this directory."))?
+                        .ok_or_else(|| anyhow!("no previous session in this directory"))?
                 } else {
-                    SessionStore::open(&cwd, requested.trim())?
+                    open_session(&cwd, requested.trim())?
                 }
             };
             session_id_hint = Some(base_store.id().to_string());
@@ -363,36 +343,124 @@ fn print_json(value: &Value) {
     }
 }
 
-fn print_session_list(cwd: &Path, all: bool, json_out: bool) -> Result<()> {
+/// Resolve the agent working directory from `--cwd` without the heavier
+/// runtime preparation (no provider, MCP, or hooks).
+fn resolve_cwd(cli: &Cli) -> Result<PathBuf> {
+    let process_cwd = std::env::current_dir().context("getting current directory")?;
+    let raw = match &cli.cwd {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => process_cwd.join(path),
+        None => process_cwd,
+    };
+    let cwd = std::fs::canonicalize(&raw).unwrap_or(raw);
+    if !cwd.is_dir() {
+        return Err(anyhow!("working directory does not exist: {}", cwd.display()));
+    }
+    Ok(cwd)
+}
+
+/// Open a session by full id or by a unique id prefix (as shown by
+/// `meccha sessions list`).
+fn open_session(cwd: &Path, id: &str) -> Result<(SessionStore, Vec<Message>)> {
+    let id = id.trim();
+    match SessionStore::open(cwd, id) {
+        Ok(found) => Ok(found),
+        Err(err) => {
+            let local = list_sessions(Some(cwd)).unwrap_or_default();
+            let mut matches: Vec<String> = local
+                .iter()
+                .filter(|s| s.id.starts_with(id))
+                .map(|s| s.id.clone())
+                .collect();
+            if matches.is_empty() {
+                matches = list_sessions(None)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|s| s.id.starts_with(id))
+                    .map(|s| s.id.clone())
+                    .collect();
+            }
+            matches.dedup();
+            match matches.len() {
+                1 if id.len() >= 4 => SessionStore::open(cwd, &matches[0]),
+                0 | 1 => Err(err),
+                n => Err(anyhow!("session id '{id}' is ambiguous ({n} sessions match); use more characters")),
+            }
+        }
+    }
+}
+
+fn short_id(id: &str) -> String {
+    // UUIDs are unique in their first 8 characters for any realistic history;
+    // shorter custom ids are shown whole.
+    if id.len() > 12 && id.chars().nth(8) == Some('-') {
+        id.chars().take(8).collect()
+    } else {
+        id.to_string()
+    }
+}
+
+fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Result<()> {
     let sessions = list_sessions(if all { None } else { Some(cwd) })?;
     if json_out {
         print_json(&serde_json::to_value(&sessions)?);
         return Ok(());
     }
     if sessions.is_empty() {
-        println!("No saved sessions found.");
+        if all {
+            println!("  No saved sessions");
+        } else {
+            println!("  No saved sessions in this directory");
+            println!("{}", cli_out::muted("  Use --all to list every directory", color));
+        }
         return Ok(());
     }
-    println!("{:<38} {:<26} {:>5}  {}", "ID", "UPDATED", "MSGS", "TITLE");
-    for info in sessions {
-        let title: String = info.title.chars().take(60).collect();
-        println!(
-            "{:<38} {:<26} {:>5}  {}",
-            info.id, info.updated_at, info.message_count, title
-        );
+    let now = chrono::Utc::now();
+    let dir_w = if all { 28 } else { 0 };
+    let title_room = cli_out::layout_width()
+        .map(|term| term.saturating_sub(2 + 10 + 2 + 9 + 2 + 5 + 2 + if all { dir_w + 2 } else { 0 }).max(16))
+        .unwrap_or(usize::MAX);
+    let mut rows = Vec::new();
+    for info in &sessions {
+        let title = if info.title.trim().is_empty() { "(untitled)".to_string() } else { info.title.split_whitespace().collect::<Vec<_>>().join(" ") };
+        let mut row = vec![
+            short_id(&info.id),
+            cli_out::muted(&cli_out::relative_time(&info.updated_at, now), color),
+            info.message_count.to_string(),
+        ];
+        if all {
+            let dir = theme::short_path(Path::new(&info.cwd));
+            row.push(cli_out::muted(&theme::fit_path(&dir, dir_w), color));
+        }
+        row.push(theme::truncate_visible(&title, title_room));
+        rows.push(row);
     }
+    let (headers, right): (Vec<&str>, Vec<bool>) = if all {
+        (vec!["ID", "UPDATED", "MSGS", "DIRECTORY", "TITLE"], vec![false, false, true, false, false])
+    } else {
+        (vec!["ID", "UPDATED", "MSGS", "TITLE"], vec![false, false, true, false])
+    };
+    print!("{}", cli_out::table(&headers, &rows, &right, color));
+    println!(
+        "{}",
+        cli_out::muted(&format!("  Resume with `meccha -r <id>` · {} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }), color)
+    );
     Ok(())
 }
 
-fn run_sessions(action: SessionsAction, cwd: &Path) -> Result<()> {
+fn latest_or(cwd: &Path, id: Option<String>) -> Result<(SessionStore, Vec<Message>)> {
+    match id {
+        Some(id) => open_session(cwd, &id),
+        None => SessionStore::latest(cwd)?
+            .ok_or_else(|| anyhow!("no saved session in this directory")),
+    }
+}
+
+fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
     match action {
-        SessionsAction::List { json, all } => print_session_list(cwd, all, json),
+        SessionsAction::List { json, all } => print_session_list(cwd, all, json, color),
         SessionsAction::Show { id, json } => {
-            let (store, messages) = match id {
-                Some(id) => SessionStore::open(cwd, &id)?,
-                None => SessionStore::latest(cwd)?
-                    .ok_or_else(|| anyhow!("No saved session found for this directory."))?,
-            };
+            let (store, messages) = latest_or(cwd, id)?;
             if json {
                 print_json(&json!({"meta": store.meta, "messages": messages}));
             } else {
@@ -401,35 +469,71 @@ fn run_sessions(action: SessionsAction, cwd: &Path) -> Result<()> {
             Ok(())
         }
         SessionsAction::Export { id, output } => {
-            let (store, messages) = match id {
-                Some(id) => SessionStore::open(cwd, &id)?,
-                None => SessionStore::latest(cwd)?
-                    .ok_or_else(|| anyhow!("No saved session found for this directory."))?,
-            };
-            let path = output.unwrap_or_else(|| {
-                cwd.join(format!(
-                    "meccha-session-{}.md",
-                    &store.id().chars().take(8).collect::<String>()
-                ))
-            });
-            std::fs::write(&path, export_markdown(&messages, Some(&store.meta)))?;
-            println!("Exported session {} to {}.", store.id(), path.display());
+            let (store, messages) = latest_or(cwd, id)?;
+            let path = output.unwrap_or_else(|| meccha::sessions::default_export_path(&store.meta));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            }
+            std::fs::write(&path, export_markdown(&messages, Some(&store.meta)))
+                .with_context(|| format!("writing {}", path.display()))?;
+            print!(
+                "{}",
+                theme::status_ok(
+                    &format!("Exported session {} to {}", short_id(store.id()), theme::display_path(&path.display().to_string(), cwd)),
+                    color
+                )
+            );
             Ok(())
         }
     }
 }
 
-fn run_config(action: ConfigAction, prepared: Option<&Prepared>) -> Result<()> {
+fn provider_rows(summary: &Value) -> Vec<(&'static str, String)> {
+    let s = |k: &str| summary.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let n = |k: &str| {
+        summary
+            .get(k)
+            .and_then(|v| v.as_u64())
+            .map(|v| theme::format_number(v as usize))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let auth = match s("auth").as_str() {
+        "configured" => "API key set".to_string(),
+        _ => "none".to_string(),
+    };
+    vec![
+        ("protocol", s("protocol")),
+        ("base url", s("base_url")),
+        ("model", meccha::setup::shown_model(&s("model")).unwrap_or("not set").to_string()),
+        ("small model", summary.get("small_model").and_then(|v| v.as_str()).unwrap_or("same as model").to_string()),
+        ("auth", auth),
+        ("max tokens", n("max_tokens")),
+        ("context", n("context_window")),
+        ("pricing", if summary.get("pricing").map(|p| p.is_null()).unwrap_or(true) { "not set".to_string() } else { "set".to_string() }),
+    ]
+}
+
+fn source_label(source: &str) -> &str {
+    match source {
+        "config" => "from config file",
+        "env" => "from environment",
+        "cli" => "from command line",
+        "built-in" => "built-in default",
+        other => other,
+    }
+}
+
+fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
     match action {
         ConfigAction::Path => {
             println!("{}", config_file().display());
             Ok(())
         }
         ConfigAction::Show { json } => {
-            let app = load_app_config().unwrap_or_default();
-            let provider = prepared
-                .map(|p| resolved_provider_summary(&p.resolved))
-                .unwrap_or(Value::Null);
+            let parsed = load_app_config();
+            let app = parsed.as_ref().cloned().unwrap_or_default();
+            let resolved = resolve_provider(&provider_overrides(cli))?;
+            let provider = resolved_provider_summary(&resolved);
             if json {
                 print_json(&json!({
                     "config_file": config_file().display().to_string(),
@@ -437,32 +541,61 @@ fn run_config(action: ConfigAction, prepared: Option<&Prepared>) -> Result<()> {
                     "provider": provider,
                     "app": app,
                 }));
-            } else {
-                println!("Config file: {}", config_file().display());
-                println!("Config dir:  {}", config_dir().display());
-                println!(
-                    "Provider:    {}",
-                    serde_json::to_string_pretty(&provider).unwrap_or_default()
-                );
-                println!(
-                    "Auto-review: {}",
-                    app.auto_verify
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "default (on)".to_string())
-                );
-                println!(
-                    "Max turns:   {}",
-                    app.max_turns.map(|v| v.to_string()).unwrap_or_else(|| "default (120)".to_string())
-                );
+                return Ok(());
             }
+            if let Err(err) = &parsed {
+                print!("{}", theme::status_warn(&format!("{err:#}"), color));
+                println!();
+            }
+            println!(
+                "  {}  {}",
+                theme::paint_bold(theme::TEXT, "Provider", color),
+                cli_out::muted(source_label(&resolved.source), color)
+            );
+            print!("{}", theme::kv_rows(&provider_rows(&provider), color));
+            if let Some(problem) = meccha::setup::provider_problem(&resolved.config, &resolved.source) {
+                print!("{}", theme::status_warn(&format!("{} · {}", problem.summary(), problem.next_step()), color));
+            }
+            println!();
+            print!("{}", cli_out::title("Defaults", color));
+            let default = |v: Option<String>, d: &str| {
+                v.unwrap_or_else(|| {
+                    if d == "default" {
+                        d.to_string()
+                    } else {
+                        format!("{d} {}", cli_out::muted("(default)", color))
+                    }
+                })
+            };
+            print!(
+                "{}",
+                theme::kv_rows(
+                    &[
+                        ("permissions", default(app.permission_mode.map(|m| m.to_string()), "default")),
+                        ("auto-review", default(app.auto_verify.map(|v| if v { "on".into() } else { "off".into() }), "on")),
+                        ("max turns", default(app.max_turns.map(|v| v.to_string()), "120")),
+                        ("fallback", default(app.fallback_model.clone(), "none")),
+                        ("theme", default(app.theme.clone(), "default")),
+                    ],
+                    color
+                )
+            );
+            println!();
+            println!(
+                "  {}  {}",
+                cli_out::muted("Config file", color),
+                fit_for_kv(&theme::short_path(&config_file()))
+            );
             Ok(())
         }
-        ConfigAction::SetProvider(args) => set_provider(args),
+        ConfigAction::SetProvider(args) => set_provider(args, color),
     }
 }
 
-fn set_provider(args: SetProviderArgs) -> Result<()> {
-    let mut app = load_app_config().unwrap_or_default();
+fn set_provider(args: SetProviderArgs, color: bool) -> Result<()> {
+    // Never overwrite a config file we cannot parse: that would silently drop
+    // the user's other settings.
+    let mut app = load_app_config().context("refusing to overwrite the existing config")?;
     let mut provider = app.provider.take().unwrap_or_default();
     if let Some(protocol) = args.protocol {
         provider.protocol = protocol;
@@ -523,30 +656,177 @@ fn set_provider(args: SetProviderArgs) -> Result<()> {
     }
     app.provider = Some(provider);
     save_app_config(&app)?;
-    println!("Saved provider configuration to {}.", config_file().display());
+    print!(
+        "{}",
+        theme::status_ok(&format!("Saved provider to {}", theme::short_path(&config_file())), color)
+    );
     if let Some(provider) = &app.provider {
-        println!("{}", serde_json::to_string_pretty(&provider.public_summary())?);
+        println!(
+            "{}",
+            cli_out::muted(
+                &format!(
+                    "    {} · {} · {} · check it with `meccha doctor`",
+                    provider.protocol, provider.base_url, provider.model
+                ),
+                color
+            )
+        );
     }
     Ok(())
 }
 
-async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool) -> Result<bool> {
+fn provider_overrides(cli: &Cli) -> ProviderOverrides {
+    ProviderOverrides {
+        protocol: cli.protocol,
+        base_url: cli.base_url.clone(),
+        api_key: cli.api_key.clone(),
+        model: cli.model.clone(),
+        small_model: cli.small_model.clone(),
+        max_tokens: cli.max_tokens,
+    }
+}
+
+/// Fit a path value beside a `kv_rows` key column on a terminal.
+fn fit_for_kv(path: &str) -> String {
+    match cli_out::layout_width() {
+        Some(width) => theme::fit_path(path, width.saturating_sub(16).max(20)),
+        None => path.to_string(),
+    }
+}
+
+/// Split `MCP server 'name' unavailable: reason` into (name, reason).
+fn mcp_failure(warning: &str) -> Option<(String, String)> {
+    let rest = warning.strip_prefix("MCP server '")?;
+    let (name, reason) = rest.split_once("' unavailable: ")?;
+    Some((name.to_string(), reason.to_string()))
+}
+
+async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool) -> Result<bool> {
     let runtime = &prepared.runtime;
     let provider = &runtime.provider;
+    let live = color && !json_out;
     let mut warnings: Vec<String> = runtime.loaded.warnings.clone();
     let mut model_list_ok = false;
     let mut models: Vec<meccha::provider::ModelInfo> = Vec::new();
     let mut server_version: Option<String> = None;
     let mut model_error: Option<String> = None;
     let started = Instant::now();
-    match provider.list_models().await {
-        Ok(list) => {
-            model_list_ok = true;
-            models = list.models;
-            server_version = list.server_version;
-        }
-        Err(err) => model_error = Some(format!("{err:#}")),
+
+    if !json_out {
+        println!(
+            "  {} {}",
+            theme::paint_bold(theme::TEXT, "Doctor", color),
+            cli_out::muted(&format!("· Meccha v{VERSION} · {}/{}", std::env::consts::OS, std::env::consts::ARCH), color)
+        );
+        println!();
+        let small = runtime.small_model.as_deref().filter(|s| *s != runtime.model);
+        let model = match small {
+            Some(small) => format!("{} {}", runtime.model, cli_out::muted(&format!("· small {small}"), color)),
+            None => meccha::setup::shown_model(&runtime.model).unwrap_or("not set").to_string(),
+        };
+        print!(
+            "{}",
+            theme::kv_rows(
+                &[
+                    (
+                        "provider",
+                        format!(
+                            "{} {}",
+                            provider.config.protocol,
+                            cli_out::muted(&format!("· {}", source_label(&prepared.resolved.source)), color)
+                        ),
+                    ),
+                    ("endpoint", provider.endpoint()),
+                    ("model", model),
+                    ("auth", {
+                        let (ok, text) = meccha::setup::auth_status(&provider.config, &prepared.resolved.source);
+                        if ok { text } else { theme::paint_hex(theme::ERROR, &text, color) }
+                    }),
+                    ("config", fit_for_kv(&theme::short_path(&config_file()))),
+                    ("directory", fit_for_kv(&theme::short_path(&runtime.cwd))),
+                ],
+                color
+            )
+        );
+        println!();
     }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut row = |state: cli_out::Check, label: &str, ms: Option<u64>, detail: &str| {
+        match state {
+            cli_out::Check::Ok => passed += 1,
+            cli_out::Check::Fail => failed += 1,
+            _ => {}
+        }
+        if !json_out {
+            print!("{}", cli_out::check_row(state, label, ms, detail, color));
+        }
+    };
+
+    // Config file parses
+    let config_error = load_app_config().err().map(|e| format!("{e:#}"));
+    if let Some(err) = &config_error {
+        row(cli_out::Check::Warn, "Config file", None, "could not be parsed; using defaults");
+        if !json_out {
+            print!("{}", cli_out::check_detail(err, true, color));
+        }
+    }
+
+    // A provider that cannot work (nothing configured, no key for a hosted
+    // API) fails here with the next step, before any network round trip.
+    let problem = meccha::setup::provider_problem(&provider.config, &prepared.resolved.source);
+    if let Some(problem) = &problem {
+        row(cli_out::Check::Fail, "Provider", None, &problem.summary());
+        if !json_out {
+            print!("{}", cli_out::check_detail(&problem.next_step(), false, color));
+        }
+        model_error = Some(problem.summary());
+    } else {
+        // Provider reachable / model list
+        let spin = cli_out::Spinner::start("Connecting to provider", live);
+        let t = Instant::now();
+        let list_result = provider.list_models().await;
+        let list_ms = t.elapsed().as_millis() as u64;
+        spin.stop();
+        match list_result {
+            Ok(list) => {
+                model_list_ok = true;
+                models = list.models;
+                server_version = list.server_version;
+            }
+            Err(err) => model_error = Some(format!("{err:#}")),
+        }
+        if model_list_ok {
+            let detail = server_version.as_ref().map(|v| format!("server {v}")).unwrap_or_default();
+            row(cli_out::Check::Ok, "Provider reachable", Some(list_ms), &detail);
+            if !models.is_empty() {
+                let listed = models.iter().any(|m| m.id == runtime.model);
+                let names: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+                if listed {
+                    let info = models.iter().find(|m| m.id == runtime.model);
+                    let detail = match info.and_then(|m| m.context_window) {
+                        Some(ctx) => format!("{} · {} context", runtime.model, theme::format_tokens(ctx as usize)),
+                        None => runtime.model.clone(),
+                    };
+                    row(cli_out::Check::Ok, "Model available", None, &detail);
+                } else {
+                    row(cli_out::Check::Warn, "Model available", None, &format!("'{}' is not listed", runtime.model));
+                    if !json_out {
+                        print!("{}", cli_out::check_detail(&format!("Provider lists: {}", names.join(", ")), false, color));
+                    }
+                }
+            }
+        } else {
+            let raw = model_error.clone().unwrap_or_default();
+            row(cli_out::Check::Fail, "Provider reachable", Some(list_ms), "");
+            if !json_out {
+                print!("{}", cli_out::check_detail(&meccha::render::friendly_error(&raw), true, color));
+                print!("{}", cli_out::check_detail(&meccha::setup::provider_hint(&raw, &prepared.resolved.source), false, color));
+            }
+        }
+    }
+
     let mut chat_ok: Option<bool> = None;
     let mut tool_call_ok: Option<bool> = None;
     let mut chat_reply: Option<String> = None;
@@ -560,17 +840,38 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool) -> Result<b
             max_tokens: 48,
             temperature: None,
         };
-        match provider.complete(&request).await {
+        let spin = cli_out::Spinner::start("Sending a chat completion", live);
+        let t = Instant::now();
+        let chat_result = provider.complete(&request).await;
+        let chat_ms = t.elapsed().as_millis() as u64;
+        spin.stop();
+        let mut chat_problem: Option<(String, bool)> = None;
+        match chat_result {
             Ok(response) => {
                 let text = response.text();
                 chat_ok = Some(text.contains("MECCHA_OK"));
                 chat_reply = Some(text.chars().take(300).collect());
+                if chat_ok != Some(true) {
+                    let shown = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    chat_problem = Some((format!("Unexpected reply: {}", if shown.is_empty() { "(empty)".to_string() } else { shown }), false));
+                }
             }
             Err(err) => {
                 chat_ok = Some(false);
-                chat_reply = Some(format!("{err:#}"));
+                let text = format!("{err:#}");
+                chat_reply = Some(text.clone());
+                chat_problem = Some((meccha::render::friendly_error(&text), true));
             }
         }
+        if chat_ok == Some(true) {
+            row(cli_out::Check::Ok, "Chat completion", Some(chat_ms), "");
+        } else {
+            row(cli_out::Check::Fail, "Chat completion", Some(chat_ms), "");
+            if let (Some((msg, _)), false) = (&chat_problem, json_out) {
+                print!("{}", cli_out::check_detail(msg, true, color));
+            }
+        }
+
         let tool = ToolDef::new(
             "ping",
             "Ping the test tool with an integer value.",
@@ -590,7 +891,13 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool) -> Result<b
             max_tokens: 128,
             temperature: None,
         };
-        match provider.complete(&request).await {
+        let spin = cli_out::Spinner::start("Requesting a tool call", live);
+        let t = Instant::now();
+        let tool_result = provider.complete(&request).await;
+        let tool_ms = t.elapsed().as_millis() as u64;
+        spin.stop();
+        let mut tool_problem: Option<String> = None;
+        match tool_result {
             Ok(response) => {
                 let mut found = false;
                 for block in &response.content {
@@ -602,10 +909,30 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool) -> Result<b
                     }
                 }
                 tool_call_ok = Some(found);
+                if !found {
+                    tool_problem = Some(match &tool_reply {
+                        Some(reply) => format!("Wrong call: {reply}"),
+                        None => "The model answered without calling the tool".to_string(),
+                    });
+                }
             }
             Err(err) => {
                 tool_call_ok = Some(false);
-                tool_reply = Some(json!({"error": format!("{err:#}")}));
+                let text = format!("{err:#}");
+                tool_problem = Some(meccha::render::friendly_error(&text));
+                tool_reply = Some(json!({"error": text}));
+            }
+        }
+        if tool_call_ok == Some(true) {
+            row(cli_out::Check::Ok, "Tool call", Some(tool_ms), "ping(7)");
+        } else {
+            row(cli_out::Check::Fail, "Tool call", Some(tool_ms), "");
+            if let (Some(msg), false) = (&tool_problem, json_out) {
+                print!("{}", cli_out::check_detail(msg, true, color));
+                print!(
+                    "{}",
+                    cli_out::check_detail("Meccha needs tool calls to read, edit, and run commands; try another model", false, color)
+                );
             }
         }
     }
@@ -616,9 +943,31 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool) -> Result<b
     }
     let mcp_statuses = runtime.mcp.statuses();
     let mcp_ok = runtime.mcp.warnings.is_empty();
+    for status in &mcp_statuses {
+        let good = status.error.is_none();
+        let detail = format!("{} tool{}", status.tools, if status.tools == 1 { "" } else { "s" });
+        row(
+            if good { cli_out::Check::Ok } else { cli_out::Check::Fail },
+            &format!("MCP {}", status.name),
+            None,
+            &if good { detail } else { status.status.clone() },
+        );
+        if let (Some(err), false) = (&status.error, json_out) {
+            print!("{}", cli_out::check_detail(err, true, color));
+        }
+    }
+    for warning in &runtime.mcp.warnings {
+        if let Some((name, reason)) = mcp_failure(warning) {
+            row(cli_out::Check::Fail, &format!("MCP {name}"), None, "not connected");
+            if !json_out {
+                print!("{}", cli_out::check_detail(&reason, true, color));
+            }
+        }
+    }
     let ok = model_list_ok
         && (!full || (chat_ok == Some(true) && tool_call_ok == Some(true)))
         && mcp_ok;
+    let total_ms = started.elapsed().as_millis() as u64;
     let report = json!({
         "ok": ok,
         "version": VERSION,
@@ -637,7 +986,7 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool) -> Result<b
         "chat_reply": chat_reply,
         "tool_call_ok": tool_call_ok,
         "tool_reply": tool_reply,
-        "latency_ms": started.elapsed().as_millis() as u64,
+        "latency_ms": total_ms,
         "mcp_ok": mcp_ok,
         "mcp_servers": mcp_statuses,
         "mcp_configured": runtime.loaded.mcp_servers.len(),
@@ -654,182 +1003,187 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool) -> Result<b
     });
     if json_out {
         print_json(&report);
-    } else {
-        let mark = |good: bool| if good { "✓" } else { "✗" };
-        println!("Meccha doctor\n");
-        println!("  version: {}", VERSION);
-        println!("  platform: {}", report["platform"].as_str().unwrap_or(""));
-        println!("  working dir: {}", runtime.cwd.display());
-        println!("  config dir: {}", config_dir().display());
-        println!("\nProvider ({})", prepared.resolved.source);
-        println!("  protocol: {}", runtime.provider.config.protocol);
-        println!("  endpoint: {}", provider.endpoint());
-        println!(
-            "  model: {} (small: {})",
-            runtime.model,
-            runtime.small_model.as_deref().unwrap_or("same")
+        return Ok(ok);
+    }
+    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    let context = format!(
+        "{} · {} · {} · {}",
+        plural(runtime.loaded.memory_files.len(), "memory file"),
+        plural(runtime.loaded.skills.len(), "skill"),
+        plural(runtime.loaded.commands.len(), "command"),
+        plural(runtime.loaded.agents.len(), "agent"),
+    );
+    print!("{}", cli_out::check_row(cli_out::Check::Info, "Context", None, &context, color));
+    print!(
+        "{}",
+        cli_out::check_row(
+            cli_out::Check::Info,
+            "Permissions",
+            None,
+            &format!(
+                "{} · auto-review {}",
+                runtime.permissions.current_mode(),
+                if runtime.auto_verify { "on" } else { "off" }
+            ),
+            color
+        )
+    );
+    for warning in &warnings {
+        let already_shown = mcp_failure(warning).is_some()
+            || mcp_statuses.iter().any(|s| s.error.as_deref().map(|e| warning.contains(e)).unwrap_or(false));
+        if !already_shown {
+            print!("{}", theme::status_warn(warning, color));
+        }
+    }
+    println!();
+    if ok {
+        print!(
+            "{}",
+            theme::status_ok(
+                &format!(
+                    "Ready {}",
+                    cli_out::muted(&format!("· {} passed · {}", plural(passed, "check"), theme::format_duration(total_ms)), color)
+                ),
+                color
+            )
         );
-        println!(
-            "  auth: {}",
-            if runtime.provider.config.resolved_api_key().is_some() {
-                "configured"
-            } else {
-                "keyless"
-            }
-        );
-        if let Some(version) = &server_version {
-            println!("  server version: {version}");
-        }
-        println!(
-            "  {} model list reachable{}",
-            mark(model_list_ok),
-            model_error
-                .as_ref()
-                .map(|e| format!(" — {e}"))
-                .unwrap_or_default()
-        );
-        for model in &models {
-            let details = match (model.context_window, model.max_output) {
-                (Some(c), Some(m)) => format!(" (context {c}, max output {m})"),
-                _ => String::new(),
-            };
-            println!("      - {}{}", model.id, details);
-        }
-        if let Some(ok) = chat_ok {
-            println!(
-                "  {} chat completion{}",
-                mark(ok),
-                chat_reply
-                    .as_ref()
-                    .map(|r| format!(" — {}", r.replace('\n', " ").chars().take(120).collect::<String>()))
-                    .unwrap_or_default()
-            );
-        }
-        if let Some(ok) = tool_call_ok {
-            println!(
-                "  {} tool call emitted{}",
-                mark(ok),
-                tool_reply
-                    .as_ref()
-                    .map(|r| format!(" — {}", r.to_string().chars().take(160).collect::<String>()))
-                    .unwrap_or_default()
-            );
-        }
-        println!("\nContext");
-        println!(
-            "  {} memory files, {} skills, {} commands, {} agents",
-            runtime.loaded.memory_files.len(),
-            runtime.loaded.skills.len(),
-            runtime.loaded.commands.len(),
-            runtime.loaded.agents.len()
-        );
-        println!(
-            "  permission mode: {}, auto-review: {}",
-            runtime.permissions.current_mode(),
-            if runtime.auto_verify { "on" } else { "off" }
-        );
-        if !mcp_statuses.is_empty() || runtime.loaded.mcp_servers.len() > 0 {
-            println!("\nMCP");
-            if mcp_statuses.is_empty() {
-                println!("  ✗ no configured MCP servers connected");
-            }
-            for status in &mcp_statuses {
-                println!(
-                    "  ✓ {} — {} tools{}",
-                    status.name,
-                    status.tools,
-                    status.error.as_ref().map(|e| format!(" — {e}")).unwrap_or_default()
-                );
-            }
-        }
-        if !warnings.is_empty() {
-            println!("\nWarnings");
-            for warning in &warnings {
-                println!("  ! {warning}");
-            }
-        }
-        println!("\n{} provider ready", mark(ok));
         if !full {
-            println!("Run with --full to test chat and tool calls.");
+            println!("{}", cli_out::muted("    Run `meccha doctor --full` to also test chat and tool calls", color));
         }
+    } else {
+        print!(
+            "{}",
+            theme::status_err(&format!("Not ready · {} failed", plural(failed.max(1), "check")), color)
+        );
     }
     Ok(ok)
 }
 
-async fn run_mcp_list(prepared: &Prepared, json_out: bool) -> Result<()> {
+async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Result<()> {
     let statuses = prepared.runtime.mcp.statuses();
-    let tools: Vec<Value> = prepared
-        .runtime
-        .mcp
-        .tool_defs()
-        .into_iter()
+    let tool_defs = prepared.runtime.mcp.tool_defs();
+    let tools: Vec<Value> = tool_defs
+        .iter()
         .map(|tool| json!({"name": tool.name, "description": tool.description}))
         .collect();
     if json_out {
         print_json(&json!({"servers": statuses, "tools": tools, "warnings": prepared.runtime.mcp.warnings}));
-    } else {
-        if statuses.is_empty() {
-            println!("No MCP servers connected.");
+        return Ok(());
+    }
+    let failures: Vec<(String, String)> = prepared.runtime.mcp.warnings.iter().filter_map(|w| mcp_failure(w)).collect();
+    if statuses.is_empty() && failures.is_empty() {
+        println!("  No MCP servers configured");
+        println!(
+            "{}",
+            cli_out::muted("  Add servers to .meccha/mcp.json or ~/.config/meccha/mcp.json, or pass --mcp-config <FILE>", color)
+        );
+    }
+    for (i, status) in statuses.iter().enumerate() {
+        if i > 0 {
+            println!();
         }
-        for status in statuses {
-            println!(
-                "{} [{}] — {} tools{}",
-                status.name,
-                status.status,
-                status.tools,
-                status.error.map(|e| format!(" — {e}")).unwrap_or_default()
-            );
-        }
-        if !tools.is_empty() {
-            println!("\nTools:");
-            for tool in tools {
-                println!("  {} — {}", tool["name"].as_str().unwrap_or(""), tool["description"].as_str().unwrap_or(""));
+        let count = format!("{} tool{}", status.tools, if status.tools == 1 { "" } else { "s" });
+        let line = format!("{} {}", theme::paint_bold(theme::TEXT, &status.name, color), cli_out::muted(&format!("· {count}"), color));
+        match &status.error {
+            None => print!("{}", theme::status_ok(&line, color)),
+            Some(err) => {
+                print!("{}", theme::status_err(&status.name, color));
+                print!("{}", cli_out::check_detail(err, true, color));
             }
         }
-        for warning in &prepared.runtime.mcp.warnings {
-            eprintln!("warning: {warning}");
+        let prefix = format!("mcp__{}__", status.name);
+        let tag = format!("[MCP server: {}] ", status.name);
+        let rows: Vec<(String, String)> = tool_defs
+            .iter()
+            .filter(|t| t.name.starts_with(&prefix))
+            .map(|t| (t.name.trim_start_matches(&prefix).to_string(), t.description.trim_start_matches(&tag).to_string()))
+            .collect();
+        print!("{}", cli_out::name_list(&rows, color));
+    }
+    for (name, reason) in &failures {
+        if !statuses.is_empty() {
+            println!();
+        }
+        print!(
+            "{}",
+            theme::status_err(&format!("{name} {}", cli_out::muted("· not connected", color)), color)
+        );
+        print!("{}", cli_out::check_detail(&reason, true, color));
+    }
+    let stderr_color = meccha::render::stderr_color_enabled(!color);
+    for warning in &prepared.runtime.mcp.warnings {
+        if mcp_failure(warning).is_none() {
+            eprint!("{}", theme::status_warn(warning, stderr_color));
         }
     }
     Ok(())
 }
 
-fn run_init(cwd: &Path) -> Result<()> {
+fn run_init(cwd: &Path, color: bool) -> Result<()> {
     let path = cwd.join("MECCHA.md");
     if path.exists() {
-        println!("{} already exists; leaving it unchanged.", path.display());
+        println!("  {} MECCHA.md already exists (left unchanged)", cli_out::muted(theme::glyph::DOT, color));
         return Ok(());
     }
     let content = "# Project guide for Meccha\n\n## Overview\nDescribe what this project does and who uses it.\n\n## Architecture\n- Key directories:\n- Important modules:\n\n## Commands\n- Build:\n- Test:\n- Lint / format:\n\n## Conventions\n- Style and naming rules:\n- Generated files that must not be edited:\n\n## Gotchas\n- Environment or setup constraints:\n";
-    std::fs::write(&path, content)?;
-    println!("Created {}. Fill it in, or run `/init` inside Meccha for an AI-written guide.", path.display());
+    std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+    print!("{}", theme::status_ok("Created MECCHA.md", color));
+    println!("{}", cli_out::muted("    Fill it in, or run /init inside Meccha for an AI-written guide", color));
     Ok(())
 }
 
-async fn run_evolve(prepared: &Prepared, args: EvolveArgs) -> Result<()> {
+async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Result<()> {
     let cwd = &prepared.runtime.cwd;
     if let Some(lesson) = args.lesson {
         let entry = record_lesson(cwd, &lesson)?;
-        println!(
-            "Recorded lesson at {}: {}",
-            entry.created_at,
-            entry.lesson
-        );
-        println!("It will load into project memory in future sessions.");
+        print!("{}", theme::status_ok(&format!("Lesson recorded: {}", entry.lesson), color));
+        println!("{}", cli_out::muted("    Loads into project memory in future sessions", color));
         return Ok(());
     }
     let (store, messages) = match &args.from_session {
-        Some(id) if !id.eq_ignore_ascii_case("latest") => SessionStore::open(cwd, id.trim())?,
+        Some(id) if !id.eq_ignore_ascii_case("latest") => open_session(cwd, id)?,
         _ => SessionStore::latest(cwd)?
-            .ok_or_else(|| anyhow!("No saved session found for this directory."))?,
+            .ok_or_else(|| anyhow!("no saved session in this directory"))?,
     };
-    println!("Learning from session {} ({} messages)…", store.id(), messages.len());
-    let (name, markdown) = propose_skill(&prepared.runtime, &messages, args.name.as_deref()).await?;
+    let label = format!(
+        "Learning from session {} ({} messages)",
+        short_id(store.id()),
+        messages.len()
+    );
+    let spin = cli_out::Spinner::start(&label, color);
+    let t = Instant::now();
+    let result = propose_skill(&prepared.runtime, &messages, args.name.as_deref()).await;
+    spin.stop();
+    let (name, markdown) = result?;
+    let took = theme::format_duration(t.elapsed().as_millis() as u64);
     if args.apply {
         let path = save_skill(cwd, &name, &markdown)?;
-        println!("Saved skill '{}' to {}.", name, path.display());
+        print!(
+            "{}",
+            theme::status_ok(
+                &format!("Saved skill {name} to {} {}", theme::display_path(&path.display().to_string(), cwd), cli_out::muted(&format!("· {took}"), color)),
+                color
+            )
+        );
     } else {
-        println!("--- proposed skill: {name} ---\n{markdown}\n--- end skill ---");
-        println!("Preview only. Re-run with --apply to save it under .meccha/skills/{name}/SKILL.md.");
+        print!("{}", theme::status_ok(&format!("Proposed skill {name} {}", cli_out::muted(&format!("· {took}"), color)), color));
+        print!("{}", cli_out::rule(color));
+        let wrap_at = cli_out::layout_width().map(|w| w.saturating_sub(3).max(20));
+        for line in markdown.trim_end().lines() {
+            match wrap_at {
+                Some(width) if theme::str_width(line) > width => {
+                    for part in theme::wrap_plain(line, width) {
+                        println!("  {part}");
+                    }
+                }
+                _ => println!("  {line}"),
+            }
+        }
+        print!("{}", cli_out::rule(color));
+        println!(
+            "{}",
+            cli_out::muted(&format!("  Preview only · re-run with `--name {name} --apply` to save it to .meccha/skills/{name}/SKILL.md"), color)
+        );
     }
     Ok(())
 }
@@ -866,7 +1220,16 @@ fn find_update_source(explicit: Option<PathBuf>) -> Result<PathBuf> {
     ))
 }
 
-fn run_update(source: Option<PathBuf>) -> Result<i32> {
+fn binary_version(path: &Path) -> Option<String> {
+    let out = std::process::Command::new(path).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().nth(1).map(|v| v.to_string())
+}
+
+async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     let src = find_update_source(source)?;
     let manifest = src.join("Cargo.toml");
     if !is_meccha_source(&src) {
@@ -875,16 +1238,24 @@ fn run_update(source: Option<PathBuf>) -> Result<i32> {
             src.display()
         ));
     }
-    println!("Updating Meccha from {}", src.display());
-    let status = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--release")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .status()
-        .context("running cargo (is the Rust toolchain installed?)")?;
+    // With a terminal, cargo runs quietly under a spinner (errors still
+    // print); without one, cargo's own progress lines pass through.
+    let t = Instant::now();
+    let mut cargo = std::process::Command::new("cargo");
+    cargo.arg("build").arg("--release").arg("--manifest-path").arg(&manifest);
+    if color {
+        cargo.arg("--quiet");
+    } else {
+        println!("  Building meccha from {}", theme::short_path(&src));
+    }
+    let spin = cli_out::Spinner::start_timed(&format!("Building meccha from {}", theme::short_path(&src)), color);
+    let status = tokio::task::block_in_place(|| cargo.status());
+    spin.stop();
+    let status = status.context("running cargo (is the Rust toolchain installed?)")?;
     if !status.success() {
-        return Err(anyhow!("cargo build --release failed ({status})"));
+        return Err(anyhow!(
+            "cargo build --release failed ({status}); fix the errors above and run `meccha update` again"
+        ));
     }
     let built_name = if cfg!(windows) { "meccha.exe" } else { "meccha" };
     let built = src.join("target").join("release").join(built_name);
@@ -894,9 +1265,17 @@ fn run_update(source: Option<PathBuf>) -> Result<i32> {
             built.display()
         ));
     }
+    print!(
+        "{}",
+        theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color)
+    );
     let installed = std::env::current_exe().context("locating the running Meccha binary")?;
+    let new_version = binary_version(&built).unwrap_or_else(|| "?".to_string());
     if installed == built {
-        println!("Meccha is already running from the build output: {}", built.display());
+        print!(
+            "{}",
+            theme::status_ok(&format!("meccha {new_version} is running from the build output {}", cli_out::muted(&theme::short_path(&built), color)), color)
+        );
         return Ok(0);
     }
     let installed_dir = installed
@@ -915,16 +1294,16 @@ fn run_update(source: Option<PathBuf>) -> Result<i32> {
             src.display()
         ));
     }
-    println!("Updated {}", installed.display());
-    if let Ok(out) = std::process::Command::new(&installed).arg("version").output() {
-        if out.status.success() {
-            let version = String::from_utf8_lossy(&out.stdout);
-            let version = version.trim();
-            if !version.is_empty() {
-                println!("{version}");
-            }
-        }
-    }
+    let version = binary_version(&installed).unwrap_or(new_version);
+    let change = if version == VERSION {
+        format!("Reinstalled meccha {version}")
+    } else {
+        format!("Updated meccha {VERSION} {} {version}", theme::glyph::ARROW)
+    };
+    print!(
+        "{}",
+        theme::status_ok(&format!("{change} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color)
+    );
     Ok(0)
 }
 
@@ -983,12 +1362,92 @@ async fn run_session_end(agent: &Agent, reason: &str, verbose: bool) {
 
 async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions) -> TurnResult {
     let (tx, rx) = unbounded_channel();
-    let renderer = tokio::spawn(render_events(rx, opts));
+    // Plain `-p` is silent on stderr until the answer; on a terminal, show a
+    // self-erasing status line so long runs do not look hung. stdout stays
+    // byte-clean, and pipes or redirected stderr never see it.
+    let status_line = opts.format == OutputFormat::Text
+        && !opts.verbose
+        && std::io::stderr().is_terminal();
+    let renderer = if status_line {
+        let (forward_tx, forward_rx) = unbounded_channel();
+        let color = opts.color;
+        let render = tokio::spawn(render_events(forward_rx, opts));
+        tokio::spawn(async move {
+            headless_status(rx, forward_tx, color).await;
+            let _ = render.await;
+        })
+    } else {
+        tokio::spawn(render_events(rx, opts))
+    };
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
     drop(maybe_tx);
     let _ = renderer.await;
     result
+}
+
+/// `✻ Working… (1m 12s · 3 tool uses)` for headless runs.
+fn headless_status_text(elapsed_ms: u64, tool_uses: usize) -> String {
+    let mut detail = theme::format_duration(elapsed_ms);
+    if tool_uses > 0 {
+        detail.push_str(&format!(" · {tool_uses} tool use{}", if tool_uses == 1 { "" } else { "s" }));
+    }
+    format!("✻ Working… ({detail})")
+}
+
+/// Forward render events while keeping one status line on stderr, rewritten
+/// in place each second and erased before the result is printed.
+async fn headless_status(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    forward: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    color: bool,
+) {
+    use std::io::Write as _;
+    let started = Instant::now();
+    let mut tool_uses = 0usize;
+    let mut shown = false;
+    let mut done = false;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
+    let clear = |shown: &mut bool| {
+        if *shown {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(b"\r\x1b[2K");
+            let _ = err.flush();
+            *shown = false;
+        }
+    };
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                let Some(event) = event else { break };
+                match &event {
+                    AgentEvent::ToolStart { .. } => tool_uses += 1,
+                    AgentEvent::Result(_) => {
+                        clear(&mut shown);
+                        done = true;
+                    }
+                    _ => {}
+                }
+                if forward.send(event).is_err() {
+                    break;
+                }
+            }
+            _ = tick.tick() => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                if done || elapsed < 1500 {
+                    continue;
+                }
+                let text = headless_status_text(elapsed, tool_uses);
+                let width = theme::terminal_width().saturating_sub(1).max(10);
+                let line = theme::paint_hex(theme::MUTED, &theme::truncate_visible(&text, width), color);
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = err.flush();
+                shown = true;
+            }
+        }
+    }
+    clear(&mut shown);
 }
 
 fn extract_stream_prompt(value: &Value) -> Option<String> {
@@ -1023,13 +1482,35 @@ fn extract_stream_prompt(value: &Value) -> Option<String> {
     }
 }
 
+mod cli_out;
+
+/// Restore the default SIGPIPE behavior so `meccha sessions list | head`
+/// exits quietly instead of panicking. Only for commands that never write to
+/// child-process pipes (MCP servers, hooks, tools), where SIG_DFL would kill
+/// the process instead of surfacing EPIPE.
+fn quiet_broken_pipes() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// `✗ message`, indented causes, and a hint when one is known.
+fn print_error(err: &anyhow::Error, no_color: bool) {
+    let color = meccha::render::stderr_color_enabled(no_color);
+    let mut causes: Vec<String> = err.chain().skip(1).map(|c| c.to_string()).collect();
+    causes.dedup();
+    eprint!("{}", meccha::render::error_block(&err.to_string(), &causes, color));
+}
+
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = meccha::cli::parse();
+    let no_color = cli.no_color;
     let code = match run(cli).await {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("meccha: {err:#}");
+            print_error(&err, no_color);
             1
         }
     };
@@ -1038,35 +1519,46 @@ async fn main() {
 
 async fn run(mut cli: Cli) -> Result<i32> {
     let command = cli.command.take();
-    if let Some(CliCommand::Update { source }) = &command {
-        return run_update(source.clone());
+    let color = cli_out::stdout_color(cli.no_color);
+    // Commands that need neither the provider nor MCP run before `prepare`,
+    // so they are instant and still work when the config is broken.
+    match &command {
+        Some(CliCommand::Update { source }) => return run_update(source.clone(), color).await,
+        Some(CliCommand::Version) => {
+            quiet_broken_pipes();
+            println!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);
+            return Ok(0);
+        }
+        Some(CliCommand::Init) => {
+            run_init(&resolve_cwd(&cli)?, color)?;
+            return Ok(0);
+        }
+        Some(CliCommand::Sessions { .. }) | Some(CliCommand::Config { .. }) => {
+            quiet_broken_pipes();
+            let cwd = resolve_cwd(&cli)?;
+            match command {
+                Some(CliCommand::Sessions { action }) => run_sessions(action, &cwd, color)?,
+                Some(CliCommand::Config { action }) => {
+                    run_config(action.unwrap_or(ConfigAction::Show { json: false }), &cli, color)?
+                }
+                _ => unreachable!(),
+            }
+            return Ok(0);
+        }
+        _ => {}
     }
     let start_session = command.is_none();
     let prepared = prepare(&cli, start_session).await?;
-    let cwd = prepared.runtime.cwd.clone();
 
     if let Some(command) = command {
         return match command {
-            CliCommand::Version => {
-                println!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);
-                Ok(0)
-            }
-            CliCommand::Sessions { action } => {
-                run_sessions(action, &cwd)?;
-                Ok(0)
-            }
-            CliCommand::Config { action } => {
-                let show_prepared = matches!(action, ConfigAction::Show { .. });
-                run_config(action, if show_prepared { Some(&prepared) } else { None })?;
-                Ok(0)
-            }
             CliCommand::Doctor { json, full } => {
-                let ok = run_doctor(&prepared, full, json).await?;
+                let ok = run_doctor(&prepared, full, json, color).await?;
                 Ok(if ok { 0 } else { 1 })
             }
             CliCommand::Mcp { action } => {
                 match action {
-                    McpAction::List { json } => run_mcp_list(&prepared, json).await?,
+                    McpAction::List { json } => run_mcp_list(&prepared, json, color).await?,
                 }
                 Ok(0)
             }
@@ -1089,16 +1581,23 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 if json {
                     print_json(&serde_json::to_value(&skills)?);
                 } else if skills.is_empty() {
-                    println!("No skills found. Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session.");
+                    println!("  No skills found");
+                    println!(
+                        "{}",
+                        cli_out::muted("  Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session", color)
+                    );
                 } else {
-                    for skill in &skills {
-                        println!(
-                            "{} — {}\n  {}",
-                            skill["name"].as_str().unwrap_or(""),
-                            skill["description"].as_str().unwrap_or(""),
-                            skill["path"].as_str().unwrap_or("")
-                        );
-                    }
+                    let rows: Vec<(String, String)> = skills
+                        .iter()
+                        .map(|s| {
+                            (
+                                s["name"].as_str().unwrap_or("").to_string(),
+                                s["description"].as_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect();
+                    print!("{}", cli_out::title("Skills", color));
+                    print!("{}", cli_out::name_list(&rows, color));
                 }
                 Ok(0)
             }
@@ -1121,26 +1620,38 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 if json {
                     print_json(&serde_json::to_value(&agents)?);
                 } else {
-                    for agent in &agents {
-                        println!(
-                            "{} [{}] — {}",
-                            agent["name"].as_str().unwrap_or(""),
-                            if agent["builtin"].as_bool().unwrap_or(false) { "built-in" } else { "custom" },
-                            agent["description"].as_str().unwrap_or("")
-                        );
+                    let group = |builtin: bool| -> Vec<(String, String)> {
+                        agents
+                            .iter()
+                            .filter(|a| a["builtin"].as_bool().unwrap_or(false) == builtin)
+                            .map(|a| {
+                                (
+                                    a["name"].as_str().unwrap_or("").to_string(),
+                                    a["description"].as_str().unwrap_or("").to_string(),
+                                )
+                            })
+                            .collect()
+                    };
+                    let custom = group(false);
+                    if !custom.is_empty() {
+                        print!("{}", cli_out::title("Custom agents", color));
+                        print!("{}", cli_out::name_list(&custom, color));
+                        println!();
                     }
+                    print!("{}", cli_out::title("Built-in agents", color));
+                    print!("{}", cli_out::name_list(&group(true), color));
                 }
                 Ok(0)
             }
-            CliCommand::Init => {
-                run_init(&cwd)?;
-                Ok(0)
-            }
             CliCommand::Evolve(args) => {
-                run_evolve(&prepared, args).await?;
+                run_evolve(&prepared, args, color).await?;
                 Ok(0)
             }
-            CliCommand::Update { .. } => Ok(0),
+            CliCommand::Update { .. }
+            | CliCommand::Version
+            | CliCommand::Init
+            | CliCommand::Sessions { .. }
+            | CliCommand::Config { .. } => Ok(0),
         };
     }
 
@@ -1207,7 +1718,8 @@ async fn run(mut cli: Cli) -> Result<i32> {
         include_partial: cli.include_partial,
         verbose: cli.verbose,
         interactive: false,
-        color: false,
+        color: meccha::render::stderr_color_enabled(cli.no_color),
+        cwd: runtime.cwd.clone(),
     };
     if cli.verbose && cli.output_format == OutputFormat::Text {
         for message in &startup_messages {
@@ -1268,7 +1780,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         buffer.trim().to_string()
     };
     if prompt.trim().is_empty() {
-        return Err(anyhow!("prompt is empty"));
+        return Err(anyhow!("prompt is empty · pass one with meccha -p \"…\", or pipe text on stdin"));
     }
     let result = run_headless_turn(&mut agent, &prompt, render_opts).await;
     let is_error = result.is_error;

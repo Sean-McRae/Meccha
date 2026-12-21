@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -349,7 +349,8 @@ pub struct PermissionEngine {
     ask: Vec<Rule>,
     pub cwd: PathBuf,
     additional_dirs: Vec<PathBuf>,
-    session_allowed: Mutex<HashSet<String>>,
+    /// "Don't ask again" grants, shared with subagents' engines.
+    session_allowed: Arc<Mutex<HashSet<String>>>,
     pub interactive: bool,
 }
 
@@ -381,7 +382,7 @@ impl PermissionEngine {
             ask,
             cwd,
             additional_dirs,
-            session_allowed: Mutex::new(HashSet::new()),
+            session_allowed: Arc::new(Mutex::new(HashSet::new())),
             interactive,
         }
     }
@@ -399,7 +400,7 @@ impl PermissionEngine {
             ask: self.ask.clone(),
             cwd: self.cwd.clone(),
             additional_dirs: self.additional_dirs.clone(),
-            session_allowed: Mutex::new(HashSet::new()),
+            session_allowed: self.session_allowed.clone(),
             interactive: false,
         }
     }
@@ -420,25 +421,34 @@ impl PermissionEngine {
         self.additional_dirs.iter().any(|dir| resolved.starts_with(dir))
     }
 
-    fn session_key(tool: &str, input: &Value) -> String {
-        let detail = match tool {
-            "Bash" => input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => input
-                .get("file_path")
-                .or_else(|| input.get("notebook_path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            "WebFetch" => input.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            "Agent" => input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            "Skill" => input.get("skill").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            _ => serde_json::to_string(input).unwrap_or_default(),
-        };
-        format!("{tool}\0{detail}")
+    /// Remember an "allow, don't ask again" answer for the rest of the session.
+    /// The scope is exactly what [`session_grant`] describes to the user.
+    pub fn remember_session(&self, tool: &str, input: &Value) {
+        let grant = session_grant(tool, input, &self.cwd);
+        self.session_allowed.lock().unwrap().insert(grant.key());
     }
 
-    pub fn remember_session(&self, tool: &str, input: &Value) {
-        self.session_allowed.lock().unwrap().insert(Self::session_key(tool, input));
+    fn session_allows(&self, tool: &str, input: &Value) -> bool {
+        let allowed = self.session_allowed.lock().unwrap();
+        if allowed.is_empty() {
+            return false;
+        }
+        let grant = session_grant(tool, input, &self.cwd);
+        if allowed.contains(&grant.key()) {
+            return true;
+        }
+        if tool == "Bash" {
+            let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(words) = grant_words(command) {
+                let joined = words.join(" ");
+                return allowed.iter().any(|key| {
+                    key.strip_prefix("bash\0").is_some_and(|prefix| {
+                        joined == prefix || joined.starts_with(&format!("{prefix} "))
+                    })
+                });
+            }
+        }
+        false
     }
 
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
@@ -498,8 +508,7 @@ impl PermissionEngine {
         if let Some(_rule) = self.allow.iter().find(|r| r.matches(tool, input, &self.cwd)) {
             return Decision::Allow;
         }
-        let key = Self::session_key(tool, input);
-        if self.session_allowed.lock().unwrap().contains(&key) {
+        if self.session_allows(tool, input) {
             return Decision::Allow;
         }
         match mode {
@@ -542,6 +551,234 @@ impl PermissionEngine {
     }
 }
 
+/// What a "Yes, and don't ask again" answer covers for this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionGrant {
+    /// Simple shell commands that start with this prefix (no pipes, lists,
+    /// redirects, or substitutions).
+    BashPrefix(String),
+    /// Exactly this call (tool + target).
+    Exact { tool: String, target: String },
+    /// File edits anywhere inside the working directory.
+    WorkspaceEdits,
+    /// WebFetch requests to this host.
+    Domain(String),
+    /// Every call to this tool.
+    Tool(String),
+    /// Spawning subagents of this type.
+    Subagent(String),
+}
+
+impl SessionGrant {
+    fn key(&self) -> String {
+        match self {
+            SessionGrant::BashPrefix(prefix) => format!("bash\0{prefix}"),
+            SessionGrant::Exact { tool, target } => format!("exact\0{tool}\0{target}"),
+            SessionGrant::WorkspaceEdits => "edits".to_string(),
+            SessionGrant::Domain(host) => format!("domain\0{host}"),
+            SessionGrant::Tool(tool) => format!("tool\0{tool}"),
+            SessionGrant::Subagent(kind) => format!("agent\0{kind}"),
+        }
+    }
+
+    /// Option text, e.g. `Yes, and don't ask again for cargo test commands`.
+    pub fn option_label(&self) -> String {
+        match self {
+            SessionGrant::WorkspaceEdits => "Yes, allow all edits this session".to_string(),
+            other => format!("Yes, and don't ask again for {}", other.scope()),
+        }
+    }
+
+    /// Decision summary, e.g. `won't ask again for cargo test commands`.
+    pub fn summary(&self) -> String {
+        match self {
+            SessionGrant::WorkspaceEdits => "edits allowed for this session".to_string(),
+            other => format!("won't ask again for {}", other.scope()),
+        }
+    }
+
+    fn scope(&self) -> String {
+        match self {
+            SessionGrant::BashPrefix(prefix) => format!("{prefix} commands"),
+            SessionGrant::Exact { tool, target } => match tool.as_str() {
+                "Bash" => "this exact command".to_string(),
+                "Read" | "Glob" | "Grep" => format!("reads of {target}"),
+                "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => format!("edits to {target}"),
+                "Skill" => format!("the {target} skill"),
+                _ => format!("this {tool} call"),
+            },
+            SessionGrant::WorkspaceEdits => "edits in this directory".to_string(),
+            SessionGrant::Domain(host) => format!("fetches from {host}"),
+            SessionGrant::Tool(tool) => match tool.as_str() {
+                "WebSearch" => "web searches".to_string(),
+                name => match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+                    Some((server, tool)) => format!("{server} · {tool}"),
+                    None => name.to_string(),
+                },
+            },
+            SessionGrant::Subagent(kind) => format!("{kind} subagents"),
+        }
+    }
+}
+
+/// Programs whose second word is a subcommand worth keeping in a prefix
+/// (`cargo test`, `git commit`, `npm run`).
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "cargo", "git", "npm", "pnpm", "yarn", "bun", "deno", "go", "docker", "kubectl", "gh", "uv",
+    "poetry", "pip", "pip3", "rustup", "brew", "dotnet", "mvn", "gradle", "./gradlew", "make",
+    "just", "npx", "bunx", "terraform", "helm", "swift", "mix", "bundle", "rake", "composer",
+];
+
+/// Programs that are never granted by prefix: the prefix would be far wider
+/// than the command the user saw.
+const NO_PREFIX_TOOLS: &[&str] = &[
+    "sudo", "su", "doas", "rm", "rmdir", "dd", "mkfs", "chmod", "chown", "kill", "pkill",
+    "killall", "shutdown", "reboot", "bash", "sh", "zsh", "fish", "env", "xargs", "eval",
+    "exec", "ssh", "scp", "curl", "wget", "nohup", "time", "timeout", "watch", "python",
+    "python3", "node", "perl", "ruby",
+];
+
+/// Words of a single simple shell command, or `None` when the command chains,
+/// pipes, redirects, substitutes, or sets environment variables.
+fn simple_command_words(command: &str) -> Option<Vec<String>> {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['\n', ';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}', '\\'])
+    {
+        return None;
+    }
+    let words: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    if words.first().map(|w| w.contains('=')).unwrap_or(true) {
+        return None;
+    }
+    Some(words)
+}
+
+/// Words of the command a grant is about: a simple command, or the first
+/// command of a pipeline whose later stages only filter its output
+/// (`pytest -q | tail -20`). Anything that chains, redirects, or substitutes
+/// returns `None` and is granted exactly.
+fn grant_words(command: &str) -> Option<Vec<String>> {
+    if let Some(words) = simple_command_words(command) {
+        return Some(words);
+    }
+    // `2>&1` before a pipe only merges stderr into the filtered output.
+    let command = command.replace(" 2>&1 |", " |");
+    let command = command.as_str();
+    if command.contains(['\n', ';', '&', '<', '>', '`', '$', '(', ')', '{', '}', '\\']) || command.contains("||") {
+        return None;
+    }
+    let mut stages = command.split('|');
+    let words = simple_command_words(stages.next()?)?;
+    let filters_only = stages.all(|stage| {
+        let args: Vec<&str> = stage.split_whitespace().collect();
+        let flags_only = args.iter().skip(1).all(|a| a.starts_with('-'));
+        match args.first().copied() {
+            Some("tail" | "head" | "grep" | "egrep" | "wc" | "cat" | "less" | "cut" | "tr") => true,
+            Some("uniq") => flags_only,
+            Some("sort") => !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--output")),
+            // Only `sed -n '1,20p'`-style printing.
+            Some("sed") => {
+                args.len() == 3
+                    && args[1] == "-n"
+                    && args[2].trim_matches(['\'', '"']).chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | 'p'))
+            }
+            _ => false,
+        }
+    });
+    filters_only.then_some(words)
+}
+
+/// The scope of a "don't ask again" answer for this call. The permission
+/// dialog shows it verbatim, and [`PermissionEngine::remember_session`]
+/// applies exactly this scope.
+pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
+    let str_field = |key: &str| input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match tool {
+        "Bash" => {
+            let command = str_field("command");
+            if let Some(words) = grant_words(&command) {
+                let first = words[0].as_str();
+                let quoted = |w: &str| w.contains(['"', '\'']);
+                // `python3 -m pytest`: the module is the program.
+                if matches!(first, "python" | "python3") && words.get(1).map(String::as_str) == Some("-m") {
+                    if let Some(module) = words.get(2).filter(|m| {
+                        !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                    }) {
+                        return SessionGrant::BashPrefix(format!("{first} -m {module}"));
+                    }
+                }
+                if !NO_PREFIX_TOOLS.contains(&first) && !quoted(first) {
+                    let prefix = match words.get(1) {
+                        Some(sub)
+                            if SUBCOMMAND_TOOLS.contains(&first)
+                                && !sub.starts_with('-')
+                                && !quoted(sub)
+                                && !sub.contains('/') =>
+                        {
+                            format!("{first} {sub}")
+                        }
+                        _ => first.to_string(),
+                    };
+                    return SessionGrant::BashPrefix(prefix);
+                }
+            }
+            SessionGrant::Exact {
+                tool: tool.to_string(),
+                target: command.trim().to_string(),
+            }
+        }
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            let raw = input
+                .get("file_path")
+                .or_else(|| input.get("notebook_path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let path = crate::config::normalize_path(&resolve_user_path(raw, cwd));
+            if !raw.is_empty() && path.starts_with(cwd) {
+                SessionGrant::WorkspaceEdits
+            } else {
+                SessionGrant::Exact {
+                    tool: "Edit".to_string(),
+                    target: path.display().to_string(),
+                }
+            }
+        }
+        "Read" | "Glob" | "Grep" => {
+            let raw = input
+                .get("file_path")
+                .or_else(|| input.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            SessionGrant::Exact {
+                tool: tool.to_string(),
+                target: resolve_user_path(raw, cwd).display().to_string(),
+            }
+        }
+        "WebFetch" => {
+            let host = url_host(&str_field("url"));
+            if host.is_empty() {
+                SessionGrant::Tool(tool.to_string())
+            } else {
+                SessionGrant::Domain(host)
+            }
+        }
+        "Agent" => {
+            let kind = input
+                .get("subagent_type")
+                .or_else(|| input.get("subagentType"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("general-purpose");
+            SessionGrant::Subagent(kind.to_string())
+        }
+        "Skill" => SessionGrant::Exact {
+            tool: tool.to_string(),
+            target: str_field("skill"),
+        },
+        _ => SessionGrant::Tool(tool.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,6 +794,64 @@ mod tests {
             &[],
             &[],
         )
+    }
+
+    #[test]
+    fn session_grants_match_what_the_dialog_says() {
+        let cwd = Path::new("/work/project");
+        let grant = session_grant("Bash", &json!({"command": "cargo test --all"}), cwd);
+        assert_eq!(grant, SessionGrant::BashPrefix("cargo test".into()));
+        assert_eq!(grant.option_label(), "Yes, and don't ask again for cargo test commands");
+        assert_eq!(
+            session_grant("Bash", &json!({"command": "ls -la && rm -rf x"}), cwd).option_label(),
+            "Yes, and don't ask again for this exact command"
+        );
+        assert!(matches!(
+            session_grant("Bash", &json!({"command": "rm -rf build"}), cwd),
+            SessionGrant::Exact { .. }
+        ));
+        assert_eq!(
+            session_grant("Edit", &json!({"file_path": "src/a.rs"}), cwd),
+            SessionGrant::WorkspaceEdits
+        );
+        assert_eq!(
+            session_grant("WebFetch", &json!({"url": "https://docs.rs/x"}), cwd).summary(),
+            "won't ask again for fetches from docs.rs"
+        );
+
+        let e = engine(PermissionMode::Default);
+        e.remember_session("Bash", &json!({"command": "cargo test --all"}));
+        assert_eq!(e.check("Bash", &json!({"command": "cargo test -p foo"})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "cargo testx"})), Decision::Ask(_)));
+        assert!(matches!(
+            e.check("Bash", &json!({"command": "cargo test; touch pwned"})),
+            Decision::Ask(_)
+        ));
+        e.remember_session("Edit", &json!({"file_path": "src/a.rs"}));
+        assert_eq!(e.check("Write", &json!({"file_path": "src/b.rs"})), Decision::Allow);
+    }
+
+    #[test]
+    fn piped_filters_grant_the_first_command() {
+        let cwd = Path::new("/work/project");
+        let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
+        assert_eq!(grant("python3 -m pytest -q | tail -20"), SessionGrant::BashPrefix("python3 -m pytest".into()));
+        assert_eq!(grant("cargo test 2>&1 | tail -5"), SessionGrant::BashPrefix("cargo test".into()));
+        assert!(matches!(grant("cargo test 2>&1"), SessionGrant::Exact { .. }));
+        assert_eq!(grant("npm test | grep -v warn | head -n 40"), SessionGrant::BashPrefix("npm test".into()));
+        assert_eq!(grant("pytest | sed -n '1,20p'"), SessionGrant::BashPrefix("pytest".into()));
+        for exact in ["pytest | sh", "pytest | sort -o out", "pytest | sed -n 'w x'", "pytest | uniq a b", "make; ls | wc", "pytest || tail"] {
+            assert!(matches!(grant(exact), SessionGrant::Exact { .. }), "{exact}");
+        }
+        assert!(matches!(grant("python3 script.py"), SessionGrant::Exact { .. }));
+
+        let e = engine(PermissionMode::Default);
+        e.remember_session("Bash", &json!({"command": "python3 -m pytest -q | tail -20"}));
+        assert_eq!(e.check("Bash", &json!({"command": "python3 -m pytest tests/ | tail -n 5"})), Decision::Allow);
+        assert_eq!(e.check("Bash", &json!({"command": "python3 -m pytest -x"})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "python3 -m pytest | sh"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "python3 -c 'x'"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Write", &json!({"file_path": "/etc/passwd"})), Decision::Ask(_)));
     }
 
     #[test]
