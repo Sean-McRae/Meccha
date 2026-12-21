@@ -1772,7 +1772,7 @@ mod tests {
             Event::Tool(call) => tool_block(call, false, &ctx(60)).0[0].clone(),
             _ => String::new(),
         }).collect();
-        assert_eq!(heads, vec!["● Create(new.py)", "● Read(old.py)", "● Write(old.py)", "● Write(new.py)"]);
+        assert_eq!(heads, vec!["● Create(new.py)", "● Read(old.py)", "● Update(old.py)", "● Update(new.py)"]);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -873,12 +873,16 @@ static DEFERRED: Mutex<String> = Mutex::new(String::new());
 /// Set while the cursor is hidden by the live region, so it is always restored.
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
-const SYNC_BEGIN: &str = "\x1b[?2026h";
-/// Clear from the start of the cursor's row to the end of the screen. Plain
-/// "erase below" at the top-left corner makes tmux push the whole screen into
-/// scrollback (leaving frozen spinner rows there after a resize), so the
-/// cursor row is cleared on its own and "erase below" runs one row down.
+/// Bumped by every write to scrollback, including text a dialog prints
+/// directly. The renderer compares it to tell whether a line it printed is
+/// still the last one in scrollback (and so can be repainted or retracted).
+static SCROLLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Erase from the cursor's row (at column 0) to the end of the screen. Plain
+/// `\x1b[J` at the top-left corner makes tmux push the whole screen into
+/// scrollback, so clear the row, then everything below it.
 const CLEAR_BELOW: &str = "\x1b[2K\x1b7\x1b[1B\x1b[J\x1b8";
+const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
 /// Start a turn's live region on a fresh line. Call when the renderer starts;
@@ -898,6 +902,49 @@ pub fn set_dialog_active(active: bool) {
     DIALOG_ACTIVE.store(active, Ordering::SeqCst);
 }
 
+
+/// See [`CLEAR_BELOW`].
+pub const CLEAR_BELOW_SEQ: &str = CLEAR_BELOW;
+
+/// Current scrollback sequence number (see [`note_scrollback_write`]).
+pub fn scrollback_seq() -> u64 {
+    SCROLLBACK_SEQ.load(Ordering::SeqCst)
+}
+
+/// Record that text was written to scrollback outside [`write_stdout`]
+/// (dialogs printing their one-line outcome).
+pub fn note_scrollback_write() {
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Erase the last `rows` rows of scrollback (directly above the live region)
+/// and redraw the region in their place. Used to take back a tool header
+/// that was shown above a dialog once the dialog left nothing under it.
+pub fn retract_rows(rows: usize) -> bool {
+    if rows == 0 || !can_draw() {
+        return false;
+    }
+    let mut out = std::io::stdout().lock();
+    let mut live = LIVE.lock().unwrap();
+    let width = screen_width();
+    let mut buf = String::from(SYNC_BEGIN);
+    if !live.drawn.is_empty() {
+        buf.push_str(&to_region_top(&live, width));
+        live.drawn.clear();
+    } else {
+        buf.push('\r');
+    }
+    buf.push_str(&format!("\x1b[{rows}A"));
+    buf.push_str(CLEAR_BELOW);
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
+    if !live.lines.is_empty() {
+        paint_region(&mut live, width, &mut buf);
+    }
+    buf.push_str(SYNC_END);
+    let _ = out.write_all(buf.as_bytes());
+    let _ = out.flush();
+    true
+}
 
 /// Write output that was queued while a dialog was open, then redraw the live
 /// region below it.
@@ -919,6 +966,20 @@ pub fn terminal_height() -> usize {
         }
     }
     24
+}
+
+/// Terminal width in columns, asked of the kernel on every call. The live
+/// region must never use a cached width: right after a resize, a stale width
+/// moves the cursor up by the wrong number of rows and strands old frames in
+/// scrollback.
+fn screen_width() -> usize {
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+    }
+    crate::theme::terminal_width()
 }
 
 /// Rows the region currently occupies at terminal width `width`, accounting
@@ -965,8 +1026,12 @@ fn paint_region(live: &mut LiveRegion, width: usize, buf: &mut String) {
         buf.push_str("\x1b[?25l");
     }
     for (index, row) in rows.iter().enumerate() {
+        // Erase the whole row before drawing it. Some terminals (tmux among
+        // them) remember the widest text a row ever held when `\x1b[K` runs
+        // mid-row, and reflow the row by that width after a resize; a row
+        // erased from column 0 reflows by its visible text only.
+        buf.push_str("\x1b[2K");
         buf.push_str(&crate::theme::paint_canvas(row, true));
-        buf.push_str("\x1b[K");
         if index + 1 < rows.len() {
             buf.push_str("\r\n");
         }
@@ -992,10 +1057,11 @@ pub fn write_stdout(text: &str) {
         DEFERRED.lock().unwrap().push_str(text);
         return;
     }
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
     let rendered = crate::theme::paint_canvas(text, true);
     let mut out = std::io::stdout().lock();
     let mut live = LIVE.lock().unwrap();
-    let width = crate::theme::terminal_width();
+    let width = screen_width();
     let mut buf = String::with_capacity(rendered.len() + 256);
     let redraw = !live.drawn.is_empty() || !live.lines.is_empty();
     if redraw {
@@ -1006,7 +1072,13 @@ pub fn write_stdout(text: &str) {
         buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
     }
-    buf.push_str(&rendered);
+    // Start every scrollback line on a fully erased row (see `paint_region`).
+    if AT_LINE_START.load(Ordering::SeqCst) {
+        buf.push_str("\x1b[2K");
+    }
+    let body = rendered.strip_suffix('\n').unwrap_or(&rendered);
+    buf.push_str(&body.replace('\n', "\n\x1b[2K"));
+    buf.push_str(&rendered[body.len()..]);
     let at_start = text.ends_with('\n');
     AT_LINE_START.store(at_start, Ordering::SeqCst);
     if at_start && !live.lines.is_empty() {
@@ -1048,7 +1120,7 @@ pub fn draw_bottom_line() {
     if live.lines.is_empty() && live.drawn.is_empty() {
         return;
     }
-    let width = crate::theme::terminal_width();
+    let width = screen_width();
     let mut buf = String::from(SYNC_BEGIN);
     if !live.drawn.is_empty() {
         buf.push_str(&to_region_top(&live, width));
@@ -1070,7 +1142,7 @@ pub fn clear_bottom_line() {
     live.show_cursor = false;
     let mut buf = String::new();
     if !live.drawn.is_empty() {
-        let width = crate::theme::terminal_width();
+        let width = screen_width();
         buf.push_str(&to_region_top(&live, width));
         buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
@@ -1219,6 +1291,13 @@ pub fn steer_snapshot() -> Option<(String, usize)> {
     let text = session.state.steer_buffer.lock().unwrap().clone();
     let queued = session.state.steers.lock().unwrap().len();
     Some((text, queued))
+}
+
+/// Steering messages queued but not yet applied, oldest first.
+pub fn queued_steers() -> Vec<String> {
+    active_session()
+        .map(|session| session.state.steers.lock().unwrap().iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// True when the turn has a live raw-input session with the composer enabled.
