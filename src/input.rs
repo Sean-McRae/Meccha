@@ -489,6 +489,12 @@ static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
+/// Start a turn's live region on a fresh line. Call when the renderer starts;
+/// the composer leaves the cursor at the start of a line.
+pub fn begin_live_region() {
+    AT_LINE_START.store(true, Ordering::SeqCst);
+}
+
 /// True while a permission or question dialog owns the screen.
 pub fn dialog_active() -> bool {
     DIALOG_ACTIVE.load(Ordering::SeqCst)

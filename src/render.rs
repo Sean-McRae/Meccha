@@ -2961,6 +2961,7 @@ impl InteractiveUi {
 }
 
 async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
+    crate::input::begin_live_region();
     let mut ui = InteractiveUi::new(opts);
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
