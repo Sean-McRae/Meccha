@@ -1477,6 +1477,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
         let mut mission_nudges = 0usize;
+        let mut mission_open_seen = String::new();
         let mut mission_audits = 0usize;
         let mut mission_note: Option<String> = None;
         let mission_done_at_start = self
@@ -1759,6 +1760,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                             tx,
                             &final_text,
                             &mut mission_nudges,
+                            &mut mission_open_seen,
                             &mut mission_audits,
                             mission_done_at_start,
                         )
@@ -1960,6 +1962,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         tx: &Option<UnboundedSender<AgentEvent>>,
         final_text: &str,
         nudges: &mut usize,
+        last_open: &mut String,
         audits: &mut usize,
         mission_done_at_start: bool,
     ) -> MissionGateAction {
@@ -1975,6 +1978,14 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         }
         let open = state.open_work_lines();
         if mission.status == "active" && !open.is_empty() {
+            // Progress since the last nudge (the open work changed) earns a
+            // fresh budget: long missions are not cut off after three
+            // stops, only stalls are.
+            let signature = open.join("\n");
+            if *last_open != signature {
+                *last_open = signature;
+                *nudges = 0;
+            }
             if *nudges < 3 {
                 *nudges += 1;
                 self.emit_tx(
@@ -2216,6 +2227,7 @@ fn subagent_system_prompt(
     prompt.push_str(&format!("- Working directory: {}\n", runtime.cwd.display()));
     prompt.push_str("- You have a fresh context. You cannot ask the user questions; make reasonable assumptions and state them in your report.\n");
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
+    prompt.push_str("- Match effort to the assignment: a lookup takes a few calls; a large audit or implementation takes as long as it needs. Work through big assignments completely and do not stop early or return a partial report because the work is large; context is compacted automatically.\n");
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
     prompt.push_str("- If a persisted session mission/task ledger appears later in this prompt, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
     if !runtime.loaded.memory.is_empty() {
