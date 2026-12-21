@@ -1405,6 +1405,7 @@ async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions)
     let result = agent.run_turn(prompt, &maybe_tx).await;
     drop(maybe_tx);
     let _ = renderer.await;
+    meccha::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     result
 }
 

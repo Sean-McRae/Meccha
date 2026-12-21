@@ -62,6 +62,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     let bypass_allowed = agent.runtime.initial_permission_mode == PermissionMode::BypassPermissions
         || agent.permissions.current_mode() == PermissionMode::BypassPermissions;
     crate::input::set_turn_mode(agent.permissions.clone(), bypass_allowed, |mode| mode_indicator(mode, true));
+    crate::input::set_exit_note(session_saved_line(agent, true, color));
     // The agent panel opens sessions from here while the turn runs. The
     // session log has the main history; without one, snapshot it.
     let log = agent.session.as_ref().map(|s| s.path.clone());
@@ -109,6 +110,8 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     if interrupted {
         write_out(&crate::render::interrupted_line(color));
     }
+    // The turn may have created `.meccha/` (notes, skills, agent memory).
+    crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     interrupted
 }
 
@@ -233,7 +236,12 @@ const SOURCE_EXTS: &[&str] = &[
     "cs", "rb", "php", "swift", "scala", "ex", "exs", "lua", "zig", "sh", "vue", "svelte",
 ];
 
-/// The file a placeholder names: the most recently edited source file.
+/// Smallest source file worth naming in a placeholder: an empty
+/// `__init__.py` or a two-line stub makes a poor example.
+const EXAMPLE_MIN_BYTES: u64 = 200;
+
+/// The file a placeholder names: the most recently edited source file with
+/// some substance to it.
 fn example_file(cwd: &Path, files: &[String]) -> Option<String> {
     files
         .iter()
@@ -243,8 +251,11 @@ fn example_file(cwd: &Path, files: &[String]) -> Option<String> {
                 .unwrap_or(false)
         })
         .filter_map(|f| {
-            let modified = std::fs::metadata(cwd.join(f)).and_then(|m| m.modified()).ok()?;
-            Some((modified, f))
+            let meta = std::fs::metadata(cwd.join(f)).ok()?;
+            if meta.len() < EXAMPLE_MIN_BYTES {
+                return None;
+            }
+            Some((meta.modified().ok()?, f))
         })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
         .map(|(_, f)| f.clone())
@@ -311,13 +322,18 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     if color && theme_bg.is_some() {
         theme::clear_screen(color);
     }
+    crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     let mut fox = print_banner(&agent, color);
     print_config_warnings(&agent, color, &mut fox);
     // Counts model turns only, so the placeholder changes after real work
     // and not after `/help` or `!ls`.
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
+    let mut failure: Option<anyhow::Error> = None;
     loop {
+        // A signal (terminal closed, `kill`) exits from another thread; it
+        // prints the same resume hint as a normal exit.
+        crate::input::set_exit_note(session_saved_line(&agent, false, color));
         if let Some(strip) = workflow_strip(&agent, color) {
             fox.before_output();
             write_out(&strip);
@@ -411,6 +427,10 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                         Ok(false) => {}
                         Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
                     }
+                    // A rewound prompt comes back for editing.
+                    if let Some(draft) = take_composer_draft() {
+                        pending = Some((draft.clone(), draft.len()));
+                    }
                     continue;
                 }
                 // Drop requests left over from an earlier turn.
@@ -456,6 +476,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                         }
                         Ok(false) => {}
                         Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
+                    }
+                    if let Some(draft) = take_composer_draft() {
+                        pending = Some((draft.clone(), draft.len()));
                     }
                 }
                 if quit {
@@ -509,7 +532,8 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 break;
             }
             Err(err) => {
-                return Err(anyhow!("input error: {err}"));
+                failure = Some(anyhow!("input error: {err}"));
+                break;
             }
         }
     }
@@ -534,17 +558,31 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         }
     }
     // Say how to come back: sessions persist, which a new user can't know.
-    if agent.session.is_some() && !agent.messages.is_empty() {
-        let id: String = agent.session_id.chars().take(8).collect();
-        let tokens = agent.state.total_usage().total();
-        let mut line = format!("Session saved · meccha -r {id}");
-        if tokens > 0 {
-            line.push_str(&format!(" · {} tokens", theme::format_tokens(tokens as usize)));
-        }
-        write_out(&format!("\n  {}\n", theme::paint_hex(theme::MUTED, &line, color)));
+    crate::input::set_exit_note(None);
+    if let Some(line) = session_saved_line(&agent, false, color) {
+        write_out(&format!("\n{line}\n"));
     }
     theme::reset_canvas();
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// `  Session saved · meccha -r <id> · 12k tokens`, printed on every way
+/// out of the REPL once the session has messages.
+/// `turn_starting`: a prompt is about to be added, so count it as saved.
+fn session_saved_line(agent: &Agent, turn_starting: bool, color: bool) -> Option<String> {
+    if agent.session.is_none() || (agent.messages.is_empty() && !turn_starting) {
+        return None;
+    }
+    let id: String = agent.session_id.chars().take(8).collect();
+    let tokens = agent.state.total_usage().total();
+    let mut line = format!("Session saved · meccha -r {id}");
+    if tokens > 0 {
+        line.push_str(&format!(" · {} tokens", theme::format_tokens(tokens as usize)));
+    }
+    Some(format!("  {}", theme::paint_hex(theme::MUTED, &line, color)))
 }
 
 /// `# lesson`: save a durable lesson and confirm under the echo.

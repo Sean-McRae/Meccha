@@ -92,6 +92,14 @@ pub fn restore_terminal() {
     }
 }
 
+/// The line to print when Meccha exits on a signal (the resume hint).
+static EXIT_NOTE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Set (or clear) what a signal exit prints after restoring the terminal.
+pub fn set_exit_note(note: Option<String>) {
+    *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note;
+}
+
 extern "C" fn on_exit_signal(signal: libc::c_int) {
     // Async-signal-safe: hand the signal to the watcher thread.
     let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
@@ -125,6 +133,11 @@ pub fn install_exit_handlers() {
             let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
             if n == 1 {
                 restore_terminal();
+                if let Some(note) = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{note}");
+                    let _ = out.flush();
+                }
                 std::process::exit(128 + byte as i32);
             }
             if n == 0 || (n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
