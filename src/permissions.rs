@@ -214,6 +214,65 @@ pub fn is_read_only_bash(command: &str) -> bool {
     crate::shell::is_read_only(command)
 }
 
+/// `rm -r` or `chmod/chown -R` aimed at the filesystem root or the home
+/// directory itself (not at something inside them).
+fn destroys_root_or_home(words: &[String]) -> Option<&'static str> {
+    let mut words: &[String] = words;
+    while let Some(first) = words.first() {
+        let base = first.rsplit('/').next().unwrap_or(first);
+        if matches!(base, "sudo" | "doas" | "command" | "nice" | "nohup" | "env" | "time") {
+            words = &words[1..];
+            while words.first().is_some_and(|w| w.starts_with('-') || w.contains('=')) {
+                words = &words[1..];
+            }
+        } else {
+            break;
+        }
+    }
+    let program = words.first()?.rsplit('/').next()?.to_string();
+    let (recursive_flags, verb): (&[&str], _) = match program.as_str() {
+        "rm" => (&["-r", "-R", "--recursive"], "recursive removal"),
+        "chmod" | "chown" | "chgrp" => (&["-R", "--recursive"], "recursive permission change"),
+        _ => return None,
+    };
+    let mut recursive = false;
+    let mut no_preserve_root = false;
+    let mut targets = Vec::new();
+    let mut options_done = false;
+    for word in &words[1..] {
+        if !options_done && word == "--" {
+            options_done = true;
+        } else if !options_done && word.starts_with("--") {
+            recursive |= recursive_flags.contains(&word.as_str());
+            no_preserve_root |= word == "--no-preserve-root";
+        } else if !options_done && word.starts_with('-') && word.len() > 1 {
+            recursive |= recursive_flags.iter().any(|f| f.len() == 2 && word[1..].contains(&f[1..]));
+        } else {
+            targets.push(word.as_str());
+        }
+    }
+    if !recursive {
+        return None;
+    }
+    if no_preserve_root {
+        return Some("recursive removal of the filesystem root");
+    }
+    let home = crate::config::home_dir().to_string_lossy().trim_end_matches('/').to_string();
+    for target in targets {
+        let t = target.trim_end_matches("/*").trim_end_matches("/.");
+        let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
+        let root = t.is_empty() || t == "/" || target == "/*";
+        let is_home = matches!(t, "~" | "$HOME" | "${HOME}") || (!home.is_empty() && t == home);
+        if root {
+            return Some(if verb == "recursive removal" { "recursive removal of the filesystem root" } else { "changing permissions on the filesystem root" });
+        }
+        if is_home {
+            return Some(if verb == "recursive removal" { "recursive removal of the home directory" } else { "changing permissions on the home directory" });
+        }
+    }
+    None
+}
+
 pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
     if tool != "Bash" {
         return None;
@@ -236,8 +295,25 @@ pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
         ("poweroff", "system power off"),
         ("chmod -r 777 /", "changing permissions on the filesystem root"),
     ];
+    // Removing or re-permissioning the root or home directory: judged from
+    // each command's real arguments (any flag order, sudo, `--`), so
+    // `rm -rf /tmp/build` is never mistaken for `rm -rf /`.
+    if let Some(segments) = crate::shell::parse(command) {
+        if let Some(reason) = segments.iter().find_map(|seg| destroys_root_or_home(&seg.words)) {
+            return Some(reason);
+        }
+    }
     for (needle, reason) in patterns {
-        if compact == needle || compact.starts_with(&format!("{needle} ")) || (needle.ends_with('/') && compact.contains(needle)) {
+        let path_pattern = needle.contains(" /") || needle.contains(" ~") || needle.contains("$home");
+        let hit = compact == needle
+            || compact.starts_with(&format!("{needle} "))
+            // Unparseable commands: a path pattern counts only when the path
+            // ends there (`rm -rf /` but not `rm -rf /tmp/x`).
+            || (path_pattern
+                && compact.match_indices(needle).any(|(at, _)| {
+                    compact[at + needle.len()..].chars().next().map_or(true, |c| c.is_whitespace() || ";&|)*".contains(c))
+                }));
+        if hit {
             return Some(reason);
         }
     }
@@ -1075,6 +1151,12 @@ mod tests {
             &[],
         );
         assert!(matches!(e.check("Bash", &json!({"command": "rm -rf /"})), Decision::Deny(_)));
+        for bad in ["rm -rf /", "sudo rm -fr /*", "rm -r -f ~", "rm --recursive --force $HOME/", "ls && rm -Rf / ", "chmod -R 777 /", "rm -rf --no-preserve-root /x"] {
+            assert!(catastrophic_reason("Bash", &json!({"command": bad})).is_some(), "{bad}");
+        }
+        for fine in ["rm -rf /tmp/headed-test", "rm -rf ./build /tmp/x", "rm -rf ~/project/target", "rm /", "chmod 644 /etc/x", "echo 'rm -rf /' > notes.txt"] {
+            assert_eq!(catastrophic_reason("Bash", &json!({"command": fine})), None, "{fine}");
+        }
         assert!(matches!(e.check("Bash", &json!({"command": "curl http://x"})), Decision::Deny(_)));
         assert_eq!(e.check("Write", &json!({"file_path": "a.txt"})), Decision::Allow);
     }

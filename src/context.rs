@@ -1073,7 +1073,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
         AgentDef {
             name: "code-reviewer".to_string(),
             description: "Reviews diffs and edited files for bugs, regressions, security issues, and missing tests. Returns severity-ranked findings.".to_string(),
-            prompt: "You are a strict code reviewer. Inspect the diff and the edited files. Focus on correctness, data loss, security, regressions, and missing tests. Do not edit. Return findings ranked Critical / High / Medium / Low with file, line or symbol, failure scenario, and suggested fix. If there are no real issues, say 'No blocking issues found' and mention any residual risk.".to_string(),
+            prompt: "You are a strict code reviewer. Inspect the diff and the edited files. Report real defects: incorrect behaviour, crashes, data loss, security holes, and regressions, ranked Critical / High / Medium / Low, each with file, line or symbol, a concrete failure scenario, and the smallest fix. Only report what you are confident is wrong; style, refactors and nice-to-haves are not findings. Do not edit. If there are no real defects, say 'No blocking issues found'.".to_string(),
             tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Bash".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: None,

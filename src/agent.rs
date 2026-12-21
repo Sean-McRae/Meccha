@@ -1581,7 +1581,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             listing.push_str(&format!("- {rel}\n"));
         }
         let prompt = format!(
-            "Files edited in this turn:\n{listing}\nReview these changes for real defects: correctness, data loss, security, regressions, and missing tests. Read the edited files (and related files if needed). Use Bash `git diff` if this is a git repository. Return severity-ranked findings with file and line or symbol, failure scenario, and suggested fix. If there are no real issues, say 'No blocking issues found' and note residual risk."
+            "Files edited in this turn:\n{listing}\nReview these changes for real defects only: things that make the change wrong for what it was meant to do (incorrect behaviour, crashes, data loss, security holes, regressions). Read the edited files (and related files if needed); use Bash `git diff` if this is a git repository. Report each defect you are confident about, with file and line or symbol, a concrete failure scenario, and the smallest fix. Do not report style, naming, refactors, extra features, docs, or test ideas: those are not defects. If there are no real defects, reply exactly 'No blocking issues found'."
         );
         // The subagent's own Task block shows the review; no extra notice.
         let input = json!({
@@ -1920,11 +1920,14 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                     let edited = self.state.edited_this_turn_snapshot();
                     if edited.len() >= 2 {
                         reviewed_this_turn = true;
-                        if let Some(report) = self.run_auto_review(tx, &edited).await {
+                        let report = self.run_auto_review(tx, &edited).await;
+                        // A clean review needs no reply: the turn is done.
+                        let report = report.filter(|r| !r.contains("No blocking issues found"));
+                        if let Some(report) = report {
                             // Tagged as injected context: transcripts show it
                             // as a system note, never as something the user typed.
                             let feedback = Message::user_text(format!(
-                                "<auto_verify>\nAuto-review findings: an isolated code-reviewer subagent checked the {} files changed this turn. Fix the real issues; ignore suggestions that are wrong.\n\n{}\n</auto_verify>",
+                                "<auto_verify>\nAuto-review findings: an isolated code-reviewer subagent checked the {} files changed this turn. Fix only defects that are real, with the smallest change; skip any that are mistaken. Do not widen the scope or rewrite: when the fixes are done, finish.\n\n{}\n</auto_verify>",
                                 edited.len(),
                                 report.trim()
                             ));
