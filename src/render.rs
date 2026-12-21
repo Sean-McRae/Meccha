@@ -475,7 +475,35 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
             AgentEvent::PromptActive(_) => {}
-            AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } => {}
+            // Headless: swarm scheduling is visible with --verbose and in
+            // stream-json (the interactive agent panel renders it live).
+            AgentEvent::SubagentState { id, state } => match opts.format {
+                OutputFormat::Text if verbose_text => {
+                    let label = match &state {
+                        crate::agent::SubagentState::Queued { position } => format!("queued #{position}"),
+                        crate::agent::SubagentState::Running => "running".to_string(),
+                        crate::agent::SubagentState::Waiting => "waiting on its agents (slot lent)".to_string(),
+                    };
+                    let short: String = id.rsplit("-sub-").next().unwrap_or(&id).to_string();
+                    stderr_write(&format!("  {}  {}\n", muted(theme::glyph::RESULT), muted(&format!("agent {short} {label}"))));
+                }
+                OutputFormat::StreamJson => {
+                    let mut record = serde_json::json!({
+                        "type": "system",
+                        "subtype": "subagent_state",
+                        "agent_id": id,
+                        "session_id": session_id,
+                    });
+                    if let (Some(map), Ok(serde_json::Value::Object(extra))) =
+                        (record.as_object_mut(), serde_json::to_value(&state))
+                    {
+                        map.extend(extra);
+                    }
+                    emit_stream_json(&record);
+                }
+                _ => {}
+            },
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } => {}
             AgentEvent::Notice(message) => match opts.format {
                 OutputFormat::Text => {
                     if opts.verbose {
@@ -901,6 +929,9 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
+        "Agent" if output.starts_with("Started background agent") => {
+            vec![ctx.muted("Running in the background · its report arrives when it finishes")]
+        }
         "Agent" => vec![theme::paint_hex(theme::TEXT, "Done", ctx.color)],
         _ => generic_rows(ctx, out),
     };

@@ -150,6 +150,8 @@ pub struct AppState {
     pub subagents: Mutex<Vec<SubagentRecord>>,
     pub usage: Mutex<Usage>,
     pub loaded_tools: Mutex<HashSet<String>>,
+    /// Subagents started with `run_in_background` and their unread reports.
+    pub background_agents: crate::swarm::BackgroundAgents,
 }
 
 impl Default for AppState {
@@ -168,6 +170,7 @@ impl Default for AppState {
             subagents: Mutex::new(Vec::new()),
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
+            background_agents: crate::swarm::BackgroundAgents::default(),
         }
     }
 }
@@ -485,7 +488,8 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         "WebSearch" => web::web_search(ctx, &value).await,
         "Agent" => {
             // Box the recursive subagent call so the future has a finite size.
-            let fut = Box::pin(agent::run_subagent(ctx, &value));
+            // Boxed as `dyn Future + Send` (see `run_subagent_boxed`).
+            let fut = agent::run_subagent_boxed(ctx, &value);
             match fut.await {
                 Ok(output) => ToolOutcome::ok(output),
                 Err(err) => ToolOutcome::err(format!("Subagent failed: {err:#}")),
@@ -497,6 +501,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         "TaskList" => handle_task_list(ctx),
         "TaskUpdate" => handle_task_update(ctx, &value),
         "TaskStop" => handle_task_stop(ctx, &value),
+        "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
         "GoalUpdate" => handle_goal_update(ctx, &value),
         "BashOutput" => handle_bash_output(ctx, &value),
         "Skill" => handle_skill(ctx, &value),
@@ -802,6 +807,10 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if id.is_empty() {
         return ToolOutcome::err("TaskStop requires 'task_id'.");
     }
+    if let Some(description) = ctx.state.background_agents.stop(id) {
+        agent::announce_stopped_subagent(ctx, id, &description);
+        return ToolOutcome::ok(format!("Stopped background agent {id} ({description})."));
+    }
     let background = ctx.state.background.lock().unwrap().get(id).cloned();
     if let Some(task) = background {
         if let Some(child) = task.child.lock().unwrap().as_mut() {
@@ -1077,7 +1086,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Agent",
-            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel, and read-only tool batches run concurrently. Types: general-purpose, Explore, Plan, security-auditor, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. Use output_schema to request a validated JSON result, skills to preload named skills, and resume with a returned agent id to continue the same subagent later with its prior context. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
+            "Launch a context-isolated subagent. It gets a fresh context, uses only its own tools, and returns a distilled final report. Independent Agent calls in one assistant message run in parallel, and read-only tool batches run concurrently. Spawn as many subagents as are useful: only a fixed number of agents work at once (stated below) and the rest queue automatically, first come first served. While you wait for your own subagents your working slot is lent to them, so delegating never blocks progress: to get work done first, spawn the agent and wait for it. With run_in_background=true the call returns an agent id immediately and you keep working; the report arrives later as an <agent-report> message (AgentWait blocks for it, TaskStop cancels it). Your turn does not end while your background agents still run. Types: general-purpose, Explore, Plan, security-auditor, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or any custom agent name. Use output_schema to request a validated JSON result, skills to preload named skills, and resume with a returned agent id to continue the same subagent later with its prior context. The prompt must be self-contained: include goal, constraints, relevant paths, and what to return.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1088,9 +1097,21 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                     "output_schema": {"type": "object", "description": "Optional JSON Schema. The subagent's final answer must be valid JSON matching it, retried up to 2 times on mismatch."},
                     "skills": {"type": "array", "items": {"type": "string"}, "description": "Optional skill names to preload into this subagent's context for this run."},
                     "max_turns": {"type": "integer", "minimum": 1, "description": "Optional cap on this subagent's model calls. Omit it (the default): subagents work until their task is done, however long that takes."},
-                    "resume": {"type": "string", "description": "Agent id from a prior Agent result to continue with its saved conversation context."}
+                    "resume": {"type": "string", "description": "Agent id from a prior Agent result to continue with its saved conversation context."},
+                    "run_in_background": {"type": "boolean", "description": "Start the subagent and return its agent id at once instead of waiting for its report. The report is delivered later as an <agent-report> message."}
                 },
                 "required": ["description", "subagent_type"]
+            }),
+        ),
+        ToolDef::new(
+            "AgentWait",
+            "Wait for background subagents (started with Agent run_in_background=true) to finish and return their reports. With no ids it waits for all of your running background agents. While you wait, your working slot is lent to them. Reports returned here are not delivered again.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ids": {"type": "array", "items": {"type": "string"}, "description": "Agent ids to wait for (default: all of your background agents)."},
+                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional: return after this many seconds even if some are still running."}
+                }
             }),
         ),
         ToolDef::new(
@@ -1187,7 +1208,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "TaskStop",
-            "Stop a running background process or mark a managed task stopped. Accepts task_id (use the id returned by a background Bash command).",
+            "Stop a running background process or background subagent, or mark a managed task stopped. Accepts task_id (the id returned by a background Bash command or a background Agent call).",
             json!({
                 "type": "object",
                 "properties": {"task_id": {"type": "string"}},
@@ -1374,14 +1395,17 @@ mod tests {
     }
 
     #[test]
-    fn agent_tool_schema_exposes_capabilities_without_background_or_worktree() {
+    fn agent_tool_schema_exposes_capabilities_without_worktree() {
         let defs = builtin_tool_defs();
         let agent = defs.iter().find(|d| d.name == "Agent").expect("Agent tool");
         let props = agent.input_schema["properties"].as_object().expect("properties");
-        for key in ["resume", "output_schema", "skills", "max_turns", "subagent_type", "prompt"] {
+        // Background agents are supported (reports arrive as <agent-report>
+        // messages, AgentWait blocks for them); worktree isolation is not.
+        for key in ["resume", "output_schema", "skills", "max_turns", "subagent_type", "prompt", "run_in_background"] {
             assert!(props.contains_key(key), "missing Agent property {key}");
         }
-        for absent in ["background", "run_in_background", "worktree", "isolation"] {
+        assert!(defs.iter().any(|d| d.name == "AgentWait"));
+        for absent in ["background", "worktree", "isolation"] {
             assert!(!props.contains_key(absent), "unexpected Agent property {absent}");
         }
     }

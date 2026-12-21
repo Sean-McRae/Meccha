@@ -210,10 +210,13 @@ Auth styles:
   "auto_verify": true,
   "permission_mode": null,
   "max_turns": null,
+  "max_parallel_agents": "auto",
   "theme": null,
   "background": null
 }
 ```
+
+`max_parallel_agents` is how many agents (the main agent included) may talk to the model at once: `"auto"` (the default) or a number. See [Swarm scheduling](#swarm-scheduling).
 
 `theme` stores a preset name (`midnight`, `graphite`, `forest`, `plum`, `ocean`) or `custom`; `background` stores a custom `rrggbb` canvas color. Change both interactively with `/theme`.
 
@@ -272,6 +275,7 @@ Exit codes: `0` success; `1` runtime error, provider failure, failed `doctor`, o
 | `--plugin-dir <DIR>` | Load `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from a plugin directory; repeatable |
 | `--agents <JSON\|PATH>` | Additional agent definitions |
 | `--mcp-config <PATH\|JSON>` | Additional MCP server config; repeatable |
+| `--max-parallel-agents <N\|auto>` | How many agents work at once (default `auto`: measured per model); see [Swarm scheduling](#swarm-scheduling) |
 | `--max-turns <N>` | Maximum model turns per prompt (default 120, clamped 1-500) |
 | `--agent <NAME>` | Use a named agent definition for the main session |
 | `--auto-verify` / `--no-auto-verify` | Enable/disable automatic multi-file review (default on) |
@@ -387,6 +391,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/skills` | List skills |
 | `/agents` | List agents |
 | `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
+| `/swarm [N\|auto\|bench]` | Slots in use, queue length, and the measured throughput table; `/swarm bench` re-measures, `/swarm N` or `/swarm auto` sets (and saves) the limit |
 | `/mcp` | MCP server status |
 | `/hooks` | Configured hook events |
 | `/todos` | Current todo list |
@@ -441,7 +446,7 @@ Memory stays local and inspectable: project and user memory files, durable lesso
 
 ## Built-in tools
 
-Meccha exposes 26 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
+Meccha exposes 27 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
 
 | Tool | Behavior |
 | --- | --- |
@@ -456,10 +461,11 @@ Meccha exposes 26 built-in tools. MCP tools are exposed alongside them as `mcp__
 | `BashOutput` | Read status and output tail of a background Bash task |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text |
 | `WebSearch` | Search the web via DuckDuckGo HTML/lite, with Bing RSS and arXiv fallbacks for resilient results |
-| `Agent` | Run an isolated subagent and receive only its final report |
+| `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
+| `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
 | `Skill` | Load a skill's full instructions by name |
 | `TodoWrite` | Replace the session todo list |
-| `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process stop; managed tasks persist across resume |
+| `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process and background subagent stop; managed tasks persist across resume |
 | `GoalUpdate` | Persistent long-horizon mission ledger: goal, criteria with evidence, facts, artifacts, blockers, next steps |
 | `AskUserQuestion` | Ask one to four multiple-choice questions in interactive mode; unavailable headless |
 | `EnterPlanMode`, `ExitPlanMode` | Enter plan mode or request approval to leave it |
@@ -650,6 +656,14 @@ Agent capabilities are unlocked through the `Agent` tool itself, not new human c
 - **Per-agent memory:** each agent type has `.meccha/agent-memory/<agent-name>.md`. Existing notes are loaded into its prompt; writable agents may update the file with durable findings (`memory: false` opts out in an agent definition).
 - **Shared long-horizon ledger:** subagents receive the parent session's persisted mission/task ledger as context and share the same ledger state, so delegated work sees open criteria, todos, and tasks.
 - **No step limits by default:** agents and subagents run until the task is done, for as long as it takes. A custom agent's `max-turns`, an `Agent` call's `max_turns`, or `--max-turns` can opt into a cap (a subagent's cap never exceeds the session's).
+
+- **Background agents:** `run_in_background: true` returns the agent id immediately and the parent keeps working. The report arrives in the parent's conversation at its next step as an `<agent-report id=… description=… status=…>` message; `AgentWait` blocks for reports and `TaskStop` cancels one. A turn never ends while its background agents still run: if the model answers with agents outstanding, Meccha waits for the next report, delivers it, and continues. Esc stops all of them.
+
+### Swarm scheduling
+
+The model may spawn as many subagents as are useful; only N agents work at once and the rest wait in a first-come, first-served queue, taking a slot as one frees up (1000 queued agents cost almost nothing). Every agent holds one slot while it works, the main agent included. An agent that waits on its own subagents (a synchronous `Agent` call, `AgentWait`, or the end of a turn with background agents running) lends its slot to them and takes it back, ahead of fresh agents, when they report. Nested trees therefore never deadlock, even with N = 1.
+
+N comes from `max_parallel_agents` (config), `--max-parallel-agents`, or `/swarm N`. With `auto` (default), the first time a local model needs more than one agent at once Meccha measures it: k = 1, 2, 3… concurrent short streams, keeping each step only while aggregate output tokens/s improves by at least 10% (bounded at 16), and shows one line such as `Parallel agents: 3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)`. Time is counted from the first streamed token, so queueing on a busy shared server does not skew it. Results are cached per endpoint and model in `<config dir>/swarm.json`; `/swarm bench` re-measures. Hosted APIs (any non-local endpoint) are never probed and use 8. In `stream-json` output each scheduling change is a `{"type":"system","subtype":"subagent_state","agent_id":…,"state":"queued"|"running"|"waiting"}` record; `--verbose` prints them to stderr.
 
 Built-in agents:
 

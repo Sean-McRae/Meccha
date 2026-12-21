@@ -278,6 +278,9 @@ pub struct AppConfigFile {
     pub theme: Option<String>,
     #[serde(default)]
     pub background: Option<String>,
+    /// How many agents may work at once: "auto" (measure the model) or a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_agents: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]
