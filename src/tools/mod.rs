@@ -58,6 +58,9 @@ pub struct BackgroundTask {
     pub child: Arc<Mutex<Option<Child>>>,
     pub status: Arc<Mutex<String>>,
     pub started_at: String,
+    /// Bytes of the log already returned by BashOutput (each poll returns
+    /// only what is new).
+    pub read_offset: Arc<AtomicU64>,
 }
 
 impl Clone for BackgroundTask {
@@ -69,6 +72,7 @@ impl Clone for BackgroundTask {
             child: self.child.clone(),
             status: self.status.clone(),
             started_at: self.started_at.clone(),
+            read_offset: self.read_offset.clone(),
         }
     }
 }
@@ -498,7 +502,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         "TaskUpdate" => handle_task_update(ctx, &value),
         "TaskStop" => handle_task_stop(ctx, &value),
         "GoalUpdate" => handle_goal_update(ctx, &value),
-        "BashOutput" => handle_bash_output(ctx, &value),
+        "BashOutput" => handle_bash_output(ctx, &value).await,
         "Skill" => handle_skill(ctx, &value),
         "AskUserQuestion" => handle_ask_user(ctx, &value),
         "EnterPlanMode" => {
@@ -826,7 +830,36 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ToolOutcome::err(format!("No running task or background process with id '{id}'."))
 }
 
-fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+/// Most of a background log returned by one BashOutput call.
+const BASH_OUTPUT_MAX_BYTES: u64 = 30_000;
+
+/// Read `[from, to)` of a file, at most the last `cap` bytes of it, without
+/// loading the rest (logs of week-long jobs can be gigabytes).
+fn read_log_range(path: &std::path::Path, from: u64, to: u64, cap: u64) -> (String, u64) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let start = from.max(to.saturating_sub(cap));
+    let skipped = start - from;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (String::new(), 0);
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (String::new(), 0);
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(to - start).read_to_end(&mut buf);
+    (String::from_utf8_lossy(&buf).into_owned(), skipped)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{b} B"),
+    }
+}
+
+async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let id = input
         .get("task_id")
         .or_else(|| input.get("taskId"))
@@ -841,23 +874,44 @@ fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(task) = task else {
         return ToolOutcome::err(format!("No background task with id '{id}'."));
     };
+    let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(600);
+    let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let offset = task.read_offset.load(Ordering::SeqCst);
+    // Wait (cheaply, without the model polling) for new output or the end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    while std::time::Instant::now() < deadline
+        && size(&task.output_path) <= offset
+        && task.status.lock().unwrap().as_str() == "running"
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
     let status = task.status.lock().unwrap().clone();
-    let content = std::fs::read_to_string(&task.output_path).unwrap_or_default();
-    let max_chars = 60_000usize;
-    let body = if content.chars().count() > max_chars {
-        let skip = content.chars().count() - max_chars;
-        let tail: String = content.chars().skip(skip).collect();
-        format!("[... earlier output truncated; showing last {max_chars} characters ...]\n{tail}")
+    let total = size(&task.output_path);
+    let (new_text, skipped) = read_log_range(&task.output_path, offset.min(total), total, BASH_OUTPUT_MAX_BYTES);
+    task.read_offset.store(total, Ordering::SeqCst);
+    let elapsed = chrono::DateTime::parse_from_rfc3339(&task.started_at)
+        .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
+        .unwrap_or(0);
+    let elapsed = if elapsed >= 3600 {
+        format!("{}h {:02}m", elapsed / 3600, elapsed % 3600 / 60)
     } else {
-        content
+        format!("{}m {:02}s", elapsed / 60, elapsed % 60)
     };
-    let body = if body.trim().is_empty() {
-        "(no output yet)".to_string()
+    let body = if new_text.trim().is_empty() {
+        "(no new output since the last check)".to_string()
+    } else if skipped > 0 {
+        format!("[… {} of earlier new output skipped; the full log is in the output file …]\n{new_text}", human_bytes(skipped))
     } else {
-        body
+        new_text
+    };
+    let hint = if status == "running" {
+        "\n\nStill running. Check again with a wait value to block until new output or exit, instead of polling rapidly."
+    } else {
+        ""
     };
     ToolOutcome::ok(format!(
-        "Task {id} [{status}]\nCommand: {}\nOutput file: {}\n\n{body}",
+        "Task {id} [{status} · {elapsed} elapsed · {} output]\nCommand: {}\nOutput file: {}\n\nNew output:\n{body}{hint}",
+        human_bytes(total),
         task.command,
         task.output_path.display()
     ))
@@ -1006,12 +1060,12 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Bash",
-            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. Default timeout 120000 ms, max 600000 ms. Set run_in_background=true for long-running servers; stop with TaskStop.",
+            "Execute a shell command with bash in the working directory. Returns stdout, stderr, and exit code. Use for builds, tests, git, and other terminal work. Default timeout 120000 ms, max 3600000 ms (1 hour). For anything that may run longer than a few minutes (big builds, full test suites, data jobs) or never ends (servers), set run_in_background=true, then check it with BashOutput (use its wait parameter) and stop it with TaskStop.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
-                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 600000, "description": "Timeout in milliseconds."},
+                    "timeout": {"type": "integer", "minimum": 1000, "maximum": 3600000, "description": "Timeout in milliseconds (default 120000)."},
                     "description": {"type": "string", "description": "Short human-readable description of what the command does."},
                     "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id."}
                 },
@@ -1196,10 +1250,13 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "BashOutput",
-            "Read the status and output so far of a background Bash command started with run_in_background=true. Returns the captured stdout/stderr tail and whether the process is still running.",
+            "Check a background Bash command started with run_in_background=true: its status (running / exited N), elapsed time, and the output produced since the last check (the last 30 KB of it at most; the full log is in the output file). Set wait to block up to that many seconds until new output appears or the command exits; use it instead of polling rapidly while long builds, test suites, or jobs run.",
             json!({
                 "type": "object",
-                "properties": {"task_id": {"type": "string", "description": "Task id returned by a background Bash call."}},
+                "properties": {
+                    "task_id": {"type": "string", "description": "Task id returned by a background Bash call."},
+                    "wait": {"type": "integer", "minimum": 0, "maximum": 600, "description": "Seconds to wait for new output or exit before returning (default 0)."}
+                },
                 "required": ["task_id"]
             }),
         ),
