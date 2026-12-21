@@ -160,6 +160,22 @@ queued` join the hints when they apply; hints drop lowest priority first
 only the elapsed time fits. Token counts include subagents. Queued steering
 messages wait under the status line as dim `↳ queued: text` rows.
 
+While a model request waits to be retried after a transient failure, the
+verb is replaced by the reason and a countdown, and the hints stay:
+
+```
+✻ Connection lost · retrying in 30s (attempt 7) (4m 12s · esc to interrupt)
+```
+
+Reasons are short and calm: `Connection lost`, `Request timed out`, `Server
+unreachable (DNS)`, `Rate limited`, `Server overloaded`, `Server error 502`.
+At zero it reads `retrying now`; the next token, tool call, or result clears
+it. If text had already streamed when the connection dropped, one warning row
+goes to scrollback under the partial text, so it is not mistaken for the
+answer: `⚠ Connection lost mid-reply · the partial reply above was discarded
+and will be regenerated`. Headless text mode prints each retry as a dim
+`· Connection lost · retrying in 4s (attempt 3)` line on stderr.
+
 The composer never disappears: while a turn runs it stays at the bottom of
 the live region, framed by the same rules as the idle composer, with a drawn
 (inverse) cursor and a footer that shows the permission mode on the right:

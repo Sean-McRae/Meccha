@@ -427,15 +427,26 @@ Long or open-ended work often fails for two reasons: task state gets buried in a
 - **Persistent mission ledger.** `/goal <goal>` or the native `GoalUpdate` tool creates a mission record in the session `.files/state.json` with the goal, acceptance criteria and their evidence, verified facts, artifacts, blockers, and next steps. It is injected into the system prompt every turn and survives context compaction, `--resume`, `/resume`, `/fork-session`, and restarts.
 - **Task persistence.** `TodoWrite`, `TaskCreate`, `TaskUpdate`, and `TaskStop` are saved to the same ledger, so session todos and managed tasks come back after resume instead of disappearing.
 - **Evidence-only completion.** A criterion cannot be marked done without evidence. A mission cannot be marked done while criteria remain open, or blocked without a recorded blocker.
-- **Bounded autonomy.** While an active mission has open criteria, next steps, todos, or tasks, Meccha nudges itself to continue (up to 3 times per turn) instead of stopping at a plan or partial result. A genuinely blocked mission stops and asks for the missing user input or authorization.
+- **Bounded autonomy.** While an active mission has open criteria, next steps, todos, or tasks, Meccha nudges itself to continue instead of stopping at a plan or partial result: up to 3 times in a row without progress, with a fresh budget whenever the open work changed. A genuinely blocked mission stops and asks for the missing user input or authorization.
 - **Independent audit.** When the work looks complete, an isolated read-only `test-runner` audit inspects the real workspace against the mission and criteria. If it reports gaps, those findings go back to the agent for another pass (up to 2 audit rounds); if it confirms completion, the mission is marked done. Audit failure warns instead of pretending the work is verified.
-- **More room to work.** The default turn budget is 120 model turns per prompt (up to 500 with `--max-turns`), while automatic compaction preserves the ledger and its open work.
+- **No step limits.** Agents and subagents work until the task is done; `--max-turns` is opt-in. See [Long-running autonomous work](#long-running-autonomous-work) for what keeps a run alive for days.
 
 Memory stays local and inspectable: project and user memory files, durable lessons (`.meccha/lessons.jsonl`), reusable skills, and the append-only facts/evidence inside the mission ledger. No embedding service, vector database, account, or external memory daemon is required. The design borrows proven long-horizon patterns: explicit task state outside execution, fresh-context verification, evidence-gated status updates, and recording facts/decisions next to their source instead of trusting a summary.
 
 ![Persistent mission ledger at 80 columns](docs/screenshots/long-horizon-goal.png)
 
 <p align="center"><sub><code>/goal</code> shows the persisted mission, criteria with evidence, facts, artifacts, and open work; resumed sessions restore it from the session ledger.</sub></p>
+
+### Long-running autonomous work
+
+Meccha matches effort to the task: simple questions get a direct answer, and complex work (a large codebase audit, a migration, deep research) is planned, persisted, fanned out to subagents, and carried on until it is done, for hours or days if needed. What keeps such a run alive:
+
+- **Outages are waited out.** Connection refused/reset, timeouts, DNS failures, HTTP 408/409/425/429/5xx/529 and streams cut off mid-reply are retried with exponential backoff (jittered, capped at 60 s, `Retry-After` honoured) until the server is back. A half-streamed reply is discarded and regenerated, marked as such in the transcript. The status line counts down (`Connection lost · retrying in 30s (attempt 7)`) and Esc still interrupts. Auth and request errors (401/403/404/400/422) fail at once with a hint. Cap the retries with `"max_retries": N` in the provider config or `MECCHA_MAX_RETRIES=N`. A local model may stream for as long as it needs; only ten minutes without a single byte counts as a dropped connection.
+- **Context never runs out.** Compaction keeps the most recent fifth of the window verbatim and carries the user's requests and the files edited forward exactly, so dozens of compactions do not decay into a summary of a summary; the mission ledger, todos, and tasks are re-injected every turn. If the summary call fails, older messages are dropped without a summary instead of stopping the run. Any tool output larger than about a tenth of the window is saved under the session's `tool-output/` with a head/tail preview and its path.
+- **Long commands run in the background.** Foreground `Bash` allows up to an hour and never holds more than a bounded head and tail of the output in memory. Longer builds and jobs use `run_in_background`; `BashOutput` returns only what is new since the last check and its `wait` parameter blocks until new output or exit, so polling for days stays cheap.
+- **Stalls are nudged, not fatal.** The same tool calls returning the same results get escalating nudges (after 3 and 5 repeats) and stop only after 8, with state saved. Empty replies are retried with a nudge up to 4 times. Polling whose result changes is progress, not a loop.
+- **Memory stays bounded.** Subagent traces kept for the live view are capped (full transcripts stay on disk), session logs are streamed rather than loaded whole, and the transcript viewer reads only the last 32 MB of a log.
+- **Crashes are survivable.** Messages are appended to the session log as they happen and the ledger is saved on every change. `meccha -c` (or `/resume`) after a crash closes calls that never finished and tells the model it is resuming, so it re-checks the real state before carrying on. Subagents log as they go, so the `Agent` tool's `resume` works even for a subagent that was killed mid-run.
 
 ## Built-in tools
 
@@ -450,8 +461,8 @@ Meccha exposes 26 built-in tools. MCP tools are exposed alongside them as `mcp__
 | `NotebookEdit` | Edit Jupyter notebook cells (replace/insert/delete) |
 | `Glob` | Find files by glob pattern, respecting ignore files |
 | `Grep` | Search file contents with regex, glob, path, and context options |
-| `Bash` | Run shell commands with timeout (default 120s, max 600s), output truncation with saved overflow, and `run_in_background` |
-| `BashOutput` | Read status and output tail of a background Bash task |
+| `Bash` | Run shell commands with timeout (default 120s, max 1h), output truncation with saved overflow, and `run_in_background` |
+| `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until new output or exit |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text |
 | `WebSearch` | Search the web via DuckDuckGo HTML/lite, with Bing RSS and arXiv fallbacks for resilient results |
 | `Agent` | Run an isolated subagent and receive only its final report |
@@ -783,14 +794,14 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Titles default to the first user prompt (80 chars); `--name` overrides.
 - `--resume`/`--continue` load message history and continue appending to the same session. `--fork-session` copies history to a new id with `parent_id` set in the transcript metadata and session listings.
 - `--no-persist` keeps history in memory only. `/clear` ends the old transcript and creates a new session.
-- `/compact` calls the model with a transcript summary prompt (bounded by context window), emits `PreCompact`/`PostCompact` hooks, replaces older history with a `<conversation_summary>` user message plus an assistant acknowledgement, saves a snapshot/summary, and persists the new state. It refuses to compact when there are 2 or fewer messages.
-- Auto-compaction runs before a model call when the estimated token count exceeds 80% of `context_window` and there are more than 4 messages; failures are surfaced as a notice rather than killing the turn when non-strict.
+- `/compact` calls the model with a transcript summary prompt (bounded by context window), emits `PreCompact`/`PostCompact` hooks, and replaces older history with a `<conversation_summary>` user message (the user's requests verbatim, the files edited, and the model's summary) followed by the most recent messages kept verbatim, then saves a snapshot/summary. It refuses to compact when there are 2 or fewer messages.
+- Auto-compaction runs before a model call when the estimated request (system prompt, history, and tool schemas) exceeds 80% of `context_window`. If the summary request fails, it falls back to dropping older messages without a model summary; long tool outputs are trimmed as a last resort. Subagents compact the same way.
 - Checkpoints: `Write`, `Edit`, `MultiEdit`, and `NotebookEdit` back up the previous file (or record a newly created file) under the session `.files/` directory. `/undo` restores the most recent checkpoint; `/rewind N` rolls back the newest `N` file checkpoints in reverse order; `/checkpoints` lists them. A file that did not exist before is removed.
 
 ## Reliability and provider behavior
 
 - Streaming SSE parsing handles UTF-8 boundaries, arbitrary chunk splits, SSE comments/multiple data lines, and CRLF. If a provider stream yields no usable events, Meccha falls back to a non-stream completion request.
-- Retries use exponential backoff for transient network errors, HTTP 408/409/425/429/5xx, with `Retry-After` support and bounded attempts. Request errors include status and response body excerpt.
+- Retries use exponential backoff with jitter (capped at 60 s) for transient network errors, streams cut off mid-reply, and HTTP 408/409/425/429/5xx, with `Retry-After` support, unlimited by default (`max_retries` / `MECCHA_MAX_RETRIES` cap them). Looping or malformed output is resampled twice. Request errors include status and response body excerpt. Headless runs report each retry on stderr (text) or as `{"type":"system","subtype":"api_retry",...}` (stream-json).
 - Tool calls are assembled from streaming deltas across Anthropic (`input_json_delta`) and OpenAI (`tool_calls` deltas with index-based argument accumulation).
 - Tool arguments that are invalid JSON or fail schema expectations become tool errors the model can recover from; they do not crash the CLI.
 - Streaming errors and max-turn exhaustion return structured error results with non-zero exit code in headless mode.
@@ -810,7 +821,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Plugin loading reads `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from explicit `--plugin-dir` roots. It does not install marketplaces, namespace plugin skills/commands automatically, or hot-reload plugins mid-session.
 - Fallback model switching happens once per turn after the primary model's retries fail. Model effort/reasoning-level settings and SDK-style programmatic custom tool callbacks are not exposed.
 - Subagents run synchronously from the caller's point of view: an `Agent` call waits for its result. Parallel `Agent` calls in one batch and resumable subagents are supported, but there is no background subagent that keeps running after the tool call returns, and no git-worktree isolation for subagents.
-- Subagent resume state is saved at the end of each subagent turn under the session directory. A crash before the end of the turn can lose that turn's subagent transcript.
+- Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Verification
 
