@@ -23,6 +23,9 @@ pub struct Choice {
     pub description: Option<String>,
     /// Makes the row accept typed text while focused.
     pub input: Option<ChoiceInput>,
+    /// Pre-styled sample shown after the label's first line when it fits
+    /// (e.g. a theme's colors).
+    pub sample: Option<String>,
 }
 
 /// Typed text shown on its own line under the row's label while focused.
@@ -45,6 +48,11 @@ impl Choice {
         if !description.trim().is_empty() {
             self.description = Some(description);
         }
+        self
+    }
+
+    pub fn sample(mut self, styled: impl Into<String>) -> Self {
+        self.sample = Some(styled.into());
         self
     }
 
@@ -560,12 +568,20 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
             theme::paint_hex(if focused { theme::BRAND_BRIGHT } else { theme::MUTED }, &format!("{number} "), color)
         )
     };
-    for (i, part) in theme::wrap_plain(&choice.label, text_w).iter().enumerate() {
-        let styled = if focused {
+    let label_rows = theme::wrap_plain(&choice.label, text_w);
+    let single = label_rows.len() == 1;
+    for (i, part) in label_rows.iter().enumerate() {
+        let mut styled = if focused {
             theme::paint_bold(label_color, part, color)
         } else {
             theme::paint_hex(label_color, part, color)
         };
+        if let Some(sample) = choice.sample.as_ref().filter(|_| i == 0 && single) {
+            if theme::str_width(part) + 2 + theme::visible_width(sample) <= text_w {
+                styled.push_str("  ");
+                styled.push_str(sample);
+            }
+        }
         if i == 0 {
             lines.push(head(&styled));
         } else {
@@ -711,9 +727,9 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         let end = (start + page).min(total);
         body = body[start..end].to_vec();
         let status = if total > page {
-            format!("{}–{} of {total} · ↑↓ scroll · ctrl+o collapse", start + 1, end)
+            format!("{}–{} of {total} · ↑↓ to scroll · ctrl+o to collapse", start + 1, end)
         } else {
-            "ctrl+o collapse".to_string()
+            "ctrl+o to collapse".to_string()
         };
         body.push(muted(&status));
     } else {
@@ -942,7 +958,7 @@ mod tests {
         s.title_right = Some("1/3".into());
         s.question = Some("Do you want to proceed?".into());
         s.body = Some(Box::new(|w| (0..40).map(|i| "x".repeat(w.min(5 + i))).collect()));
-        s.hints = vec![("enter", "select"), ("esc", "cancel")];
+        s.hints = vec![("enter", "to select"), ("esc", "to cancel")];
         let st = State::new(&s);
         for (width, height) in [(40, 12), (60, 20), (110, 40), (200, 50)] {
             let lines = render(&s, &st, width, height).lines;
@@ -1053,10 +1069,10 @@ mod tests {
 
     #[test]
     fn narrow_hints_keep_the_way_out() {
-        let hints = [("↑↓", "navigate"), ("enter", "select"), ("esc", "dismiss")];
+        let hints = [("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")];
         let fitted = fit_hints(&hints, 36, false);
-        assert!(fitted.contains("esc dismiss"), "{fitted}");
+        assert!(fitted.contains("esc to cancel"), "{fitted}");
         assert!(theme::visible_width(&fitted) <= 36);
-        assert!(fit_hints(&hints, 80, false).contains("navigate"));
+        assert!(fit_hints(&hints, 80, false).contains("to navigate"));
     }
 }
