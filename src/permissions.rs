@@ -4,7 +4,6 @@ use crate::config::{resolve_user_path, PermissionMode};
 use crate::context::PermissionsSettings;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -20,6 +19,9 @@ pub struct Rule {
     pub raw: String,
     pub tool_pattern: String,
     pub specifier: Option<String>,
+    /// `Bash(cargo test:*)`: commands that are `cargo test` or start with
+    /// `cargo test `.
+    pub prefix: Option<String>,
 }
 
 impl Rule {
@@ -29,14 +31,17 @@ impl Rule {
             if trimmed.ends_with(')') {
                 let tool = trimmed[..open].trim().to_string();
                 let mut spec = trimmed[open + 1..trimmed.len() - 1].trim().to_string();
-                // Legacy prefix syntax: `Bash(cargo test:*)` means `cargo test *`.
-                if let Some(prefix) = spec.strip_suffix(":*") {
-                    spec = format!("{prefix} *");
+                // Prefix syntax: `Bash(cargo test:*)` means `cargo test` or `cargo test *`.
+                let mut prefix = None;
+                if let Some(head) = spec.strip_suffix(":*") {
+                    prefix = Some(head.trim().to_string());
+                    spec = format!("{} *", head.trim());
                 }
                 return Self {
                     raw: raw.to_string(),
                     tool_pattern: tool,
                     specifier: if spec.is_empty() { None } else { Some(spec) },
+                    prefix,
                 };
             }
         }
@@ -44,6 +49,22 @@ impl Rule {
             raw: raw.to_string(),
             tool_pattern: trimmed.to_string(),
             specifier: None,
+            prefix: None,
+        }
+    }
+
+    /// The Bash specifier matches this command text (a rule without one
+    /// matches every command).
+    pub fn matches_bash_text(&self, text: &str) -> bool {
+        let text = text.trim();
+        if let Some(prefix) = &self.prefix {
+            if text == prefix {
+                return true;
+            }
+        }
+        match self.specifier.as_deref() {
+            Some(spec) => wildcard_match(spec, text),
+            None => true,
         }
     }
 
@@ -56,8 +77,10 @@ impl Rule {
         };
         match tool {
             "Bash" => {
-                let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                wildcard_match(spec, command.trim())
+                let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let stripped = crate::shell::strip_cd_cwd(command, cwd).trim();
+                let _ = spec;
+                self.matches_bash_text(command) || self.matches_bash_text(stripped)
             }
             "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Glob" | "Grep" => {
                 let mut candidates: Vec<String> = Vec::new();
@@ -185,93 +208,10 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
     }
 }
 
+/// True when every part of the shell command only reads (see
+/// [`crate::shell::is_read_only`]).
 pub fn is_read_only_bash(command: &str) -> bool {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed.contains("$(") || trimmed.contains('`') || trimmed.contains("<<") {
-        return false;
-    }
-    // Split simple command lists. Any output redirection means a write.
-    let segments = trimmed.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split(';'));
-    let mut saw_segment = false;
-    for segment in segments {
-        for piece in segment.split('|') {
-            let piece = piece.trim();
-            if piece.is_empty() {
-                continue;
-            }
-            saw_segment = true;
-            if piece.contains('>') || piece.contains('<') {
-                // Allow harmless stderr suppression.
-                if !piece.replace("2>/dev/null", "").contains(['>', '<']) {
-                    // continue, still check command
-                } else {
-                    return false;
-                }
-            }
-            let cleaned = piece.replace("2>/dev/null", "");
-            let words: Vec<&str> = cleaned.split_whitespace().collect();
-            if words.is_empty() {
-                continue;
-            }
-            let cmd = words[0].trim_start_matches('(');
-            if cmd.starts_with("cd") || cmd == "true" || cmd == "false" || cmd == "test" || cmd == "[" {
-                continue;
-            }
-            let safe = matches!(
-                cmd,
-                "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "echo" | "printf" | "rg" | "grep"
-                    | "egrep" | "fgrep" | "stat" | "file" | "du" | "df" | "which" | "whereis"
-                    | "date" | "uname" | "whoami" | "id" | "env" | "printenv" | "basename" | "dirname"
-                    | "realpath" | "readlink" | "sort" | "uniq" | "cut" | "awk" | "sed" | "tr"
-            );
-            if safe {
-                continue;
-            }
-            if cmd == "find" {
-                if words.iter().any(|w| matches!(*w, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fls")) {
-                    return false;
-                }
-                continue;
-            }
-            if cmd == "git" {
-                let sub = words.get(1).copied().unwrap_or("");
-                let safe_git = matches!(
-                    sub,
-                    "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
-                        | "grep" | "blame" | "describe" | "remote" | "tag" | "config" | "shortlog"
-                );
-                // `git branch -D`, `git config --unset`, `git remote remove` mutate.
-                if sub == "branch" && words.iter().any(|w| matches!(*w, "-d" | "-D" | "-m" | "-M" | "-c" | "-C")) {
-                    return false;
-                }
-                if sub == "config" && words.iter().any(|w| w.starts_with("--unset") || *w == "--replace-all" || w.starts_with("--add")) {
-                    return false;
-                }
-                if sub == "remote" && !matches!(words.get(2).copied(), None | Some("-v") | Some("show") | Some("get-url")) {
-                    return false;
-                }
-                if sub == "tag" && words.iter().any(|w| matches!(*w, "-d" | "-a" | "-f")) {
-                    return false;
-                }
-                if safe_git {
-                    continue;
-                }
-            }
-            if cmd == "sed" {
-                let reads_only = words.iter().any(|w| *w == "-n" || w.starts_with('-') && w.contains('n'));
-                let writes = words.iter().any(|w| *w == "-i" || w.starts_with("-i"));
-                if reads_only && !writes {
-                    continue;
-                }
-                return false;
-            }
-            return false;
-        }
-    }
-    saw_segment || true
+    crate::shell::is_read_only(command)
 }
 
 pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
@@ -342,15 +282,34 @@ pub fn permission_target(tool: &str, input: &Value) -> String {
     }
 }
 
+/// Which list a configured rule belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleKind {
+    Allow,
+    Deny,
+    Ask,
+}
+
+impl RuleKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleKind::Allow => "Allow",
+            RuleKind::Deny => "Deny",
+            RuleKind::Ask => "Ask",
+        }
+    }
+}
+
 pub struct PermissionEngine {
     pub mode: RwLock<PermissionMode>,
-    allow: Vec<Rule>,
-    deny: Vec<Rule>,
-    ask: Vec<Rule>,
+    allow: RwLock<Vec<Rule>>,
+    deny: RwLock<Vec<Rule>>,
+    ask: RwLock<Vec<Rule>>,
     pub cwd: PathBuf,
     additional_dirs: Vec<PathBuf>,
-    /// "Don't ask again" grants, shared with subagents' engines.
-    session_allowed: Arc<Mutex<HashSet<String>>>,
+    /// "Don't ask again" grants in the order they were given, shared with
+    /// subagents' engines.
+    session_allowed: Arc<Mutex<Vec<SessionGrant>>>,
     pub interactive: bool,
 }
 
@@ -377,12 +336,12 @@ impl PermissionEngine {
         }
         Self {
             mode: RwLock::new(mode),
-            allow,
-            deny,
-            ask,
+            allow: RwLock::new(allow),
+            deny: RwLock::new(deny),
+            ask: RwLock::new(ask),
             cwd,
             additional_dirs,
-            session_allowed: Arc::new(Mutex::new(HashSet::new())),
+            session_allowed: Arc::new(Mutex::new(Vec::new())),
             interactive,
         }
     }
@@ -395,9 +354,9 @@ impl PermissionEngine {
         };
         Self {
             mode: RwLock::new(effective),
-            allow: self.allow.clone(),
-            deny: self.deny.clone(),
-            ask: self.ask.clone(),
+            allow: RwLock::new(self.allow.read().unwrap().clone()),
+            deny: RwLock::new(self.deny.read().unwrap().clone()),
+            ask: RwLock::new(self.ask.read().unwrap().clone()),
             cwd: self.cwd.clone(),
             additional_dirs: self.additional_dirs.clone(),
             session_allowed: self.session_allowed.clone(),
@@ -421,47 +380,121 @@ impl PermissionEngine {
         self.additional_dirs.iter().any(|dir| resolved.starts_with(dir))
     }
 
+    fn rules(&self, kind: RuleKind) -> &RwLock<Vec<Rule>> {
+        match kind {
+            RuleKind::Allow => &self.allow,
+            RuleKind::Deny => &self.deny,
+            RuleKind::Ask => &self.ask,
+        }
+    }
+
+    /// The configured rules (settings files and `--allowedTools` /
+    /// `--disallowedTools`), deny first.
+    pub fn configured_rules(&self) -> Vec<(RuleKind, String)> {
+        let mut out = Vec::new();
+        for kind in [RuleKind::Deny, RuleKind::Ask, RuleKind::Allow] {
+            out.extend(self.rules(kind).read().unwrap().iter().map(|r| (kind, r.raw.trim().to_string())));
+        }
+        out
+    }
+
+    /// Drop a configured rule for the rest of this session.
+    pub fn remove_rule(&self, kind: RuleKind, raw: &str) -> bool {
+        let mut rules = self.rules(kind).write().unwrap();
+        let before = rules.len();
+        rules.retain(|r| r.raw.trim() != raw.trim());
+        rules.len() != before
+    }
+
+    /// "Don't ask again" answers given this session, oldest first.
+    pub fn session_grants(&self) -> Vec<SessionGrant> {
+        self.session_allowed.lock().unwrap().clone()
+    }
+
+    pub fn revoke_grant(&self, grant: &SessionGrant) -> bool {
+        let mut grants = self.session_allowed.lock().unwrap();
+        let before = grants.len();
+        grants.retain(|g| g != grant);
+        grants.len() != before
+    }
+
     /// Remember an "allow, don't ask again" answer for the rest of the session.
     /// The scope is exactly what [`session_grant`] describes to the user.
     pub fn remember_session(&self, tool: &str, input: &Value) {
         let grant = session_grant(tool, input, &self.cwd);
-        self.session_allowed.lock().unwrap().insert(grant.key());
+        let mut grants = self.session_allowed.lock().unwrap();
+        if !grants.contains(&grant) {
+            grants.push(grant);
+        }
     }
 
     fn session_allows(&self, tool: &str, input: &Value) -> bool {
-        let allowed = self.session_allowed.lock().unwrap();
-        if allowed.is_empty() {
+        let grants = self.session_allowed.lock().unwrap();
+        if grants.is_empty() {
             return false;
         }
         let grant = session_grant(tool, input, &self.cwd);
-        if allowed.contains(&grant.key()) {
-            return true;
+        grants.contains(&grant)
+    }
+
+    /// A Bash command whose every segment is read-only, allowed by a rule,
+    /// or covered by a session prefix grant.
+    fn bash_segments_allowed(&self, command: &str) -> bool {
+        let command = crate::shell::strip_cd_cwd(command, &self.cwd);
+        let Some(segments) = crate::shell::parse(command) else { return false };
+        if segments.is_empty() {
+            return false;
         }
-        if tool == "Bash" {
-            let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(words) = grant_words(command) {
-                let joined = words.join(" ");
-                return allowed.iter().any(|key| {
-                    key.strip_prefix("bash\0").is_some_and(|prefix| {
-                        joined == prefix || joined.starts_with(&format!("{prefix} "))
-                    })
-                });
+        let allow = self.allow.read().unwrap();
+        let grants = self.session_allowed.lock().unwrap();
+        segments.iter().all(|segment| {
+            if crate::shell::segment_read_only(segment) {
+                return true;
             }
+            // Rules and prefixes cover the program, not file writes or
+            // environment changes around it.
+            if segment.writes_file() || !segment.assignments.is_empty() {
+                return false;
+            }
+            allow.iter().any(|rule| rule.matches_bash_text(&segment.raw) || rule.matches_bash_text(&segment.normalized()))
+                || grants.iter().any(|grant| grant.covers_words(&segment.words))
+        })
+    }
+
+    /// A rule of `kind` matching this call: for Bash, the whole command, the
+    /// command without a leading `cd <cwd> &&`, or any one segment of it.
+    fn matching_rule(&self, kind: RuleKind, tool: &str, input: &Value) -> Option<String> {
+        let rules = self.rules(kind).read().unwrap();
+        if let Some(rule) = rules.iter().find(|r| r.matches(tool, input, &self.cwd)) {
+            return Some(rule.raw.clone());
         }
-        false
+        if tool != "Bash" || kind == RuleKind::Allow {
+            return None;
+        }
+        let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        let segments = crate::shell::parse(command)?;
+        segments.iter().find_map(|segment| {
+            rules
+                .iter()
+                .find(|r| {
+                    wildcard_match(&r.tool_pattern, tool)
+                        && (r.matches_bash_text(&segment.raw) || r.matches_bash_text(&segment.normalized()))
+                })
+                .map(|r| r.raw.clone())
+        })
     }
 
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
         let mode = self.current_mode();
 
-        if let Some(rule) = self.deny.iter().find(|r| r.matches(tool, input, &self.cwd)) {
-            return Decision::Deny(format!("denied by rule `{}`", rule.raw));
+        if let Some(rule) = self.matching_rule(RuleKind::Deny, tool, input) {
+            return Decision::Deny(format!("denied by rule `{rule}`"));
         }
         if let Some(reason) = catastrophic_reason(tool, input) {
             return Decision::Deny(format!("blocked dangerous command: {reason}"));
         }
-        if let Some(rule) = self.ask.iter().find(|r| r.matches(tool, input, &self.cwd)) {
-            return Decision::Ask(format!("ask rule `{}`", rule.raw));
+        if let Some(rule) = self.matching_rule(RuleKind::Ask, tool, input) {
+            return Decision::Ask(format!("ask rule `{rule}`"));
         }
         if mode == PermissionMode::Plan {
             if is_edit_tool(tool) {
@@ -505,11 +538,24 @@ impl PermissionEngine {
         if mode == PermissionMode::BypassPermissions {
             return Decision::Allow;
         }
-        if let Some(_rule) = self.allow.iter().find(|r| r.matches(tool, input, &self.cwd)) {
+        // A wildcard Bash rule (`Bash(npm test *)`) must not allow
+        // `npm test && rm -rf x` through its `*`: those rules apply per
+        // segment below. Bare `Bash` and exact-text rules match whole.
+        let whole_allowed = self.allow.read().unwrap().iter().any(|r| {
+            r.matches(tool, input, &self.cwd)
+                && (tool != "Bash" || r.specifier.as_deref().is_none_or(|spec| !spec.contains(['*', '?'])))
+        });
+        if whole_allowed {
             return Decision::Allow;
         }
         if self.session_allows(tool, input) {
             return Decision::Allow;
+        }
+        if tool == "Bash" {
+            let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if self.bash_segments_allowed(command) {
+                return Decision::Allow;
+            }
         }
         match mode {
             PermissionMode::AcceptEdits if is_edit_tool(tool) => {
@@ -554,8 +600,8 @@ impl PermissionEngine {
 /// What a "Yes, and don't ask again" answer covers for this session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionGrant {
-    /// Simple shell commands that start with this prefix (no pipes, lists,
-    /// redirects, or substitutions).
+    /// Shell commands whose words start with these (`python3 -m pytest`),
+    /// alone or chained with read-only commands. Written `Bash(prefix:*)`.
     BashPrefix(String),
     /// Exactly this call (tool + target).
     Exact { tool: String, target: String },
@@ -570,18 +616,14 @@ pub enum SessionGrant {
 }
 
 impl SessionGrant {
-    fn key(&self) -> String {
-        match self {
-            SessionGrant::BashPrefix(prefix) => format!("bash\0{prefix}"),
-            SessionGrant::Exact { tool, target } => format!("exact\0{tool}\0{target}"),
-            SessionGrant::WorkspaceEdits => "edits".to_string(),
-            SessionGrant::Domain(host) => format!("domain\0{host}"),
-            SessionGrant::Tool(tool) => format!("tool\0{tool}"),
-            SessionGrant::Subagent(kind) => format!("agent\0{kind}"),
-        }
+    /// True when a simple command's words fall under this prefix grant.
+    fn covers_words(&self, words: &[String]) -> bool {
+        let SessionGrant::BashPrefix(prefix) = self else { return false };
+        let want: Vec<&str> = prefix.split(' ').collect();
+        words.len() >= want.len() && want.iter().zip(words).all(|(a, b)| a == b)
     }
 
-    /// Option text, e.g. `Yes, and don't ask again for cargo test commands`.
+    /// Option text, e.g. ``Yes, and don't ask again for `cargo test` commands``.
     pub fn option_label(&self) -> String {
         match self {
             SessionGrant::WorkspaceEdits => "Yes, allow all edits this session".to_string(),
@@ -589,7 +631,7 @@ impl SessionGrant {
         }
     }
 
-    /// Decision summary, e.g. `won't ask again for cargo test commands`.
+    /// Decision summary, e.g. ``won't ask again for `cargo test` commands``.
     pub fn summary(&self) -> String {
         match self {
             SessionGrant::WorkspaceEdits => "edits allowed for this session".to_string(),
@@ -597,9 +639,30 @@ impl SessionGrant {
         }
     }
 
+    /// The grant as a rule, the way settings files write them:
+    /// `Bash(cargo test:*)`, `WebFetch(domain:docs.rs)`, `Edit(**)`.
+    pub fn rule_text(&self) -> String {
+        match self {
+            SessionGrant::BashPrefix(prefix) => format!("Bash({prefix}:*)"),
+            SessionGrant::Exact { tool, target } => format!("{tool}({target})"),
+            SessionGrant::WorkspaceEdits => "Edit(**)".to_string(),
+            SessionGrant::Domain(host) => format!("WebFetch(domain:{host})"),
+            SessionGrant::Tool(tool) => tool.clone(),
+            SessionGrant::Subagent(kind) => format!("Agent({kind})"),
+        }
+    }
+
+    /// Plain words for what the grant allows.
+    pub fn describe(&self) -> String {
+        match self {
+            SessionGrant::WorkspaceEdits => "edits to files in this directory".to_string(),
+            other => other.scope().replace('`', ""),
+        }
+    }
+
     fn scope(&self) -> String {
         match self {
-            SessionGrant::BashPrefix(prefix) => format!("{prefix} commands"),
+            SessionGrant::BashPrefix(prefix) => format!("`{prefix}` commands"),
             SessionGrant::Exact { tool, target } => match tool.as_str() {
                 "Bash" => "this exact command".to_string(),
                 "Read" | "Glob" | "Grep" => format!("reads of {target}"),
@@ -621,72 +684,81 @@ impl SessionGrant {
     }
 }
 
-/// Programs whose second word is a subcommand worth keeping in a prefix
-/// (`cargo test`, `git commit`, `npm run`).
-const SUBCOMMAND_TOOLS: &[&str] = &[
-    "cargo", "git", "npm", "pnpm", "yarn", "bun", "deno", "go", "docker", "kubectl", "gh", "uv",
-    "poetry", "pip", "pip3", "rustup", "brew", "dotnet", "mvn", "gradle", "./gradlew", "make",
-    "just", "npx", "bunx", "terraform", "helm", "swift", "mix", "bundle", "rake", "composer",
-];
-
 /// Programs that are never granted by prefix: the prefix would be far wider
-/// than the command the user saw.
+/// than the command the user saw (an interpreter or shell runs anything; a
+/// wrapper runs the command after it).
 const NO_PREFIX_TOOLS: &[&str] = &[
-    "sudo", "su", "doas", "rm", "rmdir", "dd", "mkfs", "chmod", "chown", "kill", "pkill",
-    "killall", "shutdown", "reboot", "bash", "sh", "zsh", "fish", "env", "xargs", "eval",
-    "exec", "ssh", "scp", "curl", "wget", "nohup", "time", "timeout", "watch", "python",
-    "python3", "node", "perl", "ruby",
+    "sudo", "su", "doas", "rm", "rmdir", "dd", "mkfs", "chmod", "chown", "chgrp", "kill", "pkill",
+    "killall", "shutdown", "reboot", "bash", "sh", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "env",
+    "xargs", "eval", "exec", "source", ".", "ssh", "scp", "rsync", "curl", "wget", "nohup", "time",
+    "timeout", "watch", "nice", "strace", "node", "deno", "bun", "perl", "ruby", "php", "lua",
+    "osascript", "powershell", "pwsh", "cmd", "mv", "cp", "ln", "tee", "truncate", "shred", "find",
+    "git", "awk", "sed",
 ];
 
-/// Words of a single simple shell command, or `None` when the command chains,
-/// pipes, redirects, substitutes, or sets environment variables.
-fn simple_command_words(command: &str) -> Option<Vec<String>> {
-    let trimmed = command.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['\n', ';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}', '\\'])
-    {
-        return None;
-    }
-    let words: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
-    if words.first().map(|w| w.contains('=')).unwrap_or(true) {
-        return None;
-    }
-    Some(words)
+/// Subcommands that run another named program or script: the prefix keeps
+/// the name after them too (`npm run build`, `uv run pytest`).
+const RUNNER_SUBCOMMANDS: &[&str] = &["run", "exec", "x", "dlx", "run-script"];
+
+/// Programs whose second word is a subcommand that decides almost
+/// everything they do, so the prefix must include it (`git commit`), even
+/// though the bare program is in [`NO_PREFIX_TOOLS`].
+const SUBCOMMAND_REQUIRED: &[&str] = &["git", "bun", "deno"];
+
+/// A word that reads as a subcommand or script name rather than a path,
+/// option, or value.
+fn subcommand_like(word: &str, cwd: &Path) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && word.len() <= 40
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | ':'))
+        && !cwd.join(word).exists()
 }
 
-/// Words of the command a grant is about: a simple command, or the first
-/// command of a pipeline whose later stages only filter its output
-/// (`pytest -q | tail -20`). Anything that chains, redirects, or substitutes
-/// returns `None` and is granted exactly.
-fn grant_words(command: &str) -> Option<Vec<String>> {
-    if let Some(words) = simple_command_words(command) {
-        return Some(words);
-    }
-    // `2>&1` before a pipe only merges stderr into the filtered output.
-    let command = command.replace(" 2>&1 |", " |");
-    let command = command.as_str();
-    if command.contains(['\n', ';', '&', '<', '>', '`', '$', '(', ')', '{', '}', '\\']) || command.contains("||") {
+fn is_python(program: &str) -> bool {
+    program
+        .strip_prefix("python")
+        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// The prefix a "don't ask again" answer grants for one simple command, or
+/// `None` when only the exact command can be granted. Works for any CLI:
+/// the program, then its subcommand when the next word reads like one
+/// (`cargo test`, `make lint`, `kubectl apply`), then the script a runner
+/// subcommand names (`npm run build`). `python -m module` keeps the module.
+pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
+    let program = words.first()?.as_str();
+    let plain = |w: &str| !w.is_empty() && !w.contains(char::is_whitespace) && !w.contains(['"', '\'', '$', '*', '?', '`']);
+    if !plain(program) {
         return None;
     }
-    let mut stages = command.split('|');
-    let words = simple_command_words(stages.next()?)?;
-    let filters_only = stages.all(|stage| {
-        let args: Vec<&str> = stage.split_whitespace().collect();
-        let flags_only = args.iter().skip(1).all(|a| a.starts_with('-'));
-        match args.first().copied() {
-            Some("tail" | "head" | "grep" | "egrep" | "wc" | "cat" | "less" | "cut" | "tr") => true,
-            Some("uniq") => flags_only,
-            Some("sort") => !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--output")),
-            // Only `sed -n '1,20p'`-style printing.
-            Some("sed") => {
-                args.len() == 3
-                    && args[1] == "-n"
-                    && args[2].trim_matches(['\'', '"']).chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | 'p'))
+    if is_python(program) {
+        let module = words.get(2).filter(|m| {
+            words.get(1).map(String::as_str) == Some("-m")
+                && !m.is_empty()
+                && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        })?;
+        return Some(format!("{program} -m {module}"));
+    }
+    let base = program.rsplit('/').next().unwrap_or(program);
+    let required = SUBCOMMAND_REQUIRED.contains(&base);
+    if NO_PREFIX_TOOLS.contains(&base) && !required {
+        return None;
+    }
+    let mut prefix = vec![program.to_string()];
+    match words.get(1) {
+        Some(sub) if subcommand_like(sub, cwd) => {
+            prefix.push(sub.clone());
+            if RUNNER_SUBCOMMANDS.contains(&sub.as_str()) {
+                if let Some(script) = words.get(2).filter(|w| plain(w) && !w.starts_with('-')) {
+                    prefix.push(script.clone());
+                }
             }
-            _ => false,
         }
-    });
-    filters_only.then_some(words)
+        _ if required => return None,
+        _ => {}
+    }
+    Some(prefix.join(" "))
 }
 
 /// The scope of a "don't ask again" answer for this call. The permission
@@ -697,36 +769,22 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
     match tool {
         "Bash" => {
             let command = str_field("command");
-            if let Some(words) = grant_words(&command) {
-                let first = words[0].as_str();
-                let quoted = |w: &str| w.contains(['"', '\'']);
-                // `python3 -m pytest`: the module is the program.
-                if matches!(first, "python" | "python3") && words.get(1).map(String::as_str) == Some("-m") {
-                    if let Some(module) = words.get(2).filter(|m| {
-                        !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-                    }) {
-                        return SessionGrant::BashPrefix(format!("{first} -m {module}"));
+            let stripped = crate::shell::strip_cd_cwd(command.trim(), cwd).trim().to_string();
+            // One command that needs approval, possibly chained with or
+            // piped into read-only ones (`pytest -q 2>&1 | tail -20`):
+            // grant its prefix.
+            if let Some(segments) = crate::shell::parse(&stripped) {
+                let asking: Vec<&crate::shell::Segment> =
+                    segments.iter().filter(|s| !crate::shell::segment_read_only(s)).collect();
+                if let [only] = asking.as_slice() {
+                    if !only.writes_file() && only.assignments.is_empty() {
+                        if let Some(prefix) = command_prefix(&only.words, cwd) {
+                            return SessionGrant::BashPrefix(prefix);
+                        }
                     }
                 }
-                if !NO_PREFIX_TOOLS.contains(&first) && !quoted(first) {
-                    let prefix = match words.get(1) {
-                        Some(sub)
-                            if SUBCOMMAND_TOOLS.contains(&first)
-                                && !sub.starts_with('-')
-                                && !quoted(sub)
-                                && !sub.contains('/') =>
-                        {
-                            format!("{first} {sub}")
-                        }
-                        _ => first.to_string(),
-                    };
-                    return SessionGrant::BashPrefix(prefix);
-                }
             }
-            SessionGrant::Exact {
-                tool: tool.to_string(),
-                target: command.trim().to_string(),
-            }
+            SessionGrant::Exact { tool: tool.to_string(), target: stripped }
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let raw = input
@@ -801,7 +859,8 @@ mod tests {
         let cwd = Path::new("/work/project");
         let grant = session_grant("Bash", &json!({"command": "cargo test --all"}), cwd);
         assert_eq!(grant, SessionGrant::BashPrefix("cargo test".into()));
-        assert_eq!(grant.option_label(), "Yes, and don't ask again for cargo test commands");
+        assert_eq!(grant.option_label(), "Yes, and don't ask again for `cargo test` commands");
+        assert_eq!(grant.rule_text(), "Bash(cargo test:*)");
         assert_eq!(
             session_grant("Bash", &json!({"command": "ls -la && rm -rf x"}), cwd).option_label(),
             "Yes, and don't ask again for this exact command"
@@ -822,36 +881,129 @@ mod tests {
         let e = engine(PermissionMode::Default);
         e.remember_session("Bash", &json!({"command": "cargo test --all"}));
         assert_eq!(e.check("Bash", &json!({"command": "cargo test -p foo"})), Decision::Allow);
+        assert_eq!(e.check("Bash", &json!({"command": "cargo test"})), Decision::Allow);
         assert!(matches!(e.check("Bash", &json!({"command": "cargo testx"})), Decision::Ask(_)));
         assert!(matches!(
             e.check("Bash", &json!({"command": "cargo test; touch pwned"})),
             Decision::Ask(_)
         ));
+        assert!(matches!(e.check("Bash", &json!({"command": "cargo test > out.txt"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "RUSTFLAGS=x cargo test"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "\"cargo test\" x"})), Decision::Ask(_)));
         e.remember_session("Edit", &json!({"file_path": "src/a.rs"}));
         assert_eq!(e.check("Write", &json!({"file_path": "src/b.rs"})), Decision::Allow);
+        assert_eq!(e.session_grants().len(), 2);
+        assert!(e.revoke_grant(&SessionGrant::BashPrefix("cargo test".into())));
+        assert!(matches!(e.check("Bash", &json!({"command": "cargo test"})), Decision::Ask(_)));
     }
 
     #[test]
-    fn piped_filters_grant_the_first_command() {
+    fn prefixes_come_from_the_command_shape() {
         let cwd = Path::new("/work/project");
         let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
-        assert_eq!(grant("python3 -m pytest -q | tail -20"), SessionGrant::BashPrefix("python3 -m pytest".into()));
-        assert_eq!(grant("cargo test 2>&1 | tail -5"), SessionGrant::BashPrefix("cargo test".into()));
-        assert!(matches!(grant("cargo test 2>&1"), SessionGrant::Exact { .. }));
-        assert_eq!(grant("npm test | grep -v warn | head -n 40"), SessionGrant::BashPrefix("npm test".into()));
-        assert_eq!(grant("pytest | sed -n '1,20p'"), SessionGrant::BashPrefix("pytest".into()));
-        for exact in ["pytest | sh", "pytest | sort -o out", "pytest | sed -n 'w x'", "pytest | uniq a b", "make; ls | wc", "pytest || tail"] {
+        let prefix = |c: &str| match grant(c) {
+            SessionGrant::BashPrefix(p) => p,
+            other => panic!("{c}: {other:?}"),
+        };
+        assert_eq!(prefix("python3 -m pytest -q | tail -20"), "python3 -m pytest");
+        assert_eq!(prefix("cd /work/project && python3 -m pytest -q 2>&1 | tail -40"), "python3 -m pytest");
+        assert_eq!(prefix("python3.12 -m mypy src"), "python3.12 -m mypy");
+        assert_eq!(prefix("cargo test 2>&1 | tail -5"), "cargo test");
+        assert_eq!(prefix("cargo test 2>&1"), "cargo test");
+        assert_eq!(prefix("npm test | grep -v warn | head -n 40"), "npm test");
+        assert_eq!(prefix("npm run build -- --watch"), "npm run build");
+        assert_eq!(prefix("uv run pytest -x"), "uv run pytest");
+        assert_eq!(prefix("pytest | sed -n '1,20p'"), "pytest");
+        assert_eq!(prefix("pytest -q tests/"), "pytest");
+        assert_eq!(prefix("make lint"), "make lint");
+        assert_eq!(prefix("kubectl apply -f x.yaml"), "kubectl apply");
+        assert_eq!(prefix("terraform plan"), "terraform plan");
+        assert_eq!(prefix("git commit -m 'x'"), "git commit");
+        assert_eq!(prefix("./gradlew build"), "./gradlew build");
+        assert_eq!(prefix("mytool --flag value"), "mytool");
+        assert_eq!(prefix("pwd && ls && make"), "make");
+        for exact in [
+            "pytest | sh",
+            "pytest | sort -o out",
+            "pytest | sed -n 'w x'",
+            "pytest | uniq a b",
+            "make && cargo build",
+            "python3 script.py",
+            "python3 -c 'import os'",
+            "node index.js",
+            "bash -c 'x'",
+            "sudo make install",
+            "rm -rf build",
+            "git -C x commit",
+            "FOO=1 make",
+            "make > log.txt",
+            "cat $(which x)",
+            "xargs make",
+        ] {
             assert!(matches!(grant(exact), SessionGrant::Exact { .. }), "{exact}");
         }
-        assert!(matches!(grant("python3 script.py"), SessionGrant::Exact { .. }));
+        // Exact grants drop the `cd <cwd> &&`, so the next identical call matches.
+        assert_eq!(
+            grant("cd /work/project && make && cargo build"),
+            SessionGrant::Exact { tool: "Bash".into(), target: "make && cargo build".into() }
+        );
 
         let e = engine(PermissionMode::Default);
-        e.remember_session("Bash", &json!({"command": "python3 -m pytest -q | tail -20"}));
-        assert_eq!(e.check("Bash", &json!({"command": "python3 -m pytest tests/ | tail -n 5"})), Decision::Allow);
-        assert_eq!(e.check("Bash", &json!({"command": "python3 -m pytest -x"})), Decision::Allow);
-        assert!(matches!(e.check("Bash", &json!({"command": "python3 -m pytest | sh"})), Decision::Ask(_)));
-        assert!(matches!(e.check("Bash", &json!({"command": "python3 -c 'x'"})), Decision::Ask(_)));
+        e.remember_session("Bash", &json!({"command": "cd /work/project && python3 -m pytest -q 2>&1 | tail -20"}));
+        for allowed in [
+            "python3 -m pytest tests/ | tail -n 5",
+            "python3 -m pytest -x",
+            "cd /work/project && python3 -m pytest -q 2>&1 | tail -40",
+            "python3 --version && echo --- && python3 -m pytest -q 2>&1 | tail -20",
+        ] {
+            assert_eq!(e.check("Bash", &json!({"command": allowed})), Decision::Allow, "{allowed}");
+        }
+        for asks in [
+            "python3 -m pytest | sh",
+            "python3 -c 'x'",
+            "python3 -m pytest; rm -rf x",
+            "python3 -m pytest > report.txt",
+            "python3 -m pytestx",
+        ] {
+            assert!(matches!(e.check("Bash", &json!({"command": asks})), Decision::Ask(_)), "{asks}");
+        }
         assert!(matches!(e.check("Write", &json!({"file_path": "/etc/passwd"})), Decision::Ask(_)));
+    }
+
+    #[test]
+    fn read_only_chains_are_allowed_in_every_engine() {
+        let e = engine(PermissionMode::Default);
+        let child = e.child(PermissionMode::Default);
+        for cmd in [
+            "cd /work/project && git status",
+            "git log --oneline -20 2>&1 | head -30",
+            "pwd && ls -la && git status 2>&1 | head -50",
+            "git config user.name",
+            "cd /work/project && git diff HEAD~1 --stat",
+        ] {
+            assert_eq!(e.check("Bash", &json!({"command": cmd})), Decision::Allow, "{cmd}");
+            assert_eq!(child.check("Bash", &json!({"command": cmd})), Decision::Allow, "{cmd}");
+        }
+        for cmd in ["ls; rm -rf x", "cat $(rm x)", "echo hi > file", "find . -delete", "git status && git push"] {
+            assert!(matches!(e.check("Bash", &json!({"command": cmd})), Decision::Ask(_)), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn rules_apply_to_each_part_of_a_chain() {
+        let mut settings = PermissionsSettings::default();
+        settings.allow = vec!["Bash(npm test:*)".into()];
+        settings.deny = vec!["Bash(rm *)".into()];
+        settings.ask = vec!["Bash(git push:*)".into()];
+        let e = PermissionEngine::new(PathBuf::from("/work/project"), vec![], PermissionMode::Default, false, &settings, &[], &[]);
+        assert_eq!(e.check("Bash", &json!({"command": "npm test"})), Decision::Allow);
+        assert_eq!(e.check("Bash", &json!({"command": "cd /work/project && npm test -- -u | tail"})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "ls && rm -rf x"})), Decision::Deny(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "git status; git push"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "npm test && npm publish"})), Decision::Ask(_)));
+        assert_eq!(e.configured_rules().len(), 3);
+        assert!(e.remove_rule(RuleKind::Allow, "Bash(npm test:*)"));
+        assert!(matches!(e.check("Bash", &json!({"command": "npm test"})), Decision::Ask(_)));
     }
 
     #[test]

@@ -470,7 +470,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 text,
                 is_error,
             } => {
-                if verbose_text {
+                if verbose_text && kind != "prompt" {
                     let label = name.unwrap_or_else(|| kind.clone());
                     let line = format!("{agent_type} {label}: {}", one_line(&text, 160));
                     let body = if is_error {
@@ -2598,6 +2598,11 @@ struct SubagentView {
     /// When it finished: the panel shows ✓/✗ briefly, then collapses it.
     done_at: Option<Instant>,
     final_secs: u64,
+    /// Its `● Task(…)` row was printed above one of its dialogs, at this
+    /// scrollback position and width.
+    header_printed: bool,
+    header_seq: u64,
+    header_width: usize,
 }
 
 /// How long a finished agent stays in the panel.
@@ -3065,6 +3070,9 @@ impl InteractiveUi {
             tokens: None,
             done_at: None,
             final_secs: 0,
+            header_printed: false,
+            header_seq: 0,
+            header_width: 0,
         });
     }
 
@@ -3097,6 +3105,10 @@ impl InteractiveUi {
     }
 
     fn subagent_activity(&mut self, id: &str, kind: &str, name: Option<String>, text: &str, is_error: bool) {
+        if kind == "prompt" {
+            self.subagent_prompt(id, text == "open");
+            return;
+        }
         let cwd = self.cwd();
         let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) else { return };
         view.seen_chars += text.chars().count();
@@ -3128,6 +3140,44 @@ impl InteractiveUi {
         }
     }
 
+    /// A subagent's dialog opens (or closes). Its dialog must not appear out
+    /// of nowhere: the first one puts the agent's `● Task(…) · type` row in
+    /// scrollback above it, where the finished block later replaces it.
+    fn subagent_prompt(&mut self, id: &str, open: bool) {
+        if !open {
+            self.prompt_active = false;
+            return;
+        }
+        self.end_thinking();
+        self.end_text();
+        if let Some(index) = self.subagents.iter().position(|s| s.id == id && !s.header_printed && s.done_at.is_none()) {
+            let header = self.subagent_header(&self.subagents[index], theme::MUTED);
+            self.print_block(std::slice::from_ref(&header));
+            let view = &mut self.subagents[index];
+            view.header_printed = true;
+            view.header_seq = crate::input::scrollback_seq();
+            view.header_width = theme::visible_width(&header);
+        }
+        self.prompt_active = true;
+        crate::input::clear_bottom_line();
+        crate::input::prompt_ready();
+    }
+
+    fn subagent_header(&self, view: &SubagentView, bullet: &str) -> String {
+        let mut header = header_line(
+            "Agent",
+            "Task",
+            &flat(&view.description),
+            bullet,
+            self.width().saturating_sub(theme::str_width(&view.agent_type) + 3),
+            self.color,
+        );
+        if view.agent_type != "general-purpose" {
+            header.push_str(&theme::paint_hex(theme::MUTED, &format!(" · {}", view.agent_type), self.color));
+        }
+        header
+    }
+
     fn subagent_end(&mut self, id: &str, status: &str, summary: &str, duration_ms: u64, tool_calls: usize) {
         let Some(index) = self.subagents.iter().position(|s| s.id == id) else { return };
         if self.subagents[index].done_at.is_some() {
@@ -3135,6 +3185,15 @@ impl InteractiveUi {
         }
         self.end_thinking();
         self.end_text();
+        // Its Task row is still the last thing above its dialogs: replace it
+        // with the finished block instead of printing the header twice.
+        let view = &self.subagents[index];
+        if view.header_printed && !self.prompt_active && view.header_seq == crate::input::scrollback_seq() {
+            let rows = 1 + view.header_width.div_ceil(theme::terminal_width().max(1)).max(1);
+            if crate::input::retract_rows(rows) {
+                self.subagents[index].header_printed = false;
+            }
+        }
         let block = self.subagent_block(&self.subagents[index], status, summary, duration_ms, tool_calls);
         let view = &mut self.subagents[index];
         // The panel shows ✓/✗ for a moment before the row collapses.
@@ -3164,17 +3223,7 @@ impl InteractiveUi {
     fn subagent_block(&self, view: &SubagentView, status: &str, summary: &str, duration_ms: u64, tool_calls: usize) -> Vec<String> {
         let color = self.color;
         let ok = status == "done";
-        let mut header = header_line(
-            "Agent",
-            "Task",
-            &flat(&view.description),
-            if ok { theme::SUCCESS } else { theme::ERROR },
-            self.width().saturating_sub(theme::str_width(&view.agent_type) + 3),
-            color,
-        );
-        if view.agent_type != "general-purpose" {
-            header.push_str(&theme::paint_hex(theme::MUTED, &format!(" · {}", view.agent_type), color));
-        }
+        let header = self.subagent_header(view, if ok { theme::SUCCESS } else { theme::ERROR });
         let uses = tool_calls.max(view.tool_uses);
         let counts = format!(
             "({} · {})",
@@ -3229,6 +3278,26 @@ impl InteractiveUi {
             self.print_block(&[row]);
         }
         self.retry = Some((reason.to_string(), attempt, Instant::now() + Duration::from_millis(delay_ms)));
+    }
+
+    /// A harness follow-up that keeps the turn going (auto-review findings,
+    /// Stop hook feedback) prints as a system note, never as a prompt.
+    fn followup(&mut self, message: &crate::provider::Message) {
+        if message.role != "user" {
+            return;
+        }
+        let text = message.text();
+        if !text.trim_start().starts_with('<') {
+            return;
+        }
+        let cwd = self.cwd();
+        let ctx = crate::viewer::lines::RenderCtx { width: self.width().saturating_sub(2), color: self.color, cwd: &cwd, subagents: &[] };
+        if let Some(rows) = crate::viewer::lines::followup_note(&text, &ctx) {
+            self.end_thinking();
+            self.end_text();
+            let rows: Vec<String> = rows.into_iter().map(|r| format!("  {r}")).collect();
+            self.print_block(&rows);
+        }
     }
 
     fn notice(&mut self, message: &str) {
@@ -3663,7 +3732,8 @@ impl InteractiveUi {
 
     fn handle_event(&mut self, event: AgentEvent) -> bool {
         match event {
-            AgentEvent::Init { .. } | AgentEvent::UserMessage(_) => {}
+            AgentEvent::Init { .. } => {}
+            AgentEvent::UserMessage(message) => self.followup(&message),
             AgentEvent::PromptActive(active) => {
                 if active {
                     self.prompt_opening();

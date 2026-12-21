@@ -579,7 +579,11 @@ pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd
             Event::Tool(call) => {
                 compact_tool_lines(tool_block(&replay_call(call), true, &ctx).0, color)
             }
-            Event::Meta(_) | Event::Thinking(_) | Event::Notice(_) | Event::Report(_) | Event::Compacted => continue,
+            Event::Meta(text) => match crate::viewer::lines::followup_note(text, &ctx) {
+                Some(rows) => rows.into_iter().map(|r| format!("  {r}")).collect(),
+                None => continue,
+            },
+            Event::Thinking(_) | Event::Notice(_) | Event::Report(_) | Event::Compacted => continue,
         };
         // The user echo carries its own spacing in the live transcript: a
         // blank line before it, none between it and the reply's first block.

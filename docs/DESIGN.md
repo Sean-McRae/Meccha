@@ -118,7 +118,9 @@ terminals, drop backgrounds and color only the sign and text.
   (headings and filler like "I have everything I need." are skipped), and the
   collapse hint. Auto-review (when enabled) runs once at the end of a turn
   that changed two or more files and has no open todos, as an ordinary
-  `● Task(Review changes) · code-reviewer` block. Their
+  `● Task(Review changes) · code-reviewer` block. When it finds issues, a
+  muted system note `· Auto-review findings` follows (live and on resume),
+  never a `>` prompt; Stop hook feedback reads the same way. Their
   live progress never reaches scrollback, so parallel agents cannot
   interleave.
 - Prose markdown: headings bold (H1 underlined), lists hang-indent under
@@ -395,7 +397,7 @@ Permission and question dialogs are arrow-key menus:
 │                                                                      │
 │   Do you want to proceed?                                            │
 │ ❯ 1. Yes                                                             │
-│   2. Yes, and don't ask again for cargo test commands                │
+│   2. Yes, and don't ask again for `cargo test` commands              │
 │   3. No, and tell Meccha what to do differently (esc)                │
 │                                                                      │
 ╰──────────────────────────────────────────────────────────────────────╯
@@ -407,7 +409,12 @@ Permission and question dialogs are arrow-key menus:
   decide, a bold question, numbered choices. No "requires approval" line: the
   frame already says it. Only informative reasons (ask rules, writes outside
   the workspace, hook reasons) appear, in `WARNING`.
-- Previews: Bash shows the command and its description (muted); Edit shows a
+- Previews: Bash shows the command verbatim (indentation, blank lines, and
+  spacing kept; long lines wrap between words with a two-column hanging
+  indent, and a token too long for any row is split rather than leaving a
+  short word alone before it), without a leading `cd <cwd> &&`, with paths
+  under the working directory shown relative, then its description
+  (muted); Edit shows a
   numbered diff with `DIFF_*_BG` bands; Write shows the new file (or a diff
   when overwriting); plans render light markdown in full. Long previews end
   with `… +N lines (ctrl+o to expand)`; Ctrl+O shows the whole preview in a
@@ -418,11 +425,26 @@ Permission and question dialogs are arrow-key menus:
 - ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`
   chooses Yes. Other letters (including `n`) jump to the note on the last
   row and are typed into it.
-- Option 2 names the exact session grant: `for cargo test commands`, `for
-  python3 -m pytest commands` (also when piped into read-only filters such
-  as `| tail -20`), `for this exact command` (chains, redirects), `Yes,
-  allow all edits this session` (workspace files), `for fetches from
-  docs.rs`. Plans offer `Yes, and auto-accept edits` / `Yes, and manually
+- Option 2 names the exact session grant, with the rule in `CODE_INLINE`:
+  ``for `cargo test` commands`` (stored as `Bash(cargo test:*)`), ``for
+  `python3 -m pytest` commands``, ``for `npm run build` commands``. The
+  prefix is the program plus a following word that reads like a subcommand
+  (not an option, path, or existing file), plus the script a runner
+  subcommand names (`run`, `exec`, `x`); `python -m` keeps the module.
+  Interpreters, shells, wrappers (`sudo`, `xargs`, `env`), and destructive
+  programs are only granted `for this exact command`. A prefix also covers
+  chains of the granted command with read-only commands (`cd <cwd> &&
+  python3 -m pytest -q 2>&1 | tail -40`), but never file redirections or
+  variable assignments. Other options: `Yes, allow all edits this session`
+  (workspace files), `for fetches from docs.rs`.
+- Read-only shell commands never ask, in the main agent and every
+  subagent: each segment of a `&&`/`||`/`;`/`|` chain must be a read-only
+  program from a table (`ls`, `cat`, `grep`, `rg`, `find` without
+  `-exec`/`-delete`, `git status/log/diff/show/branch`, `git config` reads,
+  `sed -n`-style printing, `<tool> --version`, …), with no redirection to a
+  file (`>/dev/null` and `2>&1` are fine), no command or process
+  substitution, subshell, here-doc, or variable assignment. Allow, ask,
+  and deny rules apply to each segment too. Plans offer `Yes, and auto-accept edits` / `Yes, and manually
   approve edits` / `No, keep planning`.
 - The last row, `No, and tell Meccha what to do differently (esc)`, opens an
   optional note. Enter with no note, Esc, or Ctrl+C rejects the call **and
@@ -431,7 +453,13 @@ Permission and question dialogs are arrow-key menus:
   told the call was rejected and to wait). Enter with a note denies the call
   and the turn continues with the note (tool result starts `User denied`).
 - Calls that cannot run in parallel go dialog → run → result one at a time.
-  Subagents use the same dialog, titled `Bash command · Explore subagent`.
+  Subagents use the same dialog, titled `Bash command · Explore subagent`;
+  the first one prints the agent's `● Task(description) · type` row (muted
+  bullet) above it, and the finished block replaces that row.
+- `/permissions` lists the mode, the session's "don't ask again" grants (as
+  rules, e.g. `Bash(cargo test:*)`), and the allow/ask/deny rules from
+  settings; choosing one offers to remove it (settings rules are removed
+  for the session only). `/permissions remove <rule>` does the same.
 - Questions (AskUserQuestion) use the same frame: header as title, `1/3`
   progress on the right, options with muted descriptions, multi-select
   checkboxes (`☐`/`☒`, space toggles), and an `Other` row whose answer is

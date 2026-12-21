@@ -27,7 +27,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/exit", "Quit Meccha"),
     ("Model & permissions", "/model [id]", "Pick a model, or switch to one by id"),
     ("Model & permissions", "/provider", "Show the provider endpoint (secrets hidden)"),
-    ("Model & permissions", "/permissions [mode]", "Pick or set the permission mode"),
+    ("Model & permissions", "/permissions [mode]", "Permission mode, rules, and session grants"),
     ("Model & permissions", "/plan [task]", "Enter plan mode, or plan a task"),
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),

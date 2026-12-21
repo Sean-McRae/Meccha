@@ -165,7 +165,12 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
     };
     match tool {
         "Bash" => {
-            push_wrapped(&mut lines, str_field(input, "command").trim_end(), &text, usize::MAX);
+            // Verbatim: the user approves exactly what runs. Only a leading
+            // `cd <cwd> &&` is dropped and paths under cwd shown relative.
+            let shown = crate::shell::display_command(str_field(input, "command"), &cwd());
+            for part in theme::wrap_verbatim(shown.trim_start_matches(['\n', '\r']), width, 2) {
+                lines.push(text(&part));
+            }
             let description = str_field(input, "description");
             if !description.trim().is_empty() {
                 push_wrapped(&mut lines, description.trim(), &muted, 3);
@@ -742,6 +747,17 @@ mod tests {
         );
         assert_eq!(permission_view("mcp__github__create_issue", &json!({})).title, "MCP tool");
         assert!(!permission_view("ExitPlanMode", &json!({})).allow_always);
+    }
+
+    #[test]
+    fn bash_preview_is_verbatim() {
+        let cwd = cwd();
+        let command = format!(
+            "cd {} && python3 - <<'PY'\nimport sys\n\ndef f():\n    return  1\nPY",
+            cwd.display()
+        );
+        let rows = permission_body("Bash", &json!({"command": command, "description": "Probe"}), "", 60, false);
+        assert_eq!(rows, vec!["python3 - <<'PY'", "import sys", "", "def f():", "    return  1", "PY", "Probe"]);
     }
 
     #[test]
