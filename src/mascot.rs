@@ -280,6 +280,8 @@ pub fn motion(color: bool, tty: bool, no_animation: bool) -> Motion {
 
 /// [`motion`] for this process.
 pub fn current_motion(color: bool) -> Motion {
+    // The fox is drawn in color; monochrome terminals get the text-only box.
+    let color = color && !crate::theme::monochrome();
     let off = std::env::var("MECCHA_NO_ANIMATION")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);

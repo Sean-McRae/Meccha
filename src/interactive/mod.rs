@@ -28,7 +28,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
 
 pub fn term_color_enabled(no_color: bool) -> bool {
-    !no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    theme::styling_enabled(no_color, std::io::stdout().is_terminal())
 }
 
 pub(crate) fn write_out(text: &str) {
