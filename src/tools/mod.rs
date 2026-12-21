@@ -1112,7 +1112,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Edit",
-            "Exact string replacement in a file. Read the file first. old_string must match exactly. If more than one match exists, set replace_all=true or include more context. A backup is saved for /undo.",
+            "Exact string replacement in a file. old_string must match the file's current text exactly (look at the file first with Read or any other tool). If more than one match exists, set replace_all=true or include more context. A backup is saved for /undo.",
             json!({
                 "type": "object",
                 "properties": {
