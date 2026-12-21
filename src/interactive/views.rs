@@ -103,15 +103,6 @@ fn cwd_line(agent: &Agent, max: usize) -> String {
     }
 }
 
-/// The model to show: the configured id, or the protocol when the model is
-/// the `default` placeholder (which is not a real model id).
-pub(crate) fn model_label(agent: &Agent) -> String {
-    match crate::setup::shown_model(&agent.model) {
-        Some(model) => model.to_string(),
-        None => agent.runtime.provider.config.protocol.to_string(),
-    }
-}
-
 /// `model · host` for the welcome box: always the model and where it runs.
 /// The `default` placeholder is not a model name, so it is left out (the
 /// protocol lives in /status).
@@ -400,7 +391,10 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     let max_width = composer_width().max(20);
     let motion = crate::mascot::current_motion(color);
     let text_width = max_width.saturating_sub(4 + crate::mascot::WIDTH + FOX_GAP);
-    let with_fox = motion != crate::mascot::Motion::Hidden && text_width >= FOX_MIN_TEXT;
+    // Narrow or short terminals get the text-only box.
+    let with_fox = motion != crate::mascot::Motion::Hidden
+        && text_width >= FOX_MIN_TEXT
+        && crate::mascot::tall_enough(crate::mascot::term_rows());
     let inner = if with_fox { text_width } else { max_width.saturating_sub(4) };
     // Two columns of indent: a long path fills the box to the rule width.
     let cwd = cwd_line(agent, inner.saturating_sub(2));
@@ -417,7 +411,13 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     let mut fox = WelcomeFox::default();
     if with_fox {
         let painter = crate::mascot::current_painter();
-        let rows = painter.rows(crate::mascot::Pose::default());
+        // An animated fox drops in once the composer is up; until then
+        // its corner of the box is empty.
+        let rows = if motion == crate::mascot::Motion::Animated {
+            painter.blank()
+        } else {
+            painter.rows(crate::mascot::Pose::default())
+        };
         for (plain, styled) in lines.iter_mut() {
             *styled = theme::truncate_visible(styled, text_width);
             if theme::str_width(plain) > text_width {
@@ -482,9 +482,6 @@ pub(crate) fn print_banner_compact(agent: &Agent, color: bool) {
 
 /// Prompts replayed into scrollback when a session is resumed.
 const REPLAY_PROMPTS: usize = 6;
-/// Tool result lines kept under each replayed tool call.
-const REPLAY_RESULT_LINES: usize = 2;
-
 static RESUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// True when this session was resumed in this process (usage counts start
@@ -497,66 +494,79 @@ pub(crate) fn set_resumed(value: bool) {
     RESUMED.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Keep a replayed tool block short: the header, the first result lines, and
-/// a collapse hint pointing at the transcript viewer.
-fn compact_tool_lines(lines: Vec<String>, color: bool) -> Vec<String> {
-    let result_at = lines
-        .iter()
-        .position(|l| crate::viewer::lines::strip_ansi(l).trim_start().starts_with(theme::glyph::RESULT));
-    let Some(start) = result_at else {
-        return lines;
+/// A replayed `Agent` call: the same finished block a live subagent prints
+/// (`● Task(…) · type` / `⎿  Done (N tool uses · 41s)` / report preview).
+fn replay_agent_block(call: &crate::viewer::lines::ToolCall, records: &[SubagentRecord], cwd: &Path, width: usize, color: bool) -> Vec<String> {
+    let result = call.result.as_deref().unwrap_or("");
+    let record = call.subagent_id.as_ref().and_then(|id| records.iter().find(|r| &r.id == id));
+    let background = result.starts_with("Started background agent");
+    if result.starts_with(crate::ui::USER_DENIED_PREFIX) || (background && record.is_none()) {
+        return crate::render::finished_tool_block(&call.name, &call.input, result, call.is_error, false, cwd, width, color);
+    }
+    let field = |key: &str| call.input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let description = record.map(|r| r.description.clone()).filter(|d| !d.trim().is_empty()).unwrap_or_else(|| field("description"));
+    let agent_type = record
+        .map(|r| r.agent_type.clone())
+        .or_else(|| Some(field("subagent_type")).filter(|t| !t.is_empty()))
+        .unwrap_or_else(|| "general-purpose".to_string());
+    let (status, report, duration, uses) = match record {
+        Some(r) => {
+            let status = match r.status.as_str() {
+                "done" | "interrupted" => r.status.clone(),
+                // Still running when the session was saved: it did not finish.
+                "running" => "interrupted".to_string(),
+                _ => "error".to_string(),
+            };
+            let report = if r.report.trim().is_empty() { result.to_string() } else { r.report.clone() };
+            (status, report, crate::viewer::lines::record_duration(r), r.tool_calls)
+        }
+        None => ((if call.is_error { "error" } else { "done" }).to_string(), result.to_string(), 0, 0),
     };
-    let keep = (start + REPLAY_RESULT_LINES).min(lines.len());
-    // Lines the viewer already folded (`… +N lines (enter to expand)`).
-    let folded: usize = lines[keep..]
-        .iter()
-        .filter_map(|l| {
-            let plain = crate::viewer::lines::strip_ansi(l);
-            let rest = plain.trim().strip_prefix(theme::glyph::ELLIPSIS)?.trim().strip_prefix('+')?.to_string();
-            rest.split_whitespace().next()?.parse::<usize>().ok()
-        })
-        .sum();
-    let hidden_rows = lines[keep..]
-        .iter()
-        .filter(|l| !crate::viewer::lines::strip_ansi(l).trim().starts_with(theme::glyph::ELLIPSIS))
-        .count();
-    let hidden = hidden_rows + folded;
-    let mut out: Vec<String> = lines[..keep].to_vec();
-    if hidden > 0 {
-        out.push(format!("     {}", theme::paint_hex(
+    crate::render::subagent_block(&description, &agent_type, &status, &report, duration, uses, width, color)
+}
+
+/// `Conversation compacted` and the first lines of the summary that
+/// replaced the earlier messages.
+fn replay_summary_block(text: &str, width: usize, color: bool) -> Vec<String> {
+    use crate::viewer::lines::{markdown, split_meta, strip_preamble};
+    const PREVIEW: usize = 4;
+    let (_, body) = split_meta(text);
+    // Headings say less than the points under them.
+    let body: String = strip_preamble("conversation_summary", &body)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lines: Vec<String> = markdown(&body, width.saturating_sub(5), false)
+        .into_iter()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut rows: Vec<String> = lines.iter().take(PREVIEW).map(|l| theme::paint_hex(theme::MUTED, l, color)).collect();
+    if lines.len() > PREVIEW {
+        rows.push(theme::paint_hex(
             theme::MUTED,
-            &format!("{} +{hidden} lines (ctrl+o to expand)", theme::glyph::ELLIPSIS),
+            &format!("{} +{} lines (ctrl+o to expand)", theme::glyph::ELLIPSIS, lines.len() - PREVIEW),
             color,
-        )));
+        ));
+    }
+    let mut out = vec![format!(
+        "  {}",
+        theme::paint_hex(theme::MUTED, "Conversation compacted · summary of the earlier messages", color)
+    )];
+    for (i, row) in rows.into_iter().enumerate() {
+        let lead = if i == 0 { format!("  {}  ", theme::paint_hex(theme::SUBTLE, theme::glyph::RESULT, color)) } else { "     ".to_string() };
+        out.push(format!("{lead}{row}"));
     }
     out
 }
 
-/// A tool call with its result shortened the way the live transcript
-/// summarizes it: `Read N lines`, and only the first line of an edit result.
-fn replay_call(call: &crate::viewer::lines::ToolCall) -> crate::viewer::lines::ToolCall {
-    let mut call = call.clone();
-    if call.is_error {
-        return call;
-    }
-    if let Some(result) = &call.result {
-        let summary = match call.name.as_str() {
-            "Read" => Some(format!("Read {}", pluralize(result.lines().count(), "line"))),
-            "Edit" | "MultiEdit" | "NotebookEdit" => result.lines().next().map(|l| l.trim_end_matches('.').to_string()),
-            _ => None,
-        };
-        if summary.is_some() {
-            call.result = summary;
-        }
-    }
-    call
-}
-
 /// The tail of a conversation in the transcript grammar: the last few user
-/// prompts and everything after them, tool results collapsed. Returns the
-/// lines and how many earlier prompts were left out.
+/// prompts and everything after them, each block printed by the same
+/// functions the live renderer uses (adjacent reads merge, denials read
+/// `Denied · "note"`, subagents are one `Done` block). Returns the lines and
+/// how many earlier prompts were left out.
 pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd: &Path, width: usize, color: bool) -> (Vec<String>, usize) {
-    use crate::viewer::lines::{events_from_messages, link_subagents, prose_block, tool_block, Event, RenderCtx};
+    use crate::viewer::lines::{events_from_messages, link_subagents, split_meta, Event};
     let mut events = events_from_messages(messages);
     link_subagents(&mut events, records);
     let prompts: Vec<usize> = events
@@ -567,20 +577,56 @@ pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd
         .collect();
     let skipped = prompts.len().saturating_sub(REPLAY_PROMPTS);
     let start = if skipped > 0 { prompts[skipped] } else { 0 };
-    let ctx = RenderCtx { width, color, cwd, subagents: records };
-    let mut out: Vec<String> = Vec::new();
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    // The run of adjacent Read/search calls the last block shows.
+    let mut group: Vec<(bool, String)> = Vec::new();
     for event in &events[start..] {
         let block: Vec<String> = match event {
             Event::User(text) => user_echo(text.trim(), theme::glyph::USER, theme::MUTED, color)
                 .lines()
                 .map(str::to_string)
                 .collect(),
-            Event::Text(text) => prose_block(text, &ctx),
+            Event::Text(text) => crate::render::prose_rows(text, width, color),
+            Event::Tool(call) if call.name == "Agent" => replay_agent_block(call, records, cwd, width, color),
             Event::Tool(call) => {
-                compact_tool_lines(tool_block(&replay_call(call), true, &ctx).0, color)
+                let result = call.result.as_deref().unwrap_or("");
+                let block = crate::render::finished_tool_block(&call.name, &call.input, result, call.is_error, call.creates, cwd, width, color);
+                let item = call
+                    .result
+                    .as_ref()
+                    .and_then(|_| crate::render::groupable_item(&call.name, &call.input, call.is_error, cwd));
+                match item {
+                    // Adjacent reads and searches merge, as they do live.
+                    Some(item) if !group.is_empty() => {
+                        group.push(item);
+                        blocks.pop();
+                        blocks.push(crate::render::group_block(&group, width, color));
+                        continue;
+                    }
+                    Some(item) => {
+                        blocks.push(block);
+                        group = vec![item];
+                        continue;
+                    }
+                    None => block,
+                }
             }
-            Event::Meta(_) | Event::Thinking(_) | Event::Notice(_) | Event::Report(_) | Event::Compacted => continue,
+            Event::Meta(text) if split_meta(text).0 == "conversation_summary" => replay_summary_block(text, width, color),
+            Event::Meta(text) => match crate::viewer::lines::followup_note(
+                text,
+                &crate::viewer::lines::RenderCtx { width, color, cwd, subagents: records },
+            ) {
+                Some(rows) => rows.into_iter().map(|r| format!("  {r}")).collect(),
+                None => continue,
+            },
+            // Thinking collapses out of scrollback; it never splits a run of reads.
+            Event::Thinking(_) | Event::Notice(_) | Event::Report(_) | Event::Compacted => continue,
         };
+        group.clear();
+        blocks.push(block);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for block in blocks {
         // The user echo carries its own spacing in the live transcript: a
         // blank line before it, none between it and the reply's first block.
         if !out.is_empty() {
@@ -595,8 +641,13 @@ pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd
 /// the session.
 pub(crate) fn print_resumed(agent: &Agent, color: bool) {
     set_resumed(true);
-    let records = agent.state.subagents.lock().unwrap().clone();
-    let (lines, skipped) = replay_lines(&agent.messages, &records, &agent.runtime.cwd, theme::content_width(), color);
+    let mut records = agent.state.subagents.lock().unwrap().clone();
+    for saved in crate::agent::saved_subagent_records(&agent.session_dir) {
+        if !records.iter().any(|r| r.id == saved.id) {
+            records.push(saved);
+        }
+    }
+    let (lines, skipped) = replay_lines(&agent.messages, &records, &agent.runtime.cwd, crate::render::block_width(), color);
     write_out("\n");
     if skipped > 0 {
         out_note(
@@ -618,10 +669,10 @@ pub(crate) fn print_resumed(agent: &Agent, color: bool) {
         .unwrap_or_else(|| agent.session_id.chars().take(8).collect());
     let count = agent.messages.len();
     write_out("\n");
-    out_note(
-        &format!("Resumed \"{}\" · {count} message{}", shorten(&title, 60), if count == 1 { "" } else { "s" }),
-        color,
-    );
+    // One line: the title gives way to the width.
+    let tail = format!("\" · {count} message{}", if count == 1 { "" } else { "s" });
+    let room = crate::render::block_width().saturating_sub(2 + "Resumed \"".len() + theme::str_width(&tail)).max(12);
+    out_note(&format!("Resumed \"{}{tail}", shorten(&title, room - 1)), color);
 }
 
 /// The commands `/help` shows by default, grouped. Everything else is under
@@ -834,13 +885,27 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
         });
     }
     if open_todos {
-        let done = todos
+        let status = |t: &serde_json::Value| t.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let done = todos.iter().filter(|t| status(t) == "completed").count();
+        parts.push(format!("{done} of {} todos done", todos.len()));
+        // Name the open work, so the line reads on its own (after an
+        // interrupt it is the only trace of the plan).
+        let next = todos
             .iter()
-            .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
-            .count();
-        parts.push(format!("todos {done}/{}", todos.len()));
+            .find(|t| status(t) == "in_progress")
+            .or_else(|| todos.iter().find(|t| status(t) == "pending"))
+            .and_then(|t| t.get("content").and_then(|v| v.as_str()))
+            .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|c| !c.is_empty());
+        let room = crate::render::block_width().saturating_sub(2);
+        let fixed = theme::str_width(&parts.join(" · ")) + " · next:  · /todos".len();
+        if let Some(next) = next.filter(|_| room > fixed + 8) {
+            parts.push(format!("next: {}", theme::truncate_visible(&next, room - fixed)));
+        }
+        parts.push("/todos".to_string());
     }
-    Some(format!("\n{}", theme::status_note(&parts.join(" · "), color)))
+    let text = parts.join(" · ");
+    Some(format!("\n{}", theme::status_note(&text, color)))
 }
 
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
@@ -1042,7 +1107,7 @@ pub(crate) fn theme_description(description: &str, background: Option<&str>) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FileDiff {
     pub path: String,
-    /// `M`, `A`, `D`, or `R`.
+    /// `M`, `A`, `D`, `R`, or `?` (untracked).
     pub status: char,
     pub adds: usize,
     pub dels: usize,
@@ -1091,12 +1156,39 @@ pub(crate) fn parse_git_diff(text: &str) -> Vec<FileDiff> {
     files
 }
 
+/// True when a file looks binary the way git decides it: a NUL byte in the
+/// first 8000 bytes.
+fn looks_binary(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0u8; 8000];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    head[..n].contains(&0)
+}
+
+/// True when `path` (relative to `cwd`) sits in a directory tagged as a
+/// cache (`CACHEDIR.TAG`, the Cache Directory Tagging convention used by
+/// pytest, cargo, and others).
+fn in_cache_dir(cwd: &Path, path: &str) -> bool {
+    let full = cwd.join(path);
+    full.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(cwd) && *dir != cwd)
+        .any(|dir| dir.join("CACHEDIR.TAG").is_file())
+}
+
+/// Untracked files `/diff` leaves out: binaries (bytecode, build output,
+/// images nobody has added yet) and anything in a tagged cache directory.
+/// Tracked binaries still show; they are real changes.
+fn hidden_untracked(cwd: &Path, path: &str) -> bool {
+    looks_binary(&cwd.join(path)) || in_cache_dir(cwd, path)
+}
+
 /// An untracked file as an all-additions diff.
 fn untracked_diff(cwd: &Path, path: &str) -> FileDiff {
     let bytes = std::fs::read(cwd.join(path)).unwrap_or_default();
     let mut file = FileDiff {
         path: path.to_string(),
-        status: 'A',
+        status: '?',
         adds: 0,
         dels: 0,
         body: String::new(),
@@ -1134,8 +1226,10 @@ fn git_output(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Tracked changes against HEAD plus untracked files, optionally limited to `path`.
-pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<Vec<FileDiff>, String> {
+/// Tracked changes against HEAD plus untracked files, optionally limited to
+/// `path`, and how many untracked files were left out (see
+/// [`hidden_untracked`]).
+pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<(Vec<FileDiff>, usize), String> {
     let has_head = git_output(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
     let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
     if has_head {
@@ -1149,12 +1243,17 @@ pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<V
     if !path.is_empty() {
         untracked_args.extend(["--", path]);
     }
+    let mut hidden = 0;
     if let Ok(list) = git_output(cwd, &untracked_args) {
         for name in list.lines().filter(|l| !l.trim().is_empty()) {
-            files.push(untracked_diff(cwd, name));
+            if hidden_untracked(cwd, name) {
+                hidden += 1;
+            } else {
+                files.push(untracked_diff(cwd, name));
+            }
         }
     }
-    Ok(files)
+    Ok((files, hidden))
 }
 
 /// Diffs longer than this many rows print the summary only.
@@ -1175,22 +1274,26 @@ fn diff_counts(adds: usize, dels: usize, binary: bool, color: bool) -> String {
 }
 
 pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
-    let files = match working_tree_diff(cwd, path) {
-        Ok(files) => files,
+    let (files, hidden) = match working_tree_diff(cwd, path) {
+        Ok(found) => found,
         Err(err) => {
             out_err(&err, color);
             return;
         }
     };
+    let hidden_note = (hidden > 0).then(|| {
+        format!("{} not shown (binary or cache)", pluralize(hidden, "untracked file"))
+    });
     if files.is_empty() {
-        out_note(
-            &if path.is_empty() {
-                "No changes in the working tree".to_string()
-            } else {
-                format!("No changes in {path}")
-            },
-            color,
-        );
+        let mut note = if path.is_empty() {
+            "No changes in the working tree".to_string()
+        } else {
+            format!("No changes in {path}")
+        };
+        if let Some(hidden) = &hidden_note {
+            note.push_str(&format!(" · {hidden}"));
+        }
+        out_note(&note, color);
         return;
     }
     let width = out_width();
@@ -1216,6 +1319,7 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
         let hex = match file.status {
             'A' => theme::SUCCESS,
             'D' => theme::ERROR,
+            '?' => theme::MUTED,
             _ => theme::WARNING,
         };
         write_out(&format!(
@@ -1231,7 +1335,14 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
         .filter(|f| !f.body.is_empty())
         .map(|f| (f, crate::render::unified_diff_lines(&f.body, body_width, color)))
         .collect();
+    let print_hidden = || {
+        if let Some(note) = &hidden_note {
+            write_out("\n");
+            out_note(note, color);
+        }
+    };
     if rendered.is_empty() {
+        print_hidden();
         return;
     }
     // Print whole files while they fit the budget; name the rest so one
@@ -1266,6 +1377,7 @@ pub(crate) fn print_git_diff(cwd: &Path, path: &str, color: bool) {
             color,
         );
     }
+    print_hidden();
 }
 
 // ── /doctor ─────────────────────────────────────────────────────────────────
@@ -1748,11 +1860,34 @@ pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_marks_untracked_and_hides_binaries_and_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            Command::new("git").current_dir(root).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            return; // git is not installed
+        }
+        std::fs::write(root.join("new.py"), "print('hi')\n").unwrap();
+        std::fs::create_dir_all(root.join("pkg/__pycache__")).unwrap();
+        std::fs::write(root.join("pkg/__pycache__/a.cpython-312.pyc"), b"\x00\x01binary").unwrap();
+        std::fs::create_dir_all(root.join(".tool_cache/v")).unwrap();
+        std::fs::write(root.join(".tool_cache/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        std::fs::write(root.join(".tool_cache/v/notes.txt"), "cached\n").unwrap();
+        let (files, hidden) = working_tree_diff(root, "").unwrap();
+        let shown: Vec<(char, &str)> = files.iter().map(|f| (f.status, f.path.as_str())).collect();
+        assert_eq!(shown, vec![('?', "new.py")]);
+        assert_eq!(hidden, 3);
+    }
     use chrono::{TimeZone, Utc};
 
     #[test]
     fn welcome_fox_sits_left_of_centered_text_and_is_measured() {
-        let fox: Vec<String> = (0..crate::mascot::ROWS).map(|i| format!("{i}").repeat(crate::mascot::WIDTH)).collect();
+        let fox: Vec<String> =
+            (0..crate::mascot::ROWS).map(|i| char::from(b'a' + i as u8).to_string().repeat(crate::mascot::WIDTH)).collect();
         let text = vec![
             ("title".to_string(), "title".to_string()),
             (String::new(), String::new()),
@@ -1764,8 +1899,9 @@ mod tests {
         assert_eq!(fox_top, 0);
         // Text centered on the fox, after the art and a gap.
         let pad = " ".repeat(crate::mascot::WIDTH + FOX_GAP);
-        assert_eq!(lines[2].1, format!("{}{}title", fox[2], " ".repeat(FOX_GAP)));
-        assert_eq!(lines[2].0, format!("{pad}title"));
+        let mid = (crate::mascot::ROWS - text.len()) / 2;
+        assert_eq!(lines[mid].1, format!("{}{}title", fox[mid], " ".repeat(FOX_GAP)));
+        assert_eq!(lines[mid].0, format!("{pad}title"));
         assert_eq!(lines[0].0.trim(), "");
         // Count rows from the fox's top row to the cursor in the real box.
         let boxed = content_box(&lines, theme::BRAND, 100, false);
@@ -1773,10 +1909,10 @@ mod tests {
         let below = boxed[start..].matches('\n').count();
         assert_eq!(below, fox_rows_up(lines.len(), fox_top));
         // Taller text (a provider problem): the fox is centered instead.
-        let tall: Vec<(String, String)> = (0..12).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
+        let tall: Vec<(String, String)> = (0..14).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
         let (lines, fox_top) = fox_beside(&fox, &tall);
-        assert_eq!(lines.len(), 12);
-        assert_eq!(fox_top, (12 - crate::mascot::ROWS) / 2);
+        assert_eq!(lines.len(), 14);
+        assert_eq!(fox_top, (14 - crate::mascot::ROWS) / 2);
         let boxed = content_box(&lines, theme::BRAND, 100, false);
         let start = boxed.find(&fox[0]).unwrap();
         assert_eq!(boxed[start..].matches('\n').count(), fox_rows_up(lines.len(), fox_top));
@@ -1814,12 +1950,72 @@ mod tests {
     }
 
     #[test]
-    fn replay_summarizes_reads_and_edits() {
-        use crate::viewer::lines::ToolCall;
-        let read = ToolCall { name: "Read".into(), result: Some("a\nb\nc".into()), ..ToolCall::default() };
-        assert_eq!(replay_call(&read).result.as_deref(), Some("Read 3 lines"));
-        let edit = ToolCall { name: "Edit".into(), result: Some("Updated x.\n--- before".into()), ..ToolCall::default() };
-        assert_eq!(replay_call(&edit).result.as_deref(), Some("Updated x"));
+    fn replay_renders_tool_calls_like_the_live_transcript() {
+        use crate::provider::Block;
+        use serde_json::json;
+        let call = |id: &str, name: &str, input: serde_json::Value| Block::ToolUse { id: id.into(), name: name.into(), input };
+        let result = |id: &str, text: &str, is_error: bool| Block::ToolResult {
+            tool_use_id: id.into(),
+            content: text.into(),
+            is_error,
+        };
+        let messages = vec![
+            Message::user_text("fix it"),
+            Message::assistant_blocks(vec![
+                call("1", "Read", json!({"file_path": "/w/a.py"})),
+                call("2", "Glob", json!({"pattern": "**/*"})),
+                call("3", "Read", json!({"file_path": "/w/b.py"})),
+            ]),
+            Message::user_blocks(vec![
+                result("1", "     1\tx = 1\n     2\ty = 2", false),
+                result("2", "a.py\nb.py", false),
+                result("3", "     1\tz = 3", false),
+            ]),
+            Message::assistant_blocks(vec![call("4", "Edit", json!({"file_path": "/w/a.py", "old_string": "x", "new_string": "w"}))]),
+            Message::user_blocks(vec![result(
+                "4",
+                "Updated a.py.\n--- before\n+++ after\n@@ -1,2 +1,2 @@\n-x = 1\n+w = 1\n y = 2\n",
+                false,
+            )]),
+            Message::assistant_blocks(vec![
+                call("5", "Bash", json!({"command": "cd /w && python3 -m pytest -q", "description": "Run tests"})),
+                call("6", "Bash", json!({"command": "rm -rf build"})),
+            ]),
+            Message::user_blocks(vec![
+                result("5", "stderr:\nsh: 1: pytest: not found\n\nExit code: 127", true),
+                result("6", &crate::ui::denial_message("Bash", Some("keep the build")), true),
+            ]),
+            Message::assistant_blocks(vec![call(
+                "7",
+                "Agent",
+                json!({"description": "Review store", "subagent_type": "code-reviewer", "prompt": "review"}),
+            )]),
+            Message::user_blocks(vec![result("7", "## Findings\n\nThe store loses ids after a delete.\n\n[agent_id: abc-sub-1]", false)]),
+        ];
+        let (lines, _) = replay_lines(&messages, &[], Path::new("/w"), 80, false);
+        let text = lines.join("\n");
+        assert!(text.contains("● Read 2 files, searched 1 pattern"), "{text}");
+        assert!(text.contains("⎿  a.py, b.py (ctrl+o to expand)"), "{text}");
+        assert!(text.contains("Updated a.py with 1 addition and 1 removal"), "{text}");
+        assert!(text.contains("● Bash(python3 -m pytest -q)"), "{text}");
+        assert!(text.contains("⎿  Error: Exit code 127"), "{text}");
+        assert!(text.contains("● Bash(rm -rf build)\n  ⎿  Denied · \"keep the build\""), "{text}");
+        assert!(text.contains("● Task(Review store) · code-reviewer\n  ⎿  Done\n"), "{text}");
+        assert!(text.contains("The store loses ids after a delete."), "{text}");
+        assert!(!text.contains("agent_id") && !text.contains("## Findings"), "{text}");
+        assert!(lines.iter().all(|l| theme::str_width(l) <= 80), "{text}");
+    }
+
+    #[test]
+    fn replay_of_a_compacted_session_shows_the_summary() {
+        let messages = vec![
+            Message::user_text("<conversation_summary>\nThis summary replaces earlier messages.\n\nWe built the parser.\n</conversation_summary>"),
+            Message::assistant_text("Understood. I will continue from this summary."),
+        ];
+        let (lines, _) = replay_lines(&messages, &[], Path::new("/w"), 80, false);
+        let text = lines.join("\n");
+        assert!(text.contains("Conversation compacted"), "{text}");
+        assert!(text.contains("We built the parser."), "{text}");
     }
 
     #[test]

@@ -470,7 +470,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 text,
                 is_error,
             } => {
-                if verbose_text {
+                if verbose_text && kind != "prompt" {
                     let label = name.unwrap_or_else(|| kind.clone());
                     let line = format!("{agent_type} {label}: {}", one_line(&text, 160));
                     let body = if is_error {
@@ -789,7 +789,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "Write" => (if creates { "Create" } else { "Update" }.into(), path("file_path")),
         "Edit" | "MultiEdit" => ("Update".into(), path("file_path")),
         "NotebookEdit" => ("Update".into(), path("notebook_path")),
-        "Bash" => ("Bash".into(), flat(input_str(input, "command"))),
+        "Bash" => ("Bash".into(), bash_display(input_str(input, "command"), cwd)),
         "Grep" => ("Search".into(), search_target(input, cwd)),
         "Glob" => ("Find".into(), search_target(input, cwd)),
         "WebFetch" => ("Fetch".into(), input_str(input, "url").to_string()),
@@ -828,6 +828,51 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
     }
 }
 
+/// A shell command as headers and activity rows show it: on one line, and
+/// without a leading `cd <dir> &&` (or `;`) when `<dir>` is the working
+/// directory the command runs in anyway.
+pub fn bash_display(command: &str, cwd: &Path) -> String {
+    let flat = flat(command);
+    strip_cd_prefix(&flat, cwd).unwrap_or(&flat).to_string()
+}
+
+fn strip_cd_prefix<'a>(command: &'a str, cwd: &Path) -> Option<&'a str> {
+    let rest = command.strip_prefix("cd ")?.trim_start();
+    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'');
+    let (dir, after) = match quote {
+        Some(q) => {
+            let body = &rest[1..];
+            let end = body.find(q)?;
+            (&body[..end], &body[end + 1..])
+        }
+        None => {
+            let end = rest.find(|c: char| c.is_whitespace() || c == ';' || c == '&').unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        }
+    };
+    let after = after.trim_start();
+    let tail = after.strip_prefix("&&").or_else(|| after.strip_prefix(';'))?.trim_start();
+    (!tail.is_empty() && same_dir(dir, cwd)).then_some(tail)
+}
+
+/// `dir` names the working directory (`.`, the path itself, or a path that
+/// resolves to it through symlinks).
+fn same_dir(dir: &str, cwd: &Path) -> bool {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "." || Path::new(trimmed) == cwd {
+        return true;
+    }
+    let path = Path::new(trimmed);
+    let full = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+    match (std::fs::canonicalize(&full), std::fs::canonicalize(cwd)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// `pattern`, ` in path` when one is given, and the Grep file filter:
 /// `Decimal in src, *.py`. Shared by tool headers and subagent rows.
 fn search_target(input: &serde_json::Value, cwd: &Path) -> String {
@@ -850,11 +895,14 @@ fn is_path_tool(name: &str) -> bool {
     matches!(name, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
 }
 
-/// `● Verb(target)` fitted to `width`, with the bullet in `bullet_hex`.
+/// `● Verb(target)` fitted to one row of `width`, with the bullet in
+/// `bullet_hex`. When the target does not fit, `alt` (the call's own short
+/// description, if it has one) is shown instead of a cut-off target.
 fn header_line(
     name: &str,
     verb: &str,
     target: &str,
+    alt: &str,
     bullet_hex: &str,
     width: usize,
     color: bool,
@@ -867,6 +915,9 @@ fn header_line(
     let room = width.saturating_sub(theme::str_width(verb) + 5).max(8);
     let shown = if is_path_tool(name) {
         theme::fit_path(target, room)
+    } else if theme::str_width(target) > room && !alt.is_empty() {
+        // A call that says what it does reads better than a cut-off target.
+        clip(alt, room)
     } else {
         clip(target, room)
     };
@@ -882,13 +933,122 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
     match name {
         "Read" | "Write" | "Edit" | "MultiEdit" => input_str(input, "file_path").to_string(),
         "NotebookEdit" => input_str(input, "notebook_path").to_string(),
-        "Bash" => flat(input_str(input, "command")),
+        "Bash" => {
+            // Commands that start alike (`cd <dir> && …`) look the same once
+            // a narrow row cuts them off: the call's own description, when
+            // it has one, says what each is doing.
+            let description = flat(input_str(input, "description"));
+            if description.is_empty() {
+                bash_display(input_str(input, "command"), &std::env::current_dir().unwrap_or_default())
+            } else {
+                description
+            }
+        }
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
         _ => permission_target(name, input),
     }
 }
 
 // ── Result blocks ──────────────────────────────────────────────────────────
+
+/// `● Verb(target)` for a tool call, fitted to one row of `width`. Shared by
+/// the live renderer and the `/resume` replay.
+pub fn tool_header(
+    name: &str,
+    input: &serde_json::Value,
+    cwd: &Path,
+    creates: bool,
+    bullet_hex: &str,
+    width: usize,
+    color: bool,
+) -> String {
+    let (verb, target) = tool_label(name, input, cwd, creates);
+    let alt = flat(input_str(input, "description"));
+    header_line(name, &verb, &target, &alt, bullet_hex, width, color)
+}
+
+/// The rows under a finished tool call's header (connected with `⎿`), each
+/// fitted to `width`.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_result_block_rows(
+    name: &str,
+    input: &serde_json::Value,
+    output: &str,
+    is_error: bool,
+    cwd: &Path,
+    width: usize,
+    verbose: bool,
+    color: bool,
+) -> Vec<String> {
+    let ctx = ResultCtx { name, input, cwd, width: width.saturating_sub(5), verbose, color };
+    tool_result_rows(&ctx, output, is_error).into_iter().map(|row| clip(&row, width)).collect()
+}
+
+/// What a permission dialog left under a call the user denied, recovered
+/// from the tool result: `(bullet, rows)`. `None` when it was not a denial.
+fn denial_rows(name: &str, output: &str, width: usize, color: bool) -> Option<(&'static str, Vec<String>)> {
+    let rest = output.strip_prefix(crate::ui::USER_DENIED_PREFIX)?;
+    let muted = |s: &str| theme::paint_hex(theme::MUTED, s, color);
+    let plan = name == "ExitPlanMode";
+    if rest.contains("stopped the turn") {
+        let row = format!(
+            "{}{}",
+            theme::paint_hex(theme::ERROR, "Interrupted", color),
+            muted(" · What should Meccha do instead?")
+        );
+        return Some((theme::ERROR, under(vec![row], color)));
+    }
+    let note = rest.split_once("The user said: ").map(|(_, note)| flat(note));
+    let label = if plan { muted("Kept planning") } else { theme::paint_hex(theme::ERROR, "Denied", color) };
+    let row = match note {
+        Some(note) => {
+            let shown = theme::truncate_visible(&note, width.saturating_sub(20).max(20));
+            format!("{label}{}", muted(&format!(" · \"{shown}\"")))
+        }
+        None => label,
+    };
+    Some((if plan { theme::MUTED } else { theme::ERROR }, under(vec![row], color)))
+}
+
+/// A finished tool call as one scrollback block, the way the live renderer
+/// prints it: header with a green/red bullet, then the result summary. A
+/// denial shows the dialog's outcome line (`Denied · "note"`).
+#[allow(clippy::too_many_arguments)]
+pub fn finished_tool_block(
+    name: &str,
+    input: &serde_json::Value,
+    output: &str,
+    is_error: bool,
+    creates: bool,
+    cwd: &Path,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    let (bullet, rows) = match denial_rows(name, output, width, color) {
+        Some(denied) => denied,
+        None => (
+            if is_error { theme::ERROR } else { theme::SUCCESS },
+            tool_result_block_rows(name, input, output, is_error, cwd, width, false, color),
+        ),
+    };
+    let mut block = vec![tool_header(name, input, cwd, creates, bullet, width, color)];
+    block.extend(rows);
+    block
+}
+
+/// A successful Read or search that can join a run of adjacent ones:
+/// `(is_read, label)`.
+pub fn groupable_item(name: &str, input: &serde_json::Value, is_error: bool, cwd: &Path) -> Option<(bool, String)> {
+    if is_error {
+        return None;
+    }
+    match name {
+        "Read" => Some((true, theme::display_path(input_str(input, "file_path"), cwd))),
+        "Grep" | "Glob" => Some((false, search_target(input, cwd))),
+        _ => None,
+    }
+}
+
 
 /// Attach the `  ⎿  ` connector to the first row and indent the rest.
 fn under(rows: Vec<String>, color: bool) -> Vec<String> {
@@ -1422,8 +1582,12 @@ fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
         }
         let clean = sanitize(line);
         let shown = clip(&clean, ctx.width);
-        rows.push(if stderr || (is_error && !structured) {
+        // Programs write progress and warnings to stderr too: it is only
+        // an error when the command failed.
+        rows.push(if is_error && (stderr || !structured) {
             theme::paint_hex(theme::ERROR, &shown, color)
+        } else if stderr {
+            theme::paint_hex(theme::MUTED, &shown, color)
         } else {
             theme::paint_hex(theme::TEXT, &shown, color)
         });
@@ -1436,8 +1600,13 @@ fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
         rows.remove(0);
     }
     let mut result = Vec::new();
-    if let Some(code) = exit_code.filter(|c| c != "0") {
-        result.push(theme::paint_hex(theme::ERROR, &format!("Exit code {code}"), color));
+    match exit_code.filter(|c| c != "0") {
+        Some(code) if is_error => {
+            result.push(theme::paint_hex(theme::ERROR, &format!("Error: Exit code {code}"), color))
+        }
+        // A non-zero exit that means "nothing found" (grep, diff) is not a failure.
+        Some(code) => result.push(ctx.muted(&format!("Exit code {code}"))),
+        None => {}
     }
     if rows.is_empty() && result.is_empty() {
         result.push(ctx.muted("(No content)"));
@@ -2537,7 +2706,7 @@ struct ReadGroup {
 }
 
 /// `● Read 3 files, searched 2 patterns` / `⎿  a.py, b.py, … (ctrl+o to expand)`.
-fn group_block(items: &[(bool, String)], width: usize, color: bool) -> Vec<String> {
+pub fn group_block(items: &[(bool, String)], width: usize, color: bool) -> Vec<String> {
     let reads = items.iter().filter(|(r, _)| *r).count();
     let searches = items.len() - reads;
     let mut parts = Vec::new();
@@ -2553,30 +2722,121 @@ fn group_block(items: &[(bool, String)], width: usize, color: bool) -> Vec<Strin
         ));
     }
     let header = format!("{} {}", theme::paint_hex(theme::SUCCESS, theme::glyph::BULLET, color), parts.join(", "));
-    // Names in call order, as many as fit, then the expand hint.
-    let room = width.saturating_sub(5 + 2 + theme::str_width(COLLAPSE_HINT) + 3);
-    let mut shown = String::new();
-    let mut all = true;
-    for (_, label) in items {
-        let next = if shown.is_empty() { label.clone() } else { format!("{shown}, {label}") };
-        if theme::str_width(&next) > room {
-            all = false;
-            break;
-        }
-        shown = next;
-    }
-    if shown.is_empty() {
-        shown = clip(&items[0].1, room.max(8));
-        all = items.len() == 1;
-    }
-    let detail = if all {
-        format!("{shown} {COLLAPSE_HINT}")
+    // The files read, in call order (search patterns are counted above,
+    // not listed as files; a run of searches alone lists its patterns), as
+    // many as fit the width, then the expand hint.
+    let names: Vec<&str> = items
+        .iter()
+        .filter(|(is_read, _)| *is_read || reads == 0)
+        .map(|(_, label)| label.as_str())
+        .collect();
+    let room = width.saturating_sub(5);
+    let hint_w = theme::str_width(COLLAPSE_HINT) + 1;
+    let all = names.join(", ");
+    let detail = if theme::str_width(&all) + hint_w <= room {
+        format!("{all} {COLLAPSE_HINT}")
     } else {
-        format!("{shown}, {} {COLLAPSE_HINT}", theme::glyph::ELLIPSIS)
+        let more = format!(", {} {COLLAPSE_HINT}", theme::glyph::ELLIPSIS);
+        let mut shown = String::new();
+        for name in &names {
+            let next = if shown.is_empty() { name.to_string() } else { format!("{shown}, {name}") };
+            if theme::str_width(&next) + theme::str_width(&more) > room {
+                break;
+            }
+            shown = next;
+        }
+        if shown.is_empty() {
+            let first = clip(names[0], room.saturating_sub(theme::str_width(&more)).max(8));
+            format!("{first}{more}")
+        } else {
+            format!("{shown}{more}")
+        }
     };
     let mut block = vec![header];
     block.extend(under(vec![theme::paint_hex(theme::MUTED, &detail, color)], color));
     block
+}
+
+/// `● Task(description) · type` / `⎿  Done (N tool uses · 41s)`, then the
+/// report's first line of substance and the collapse hint. Live subagents and
+/// replayed ones print the same block.
+#[allow(clippy::too_many_arguments)]
+pub fn subagent_block(
+    description: &str,
+    agent_type: &str,
+    status: &str,
+    summary: &str,
+    duration_ms: u64,
+    uses: usize,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    let ok = status == "done";
+    let description = flat(description);
+    let mut header = header_line(
+        "Agent",
+        "Task",
+        &description,
+        "",
+        if ok { theme::SUCCESS } else { theme::ERROR },
+        width.saturating_sub(theme::str_width(agent_type) + 3),
+        color,
+    );
+    if !agent_type.is_empty() && agent_type != "general-purpose" {
+        header.push_str(&theme::paint_hex(theme::MUTED, &format!(" · {agent_type}"), color));
+    }
+    let counts = format!("({} · {})", plural(uses, "tool use", "tool uses"), short_elapsed(duration_ms / 1000));
+    let width = width.saturating_sub(5);
+    let label = match status {
+        "done" => theme::paint_hex(theme::TEXT, "Done", color),
+        "interrupted" => theme::paint_hex(theme::ERROR, "Interrupted", color),
+        _ => theme::paint_hex(theme::ERROR, "Failed", color),
+    };
+    // A replayed agent whose counts were not saved shows none.
+    let mut rows = vec![if uses == 0 && duration_ms == 0 {
+        label
+    } else {
+        format!("{label} {}", theme::paint_hex(theme::MUTED, &counts, color))
+    }];
+    let lines: Vec<String> = summary
+        .lines()
+        .map(|l| sanitize(l.trim()))
+        .filter(|l| !l.is_empty() && !l.starts_with("[agent_id:"))
+        .collect();
+    if let Some(first) = report_preview(&lines) {
+        let base = Style { fg: Some(if ok { theme::MUTED } else { theme::ERROR }), ..Style::default() };
+        let mut chars = parse_inline(&first, base);
+        for (_, style) in chars.iter_mut() {
+            style.bold = false;
+            style.code = false;
+        }
+        rows.push(clip(&render_styled(&chars, color), width));
+        if lines.len() > 1 {
+            rows.push(collapse_hint(lines.len() - 1, color));
+        }
+    }
+    let mut block = vec![header];
+    block.extend(under(rows, color));
+    block
+}
+
+/// Assistant prose as scrollback shows it (`● ` then markdown), the same
+/// rows a streamed reply prints. Used by the `/resume` replay.
+pub fn prose_rows(text: &str, width: usize, color: bool) -> Vec<String> {
+    let mut md = Markdown::new(width, color);
+    let mut rows = Vec::new();
+    for line in text.trim_end().lines() {
+        rows.extend(md.push_line(line));
+    }
+    rows.extend(md.finish());
+    rows
+}
+
+/// Layout width of scrollback blocks: the content width, one column short of
+/// the terminal edge, so streamed prose shown in the live region is never
+/// clipped with `…` and rows never fill the last column.
+pub fn block_width() -> usize {
+    theme::content_width().min(crate::input::screen_cols().saturating_sub(1)).max(20)
 }
 
 struct SubagentView {
@@ -2595,10 +2855,21 @@ struct SubagentView {
     /// reports exact counts.
     seen_chars: usize,
     tokens: Option<usize>,
+    /// When its last tool returned, while no newer activity has arrived: the
+    /// agent is waiting on its model again.
+    tool_returned: Option<Instant>,
     /// When it finished: the panel shows ✓/✗ briefly, then collapses it.
     done_at: Option<Instant>,
     final_secs: u64,
+    /// Its `● Task(…)` row was printed above one of its dialogs, at this
+    /// scrollback position and width.
+    header_printed: bool,
+    header_seq: u64,
+    header_width: usize,
 }
+
+/// Silence after which the status line says `waiting for model`.
+const MODEL_SILENCE: Duration = Duration::from_secs(4);
 
 /// How long a finished agent stays in the panel.
 const DONE_LINGER: Duration = Duration::from_millis(2500);
@@ -2634,6 +2905,9 @@ struct InteractiveUi {
     composing: bool,
     /// A model request is waiting to be retried: (reason, attempt, when).
     retry: Option<(String, u32, Instant)>,
+    /// When the model last produced anything (a token, a tool call) or a
+    /// tool last returned: a long silence reads `waiting for model`.
+    last_activity: Instant,
 }
 
 impl InteractiveUi {
@@ -2660,6 +2934,7 @@ impl InteractiveUi {
             queued_steers: 0,
             composing: false,
             retry: None,
+            last_activity: Instant::now(),
         }
     }
 
@@ -2667,7 +2942,7 @@ impl InteractiveUi {
     /// edge, so streamed prose shown in the live region is never clipped
     /// with `…` and rows never fill the last column.
     fn width(&self) -> usize {
-        theme::content_width().min(crate::input::screen_cols().saturating_sub(1)).max(20)
+        block_width()
     }
 
     fn cwd(&self) -> PathBuf {
@@ -2852,9 +3127,7 @@ impl InteractiveUi {
     // ── Tools ──
 
     fn header_for(&self, tool: &ToolCall, bullet: &str) -> String {
-        let cwd = self.cwd();
-        let (verb, target) = tool_label(&tool.name, &tool.input, &cwd, tool.creates);
-        header_line(&tool.name, &verb, &target, bullet, self.width(), self.color)
+        tool_header(&tool.name, &tool.input, &self.cwd(), tool.creates, bullet, self.width(), self.color)
     }
 
     fn tool_start(&mut self, id: String, name: String, input: serde_json::Value) {
@@ -2938,18 +3211,7 @@ impl InteractiveUi {
         }
         let cwd = self.cwd();
         let width = self.width();
-        let ctx = ResultCtx {
-            name: &tool.name,
-            input: &tool.input,
-            cwd: &cwd,
-            width: width.saturating_sub(5),
-            verbose: self.opts.verbose,
-            color: self.color,
-        };
-        let rows: Vec<String> = tool_result_rows(&ctx, output, is_error)
-            .into_iter()
-            .map(|row| clip(&row, width))
-            .collect();
+        let rows = tool_result_block_rows(&tool.name, &tool.input, output, is_error, &cwd, width, self.opts.verbose, self.color);
         let bullet = if is_error { theme::ERROR } else { theme::SUCCESS };
         let header = self.header_for(&tool, bullet);
         if self.header_adjacent(&tool) {
@@ -2978,15 +3240,10 @@ impl InteractiveUi {
     /// A successful Read or search that can join a run of adjacent ones:
     /// `(is_read, label)`.
     fn groupable(&self, tool: &ToolCall, is_error: bool) -> Option<(bool, String)> {
-        if is_error || self.opts.verbose {
+        if self.opts.verbose {
             return None;
         }
-        let cwd = self.cwd();
-        match tool.name.as_str() {
-            "Read" => Some((true, theme::display_path(input_str(&tool.input, "file_path"), &cwd))),
-            "Grep" | "Glob" => Some((false, search_target(&tool.input, &cwd))),
-            _ => None,
-        }
+        groupable_item(&tool.name, &tool.input, is_error, &self.cwd())
     }
 
     /// Print a Read/search result, merging it with the block printed just
@@ -3063,8 +3320,12 @@ impl InteractiveUi {
             activity: String::new(),
             seen_chars: 0,
             tokens: None,
+            tool_returned: None,
             done_at: None,
             final_secs: 0,
+            header_printed: false,
+            header_seq: 0,
+            header_width: 0,
         });
     }
 
@@ -3097,9 +3358,14 @@ impl InteractiveUi {
     }
 
     fn subagent_activity(&mut self, id: &str, kind: &str, name: Option<String>, text: &str, is_error: bool) {
+        if kind == "prompt" {
+            self.subagent_prompt(id, text == "open");
+            return;
+        }
         let cwd = self.cwd();
         let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) else { return };
         view.seen_chars += text.chars().count();
+        view.tool_returned = (kind == "tool_result").then(Instant::now);
         // An agent that reports activity holds a slot.
         if matches!(view.phase, crate::panel::Phase::Queued(_)) {
             view.phase = crate::panel::Phase::Running;
@@ -3128,6 +3394,45 @@ impl InteractiveUi {
         }
     }
 
+    /// A subagent's dialog opens (or closes). Its dialog must not appear out
+    /// of nowhere: the first one puts the agent's `● Task(…) · type` row in
+    /// scrollback above it, where the finished block later replaces it.
+    fn subagent_prompt(&mut self, id: &str, open: bool) {
+        if !open {
+            self.prompt_active = false;
+            return;
+        }
+        self.end_thinking();
+        self.end_text();
+        if let Some(index) = self.subagents.iter().position(|s| s.id == id && !s.header_printed && s.done_at.is_none()) {
+            let header = self.subagent_header(&self.subagents[index], theme::MUTED);
+            self.print_block(std::slice::from_ref(&header));
+            let view = &mut self.subagents[index];
+            view.header_printed = true;
+            view.header_seq = crate::input::scrollback_seq();
+            view.header_width = theme::visible_width(&header);
+        }
+        self.prompt_active = true;
+        crate::input::clear_bottom_line();
+        crate::input::prompt_ready();
+    }
+
+    fn subagent_header(&self, view: &SubagentView, bullet: &str) -> String {
+        let mut header = header_line(
+            "Agent",
+            "Task",
+            &flat(&view.description),
+            "",
+            bullet,
+            self.width().saturating_sub(theme::str_width(&view.agent_type) + 3),
+            self.color,
+        );
+        if view.agent_type != "general-purpose" {
+            header.push_str(&theme::paint_hex(theme::MUTED, &format!(" · {}", view.agent_type), self.color));
+        }
+        header
+    }
+
     fn subagent_end(&mut self, id: &str, status: &str, summary: &str, duration_ms: u64, tool_calls: usize) {
         let Some(index) = self.subagents.iter().position(|s| s.id == id) else { return };
         if self.subagents[index].done_at.is_some() {
@@ -3135,6 +3440,15 @@ impl InteractiveUi {
         }
         self.end_thinking();
         self.end_text();
+        // Its Task row is still the last thing above its dialogs: replace it
+        // with the finished block instead of printing the header twice.
+        let view = &self.subagents[index];
+        if view.header_printed && !self.prompt_active && view.header_seq == crate::input::scrollback_seq() {
+            let rows = 1 + view.header_width.div_ceil(theme::terminal_width().max(1)).max(1);
+            if crate::input::retract_rows(rows) {
+                self.subagents[index].header_printed = false;
+            }
+        }
         let block = self.subagent_block(&self.subagents[index], status, summary, duration_ms, tool_calls);
         let view = &mut self.subagents[index];
         // The panel shows ✓/✗ for a moment before the row collapses.
@@ -3159,55 +3473,9 @@ impl InteractiveUi {
         *INTERRUPTED_AGENT_ROW.lock().unwrap() = Some((crate::input::scrollback_seq(), counts));
     }
 
-    /// `● Task(description) · type` / `⎿  Done (N tool uses · 41s)`, then the
-    /// report's first line of substance and the collapse hint.
     fn subagent_block(&self, view: &SubagentView, status: &str, summary: &str, duration_ms: u64, tool_calls: usize) -> Vec<String> {
-        let color = self.color;
-        let ok = status == "done";
-        let mut header = header_line(
-            "Agent",
-            "Task",
-            &flat(&view.description),
-            if ok { theme::SUCCESS } else { theme::ERROR },
-            self.width().saturating_sub(theme::str_width(&view.agent_type) + 3),
-            color,
-        );
-        if view.agent_type != "general-purpose" {
-            header.push_str(&theme::paint_hex(theme::MUTED, &format!(" · {}", view.agent_type), color));
-        }
         let uses = tool_calls.max(view.tool_uses);
-        let counts = format!(
-            "({} · {})",
-            plural(uses, "tool use", "tool uses"),
-            short_elapsed(duration_ms / 1000)
-        );
-        let width = self.width().saturating_sub(5);
-        let label = match status {
-            "done" => theme::paint_hex(theme::TEXT, "Done", color),
-            "interrupted" => theme::paint_hex(theme::ERROR, "Interrupted", color),
-            _ => theme::paint_hex(theme::ERROR, "Failed", color),
-        };
-        let mut rows = vec![format!("{label} {}", theme::paint_hex(theme::MUTED, &counts, color))];
-        let lines: Vec<String> = summary
-            .lines()
-            .map(|l| sanitize(l.trim()))
-            .filter(|l| !l.is_empty() && !l.starts_with("[agent_id:"))
-            .collect();
-        if let Some(first) = report_preview(&lines) {
-            let base = Style { fg: Some(if ok { theme::MUTED } else { theme::ERROR }), ..Style::default() };
-            let mut chars = parse_inline(&first, base);
-            for (_, style) in chars.iter_mut() {
-                style.bold = false;
-                style.code = false;
-            }
-            rows.push(clip(&render_styled(&chars, color), width));
-            if lines.len() > 1 {
-                rows.push(collapse_hint(lines.len() - 1, color));
-            }
-        }
-        let mut block = vec![header];
-        block.extend(under(rows, color));
-        block
+        subagent_block(&view.description, &view.agent_type, status, summary, duration_ms, uses, self.width(), self.color)
     }
 
     // ── Notices and results ──
@@ -3229,6 +3497,26 @@ impl InteractiveUi {
             self.print_block(&[row]);
         }
         self.retry = Some((reason.to_string(), attempt, Instant::now() + Duration::from_millis(delay_ms)));
+    }
+
+    /// A harness follow-up that keeps the turn going (auto-review findings,
+    /// Stop hook feedback) prints as a system note, never as a prompt.
+    fn followup(&mut self, message: &crate::provider::Message) {
+        if message.role != "user" {
+            return;
+        }
+        let text = message.text();
+        if !text.trim_start().starts_with('<') {
+            return;
+        }
+        let cwd = self.cwd();
+        let ctx = crate::viewer::lines::RenderCtx { width: self.width().saturating_sub(2), color: self.color, cwd: &cwd, subagents: &[] };
+        if let Some(rows) = crate::viewer::lines::followup_note(&text, &ctx) {
+            self.end_thinking();
+            self.end_text();
+            let rows: Vec<String> = rows.into_iter().map(|r| format!("  {r}")).collect();
+            self.print_block(&rows);
+        }
     }
 
     fn notice(&mut self, message: &str) {
@@ -3414,18 +3702,6 @@ impl InteractiveUi {
             }
             None => verb,
         };
-        let shimmer_pos = (elapsed_ms / 90) as usize % (verb.chars().count() + 12);
-        let verb_styled: String = if color {
-            verb.chars()
-                .enumerate()
-                .map(|(i, ch)| {
-                    let near = (i as isize - shimmer_pos as isize).abs() <= 1;
-                    theme::paint_hex(if near { theme::BRAND_BRIGHT } else { theme::BRAND }, &ch.to_string(), color)
-                })
-                .collect()
-        } else {
-            verb.clone()
-        };
         // (priority, hint): the elapsed time always stays and "esc to
         // interrupt" goes last; the rest drop lowest priority first.
         let mut hints: Vec<(u8, String)> = vec![(0, short_elapsed(elapsed_ms / 1000))];
@@ -3441,27 +3717,53 @@ impl InteractiveUi {
         }
         if let Some((_, attempt, _)) = &self.retry {
             hints.push((2, format!("attempt {attempt}")));
+        } else if self.waiting_for_model() {
+            // Nothing has arrived for a while: say so instead of showing a
+            // token count that looks frozen.
+            hints.push((2, "waiting for model".to_string()));
         }
         hints.push((1, "esc to interrupt".to_string()));
-        let base_w = 2 + theme::str_width(&verb);
-        loop {
-            let paren = hints.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" · ");
-            if hints.len() <= 1 || base_w + theme::str_width(&paren) + 3 <= width {
-                break;
-            }
+        let paren_w = |hints: &[(u8, String)]| {
+            theme::str_width(&hints.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" · ")) + 3
+        };
+        // Drop hints lowest priority first, but keep `esc to interrupt`
+        // while a shortened verb (at least a word's worth) still fits.
+        const MIN_VERB: usize = 12;
+        let verb_w = theme::str_width(&verb);
+        let fits = |hints: &[(u8, String)], verb_w: usize| 2 + verb_w + paren_w(hints) <= width;
+        while !fits(&hints, verb_w) {
+            let keep_esc = fits(&hints, verb_w.min(MIN_VERB));
             let drop = hints
                 .iter()
                 .enumerate()
-                .filter(|(_, (p, _))| *p > 0)
+                .filter(|(_, (p, _))| *p > 1 || (*p == 1 && !keep_esc))
                 .max_by_key(|(_, (p, _))| *p)
                 .map(|(i, _)| i);
             match drop {
-                Some(i) => {
+                Some(i) if !(keep_esc && hints[i].0 <= 1) => {
                     hints.remove(i);
                 }
-                None => break,
+                _ => break,
             }
         }
+        let verb = if fits(&hints, verb_w) {
+            verb
+        } else {
+            let room = width.saturating_sub(2 + paren_w(&hints)).max(MIN_VERB.min(verb_w));
+            theme::truncate_visible(&verb, room)
+        };
+        let shimmer_pos = (elapsed_ms / 90) as usize % (verb.chars().count() + 12);
+        let verb_styled: String = if color {
+            verb.chars()
+                .enumerate()
+                .map(|(i, ch)| {
+                    let near = (i as isize - shimmer_pos as isize).abs() <= 1;
+                    theme::paint_hex(if near { theme::BRAND_BRIGHT } else { theme::BRAND }, &ch.to_string(), color)
+                })
+                .collect()
+        } else {
+            verb.clone()
+        };
         let hints: Vec<String> = hints.into_iter().map(|(_, h)| h).collect();
         format!(
             "{} {} {}",
@@ -3469,6 +3771,16 @@ impl InteractiveUi {
             verb_styled,
             theme::paint_hex(theme::MUTED, &format!("({})", hints.join(" · ")), color)
         )
+    }
+
+    /// The model has been silent for a while with nothing else running: no
+    /// token, tool call or result for `MODEL_SILENCE`, no tool or subagent
+    /// at work, and no retry pending.
+    fn waiting_for_model(&self) -> bool {
+        self.retry.is_none()
+            && self.tools.is_empty()
+            && self.subagents.iter().all(|s| s.done_at.is_some())
+            && self.last_activity.elapsed() >= MODEL_SILENCE
     }
 
     fn running_tool_rows(&self, width: usize) -> Vec<String> {
@@ -3529,7 +3841,10 @@ impl InteractiveUi {
                 agent_type: view.agent_type.clone(),
                 description: flat(&view.description),
                 phase: view.phase.clone(),
-                activity: view.activity.clone(),
+                activity: match view.tool_returned {
+                    Some(at) if at.elapsed() >= MODEL_SILENCE => "Waiting for model".to_string(),
+                    _ => view.activity.clone(),
+                },
                 elapsed_secs: if view.done_at.is_some() { view.final_secs } else { view.started.elapsed().as_secs() },
                 tokens: view.tokens.unwrap_or(view.seen_chars / 4),
             })
@@ -3604,8 +3919,8 @@ impl InteractiveUi {
         let height = crate::input::terminal_height();
         let color = self.color;
         let steer = crate::input::steer_snapshot();
-        self.queued_steers = steer.as_ref().map(|(_, q)| *q).unwrap_or(0);
-        self.composing = steer.as_ref().map(|(b, _)| !b.is_empty()).unwrap_or(false);
+        self.queued_steers = steer.as_ref().map(|(_, _, q)| *q).unwrap_or(0);
+        self.composing = steer.as_ref().map(|(b, _, _)| !b.is_empty()).unwrap_or(false);
         let mut rows: Vec<String> = Vec::new();
         if let Some(md) = self.md.as_ref() {
             let preview = md.preview(&self.text_buf);
@@ -3627,6 +3942,11 @@ impl InteractiveUi {
             let text = format!("↳ queued: {}", flat(&queued));
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
         }
+        // `/commands` typed mid-turn run when it ends.
+        for queued in crate::input::queued_commands() {
+            let text = format!("↳ after turn: {}", flat(&queued));
+            rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
+        }
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
         // the screen, up to two fifths of it.
@@ -3635,7 +3955,7 @@ impl InteractiveUi {
         let budget = room.min((height * 2 / 5).max(4)).max(2);
         let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
         let (focused, _) = crate::panel::focus_state();
-        if let Some((buffer, queued)) = steer {
+        if let Some((buffer, cursor_at, queued)) = steer {
             let hint = if focused {
                 Some("↑↓ select · enter to view · esc to go back")
             } else if panel.rows.len() > 2 && buffer.is_empty() && queued == 0 {
@@ -3645,7 +3965,7 @@ impl InteractiveUi {
             };
             // Same width as the idle composer (`composer_width`).
             let rule_width = crate::input::screen_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH);
-            rows.extend(turn_composer(&buffer, queued, width, rule_width, color, hint, !focused));
+            rows.extend(turn_composer(&buffer, queued, width, rule_width, color, hint, !focused, cursor_at));
         }
         let first = rows.len();
         let mut targets = Vec::new();
@@ -3662,8 +3982,21 @@ impl InteractiveUi {
     }
 
     fn handle_event(&mut self, event: AgentEvent) -> bool {
+        if matches!(
+            event,
+            AgentEvent::TextDelta(_)
+                | AgentEvent::ThinkingDelta(_)
+                | AgentEvent::AssistantMessage(_)
+                | AgentEvent::ToolStart { .. }
+                | AgentEvent::ToolResult { .. }
+                | AgentEvent::PromptActive(_)
+                | AgentEvent::SubagentEnd { .. }
+        ) {
+            self.last_activity = Instant::now();
+        }
         match event {
-            AgentEvent::Init { .. } | AgentEvent::UserMessage(_) => {}
+            AgentEvent::Init { .. } => {}
+            AgentEvent::UserMessage(message) => self.followup(&message),
             AgentEvent::PromptActive(active) => {
                 if active {
                     self.prompt_opening();
@@ -3822,6 +4155,70 @@ fn split_numbered_item(text: &str) -> Option<(&str, &str)> {
 /// Placeholder in the composer while a turn runs.
 const TURN_PLACEHOLDER: &str = "Message Meccha while it works";
 
+/// Wrap the draft into rows of at most `room` columns without changing a
+/// byte, so the cursor maps onto the screen: each row is a byte range of
+/// `text` (a row's trailing `\n` is not included). Rows break after the last
+/// space that fits, or mid-word when a word is longer than a row. Returns the
+/// rows and the cursor's (row, byte index). A cursor at the end of a full
+/// row moves to a new, empty row so its cell never overflows.
+fn wrap_draft(text: &str, cursor: usize, room: usize) -> (Vec<(usize, usize)>, (usize, usize)) {
+    let room = room.max(1);
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let line_end = line_start + line.len();
+        let mut start = line_start;
+        loop {
+            // Longest prefix of [start, line_end) that fits.
+            let mut width = 0;
+            let mut end = start;
+            let mut last_space: Option<usize> = None;
+            for (offset, ch) in text[start..line_end].char_indices() {
+                let w = theme::char_width(ch).max(if ch == '\t' { 1 } else { 0 });
+                if width + w > room {
+                    break;
+                }
+                width += w;
+                end = start + offset + ch.len_utf8();
+                if ch == ' ' {
+                    last_space = Some(end);
+                }
+            }
+            if end < line_end {
+                if let Some(space) = last_space.filter(|s| *s > start) {
+                    end = space;
+                }
+                if end == start {
+                    // A single character wider than the row.
+                    end = start + text[start..].chars().next().map(char::len_utf8).unwrap_or(1);
+                }
+                rows.push((start, end));
+                start = end;
+            } else {
+                rows.push((start, line_end));
+                break;
+            }
+        }
+        line_start = line_end + 1;
+    }
+    // The cursor's row: the first row that contains it, or ends at it as
+    // the last row of its line.
+    let mut cursor_row = rows.len() - 1;
+    for (index, (start, end)) in rows.iter().copied().enumerate() {
+        let line_ends_here = end == text.len() || text[end..].starts_with('\n');
+        if cursor >= start && (cursor < end || (cursor == end && line_ends_here)) {
+            cursor_row = index;
+            break;
+        }
+    }
+    let (start, end) = rows[cursor_row];
+    if cursor == end && theme::str_width(&text[start..end]) >= room {
+        rows.insert(cursor_row + 1, (end, end));
+        cursor_row += 1;
+    }
+    (rows, (cursor_row, cursor))
+}
+
 /// Rows of the composer kept on screen while a turn runs, so the user can
 /// always type, steer, or queue a follow-up: a blank line, a rule, the `❯`
 /// draft (wrapped, newest rows kept) with a drawn cursor, a rule, and a footer.
@@ -3838,6 +4235,7 @@ pub(crate) fn turn_composer(
     color: bool,
     hint: Option<&str>,
     cursor: bool,
+    cursor_at: usize,
 ) -> Vec<String> {
     const MAX_DRAFT_ROWS: usize = 4;
     let draw_cursor = cursor;
@@ -3859,25 +4257,9 @@ pub(crate) fn turn_composer(
         rows.push(format!("{pointer} {}{}", cursor(&first), theme::paint_hex(theme::SUBTLE, chars.as_str(), color)));
     } else {
         let room = width.saturating_sub(3).max(10);
-        let mut lines: Vec<String> = Vec::new();
-        for (index, part) in buffer.split('\n').enumerate() {
-            let part = part.replace('\t', "    ").replace('\r', "");
-            let wrapped = theme::wrap_plain(&part, room);
-            if wrapped.is_empty() || part.is_empty() {
-                lines.push(String::new());
-            } else {
-                lines.extend(wrapped);
-            }
-            let _ = index;
-        }
-        // The cursor sits after the last character, on its own cell; start a
-        // new row when the last one is full.
-        if lines.last().map(|l| theme::str_width(l) >= room).unwrap_or(false) {
-            lines.push(String::new());
-        }
-        let skip = lines.len().saturating_sub(MAX_DRAFT_ROWS);
-        let last = lines.len() - 1;
-        for (index, line) in lines.iter().enumerate().skip(skip) {
+        let (lines, (cursor_row, cursor_at)) = wrap_draft(buffer, cursor_at.min(buffer.len()), room);
+        let skip = lines.len().saturating_sub(MAX_DRAFT_ROWS).min(cursor_row);
+        for (index, (start, end)) in lines.iter().copied().enumerate().skip(skip).take(MAX_DRAFT_ROWS) {
             let lead = if index == 0 {
                 format!("{pointer} ")
             } else if index == skip {
@@ -3885,12 +4267,24 @@ pub(crate) fn turn_composer(
             } else {
                 "  ".to_string()
             };
-            let text = theme::paint_hex(theme::TEXT, line, color);
-            if index == last {
-                rows.push(format!("{lead}{text}{}", cursor(" ")));
+            let shown = |text: &str| text.replace(['\n', '\t', '\r'], " ");
+            let line = if index == cursor_row {
+                let at = cursor_at.clamp(start, end);
+                let before = shown(&buffer[start..at]);
+                let (under, after) = match buffer[at..end].chars().next() {
+                    Some(ch) if ch != '\n' => (shown(&ch.to_string()), shown(&buffer[at + ch.len_utf8()..end])),
+                    _ => (" ".to_string(), String::new()),
+                };
+                format!(
+                    "{}{}{}",
+                    theme::paint_hex(theme::TEXT, &before, color),
+                    cursor(&under),
+                    theme::paint_hex(theme::TEXT, &after, color)
+                )
             } else {
-                rows.push(format!("{lead}{text}"));
-            }
+                theme::paint_hex(theme::TEXT, &shown(&buffer[start..end]), color)
+            };
+            rows.push(format!("{lead}{line}"));
         }
     }
     rows.push(rule);
@@ -3923,23 +4317,48 @@ pub(crate) fn turn_composer(
 mod tests {
     #[test]
     fn turn_composer_is_always_drawn() {
-        let empty = super::turn_composer("", 0, 60, 60, false, None, true);
+        let empty = super::turn_composer("", 0, 60, 60, false, None, true, 0);
         assert_eq!(empty.len(), 5, "{empty:#?}");
         assert!(empty[2].contains("Message Meccha while it works") || empty[2].contains("essage Meccha"));
-        let typed = super::turn_composer("fix the test", 0, 60, 60, false, None, true);
+        let typed = super::turn_composer("fix the test", 0, 60, 60, false, None, true, 12);
         assert!(typed[2].starts_with("❯ fix the test"), "{typed:#?}");
         assert!(typed[4].contains("enter to send"));
-        let queued = super::turn_composer("", 2, 60, 60, false, None, true);
+        let queued = super::turn_composer("", 2, 60, 60, false, None, true, 0);
         assert!(queued[4].contains("↑ to edit queued"));
     }
 
     #[test]
     fn turn_composer_keeps_the_newest_rows_of_a_long_draft() {
         let long = "word ".repeat(200);
-        let rows = super::turn_composer(&long, 0, 40, 40, false, None, true);
+        let rows = super::turn_composer(&long, 0, 40, 40, false, None, true, long.len());
         // blank, rule, at most 4 draft rows, rule, footer
         assert!(rows.len() <= 8, "{rows:#?}");
         assert!(rows[2].starts_with("… "), "{rows:#?}");
+    }
+
+    #[test]
+    fn draft_wrapping_keeps_every_byte_and_finds_the_cursor() {
+        let text = "fix the typo in the parser\nand tests";
+        let (rows, (row, at)) = super::wrap_draft(text, 2, 12);
+        let joined: String = rows.iter().map(|(s, e)| &text[*s..*e]).collect::<Vec<_>>().join("|");
+        assert_eq!(joined, "fix the |typo in the |parser|and tests");
+        assert_eq!((row, at), (0, 2));
+        // End of a row that wrapped: the cursor is at the start of the next.
+        assert_eq!(super::wrap_draft(text, 8, 12).1 .0, 1);
+        // End of a logical line stays on it.
+        assert_eq!(super::wrap_draft(text, 26, 12).1 .0, 2);
+        // A full last row moves the cursor cell to a new row.
+        let (rows, (row, _)) = super::wrap_draft("abcd", 4, 4);
+        assert_eq!((rows.len(), row), (2, 1));
+        // A long word breaks mid-word.
+        let (rows, _) = super::wrap_draft("abcdefghij", 0, 4);
+        assert_eq!(rows, vec![(0, 4), (4, 8), (8, 10)]);
+    }
+
+    #[test]
+    fn mid_turn_cursor_is_drawn_where_it_is() {
+        let rows = super::turn_composer("fix teh typo", 0, 60, 60, true, None, true, 5);
+        assert!(rows[2].contains("\x1b[7me\x1b[27m"), "{rows:#?}");
     }
 
     use super::*;
@@ -3981,7 +4400,7 @@ mod tests {
 
     #[test]
     fn header_keeps_file_name_when_fitting() {
-        let line = header_line("Read", "Read", "a/very/long/directory/structure/file.rs", theme::SUCCESS, 30, false);
+        let line = header_line("Read", "Read", "a/very/long/directory/structure/file.rs", "", theme::SUCCESS, 30, false);
         assert!(line.ends_with("file.rs)"), "{line}");
         assert!(theme::str_width(&line) <= 30, "{line}");
     }
@@ -4035,10 +4454,58 @@ mod tests {
         let ctx = ResultCtx { name: "Bash", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
         let out = "stdout:\n1\n2\n3\n4\n5\n6\n\nstderr:\nboom\n\nExit code: 2";
         let rows = bash_rows(&ctx, out, true);
-        assert_eq!(rows[0], "Exit code 2");
+        assert_eq!(rows[0], "Error: Exit code 2");
         // The tail (where the verdict is) stays visible; the head collapses.
         assert_eq!(rows[1], "… +5 lines (ctrl+o to expand)");
         assert_eq!(rows.last().unwrap(), "boom");
+    }
+
+    #[test]
+    fn stderr_is_red_only_when_the_command_failed() {
+        let input = serde_json::json!({"command": "x"});
+        let ctx = ResultCtx { name: "Bash", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: true };
+        let red = theme::paint_hex(theme::ERROR, "x", true).split('x').next().unwrap().to_string();
+        let ok = bash_rows(&ctx, "stderr:\nwarning: deprecated\n\nExit code: 0", false);
+        assert!(!ok.iter().any(|r| r.contains(&red)), "{ok:?}");
+        let failed = bash_rows(&ctx, "stderr:\nboom\n\nExit code: 1", true);
+        assert!(failed.iter().all(|r| r.contains(&red)), "{failed:?}");
+        // A benign non-zero exit (grep found nothing) is not an error.
+        let plain = ResultCtx { color: false, ..ctx };
+        assert_eq!(bash_rows(&plain, "(no output)\n\nExit code: 1", false), vec!["Exit code 1"]);
+    }
+
+    #[test]
+    fn bash_headers_drop_cd_into_the_working_directory() {
+        let cwd = Path::new("/work/proj");
+        assert_eq!(bash_display("cd /work/proj && cargo test", cwd), "cargo test");
+        assert_eq!(bash_display("cd \"/work/proj/\" && git   status", cwd), "git status");
+        assert_eq!(bash_display("cd '/work/proj'; ls", cwd), "ls");
+        assert_eq!(bash_display("cd . && ls", cwd), "ls");
+        // Another directory is part of what the command does.
+        assert_eq!(bash_display("cd /tmp && ls", cwd), "cd /tmp && ls");
+        assert_eq!(bash_display("cd /work/proj", cwd), "cd /work/proj");
+        assert_eq!(bash_display("cd /work/projX && ls", cwd), "cd /work/projX && ls");
+    }
+
+    #[test]
+    fn long_targets_fall_back_to_the_description_on_one_row() {
+        let cwd = Path::new("/work/proj");
+        let long = "python3 -m pytest -q tests/test_store.py tests/test_cli.py -k 'search or overdue' --maxfail=1";
+        for width in [40, 60, 80, 120] {
+            let input = serde_json::json!({"command": long, "description": "Run store and CLI tests"});
+            let line = tool_header("Bash", &input, cwd, false, theme::SUCCESS, width, false);
+            assert!(theme::str_width(&line) <= width, "{width}: {line}");
+            assert!(!line.contains('\n'));
+            if width < 100 {
+                assert_eq!(line, "● Bash(Run store and CLI tests)");
+            }
+            // Any tool with a description gets the same treatment.
+            let mcp = serde_json::json!({"query": long, "description": "Search issues"});
+            let line = tool_header("mcp__gh__search", &mcp, cwd, false, theme::SUCCESS, width, false);
+            assert!(theme::str_width(&line) <= width, "{width}: {line}");
+        }
+        let short = serde_json::json!({"command": "ls", "description": "List files"});
+        assert_eq!(tool_header("Bash", &short, cwd, false, theme::SUCCESS, 80, false), "● Bash(ls)");
     }
 
     #[test]
@@ -4170,7 +4637,70 @@ mod tests {
         let items = vec![(true, "calc.py".to_string()), (true, "util.py".to_string()), (false, "def ".to_string())];
         let rows = plain(&group_block(&items, 80, false));
         assert_eq!(rows[0], "● Read 2 files, searched 1 pattern");
-        assert_eq!(rows[1], "  ⎿  calc.py, util.py, def  (ctrl+o to expand)");
+        // Patterns are counted, not listed as files.
+        assert_eq!(rows[1], "  ⎿  calc.py, util.py (ctrl+o to expand)");
+        let searches = vec![(false, "**/*".to_string()), (false, "TODO".to_string())];
+        assert_eq!(plain(&group_block(&searches, 80, false))[1], "  ⎿  **/*, TODO (ctrl+o to expand)");
+    }
+
+    fn test_ui() -> InteractiveUi {
+        InteractiveUi::new(RenderOptions {
+            format: OutputFormat::Text,
+            include_partial: false,
+            verbose: false,
+            interactive: true,
+            color: false,
+            cwd: PathBuf::from("/w"),
+        })
+    }
+
+    #[test]
+    fn status_line_shortens_the_verb_before_dropping_esc() {
+        let mut ui = test_ui();
+        ui.active_form = Some("Adding a search subcommand that filters tasks by substring and tag".into());
+        ui.streamed_chars = 40_000;
+        for width in [50, 60, 80, 100, 160] {
+            let line = ui.status_line(width);
+            assert!(theme::str_width(&line) <= width, "{width}: {line}");
+            assert!(line.contains("esc to interrupt"), "{width}: {line}");
+        }
+        assert!(ui.status_line(160).contains("tokens"));
+        // Too narrow for both: the elapsed time always stays.
+        let tiny = ui.status_line(24);
+        assert!(tiny.contains("(0s)"), "{tiny}");
+    }
+
+    #[test]
+    fn silence_reads_waiting_for_model() {
+        let mut ui = test_ui();
+        ui.streamed_chars = 236;
+        assert!(!ui.status_line(120).contains("waiting for model"));
+        ui.last_activity = Instant::now() - MODEL_SILENCE;
+        assert!(ui.status_line(120).contains("↓ 59 tokens · waiting for model"), "{}", ui.status_line(120));
+        // A running tool is not the model's silence.
+        ui.tool_start("1".into(), "Bash".into(), serde_json::json!({"command": "sleep 9"}));
+        ui.last_activity = Instant::now() - MODEL_SILENCE;
+        assert!(!ui.status_line(120).contains("waiting for model"));
+    }
+
+    #[test]
+    fn grouped_reads_use_the_whole_width() {
+        let items: Vec<(bool, String)> =
+            ["README.md", "todo/cli.py", "todo/store.py", "tests/test_store.py", "tests/test_cli.py", "setup.cfg"]
+                .iter()
+                .map(|n| (true, n.to_string()))
+                .collect();
+        for width in [40, 60, 80, 100, 140] {
+            let row = &plain(&group_block(&items, width, false))[1];
+            assert!(theme::str_width(row) <= width, "{width}: {row}");
+            if row.contains('…') {
+                // The next name would not have fitted.
+                let shown = row.matches(", ").count();
+                let with_next = theme::str_width(row) + theme::str_width(&items[shown].1) + 2;
+                assert!(with_next > width, "{width}: {row}");
+            }
+        }
+        assert!(!plain(&group_block(&items, 140, false))[1].contains('…'));
     }
 
     #[test]

@@ -28,6 +28,34 @@ pub struct Choice {
     pub sample: Option<String>,
 }
 
+/// A label row with `` `code` `` spans (e.g. the rule in "don't ask again
+/// for `cargo test` commands") in `CODE_INLINE`, backticks removed.
+/// `in_code` carries an open span across wrapped rows.
+fn paint_label(part: &str, label_color: &str, focused: bool, in_code: &mut bool, color: bool) -> String {
+    let paint = |text: &str, code: bool| -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let hex = if code { theme::CODE_INLINE } else { label_color };
+        if focused {
+            theme::paint_bold(hex, text, color)
+        } else {
+            theme::paint_hex(hex, text, color)
+        }
+    };
+    if !part.contains('`') && !*in_code {
+        return paint(part, false);
+    }
+    let mut out = String::new();
+    for (i, piece) in part.split('`').enumerate() {
+        if i > 0 {
+            *in_code = !*in_code;
+        }
+        out.push_str(&paint(piece, *in_code));
+    }
+    out
+}
+
 /// Typed text shown on its own line under the row's label while focused.
 #[derive(Clone, Debug)]
 pub struct ChoiceInput {
@@ -612,12 +640,9 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
     };
     let label_rows = theme::wrap_plain(&choice.label, text_w);
     let single = label_rows.len() == 1;
+    let mut in_code = false;
     for (i, part) in label_rows.iter().enumerate() {
-        let mut styled = if focused {
-            theme::paint_bold(label_color, part, color)
-        } else {
-            theme::paint_hex(label_color, part, color)
-        };
+        let mut styled = paint_label(part, label_color, focused, &mut in_code, color);
         if let Some(sample) = choice.sample.as_ref().filter(|_| i == 0 && single) {
             if theme::str_width(part) + 2 + theme::visible_width(sample) <= text_w {
                 styled.push_str("  ");
@@ -746,7 +771,29 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
     let hints = if spec.hints.is_empty() {
         None
     } else {
-        Some(fit_hints(&spec.hints, width.saturating_sub(2), color))
+        // Expanded, the arrows scroll the body and Esc collapses it: the
+        // footer says so instead of describing the choice list.
+        let hints: Vec<(&str, &str)> = if state.expanded && spec.body.is_some() {
+            let mut hints: Vec<(&str, &str)> = spec
+                .hints
+                .iter()
+                .map(|&(key, desc)| match key {
+                    "↑↓" => (key, "to scroll"),
+                    "esc" => (key, "to collapse"),
+                    _ => (key, desc),
+                })
+                .collect();
+            if !hints.iter().any(|(k, _)| *k == "↑↓") {
+                hints.insert(0, ("↑↓", "to scroll"));
+            }
+            if !hints.iter().any(|(k, _)| *k == "esc") {
+                hints.push(("esc", "to collapse"));
+            }
+            hints
+        } else {
+            spec.hints.clone()
+        };
+        Some(fit_hints(&hints, width.saturating_sub(2), color))
     };
 
     // Height budget: frame (2 borders + top/bottom padding) + body + blank +
@@ -769,7 +816,7 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         let end = (start + page).min(total);
         body = body[start..end].to_vec();
         let status = if total > page {
-            format!("{}–{} of {total} · ↑↓ to scroll · ctrl+o to collapse", start + 1, end)
+            format!("{}–{} of {total} · ctrl+o to collapse", start + 1, end)
         } else {
             "ctrl+o to collapse".to_string()
         };
@@ -1070,6 +1117,7 @@ mod tests {
         s.title = Some("Create file".into());
         s.body = Some(Box::new(|_| (1..=52).map(|i| format!("line {i}")).collect()));
         s.body_limit = 16;
+        s.hints = vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")];
         s
     }
 
@@ -1099,6 +1147,8 @@ mod tests {
         assert_eq!(st.scroll, frame.page + 1);
         // Focus did not move, and Esc only collapses.
         assert_eq!(st.focus, 0);
+        let footer = frame.lines.last().unwrap();
+        assert!(footer.contains("to scroll") && footer.contains("to collapse"), "{footer}");
         assert_eq!(st.handle(&s, Key::Esc), None);
         assert!(!st.expanded);
         st.handle(&s, Key::Ctrl('o'));

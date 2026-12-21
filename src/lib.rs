@@ -20,6 +20,7 @@ pub mod render;
 pub mod runtime;
 pub mod schema;
 pub mod select;
+pub mod shell;
 pub mod sessions;
 pub mod setup;
 pub mod swarm;

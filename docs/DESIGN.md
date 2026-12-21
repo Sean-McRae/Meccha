@@ -99,15 +99,24 @@ terminals, drop backgrounds and color only the sign and text.
   Edit/MultiEdit and overwrites, `Create`, `Read`, `Search(pattern in path)`
   for Grep, `Find(**/*.py)` for Glob, `Fetch`, `Web Search`, `Task` for Agent)
   followed by the target in parentheses. Subagent rows use the same labels.
+- A header is one row, never wrapped: a target that does not fit is cut
+  with `…` (paths keep their file name), or replaced by the call's own
+  `description` argument when it has one. Bash headers drop a leading
+  `cd <dir> &&` when `<dir>` is the working directory.
 - A header shown above a permission dialog stays in place when the dialog
   leaves nothing under it, and its bullet turns green/red with the result.
   If anything else must print first, the header is taken back and the call
   prints as one block when it finishes: a header is never printed twice.
 - Adjacent successful Read/search calls merge into one block:
   `● Read 3 files, searched 1 pattern` / `⎿  a.py, b.py, … (ctrl+o to expand)`.
+  The detail row lists the files read (patterns are only counted; a run of
+  searches alone lists its patterns), as many as fit the width.
 - Bash results show the tail of long or failing output (the verdict lives
-  there) under `… +N lines (ctrl+o to expand)`; `Exit code N` comes first, in
-  `ERROR`, and stderr lines are `ERROR` too.
+  there) under `… +N lines (ctrl+o to expand)`. A failed command gets a red
+  bullet and `Error: Exit code N` first, in `ERROR`, with its stderr lines in
+  `ERROR` too; stderr of a command that succeeded is muted, and a non-zero
+  exit that is not a failure (grep finding nothing) reads `Exit code 1`
+  muted.
 - Results show at most a few lines and end with
   `… +N lines (ctrl+o to expand)` when collapsed.
 - Errors render in `ERROR` under `⎿` with the first meaningful line.
@@ -118,7 +127,9 @@ terminals, drop backgrounds and color only the sign and text.
   (headings and filler like "I have everything I need." are skipped), and the
   collapse hint. Auto-review (when enabled) runs once at the end of a turn
   that changed two or more files and has no open todos, as an ordinary
-  `● Task(Review changes) · code-reviewer` block. Their
+  `● Task(Review changes) · code-reviewer` block. When it finds issues, a
+  muted system note `· Auto-review findings` follows (live and on resume),
+  never a `>` prompt; Stop hook feedback reads the same way. Their
   live progress never reaches scrollback, so parallel agents cannot
   interleave.
 - Prose markdown: headings bold (H1 underlined), lists hang-indent under
@@ -156,9 +167,12 @@ Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
 parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
 elapsed time always stays. The verb is a random whimsical word per turn, or
 the `activeForm` of the todo currently in progress. `thinking` and `N
-queued` join the hints when they apply; hints drop lowest priority first
-(thinking, queued, tokens) and `esc to interrupt` stays until
-only the elapsed time fits. Token counts include subagents. Queued steering
+queued` join the hints when they apply; when nothing has arrived for 4s
+(no token, tool call or result) and no tool or subagent is running,
+`waiting for model` joins them instead of a token count that looks frozen.
+Hints drop lowest priority first (thinking, queued, tokens, waiting); a
+long verb is cut with `…` (to about a word) before `esc to interrupt`
+goes, and the elapsed time always stays. Token counts include subagents. Queued steering
 messages wait under the status line as dim `↳ queued: text` rows.
 
 While a model request waits to be retried after a transient failure, the
@@ -196,8 +210,22 @@ A running Bash command streams its last five lines, dim, under its header
 stay in scrollback above the interrupt line, and the model is told what the
 command had printed.
 
+The mid-turn draft is edited with the same `LineEditor` as dialog inputs
+(`input.rs`), so editing keys behave the same everywhere: ←/→, Home/End
+(Ctrl+A/E, per line), Alt/Ctrl+←/→ (Alt+B/F) by word, Backspace and Delete at
+the cursor, Ctrl+W, Ctrl+U/Ctrl+K to the line start/end; pastes keep their
+newlines. The inverse cursor is drawn on the character it sits on (rows wrap
+without dropping a byte, and the four visible rows follow the cursor).
+Shift+Tab cycles the permission mode of the running agent; the next
+permission check uses it, and the footer reads the live mode every frame
+(so a plan approval's "auto-accept edits" shows at once). Ctrl+O opens the
+transcript immediately, live (as the agent panel's `main` row does); the
+turn keeps running and nothing opens by itself later.
+
 Enter sends the draft to the running turn (it reaches the model at its next
-step and echoes as `> text`); `/commands` run after the turn. A message that
+step and echoes as `> text`); `/commands` wait as dim `↳ after turn: /cmd`
+rows under the queued messages and run after the turn (↑ takes the newest
+back when nothing else is queued). A message that
 arrives after the model's last step runs as the next turn. ↑ on an empty
 composer takes the newest queued message back for editing. Ctrl+C clears a
 draft, or interrupts when it is empty. Esc interrupts, and nothing typed is
@@ -240,8 +268,10 @@ height.
   and 14 columns, numbered when they collide; the agent type when there is
   no description. Children indent two columns under their parent.
 - Activity: `Reading file.rs`, `Editing file.rs`, `Searching pattern`,
-  `Finding **/*.py`, `Running cargo test`, `Fetching host`, `Thinking`,
-  `Starting`; ` ✗` is appended when the last tool failed. Tokens are the
+  `Finding **/*.py`, `Running cargo test` (or the command's description),
+  `Fetching host`, `Thinking`, `Waiting for model` (before its first step,
+  and 4s after a tool returned with nothing new); ` ✗` is appended when the
+  last tool failed. Tokens are the
   scheduler's exact count when reported, else estimated from activity.
 - Budget: up to two fifths of the terminal height (at least `main` and one
   more row). When agents do not fit, the most relevant are shown (running,
@@ -279,15 +309,26 @@ composer rules (a long path fills it to exactly their width):
 `✻ Welcome to Meccha  vX`, then `model · host` and `cwd · branch` (muted,
 middle-ellipsized). The model is always the model, never the protocol (that
 lives in `/status`); the `default` placeholder is left out, leaving the host.
-The robot fox (`src/mascot.rs`, 20×16 hand-pixelled half-block art with its
-own fixed colors) sits on the left of the box with the text vertically
-centered beside it. While the composer is empty it idles: irregular blinks,
-an occasional glance or ear flick, and a slow eye/gem glow, repainted in
-place (one `write()` per changed frame, cursor saved and restored). It holds
-still while typing, searching, or pasting, and stops for good (resting frame)
-once anything is submitted, on a resize, or when it could have scrolled off
-screen. No fox without color or below 60 columns; a still fox when not a TTY
-or with `MECCHA_NO_ANIMATION=1`; 256-color terminals get the nearest colors.
+The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 30×22
+pixel canvas (11 rows), drawn from data: five sprites (front, crouch, side,
+back, curled up), small patches (stride, breath, ear twitch, tail flick),
+eyelids and glances applied to any sprite's eye pixels, and a keyframe list
+for the intro. It sits on the left of the box with the text vertically
+centered beside it. When animated, its corner starts empty; once the composer
+is up the fox drops in from above the canvas (clipped to it, never over the
+border or text), lands with a squash, blinks, turns a circle like a cat
+(side, back, other side, front, legs striding), and curls up with its tail
+round the front, in about 2.7 s at ~18 fps. Then it idles at 10 fps, writing
+only when something changes: a slow breath (the back rises a pixel), irregular
+blinks, an occasional glance, ear twitch or tail flick, a slow eye/gem glow,
+and now and then a doze with drifting "z"s. Each frame is one `write()` of
+the changed rows (cursor saved and restored). Typing, searching, or pasting
+holds the resting frame (and skips the rest of the intro); it stops for good
+(resting frame) once anything is submitted, on a resize, or when it could
+have scrolled off screen. No fox without color, in monochrome, narrower than
+68 columns, or shorter than 23 rows; the still resting fox when not a TTY or
+with `MECCHA_NO_ANIMATION=1`; 256-color terminals get the nearest colors,
+with a few hand-picked so shades stay apart.
 When the provider cannot work (built-in defaults with no key, or a hosted
 API without a key) the box ends with `⚠ No provider configured` and the next
 step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
@@ -296,11 +337,18 @@ project nothing suggests `/init` or "explain this codebase": the home
 directory gets `You're in your home directory · start Meccha in a project
 folder for best results`, a folder without code `No code in this folder yet
 · /help for commands`. A resumed session (`-c`, `-r`, `/resume`) replays its last six
-prompts in the transcript grammar (results collapsed), then
+prompts through the same block renderers as a live turn (headers, result
+summaries, merged reads, `Denied · "note"`, subagent `Done` blocks; a
+compacted session shows `Conversation compacted` and the summary's first
+lines), then
 `Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
 header instead: `✻ Meccha vX · model · cwd · branch`. When it does not fit,
 segments drop (version, then branch, then model) before the path is
 shortened below ~28 columns.
+
+While todos are open, one muted line above the composer names them so it
+reads on its own: `2 of 4 todos done · next: <todo> · /todos` (the todo is
+cut to the width; an active `/goal` leads the line).
 
 ## Composer
 
@@ -328,7 +376,8 @@ shortened below ~28 columns.
   `⏵⏵ bypass permissions on` in `MODE_*`), and
   `Context left until auto-compact: N%` only below 20%.
 - The placeholder rotates (after model turns only) through example prompts
-  that fit any project, naming the most recently edited source file. Outside
+  that fit any project, naming the most recently edited source file of at
+  least 200 bytes (never an empty `__init__.py` or a stub). Outside
   a project it offers general prompts; without a working provider it says
   how to start (`Set ANTHROPIC_API_KEY or run meccha config set-provider to
   start`, shortened on narrow terminals).
@@ -369,15 +418,35 @@ two-column lists (`out_list`, one line each; below 60 columns each
 description goes on its own indented line under the name instead of being
 cut), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
-`/theme`, `/permissions`, `/resume`, `/rewind`) open an arrow-key picker with
-the current item marked `✓`; Esc changes nothing. `/theme` shows a sample of
+`/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`) open an arrow-key
+picker with the current item marked `✓`; Esc changes nothing and prints
+nothing (no "Kept …" or "… cancelled" lines). `/theme` shows a sample of
 each canvas (`❯ Aa` on its color) next to its name; choosing a canvas clears
 the screen and repaints the header, the `> /theme` echo, and the result.
 `/model` with a single model prints it and how to use another
 (`/model <id>`) instead of a one-row picker. `/resume` lists other sessions
 (never the current one); rows whose titles repeat add their latest prompt
 and exact time. Slow commands (`/compact`)
-show a live `✻ … (12s · esc to cancel)` row. `!` shell output and `#`
+show a live `✻ … (12s · esc to cancel)` row.
+
+- `/rewind` lists every prompt of the live conversation, newest first
+  (`14:02 · prompt` and the files changed since, or `no file changes
+  since`). Choosing one asks what to restore: with file changes, `Restore
+  code and conversation` / `Restore conversation only` / `Restore code only`
+  / `Never mind`; without, `Yes, rewind the conversation` / `Never mind`.
+  Rewinding the conversation removes that prompt and everything after it
+  (a snapshot record in the session log) and puts the prompt back in the
+  composer. Code-only restores tell the model which files changed. The
+  result is one `✓ Rewound to before "…" · conversation and 3 files` line
+  whose prompt is cut to the terminal width. `/rewind <n>` undoes the newest
+  n file changes.
+- `/diff` lists `M`/`A`/`D`/`R` for tracked changes and `?` (muted) for
+  untracked files. Untracked binaries (git's rule: a NUL in the first 8000
+  bytes) and files under a directory tagged with `CACHEDIR.TAG` are left out
+  and counted in one muted note (`3 untracked files not shown (binary or
+  cache)`); tracked binaries still show.
+
+`!` shell output and `#`
 confirmations sit under the echo with `⎿`. While a `!` command runs, a live
 row shows `⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupted`.
 Output shows the first lines (stderr tail kept), `… +N lines`, `Exit code N`
@@ -395,7 +464,7 @@ Permission and question dialogs are arrow-key menus:
 │                                                                      │
 │   Do you want to proceed?                                            │
 │ ❯ 1. Yes                                                             │
-│   2. Yes, and don't ask again for cargo test commands                │
+│   2. Yes, and don't ask again for `cargo test` commands              │
 │   3. No, and tell Meccha what to do differently (esc)                │
 │                                                                      │
 ╰──────────────────────────────────────────────────────────────────────╯
@@ -407,22 +476,43 @@ Permission and question dialogs are arrow-key menus:
   decide, a bold question, numbered choices. No "requires approval" line: the
   frame already says it. Only informative reasons (ask rules, writes outside
   the workspace, hook reasons) appear, in `WARNING`.
-- Previews: Bash shows the command and its description (muted); Edit shows a
+- Previews: Bash shows the command verbatim (indentation, blank lines, and
+  spacing kept; long lines wrap between words with a two-column hanging
+  indent, and a token too long for any row is split rather than leaving a
+  short word alone before it), without a leading `cd <cwd> &&`, with paths
+  under the working directory shown relative, then its description
+  (muted); Edit shows a
   numbered diff with `DIFF_*_BG` bands; Write shows the new file (or a diff
   when overwriting); plans render light markdown in full. Long previews end
   with `… +N lines (ctrl+o to expand)`; Ctrl+O shows the whole preview in a
   scrollable window (↑↓/PgUp/PgDn scroll, `12–40 of 52` status, Esc or
-  Ctrl+O collapses). The dialog always fits the screen height.
+  Ctrl+O collapses); the footer then reads `↑↓ to scroll · … · esc to
+  collapse`, so the mode is visible. The dialog always fits the screen height.
 - Focus starts on `Yes`; the pointer `❯` and focused label are `BRAND_BRIGHT`,
   numbers and descriptions `MUTED`.
 - ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`
   chooses Yes. Other letters (including `n`) jump to the note on the last
   row and are typed into it.
-- Option 2 names the exact session grant: `for cargo test commands`, `for
-  python3 -m pytest commands` (also when piped into read-only filters such
-  as `| tail -20`), `for this exact command` (chains, redirects), `Yes,
-  allow all edits this session` (workspace files), `for fetches from
-  docs.rs`. Plans offer `Yes, and auto-accept edits` / `Yes, and manually
+- Option 2 names the exact session grant, with the rule in `CODE_INLINE`:
+  ``for `cargo test` commands`` (stored as `Bash(cargo test:*)`), ``for
+  `python3 -m pytest` commands``, ``for `npm run build` commands``. The
+  prefix is the program plus a following word that reads like a subcommand
+  (not an option, path, or existing file), plus the script a runner
+  subcommand names (`run`, `exec`, `x`); `python -m` keeps the module.
+  Interpreters, shells, wrappers (`sudo`, `xargs`, `env`), and destructive
+  programs are only granted `for this exact command`. A prefix also covers
+  chains of the granted command with read-only commands (`cd <cwd> &&
+  python3 -m pytest -q 2>&1 | tail -40`), but never file redirections or
+  variable assignments. Other options: `Yes, allow all edits this session`
+  (workspace files), `for fetches from docs.rs`.
+- Read-only shell commands never ask, in the main agent and every
+  subagent: each segment of a `&&`/`||`/`;`/`|` chain must be a read-only
+  program from a table (`ls`, `cat`, `grep`, `rg`, `find` without
+  `-exec`/`-delete`, `git status/log/diff/show/branch`, `git config` reads,
+  `sed -n`-style printing, `<tool> --version`, …), with no redirection to a
+  file (`>/dev/null` and `2>&1` are fine), no command or process
+  substitution, subshell, here-doc, or variable assignment. Allow, ask,
+  and deny rules apply to each segment too. Plans offer `Yes, and auto-accept edits` / `Yes, and manually
   approve edits` / `No, keep planning`.
 - The last row, `No, and tell Meccha what to do differently (esc)`, opens an
   optional note. Enter with no note, Esc, or Ctrl+C rejects the call **and
@@ -431,7 +521,13 @@ Permission and question dialogs are arrow-key menus:
   told the call was rejected and to wait). Enter with a note denies the call
   and the turn continues with the note (tool result starts `User denied`).
 - Calls that cannot run in parallel go dialog → run → result one at a time.
-  Subagents use the same dialog, titled `Bash command · Explore subagent`.
+  Subagents use the same dialog, titled `Bash command · Explore subagent`;
+  the first one prints the agent's `● Task(description) · type` row (muted
+  bullet) above it, and the finished block replaces that row.
+- `/permissions` lists the mode, the session's "don't ask again" grants (as
+  rules, e.g. `Bash(cargo test:*)`), and the allow/ask/deny rules from
+  settings; choosing one offers to remove it (settings rules are removed
+  for the session only). `/permissions remove <rule>` does the same.
 - Questions (AskUserQuestion) use the same frame: header as title, `1/3`
   progress on the right, options with muted descriptions, multi-select
   checkboxes (`☐`/`☒`, space toggles), and an `Other` row whose answer is
@@ -459,8 +555,9 @@ Permission and question dialogs are arrow-key menus:
 | Esc, Esc | composer | clear input (recoverable with ↑) |
 | Ctrl+C | composer | clear input; press again on empty input to exit |
 | Ctrl+D | composer (empty) | exit |
-| Shift+Tab | composer | cycle permission mode |
-| Ctrl+O | composer | open transcript viewer |
+| Shift+Tab | composer, running turn | cycle permission mode (applies to the running agent's next tool call) |
+| Ctrl+O | composer, running turn | open transcript viewer (live during a turn) |
+| ←/→, Home/End, Alt+←/→, Delete, Ctrl+W/U/K | composer, running turn | edit at the cursor |
 | ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
 | Ctrl+L | composer | clear screen |
@@ -538,6 +635,37 @@ REPL:
   contain ANSI, and `-p` writes only the answer to stdout.
 - `--help` headers use `BRAND`, flags are bold, placeholders muted; every
   command ends with an Examples block where one helps.
+
+## Memory
+
+Two places, one list:
+
+- `MECCHA.md` (and `AGENTS.md`, `.meccha/rules/*.md`, `MECCHA.local.md`,
+  `~/.config/meccha/MECCHA.md`) holds instructions people write: `/init`
+  creates the project one, it is meant to be committed.
+- `.meccha/` is Meccha's private per-project state: `#` lessons
+  (`.meccha/lessons.jsonl`), topic notes the model keeps
+  (`.meccha/memory/INDEX.md` loads; topics load on demand), skills, and
+  subagent memory. When `.meccha/` exists inside a git work tree and
+  nothing ignores it, Meccha adds `.meccha/` to the repository's
+  `info/exclude` (found with `git rev-parse --git-path`, so subdirectories,
+  worktrees, and submodules work; never a tracked file). It checks at
+  startup, after every turn, and when saving a lesson; it does nothing
+  outside git, and nothing when the project already tracks files in
+  `.meccha/`.
+
+`/memory` shows everything that loads into every session in one picker:
+files (`MECCHA.md · project instructions · 12 lines`) and lessons
+(`# run tests with nextest · lesson · 2d ago`). Enter on a file opens it in
+`$VISUAL`/`$EDITOR` (without one it says where the file is); Enter on a
+lesson asks `Forget "…"?` and removes it from the file and from the running
+session's prompt. Without a terminal it prints the same list.
+
+## Exiting
+
+Every way out of the REPL (Ctrl+C twice, Ctrl+D, `/exit`, a queued `/exit`,
+an input error, SIGTERM/SIGHUP/SIGQUIT) ends with the same muted line once
+the session has messages: `Session saved · meccha -r <id> · 12k tokens`.
 
 ## Writing
 

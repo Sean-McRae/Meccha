@@ -66,6 +66,19 @@ impl Default for PermissionMode {
     }
 }
 
+impl PermissionMode {
+    /// The mode Shift+Tab switches to: default → accept edits → plan
+    /// (→ bypass when the session allows it) → default.
+    pub fn next(self, bypass_allowed: bool) -> PermissionMode {
+        match self {
+            PermissionMode::Default => PermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits => PermissionMode::Plan,
+            PermissionMode::Plan if bypass_allowed => PermissionMode::BypassPermissions,
+            _ => PermissionMode::Default,
+        }
+    }
+}
+
 impl fmt::Display for PermissionMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -168,7 +181,22 @@ pub struct ProviderConfig {
     /// should outlive outages. `MECCHA_MAX_RETRIES` overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
+    /// Sampling temperature. Unset: the official hosted APIs keep their own
+    /// default; any other server gets `DEFAULT_TEMPERATURE`, because many
+    /// local servers decode greedily when it is omitted, and greedy decoding
+    /// makes models (reasoning models most of all) repeat themselves in
+    /// loops, and makes every retry produce the same output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Nucleus sampling; unset follows the same rule as `temperature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
 }
+
+/// Sampling sent to servers whose own default may be greedy: the range open
+/// model vendors recommend for agentic and reasoning work.
+pub const DEFAULT_TEMPERATURE: f32 = 0.7;
+pub const DEFAULT_TOP_P: f32 = 0.95;
 
 impl Default for ProviderConfig {
     fn default() -> Self {
@@ -185,11 +213,37 @@ impl Default for ProviderConfig {
             headers: HashMap::new(),
             pricing: None,
             max_retries: None,
+            temperature: None,
+            top_p: None,
         }
     }
 }
 
 impl ProviderConfig {
+    /// The vendor's own hosted API (not a compatible server or proxy): its
+    /// defaults are tuned for its models, and it uses replayed thinking.
+    pub fn is_first_party(&self) -> bool {
+        let host = self
+            .base_url
+            .split("://")
+            .nth(1)
+            .unwrap_or(&self.base_url)
+            .split(['/', ':'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        ["api.anthropic.com", "api.openai.com"].contains(&host.as_str())
+    }
+
+    /// (temperature, top_p) to send when a request doesn't set its own.
+    pub fn sampling(&self) -> (Option<f32>, Option<f32>) {
+        if self.is_first_party() {
+            (self.temperature, self.top_p)
+        } else {
+            (Some(self.temperature.unwrap_or(DEFAULT_TEMPERATURE)), Some(self.top_p.unwrap_or(DEFAULT_TOP_P)))
+        }
+    }
+
     pub fn resolved_api_key(&self) -> Option<String> {
         if let Some(env_name) = &self.api_key_env {
             if let Ok(value) = env::var(env_name) {

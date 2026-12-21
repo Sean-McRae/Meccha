@@ -1,29 +1,22 @@
 //! Tool calls a model wrote as text instead of as structured tool calls.
 //!
-//! Local models (Qwen, Hermes-style fine-tunes, Mistral) sometimes emit their
-//! native tool-call markup as plain text when the serving stack's tool parser
-//! misses it, e.g.
+//! Any model can do this when its serving stack's tool parser misses the
+//! call: the markup arrives as plain text, is printed as prose, and the call
+//! never runs. Dialects vary widely (`<tool_call>{json}`, `<function=X>`,
+//! `<invoke name="X">`, `[TOOL_CALLS][…]`, special tokens, a bare JSON
+//! object, a tool name followed by JSON…), so recognition is structural
+//! rather than per model:
 //!
-//! ```text
-//! <tool_call>
-//! <function=Edit>
-//! <parameter=file_path>
-//! /tmp/a.py
-//! </parameter>
-//! </function>
-//! </tool_call>
-//! ```
-//!
-//! Left alone, the markup is printed as prose and the call never runs. This
-//! module recognizes the common formats, turns them into real calls (argument
-//! values typed by the tool's schema), and keeps the markup off screen while
-//! it streams.
+//! - a call must name one of the *available* tools, so prose that merely
+//!   looks similar is left alone;
+//! - the name may come from an XML-ish tag or attribute, a JSON name field in
+//!   any common spelling, or a tool name followed by a JSON arguments object;
+//! - arguments come from parameter tags, child elements named after the
+//!   tool's schema properties, or a JSON object, and are typed by the tool's
+//!   schema (strings kept byte for byte).
 
 use crate::provider::ToolDef;
 use serde_json::{Map, Value};
-
-/// Markers that start text-form tool-call markup.
-const MARKERS: &[&str] = &["<tool_call>", "<function=", "[TOOL_CALLS]"];
 
 /// A tool call recovered from text.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,130 +25,349 @@ pub struct TextCall {
     pub input: Value,
 }
 
+const BARS: [char; 3] = ['|', '｜', '/'];
+
+/// Where tool-call markup may begin: an XML-ish tag or bracketed marker whose
+/// word mentions a tool call, function, invoke… Only a candidate start;
+/// `extract` decides.
+fn marker_at(text: &str) -> Option<usize> {
+    for (i, c) in text.char_indices() {
+        if c != '<' && c != '[' {
+            continue;
+        }
+        let word: String = text[i + 1..]
+            .trim_start_matches(BARS)
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '▁')
+            .collect::<String>()
+            .to_lowercase()
+            .replace('▁', "_");
+        if ["tool_call", "toolcall", "tool_use", "function", "invoke", "python_tag"].iter().any(|w| word.starts_with(w)) {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// Split `text` into the prose before any tool-call markup and the calls the
-/// markup describes. `None` when the text holds no recognizable call for a
-/// known tool (the text is then left as it is).
+/// markup describes. `None` when the text holds no call to a known tool (the
+/// text is then left as it is).
 pub fn extract(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
-    let start = first_marker(text)?;
-    let markup = &text[start..];
-    let mut calls = Vec::new();
-    calls.extend(parse_xml_functions(markup, tools));
-    if calls.is_empty() {
-        calls.extend(parse_json_tool_calls(markup, tools));
+    if let Some(start) = marker_at(text) {
+        let markup = &text[start..];
+        let mut calls = parse_xml(markup, tools);
+        if calls.is_empty() {
+            calls = parse_json_values(markup, tools);
+        }
+        if calls.is_empty() {
+            calls = parse_name_then_json(markup, tools);
+        }
+        if !calls.is_empty() {
+            return Some((text[..start].trim_end().to_string(), calls));
+        }
     }
-    if calls.is_empty() {
-        calls.extend(parse_mistral(markup, tools));
+    // No markup: a reply that is nothing but JSON calls (optionally fenced).
+    let bare = strip_fence(text.trim());
+    if (bare.starts_with('{') || bare.starts_with('[')) && json_is_whole(bare) {
+        let calls = parse_json_values(bare, tools);
+        if !calls.is_empty() {
+            return Some((String::new(), calls));
+        }
     }
-    if calls.is_empty() {
+    None
+}
+
+fn strip_fence(text: &str) -> &str {
+    let Some(body) = text.strip_prefix("```") else { return text };
+    let body = body.split_once('\n').map_or("", |(_, b)| b);
+    body.trim_end().strip_suffix("```").unwrap_or(body).trim()
+}
+
+/// True when `text` is one or more JSON values and nothing else.
+fn json_is_whole(text: &str) -> bool {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let mut any = false;
+    loop {
+        match stream.next() {
+            Some(Ok(_)) => any = true,
+            Some(Err(_)) => return false,
+            None => return any,
+        }
+    }
+}
+
+// ---------- XML-ish dialects ----------
+
+/// An opening tag `<name attrs>` / `<name=value>` at the start of `s`.
+struct Tag<'a> {
+    name: String,
+    /// `<function=Edit>` → "Edit"
+    eq_value: Option<String>,
+    attrs: &'a str,
+    /// Byte length of the tag including `<` and `>`.
+    len: usize,
+}
+
+fn open_tag(s: &str) -> Option<Tag<'_>> {
+    let rest = s.strip_prefix('<')?;
+    if rest.starts_with('/') {
         return None;
     }
-    Some((text[..start].trim_end().to_string(), calls))
+    let close = rest.find('>')?;
+    let inner = rest[..close].trim_matches(BARS).trim();
+    if inner.contains('<') || !inner.chars().next().is_some_and(char::is_alphabetic) {
+        return None;
+    }
+    let name_end = inner.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(inner.len());
+    let name = inner[..name_end].to_lowercase();
+    let after = &inner[name_end..];
+    let (eq_value, attrs) = match after.strip_prefix('=') {
+        Some(v) => (Some(unquote(v.trim()).to_string()), ""),
+        None => (None, after),
+    };
+    Some(Tag { name, eq_value, attrs, len: close + 2 })
 }
 
-fn first_marker(text: &str) -> Option<usize> {
-    MARKERS.iter().filter_map(|m| text.find(m)).min()
+fn unquote(s: &str) -> &str {
+    s.trim_matches(|c| c == '"' || c == '\'')
 }
 
-/// `<function=NAME> <parameter=KEY>VALUE</parameter> … </function>` (Qwen3
-/// coder), with or without a `<tool_call>` wrapper.
-fn parse_xml_functions(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
+/// The value of `key="v"` (any of `keys`) inside a tag's attributes.
+fn attr<'a>(attrs: &'a str, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        let mut offset = 0;
+        while let Some(found) = attrs[offset..].find(key) {
+            let at = offset + found;
+            offset = at + key.len();
+            if at > 0 && !attrs[..at].ends_with(char::is_whitespace) {
+                continue;
+            }
+            let Some(v) = attrs[offset..].trim_start().strip_prefix('=') else { continue };
+            let v = v.trim_start();
+            return Some(match v.chars().next() {
+                Some(q @ ('"' | '\'')) => v[1..].split(q).next().unwrap_or(""),
+                _ => v.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or(""),
+            });
+        }
+    }
+    None
+}
+
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    // ASCII lowercasing keeps byte offsets intact.
+    hay.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
+}
+
+/// The content after an opening tag up to its closing tag, and what follows.
+/// Unclosed (a cut-off reply, or a dialect without closers): up to `stop`'s
+/// next occurrence, or the end.
+fn element<'a>(after_open: &'a str, name: &str, stop: Option<&str>) -> (&'a str, &'a str) {
+    if let Some(end) = find_ci(after_open, &format!("</{name}")) {
+        let after = &after_open[end..];
+        let skip = after.find('>').map_or(after.len(), |g| g + 1);
+        return (&after_open[..end], &after[skip..]);
+    }
+    match stop.and_then(|s| find_ci(after_open, s)) {
+        Some(end) => (&after_open[..end], &after_open[end..]),
+        None => (after_open, ""),
+    }
+}
+
+/// Every element in `markup` that names a known tool: by `=value`, by a name
+/// attribute, or by being named after the tool itself (`<Bash>…</Bash>`).
+fn parse_xml(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
     let mut calls = Vec::new();
     let mut rest = markup;
-    while let Some(at) = rest.find("<function=") {
-        let after = &rest[at + "<function=".len()..];
-        let Some(close) = after.find('>') else { break };
-        let name = after[..close].trim().trim_matches('"').to_string();
-        let body_start = &after[close + 1..];
-        let (body, next) = match body_start.find("</function>") {
-            Some(end) => (&body_start[..end], &body_start[end + "</function>".len()..]),
-            // A reply cut off before `</function>` still carries its
-            // complete parameters.
-            None => (body_start, ""),
+    while let Some(lt) = rest.find('<') {
+        let here = &rest[lt..];
+        let Some(tag) = open_tag(here) else {
+            rest = &here[1..];
+            continue;
         };
-        let mut args = Map::new();
-        let mut params = body;
-        while let Some(p) = params.find("<parameter=") {
-            let after_p = &params[p + "<parameter=".len()..];
-            let Some(gt) = after_p.find('>') else { break };
-            let key = after_p[..gt].trim().trim_matches('"').to_string();
-            let value_start = &after_p[gt + 1..];
-            let (raw, tail) = match value_start.find("</parameter>") {
-                Some(end) => (&value_start[..end], &value_start[end + "</parameter>".len()..]),
-                None => match value_start.find("<parameter=") {
-                    Some(end) => (&value_start[..end], &value_start[end..]),
-                    None => (value_start, ""),
-                },
-            };
-            args.insert(key.clone(), typed_value(trim_one_newline(raw), param_type(tools, &name, &key)));
-            params = tail;
+        let tool = tag
+            .eq_value
+            .as_deref()
+            .or_else(|| attr(tag.attrs, &["name", "tool", "function", "tool_name"]))
+            .and_then(|n| find_tool(tools, n))
+            .or_else(|| find_tool(tools, &tag.name));
+        match tool {
+            Some(tool) => {
+                let stop = format!("<{}", tag.name);
+                let (body, next) = element(&here[tag.len..], &tag.name, Some(&stop));
+                calls.push(TextCall { name: tool.name.clone(), input: Value::Object(xml_args(body, tool)) });
+                rest = next;
+            }
+            None => rest = &here[tag.len..],
         }
-        if let Some(tool) = find_tool(tools, &name) {
-            calls.push(TextCall { name: tool.name.clone(), input: Value::Object(args) });
-        }
-        rest = next;
     }
     calls
 }
 
-/// `<tool_call>{"name": …, "arguments": {…}}</tool_call>` (Hermes / Qwen2.5).
-fn parse_json_tool_calls(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
-    let mut calls = Vec::new();
-    let mut rest = markup;
-    while let Some(at) = rest.find("<tool_call>") {
-        let after = &rest[at + "<tool_call>".len()..];
-        let (body, next) = match after.find("</tool_call>") {
-            Some(end) => (&after[..end], &after[end + "</tool_call>".len()..]),
-            None => (after, ""),
+/// Arguments in an element body: keyed parameter tags (`<parameter=k>`,
+/// `<parameter name="k">`, `<arg key="k">`…), child elements named after a
+/// schema property (`<command>ls</command>`), or a JSON object.
+fn xml_args(body: &str, tool: &ToolDef) -> Map<String, Value> {
+    let mut args = Map::new();
+    let mut rest = body;
+    while let Some(lt) = rest.find('<') {
+        let here = &rest[lt..];
+        let Some(tag) = open_tag(here) else {
+            rest = &here[1..];
+            continue;
         };
-        if let Ok(value) = serde_json::from_str::<Value>(body.trim()) {
-            if let Some(call) = call_from_json(&value, tools) {
-                calls.push(call);
+        let key = tag
+            .eq_value
+            .clone()
+            .or_else(|| attr(tag.attrs, &["name", "key"]).map(str::to_string))
+            .or_else(|| property_name(tool, &tag.name));
+        let Some(key) = key else {
+            rest = &here[tag.len..];
+            continue;
+        };
+        let stop = format!("<{}", tag.name);
+        let (raw, next) = element(&here[tag.len..], &tag.name, Some(&stop));
+        let key = property_name(tool, &key).unwrap_or(key);
+        let kind = param_type(tool, &key);
+        args.insert(key, typed_value(trim_one_newline(raw), kind));
+        rest = next;
+    }
+    if args.is_empty() {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(strip_fence(body.trim())) {
+            return unwrap_args(map);
+        }
+    }
+    args
+}
+
+/// The schema's spelling of a property name, matched case-insensitively.
+fn property_name(tool: &ToolDef, key: &str) -> Option<String> {
+    tool.input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .and_then(|p| p.keys().find(|k| k.eq_ignore_ascii_case(key)).cloned())
+}
+
+// ---------- JSON dialects ----------
+
+/// JSON values anywhere in `markup` (trying each `{` / `[`) that describe
+/// calls to known tools.
+fn parse_json_values(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while let Some(off) = markup[i..].find(['{', '[']) {
+        let at = i + off;
+        let mut stream = serde_json::Deserializer::from_str(&markup[at..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next() {
+            let found = calls_in_json(&value, tools);
+            if !found.is_empty() {
+                calls.extend(found);
+                i = at + stream.byte_offset().max(1);
+                continue;
             }
         }
-        rest = next;
+        i = at + 1;
     }
     calls
 }
 
-/// `[TOOL_CALLS][{"name": …, "arguments": {…}}, …]` (Mistral).
-fn parse_mistral(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
-    let Some(at) = markup.find("[TOOL_CALLS]") else { return Vec::new() };
-    let body = markup[at + "[TOOL_CALLS]".len()..].trim();
-    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Value>();
-    match stream.next() {
-        Some(Ok(Value::Array(items))) => items.iter().filter_map(|v| call_from_json(v, tools)).collect(),
-        Some(Ok(value)) => call_from_json(&value, tools).into_iter().collect(),
+fn calls_in_json(value: &Value, tools: &[ToolDef]) -> Vec<TextCall> {
+    match value {
+        Value::Array(items) => items.iter().flat_map(|v| calls_in_json(v, tools)).collect(),
+        Value::Object(map) => {
+            for key in ["tool_calls", "calls", "tool_uses"] {
+                if let Some(inner) = map.get(key) {
+                    return calls_in_json(inner, tools);
+                }
+            }
+            for key in ["function", "function_call", "tool_call", "tool"] {
+                if let Some(inner @ Value::Object(_)) = map.get(key) {
+                    return calls_in_json(inner, tools);
+                }
+            }
+            let tool = ["name", "tool", "tool_name", "function", "recipient_name"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_str))
+                .and_then(|n| find_tool(tools, n));
+            let Some(tool) = tool else { return Vec::new() };
+            let args = ["arguments", "parameters", "input", "args", "params"]
+                .iter()
+                .find_map(|k| map.get(*k))
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            match decode_args(args) {
+                Some(args) => vec![TextCall { name: tool.name.clone(), input: Value::Object(args) }],
+                None => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     }
 }
 
-fn call_from_json(value: &Value, tools: &[ToolDef]) -> Option<TextCall> {
-    let name = value.get("name")?.as_str()?;
-    let tool = find_tool(tools, name)?;
-    let args = value
-        .get("arguments")
-        .or_else(|| value.get("parameters"))
-        .or_else(|| value.get("input"))
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    // Some models double-encode the arguments as a JSON string.
-    let args = match args {
-        Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::Object(Map::new())),
-        other => other,
-    };
-    args.is_object().then(|| TextCall { name: tool.name.clone(), input: args })
+/// Arguments as an object; some models double-encode them as a JSON string.
+fn decode_args(args: Value) -> Option<Map<String, Value>> {
+    match args {
+        Value::Object(map) => Some(map),
+        Value::String(s) => match serde_json::from_str(&s) {
+            Ok(Value::Object(map)) => Some(map),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
+fn unwrap_args(map: Map<String, Value>) -> Map<String, Value> {
+    for key in ["arguments", "parameters", "input", "args"] {
+        if let Some(Value::Object(inner)) = map.get(key) {
+            return inner.clone();
+        }
+    }
+    map
+}
+
+/// A known tool name followed by its JSON arguments, separated only by
+/// punctuation, whitespace, special tokens or a code fence
+/// (`…tool_sep|>Bash\n```json\n{…}`, `functions.Bash:{…}`). The keys must be
+/// the tool's own parameters.
+fn parse_name_then_json(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
+    let mut calls = Vec::new();
+    for (at, _) in markup.match_indices('{') {
+        let before = markup[..at].trim_end();
+        let before = before.strip_suffix("```json").or_else(|| before.strip_suffix("```")).unwrap_or(before);
+        let before = before.trim_end().trim_end_matches([':', '=', '(']).trim_end();
+        let word: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let Some(tool) = find_tool(tools, &word) else { continue };
+        let Some(Ok(Value::Object(args))) = serde_json::Deserializer::from_str(&markup[at..]).into_iter::<Value>().next() else {
+            continue;
+        };
+        let known = args.keys().all(|k| property_name(tool, k).is_some());
+        if known && !args.is_empty() {
+            calls.push(TextCall { name: tool.name.clone(), input: Value::Object(args) });
+        }
+    }
+    calls
+}
+
+// ---------- shared ----------
+
+/// A tool by name, ignoring case and a namespace prefix (`functions.Bash`).
 fn find_tool<'a>(tools: &'a [ToolDef], name: &str) -> Option<&'a ToolDef> {
-    tools
-        .iter()
-        .find(|t| t.name == name)
-        .or_else(|| tools.iter().find(|t| t.name.eq_ignore_ascii_case(name)))
+    let name = name.trim();
+    let short = name.rsplit(['.', ':']).next().unwrap_or(name);
+    [name, short].into_iter().find_map(|n| {
+        tools.iter().find(|t| t.name == n).or_else(|| tools.iter().find(|t| t.name.eq_ignore_ascii_case(n)))
+    })
 }
 
 /// The JSON Schema type of a tool parameter, when declared.
-fn param_type(tools: &[ToolDef], tool: &str, key: &str) -> Option<String> {
-    let schema = find_tool(tools, tool)?.input_schema.get("properties")?.get(key)?;
+fn param_type(tool: &ToolDef, key: &str) -> Option<String> {
+    let schema = tool.input_schema.get("properties")?.get(key)?;
     match schema.get("type")? {
         Value::String(t) => Some(t.clone()),
         Value::Array(types) => types.iter().filter_map(|t| t.as_str()).find(|t| *t != "null").map(str::to_string),
@@ -181,52 +393,68 @@ fn typed_value(raw: &str, kind: Option<String>) -> Value {
     }
 }
 
-/// Qwen puts each value on its own lines: drop exactly one leading and one
+/// Values often sit on their own lines: drop exactly one leading and one
 /// trailing newline, keeping any other whitespace (indentation matters).
 fn trim_one_newline(raw: &str) -> &str {
     let raw = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
     raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw)
 }
 
-/// Passes streamed text through until tool-call markup begins, then holds
-/// everything back. Text that might be the start of a marker (`<tool_c`) is
-/// held until it is decided.
+/// Passes streamed text through until it might be tool-call markup, then
+/// holds it back; at the end of the reply the agent either runs the calls or
+/// shows the held text after all, so nothing is lost.
 #[derive(Default)]
 pub struct StreamFilter {
     pending: String,
-    suppressing: bool,
+    holding: bool,
+    started: bool,
 }
+
+/// Longest unfinished tag held while undecided (`<tool_ca` …).
+const MAX_PARTIAL: usize = 32;
 
 impl StreamFilter {
     /// Feed a text delta; returns the part that is safe to show now.
     pub fn push(&mut self, delta: &str) -> String {
-        if self.suppressing {
+        self.pending.push_str(delta);
+        if self.holding {
             return String::new();
         }
-        self.pending.push_str(delta);
-        if let Some(at) = first_marker(&self.pending) {
-            self.suppressing = true;
-            let shown = self.pending[..at].to_string();
-            self.pending.clear();
-            return shown;
+        if !self.started {
+            // A reply that opens with JSON (maybe fenced) may be a bare call.
+            let lead = self.pending.trim_start();
+            let body = lead.strip_prefix("```").map(|b| b.split_once('\n').map(|(_, b)| b.trim_start()));
+            let undecided = lead.is_empty()
+                || lead == "["
+                || "```".starts_with(lead)
+                || matches!(body, Some(None) | Some(Some("")));
+            if undecided {
+                return String::new();
+            }
+            let json = lead.starts_with('{') || lead.starts_with("[{") || matches!(body, Some(Some(b)) if b.starts_with('{'));
+            if json {
+                self.holding = true;
+                return String::new();
+            }
+            self.started = true;
         }
-        // Hold back a suffix that could still grow into a marker.
-        let hold = MARKERS
-            .iter()
-            .flat_map(|m| (1..m.len()).rev().map(move |n| &m[..n]))
-            .filter(|prefix| self.pending.ends_with(prefix))
-            .map(|prefix| prefix.len())
-            .max()
-            .unwrap_or(0);
+        if let Some(at) = marker_at(&self.pending) {
+            self.holding = true;
+            return self.pending.drain(..at).collect();
+        }
+        let hold = match self.pending.rfind(['<', '[']) {
+            Some(at) if self.pending.len() - at <= MAX_PARTIAL && !self.pending[at..].contains(['>', ']', ' ', '\n']) => {
+                self.pending.len() - at
+            }
+            _ => 0,
+        };
         let cut = self.pending.len() - hold;
-        let shown = self.pending[..cut].to_string();
-        self.pending.drain(..cut);
-        shown
+        self.pending.drain(..cut).collect()
     }
 
-    /// End of the reply: release held text when it never became markup.
+    /// End of the reply: everything not yet shown.
     pub fn finish(&mut self) -> String {
-        let out = if self.suppressing { String::new() } else { std::mem::take(&mut self.pending) };
+        let out = std::mem::take(&mut self.pending);
         *self = Self::default();
         out
     }
@@ -265,16 +493,50 @@ mod tests {
         ]
     }
 
+    fn one(text: &str) -> (String, TextCall) {
+        let (prose, calls) = extract(text, &tools()).unwrap_or_else(|| panic!("no call in {text:?}"));
+        assert_eq!(calls.len(), 1, "{text}: {calls:?}");
+        (prose, calls[0].clone())
+    }
+
     #[test]
-    fn qwen_xml_call_is_recovered_with_typed_args_and_verbatim_strings() {
+    fn typed_args_and_verbatim_strings() {
         let text = "I'll fix it.\n\n<tool_call>\n<function=Edit>\n<parameter=file_path>\n/tmp/a.py\n</parameter>\n<parameter=new_string>\nwith x:\n    b = 1\n\n</parameter>\n<parameter=replace_all>\ntrue\n</parameter>\n</function>\n</tool_call>";
-        let (prose, calls) = extract(text, &tools()).unwrap();
+        let (prose, call) = one(text);
         assert_eq!(prose, "I'll fix it.");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "Edit");
-        assert_eq!(calls[0].input["file_path"], "/tmp/a.py");
-        assert_eq!(calls[0].input["new_string"], "with x:\n    b = 1\n");
-        assert_eq!(calls[0].input["replace_all"], true);
+        assert_eq!(call.name, "Edit");
+        assert_eq!(call.input["file_path"], "/tmp/a.py");
+        assert_eq!(call.input["new_string"], "with x:\n    b = 1\n");
+        assert_eq!(call.input["replace_all"], true);
+    }
+
+    #[test]
+    fn many_dialects_one_meaning() {
+        let cases = [
+            // XML-ish
+            "<invoke name=\"Bash\"><parameter name=\"command\">ls</parameter></invoke>",
+            "<function_calls><invoke name='bash'><parameter name='command'>ls</parameter></invoke></function_calls>",
+            "<tool_call name=\"Bash\"><arg key=\"command\">ls</arg></tool_call>",
+            "<function name=\"Bash\">{\"command\": \"ls\"}</function>",
+            "<tool_use><Bash><command>ls</command></Bash></tool_use>",
+            "<|tool_call|><function=Bash><parameter=command>ls",
+            "a < b, so: <function=Bash><parameter=command>ls</parameter></function>",
+            // JSON
+            "<tool_call>\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>",
+            "<tool_call>{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}</tool_call>",
+            "[TOOL_CALLS][{\"name\": \"Bash\", \"arguments\": {\"command\": \"ls\"}}]",
+            "<|python_tag|>{\"name\": \"Bash\", \"parameters\": {\"command\": \"ls\"}}",
+            "{\"tool_calls\": [{\"type\": \"function\", \"function\": {\"name\": \"Bash\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}]}",
+            "```json\n{\"tool\": \"Bash\", \"args\": {\"command\": \"ls\"}}\n```",
+            "{\"name\": \"functions.Bash\", \"input\": {\"command\": \"ls\"}}",
+            // Name, then JSON arguments
+            "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>Bash\n```json\n{\"command\": \"ls\"}\n```<｜tool▁call▁end｜>",
+            "<tool_call>functions.Bash:{\"command\": \"ls\"}</tool_call>",
+        ];
+        for text in cases {
+            let (_, call) = one(text);
+            assert_eq!((call.name.as_str(), &call.input), ("Bash", &json!({"command": "ls"})), "{text}");
+        }
     }
 
     #[test]
@@ -287,42 +549,52 @@ mod tests {
     }
 
     #[test]
-    fn hermes_json_and_mistral_formats() {
-        let hermes = "<tool_call>\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"ls -la\"}}\n</tool_call>";
-        let (_, calls) = extract(hermes, &tools()).unwrap();
-        assert_eq!(calls[0].input, json!({"command": "ls -la"}));
-        let encoded = "<tool_call>{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}</tool_call>";
-        let (_, calls) = extract(encoded, &tools()).unwrap();
-        assert_eq!((calls[0].name.as_str(), &calls[0].input), ("Bash", &json!({"command": "pwd"})));
-        let mistral = "[TOOL_CALLS][{\"name\": \"Bash\", \"arguments\": {\"command\": \"git status\"}}]";
-        let (_, calls) = extract(mistral, &tools()).unwrap();
-        assert_eq!(calls[0].input, json!({"command": "git status"}));
+    fn prose_examples_and_unknown_tools_are_left_alone() {
+        for text in [
+            "Use `<tool_call>` tags? No, just prose.",
+            "<function=Nope>\n<parameter=x>\n1\n</parameter>\n</function>",
+            "plain answer",
+            "Here is the config:\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"ls\"}}\nThat's how a call looks.",
+            "{\"name\": \"my-package\", \"version\": \"1.0.0\"}",
+            "In HTML, <function> isn't a tag and a < b.",
+            "Call the function Bash {\"colour\": \"red\"} later.",
+        ] {
+            assert!(extract(text, &tools()).is_none(), "{text}");
+        }
     }
 
-    #[test]
-    fn prose_and_unknown_tools_are_left_alone() {
-        assert!(extract("Use `<tool_call>` tags? No, just prose.", &tools()).is_none());
-        assert!(extract("<function=Nope>\n<parameter=x>\n1\n</parameter>\n</function>", &tools()).is_none());
-        assert!(extract("plain answer", &tools()).is_none());
-    }
-
-    #[test]
-    fn stream_filter_hides_markup_split_across_deltas() {
+    fn stream(deltas: &[&str]) -> (String, String) {
         let mut f = StreamFilter::default();
         let mut shown = String::new();
-        for delta in ["Fixing it.\n<tool", "_ca", "ll>\n<function=Edit>", "\n<parameter=file_path>/a</parameter>"] {
-            shown.push_str(&f.push(delta));
+        for d in deltas {
+            shown.push_str(&f.push(d));
         }
-        shown.push_str(&f.finish());
-        assert_eq!(shown, "Fixing it.\n");
+        (shown, f.finish())
     }
 
     #[test]
-    fn stream_filter_releases_a_false_alarm() {
-        let mut f = StreamFilter::default();
-        let mut shown = f.push("a < b and <tool");
-        shown.push_str(&f.push("s> are fine"));
-        shown.push_str(&f.finish());
-        assert_eq!(shown, "a < b and <tools> are fine");
+    fn stream_filter_holds_markup_split_across_deltas() {
+        let (shown, held) = stream(&["Fixing it.\n<tool", "_ca", "ll>\n<function=Edit>", "\n<parameter=file_path>/a</parameter>"]);
+        assert_eq!(shown, "Fixing it.\n");
+        assert!(held.starts_with("<tool_call>"), "{held}");
+    }
+
+    #[test]
+    fn stream_filter_passes_ordinary_text_and_tags() {
+        let (shown, held) = stream(&["a < b and <di", "v> are fine [", "1] ok"]);
+        assert_eq!(shown + &held, "a < b and <div> are fine [1] ok");
+        let (shown, held) = stream(&["Hello", " world"]);
+        assert_eq!((shown.as_str(), held.as_str()), ("Hello world", ""));
+        let (shown, _) = stream(&["[", "1] first", " point"]);
+        assert_eq!(shown, "[1] first point");
+    }
+
+    #[test]
+    fn stream_filter_holds_a_reply_that_opens_with_json() {
+        let (shown, held) = stream(&["  {\"name\": ", "\"Bash\"}"]);
+        assert_eq!(shown, "");
+        assert_eq!(held.trim(), "{\"name\": \"Bash\"}");
+        let (shown, held) = stream(&["``", "`rust\nfn main() {}\n```\nDone"]);
+        assert_eq!(shown + &held, "```rust\nfn main() {}\n```\nDone");
     }
 }

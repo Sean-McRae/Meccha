@@ -223,12 +223,10 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if !path.is_file() {
         return ToolOutcome::err(format!("File not found: {}", path.display()));
     }
-    if !ctx.state.read_files.lock().unwrap().contains(&path) {
-        return ToolOutcome::err(format!(
-            "File '{}' has not been read in this session. Read it before editing.",
-            rel_display(&ctx.cwd, &path)
-        ));
-    }
+    // No "read it first" rule: an exact, unique match of old_string already
+    // proves the model knows the current text at that spot, however it saw
+    // it (Read, cat, grep, a diff). A stale or guessed old_string fails the
+    // match below and says so.
     let old_content = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
@@ -289,12 +287,10 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if !path.is_file() {
         return ToolOutcome::err(format!("File not found: {}", path.display()));
     }
-    if !ctx.state.read_files.lock().unwrap().contains(&path) {
-        return ToolOutcome::err(format!(
-            "File '{}' has not been read in this session. Read it before editing.",
-            rel_display(&ctx.cwd, &path)
-        ));
-    }
+    // No "read it first" rule: an exact, unique match of old_string already
+    // proves the model knows the current text at that spot, however it saw
+    // it (Read, cat, grep, a diff). A stale or guessed old_string fails the
+    // match below and says so.
     let old_content = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
@@ -847,7 +843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_requires_read_and_unique_match() {
+    async fn edit_requires_a_unique_exact_match() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "x x\n").unwrap();
         let ctx = test_context(dir.path());
@@ -857,9 +853,10 @@ mod tests {
             &json!({"file_path": "a.txt", "old_string": "x", "new_string": "y"}),
         )
         .await;
+        // Not read with Read (it may have been seen through cat or grep):
+        // still guarded by the exact-match check.
         assert!(denied.is_error);
-        assert!(denied.output.contains("has not been read"));
-        crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "a.txt"})).await;
+        assert!(denied.output.contains("matched 2 times"), "{}", denied.output);
         let ambiguous = crate::tools::execute_tool(
             &ctx,
             "Edit",

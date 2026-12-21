@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -227,9 +226,6 @@ pub enum ProviderError {
     Invalid(String),
     #[error("provider stream error: {0}")]
     Stream(String),
-    /// The model's output started looping; a fresh sample may not.
-    #[error("{0}")]
-    Degenerate(String),
 }
 
 /// reqwest hides the root cause ("Connection refused", "dns error") behind
@@ -266,7 +262,7 @@ impl ProviderError {
             ProviderError::Http { retryable: true, .. } => RetryClass::Transient,
             ProviderError::Http { .. } => RetryClass::Fatal,
             ProviderError::Network(_) | ProviderError::Stream(_) => RetryClass::Transient,
-            ProviderError::Invalid(_) | ProviderError::Degenerate(_) => RetryClass::Resample,
+            ProviderError::Invalid(_) => RetryClass::Resample,
         }
     }
 
@@ -298,7 +294,6 @@ impl ProviderError {
             }
             ProviderError::Stream(_) => "Connection lost".to_string(),
             ProviderError::Invalid(_) => "Malformed response".to_string(),
-            ProviderError::Degenerate(_) => "Output started looping".to_string(),
         }
     }
 }
@@ -407,59 +402,6 @@ pub struct RetryStatus {
 }
 
 pub type RetryCallback<'a> = &'a (dyn Fn(RetryStatus) + Send + Sync);
-
-#[derive(Clone)]
-/// Detect a model that loops on the same few output lines and stop it early.
-struct DeltaLoopGuard {
-    buffer: String,
-    lines: Vec<String>,
-}
-
-impl DeltaLoopGuard {
-    fn new() -> Self {
-        Self {
-            buffer: String::new(),
-            lines: Vec::new(),
-        }
-    }
-
-    fn feed(&mut self, text: &str) -> bool {
-        self.buffer.push_str(text);
-        if self.buffer.len() > 32_768 && !self.buffer.contains('\n') {
-            let keep = self.buffer.len() - 4_096;
-            self.buffer.drain(..keep);
-        }
-        while let Some(pos) = self.buffer.find('\n') {
-            let raw: String = self.buffer.drain(..=pos).collect();
-            let line = raw.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let clipped: String = line.chars().take(140).collect();
-            self.lines.push(clipped);
-            if self.lines.len() > 64 {
-                let drop = self.lines.len() - 64;
-                self.lines.drain(..drop);
-            }
-            let n = self.lines.len();
-            if n >= 6 {
-                for len in 3..=20.min(n / 2) {
-                    if self.lines[n - 2 * len..n - len] == self.lines[n - len..n] {
-                        return true;
-                    }
-                }
-            }
-            if n >= 24 {
-                if let Some(last) = self.lines.last() {
-                    if self.lines.iter().filter(|line| *line == last).count() >= 24 {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-}
 
 /// Seconds without a single byte from the server before a request counts as
 /// stalled and is retried. Generous: a local server can spend many minutes
@@ -678,38 +620,12 @@ impl ProviderClient {
         req: &ChatRequest,
         on_delta_cb: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
-        let loop_guard = Mutex::new(DeltaLoopGuard::new());
-        let degenerate = AtomicBool::new(false);
-        let watched = |delta: Delta| {
-            if degenerate.load(Ordering::SeqCst) {
-                return;
-            }
-            let text = match &delta {
-                Delta::Text(text) | Delta::Thinking(text) => text.clone(),
-            };
-            if loop_guard.lock().unwrap().feed(&text) {
-                degenerate.store(true, Ordering::SeqCst);
-            } else {
-                on_delta_cb(delta);
-            }
-        };
-        let on_delta: DeltaCallback<'_> = &watched;
-        let check_loop = || -> Result<()> {
-            if degenerate.load(Ordering::SeqCst) {
-                Err(ProviderError::Degenerate(
-                    "provider output started repeating in a loop; response stopped"
-                        .to_string(),
-                )
-                .into())
-            } else {
-                Ok(())
-            }
-        };
+        let on_delta: DeltaCallback<'_> = on_delta_cb;
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
             "stream": true,
-            "messages": anthropic_messages(&req.messages),
+            "messages": anthropic_messages(&req.messages, self.config.is_first_party()),
         });
         if !req.system.trim().is_empty() {
             body["system"] = json!(req.system);
@@ -728,8 +644,12 @@ impl ProviderClient {
                     .collect(),
             );
         }
-        if let Some(temp) = req.temperature {
+        let (temperature, top_p) = self.config.sampling();
+        if let Some(temp) = req.temperature.or(temperature) {
             body["temperature"] = json!(temp);
+        }
+        if let Some(p) = top_p {
+            body["top_p"] = json!(p);
         }
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
@@ -926,7 +846,6 @@ impl ProviderClient {
                         &mut stop_reason,
                         &mut response_model,
                     )?;
-                    check_loop()?;
                 }
             } else {
                 accumulated.extend_from_slice(&chunk);
@@ -943,7 +862,6 @@ impl ProviderClient {
                     &mut stop_reason,
                     &mut response_model,
                 )?;
-                check_loop()?;
             }
         }
 
@@ -1001,12 +919,7 @@ impl ProviderClient {
                     let input = if trimmed.is_empty() {
                         initial
                     } else {
-                        serde_json::from_str::<Value>(trimmed).map_err(|e| {
-                            ProviderError::Invalid(format!(
-                                "tool '{name}' returned invalid JSON arguments: {e}; raw={}",
-                                trimmed.chars().take(300).collect::<String>()
-                            ))
-                        })?
+                        incomplete_arguments(trimmed)
                     };
                     content.push(Block::ToolUse { id, name, input });
                 }
@@ -1026,33 +939,7 @@ impl ProviderClient {
         req: &ChatRequest,
         on_delta_cb: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
-        let loop_guard = Mutex::new(DeltaLoopGuard::new());
-        let degenerate = AtomicBool::new(false);
-        let watched = |delta: Delta| {
-            if degenerate.load(Ordering::SeqCst) {
-                return;
-            }
-            let text = match &delta {
-                Delta::Text(text) | Delta::Thinking(text) => text.clone(),
-            };
-            if loop_guard.lock().unwrap().feed(&text) {
-                degenerate.store(true, Ordering::SeqCst);
-            } else {
-                on_delta_cb(delta);
-            }
-        };
-        let on_delta: DeltaCallback<'_> = &watched;
-        let check_loop = || -> Result<()> {
-            if degenerate.load(Ordering::SeqCst) {
-                Err(ProviderError::Degenerate(
-                    "provider output started repeating in a loop; response stopped"
-                        .to_string(),
-                )
-                .into())
-            } else {
-                Ok(())
-            }
-        };
+        let on_delta: DeltaCallback<'_> = on_delta_cb;
         let mut converted_messages: Vec<Value> = Vec::new();
         if !req.system.trim().is_empty() {
             converted_messages.push(json!({"role": "system", "content": req.system}));
@@ -1082,8 +969,12 @@ impl ProviderClient {
                     .collect(),
             );
         }
-        if let Some(temp) = req.temperature {
+        let (temperature, top_p) = self.config.sampling();
+        if let Some(temp) = req.temperature.or(temperature) {
             body["temperature"] = json!(temp);
+        }
+        if let Some(p) = top_p {
+            body["top_p"] = json!(p);
         }
 
         let url = self.endpoint();
@@ -1235,7 +1126,6 @@ impl ProviderClient {
                         &mut stop_reason,
                         &mut response_model,
                     )?;
-                    check_loop()?;
                 }
             } else {
                 accumulated.extend_from_slice(&chunk);
@@ -1253,7 +1143,6 @@ impl ProviderClient {
                 &mut stop_reason,
                 &mut response_model,
             )?;
-            check_loop()?;
         }
 
 
@@ -1311,12 +1200,7 @@ impl ProviderClient {
             let input = if trimmed.is_empty() {
                 json!({})
             } else {
-                serde_json::from_str::<Value>(trimmed).map_err(|e| {
-                    ProviderError::Invalid(format!(
-                        "tool '{name}' returned invalid JSON arguments: {e}; raw={}",
-                        trimmed.chars().take(300).collect::<String>()
-                    ))
-                })?
+                incomplete_arguments(trimmed)
             };
             content.push(Block::ToolUse { id, name, input });
         }
@@ -1566,9 +1450,38 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
     })
 }
 
-fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
+/// Key marking a tool call whose arguments did not parse (most often cut off
+/// by the output limit). The agent never runs such a call; it tells the
+/// model what happened instead. Resampling would not help: the same long
+/// reply would be cut off again.
+pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
+
+fn incomplete_arguments(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => value,
+        Err(err) => json!({ INCOMPLETE_ARGS_KEY: format!("{err} (after {} characters)", raw.chars().count()) }),
+    }
+}
+
+/// Index of the first message of the current tool loop: just after the last
+/// user message that is a real prompt (not only tool results).
+fn current_tool_loop_start(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| m.role == "user" && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. })))
+        .map_or(0, |i| i + 1)
+}
+
+/// Messages in Anthropic form. Thinking is replayed in full to Anthropic's
+/// own API, which uses it (and checks it). Other servers get only the
+/// thinking of the current tool loop, as open models' chat templates expect:
+/// they paste replayed thinking into the context as plain text, so a long
+/// history of old reasoning crowds the window and invites imitation.
+fn anthropic_messages(messages: &[Message], replay_all_thinking: bool) -> Vec<Value> {
+    let loop_start = current_tool_loop_start(messages);
     let mut out = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
+        let keep_thinking = replay_all_thinking || index >= loop_start;
         let mut content = Vec::new();
         for block in &message.content {
             match block {
@@ -1577,7 +1490,7 @@ fn anthropic_messages(messages: &[Message]) -> Vec<Value> {
                         content.push(json!({"type": "text", "text": text}));
                     }
                 }
-                Block::Thinking { signature: Some(sig), thinking } => {
+                Block::Thinking { signature: Some(sig), thinking } if keep_thinking => {
                     // Only signed thinking blocks are replayed to Anthropic-style APIs.
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
@@ -1804,6 +1717,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sampling_is_never_left_to_a_possibly_greedy_server_default() {
+        let local = ProviderConfig { base_url: "http://10.0.0.5:8000".into(), ..ProviderConfig::default() };
+        assert_eq!(local.sampling(), (Some(crate::config::DEFAULT_TEMPERATURE), Some(crate::config::DEFAULT_TOP_P)));
+        let tuned = ProviderConfig { temperature: Some(0.3), ..local.clone() };
+        assert_eq!(tuned.sampling().0, Some(0.3));
+        let hosted = ProviderConfig { base_url: "https://api.anthropic.com".into(), ..ProviderConfig::default() };
+        assert_eq!(hosted.sampling(), (None, None));
+        assert!(ProviderConfig { base_url: "https://api.openai.com/v1".into(), ..ProviderConfig::default() }.is_first_party());
+        assert!(!ProviderConfig { base_url: "https://api.anthropic.com.evil.example".into(), ..ProviderConfig::default() }.is_first_party());
+    }
+
+    #[test]
+    fn only_the_current_tool_loop_replays_thinking_to_other_servers() {
+        let think = |t: &str| Block::Thinking { thinking: t.into(), signature: Some("sig".into()) };
+        let messages = vec![
+            Message::user_text("first task"),
+            Message::assistant_blocks(vec![think("old reasoning"), Block::Text { text: "done".into() }]),
+            Message::user_text("second task"),
+            Message::assistant_blocks(vec![
+                think("current reasoning"),
+                Block::ToolUse { id: "t1".into(), name: "Bash".into(), input: json!({"command": "ls"}) },
+            ]),
+            Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t1".into(), content: "a".into(), is_error: false }]),
+        ];
+        let rendered = serde_json::to_string(&anthropic_messages(&messages, false)).unwrap();
+        assert!(!rendered.contains("old reasoning") && rendered.contains("current reasoning"), "{rendered}");
+        let all = serde_json::to_string(&anthropic_messages(&messages, true)).unwrap();
+        assert!(all.contains("old reasoning") && all.contains("current reasoning"));
+    }
+
     #[tokio::test]
     async fn transient_failures_retry_until_the_server_answers() {
         let server = MockServer::start(vec![
@@ -1946,7 +1890,7 @@ mod tests {
                 text: "continue".to_string(),
             },
         ])];
-        let converted = anthropic_messages(&messages);
+        let converted = anthropic_messages(&messages, true);
         let content = converted[0]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "tool_result");
         assert_eq!(content[1]["type"], "text");

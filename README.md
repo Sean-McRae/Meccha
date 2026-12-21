@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.4.0-a78bfa?style=for-the-badge" alt="Version 0.4.0" />
+  <img src="https://img.shields.io/badge/version-v0.5.0-a78bfa?style=for-the-badge" alt="Version 0.5.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -341,7 +341,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 - **Transcript viewer** — `Ctrl+O` opens the whole conversation full screen with every tool input and untruncated output. Arrow between tool calls, Enter to expand one or open a subagent's session, `/` to search, `Esc` to return. History survives `/compact`.
 - **Dialogs** — permission and question dialogs are arrow-key menus that show exactly what will happen (the command, or a diff of the edit) and erase themselves after you answer. `Esc` (or "No" with no note) stops the turn so you can say what to do instead; typing a note denies with feedback and lets Meccha continue. Subagents ask through the same dialog.
 - **Steering** — type while Meccha works and press Enter to steer the running turn. `/commands` typed mid-turn run when it ends.
-- **Pickers** — bare `/model`, `/theme`, `/permissions`, `/resume`, and `/rewind` open arrow-key pickers.
+- **Pickers** — bare `/model`, `/theme`, `/permissions`, `/resume`, `/rewind`, and `/memory` open arrow-key pickers.
 - **Resume** — `meccha -c`, `meccha -r`, and `/resume` replay the last exchanges so you can see where you left off.
 
 | Key | Action |
@@ -387,7 +387,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/compact` | Summarize history into a handoff summary and persist a snapshot |
 | `/context` | Context usage bar, system prompt estimate, and loaded counts |
 | `/cost` | Session token usage in one line (Meccha does not invent cost estimates) |
-| `/memory` | List loaded memory files and saved lessons |
+| `/memory` | Everything that loads into every session: open a memory file in `$EDITOR` or forget a lesson |
 | `/skills` | List skills |
 | `/agents` | List agents |
 | `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
@@ -397,7 +397,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/todos` | Current todo list |
 | `/tasks` | Background processes and managed tasks |
 | `/undo` | Restore the file from the last edit/write checkpoint |
-| `/rewind [N]` | Pick a prompt to rewind file changes to (with confirmation), or rewind the newest `N` |
+| `/rewind [N]` | Pick a prompt to rewind to: restore the conversation, the code changed since, or both; or undo the newest `N` file changes |
 | `/checkpoints` | List file checkpoints, grouped by prompt |
 | `/rename <NAME>` | Rename the current persisted session |
 | `/sessions` | Recent sessions in this directory |
@@ -451,7 +451,7 @@ Meccha matches effort to the task: simple questions get a direct answer, and com
 - **Outages are waited out.** Connection refused/reset, timeouts, DNS failures, HTTP 408/409/425/429/5xx/529 and streams cut off mid-reply are retried with exponential backoff (jittered, capped at 60 s, `Retry-After` honoured) until the server is back. A half-streamed reply is discarded and regenerated, marked as such in the transcript. The status line counts down (`Connection lost · retrying in 30s (attempt 7)`) and Esc still interrupts. Auth and request errors (401/403/404/400/422) fail at once with a hint. Cap the retries with `"max_retries": N` in the provider config or `MECCHA_MAX_RETRIES=N`. A local model may stream for as long as it needs; only 30 minutes without a single byte (`MECCHA_STALL_TIMEOUT` seconds) counts as a dropped connection.
 - **Context never runs out.** Compaction keeps the most recent fifth of the window verbatim and carries the user's requests and the files edited forward exactly, so dozens of compactions do not decay into a summary of a summary; the mission ledger, todos, and tasks are re-injected every turn. If the summary call fails, older messages are dropped without a summary instead of stopping the run. Any tool output larger than about a tenth of the window is saved under the session's `tool-output/` with a head/tail preview and its path.
 - **Long commands run in the background.** Foreground `Bash` allows up to an hour and never holds more than a bounded head and tail of the output in memory. Longer builds and jobs use `run_in_background`; `BashOutput` returns only what is new since the last check and its `wait` parameter blocks until new output or exit, so polling for days stays cheap.
-- **Stalls are nudged, not fatal.** The same tool calls returning the same results get escalating nudges (after 3 and 5 repeats) and stop only after 8, with state saved. Empty replies are retried with a nudge up to 4 times. Polling whose result changes is progress, not a loop.
+- **Loops are prevented at the source, not policed.** Local servers often decode greedily when no sampling is sent, which makes models repeat themselves and makes every retry identical. Meccha always sends sampling (temperature 0.7, top-p 0.95 by default; `temperature` / `top_p` in config) to any server other than the vendors' own APIs. Only the current task's thinking is replayed to such servers, as open models' chat templates expect, so old reasoning never piles up in context. Commands killed by a signal say which one and why (e.g. a `pkill -f` that matched its own shell), so the model never has to guess at a bare failure. No nudges are injected into the conversation.
 - **Memory stays bounded.** Subagent traces kept for the live view are capped (full transcripts stay on disk), session logs are streamed rather than loaded whole, and the transcript viewer reads only the last 32 MB of a log.
 - **Crashes are survivable.** Messages are appended to the session log as they happen and the ledger is saved on every change. `meccha -c` (or `/resume`) after a crash closes calls that never finished and tells the model it is resuming, so it re-checks the real state before carrying on. Subagents log as they go, so the `Agent` tool's `resume` works even for a subagent that was killed mid-run.
 
@@ -829,7 +829,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Legacy GET-only MCP SSE servers are not supported; use stdio or Streamable HTTP.
 - `type: "command"` and `type: "http"` hooks execute. `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported action types produce warnings. Hook events not listed above (such as `PermissionRequest`, `FileChanged`, `ConfigChange`, `PreModelSwitch`) are not emitted.
 - `AskUserQuestion` is unavailable in non-interactive mode and returns a guidance error; the model should assume and continue.
-- Checkpoints live in memory for the current session (backups are on disk). `/undo` and `/rewind` cover file mutations, not conversation history, and do not survive a process restart. There is no separate conversation-rewind UI.
+- File checkpoints live in memory for the current session (backups are on disk) and do not survive a process restart: after `meccha -r`, `/rewind` can still rewind the conversation but not files changed before the restart.
 - Memory and context estimates use a character-based heuristic, not a provider-specific tokenizer.
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.

@@ -10,6 +10,62 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+/// Keep Meccha's private project state (`<cwd>/.meccha/`: lessons, notes,
+/// skills, subagent memory) from showing up as untracked files: when the
+/// directory exists inside a git work tree and nothing ignores it yet, add
+/// `.meccha/` to the repository's `info/exclude` (never to a tracked file).
+/// Works for any layout git understands (subdirectories, worktrees,
+/// submodules, `GIT_DIR`), does nothing outside a repo or without git, and
+/// leaves `.meccha/` alone when the project already tracks files in it (a
+/// team that commits its skills or settings). Checked once per directory per
+/// process; cheap to call after every turn.
+pub fn exclude_private_dir_from_git(cwd: &Path) {
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    static DONE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    if !cwd.join(".meccha").is_dir() || DONE.lock().unwrap().iter().any(|d| d == cwd) {
+        return;
+    }
+    DONE.lock().unwrap().push(cwd.to_path_buf());
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+    };
+    // 0: already ignored; 1: not ignored; anything else: not a repo / no git.
+    match git(&["check-ignore", "-q", ".meccha/"]).and_then(|o| o.status.code()) {
+        Some(1) => {}
+        _ => return,
+    }
+    let tracked = git(&["ls-files", "--", ".meccha"]).map(|o| !o.stdout.is_empty()).unwrap_or(true);
+    if tracked {
+        return;
+    }
+    let Some(out) = git(&["rev-parse", "--git-path", "info/exclude"]).filter(|o| o.status.success()) else {
+        return;
+    };
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return;
+    }
+    let path = if Path::new(&raw).is_absolute() { PathBuf::from(raw) } else { cwd.join(raw) };
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut text = existing.clone();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("# Meccha's private project state\n.meccha/\n");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, text);
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PermissionsSettings {
     #[serde(default, rename = "defaultMode")]
@@ -1017,7 +1073,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
         AgentDef {
             name: "code-reviewer".to_string(),
             description: "Reviews diffs and edited files for bugs, regressions, security issues, and missing tests. Returns severity-ranked findings.".to_string(),
-            prompt: "You are a strict code reviewer. Inspect the diff and the edited files. Focus on correctness, data loss, security, regressions, and missing tests. Do not edit. Return findings ranked Critical / High / Medium / Low with file, line or symbol, failure scenario, and suggested fix. If there are no real issues, say 'No blocking issues found' and mention any residual risk.".to_string(),
+            prompt: "You are a strict code reviewer. Inspect the diff and the edited files. Report real defects: incorrect behaviour, crashes, data loss, security holes, and regressions, ranked Critical / High / Medium / Low, each with file, line or symbol, a concrete failure scenario, and the smallest fix. Only report what you are confident is wrong; style, refactors and nice-to-haves are not findings. Do not edit. If there are no real defects, say 'No blocking issues found'.".to_string(),
             tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Bash".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: None,
@@ -1132,6 +1188,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 
 # How to work
 - Be direct and concise. Do the work instead of only describing what to do.
+- Think to decide, not to draft. Keep reasoning about what to do; put code and file content straight into the Write/Edit call instead of composing it in your reasoning first. Each reply has an output limit that reasoning counts toward, so write a large file in parts: Write the first part, then Edit to add the rest.
 - Investigate before editing. Read the relevant files and search the codebase first. Never guess file contents or APIs.
 - Keep changes minimal and consistent with the project's style. Do not add unrelated features, ads, telemetry, or tracking.
 - Prefer dedicated tools over shell commands: Read for files, Edit for one exact change, MultiEdit for several exact changes in one file, Write for new or full-file rewrites, Glob/Grep for search, Bash for execution.
@@ -1253,6 +1310,33 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn private_dir_is_excluded_from_git_once_from_any_subdirectory() {
+        let git = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+        };
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // Not a repo: nothing happens.
+        fs::create_dir_all(root.join(".meccha")).unwrap();
+        exclude_private_dir_from_git(&root);
+        if !git(&root, &["init", "-q", "sub"]) {
+            return; // git is not installed
+        }
+        let sub = root.join("sub/pkg");
+        fs::create_dir_all(sub.join(".meccha")).unwrap();
+        exclude_private_dir_from_git(&sub);
+        let exclude = fs::read_to_string(root.join("sub/.git/info/exclude")).unwrap();
+        assert_eq!(exclude.matches(".meccha/").count(), 1, "{exclude}");
+        assert!(git(&sub, &["check-ignore", "-q", ".meccha/"]));
+        // A second project directory in the same repo is already covered.
+        let other = root.join("sub/other");
+        fs::create_dir_all(other.join(".meccha")).unwrap();
+        exclude_private_dir_from_git(&other);
+        let exclude = fs::read_to_string(root.join("sub/.git/info/exclude")).unwrap();
+        assert_eq!(exclude.matches(".meccha/").count(), 1, "{exclude}");
+    }
 
     #[test]
     fn frontmatter_parses_scalar_folded_and_list() {
