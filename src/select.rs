@@ -746,7 +746,29 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
     let hints = if spec.hints.is_empty() {
         None
     } else {
-        Some(fit_hints(&spec.hints, width.saturating_sub(2), color))
+        // Expanded, the arrows scroll the body and Esc collapses it: the
+        // footer says so instead of describing the choice list.
+        let hints: Vec<(&str, &str)> = if state.expanded && spec.body.is_some() {
+            let mut hints: Vec<(&str, &str)> = spec
+                .hints
+                .iter()
+                .map(|&(key, desc)| match key {
+                    "↑↓" => (key, "to scroll"),
+                    "esc" => (key, "to collapse"),
+                    _ => (key, desc),
+                })
+                .collect();
+            if !hints.iter().any(|(k, _)| *k == "↑↓") {
+                hints.insert(0, ("↑↓", "to scroll"));
+            }
+            if !hints.iter().any(|(k, _)| *k == "esc") {
+                hints.push(("esc", "to collapse"));
+            }
+            hints
+        } else {
+            spec.hints.clone()
+        };
+        Some(fit_hints(&hints, width.saturating_sub(2), color))
     };
 
     // Height budget: frame (2 borders + top/bottom padding) + body + blank +
@@ -769,7 +791,7 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         let end = (start + page).min(total);
         body = body[start..end].to_vec();
         let status = if total > page {
-            format!("{}–{} of {total} · ↑↓ to scroll · ctrl+o to collapse", start + 1, end)
+            format!("{}–{} of {total} · ctrl+o to collapse", start + 1, end)
         } else {
             "ctrl+o to collapse".to_string()
         };
@@ -1070,6 +1092,7 @@ mod tests {
         s.title = Some("Create file".into());
         s.body = Some(Box::new(|_| (1..=52).map(|i| format!("line {i}")).collect()));
         s.body_limit = 16;
+        s.hints = vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")];
         s
     }
 
@@ -1099,6 +1122,8 @@ mod tests {
         assert_eq!(st.scroll, frame.page + 1);
         // Focus did not move, and Esc only collapses.
         assert_eq!(st.focus, 0);
+        let footer = frame.lines.last().unwrap();
+        assert!(footer.contains("to scroll") && footer.contains("to collapse"), "{footer}");
         assert_eq!(st.handle(&s, Key::Esc), None);
         assert!(!st.expanded);
         st.handle(&s, Key::Ctrl('o'));
