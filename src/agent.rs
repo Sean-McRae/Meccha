@@ -1051,6 +1051,13 @@ impl Agent {
         result_blocks
     }
 
+    /// True while the session todo list has pending or in-progress items.
+    fn todos_open(&self) -> bool {
+        self.state.todos.lock().unwrap().iter().any(|todo| {
+            matches!(todo.get("status").and_then(|v| v.as_str()), Some("pending" | "in_progress"))
+        })
+    }
+
     async fn run_auto_review(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
@@ -1064,15 +1071,9 @@ impl Agent {
         let prompt = format!(
             "Files edited in this turn:\n{listing}\nReview these changes for real defects: correctness, data loss, security, regressions, and missing tests. Read the edited files (and related files if needed). Use Bash `git diff` if this is a git repository. Return severity-ranked findings with file and line or symbol, failure scenario, and suggested fix. If there are no real issues, say 'No blocking issues found' and note residual risk."
         );
-        self.emit_tx(
-            tx,
-            AgentEvent::Notice(format!(
-                "Auto-review: {} files changed; running an isolated code-reviewer subagent…",
-                files.len()
-            )),
-        );
+        // The subagent's own Task block shows the review; no extra notice.
         let input = json!({
-            "description": "Review edited files",
+            "description": "Review changes",
             "prompt": prompt,
             "subagent_type": "code-reviewer",
         });
@@ -1378,6 +1379,26 @@ impl Agent {
                     self.emit_tx(tx, AgentEvent::UserMessage(feedback));
                     continue;
                 }
+                // Auto-review: once per user turn, when the model is about to
+                // finish a turn that changed two or more files and no todo is
+                // still open. The findings go back to the model to address.
+                if self.runtime.auto_verify && self.depth == 0 && !reviewed_this_turn && !self.todos_open() {
+                    let edited = self.state.edited_this_turn_snapshot();
+                    if edited.len() >= 2 {
+                        reviewed_this_turn = true;
+                        if let Some(report) = self.run_auto_review(tx, &edited).await {
+                            let feedback = Message::user_text(format!(
+                                "Auto-review findings (an isolated code-reviewer subagent checked the {} files changed this turn). Fix the real issues; ignore suggestions that are wrong.\n\n{}",
+                                edited.len(),
+                                report.trim()
+                            ));
+                            self.messages.push(feedback.clone());
+                            self.persist_message(&feedback);
+                            self.emit_tx(tx, AgentEvent::UserMessage(feedback));
+                            continue;
+                        }
+                    }
+                }
                 if let Some(schema) = &self.output_schema {
                     let parsed = serde_json::from_str::<Value>(final_text.trim()).ok();
                     let errors = match &parsed {
@@ -1475,22 +1496,7 @@ impl Agent {
                 self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
                 continue;
             }
-            let mut user_content = result_blocks;
-            if self.runtime.auto_verify && self.depth == 0 && !reviewed_this_turn {
-                let edited = self.state.edited_this_turn_snapshot();
-                if edited.len() >= 2 {
-                    reviewed_this_turn = true;
-                    self.state.clear_edited_this_turn();
-                    if let Some(report) = self.run_auto_review(tx, &edited).await {
-                        user_content.push(Block::Text {
-                            text: format!(
-                                "<auto_verify>\nAn isolated code-reviewer subagent reviewed the multi-file edits in this turn. Treat these as review findings to address if real; do not blindly follow incorrect suggestions.\n\n{report}\n</auto_verify>"
-                            ),
-                        });
-                    }
-                }
-            }
-            let tool_message = Message::user_blocks(user_content);
+            let tool_message = Message::user_blocks(result_blocks);
             self.messages.push(tool_message.clone());
             self.persist_message(&tool_message);
             self.emit_tx(tx, AgentEvent::UserMessage(tool_message));

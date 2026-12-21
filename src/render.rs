@@ -1280,7 +1280,10 @@ fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     let summary = format!("Updated {}{tail}", theme::paint_bold(theme::TEXT, &path, color));
     let mut result = vec![summary];
     let max = if ctx.verbose { 200 } else { 16 };
-    result.extend(render_diff(&rows, ctx.width, max, color));
+    // Bands stop one column short of the edge: a row that fills the
+    // terminal exactly leaves the cursor in the pending-wrap state, and
+    // some terminals then drop its trailing (band) cells.
+    result.extend(render_diff(&rows, ctx.width.saturating_sub(1), max, color));
     result
 }
 
