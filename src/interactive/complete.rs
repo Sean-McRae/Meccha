@@ -49,6 +49,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/ship [message]", "Verify, review, and commit (add 'push' to push)"),
     ("Agents & tools", "/agents", "List available subagent types"),
     ("Agents & tools", "/subagents [id]", "Browse subagents and read each one's full session"),
+    ("Agents & tools", "/swarm [N|auto|bench]", "Show or set how many agents work at once"),
     ("Agents & tools", "/skills", "List available skills"),
     ("Agents & tools", "/mcp", "Show MCP server status"),
     ("Agents & tools", "/hooks", "Show configured hooks"),
@@ -219,16 +220,43 @@ pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize>
     prefix
 }
 
-/// Files matching an `@` query, best first: file-name prefix, path prefix,
-/// file-name substring, path substring.
-pub(crate) fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
-    let q = query.to_ascii_lowercase();
-    let mut scored: Vec<(usize, usize, &String)> = Vec::new();
+/// Directories that hold the given files, each with a trailing `/`.
+pub(crate) fn file_dirs(files: &[String]) -> Vec<String> {
+    let mut dirs = std::collections::BTreeSet::new();
     for path in files {
+        let mut end = 0;
+        while let Some(slash) = path[end..].find('/') {
+            end += slash + 1;
+            dirs.insert(path[..end].to_string());
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+/// True when every char of `query` appears in `text` in order.
+fn is_subsequence(query: &str, text: &str) -> bool {
+    let mut chars = text.chars();
+    query.chars().all(|q| chars.any(|c| c == q))
+}
+
+/// Files and directories (`dir/`) matching an `@` query, best first:
+/// name prefix, path prefix, name substring, path substring, then fuzzy
+/// (the query's letters in order). Shallower and shorter paths win ties.
+/// Typing `dir/` lists what is inside it.
+pub(crate) fn filter_files(files: &[String], query: &str) -> Vec<String> {
+    let q = query.to_ascii_lowercase();
+    let dirs = file_dirs(files);
+    let mut scored: Vec<(usize, usize, usize, &String)> = Vec::new();
+    for path in files.iter().chain(dirs.iter()) {
         let lower = path.to_ascii_lowercase();
-        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        if lower == q {
+            continue;
+        }
+        let trimmed = lower.trim_end_matches('/');
+        let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        let depth = trimmed.matches('/').count();
         let score = if q.is_empty() {
-            Some(lower.matches('/').count())
+            Some(0)
         } else if name.starts_with(&q) {
             Some(0)
         } else if lower.starts_with(&q) {
@@ -237,15 +265,20 @@ pub(crate) fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<S
             Some(2)
         } else if lower.contains(&q) {
             Some(3)
+        } else if is_subsequence(&q, &lower) {
+            Some(4)
         } else {
             None
         };
         if let Some(score) = score {
-            scored.push((score, path.len(), path));
+            // Browsing (no query) reads alphabetically; searching prefers
+            // shorter paths.
+            let len = if q.is_empty() { 0 } else { path.len() };
+            scored.push((score, depth, len, path));
         }
     }
     scored.sort();
-    scored.into_iter().take(limit).map(|(_, _, p)| p.clone()).collect()
+    scored.into_iter().map(|(_, _, _, p)| p.clone()).collect()
 }
 
 /// The `@token` under the cursor: (byte start of `@`, query after it).
@@ -334,8 +367,13 @@ pub(crate) fn real_cols() -> usize {
 }
 
 /// Width of the composer rules and footer.
+/// Width of the composer frame, idle or mid-turn (the live composer uses the
+/// same width, so the frame never changes size when a turn starts or ends).
+/// One column short of the edge: a row that fills the last column is joined
+/// with the next one when the terminal reflows it after a resize, which
+/// strands blank rows and stale frames.
 pub(crate) fn composer_width() -> usize {
-    real_cols().min(theme::MAX_CONTENT_WIDTH)
+    real_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH)
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
@@ -398,6 +436,8 @@ pub(crate) fn middle_ellipsis(text: &str, max: usize) -> String {
 pub(crate) enum ComposerAction {
     ClearScreen,
     Transcript,
+    /// ↓ on an empty composer while agents run in the background.
+    Agents,
     /// Redraw the composer with `saved_input` (used for `\`+Enter newlines,
     /// which rustyline cannot express as a single command).
     Reenter,
@@ -411,6 +451,8 @@ pub(crate) struct ComposerState {
     pub(crate) bypass_allowed: bool,
     pub(crate) width: usize,
     pub(crate) placeholder: String,
+    /// Used instead of `placeholder` when that does not fit.
+    pub(crate) placeholder_short: Option<String>,
     /// Right-side context warning: (text, color).
     pub(crate) context_note: Option<(String, &'static str)>,
     pub(crate) menu_key: String,
@@ -418,11 +460,16 @@ pub(crate) struct ComposerState {
     pub(crate) menu_dismissed: Option<String>,
     pub(crate) show_shortcuts: bool,
     /// Ctrl+C on an empty line: the footer says `Press ctrl+c again to
-    /// exit` until another key is pressed. No timeout, so the hint never
-    /// lingers on screen after it stopped being true.
+    /// exit` until another key is pressed or [`ARMED_FOR`] passes.
     pub(crate) exit_armed: bool,
     /// First Esc on a non-empty draft: a second one clears it (same rule).
     pub(crate) esc_armed: bool,
+    /// Bumped on every arming, so a stale expiry timer does nothing.
+    pub(crate) armed_gen: u64,
+    /// rustyline is reading the composer (the footer is on screen).
+    pub(crate) reading: bool,
+    /// Cursor byte offset at the last hint refresh.
+    pub(crate) last_pos: usize,
     pub(crate) action: Option<ComposerAction>,
     pub(crate) saved_input: Option<(String, usize)>,
     pub(crate) accept_override: Option<String>,
@@ -440,6 +487,10 @@ pub(crate) struct ComposerState {
     pub(crate) paste: Option<String>,
     /// Width of the top rule last painted (0 before the first paint).
     pub(crate) rule_drawn: usize,
+    /// Most rows the composer has ever drawn below the prompt row (input
+    /// wrap plus hint, footer, and menus). The welcome fox uses it to know
+    /// how far the screen can have scrolled.
+    pub(crate) drawn_below: usize,
 }
 
 impl Default for ComposerState {
@@ -449,6 +500,7 @@ impl Default for ComposerState {
             bypass_allowed: false,
             width: 80,
             placeholder: String::new(),
+            placeholder_short: None,
             context_note: None,
             menu_key: String::new(),
             menu_index: 0,
@@ -456,6 +508,9 @@ impl Default for ComposerState {
             show_shortcuts: false,
             exit_armed: false,
             esc_armed: false,
+            armed_gen: 0,
+            reading: false,
+            last_pos: 0,
             action: None,
             saved_input: None,
             accept_override: None,
@@ -467,6 +522,7 @@ impl Default for ComposerState {
             searching: false,
             paste: None,
             rule_drawn: 0,
+            drawn_below: 0,
         }
     }
 }
@@ -518,6 +574,7 @@ pub(crate) struct Shared {
     pub(crate) files: Mutex<Vec<String>>,
     /// Texts behind `[Pasted text #N …]` chips, for the whole session.
     pub(crate) pastes: Mutex<Vec<String>>,
+    pub(crate) color: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -573,17 +630,16 @@ impl Shared {
             if files.iter().any(|path| path == query) {
                 return None;
             }
-            let items: Vec<MenuItem> = filter_files(&files, query, 40)
+            // A directory continues completing inside it; a file ends the
+            // mention with a space.
+            let items: Vec<MenuItem> = filter_files(&files, query)
                 .into_iter()
                 .map(|path| MenuItem {
-                    label: path.clone(),
+                    replacement: if path.ends_with('/') { format!("@{path}") } else { format!("@{path} ") },
+                    label: path,
                     description: String::new(),
-                    replacement: format!("@{path} "),
                 })
                 .collect();
-            if items.is_empty() {
-                return None;
-            }
             return Some(Menu {
                 kind: MenuKind::File,
                 key: before[at..].to_string(),
@@ -604,6 +660,19 @@ impl Shared {
             return None;
         }
         Some(menu)
+    }
+
+    /// An `@query` that matches nothing (and was not dismissed with Esc).
+    fn no_matching_files(&self, line: &str, pos: usize) -> bool {
+        if self.state.lock().unwrap().history_line.as_deref() == Some(line) {
+            return false;
+        }
+        match self.menu(line, pos) {
+            Some(menu) if menu.kind == MenuKind::File && menu.items.is_empty() => {
+                self.state.lock().unwrap().menu_dismissed.as_deref() != Some(menu.key.as_str())
+            }
+            _ => false,
+        }
     }
 
     fn selected_index(&self, menu: &Menu) -> usize {
@@ -639,16 +708,16 @@ fn input_tint(line: &str) -> Option<&'static str> {
 pub(crate) const RAW_PROMPT: &str = "❯ ";
 
 /// Redraw the top rule on the row above the prompt, then return to the prompt
-/// row. Zero net cursor movement. `fragments` rows above it are blanked first:
-/// after the terminal narrows, it re-wraps the previous wider rule into
-/// several rows and only the last one would be repainted.
+/// row. After the terminal narrows, it re-wraps the previous wider rule into
+/// several rows: the `fragments` rows above the last one are deleted (not
+/// blanked), pulling the prompt up with them, so resizes never leave a
+/// growing gap above the composer. The cursor ends on the prompt row.
 fn top_rule(width: usize, hex: &str, color: bool, fragments: usize) -> String {
-    let mut out = String::from("\x1b[A");
+    let mut out = String::new();
     if fragments > 0 {
-        for _ in 0..fragments {
-            out.push_str("\x1b[A\r\x1b[2K");
-        }
-        out.push_str(&format!("\x1b[{fragments}B"));
+        out.push_str(&format!("\x1b[{}A\r\x1b[{fragments}M", fragments + 1));
+    } else {
+        out.push_str("\x1b[A");
     }
     out.push_str(&format!("\r\x1b[2K{}\x1b[B\r", rule(width, hex, color)));
     out
@@ -739,13 +808,26 @@ fn footer(state: &ComposerState, line: &str, color: bool) -> String {
     } else if state.esc_armed && !line.is_empty() {
         theme::paint_hex(theme::MUTED, "Press esc again to clear", color)
     } else if state.searching {
-        theme::paint_hex(theme::MUTED, "enter to run · tab to edit · esc to cancel", color)
+        theme::key_hints(&[("enter", "to run"), ("tab", "to edit"), ("esc", "to cancel")], color)
     } else if line.starts_with('!') {
-        theme::paint_hex(theme::MODE_SHELL, "! for shell mode", color)
+        // A state, not an instruction: the user is already in shell mode.
+        format!(
+            "{}{}",
+            theme::paint_hex(theme::MODE_SHELL, "shell mode", color),
+            theme::paint_hex(theme::MUTED, " · enter to run", color)
+        )
     } else if line.starts_with('#') {
-        theme::paint_hex(theme::MODE_MEMORY, "# to remember", color)
+        format!(
+            "{}{}",
+            theme::paint_hex(theme::MODE_MEMORY, "memory mode", color),
+            theme::paint_hex(theme::MUTED, " · enter to remember", color)
+        )
     } else if line.is_empty() {
-        theme::paint_hex(theme::MUTED, "? for shortcuts", color)
+        match crate::panel::running_agents() {
+            0 => theme::paint_hex(theme::MUTED, "? for shortcuts", color),
+            1 => theme::paint_hex(theme::MUTED, "1 agent running · ↓ to view", color),
+            n => theme::paint_hex(theme::MUTED, &format!("{n} agents running · ↓ to view"), color),
+        }
     } else if line.contains('\n') {
         theme::paint_hex(theme::MUTED, "enter to send · \\⏎ for newline", color)
     } else {
@@ -858,28 +940,42 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
         }
         out.push(row);
     }
-    let mut parts: Vec<String> = Vec::new();
-    if total > end - start {
-        parts.push(format!("{} of {}", selected + 1, total));
-    }
-    parts.push("↑↓ navigate".into());
-    match menu.kind {
-        MenuKind::Slash => {
-            parts.push("enter to run".into());
-            parts.push("tab to complete".into());
-        }
-        MenuKind::File => parts.push("tab to insert".into()),
-    }
-    // Narrow terminals: drop the position, then the least essential hint.
-    while parts.len() > 2 && 2 + theme::str_width(&parts.join(" · ")) > width {
-        if parts[0].contains(" of ") {
-            parts.remove(0);
-        } else {
-            parts.pop();
-        }
-    }
-    out.push(format!("  {}", theme::paint_hex(theme::SUBTLE, &parts.join(" · "), color)));
+    let position = (total > end - start).then(|| format!("{} of {}", selected + 1, total));
+    out.push(menu_footer(&menu.kind, position.as_deref(), width, color));
     out
+}
+
+/// `3 of 41 · ↑↓ to navigate · enter to run · tab to complete`, in the same
+/// key-hint style as pickers and dialogs. Narrow terminals drop the
+/// position, then the least essential hint.
+pub(crate) fn menu_footer(kind: &MenuKind, position: Option<&str>, width: usize, color: bool) -> String {
+    let mut hints: Vec<(&str, &str)> = vec![("↑↓", "to navigate")];
+    match kind {
+        MenuKind::Slash => {
+            hints.push(("enter", "to run"));
+            hints.push(("tab", "to complete"));
+        }
+        MenuKind::File => hints.push(("tab", "to insert")),
+    }
+    let mut position = position;
+    loop {
+        let mut line = theme::key_hints(&hints, color);
+        if let Some(pos) = position {
+            line = format!(
+                "{}{}{line}",
+                theme::paint_hex(theme::MUTED, pos, color),
+                theme::paint_hex(theme::SUBTLE, " · ", color)
+            );
+        }
+        if 2 + theme::visible_width(&line) <= width || (position.is_none() && hints.len() <= 2) {
+            return format!("  {line}");
+        }
+        if position.is_some() {
+            position = None;
+        } else {
+            hints.pop();
+        }
+    }
 }
 
 /// The text rendered after the input: placeholder, bottom rule, and the
@@ -896,6 +992,7 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     }
     let menu = shared.open_menu(line, pos);
     let selected = menu.as_ref().map(|m| shared.selected_index(m)).unwrap_or(0);
+    let no_files = menu.is_none() && shared.no_matching_files(line, pos);
     let mut state = shared.state.lock().unwrap();
     if !line.is_empty() {
         state.show_shortcuts = false;
@@ -916,6 +1013,7 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
         state.esc_armed = false;
     }
     state.last_line = line.to_string();
+    state.last_pos = pos;
     // Follow resizes: rustyline repaints on SIGWINCH and asks for a new hint.
     state.width = composer_width();
     let width = state.width;
@@ -927,17 +1025,20 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
         out.push(' ');
     }
     if line.is_empty() && !state.show_shortcuts && !state.searching && !state.placeholder.is_empty() {
-        out.push_str(&theme::paint_hex(
-            theme::MUTED,
-            &theme::truncate_visible(&state.placeholder, width.saturating_sub(3)),
-            color,
-        ));
+        let room = width.saturating_sub(3);
+        let text = match &state.placeholder_short {
+            Some(short) if theme::str_width(&state.placeholder) > room => short,
+            _ => &state.placeholder,
+        };
+        out.push_str(&theme::paint_hex(theme::MUTED, &theme::truncate_visible(text, room), color));
     }
     let tint = input_tint(line).unwrap_or(theme::SUBTLE);
     out.push('\n');
     out.push_str(&rule(width, tint, color));
     let below: Vec<String> = if let Some(menu) = &menu {
         render_menu(menu, selected, width, color)
+    } else if no_files {
+        vec![format!("  {}", theme::paint_hex(theme::MUTED, "No matching files", color))]
     } else if state.show_shortcuts {
         shortcuts_panel(width, color)
     } else if let Some(usage) = slash_usage(&shared.commands, line, width, color) {
@@ -959,6 +1060,8 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     }
     // Nothing belongs below the footer: wipe what a resize re-wrapped there.
     out.push_str("\x1b[J");
+    let below = layout_end_row(&format!("{RAW_PROMPT}{line}"), real_cols()) + out.matches('\n').count();
+    state.drawn_below = state.drawn_below.max(below);
     let out = theme::paint_prompt_canvas(out, color);
     state.last_hint = out.clone();
     out
@@ -1020,6 +1123,7 @@ impl MecchaHelper {
                 commands: all_slash_entries(agent),
                 files: Mutex::new(collect_project_files(&agent.runtime.cwd)),
                 pastes: Mutex::new(Vec::new()),
+                color,
             }),
             color,
         }
@@ -1263,6 +1367,7 @@ impl ConditionalEventHandler for KeyHandler {
                 }
                 state.exit_armed = true;
                 state.show_shortcuts = false;
+                arm_expiry(shared, &mut state);
                 Some(Cmd::Repaint)
             }
             Key::Esc => {
@@ -1287,9 +1392,18 @@ impl ConditionalEventHandler for KeyHandler {
                     return Some(Cmd::Interrupt);
                 }
                 state.esc_armed = true;
+                arm_expiry(shared, &mut state);
                 Some(Cmd::Repaint)
             }
             Key::Up | Key::Down => {
+                // ↓ on an empty composer opens the agents still running in
+                // the background (the footer says so).
+                if matches!(self.key, Key::Down) && line.is_empty() && crate::panel::running_agents() > 0 {
+                    let mut state = shared.state.lock().unwrap();
+                    state.action = Some(ComposerAction::Agents);
+                    state.saved_input = Some((String::new(), 0));
+                    return Some(Cmd::Interrupt);
+                }
                 let Some(menu) = shared.open_menu(line, pos) else {
                     shared.state.lock().unwrap().pending_history = true;
                     return None;
@@ -1390,6 +1504,73 @@ impl ConditionalEventHandler for KeyHandler {
                 Some(Cmd::Interrupt)
             }
         }
+    }
+}
+
+/// How long `Press ctrl+c again to exit` and `Press esc again to clear`
+/// stay on the footer (Claude Code clears its hint after about as long).
+pub(crate) const ARMED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Schedule the expiry of the press-again hint that was just armed.
+fn arm_expiry(shared: &Arc<Shared>, state: &mut ComposerState) {
+    state.armed_gen += 1;
+    let generation = state.armed_gen;
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(ARMED_FOR);
+        expire_armed(&shared, generation);
+    });
+}
+
+/// Disarm and, when the hint is still on screen, repaint the footer row in
+/// place. rustyline only redraws on input, so the footer is written directly
+/// (one `write()`, cursor saved and restored, like the welcome fox); the
+/// row count does not change, so rustyline's layout stays valid.
+fn expire_armed(shared: &Shared, generation: u64) {
+    let mut state = shared.state.lock().unwrap();
+    if state.armed_gen != generation || !(state.exit_armed || state.esc_armed) {
+        return;
+    }
+    state.exit_armed = false;
+    state.esc_armed = false;
+    if !state.reading || state.searching || state.paste.is_some() {
+        return;
+    }
+    // Only when the footer (not a menu or usage line) shows the hint.
+    if !strip_ansi(&state.last_hint).contains(" again to ") {
+        return;
+    }
+    let line = state.last_line.clone();
+    let row = footer(&state, &line, shared.color);
+    let bytes = footer_repaint(&row, &line, state.last_pos, real_cols(), state.width, shared.color);
+    write_tty(bytes.as_bytes());
+}
+
+/// Bytes that repaint the footer row under a composer showing `line` with
+/// the cursor at byte `pos`: the footer is two rows below the input's last
+/// row (bottom rule, then footer).
+pub(crate) fn footer_repaint(row: &str, line: &str, pos: usize, cols: usize, width: usize, color: bool) -> String {
+    let pos = pos.min(line.len());
+    let pos = if line.is_char_boundary(pos) { pos } else { line.len() };
+    let cursor_row = layout_end_row(&format!("{RAW_PROMPT}{}", &line[..pos]), cols);
+    let end_row = layout_end_row(&format!("{RAW_PROMPT}{line}"), cols);
+    let down = end_row.saturating_sub(cursor_row) + 2;
+    let text = theme::paint_prompt_canvas(theme::truncate_visible(row, width), color);
+    format!("\x1b7\x1b[{down}B\r\x1b[2K{text}\x1b[0m\x1b8")
+}
+
+/// One `write()` to the terminal, so it never interleaves with other writers.
+fn write_tty(bytes: &[u8]) {
+    let mut done = 0;
+    while done < bytes.len() {
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, bytes[done..].as_ptr().cast(), bytes.len() - done) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        done += n as usize;
     }
 }
 
@@ -1501,9 +1682,29 @@ mod tests {
     #[test]
     fn files_rank_name_prefix_first() {
         let files = vec!["docs/main_notes.md".to_string(), "src/main.rs".to_string(), "a/xmain.rs".to_string()];
-        let hits = filter_files(&files, "main", 10);
+        let hits = filter_files(&files, "main");
         assert_eq!(hits[0], "src/main.rs");
         assert_eq!(hits.last().unwrap(), "a/xmain.rs");
+    }
+
+    #[test]
+    fn files_include_directories_and_fuzzy_matches() {
+        let files: Vec<String> = (0..60)
+            .map(|i| format!("notes/n{i:02}.md"))
+            .chain(["src/interactive/views.rs".to_string(), "docs/DESIGN.md".to_string()])
+            .collect();
+        // Every match counts, not a capped first page.
+        assert_eq!(filter_files(&files, "").len(), files.len() + 4);
+        let hits = filter_files(&files, "doc");
+        assert_eq!(hits[0], "docs/");
+        assert!(hits.contains(&"docs/DESIGN.md".to_string()));
+        // Typing a directory lists what is inside, not the directory itself.
+        let inside = filter_files(&files, "src/");
+        assert_eq!(inside[0], "src/interactive/");
+        assert!(!inside.contains(&"src/".to_string()));
+        // Letters in order match too, after closer matches.
+        assert_eq!(filter_files(&files, "sivw"), vec!["src/interactive/views.rs".to_string()]);
+        assert!(filter_files(&files, "zzz").is_empty());
     }
 
     #[test]
@@ -1654,4 +1855,26 @@ mod tests {
             assert!(rows.iter().any(|r| r.contains("› /")));
         }
     }
+
+    #[test]
+    fn expired_hint_repaints_the_footer_row_in_place() {
+        // Empty line: footer is two rows under the prompt row.
+        let bytes = footer_repaint("  ? for shortcuts", "", 0, 80, 80, false);
+        assert_eq!(bytes, "\x1b7\x1b[2B\r\x1b[2K  ? for shortcuts\x1b[0m\x1b8");
+        // A wrapped draft with the cursor on its first row: two more rows.
+        let line = "x".repeat(100);
+        let bytes = footer_repaint("  ? for shortcuts", &line, 3, 40, 40, false);
+        assert!(bytes.starts_with("\x1b7\x1b[4B"), "{bytes:?}");
+    }
+
+    #[test]
+    fn menu_footers_use_the_shared_hint_vocabulary() {
+        let row = menu_footer(&MenuKind::Slash, Some("1 of 41"), 120, false);
+        assert_eq!(row, "  1 of 41 · ↑↓ to navigate · enter to run · tab to complete");
+        let narrow = menu_footer(&MenuKind::Slash, Some("1 of 41"), 40, false);
+        assert!(theme::visible_width(&narrow) <= 40, "{narrow}");
+        assert!(narrow.contains("↑↓ to navigate") && !narrow.contains("of 41"), "{narrow}");
+        assert_eq!(menu_footer(&MenuKind::File, None, 80, false), "  ↑↓ to navigate · tab to insert");
+    }
 }
+

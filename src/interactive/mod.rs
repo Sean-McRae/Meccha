@@ -28,7 +28,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
 
 pub fn term_color_enabled(no_color: bool) -> bool {
-    !no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    theme::styling_enabled(no_color, std::io::stdout().is_terminal())
 }
 
 pub(crate) fn write_out(text: &str) {
@@ -46,7 +46,9 @@ use complete::*;
 #[allow(unused_imports)]
 use views::*;
 
-pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: bool, color: bool) {
+/// Run one model turn with the live renderer. Returns true when the user
+/// interrupted it.
+pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: bool, color: bool) -> bool {
     let (tx, rx) = unbounded_channel();
     let opts = RenderOptions {
         format: OutputFormat::Text,
@@ -57,6 +59,12 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         cwd: agent.runtime.cwd.clone(),
     };
     let mut renderer = tokio::spawn(render_events(rx, opts));
+    crate::input::set_turn_mode(mode_indicator(agent.permissions.current_mode(), true));
+    // The agent panel opens sessions from here while the turn runs. The
+    // session log has the main history; without one, snapshot it.
+    let log = agent.session.as_ref().map(|s| s.path.clone());
+    let snapshot: &[crate::provider::Message] = if log.is_some() { &[] } else { &agent.messages };
+    crate::panel::set_source(agent.state.clone(), &agent.runtime.cwd, color, log.as_deref(), snapshot);
     let interrupted = {
         let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
@@ -99,6 +107,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     if interrupted {
         write_out(&crate::render::interrupted_line(color));
     }
+    interrupted
 }
 
 
@@ -118,7 +127,7 @@ pub(crate) async fn run_one_interactive_turn_with(
     if let Some(model) = model {
         agent.model = agent.runtime.model_for(Some(&model));
     }
-    run_one_interactive_turn(agent, prompt, verbose, color).await;
+    let _ = run_one_interactive_turn(agent, prompt, verbose, color).await;
     agent.allowed_tools = previous_tools;
     agent.model = previous_model;
 }
@@ -239,8 +248,17 @@ fn example_file(cwd: &Path, files: &[String]) -> Option<String> {
         .map(|(_, f)| f.clone())
 }
 
-fn placeholder(turn: usize, file: Option<&str>) -> String {
-    let candidates: Vec<&str> = PLACEHOLDERS
+/// Example prompts for a folder without code (or the home directory).
+const EMPTY_PLACEHOLDERS: &[&str] = &["what can you help me with?", "set up a new project here"];
+
+/// The empty composer's placeholder. Without a working provider it says how
+/// to get one instead of suggesting a prompt that would fail.
+fn placeholder(turn: usize, file: Option<&str>, workspace: Workspace, problem: Option<&crate::setup::ProviderProblem>) -> String {
+    if let Some(problem) = problem {
+        return problem.placeholder();
+    }
+    let pool = if workspace == Workspace::Project { PLACEHOLDERS } else { EMPTY_PLACEHOLDERS };
+    let candidates: Vec<&str> = pool
         .iter()
         .copied()
         .filter(|p| file.is_some() || !p.contains("{file}"))
@@ -273,7 +291,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     editor.set_helper(Some(helper));
     let _ = editor.load_history(&history_path);
     // Treat a lone Esc as a key press quickly.
-    editor.set_keyseq_timeout(Some(25));
+    editor.set_keyseq_timeout(Some(75));
     bind_composer_keys(&mut editor, &shared);
     let saved = &agent.runtime.app_config;
     let mut theme_name = saved.theme.clone().unwrap_or_else(|| "default".to_string());
@@ -291,14 +309,17 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     if color && theme_bg.is_some() {
         theme::clear_screen(color);
     }
-    print_banner(&agent, color);
-    print_config_warnings(&agent, color);
+    let mut fox = print_banner(&agent, color);
+    print_config_warnings(&agent, color, &mut fox);
     // Counts model turns only, so the placeholder changes after real work
     // and not after `/help` or `!ls`.
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
     loop {
-        print_workflow_strip(&agent, color);
+        if let Some(strip) = workflow_strip(&agent, color) {
+            fox.before_output();
+            write_out(&strip);
+        }
         let width = composer_width();
         let files = collect_project_files(&agent.runtime.cwd);
         {
@@ -309,7 +330,14 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 == PermissionMode::BypassPermissions
                 || mode == PermissionMode::BypassPermissions;
             state.width = width;
-            state.placeholder = placeholder(turn, example_file(&agent.runtime.cwd, &files).as_deref());
+            let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
+            state.placeholder = placeholder(
+                turn,
+                example_file(&agent.runtime.cwd, &files).as_deref(),
+                workspace_kind(&agent.runtime.cwd, &files),
+                problem.as_ref(),
+            );
+            state.placeholder_short = problem.as_ref().map(|p| p.placeholder_short());
             state.context_note = context_note(&agent);
             state.show_shortcuts = false;
             state.action = None;
@@ -318,6 +346,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
             state.saved_input = None;
             state.esc_armed = false;
             state.exit_armed = false;
+            state.reading = true;
             state.searching = false;
             state.paste = None;
             state.rule_drawn = 0;
@@ -330,10 +359,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         write_out("\n\n");
         let (initial, cursor) = pending.take().unwrap_or_default();
         let cursor = cursor.min(initial.len());
+        fox.before_prompt(&shared);
         let result = editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..]));
+        fox.after_prompt();
         let chosen_mode = {
             let mut state = shared.state.lock().unwrap();
             state.searching = false;
+            state.reading = false;
             state.mode
         };
         if chosen_mode != agent.permissions.current_mode() {
@@ -351,6 +383,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     erase_up(rows + 1);
                     continue;
                 }
+                fox.settle(rows - 1);
                 erase_up(rows);
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
                 let shown = override_line.unwrap_or(trimmed_raw);
@@ -381,8 +414,36 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
                 let _ = crate::input::take_transcript_request();
-                run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
+                let _ = crate::input::take_leftover();
+                let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
                 turn += 1;
+                // Messages queued after the model's last step run next, as
+                // their own turn (Claude Code style). After an interrupt they
+                // return to the composer with any unsent draft instead.
+                loop {
+                    let (queued, draft) = crate::input::take_leftover();
+                    let mut restore: Vec<String> = Vec::new();
+                    if interrupted {
+                        restore.extend(queued);
+                    } else if !queued.is_empty() {
+                        let next = queued.join("\n\n");
+                        if !draft.trim().is_empty() {
+                            pending = Some((draft.clone(), draft.len()));
+                        }
+                        write_out(&user_echo(&next, theme::glyph::USER, theme::MUTED, color));
+                        interrupted = run_one_interactive_turn(&mut agent, &next, verbose, color).await;
+                        turn += 1;
+                        continue;
+                    }
+                    if !draft.trim().is_empty() {
+                        restore.push(draft);
+                    }
+                    if !restore.is_empty() {
+                        let text = restore.join("\n");
+                        pending = Some((text.clone(), text.len()));
+                    }
+                    break;
+                }
                 // `/commands` typed while the turn ran execute now, in order.
                 let mut quit = false;
                 for queued in crate::input::take_queued_commands() {
@@ -418,6 +479,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 };
                 // rustyline leaves the cursor after the hint, then a newline.
                 let rows = layout_end_row(&format!("{RAW_PROMPT}{shown}{hint}"), cols) + 2;
+                if matches!(action, Some(ComposerAction::ClearScreen | ComposerAction::Transcript)) {
+                    fox.settle(rows - 1);
+                }
                 erase_up(rows + 1);
                 pending = saved_input;
                 match action {
@@ -427,6 +491,11 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     }
                     Some(ComposerAction::Transcript) => {
                         if let Err(err) = handle_slash(&mut agent, "/transcript", color, verbose).await {
+                            write_out(&theme::status_err(&format!("{err:#}"), color));
+                        }
+                    }
+                    Some(ComposerAction::Agents) => {
+                        if let Err(err) = handle_slash(&mut agent, "/subagents", color, verbose).await {
                             write_out(&theme::status_err(&format!("{err:#}"), color));
                         }
                     }
@@ -440,6 +509,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
             }
             Err(ReadlineError::Eof) => {
                 let rows = layout_end_row(RAW_PROMPT, cols) + 2;
+                fox.settle(rows - 1);
                 erase_up(rows + 1);
                 break;
             }
@@ -467,6 +537,16 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         for warning in &end.warnings {
             write_out(&format!("Hook warning: {warning}\n"));
         }
+    }
+    // Say how to come back: sessions persist, which a new user can't know.
+    if agent.session.is_some() && !agent.messages.is_empty() {
+        let id: String = agent.session_id.chars().take(8).collect();
+        let tokens = agent.state.total_usage().total();
+        let mut line = format!("Session saved · meccha -r {id}");
+        if tokens > 0 {
+            line.push_str(&format!(" · {} tokens", theme::format_tokens(tokens as usize)));
+        }
+        write_out(&format!("\n  {}\n", theme::paint_hex(theme::MUTED, &line, color)));
     }
     theme::reset_canvas();
     Ok(())
@@ -717,9 +797,11 @@ pub(crate) fn shell_result_lines(
     lines
 }
 
-fn print_config_warnings(agent: &Agent, color: bool) {
+fn print_config_warnings(agent: &Agent, color: bool, fox: &mut WelcomeFox) {
     for warning in &agent.runtime.loaded.warnings {
-        write_out(&theme::status_warn(warning, color));
+        let text = theme::status_warn(warning, color);
+        write_out(&text);
+        fox.printed(&text);
     }
 }
 
@@ -748,10 +830,19 @@ mod tests {
     #[test]
     fn placeholders_never_assume_project_tooling() {
         for turn in 0..8 {
-            let text = placeholder(turn, Some("src/app.py"));
+            let text = placeholder(turn, Some("src/app.py"), Workspace::Project, None);
             assert!(!text.contains("lint"), "{text}");
-            assert!(!placeholder(turn, None).contains('@'));
+            assert!(!placeholder(turn, None, Workspace::Project, None).contains('@'));
+            let home = placeholder(turn, Some("src/app.py"), Workspace::Home, None);
+            assert!(!home.contains("codebase") && !home.contains('@'), "{home}");
         }
+    }
+
+    #[test]
+    fn placeholder_says_how_to_start_without_a_provider() {
+        let problem = crate::setup::ProviderProblem::NotConfigured;
+        let text = placeholder(0, None, Workspace::Project, Some(&problem));
+        assert_eq!(text, "Set ANTHROPIC_API_KEY or run meccha config set-provider to start");
     }
 
     #[test]

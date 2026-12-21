@@ -504,7 +504,11 @@ impl InteractivePrompter {
         let mut spec = SelectSpec::new(choices, color);
         spec.title = Some(view.title.clone());
         spec.question = Some(view.question.clone());
-        spec.hotkeys = vec![('y', 0), ('n', deny_index)];
+        // No letter shortcuts: text typed for the composer as a dialog appears
+        // must never approve ("yes…") or deny ("…no…") a tool. Arrows,
+        // Enter, number keys, and Esc answer; letters only type once the
+        // note row is focused.
+        let _ = deny_index;
         spec.type_to_edit = false;
         spec.body_limit = if tool == "ExitPlanMode" { usize::MAX } else { PREVIEW_LINES };
         let tool_owned = tool.to_string();
@@ -595,9 +599,9 @@ impl Prompter for InteractivePrompter {
             spec.multi = q.multi;
             // Least important first: narrow screens drop from the front.
             spec.hints = if q.multi {
-                vec![("↑↓", "navigate"), ("space", "toggle"), ("enter", "submit"), ("esc", "dismiss")]
+                vec![("↑↓", "to navigate"), ("space", "to toggle"), ("enter", "to submit"), ("esc", "to cancel")]
             } else {
-                vec![("↑↓", "navigate"), ("enter", "select"), ("esc", "dismiss")]
+                vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")]
             };
             let picked = match dialog.select(&spec) {
                 SelectOutcome::Chosen { index, text } => {

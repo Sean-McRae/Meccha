@@ -163,11 +163,23 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         .tools
         .as_ref()
         .map(|raw| split_tool_patterns(std::slice::from_ref(raw)));
+    let parallel_limit = match &cli.max_parallel_agents {
+        Some(raw) => meccha::swarm::Limit::parse(raw)
+            .ok_or_else(|| anyhow!("--max-parallel-agents takes a number (1 or more) or 'auto', not '{raw}'"))?,
+        None => app
+            .max_parallel_agents
+            .as_ref()
+            .and_then(meccha::swarm::Limit::from_value)
+            .unwrap_or(meccha::swarm::Limit::Auto),
+    };
+    meccha::swarm::set_limit(parallel_limit);
+    // No step limit by default: agents work until the task is done, however
+    // long that takes. `--max-turns` / `max_turns` is an opt-in cap.
     let max_turns = cli
         .max_turns
         .or(app.max_turns)
-        .unwrap_or(120)
-        .clamp(1, 500);
+        .map(|n| n.max(1))
+        .unwrap_or(usize::MAX);
 
     if cli.max_budget_usd.is_some()
         && !resolved
@@ -573,7 +585,17 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                     &[
                         ("permissions", default(app.permission_mode.map(|m| m.to_string()), "default")),
                         ("auto-review", default(app.auto_verify.map(|v| if v { "on".into() } else { "off".into() }), "on")),
-                        ("max turns", default(app.max_turns.map(|v| v.to_string()), "120")),
+                        ("max turns", default(app.max_turns.map(|v| v.to_string()), "unlimited")),
+                        (
+                            "parallel agents",
+                            default(
+                                app.max_parallel_agents
+                                    .as_ref()
+                                    .and_then(meccha::swarm::Limit::from_value)
+                                    .map(|limit| limit.label()),
+                                "auto",
+                            ),
+                        ),
                         ("fallback", default(app.fallback_model.clone(), "none")),
                         ("theme", default(app.theme.clone(), "default")),
                     ],

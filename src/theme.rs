@@ -63,13 +63,97 @@ pub fn use_truecolor() -> bool {
     colorterm.contains("truecolor") || colorterm.contains("24bit")
 }
 
+// ── Palette ─────────────────────────────────────────────────────────────────
+//
+// The constants above are the dark palette and double as token names: every
+// paint call routes its hex through `palette`, which swaps in the light
+// palette on light terminals. Call sites never change.
+
+/// Light-background equivalents of the dark tokens.
+const LIGHT_PALETTE: &[(&str, &str)] = &[
+    (BRAND, "0f766e"),
+    (BRAND_BRIGHT, "0d9488"),
+    (AMBER, "b45309"),
+    (LAVENDER, "5b5bd6"),
+    (MAGENTA, "bf3989"),
+    (SUCCESS, "1a7f37"),
+    (ERROR, "cf222e"),
+    (WARNING, "9a6700"),
+    (INACTIVE, "57606a"),
+    (MUTED, "6b7280"),
+    (SUBTLE, "d0d7de"),
+    (DIFF_ADD_BG, "dafbe1"),
+    (DIFF_DEL_BG, "ffebe9"),
+    (DIFF_ADD_WORD, "aceebb"),
+    (DIFF_DEL_WORD, "ffcecb"),
+    (DIFF_ADD_DIM, "eef6f0"),
+    (DIFF_DEL_DIM, "fbf0ef"),
+    (MODE_PLAN, "0f766e"),
+    (MODE_ACCEPT, "8250df"),
+    (CODE_KEYWORD, "8250df"),
+    (CODE_STRING, "116329"),
+    (CODE_NUMBER, "953800"),
+];
+
+static LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// True when the terminal has a light background: `MECCHA_THEME=light|dark`
+/// decides when set, otherwise `COLORFGBG` (`fg;bg`, background 7 or 9–15 is
+/// light). Unknown means dark.
+pub fn light_background() -> bool {
+    *LIGHT.get_or_init(|| {
+        detect_light(
+            std::env::var("MECCHA_THEME").ok().as_deref(),
+            std::env::var("COLORFGBG").ok().as_deref(),
+        )
+    })
+}
+
+/// Force the light or dark palette (e.g. from config) before anything paints.
+pub fn set_light_background(light: bool) {
+    let _ = LIGHT.set(light);
+}
+
+fn detect_light(theme: Option<&str>, colorfgbg: Option<&str>) -> bool {
+    match theme.map(|t| t.trim().to_ascii_lowercase()) {
+        Some(t) if t == "light" => return true,
+        Some(t) if t == "dark" => return false,
+        _ => {}
+    }
+    colorfgbg
+        .and_then(|v| v.rsplit(';').next())
+        .and_then(|bg| bg.trim().parse::<u8>().ok())
+        .map(|bg| bg == 7 || (9..=15).contains(&bg))
+        .unwrap_or(false)
+}
+
+/// The hex to paint for a token on this terminal.
+pub fn palette(hex: &str) -> &str {
+    if light_background() {
+        if let Some((_, light)) = LIGHT_PALETTE.iter().find(|(dark, _)| *dark == hex) {
+            return light;
+        }
+    }
+    hex
+}
+
+/// Diff bands are unreadable below truecolor; there they become a colored
+/// foreground instead (DESIGN.md: color only the sign and text).
+fn band_foreground(bg: &str) -> Option<&'static str> {
+    match bg {
+        DIFF_ADD_BG | DIFF_ADD_WORD | DIFF_ADD_DIM => Some(SUCCESS),
+        DIFF_DEL_BG | DIFF_DEL_WORD | DIFF_DEL_DIM => Some(ERROR),
+        _ => None,
+    }
+}
+
 fn fg_seq(hex: &str) -> String {
     // Primary text follows the terminal's own foreground so light and dark
     // terminals both stay readable.
     if hex == TEXT {
         return "39".to_string();
     }
-    let (r, g, b) = hex_rgb(hex);
+    let (r, g, b) = hex_rgb(palette(hex));
     if use_truecolor() {
         format!("38;2;{r};{g};{b}")
     } else {
@@ -78,12 +162,69 @@ fn fg_seq(hex: &str) -> String {
 }
 
 fn bg_seq(hex: &str) -> String {
-    let (r, g, b) = hex_rgb(hex);
+    let (r, g, b) = hex_rgb(palette(hex));
     if use_truecolor() {
         format!("48;2;{r};{g};{b}")
     } else {
         format!("48;5;{}", rgb_to_256(r, g, b))
     }
+}
+
+/// Set when the user asked for no color (`NO_COLOR`, `--no-color`) on a real
+/// terminal: output keeps its attributes (bold, dim, italic, reverse) but no
+/// foreground or background colors, per the NO_COLOR convention.
+static MONOCHROME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn monochrome() -> bool {
+    MONOCHROME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_monochrome(on: bool) {
+    MONOCHROME.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether output to a stream may carry escape sequences at all. A terminal
+/// always gets styling; with `NO_COLOR` or `--no-color` it is monochrome
+/// (attributes only). Pipes and files get plain text.
+pub fn styling_enabled(no_color_flag: bool, is_terminal: bool) -> bool {
+    if !is_terminal {
+        return false;
+    }
+    if no_color_flag || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        set_monochrome(true);
+    }
+    true
+}
+
+/// The attribute that stands in for a semantic color in monochrome mode.
+fn mono_attr(fg: &str) -> Option<&'static str> {
+    match fg {
+        MUTED | SUBTLE => Some("2"),
+        ERROR => Some("1"),
+        _ => None,
+    }
+}
+
+/// Keep only non-color SGR parameters (bold, dim, italic, underline,
+/// reverse…) of a raw `a;b;c` code list.
+fn strip_color_params(code: &str) -> String {
+    let parts: Vec<&str> = code.split(';').collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let p = parts[i];
+        match p.parse::<u16>().unwrap_or(0) {
+            38 | 48 => {
+                // 38;5;n or 38;2;r;g;b
+                i += if parts.get(i + 1) == Some(&"2") { 5 } else { 3 };
+                continue;
+            }
+            30..=37 | 39 | 40..=47 | 49 | 90..=97 | 100..=107 => {}
+            _ => out.push(p),
+        }
+        i += 1;
+    }
+    out.join(";")
 }
 
 pub fn style_hex(
@@ -96,6 +237,28 @@ pub fn style_hex(
     if !color {
         return text.to_string();
     }
+    if monochrome() {
+        let mut codes: Vec<&str> = Vec::new();
+        if !attrs.is_empty() {
+            codes.push(attrs);
+        }
+        if let Some(attr) = fg.and_then(mono_attr) {
+            if !attrs.split(';').any(|a| a == attr) {
+                codes.push(attr);
+            }
+        }
+        if codes.is_empty() {
+            return text.to_string();
+        }
+        return format!("\x1b[{}m{}\x1b[0m", codes.join(";"), text);
+    }
+    let (fg, bg) = match bg.and_then(band_foreground) {
+        Some(band_fg) if !use_truecolor() => (
+            Some(fg.filter(|f| *f != TEXT).unwrap_or(band_fg)),
+            None,
+        ),
+        _ => (fg, bg),
+    };
     let mut codes: Vec<String> = Vec::new();
     if !attrs.is_empty() {
         codes.push(attrs.to_string());
@@ -133,7 +296,13 @@ pub fn paint_bg(fg: &str, bg: &str, text: &str, color: bool) -> String {
 }
 
 pub fn paint_code(code: &str, text: &str, color: bool) -> String {
-    if color {
+    if color && monochrome() {
+        let code = strip_color_params(code);
+        if code.is_empty() {
+            return text.to_string();
+        }
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else if color {
         format!("\x1b[{code}m{text}\x1b[0m")
     } else {
         text.to_string()
@@ -491,7 +660,7 @@ pub fn theme_display() -> String {
 /// with a background is active. ANSI resets inside styled spans re-apply the
 /// canvas so the background is continuous across the whole line.
 pub fn paint_canvas(text: &str, color: bool) -> String {
-    if !color {
+    if !color || monochrome() {
         return text.to_string();
     }
     let Some(background) = active_background() else {
@@ -588,6 +757,17 @@ pub fn reset_canvas() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn monochrome_keeps_attributes_and_drops_colors() {
+        assert_eq!(super::strip_color_params("1;38;2;10;20;30"), "1");
+        assert_eq!(super::strip_color_params("2;3;38;5;244;48;5;17"), "2;3");
+        assert_eq!(super::strip_color_params("7"), "7");
+        assert_eq!(super::strip_color_params("31;42;97"), "");
+        assert_eq!(super::mono_attr(super::MUTED), Some("2"));
+        assert_eq!(super::mono_attr(super::ERROR), Some("1"));
+        assert_eq!(super::mono_attr(super::BRAND), None);
+    }
+
     use super::*;
 
     #[test]
@@ -678,6 +858,8 @@ pub mod glyph {
     pub const TODO_ACTIVE: &str = "◼";
     pub const RADIO_ON: &str = "◉";
     pub const RADIO_OFF: &str = "○";
+    /// An agent that is not working right now (queued or waiting).
+    pub const AGENT_IDLE: &str = "◯";
     pub const CHECKBOX_ON: &str = "☒";
     pub const CHECKBOX_OFF: &str = "☐";
     /// Spinner frames, ping-ponged.
@@ -689,30 +871,74 @@ pub const INDENT: &str = "  ";
 
 /// `  ✓ message` in success color.
 pub fn status_ok(message: &str, color: bool) -> String {
-    format!("{INDENT}{} {}\n", paint_hex(SUCCESS, glyph::CHECK, color), message)
+    status_line(Some((SUCCESS, glyph::CHECK)), None, message, color)
 }
 
 /// `  ✗ message` in error color.
 pub fn status_err(message: &str, color: bool) -> String {
-    format!(
-        "{INDENT}{} {}\n",
-        paint_hex(ERROR, glyph::CROSS, color),
-        paint_hex(ERROR, message, color)
-    )
+    status_line(Some((ERROR, glyph::CROSS)), Some(ERROR), message, color)
 }
 
 /// `  ⚠ message` in warning color.
 pub fn status_warn(message: &str, color: bool) -> String {
-    format!(
-        "{INDENT}{} {}\n",
-        paint_hex(WARNING, glyph::WARN, color),
-        paint_hex(WARNING, message, color)
-    )
+    status_line(Some((WARNING, glyph::WARN)), Some(WARNING), message, color)
 }
 
 /// `  message` muted: hints, usage, and secondary notes.
 pub fn status_note(message: &str, color: bool) -> String {
-    format!("{INDENT}{}\n", paint_hex(MUTED, message, color))
+    status_line(None, Some(MUTED), message, color)
+}
+
+/// One status message, wrapped to the content width with a hanging indent
+/// under the text (never hard-wrapped mid-word by the terminal). Messages that
+/// already carry styling are printed as they are.
+fn status_line(mark: Option<(&str, &str)>, tint: Option<&str>, message: &str, color: bool) -> String {
+    let lead = match mark {
+        Some((hex, glyph)) => format!("{INDENT}{} ", paint_hex(hex, glyph, color)),
+        None => INDENT.to_string(),
+    };
+    let lead_w = visible_width(&lead);
+    let paint = |text: &str| match tint {
+        Some(hex) => paint_hex(hex, text, color),
+        None => text.to_string(),
+    };
+    let room = content_width().saturating_sub(lead_w + 1).max(20);
+    if message.contains('\x1b') || visible_width(message) <= room {
+        return format!("{lead}{}\n", paint(message));
+    }
+    let mut out = String::new();
+    for (index, part) in message.lines().flat_map(|line| wrap_plain(line, room)).enumerate() {
+        if index == 0 {
+            out.push_str(&lead);
+        } else {
+            out.push_str(&" ".repeat(lead_w));
+        }
+        out.push_str(&paint(&part));
+        out.push('\n');
+    }
+    out
+}
+
+/// A muted hint wrapped to `width`, with `code` spans shown as commands
+/// (primary text, no backticks) instead of literal backticks.
+pub fn hint_rows(text: &str, width: usize, color: bool) -> Vec<String> {
+    let mut in_code = false;
+    wrap_plain(text, width)
+        .into_iter()
+        .map(|row| {
+            let mut out = String::new();
+            for (index, part) in row.split('`').enumerate() {
+                if index > 0 {
+                    in_code = !in_code;
+                }
+                if part.is_empty() {
+                    continue;
+                }
+                out.push_str(&paint_hex(if in_code { TEXT } else { MUTED }, part, color));
+            }
+            out
+        })
+        .collect()
 }
 
 /// A section heading: bold text, no decoration.
@@ -821,6 +1047,16 @@ mod design_tests {
     use super::*;
 
     #[test]
+    fn hints_show_commands_without_backticks() {
+        let rows = hint_rows("Set ANTHROPIC_API_KEY or run `meccha config set-provider`", 80, false);
+        assert_eq!(rows, vec!["Set ANTHROPIC_API_KEY or run meccha config set-provider".to_string()]);
+        // A command split across rows stays styled as a command.
+        let rows = hint_rows("Run `meccha config set-provider` now", 22, true);
+        assert!(rows.len() >= 2);
+        assert!(rows.iter().all(|r| !r.contains('`')));
+    }
+
+    #[test]
     fn wide_chars_count_two_columns() {
         assert_eq!(visible_width("日本"), 4);
         assert_eq!(visible_width("\x1b[1mab\x1b[0m"), 2);
@@ -833,6 +1069,16 @@ mod design_tests {
         assert_eq!(display_path("/work/proj/src/a.rs", cwd), "src/a.rs");
         assert_eq!(display_path("src/a.rs", cwd), "src/a.rs");
         assert_eq!(fit_path("a/b/c/d/file.rs", 12), "…/d/file.rs");
+    }
+
+    #[test]
+    fn light_background_detection() {
+        assert!(detect_light(None, Some("0;15")));
+        assert!(detect_light(None, Some("0;default;7")));
+        assert!(!detect_light(None, Some("15;0")));
+        assert!(!detect_light(None, None));
+        assert!(detect_light(Some("light"), Some("15;0")));
+        assert!(!detect_light(Some("dark"), Some("0;15")));
     }
 
     #[test]

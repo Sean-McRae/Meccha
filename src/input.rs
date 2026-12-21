@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -76,6 +76,7 @@ pub fn restore_terminal() {
             seq.push_str("\x1b[?7h\x1b[?1049l");
         }
         seq.push_str("\x1b[0m\x1b[?2026l");
+        seq.push_str(crate::panel::mouse_off_sequence());
         if PASTE_ON.load(Ordering::SeqCst) {
             seq.push_str("\x1b[?2004l");
         }
@@ -166,6 +167,11 @@ pub enum Key {
     Ctrl(char),
     /// Text delivered by a bracketed paste, newlines normalized to `\n`.
     Paste(String),
+    /// SGR mouse report (only while the agent panel has focus): button code,
+    /// 1-based column and row, press (true) or release.
+    Mouse { button: u16, col: usize, row: usize, press: bool },
+    /// Cursor position report (`ESC [ row ; col R`), 1-based.
+    CursorPos { row: usize, col: usize },
     Unknown,
 }
 
@@ -219,9 +225,14 @@ fn read_raw_byte(timeout_ms: i32) -> RawRead {
 /// apart from an escape sequence by the short gap after it.
 fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
     const SEQ_GAP_MS: i32 = 30;
+    // A lone Esc interrupts the turn, so be generous before deciding an Esc
+    // stands alone: Windows Terminal/ConPTY (WSL) and SSH can deliver an
+    // arrow key's `ESC [ A` in pieces, and a split sequence must never read as
+    // Esc. 75ms is still well below what a person perceives as lag.
+    const ESC_ALONE_MS: i32 = 75;
     match first {
         0x1b => {
-            let Some(second) = next(SEQ_GAP_MS) else {
+            let Some(second) = next(ESC_ALONE_MS) else {
                 return Key::Esc;
             };
             match second {
@@ -284,12 +295,30 @@ fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
         if (0x40..=0x7e).contains(&byte) {
             break byte;
         }
-        if params.len() > 16 {
+        if params.len() > 24 {
             return Key::Unknown;
         }
         params.push(byte as char);
     };
     let first_param = params.split(';').next().unwrap_or("");
+    if let Some(mouse) = params.strip_prefix('<') {
+        let nums: Vec<usize> = mouse.split(';').filter_map(|n| n.parse().ok()).collect();
+        return match (nums.as_slice(), final_byte) {
+            ([button, col, row], b'M' | b'm') => Key::Mouse {
+                button: *button as u16,
+                col: *col,
+                row: *row,
+                press: final_byte == b'M',
+            },
+            _ => Key::Unknown,
+        };
+    }
+    if final_byte == b'R' {
+        let nums: Vec<usize> = params.split(';').filter_map(|n| n.parse().ok()).collect();
+        if let [row, col] = nums.as_slice() {
+            return Key::CursorPos { row: *row, col: *col };
+        }
+    }
     match final_byte {
         b'A' => Key::Up,
         b'B' => Key::Down,
@@ -379,9 +408,10 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// Stop the turn. The draft and queued messages are kept: they return to
+    /// the composer when the turn ends, so nothing typed is ever lost.
     fn request_interrupt(&self) {
         self.interrupted.store(true, Ordering::SeqCst);
-        self.steer_buffer.lock().unwrap().clear();
         self.interrupts.notify_one();
     }
 
@@ -401,8 +431,22 @@ impl SessionState {
             self.cond.notify_all();
             return;
         }
+        if self.steer_enabled.load(Ordering::SeqCst) && self.panel_key(&key) {
+            return;
+        }
         match key {
-            Key::Esc | Key::Ctrl('c') => self.request_interrupt(),
+            Key::Esc => self.request_interrupt(),
+            // Ctrl+C clears a draft first, like the idle composer; on an
+            // empty composer it stops the turn.
+            Key::Ctrl('c') => {
+                let mut buffer = self.steer_buffer.lock().unwrap();
+                if buffer.is_empty() || !self.steer_enabled.load(Ordering::SeqCst) {
+                    drop(buffer);
+                    self.request_interrupt();
+                } else {
+                    buffer.clear();
+                }
+            }
             // Ctrl+O: open the transcript once the turn ends.
             Key::Ctrl('o') => TRANSCRIPT_REQUESTED.store(true, Ordering::SeqCst),
             _ if !self.steer_enabled.load(Ordering::SeqCst) => {}
@@ -421,7 +465,17 @@ impl SessionState {
                     self.steers_notify.notify_one();
                 }
             }
-            Key::AltEnter => self.steer_buffer.lock().unwrap().push('\n'),
+            Key::AltEnter | Key::Ctrl('j') => self.steer_buffer.lock().unwrap().push('\n'),
+            // ↑ on an empty composer takes the newest queued message back
+            // for editing.
+            Key::Up => {
+                let mut buffer = self.steer_buffer.lock().unwrap();
+                if buffer.is_empty() {
+                    if let Some(last) = self.steers.lock().unwrap().pop_back() {
+                        *buffer = last;
+                    }
+                }
+            }
             Key::Backspace => {
                 self.steer_buffer.lock().unwrap().pop();
             }
@@ -436,6 +490,62 @@ impl SessionState {
             Key::Paste(text) => self.steer_buffer.lock().unwrap().push_str(&text),
             _ => {}
         }
+    }
+}
+
+impl SessionState {
+    /// Keys for the agent panel. ↓ on an empty composer moves focus into
+    /// the panel; there ↑/↓ select, Enter (or a click) opens the agent's
+    /// session in the viewer, Esc returns to the composer. Typing returns
+    /// to the composer too. Returns true when the key was used.
+    fn panel_key(&self, key: &Key) -> bool {
+        if !crate::panel::focused() {
+            if *key == Key::Down && self.steer_buffer.lock().unwrap().is_empty() && crate::panel::has_agents() {
+                return crate::panel::focus();
+            }
+            return false;
+        }
+        match key {
+            Key::Up => {
+                crate::panel::step(-1);
+            }
+            Key::Down => {
+                crate::panel::step(1);
+            }
+            Key::Enter | Key::Right => {
+                if let Some(target) = crate::panel::selected() {
+                    crate::panel::open(&target);
+                }
+            }
+            Key::Esc | Key::Left => crate::panel::unfocus(),
+            Key::Mouse { button, row, press, .. } => match (*button, *press) {
+                (0, true) => crate::panel::click(*row),
+                (64, _) => {
+                    crate::panel::step(-1);
+                }
+                (65, _) => {
+                    crate::panel::step(1);
+                }
+                _ => {}
+            },
+            Key::CursorPos { row, .. } => {
+                if let Some(target) = crate::panel::cursor_report(*row) {
+                    crate::panel::open(&target);
+                }
+            }
+            // Ctrl+O and Ctrl+C keep their meaning; anything typed goes to
+            // the composer.
+            Key::Ctrl('o') | Key::Ctrl('c') => {
+                crate::panel::unfocus();
+                return false;
+            }
+            Key::Unknown => {}
+            _ => {
+                crate::panel::unfocus();
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -873,12 +983,16 @@ static DEFERRED: Mutex<String> = Mutex::new(String::new());
 /// Set while the cursor is hidden by the live region, so it is always restored.
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
-const SYNC_BEGIN: &str = "\x1b[?2026h";
-/// Clear from the start of the cursor's row to the end of the screen. Plain
-/// "erase below" at the top-left corner makes tmux push the whole screen into
-/// scrollback (leaving frozen spinner rows there after a resize), so the
-/// cursor row is cleared on its own and "erase below" runs one row down.
+/// Bumped by every write to scrollback, including text a dialog prints
+/// directly. The renderer compares it to tell whether a line it printed is
+/// still the last one in scrollback (and so can be repainted or retracted).
+static SCROLLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Erase from the cursor's row (at column 0) to the end of the screen. Plain
+/// `\x1b[J` at the top-left corner makes tmux push the whole screen into
+/// scrollback, so clear the row, then everything below it.
 const CLEAR_BELOW: &str = "\x1b[2K\x1b7\x1b[1B\x1b[J\x1b8";
+const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
 /// Start a turn's live region on a fresh line. Call when the renderer starts;
@@ -887,9 +1001,38 @@ pub fn begin_live_region() {
     AT_LINE_START.store(true, Ordering::SeqCst);
 }
 
-/// True while a permission or question dialog owns the screen.
+/// True while a permission or question dialog, or the agent panel's
+/// full-screen viewer, owns the screen.
 pub fn dialog_active() -> bool {
-    DIALOG_ACTIVE.load(Ordering::SeqCst)
+    DIALOG_ACTIVE.load(Ordering::SeqCst) || VIEWER_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// The agent panel opened the full-screen viewer mid-turn: like a dialog,
+/// output is deferred and the live region is not drawn until it closes.
+static VIEWER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_viewer_active(active: bool) {
+    VIEWER_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+/// Ask the terminal where the cursor is (it answers on stdin with a
+/// `CursorPos` key). Written in step with the live region, so the cursor
+/// rests at the end of the region's last row. Returns the region's geometry
+/// at that moment: (line index of its first visible row, visible rows).
+pub fn request_cursor_report() -> Option<(usize, usize)> {
+    if !can_draw() {
+        return None;
+    }
+    let mut out = std::io::stdout().lock();
+    let live = LIVE.lock().unwrap();
+    if live.drawn.is_empty() {
+        return None;
+    }
+    let visible = live.drawn.len();
+    let first = live.lines.len().saturating_sub(visible);
+    let _ = out.write_all(b"\x1b[6n");
+    let _ = out.flush();
+    Some((first, visible))
 }
 
 /// Mark a dialog as on screen. While set, `write_stdout` queues its text and
@@ -898,6 +1041,49 @@ pub fn set_dialog_active(active: bool) {
     DIALOG_ACTIVE.store(active, Ordering::SeqCst);
 }
 
+
+/// See [`CLEAR_BELOW`].
+pub const CLEAR_BELOW_SEQ: &str = CLEAR_BELOW;
+
+/// Current scrollback sequence number (see [`note_scrollback_write`]).
+pub fn scrollback_seq() -> u64 {
+    SCROLLBACK_SEQ.load(Ordering::SeqCst)
+}
+
+/// Record that text was written to scrollback outside [`write_stdout`]
+/// (dialogs printing their one-line outcome).
+pub fn note_scrollback_write() {
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Erase the last `rows` rows of scrollback (directly above the live region)
+/// and redraw the region in their place. Used to take back a tool header
+/// that was shown above a dialog once the dialog left nothing under it.
+pub fn retract_rows(rows: usize) -> bool {
+    if rows == 0 || !can_draw() {
+        return false;
+    }
+    let mut out = std::io::stdout().lock();
+    let mut live = LIVE.lock().unwrap();
+    let width = screen_width();
+    let mut buf = String::from(SYNC_BEGIN);
+    if !live.drawn.is_empty() {
+        buf.push_str(&to_region_top(&live, width));
+        live.drawn.clear();
+    } else {
+        buf.push('\r');
+    }
+    buf.push_str(&format!("\x1b[{rows}A"));
+    buf.push_str(CLEAR_BELOW);
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
+    if !live.lines.is_empty() {
+        paint_region(&mut live, width, &mut buf);
+    }
+    buf.push_str(SYNC_END);
+    let _ = out.write_all(buf.as_bytes());
+    let _ = out.flush();
+    true
+}
 
 /// Write output that was queued while a dialog was open, then redraw the live
 /// region below it.
@@ -921,6 +1107,20 @@ pub fn terminal_height() -> usize {
     24
 }
 
+/// Terminal width in columns, asked of the kernel on every call. The live
+/// region must never use a cached width: right after a resize, a stale width
+/// moves the cursor up by the wrong number of rows and strands old frames in
+/// scrollback.
+fn screen_width() -> usize {
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+    }
+    crate::theme::terminal_width()
+}
+
 /// Rows the region currently occupies at terminal width `width`, accounting
 /// for rows that re-wrapped after the terminal narrowed.
 fn drawn_rows(drawn: &[usize], width: usize) -> usize {
@@ -939,7 +1139,15 @@ fn to_region_top(live: &LiveRegion, width: usize) -> String {
     }
 }
 
-/// Clip and lay out the region's rows for the current terminal size.
+/// Terminal width in columns, asked of the kernel.
+pub fn screen_cols() -> usize {
+    screen_width()
+}
+
+/// Clip and lay out the region's rows for the current terminal size. Rows
+/// stop one column short of the edge, so they are never clipped with `…`,
+/// never left in the pending-wrap state, and never joined with the next row
+/// when the terminal reflows after a resize.
 fn region_rows(live: &LiveRegion, width: usize) -> Vec<String> {
     let max_rows = terminal_height().saturating_sub(2).max(1);
     let skip = live.lines.len().saturating_sub(max_rows);
@@ -965,8 +1173,12 @@ fn paint_region(live: &mut LiveRegion, width: usize, buf: &mut String) {
         buf.push_str("\x1b[?25l");
     }
     for (index, row) in rows.iter().enumerate() {
+        // Erase the whole row before drawing it. Some terminals (tmux among
+        // them) remember the widest text a row ever held when `\x1b[K` runs
+        // mid-row, and reflow the row by that width after a resize; a row
+        // erased from column 0 reflows by its visible text only.
+        buf.push_str("\x1b[2K");
         buf.push_str(&crate::theme::paint_canvas(row, true));
-        buf.push_str("\x1b[K");
         if index + 1 < rows.len() {
             buf.push_str("\r\n");
         }
@@ -992,10 +1204,11 @@ pub fn write_stdout(text: &str) {
         DEFERRED.lock().unwrap().push_str(text);
         return;
     }
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
     let rendered = crate::theme::paint_canvas(text, true);
     let mut out = std::io::stdout().lock();
     let mut live = LIVE.lock().unwrap();
-    let width = crate::theme::terminal_width();
+    let width = screen_width();
     let mut buf = String::with_capacity(rendered.len() + 256);
     let redraw = !live.drawn.is_empty() || !live.lines.is_empty();
     if redraw {
@@ -1006,7 +1219,13 @@ pub fn write_stdout(text: &str) {
         buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
     }
-    buf.push_str(&rendered);
+    // Start every scrollback line on a fully erased row (see `paint_region`).
+    if AT_LINE_START.load(Ordering::SeqCst) {
+        buf.push_str("\x1b[2K");
+    }
+    let body = rendered.strip_suffix('\n').unwrap_or(&rendered);
+    buf.push_str(&body.replace('\n', "\n\x1b[2K"));
+    buf.push_str(&rendered[body.len()..]);
     let at_start = text.ends_with('\n');
     AT_LINE_START.store(at_start, Ordering::SeqCst);
     if at_start && !live.lines.is_empty() {
@@ -1048,7 +1267,7 @@ pub fn draw_bottom_line() {
     if live.lines.is_empty() && live.drawn.is_empty() {
         return;
     }
-    let width = crate::theme::terminal_width();
+    let width = screen_width();
     let mut buf = String::from(SYNC_BEGIN);
     if !live.drawn.is_empty() {
         buf.push_str(&to_region_top(&live, width));
@@ -1070,7 +1289,7 @@ pub fn clear_bottom_line() {
     live.show_cursor = false;
     let mut buf = String::new();
     if !live.drawn.is_empty() {
-        let width = crate::theme::terminal_width();
+        let width = screen_width();
         buf.push_str(&to_region_top(&live, width));
         buf.push_str(CLEAR_BELOW);
         live.drawn.clear();
@@ -1171,6 +1390,8 @@ impl Drop for TurnInput {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        crate::panel::unfocus();
+        crate::panel::publish(Vec::new());
         if std::io::stdout().is_terminal() {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b"\x1b[?2004l");
@@ -1188,10 +1409,46 @@ impl Drop for TurnInput {
                 *slot = None;
             }
         }
-        self.session.state.steer_buffer.lock().unwrap().clear();
-        self.session.state.steers.lock().unwrap().clear();
+        // Hand unsent text back to the composer (see `take_leftover`).
+        let draft = std::mem::take(&mut *self.session.state.steer_buffer.lock().unwrap());
+        let queued: Vec<String> = self.session.state.steers.lock().unwrap().drain(..).collect();
+        if !draft.trim().is_empty() || !queued.is_empty() {
+            *LEFTOVER.lock().unwrap() = (queued, draft);
+        }
         clear_bottom_line();
     }
+}
+
+/// Append text to the running turn's composer draft (keys typed while a
+/// dialog was open that were meant for the composer).
+pub fn append_to_draft(text: &str) {
+    if let Some(session) = active_session() {
+        if session.state.steer_enabled.load(Ordering::SeqCst) {
+            session.state.steer_buffer.lock().unwrap().push_str(text);
+        }
+    }
+}
+
+/// Messages queued and text typed during the last turn that never reached the
+/// model: (queued messages, unsent draft).
+static LEFTOVER: Mutex<(Vec<String>, String)> = Mutex::new((Vec::new(), String::new()));
+
+/// Take what the last turn left unsent. Queued messages run as the next turn
+/// (or return to the composer after an interrupt); the draft is restored.
+pub fn take_leftover() -> (Vec<String>, String) {
+    std::mem::take(&mut *LEFTOVER.lock().unwrap())
+}
+
+/// Permission mode label shown in the footer of the composer while a turn
+/// runs: (text, color).
+static TURN_MODE: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
+
+pub fn set_turn_mode(mode: Option<(String, &'static str)>) {
+    *TURN_MODE.lock().unwrap() = mode;
+}
+
+pub fn turn_mode() -> Option<(String, &'static str)> {
+    TURN_MODE.lock().unwrap().clone()
 }
 
 /// Queue a follow-up message typed while a turn is running.
@@ -1219,6 +1476,13 @@ pub fn steer_snapshot() -> Option<(String, usize)> {
     let text = session.state.steer_buffer.lock().unwrap().clone();
     let queued = session.state.steers.lock().unwrap().len();
     Some((text, queued))
+}
+
+/// Steering messages queued but not yet applied, oldest first.
+pub fn queued_steers() -> Vec<String> {
+    active_session()
+        .map(|session| session.state.steers.lock().unwrap().iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// True when the turn has a live raw-input session with the composer enabled.
@@ -1253,6 +1517,14 @@ mod tests {
         assert_eq!(decode(b"\x03"), Key::Ctrl('c'));
         assert_eq!(decode("é".as_bytes()), Key::Char('é'));
         assert_eq!(decode("日".as_bytes()), Key::Char('日'));
+    }
+
+    #[test]
+    fn decodes_mouse_and_cursor_reports() {
+        assert_eq!(decode(b"\x1b[<0;10;30M"), Key::Mouse { button: 0, col: 10, row: 30, press: true });
+        assert_eq!(decode(b"\x1b[<0;10;30m"), Key::Mouse { button: 0, col: 10, row: 30, press: false });
+        assert_eq!(decode(b"\x1b[<65;200;120M"), Key::Mouse { button: 65, col: 200, row: 120, press: true });
+        assert_eq!(decode(b"\x1b[31;1R"), Key::CursorPos { row: 31, col: 1 });
     }
 
     #[test]

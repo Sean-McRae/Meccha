@@ -12,7 +12,7 @@ use std::time::Duration;
 /// Whether stdout may use color (TTY, no NO_COLOR, no --no-color).
 pub fn stdout_color(no_color: bool) -> bool {
     use std::io::IsTerminal;
-    !no_color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    crate::theme::styling_enabled(no_color, std::io::stdout().is_terminal())
 }
 
 /// Width to lay out for (terminal width capped at the content width), or `None` when stdout is not a terminal (pipes get

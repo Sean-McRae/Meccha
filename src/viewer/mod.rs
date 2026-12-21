@@ -16,6 +16,7 @@ use lines::{Doc, Event, Fold, RenderCtx};
 use pager::Hit;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use term::Key;
 
@@ -50,8 +51,44 @@ fn doc_width(cols: usize) -> usize {
 /// Events of the main session: the live history, plus everything before a
 /// compaction recovered from the append-only session log at `log`.
 fn main_events(messages: &[Message], log: Option<&Path>) -> Vec<Event> {
-    let text = log.and_then(|path| std::fs::read_to_string(path).ok());
-    lines::session_events(messages, text.as_deref())
+    let tail = log.and_then(|path| read_log_tail(path, MAX_LOG_BYTES));
+    let mut events = lines::session_events(messages, tail.as_ref().map(|(text, _)| text.as_str()));
+    if let (Some((_, skipped)), Some(path)) = (&tail, log) {
+        if *skipped > 0 {
+            events.insert(
+                0,
+                Event::Notice(format!(
+                    "Earlier history ({} MB) is not shown · full log: {}",
+                    skipped / (1024 * 1024),
+                    path.display()
+                )),
+            );
+        }
+    }
+    events
+}
+
+/// The most of a session log the viewer loads: weeks-long sessions write
+/// gigabytes, and only the recent part is worth reading on screen.
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The last `max` bytes of a log, starting at a line boundary, and how many
+/// bytes before it were skipped.
+fn read_log_tail(path: &Path, max: u64) -> Option<(String, u64)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let mut skipped = start;
+    if start > 0 {
+        let cut = buf.iter().position(|&b| b == b'\n').map(|p| p + 1).unwrap_or(buf.len());
+        buf.drain(..cut);
+        skipped += cut as u64;
+    }
+    Some((String::from_utf8_lossy(&buf).into_owned(), skipped))
 }
 
 /// The whole transcript as lines for printing into scrollback.
@@ -160,8 +197,13 @@ enum Flow {
     Quit,
 }
 
+/// Fresh subagent records for a live viewer (opened while agents run).
+pub type RecordSource = Box<dyn Fn() -> Vec<SubagentRecord>>;
+
 struct App {
     records: Vec<SubagentRecord>,
+    /// Live viewers re-read the records and follow running sessions.
+    source: Option<RecordSource>,
     /// Display order of records with nesting depth.
     order: Vec<(usize, usize)>,
     cwd: PathBuf,
@@ -172,7 +214,36 @@ struct App {
 impl App {
     fn new(records: Vec<SubagentRecord>, cwd: &Path, color: bool) -> Self {
         let order = lines::list_order(&records);
-        Self { records, order, cwd: cwd.to_path_buf(), color, stack: Vec::new() }
+        Self { records, source: None, order, cwd: cwd.to_path_buf(), color, stack: Vec::new() }
+    }
+
+    /// Re-read the records of a live viewer; true when anything changed.
+    /// Open sessions rebuild in place (a view resting at the bottom stays
+    /// there, following the agent).
+    fn refresh(&mut self) -> bool {
+        let Some(source) = self.source.as_ref() else { return false };
+        let fresh = source();
+        let fingerprint = |r: &SubagentRecord| {
+            (r.status.clone(), r.entries.len(), r.entries.last().map(|e| e.text.len()).unwrap_or(0), r.report.len(), r.duration_ms)
+        };
+        let same = fresh.len() == self.records.len()
+            && fresh.iter().zip(&self.records).all(|(a, b)| a.id == b.id && fingerprint(a) == fingerprint(b));
+        if same {
+            return false;
+        }
+        self.records = fresh;
+        self.order = lines::list_order(&self.records);
+        for view in &mut self.stack {
+            if let View::Doc(doc) = view {
+                if let DocKind::Subagent(i) = doc.kind {
+                    if let Some(record) = self.records.get(i) {
+                        doc.events = lines::subagent_events(record);
+                        doc.dirty = true;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn subagent_view(&self, record: usize) -> DocView {
@@ -270,7 +341,7 @@ impl App {
                     plural_es(view.search.hits.len(), "match")
                 };
                 let left = format!("/{typed}{}", if color { "\x1b[7m \x1b[0m" } else { "_" });
-                let right = theme::key_hints(&[("enter", "done"), ("esc", "cancel")], color);
+                let right = theme::key_hints(&[("enter", "to finish"), ("esc", "to cancel")], color);
                 let right = if status.is_empty() { right } else { format!("{}  {right}", theme::paint_hex(theme::MUTED, &status, color)) };
                 bar(&left, &right, span)
             }
@@ -301,7 +372,7 @@ impl App {
         }
         let top = pager::reveal(list.top, sel_range.0, sel_range.1, rows.len(), body_h);
         let body: Vec<String> = rows.into_iter().skip(top).take(body_h).collect();
-        let hints = vec![("↑↓", "select"), ("enter", "open"), ("esc", "close")];
+        let hints = vec![("↑↓", "to select"), ("enter", "to open"), ("esc", "to close")];
         let position = if self.order.len() > 1 { format!("{} of {}", list.sel + 1, self.order.len()) } else { String::new() };
         (title, String::new(), body, hints, (position.clone(), position))
     }
@@ -375,23 +446,23 @@ impl App {
                     .and_then(|i| view.doc.items[i].subagent.as_ref())
                     .map(|id| self.records.iter().any(|r| &r.id == id))
                     .unwrap_or(false);
-                hints.push(("↑↓", "select"));
+                hints.push(("↑↓", "to select"));
                 if opens {
-                    hints.push(("enter", "open subagent"));
+                    hints.push(("enter", "to open subagent"));
                 } else if let Some(item) = selected_item.filter(|i| i.collapsible) {
                     let expanded = view.toggled.contains(&item.event);
-                    hints.push(("enter", if expanded { "collapse" } else { "expand" }));
+                    hints.push(("enter", if expanded { "to collapse" } else { "to expand" }));
                 }
-                hints.push(("/", "search"));
-                hints.push(("esc", "close"));
+                hints.push(("/", "to search"));
+                hints.push(("esc", "to close"));
             }
             DocKind::Subagent(_) => {
-                hints.push(("↑↓", "scroll"));
+                hints.push(("↑↓", "to scroll"));
                 if self.order.len() > 1 {
-                    hints.push(("←→", "prev/next"));
+                    hints.push(("←→", "to switch"));
                 }
-                hints.push(("/", "search"));
-                hints.push(("esc", "back"));
+                hints.push(("/", "to search"));
+                hints.push(("esc", "to go back"));
             }
         }
         let range = pager::position_label(view.top, body_h, view.doc.len());
@@ -776,6 +847,8 @@ fn run(mut app: App) {
     let mut keys = term::Keys::default();
     let mut last = (0usize, 0usize);
     let mut dirty = true;
+    let mut last_refresh = std::time::Instant::now();
+    CLOSE_REQUESTED.store(false, Ordering::SeqCst);
     loop {
         let size = term::size();
         if size != last {
@@ -787,7 +860,16 @@ fn run(mut app: App) {
             screen.draw(&rows, app.color);
             dirty = false;
         }
-        let Some(key) = keys.next(Duration::from_millis(150)) else { continue };
+        if CLOSE_REQUESTED.swap(false, Ordering::SeqCst) {
+            break;
+        }
+        let Some(key) = keys.next(Duration::from_millis(150)) else {
+            if app.source.is_some() && last_refresh.elapsed() >= Duration::from_millis(400) {
+                last_refresh = std::time::Instant::now();
+                dirty |= app.refresh();
+            }
+            continue;
+        };
         let (cols, rows) = term::size();
         if cols < MIN_COLS || rows < MIN_ROWS {
             if matches!(key, Key::Char('q') | Key::Esc | Key::Ctrl('c') | Key::Eof) {
@@ -801,6 +883,53 @@ fn run(mut app: App) {
         dirty = true;
     }
     drop(screen);
+}
+
+/// Set by [`request_close`]; the open viewer closes at its next tick.
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask an open viewer to close (a dialog needs the screen).
+pub fn request_close() {
+    CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Open one subagent's session while it may still be running: the view
+/// re-reads `source` and follows the session as it grows. Esc returns
+/// straight to the caller; ←/→ move between subagents. Returns false when
+/// the terminal cannot host the viewer or the agent is unknown.
+pub fn open_live_subagent(source: RecordSource, id: &str, cwd: &Path, color: bool) -> bool {
+    if !available() {
+        return false;
+    }
+    let records = source();
+    let Some(index) = records.iter().position(|r| r.id == id) else { return false };
+    let running = records[index].status == "running";
+    let mut app = App::new(records, cwd, color);
+    app.source = Some(source);
+    let mut view = app.subagent_view(index);
+    // A running agent opens at its latest step.
+    view.pin_end = running;
+    app.stack.push(View::Doc(view));
+    run(app);
+    true
+}
+
+/// Open the main transcript from a live turn; subagent sessions opened from
+/// it stay live.
+pub fn open_live_transcript(messages: &[Message], log: Option<&Path>, source: RecordSource, cwd: &Path, color: bool) -> bool {
+    if !available() {
+        return false;
+    }
+    let records = source();
+    let mut events = main_events(messages, log);
+    lines::link_subagents(&mut events, &records);
+    let mut app = App::new(records, cwd, color);
+    app.source = Some(source);
+    let mut view = DocView::new(DocKind::Transcript, events);
+    view.sel = view.events.iter().rposition(|e| matches!(e, Event::Tool(_) | Event::Meta(_)));
+    app.stack.push(View::Doc(view));
+    run(app);
+    true
 }
 
 /// Open the main-session transcript. Returns false when the terminal cannot
@@ -829,10 +958,23 @@ pub fn open_transcript(
 /// Open the subagent browser, optionally straight into one subagent (by its
 /// index in `records`). Returns false when the terminal cannot host it.
 pub fn open_subagents(records: Vec<SubagentRecord>, focus: Option<usize>, cwd: &Path, color: bool) -> bool {
+    open_subagents_live(records, None, focus, cwd, color)
+}
+
+/// [`open_subagents`], re-reading `source` so agents still running (in the
+/// background) update while the browser is open.
+pub fn open_subagents_live(
+    records: Vec<SubagentRecord>,
+    source: Option<RecordSource>,
+    focus: Option<usize>,
+    cwd: &Path,
+    color: bool,
+) -> bool {
     if !available() || records.is_empty() {
         return false;
     }
     let mut app = App::new(records, cwd, color);
+    app.source = source;
     let sel = focus.map(|i| app.position_in_order(i)).unwrap_or(0);
     app.stack.push(View::List(ListView { sel, top: 0 }));
     if let Some(record) = focus {
@@ -848,6 +990,20 @@ mod tests {
     use super::*;
     use lines::ToolCall;
     use serde_json::json;
+
+    #[test]
+    fn huge_logs_are_read_from_the_tail_at_a_line_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let lines: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, &lines).unwrap();
+        let (text, skipped) = read_log_tail(&path, 1_000).unwrap();
+        assert!(text.len() <= 1_000);
+        assert!(text.starts_with("line ") && text.ends_with("line 9999\n"));
+        assert_eq!(skipped as usize + text.len(), lines.len());
+        let (all, none) = read_log_tail(&path, 1 << 30).unwrap();
+        assert_eq!((all.len(), none), (lines.len(), 0));
+    }
 
     fn transcript(n: usize) -> App {
         let mut events = Vec::new();
@@ -992,14 +1148,14 @@ mod tests {
 
     #[test]
     fn footer_drops_hints_to_fit() {
-        let hints = [("↑↓", "select"), ("enter", "expand"), ("/", "search"), ("esc", "close")];
-        let row = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 48, false);
-        assert!(theme::visible_width(&row) <= 48);
-        assert!(row.contains("esc close"));
-        assert!(row.contains("enter expand"), "enter outranks search: {row}");
+        let hints = [("↑↓", "to select"), ("enter", "to expand"), ("/", "to search"), ("esc", "to close")];
+        let row = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 56, false);
+        assert!(theme::visible_width(&row) <= 56);
+        assert!(row.contains("esc to close"));
+        assert!(row.contains("enter to expand"), "enter outranks search: {row}");
         assert!(!row.contains("search"));
         let tiny = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 30, false);
         assert!(theme::visible_width(&tiny) <= 30);
-        assert!(tiny.contains("esc close"));
+        assert!(tiny.contains("esc to close"));
     }
 }

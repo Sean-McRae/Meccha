@@ -1,0 +1,1290 @@
+//! Swarm scheduler: how many agents may talk to the model at once.
+//!
+//! Local inference servers have a sweet spot: a few concurrent streams raise
+//! total throughput, more just split the same GPU. Meccha keeps a process-wide
+//! pool of N *slots*. Every agent (the main agent and each subagent) holds one
+//! slot while it works; the rest wait in a FIFO queue, so 1000 spawned
+//! subagents run N at a time, first come first served.
+//!
+//! An agent that waits on its own children (a synchronous Agent call, an
+//! AgentWait, or the end of a turn with background agents still running)
+//! *lends* its slot: it releases it, the children use it, and the parent
+//! re-acquires with priority over fresh queued agents once they report back.
+//! Since every slot holder either makes progress or lends its slot, nested
+//! trees never deadlock, even with N = 1.
+//!
+//! N is `max_parallel_agents`: a number, or `auto` (default). In auto mode the
+//! first fan-out on a local model runs a short probe (k = 1, 2, 3… concurrent
+//! short streams) and keeps the k with the best aggregate tokens/s; results
+//! are cached per endpoint and model in `<config dir>/swarm.json`.
+
+use crate::agent::{AgentEvent, SubagentState};
+use crate::config::ProviderConfig;
+use crate::provider::{ChatRequest, Delta, Message, ProviderClient};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{oneshot, watch};
+
+/// Upper bound for slots, measured or configured.
+pub const MAX_SLOTS: usize = 16;
+/// Slots used for hosted APIs (never probed: probing costs money).
+pub const REMOTE_DEFAULT: usize = 8;
+/// Queue positions beyond this are announced once (when enqueued) and then
+/// refreshed only when they move into the window, so a queue of thousands
+/// costs O(window) events per dispatch instead of O(queue).
+const POSITION_WINDOW: usize = 32;
+
+// ─────────────────────────────── Setting ───────────────────────────────
+
+/// `max_parallel_agents`: `auto` (measure) or a fixed number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Auto,
+    Fixed(usize),
+}
+
+impl Limit {
+    pub fn parse(raw: &str) -> Option<Limit> {
+        let raw = raw.trim().to_ascii_lowercase();
+        if raw == "auto" || raw.is_empty() {
+            return Some(Limit::Auto);
+        }
+        raw.parse::<usize>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .map(|n| Limit::Fixed(n.min(MAX_SLOTS * 4)))
+    }
+
+    pub fn from_value(value: &Value) -> Option<Limit> {
+        match value {
+            Value::String(s) => Limit::parse(s),
+            Value::Number(n) => n.as_u64().and_then(|n| Limit::parse(&n.to_string())),
+            _ => None,
+        }
+    }
+
+    pub fn to_value(self) -> Value {
+        match self {
+            Limit::Auto => Value::String("auto".to_string()),
+            Limit::Fixed(n) => Value::from(n as u64),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Limit::Auto => "auto".to_string(),
+            Limit::Fixed(n) => n.to_string(),
+        }
+    }
+}
+
+// ─────────────────────────────── Slot pool ───────────────────────────────
+
+/// Who to tell about scheduling changes: the subagent id and the channel its
+/// `SubagentStart` went to. The main agent has no id and gets no events.
+#[derive(Clone, Default)]
+pub struct Notifier {
+    pub id: Option<String>,
+    pub tx: Option<UnboundedSender<AgentEvent>>,
+}
+
+impl Notifier {
+    pub fn new(id: Option<String>, tx: Option<UnboundedSender<AgentEvent>>) -> Self {
+        Self { id, tx }
+    }
+
+    fn state(&self, state: SubagentState) {
+        if let (Some(id), Some(tx)) = (&self.id, &self.tx) {
+            let _ = tx.send(AgentEvent::SubagentState { id: id.clone(), state });
+        }
+    }
+}
+
+struct Waiter {
+    ticket: u64,
+    tx: oneshot::Sender<()>,
+    notifier: Notifier,
+    shown_position: usize,
+}
+
+struct PoolInner {
+    capacity: usize,
+    in_use: usize,
+    /// Agents returning from lending their slot: served before `fresh`.
+    priority: VecDeque<Waiter>,
+    fresh: VecDeque<Waiter>,
+    next_ticket: u64,
+}
+
+impl PoolInner {
+    fn queued(&self) -> usize {
+        self.priority.len() + self.fresh.len()
+    }
+
+    /// Hand free slots to waiters (priority first), then refresh the queue
+    /// positions near the front.
+    fn dispatch(&mut self) {
+        let mut moved = false;
+        while self.in_use < self.capacity {
+            let Some(waiter) = self.priority.pop_front().or_else(|| self.fresh.pop_front()) else {
+                break;
+            };
+            // The receiver is alive: a dropped acquire removes itself from the
+            // queue (under this lock) before its receiver goes away.
+            if waiter.tx.send(()).is_ok() {
+                self.in_use += 1;
+            }
+            moved = true;
+        }
+        if moved {
+            self.refresh_positions();
+        }
+    }
+
+    fn refresh_positions(&mut self) {
+        for (index, waiter) in self
+            .priority
+            .iter_mut()
+            .chain(self.fresh.iter_mut())
+            .take(POSITION_WINDOW)
+            .enumerate()
+        {
+            let position = index + 1;
+            if waiter.shown_position != position {
+                waiter.shown_position = position;
+                waiter.notifier.state(SubagentState::Queued { position });
+            }
+        }
+    }
+
+    fn remove(&mut self, ticket: u64) -> bool {
+        for queue in [&mut self.priority, &mut self.fresh] {
+            if let Some(index) = queue.iter().position(|w| w.ticket == ticket) {
+                queue.remove(index);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// A fair counting semaphore with two FIFO lanes (returning agents first).
+/// Queued agents are plain futures parked on a oneshot: no polling, no lock
+/// contention, so thousands of them cost a few hundred bytes each.
+pub struct Pool {
+    inner: Mutex<PoolInner>,
+}
+
+/// One held slot. Dropping it frees the slot for the next waiter.
+pub struct Permit {
+    pool: Arc<Pool>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.pool.release_one();
+    }
+}
+
+/// Removes a waiter that gave up (its future was dropped); if the slot was
+/// already granted, it is passed on.
+struct WaitGuard {
+    pool: Arc<Pool>,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut inner = self.pool.inner.lock().unwrap();
+        if !inner.remove(self.ticket) {
+            // Granted between the send and our wake-up: give it back.
+            inner.in_use = inner.in_use.saturating_sub(1);
+            inner.dispatch();
+        } else {
+            inner.refresh_positions();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolStats {
+    pub capacity: usize,
+    pub in_use: usize,
+    pub queued: usize,
+    /// Of `queued`, agents returning from lending their slot.
+    pub returning: usize,
+}
+
+impl Pool {
+    pub fn new(capacity: usize) -> Arc<Pool> {
+        Arc::new(Pool {
+            inner: Mutex::new(PoolInner {
+                capacity: capacity.max(1),
+                in_use: 0,
+                priority: VecDeque::new(),
+                fresh: VecDeque::new(),
+                next_ticket: 1,
+            }),
+        })
+    }
+
+    /// Wait for a slot. `priority` puts the caller ahead of fresh agents (used
+    /// when re-acquiring a lent slot, and by the user-facing main agent).
+    pub async fn acquire(self: &Arc<Self>, priority: bool, notifier: &Notifier) -> Permit {
+        let (rx, ticket) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.in_use < inner.capacity && (inner.priority.is_empty() && (priority || inner.fresh.is_empty())) {
+                inner.in_use += 1;
+                drop(inner);
+                notifier.state(SubagentState::Running);
+                return Permit { pool: self.clone() };
+            }
+            let (tx, rx) = oneshot::channel();
+            let ticket = inner.next_ticket;
+            inner.next_ticket += 1;
+            let position = if priority { inner.priority.len() + 1 } else { inner.queued() + 1 };
+            let waiter = Waiter {
+                ticket,
+                tx,
+                notifier: notifier.clone(),
+                shown_position: position,
+            };
+            if priority {
+                inner.priority.push_back(waiter);
+                // Everyone behind moved back one place.
+                inner.refresh_positions();
+            } else {
+                inner.fresh.push_back(waiter);
+            }
+            notifier.state(SubagentState::Queued { position });
+            (rx, ticket)
+        };
+        let mut guard = WaitGuard {
+            pool: self.clone(),
+            ticket,
+            armed: true,
+        };
+        // The sender lives in the queue until it fires; it is only dropped
+        // without firing when the guard removed it, which cannot happen while
+        // we are still awaiting.
+        let _ = rx.await;
+        guard.armed = false;
+        notifier.state(SubagentState::Running);
+        Permit { pool: self.clone() }
+    }
+
+    fn release_one(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.in_use = inner.in_use.saturating_sub(1);
+        inner.dispatch();
+    }
+
+    pub fn set_capacity(&self, capacity: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.capacity = capacity.max(1);
+        inner.dispatch();
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        let inner = self.inner.lock().unwrap();
+        PoolStats {
+            capacity: inner.capacity,
+            in_use: inner.in_use,
+            queued: inner.queued(),
+            returning: inner.priority.len(),
+        }
+    }
+}
+
+/// The process-wide pool every agent shares.
+pub fn pool() -> &'static Arc<Pool> {
+    static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new(1))
+}
+
+// ─────────────────────────────── Per-agent slot ───────────────────────────────
+
+/// An agent's handle on the pool: holds at most one permit, and lends it
+/// while the agent waits on its children.
+pub struct AgentSlot {
+    pool: Arc<Pool>,
+    notifier: Notifier,
+    permit: Mutex<Option<Permit>>,
+}
+
+impl AgentSlot {
+    pub fn new(pool: Arc<Pool>, notifier: Notifier) -> Arc<AgentSlot> {
+        Arc::new(AgentSlot {
+            pool,
+            notifier,
+            permit: Mutex::new(None),
+        })
+    }
+
+    pub fn held(&self) -> bool {
+        self.permit.lock().unwrap().is_some()
+    }
+
+    /// Wait for a slot unless one is already held.
+    pub async fn acquire(&self, priority: bool) {
+        if self.held() {
+            return;
+        }
+        let permit = self.pool.acquire(priority, &self.notifier).await;
+        *self.permit.lock().unwrap() = Some(permit);
+    }
+
+    pub fn release(&self) {
+        let permit = self.permit.lock().unwrap().take();
+        drop(permit);
+    }
+
+    /// Run `fut` (which waits on this agent's children) without holding the
+    /// slot, then take it back ahead of fresh queued agents.
+    pub async fn lend<F: Future>(&self, fut: F) -> F::Output {
+        let permit = self.permit.lock().unwrap().take();
+        let Some(permit) = permit else {
+            return fut.await;
+        };
+        drop(permit);
+        self.notifier.state(SubagentState::Waiting);
+        let out = fut.await;
+        self.acquire(true).await;
+        out
+    }
+}
+
+/// Releases the agent's slot when a turn ends, normally or by being dropped.
+pub struct TurnSlot(pub Option<Arc<AgentSlot>>);
+
+impl Drop for TurnSlot {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            slot.release();
+        }
+    }
+}
+
+// ─────────────────────────────── Background agents ───────────────────────────────
+
+/// A finished background agent's report, waiting to be read by its parent.
+#[derive(Clone, Debug)]
+pub struct AgentReport {
+    pub id: String,
+    pub parent: String,
+    pub description: String,
+    pub status: String,
+    pub text: String,
+}
+
+impl AgentReport {
+    /// The user-side message the parent sees.
+    pub fn to_message_text(&self) -> String {
+        format!(
+            "<agent-report id=\"{}\" description=\"{}\" status=\"{}\">\n{}\n</agent-report>",
+            self.id,
+            self.description.replace('"', "'"),
+            self.status,
+            self.text.trim()
+        )
+    }
+}
+
+struct BgEntry {
+    parent: String,
+    description: String,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+/// Background subagents of every agent in the session, keyed by id.
+pub struct BackgroundAgents {
+    inner: Mutex<BgInner>,
+    changed: watch::Sender<u64>,
+    generation: AtomicU64,
+}
+
+#[derive(Default)]
+struct BgInner {
+    running: HashMap<String, BgEntry>,
+    reports: Vec<AgentReport>,
+}
+
+impl Default for BackgroundAgents {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(BgInner::default()),
+            changed: watch::channel(0).0,
+            generation: AtomicU64::new(0),
+        }
+    }
+}
+
+impl BackgroundAgents {
+    fn bump(&self) {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.changed.send_replace(generation);
+    }
+
+    /// Record a starting agent before its task is spawned (so a fast finish
+    /// cannot race the registration).
+    pub fn register(&self, id: &str, parent: &str, description: &str) {
+        self.inner.lock().unwrap().running.insert(
+            id.to_string(),
+            BgEntry {
+                parent: parent.to_string(),
+                description: description.to_string(),
+                abort: None,
+            },
+        );
+        self.bump();
+    }
+
+    pub fn set_abort(&self, id: &str, abort: tokio::task::AbortHandle) {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.running.get_mut(id) {
+            Some(entry) => entry.abort = Some(abort),
+            None => {} // already finished
+        }
+    }
+
+    pub fn complete(&self, report: AgentReport) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.running.remove(&report.id).is_none() {
+                return; // stopped: nobody waits for it any more
+            }
+            inner.reports.push(report);
+        }
+        self.bump();
+    }
+
+    /// Stop one agent. Returns its description when it was running.
+    pub fn stop(&self, id: &str) -> Option<String> {
+        let entry = self.inner.lock().unwrap().running.remove(id)?;
+        if let Some(abort) = entry.abort {
+            abort.abort();
+        }
+        self.bump();
+        Some(entry.description)
+    }
+
+    /// Stop every background agent started by `parent` (its turn ended or was
+    /// interrupted) and drop their unread reports.
+    pub fn stop_children(&self, parent: &str) -> usize {
+        let stopped: Vec<BgEntry> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.reports.retain(|r| r.parent != parent);
+            let ids: Vec<String> = inner
+                .running
+                .iter()
+                .filter(|(_, e)| e.parent == parent)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| inner.running.remove(&id)).collect()
+        };
+        let count = stopped.len();
+        for entry in stopped {
+            if let Some(abort) = entry.abort {
+                abort.abort();
+            }
+        }
+        if count > 0 {
+            self.bump();
+        }
+        count
+    }
+
+    /// Running background agents of `parent`: (id, description).
+    pub fn running(&self, parent: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .inner
+            .lock()
+            .unwrap()
+            .running
+            .iter()
+            .filter(|(_, e)| e.parent == parent)
+            .map(|(id, e)| (id.clone(), e.description.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().running.contains_key(id)
+    }
+
+    pub fn has_reports(&self, parent: &str) -> bool {
+        self.inner.lock().unwrap().reports.iter().any(|r| r.parent == parent)
+    }
+
+    /// Take `parent`'s unread reports (only those in `ids`, when given).
+    pub fn take_reports(&self, parent: &str, ids: Option<&[String]>) -> Vec<AgentReport> {
+        let mut inner = self.inner.lock().unwrap();
+        let (taken, kept): (Vec<AgentReport>, Vec<AgentReport>) =
+            std::mem::take(&mut inner.reports).into_iter().partition(|r| {
+                r.parent == parent && ids.map(|ids| ids.iter().any(|id| id == &r.id)).unwrap_or(true)
+            });
+        inner.reports = kept;
+        taken
+    }
+
+    /// Wait until `done()` holds, re-checking after every change.
+    pub async fn wait_until<F: Fn(&Self) -> bool>(&self, done: F) {
+        let mut rx = self.changed.subscribe();
+        loop {
+            if done(self) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Wait for the next report for `parent` (or until none run any more).
+    pub async fn wait_any(&self, parent: &str) {
+        self.wait_until(|bg| bg.has_reports(parent) || bg.running(parent).is_empty())
+            .await
+    }
+}
+
+// ─────────────────────────────── Throughput probe ───────────────────────────────
+
+/// One probe result, cached per endpoint and model.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProbeResult {
+    /// Chosen number of parallel agents.
+    pub k: usize,
+    /// Aggregate output tokens/s at `k`.
+    pub tok_s: f64,
+    /// (k, aggregate tok/s) for every level measured.
+    pub samples: Vec<(usize, f64)>,
+    pub measured_at: String,
+}
+
+impl ProbeResult {
+    /// `3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)`
+    pub fn summary(&self) -> String {
+        let table = self
+            .samples
+            .iter()
+            .map(|(k, t)| format!("{k}→{}", t.round() as u64))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{} ({} tok/s total; {table})", self.k, self.tok_s.round() as u64)
+    }
+}
+
+/// Minimum gain for one more parallel agent to be worth it.
+pub const PROBE_MIN_GAIN: f64 = 1.10;
+
+/// Walk k = 1, 2, 3… while each step improves aggregate throughput by at least
+/// 10% over the best so far; stop at the first step that does not (or fails).
+/// Returns None when even k = 1 failed.
+pub async fn run_probe<M, Fut, S>(max_k: usize, mut measure: M, mut on_step: S) -> Option<ProbeResult>
+where
+    M: FnMut(usize) -> Fut,
+    Fut: Future<Output = Option<f64>>,
+    S: FnMut(usize),
+{
+    let mut samples: Vec<(usize, f64)> = Vec::new();
+    let mut best: Option<(usize, f64)> = None;
+    for k in 1..=max_k.max(1) {
+        on_step(k);
+        let Some(tok_s) = measure(k).await else {
+            break;
+        };
+        samples.push((k, tok_s));
+        match best {
+            Some((_, best_t)) if tok_s < best_t * PROBE_MIN_GAIN => break,
+            _ => best = Some((k, tok_s)),
+        }
+    }
+    let (k, tok_s) = best?;
+    Some(ProbeResult {
+        k,
+        tok_s,
+        samples,
+        measured_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+const PROBE_MAX_TOKENS: u32 = 192;
+/// Decoding is measured for at most this long after the first token, so a
+/// slow model still gets a bounded probe.
+const PROBE_WINDOW: Duration = Duration::from_secs(10);
+/// How long to wait for the first token (servers queue requests under load).
+const PROBE_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Tokens in a streamed delta: local servers send about one per delta;
+/// chunkier streams are estimated at four characters per token.
+fn delta_tokens(delta: &Delta) -> u64 {
+    let text = match delta {
+        Delta::Text(t) | Delta::Thinking(t) => t,
+    };
+    ((text.chars().count() as u64) / 4).max(1)
+}
+
+/// Fire `k` concurrent short streams and return aggregate output tokens/s.
+/// Time runs from the first token of any stream to the last token seen, so
+/// queueing before the first token (a busy shared server) does not count,
+/// but a server that serves requests one after another shows no gain.
+async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Option<f64> {
+    struct Tally {
+        tokens: u64,
+        first: Option<Instant>,
+        last: Option<Instant>,
+    }
+    let tally = Mutex::new(Tally { tokens: 0, first: None, last: None });
+    let failed = AtomicU64::new(0);
+    let started = Instant::now();
+    let futures = (0..k).map(|i| {
+        let request = ChatRequest::new(
+            model,
+            "You are a benchmark. Reply with plain text only.",
+            vec![Message::user_text(format!(
+                "Stream #{i}: count upward from {} in words, one number per line, and keep going without stopping.",
+                i * 50 + 1
+            ))],
+            Vec::new(),
+            PROBE_MAX_TOKENS,
+        );
+        let tally = &tally;
+        let failed = &failed;
+        async move {
+            let count = |d: Delta| {
+                let now = Instant::now();
+                let mut t = tally.lock().unwrap();
+                t.tokens += delta_tokens(&d);
+                t.first.get_or_insert(now);
+                t.last = Some(now);
+            };
+            if client.stream(&request, &count).await.is_err() {
+                failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let all = futures_util::future::join_all(futures);
+    tokio::pin!(all);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = &mut all => break,
+            _ = tick.tick() => {
+                let first = tally.lock().unwrap().first;
+                match first {
+                    Some(first) if first.elapsed() >= PROBE_WINDOW => break,
+                    None if started.elapsed() >= PROBE_FIRST_TOKEN_TIMEOUT => return None,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if failed.load(Ordering::Relaxed) > 0 {
+        return None;
+    }
+    let t = tally.lock().unwrap();
+    let (Some(first), Some(last)) = (t.first, t.last) else {
+        return None;
+    };
+    let secs = last.duration_since(first).as_secs_f64();
+    (t.tokens > 1 && secs > 0.05).then(|| t.tokens as f64 / secs)
+}
+
+/// Measure this endpoint now. `on_step(k)` reports progress.
+pub async fn probe_provider<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_step: S) -> Option<ProbeResult> {
+    let client = ProviderClient::new(config.clone()).ok()?;
+    run_probe(MAX_SLOTS, |k| measure_streams(&client, model, k), on_step).await
+}
+
+// ─────────────────────────────── Controller ───────────────────────────────
+
+/// Hosted APIs are never probed. Anything on a private network, localhost,
+/// or a bare/`.local` hostname counts as local.
+pub fn is_local_endpoint(base_url: &str) -> bool {
+    let without_scheme = base_url.split_once("://").map(|(_, rest)| rest).unwrap_or(base_url);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("").to_ascii_lowercase()
+    } else {
+        authority.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host == "::1" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, ..] = ip.octets();
+        return ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || (a == 100 && (64..128).contains(&b)); // CGNAT / Tailscale
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let first = ip.segments()[0];
+        return ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
+    }
+    !host.contains('.')
+        || [".local", ".lan", ".internal", ".home", ".home.arpa", ".ts.net"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
+fn cache_key(base_url: &str, model: &str) -> String {
+    format!("{}|{}", base_url.trim_end_matches('/'), model)
+}
+
+fn cache_path() -> PathBuf {
+    crate::config::config_dir().join("swarm.json")
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CacheFile {
+    #[serde(default)]
+    entries: BTreeMap<String, ProbeResult>,
+}
+
+fn load_cache() -> CacheFile {
+    std::fs::read_to_string(cache_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_cache_entry(key: &str, result: &ProbeResult) {
+    let mut cache = load_cache();
+    cache.entries.insert(key.to_string(), result.clone());
+    let path = cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&cache) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+struct Control {
+    limit: Limit,
+    /// Endpoint + model the capacity currently reflects.
+    key: Option<String>,
+    measured: Option<ProbeResult>,
+    remote: bool,
+    /// A probe that got no answer this session: do not retry it on every
+    /// fan-out (`/swarm bench` still can).
+    failed_key: Option<String>,
+}
+
+fn control() -> &'static Mutex<Control> {
+    static CONTROL: OnceLock<Mutex<Control>> = OnceLock::new();
+    CONTROL.get_or_init(|| {
+        Mutex::new(Control {
+            limit: Limit::Auto,
+            key: None,
+            measured: None,
+            remote: false,
+            failed_key: None,
+        })
+    })
+}
+
+fn probe_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Set the configured limit (from config, CLI, or `/swarm N|auto`).
+pub fn set_limit(limit: Limit) {
+    let mut control = control().lock().unwrap();
+    control.limit = limit;
+    if let Limit::Fixed(n) = limit {
+        pool().set_capacity(n);
+    } else {
+        apply_auto(&control);
+    }
+}
+
+pub fn limit() -> Limit {
+    control().lock().unwrap().limit
+}
+
+fn apply_auto(control: &Control) {
+    if control.limit != Limit::Auto {
+        return;
+    }
+    if control.remote {
+        pool().set_capacity(REMOTE_DEFAULT);
+    } else if let Some(measured) = &control.measured {
+        pool().set_capacity(measured.k);
+    } else {
+        // Unknown until measured: one at a time is always safe on a local box.
+        pool().set_capacity(1);
+    }
+}
+
+/// Point the scheduler at an endpoint + model without probing: picks up the
+/// cached measurement (or the hosted default). Cheap; call before each turn.
+pub fn prepare(config: &ProviderConfig, model: &str) {
+    let key = cache_key(&config.base_url, model);
+    let mut control = control().lock().unwrap();
+    if control.key.as_deref() == Some(key.as_str()) {
+        apply_auto(&control);
+        return;
+    }
+    control.remote = !is_local_endpoint(&config.base_url);
+    control.measured = load_cache().entries.get(&key).cloned();
+    control.key = Some(key);
+    if let Limit::Fixed(n) = control.limit {
+        pool().set_capacity(n);
+    } else {
+        apply_auto(&control);
+    }
+}
+
+/// What `/swarm` shows.
+pub struct Snapshot {
+    pub limit: Limit,
+    pub stats: PoolStats,
+    pub measured: Option<ProbeResult>,
+    pub remote: bool,
+}
+
+pub fn snapshot() -> Snapshot {
+    let control = control().lock().unwrap();
+    Snapshot {
+        limit: control.limit,
+        stats: pool().stats(),
+        measured: control.measured.clone(),
+        remote: control.remote,
+    }
+}
+
+/// Before a fan-out (more than one agent at once): in auto mode on a local
+/// model that was never measured, run the probe first. Returns the result
+/// line to show when a probe ran.
+pub async fn ensure_measured(config: &ProviderConfig, model: &str) -> Option<String> {
+    prepare(config, model);
+    {
+        let control = control().lock().unwrap();
+        if control.limit != Limit::Auto
+            || control.remote
+            || control.measured.is_some()
+            || (control.failed_key.is_some() && control.failed_key == control.key)
+        {
+            return None;
+        }
+    }
+    let _probe = probe_lock().lock().await;
+    // Another agent may have measured while we waited for the lock.
+    if control().lock().unwrap().measured.is_some() {
+        return None;
+    }
+    Some(bench(config, model, |_| {}).await)
+}
+
+/// Measure now (also `/swarm bench`). Returns the result line.
+pub async fn bench<S: FnMut(usize)>(config: &ProviderConfig, model: &str, on_step: S) -> String {
+    let key = cache_key(&config.base_url, model);
+    match probe_provider(config, model, on_step).await {
+        Some(result) => {
+            save_cache_entry(&key, &result);
+            let line = format!("Parallel agents: {}", result.summary());
+            let mut control = control().lock().unwrap();
+            control.key = Some(key);
+            control.remote = !is_local_endpoint(&config.base_url);
+            control.measured = Some(result);
+            apply_auto(&control);
+            line
+        }
+        None => {
+            control().lock().unwrap().failed_key = Some(key);
+            "Parallel agents: 1 (throughput probe got no answer from the model)".to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn quiet() -> Notifier {
+        Notifier::default()
+    }
+
+    #[tokio::test]
+    async fn capacity_is_respected_and_queue_is_fifo() {
+        let pool = Pool::new(2);
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for i in 0..10usize {
+            let pool = pool.clone();
+            let running = running.clone();
+            let peak = peak.clone();
+            let order = order.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = pool.acquire(false, &quiet()).await;
+                order.lock().unwrap().push(i);
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                running.fetch_sub(1, Ordering::SeqCst);
+            }));
+            // Enqueue in a known order.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(*order.lock().unwrap(), (0..10).collect::<Vec<_>>());
+        assert_eq!(pool.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn returning_agents_go_before_fresh_ones() {
+        let pool = Pool::new(1);
+        let held = pool.acquire(false, &quiet()).await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let fresh = {
+            let (pool, order) = (pool.clone(), order.clone());
+            tokio::spawn(async move {
+                let _p = pool.acquire(false, &quiet()).await;
+                order.lock().unwrap().push("fresh");
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let back = {
+            let (pool, order) = (pool.clone(), order.clone());
+            tokio::spawn(async move {
+                let _p = pool.acquire(true, &quiet()).await;
+                order.lock().unwrap().push("returning");
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(pool.stats().queued, 2);
+        assert_eq!(pool.stats().returning, 1);
+        drop(held);
+        fresh.await.unwrap();
+        back.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["returning", "fresh"]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_and_holders_release_their_slots() {
+        let pool = Pool::new(1);
+        let held = pool.acquire(false, &quiet()).await;
+        // A waiter that gives up leaves the queue.
+        let waiting = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let _p = pool.acquire(false, &quiet()).await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(pool.stats().queued, 1);
+        waiting.abort();
+        let _ = waiting.await;
+        assert_eq!(pool.stats().queued, 0);
+        // A holder that is aborted frees its slot.
+        drop(held);
+        let holder = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let _p = pool.acquire(false, &quiet()).await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(pool.stats().in_use, 1);
+        holder.abort();
+        let _ = holder.await;
+        assert_eq!(pool.stats().in_use, 0);
+        let _again = tokio::time::timeout(Duration::from_secs(1), pool.acquire(false, &quiet()))
+            .await
+            .expect("slot was freed");
+    }
+
+    #[tokio::test]
+    async fn granted_but_unobserved_slot_is_passed_on_when_dropped() {
+        let pool = Pool::new(1);
+        let held = pool.acquire(false, &quiet()).await;
+        let notifier = quiet();
+        let mut fut = Box::pin(pool.acquire(false, &notifier));
+        // Poll once so it enqueues.
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        drop(held); // grants the queued future, which never wakes up to see it
+        drop(fut);
+        assert_eq!(pool.stats().in_use, 0);
+    }
+
+    /// A tree of agents where each parent waits on its children, like the
+    /// agent loop does: work, lend the slot while children run, finish.
+    fn run_tree(
+        pool: Arc<Pool>,
+        depth: usize,
+        fanout: usize,
+        running: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        done: Arc<AtomicUsize>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let slot = AgentSlot::new(pool.clone(), quiet());
+            let _turn = TurnSlot(Some(slot.clone()));
+            slot.acquire(false).await;
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            if depth > 0 {
+                let children = (0..fanout).map(|_| {
+                    run_tree(pool.clone(), depth - 1, fanout, running.clone(), peak.clone(), done.clone())
+                });
+                slot.lend(futures_util::future::join_all(children)).await;
+                assert!(slot.held());
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                running.fetch_sub(1, Ordering::SeqCst);
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    #[tokio::test]
+    async fn nested_delegation_never_deadlocks_with_one_slot() {
+        for capacity in [1usize, 2, 3] {
+            let pool = Pool::new(capacity);
+            let running = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicUsize::new(0));
+            // 3 levels below the root, fan-out 3: 1 + 3 + 9 + 27 agents.
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run_tree(pool.clone(), 3, 3, running, peak.clone(), done.clone()),
+            )
+            .await
+            .expect("tree finished without deadlock");
+            assert_eq!(done.load(Ordering::SeqCst), 40);
+            assert!(peak.load(Ordering::SeqCst) <= capacity);
+            assert_eq!(pool.stats().in_use, 0);
+            assert_eq!(pool.stats().queued, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thousand_queued_agents_are_cheap() {
+        let pool = Pool::new(4);
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = Instant::now();
+        let agents = (0..1000).map(|i| {
+            let pool = pool.clone();
+            let running = running.clone();
+            let peak = peak.clone();
+            let notifier = Notifier::new(Some(format!("a{i}")), Some(tx.clone()));
+            async move {
+                let _p = pool.acquire(false, &notifier).await;
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                running.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        futures_util::future::join_all(agents).await;
+        drop(tx);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        let mut events = 0usize;
+        while rx.recv().await.is_some() {
+            events += 1;
+        }
+        // Linear in the number of agents, not quadratic.
+        assert!(events < 1000 * (POSITION_WINDOW + 4), "{events} events");
+    }
+
+    #[tokio::test]
+    async fn queue_positions_are_reported() {
+        let pool = Pool::new(1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let held = pool.acquire(false, &quiet()).await;
+        let mut waiters = Vec::new();
+        for i in 0..3 {
+            let pool = pool.clone();
+            let notifier = Notifier::new(Some(format!("a{i}")), Some(tx.clone()));
+            waiters.push(tokio::spawn(async move {
+                let _p = pool.acquire(false, &notifier).await;
+            }));
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drop(held);
+        for w in waiters {
+            w.await.unwrap();
+        }
+        drop(tx);
+        let mut seen = Vec::new();
+        while let Some(AgentEvent::SubagentState { id, state }) = rx.recv().await {
+            seen.push((id, state));
+        }
+        assert!(seen.contains(&("a2".to_string(), SubagentState::Queued { position: 3 })));
+        assert!(seen.contains(&("a2".to_string(), SubagentState::Queued { position: 1 })));
+        assert!(seen.contains(&("a2".to_string(), SubagentState::Running)));
+        assert!(seen.contains(&("a0".to_string(), SubagentState::Running)));
+    }
+
+    #[tokio::test]
+    async fn shrinking_and_growing_capacity_dispatches() {
+        let pool = Pool::new(1);
+        let a = pool.acquire(false, &quiet()).await;
+        let b = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire(false, &quiet()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pool.set_capacity(2);
+        let b = tokio::time::timeout(Duration::from_secs(1), b).await.unwrap().unwrap();
+        assert_eq!(pool.stats().in_use, 2);
+        drop((a, b));
+        assert_eq!(pool.stats().in_use, 0);
+    }
+
+    async fn probe_with(table: &'static [(usize, Option<f64>)]) -> Option<ProbeResult> {
+        run_probe(
+            MAX_SLOTS,
+            |k| async move { table.iter().find(|(kk, _)| *kk == k).and_then(|(_, t)| *t) },
+            |_| {},
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn probe_picks_the_knee_of_the_curve() {
+        // Plateau: 4 is not 10% better than 3.
+        let r = probe_with(&[(1, Some(18.0)), (2, Some(31.0)), (3, Some(41.0)), (4, Some(40.0)), (5, Some(60.0))])
+            .await
+            .unwrap();
+        assert_eq!(r.k, 3);
+        assert_eq!(r.samples.len(), 4);
+        assert_eq!(r.summary(), "3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)");
+        // A marginal gain (< 10%) does not justify another agent.
+        let r = probe_with(&[(1, Some(20.0)), (2, Some(21.0))]).await.unwrap();
+        assert_eq!(r.k, 1);
+        // Errors stop the walk and keep the best so far.
+        let r = probe_with(&[(1, Some(10.0)), (2, Some(19.0)), (3, None)]).await.unwrap();
+        assert_eq!(r.k, 2);
+        // Nothing answered.
+        assert!(probe_with(&[(1, None)]).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_is_bounded() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let r = run_probe(
+            MAX_SLOTS,
+            move |k| {
+                c.fetch_add(1, Ordering::SeqCst);
+                async move { Some(10.0 * 2f64.powi(k as i32)) }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.k, MAX_SLOTS);
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_SLOTS);
+    }
+
+    /// Live check against a real server:
+    /// `MECCHA_PROBE_CONFIG=~/.config/meccha/config.json cargo test live_probe -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_probe() {
+        let path = std::env::var("MECCHA_PROBE_CONFIG").expect("MECCHA_PROBE_CONFIG");
+        let app: crate::config::AppConfigFile =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let config = app.provider.unwrap();
+        let client = ProviderClient::new(config.clone()).unwrap();
+        for k in 1..=4 {
+            let started = Instant::now();
+            let t = measure_streams(&client, &config.model, k).await;
+            eprintln!("k={k}: {t:?} tok/s ({:.1}s)", started.elapsed().as_secs_f64());
+        }
+    }
+
+    #[test]
+    fn limits_parse_and_endpoints_classify() {
+        assert_eq!(Limit::parse("auto"), Some(Limit::Auto));
+        assert_eq!(Limit::parse(" 4 "), Some(Limit::Fixed(4)));
+        assert_eq!(Limit::parse("0"), None);
+        assert_eq!(Limit::parse("lots"), None);
+        assert_eq!(Limit::from_value(&serde_json::json!(3)), Some(Limit::Fixed(3)));
+        assert_eq!(Limit::from_value(&serde_json::json!("auto")), Some(Limit::Auto));
+        assert!(is_local_endpoint("http://localhost:8080"));
+        assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(is_local_endpoint("http://192.168.68.76:8731"));
+        assert!(is_local_endpoint("http://10.0.0.5"));
+        assert!(is_local_endpoint("http://gpu-box:8000"));
+        assert!(is_local_endpoint("http://llm.lan:8000"));
+        assert!(is_local_endpoint("http://[::1]:8000"));
+        assert!(!is_local_endpoint("https://api.anthropic.com"));
+        assert!(!is_local_endpoint("https://api.openai.com/v1"));
+        assert!(!is_local_endpoint("https://openrouter.ai/api/v1"));
+    }
+
+    #[tokio::test]
+    async fn background_reports_are_routed_to_their_parent() {
+        let bg = Arc::new(BackgroundAgents::default());
+        bg.register("a", "p1", "first");
+        bg.register("b", "p1", "second");
+        bg.register("c", "p2", "other parent");
+        assert_eq!(bg.running("p1").len(), 2);
+        let waiter = {
+            let bg = bg.clone();
+            tokio::spawn(async move { bg.wait_any("p1").await })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!waiter.is_finished());
+        bg.complete(AgentReport {
+            id: "a".into(),
+            parent: "p1".into(),
+            description: "first".into(),
+            status: "done".into(),
+            text: "ok".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap().unwrap();
+        let reports = bg.take_reports("p1", None);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].to_message_text().starts_with("<agent-report id=\"a\""));
+        assert!(bg.take_reports("p1", None).is_empty());
+        assert_eq!(bg.stop("b").as_deref(), Some("second"));
+        // A stopped agent's late report is dropped.
+        bg.complete(AgentReport {
+            id: "b".into(),
+            parent: "p1".into(),
+            description: "second".into(),
+            status: "done".into(),
+            text: "late".into(),
+        });
+        assert!(bg.take_reports("p1", None).is_empty());
+        assert_eq!(bg.stop_children("p2"), 1);
+        assert!(bg.running("p2").is_empty());
+    }
+}

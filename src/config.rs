@@ -162,6 +162,12 @@ pub struct ProviderConfig {
     /// Optional token prices so cost and --max-budget-usd are real estimates, not guesses.
     #[serde(default)]
     pub pricing: Option<ProviderPricing>,
+    /// How many times a transient failure (connection lost, timeout, 429,
+    /// 5xx, a stream cut off mid-response) is retried before the turn fails.
+    /// Unset means retry until the server is back: long autonomous runs
+    /// should outlive outages. `MECCHA_MAX_RETRIES` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
 }
 
 impl Default for ProviderConfig {
@@ -178,6 +184,7 @@ impl Default for ProviderConfig {
             context_window: default_context_window(),
             headers: HashMap::new(),
             pricing: None,
+            max_retries: None,
         }
     }
 }
@@ -278,6 +285,9 @@ pub struct AppConfigFile {
     pub theme: Option<String>,
     #[serde(default)]
     pub background: Option<String>,
+    /// How many agents may work at once: "auto" (measure the model) or a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_agents: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]

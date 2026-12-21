@@ -112,6 +112,105 @@ pub(crate) fn model_label(agent: &Agent) -> String {
     }
 }
 
+/// `model · host` for the welcome box: always the model and where it runs.
+/// The `default` placeholder is not a model name, so it is left out (the
+/// protocol lives in /status).
+pub(crate) fn model_host_line(model: &str, host: &str) -> String {
+    match (crate::setup::shown_model(model), host.is_empty()) {
+        (Some(model), false) => format!("{model} · {host}"),
+        (Some(model), true) => model.to_string(),
+        (None, _) => host.to_string(),
+    }
+}
+
+/// The one-line header after Ctrl+L and /clear, without the leading `✻ `.
+/// When it does not fit `width`, segments are dropped (version first, then
+/// branch, then model) rather than squeezing the path below a readable
+/// length; the path is only shortened in the middle.
+pub(crate) fn compact_header_text(model: Option<&str>, path: &str, branch: Option<&str>, width: usize) -> String {
+    /// Shortest a shortened path may get while other segments remain.
+    const PATH_FLOOR: usize = 28;
+    let build = |version: bool, model: Option<&str>, branch: Option<&str>, path: &str| {
+        let mut parts = vec![if version { format!("Meccha v{VERSION}") } else { "Meccha".to_string() }];
+        if let Some(model) = model {
+            parts.push(model.to_string());
+        }
+        parts.push(path.to_string());
+        if let Some(branch) = branch {
+            parts.push(branch.to_string());
+        }
+        parts.join(" · ")
+    };
+    // `✻ ` leads the line, and the last column stays free so the line never
+    // ends in the terminal's pending-wrap state.
+    let room = width.saturating_sub(3);
+    let path_w = theme::str_width(path);
+    let attempts = [
+        (true, model, branch),
+        (false, model, branch),
+        (false, model, None),
+        (false, None, None),
+    ];
+    for (version, model, branch) in attempts {
+        let fixed = theme::str_width(&build(version, model, branch, ""));
+        let avail = room.saturating_sub(fixed);
+        if avail >= path_w {
+            return build(version, model, branch, path);
+        }
+        if avail >= PATH_FLOOR.min(path_w) {
+            return build(version, model, branch, &middle_ellipsis(path, avail));
+        }
+    }
+    let fixed = theme::str_width(&build(false, None, None, ""));
+    build(false, None, None, &middle_ellipsis(path, room.saturating_sub(fixed).max(8)))
+}
+
+/// What kind of folder Meccha started in: project advice (`/init`,
+/// "explain this codebase") only makes sense in a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Workspace {
+    Project,
+    Home,
+    NoCode,
+}
+
+/// Files that mark a project even before it has source files.
+const PROJECT_MARKERS: &[&str] = &[
+    "Cargo.toml", "package.json", "pyproject.toml", "setup.py", "go.mod", "Gemfile", "pom.xml",
+    "build.gradle", "Makefile", "CMakeLists.txt", "MECCHA.md", "AGENTS.md", "CLAUDE.md",
+];
+
+pub(crate) fn workspace_kind(cwd: &Path, files: &[String]) -> Workspace {
+    let same = |a: &Path, b: &Path| {
+        let a = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+        let b = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+        a == b
+    };
+    if dirs::home_dir().map(|home| same(&home, cwd)).unwrap_or(false) {
+        return Workspace::Home;
+    }
+    let has_code = PROJECT_MARKERS.iter().any(|name| cwd.join(name).is_file())
+        || files.iter().any(|f| {
+            f.rsplit_once('.')
+                .map(|(_, ext)| SOURCE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+                .unwrap_or(false)
+        });
+    if has_code {
+        Workspace::Project
+    } else {
+        Workspace::NoCode
+    }
+}
+
+/// Join `segments` with ` · `, dropping trailing ones that do not fit.
+pub(crate) fn fit_segments(segments: &[&str], width: usize) -> String {
+    let mut kept: Vec<&str> = segments.to_vec();
+    while kept.len() > 1 && theme::str_width(&kept.join(" · ")) > width {
+        kept.pop();
+    }
+    kept.join(" · ")
+}
+
 /// The welcome lines inside the box, as (plain text, styled text) pairs.
 /// `problem` is a provider problem and its next step, shown as a warning.
 pub(crate) fn banner_lines(
@@ -129,11 +228,7 @@ pub(crate) fn banner_lines(
         theme::paint_bold(theme::TEXT, "Welcome to Meccha", color),
         theme::paint_hex(theme::MUTED, &format!("v{VERSION}"), color)
     );
-    let model_line = if host.is_empty() {
-        model.to_string()
-    } else {
-        format!("{model} · {host}")
-    };
+    let model_line = model_host_line(model, host);
     let mut lines = vec![
         (title_plain, title),
         (String::new(), String::new()),
@@ -176,46 +271,210 @@ fn needs_init(cwd: &Path) -> bool {
     !["MECCHA.md", "AGENTS.md", "CLAUDE.md"].iter().any(|name| cwd.join(name).is_file())
 }
 
-pub(crate) fn print_banner(agent: &Agent, color: bool) {
-    let max_width = theme::content_width().saturating_sub(2).max(20);
-    let cwd = cwd_line(agent, max_width.saturating_sub(8));
+/// Columns between the fox and the welcome text.
+const FOX_GAP: usize = 3;
+/// Narrowest text column worth showing next to the fox (the title is 27).
+const FOX_MIN_TEXT: usize = 30;
+
+/// Lay the fox's rows to the left of the welcome text: text vertically
+/// centered on the fox (or the fox on top when the text is taller).
+/// Returns the merged lines and the fox's first content row.
+pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)]) -> (Vec<(String, String)>, usize) {
+    let height = fox.len().max(text.len());
+    let text_top = (height - text.len()) / 2;
+    let fox_top = (height - fox.len()) / 2;
+    let blank = " ".repeat(crate::mascot::WIDTH);
+    let gap = " ".repeat(FOX_GAP);
+    let lines = (0..height)
+        .map(|row| {
+            let art = row.checked_sub(fox_top).and_then(|i| fox.get(i));
+            let (plain, styled) = row
+                .checked_sub(text_top)
+                .and_then(|i| text.get(i))
+                .cloned()
+                .unwrap_or_default();
+            (
+                format!("{blank}{gap}{plain}"),
+                format!("{}{gap}{styled}", art.map(String::as_str).unwrap_or(&blank)),
+            )
+        })
+        .collect();
+    (lines, fox_top)
+}
+
+/// Rows from the fox's top row down to the cursor after the welcome box:
+/// the fox starts on content row `fox_top`, and the cursor ends on the row
+/// after the bottom border.
+pub(crate) fn fox_rows_up(content_rows: usize, fox_top: usize) -> usize {
+    content_rows + 1 - fox_top
+}
+
+/// The fox in the welcome box. It starts moving once the composer is up and
+/// stops for good as soon as anything else is printed.
+#[derive(Default)]
+pub(crate) struct WelcomeFox {
+    spot: Option<FoxSpot>,
+    animator: Option<crate::mascot::Animator>,
+    /// Rows from the fox's top row down to the prompt row.
+    rows_up: usize,
+}
+
+struct FoxSpot {
+    /// Rows from the fox's top row down to the cursor.
+    rows_up: usize,
+    col: usize,
+    shown: Vec<String>,
+    painter: crate::mascot::Painter,
+}
+
+impl WelcomeFox {
+    /// `text` was printed after the welcome (it moves the fox up).
+    pub(crate) fn printed(&mut self, text: &str) {
+        if let Some(spot) = &mut self.spot {
+            spot.rows_up += crate::mascot::printed_rows(text, real_cols());
+        }
+    }
+
+    /// The composer is about to be drawn two rows below the cursor (the
+    /// spacer and top-rule rows): start or resume the animation.
+    pub(crate) fn before_prompt(&mut self, shared: &Arc<Shared>) {
+        if let Some(spot) = self.spot.take() {
+            self.rows_up = spot.rows_up + 2;
+            let place = crate::mascot::Placement { rows_up: self.rows_up, col: spot.col };
+            self.animator = crate::mascot::Animator::start(place, spot.painter, spot.shown, fox_gate(shared.clone()));
+        }
+        if let Some(animator) = &self.animator {
+            animator.resume();
+        }
+    }
+
+    /// The composer returned: hold still until the next prompt.
+    pub(crate) fn after_prompt(&self) {
+        if let Some(animator) = &self.animator {
+            animator.pause();
+        }
+    }
+
+    /// Stop for good, resting the fox first. `extra` is how many rows the
+    /// cursor sits below the prompt row.
+    pub(crate) fn settle(&mut self, extra: usize) {
+        self.rest(self.rows_up + extra);
+    }
+
+    /// Stop for good before printing between prompts (the cursor is back on
+    /// the spacer row, two rows above where the prompt was).
+    pub(crate) fn before_output(&mut self) {
+        self.rest(self.rows_up.saturating_sub(2));
+    }
+
+    fn rest(&mut self, rows_up: usize) {
+        self.spot = None;
+        if let Some(animator) = self.animator.take() {
+            animator.settle(rows_up);
+        }
+    }
+}
+
+/// What the animator needs to know about the composer.
+fn fox_gate(shared: Arc<Shared>) -> Box<dyn Fn() -> crate::mascot::Gate + Send + Sync> {
+    Box::new(move || {
+        let state = shared.state.lock().unwrap();
+        let line = &state.last_line;
+        let one_row = !line.contains('\n') && layout_end_row(&format!("{RAW_PROMPT}{line}"), real_cols()) == 0;
+        crate::mascot::Gate {
+            idle: line.is_empty() && !state.searching && state.paste.is_none(),
+            on_prompt_row: one_row && !state.searching && state.paste.is_none(),
+            extent: state.drawn_below,
+            key: format!(
+                "{line}\u{0}{}{}{}",
+                state.searching,
+                state.paste.is_some(),
+                state.show_shortcuts
+            ),
+        }
+    })
+}
+
+pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
+    // As wide as the composer rules at most, so the two line up.
+    let max_width = composer_width().max(20);
+    let motion = crate::mascot::current_motion(color);
+    let text_width = max_width.saturating_sub(4 + crate::mascot::WIDTH + FOX_GAP);
+    let with_fox = motion != crate::mascot::Motion::Hidden && text_width >= FOX_MIN_TEXT;
+    let inner = if with_fox { text_width } else { max_width.saturating_sub(4) };
+    // Two columns of indent: a long path fills the box to the rule width.
+    let cwd = cwd_line(agent, inner.saturating_sub(2));
     let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
     let problem_text = problem.as_ref().map(|p| (p.summary(), p.next_step()));
-    let lines = banner_lines(
-        &model_label(agent),
+    let mut lines = banner_lines(
+        &agent.model,
         &provider_host(agent),
         &cwd,
         problem_text.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
-        max_width.saturating_sub(4),
+        inner,
         color,
     );
+    let mut fox = WelcomeFox::default();
+    if with_fox {
+        let painter = crate::mascot::current_painter();
+        let rows = painter.rows(crate::mascot::Pose::default());
+        for (plain, styled) in lines.iter_mut() {
+            *styled = theme::truncate_visible(styled, text_width);
+            if theme::str_width(plain) > text_width {
+                *plain = theme::truncate_visible(plain, text_width);
+            }
+        }
+        let (merged, fox_top) = fox_beside(&rows, &lines);
+        let rows_up = fox_rows_up(merged.len(), fox_top);
+        lines = merged;
+        if motion == crate::mascot::Motion::Animated {
+            fox.spot = Some(FoxSpot { rows_up, col: 2, shown: rows, painter });
+        }
+    }
     write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
     if !agent.messages.is_empty() {
+        // The replayed transcript pushes the welcome out of reach.
+        fox.spot = None;
         print_resumed(agent, color);
-        return;
+        return fox;
     }
-    let tip = if needs_init(&agent.runtime.cwd) {
-        Some("/init to set up MECCHA.md · /help for commands")
-    } else if list_sessions(None).map(|s| s.is_empty()).unwrap_or(false) {
-        Some("/help for commands · ? for shortcuts")
-    } else {
-        None
+    let files = collect_project_files(&agent.runtime.cwd);
+    let segments: &[&str] = match workspace_kind(&agent.runtime.cwd, &files) {
+        Workspace::Home if out_width() >= 88 => {
+            &["You're in your home directory", "start Meccha in a project folder for best results"]
+        }
+        Workspace::Home => &["You're in your home directory", "start Meccha in a project folder"],
+        Workspace::NoCode => &["No code in this folder yet", "/help for commands"],
+        Workspace::Project if needs_init(&agent.runtime.cwd) => &["/init to set up MECCHA.md", "/help for commands"],
+        Workspace::Project if list_sessions(None).map(|s| s.is_empty()).unwrap_or(false) => {
+            &["/help for commands", "? for shortcuts"]
+        }
+        Workspace::Project => &[],
     };
-    if let Some(tip) = tip {
+    let tip = (!segments.is_empty()).then(|| fit_segments(segments, out_width().saturating_sub(3)));
+    if let Some(tip) = tip.as_deref() {
         out_note(tip, color);
+        if let Some(spot) = &mut fox.spot {
+            spot.rows_up += theme::wrap_plain(tip, out_width().saturating_sub(4)).len();
+        }
     }
+    fox
 }
 
 /// One-line header used after Ctrl+L and /clear.
 pub(crate) fn print_banner_compact(agent: &Agent, color: bool) {
-    let width = theme::content_width();
-    let model = model_label(agent);
-    let lead = format!("✻ Meccha v{VERSION} · {model} · ");
-    let cwd = cwd_line(agent, width.saturating_sub(theme::str_width(&lead) + 2));
+    let path = theme::short_path(&agent.runtime.cwd);
+    let branch = git_branch(&agent.runtime.cwd);
+    let text = compact_header_text(
+        crate::setup::shown_model(&agent.model),
+        &path,
+        branch.as_deref(),
+        composer_width(),
+    );
     write_out(&format!(
         "{} {}\n",
         theme::paint_hex(theme::BRAND, "✻", color),
-        theme::paint_hex(theme::MUTED, &format!("Meccha v{VERSION} · {model} · {cwd}"), color)
+        theme::paint_hex(theme::MUTED, &text, color)
     ));
 }
 
@@ -373,8 +632,6 @@ const ESSENTIALS: &[(&str, &[&str])] = &[
     ("Code", &["/diff", "/review", "/rewind"]),
 ];
 
-/// Commands that stay callable but are not listed in `/help all`.
-const HIDDEN_COMMANDS: &[&str] = &["/ux"];
 
 fn help_rows(entries: &[&SlashEntry], name_w: usize, color: bool) -> Vec<(String, String, String)> {
     entries
@@ -416,15 +673,18 @@ pub(crate) fn print_command_palette(agent: &Agent, color: bool) {
         out_list(&help_rows(&list, name_w, color), color);
     }
     write_out("\n");
-    out_note("/help all lists every command · ? for shortcuts · ! runs shell · # remembers", color);
+    out_note(
+        &fit_segments(
+            &["/help all lists every command", "? for shortcuts", "! runs shell", "# remembers"],
+            out_width().saturating_sub(3),
+        ),
+        color,
+    );
 }
 
 /// `/help all`: every command by group, then the shortcuts.
 pub(crate) fn print_all_commands(agent: &Agent, color: bool) {
-    let entries: Vec<SlashEntry> = all_slash_entries(agent)
-        .into_iter()
-        .filter(|e| !HIDDEN_COMMANDS.contains(&e.command()))
-        .collect();
+    let entries: Vec<SlashEntry> = all_slash_entries(agent);
     let mut groups: Vec<(&str, Vec<&SlashEntry>)> = Vec::new();
     for entry in &entries {
         match groups.iter_mut().find(|(g, _)| *g == entry.group) {
@@ -476,9 +736,28 @@ pub(crate) fn pick_with(
     current: Option<usize>,
     color: bool,
 ) -> Picked {
+    pick_full(title, question, rows, &[], current, color)
+}
+
+/// `pick` with a styled sample after each label (`samples[i]`, when set).
+pub(crate) fn pick_full(
+    title: &str,
+    question: Option<&str>,
+    rows: &[(String, String)],
+    samples: &[Option<String>],
+    current: Option<usize>,
+    color: bool,
+) -> Picked {
     let Some(mut dialog) = crate::select::Dialog::open(color) else {
         return Picked::Unavailable;
     };
+    let sample_col = rows
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| samples.get(*index).map(Option::is_some).unwrap_or(false))
+        .map(|(index, (label, _))| theme::str_width(label) + if Some(index) == current { 2 } else { 0 })
+        .max()
+        .unwrap_or(0);
     let choices: Vec<crate::select::Choice> = rows
         .iter()
         .enumerate()
@@ -488,14 +767,20 @@ pub(crate) fn pick_with(
             } else {
                 label.clone()
             };
-            crate::select::Choice::new(label).describe(description.clone())
+            // Samples line up in one column after the longest label.
+            let pad = sample_col.saturating_sub(theme::str_width(&label));
+            let choice = crate::select::Choice::new(label).describe(description.clone());
+            match samples.get(index).cloned().flatten() {
+                Some(sample) => choice.sample(format!("{}{sample}", " ".repeat(pad))),
+                None => choice,
+            }
         })
         .collect();
     let mut spec = crate::select::SelectSpec::new(choices, color);
     spec.title = Some(title.to_string());
     spec.question = question.map(str::to_string);
     spec.initial = current.unwrap_or(0);
-    spec.hints = vec![("↑↓", "to move"), ("enter", "to select"), ("esc", "to cancel")];
+    spec.hints = vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")];
     match dialog.select(&spec) {
         crate::select::SelectOutcome::Chosen { index, .. } => Picked::Chosen(index),
         _ => Picked::Cancelled,
@@ -525,7 +810,8 @@ pub(crate) fn print_workflow_overview(color: bool) {
     out_note("Every station is optional. Use them in any order, or not at all.", color);
 }
 
-pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
+/// The open-work strip printed above the composer, if there is open work.
+pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let todos = agent.state.todos.lock().unwrap().clone();
     let mission = agent.state.mission.lock().unwrap().clone();
     // Only surface work that is still open; finished todos and subagents are
@@ -535,7 +821,7 @@ pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
         .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
     let active_mission = mission.as_ref().map(|m| m.status != "done").unwrap_or(false);
     if !open_todos && !active_mission {
-        return;
+        return None;
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(mission) = mission.as_ref().filter(|_| active_mission) {
@@ -554,10 +840,7 @@ pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
             .count();
         parts.push(format!("todos {done}/{}", todos.len()));
     }
-    write_out(&format!(
-        "\n{}",
-        theme::status_note(&parts.join(" · "), color)
-    ));
+    Some(format!("\n{}", theme::status_note(&parts.join(" · "), color)))
 }
 
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
@@ -727,6 +1010,21 @@ pub(crate) fn print_theme_palette(color: bool) {
     out_list(&rows, color);
     write_out("\n");
     out_note("/theme <name> to switch · /theme bg #102a3a for a custom background", color);
+}
+
+/// A few cells of a theme's canvas with the prompt chevron and text on it,
+/// so the picker shows what each theme looks like. `None` without color or
+/// for the default theme (the terminal's own background).
+pub(crate) fn theme_sample(background: Option<&str>, color: bool) -> Option<String> {
+    let bg = background?;
+    if !color || theme::monochrome() {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        theme::style_hex(Some(theme::BRAND), Some(bg), "1", " ❯ ", true),
+        theme::style_hex(Some(theme::TEXT), Some(bg), "", "Aa  ", true)
+    ))
 }
 
 /// `Deep navy canvas · #0b1220`: dark swatches are invisible on dark
@@ -1261,8 +1559,9 @@ pub(crate) fn out_heading_with(title: &str, detail: &str, color: bool) {
     ));
 }
 
-/// Key/value rows. Plain values wrap with a hanging indent at the value
-/// column; styled values (containing ANSI) are truncated instead.
+/// Key/value rows. Values wrap with a hanging indent at the value column
+/// (styled ones keep their colors across the break); single tokens such as
+/// paths are shortened in the middle instead.
 pub(crate) fn out_kv(rows: &[(&str, String)], color: bool) {
     let key_w = rows.iter().map(|(k, _)| theme::str_width(k)).max().unwrap_or(0);
     let value_col = 4 + key_w + 2;
@@ -1271,7 +1570,7 @@ pub(crate) fn out_kv(rows: &[(&str, String)], color: bool) {
     for (key, value) in rows {
         let pad = " ".repeat(key_w.saturating_sub(theme::str_width(key)) + 2);
         let parts: Vec<String> = if value.contains('\x1b') {
-            vec![theme::truncate_visible(value, avail)]
+            wrap_styled(value, avail)
         } else if !value.contains(char::is_whitespace) {
             // Paths and identifiers: shorten in the middle rather than wrap.
             vec![theme::paint_hex(theme::TEXT, &middle_ellipsis(value, avail), color)]
@@ -1292,32 +1591,104 @@ pub(crate) fn out_kv(rows: &[(&str, String)], color: bool) {
     write_out(&out);
 }
 
+/// Wrap text that carries ANSI styling between words. A style open at a
+/// break is closed at the end of the row and reopened on the next, so every
+/// row stands alone. Words wider than `width` are cut.
+pub(crate) fn wrap_styled(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(4);
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+    // The SGR sequence in effect at the end of `current`, if any.
+    let mut active: Option<String> = None;
+    for word in text.split(' ') {
+        let word_w = theme::visible_width(word);
+        if current_w > 0 && current_w + 1 + word_w > width {
+            if active.is_some() {
+                current.push_str("\x1b[0m");
+            }
+            rows.push(std::mem::take(&mut current));
+            current_w = 0;
+            if let Some(seq) = &active {
+                current.push_str(seq);
+            }
+        } else if current_w > 0 || !current.is_empty() {
+            current.push(' ');
+            current_w += 1;
+        }
+        let shown = if word_w > width { theme::truncate_visible(word, width) } else { word.to_string() };
+        current_w += theme::visible_width(&shown);
+        current.push_str(&shown);
+        // Track the last SGR in the word to know what carries over.
+        let mut rest = word;
+        while let Some(start) = rest.find("\x1b[") {
+            let tail = &rest[start..];
+            let Some(end) = tail.find('m') else { break };
+            let seq = &tail[..=end];
+            active = if seq == "\x1b[0m" || seq == "\x1b[m" { None } else { Some(seq.to_string()) };
+            rest = &tail[end + 1..];
+        }
+    }
+    if !current.is_empty() || rows.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+/// Below this width, list descriptions go on their own line under the name
+/// instead of being cut into noise.
+const STACK_BELOW: usize = 60;
+
 /// Two-column `name  description` rows; `marker` is an optional styled
-/// one-column prefix (e.g. `●`). Descriptions are cut to one line.
+/// one-column prefix (e.g. `●`). Descriptions are cut to one line, or, on
+/// narrow terminals, wrapped on their own indented lines under the name.
 pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
+    let has_marker = rows.iter().any(|(m, _, _)| !m.is_empty());
+    let lead = if has_marker { 6 } else { 4 };
+    let prefix_for = |marker: &String| {
+        if has_marker {
+            format!("    {} ", if marker.is_empty() { " ".to_string() } else { marker.clone() })
+        } else {
+            "    ".to_string()
+        }
+    };
+    let mut out = String::new();
+    if out_width() < STACK_BELOW {
+        let room = out_width().saturating_sub(lead + 3).max(12);
+        for (marker, name, desc) in rows {
+            out.push_str(&format!(
+                "{}{}\n",
+                prefix_for(marker),
+                theme::truncate_visible(name.trim_end(), out_width().saturating_sub(lead + 1))
+            ));
+            if !desc.is_empty() {
+                for part in theme::wrap_plain(desc, room) {
+                    out.push_str(&format!(
+                        "{}  {}\n",
+                        " ".repeat(lead),
+                        theme::paint_hex(theme::MUTED, &part, color)
+                    ));
+                }
+            }
+        }
+        write_out(&out);
+        return;
+    }
     let name_w = rows
         .iter()
         .map(|(_, n, _)| theme::visible_width(n))
         .max()
         .unwrap_or(0)
         .min(out_width() / 2);
-    let has_marker = rows.iter().any(|(m, _, _)| !m.is_empty());
-    let lead = if has_marker { 6 } else { 4 };
     let avail = out_width().saturating_sub(lead + name_w + 2);
-    let mut out = String::new();
     for (marker, name, desc) in rows {
-        let prefix = if has_marker {
-            format!("    {} ", if marker.is_empty() { " ".to_string() } else { marker.clone() })
-        } else {
-            "    ".to_string()
-        };
         let name_cell = theme::pad_visible(&theme::truncate_visible(name, name_w), name_w);
         let desc = if avail >= 12 && !desc.is_empty() {
             format!("  {}", theme::paint_hex(theme::MUTED, &theme::truncate_visible(desc, avail), color))
         } else {
             String::new()
         };
-        out.push_str(&format!("{prefix}{name_cell}{desc}\n"));
+        out.push_str(&format!("{}{name_cell}{desc}\n", prefix_for(marker)));
     }
     write_out(&out);
 }
@@ -1380,6 +1751,38 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     #[test]
+    fn welcome_fox_sits_left_of_centered_text_and_is_measured() {
+        let fox: Vec<String> = (0..crate::mascot::ROWS).map(|i| format!("{i}").repeat(crate::mascot::WIDTH)).collect();
+        let text = vec![
+            ("title".to_string(), "title".to_string()),
+            (String::new(), String::new()),
+            ("  model".to_string(), "  model".to_string()),
+            ("  cwd".to_string(), "  cwd".to_string()),
+        ];
+        let (lines, fox_top) = fox_beside(&fox, &text);
+        assert_eq!(lines.len(), crate::mascot::ROWS);
+        assert_eq!(fox_top, 0);
+        // Text centered on the fox, after the art and a gap.
+        let pad = " ".repeat(crate::mascot::WIDTH + FOX_GAP);
+        assert_eq!(lines[2].1, format!("{}{}title", fox[2], " ".repeat(FOX_GAP)));
+        assert_eq!(lines[2].0, format!("{pad}title"));
+        assert_eq!(lines[0].0.trim(), "");
+        // Count rows from the fox's top row to the cursor in the real box.
+        let boxed = content_box(&lines, theme::BRAND, 100, false);
+        let start = boxed.find(&fox[0]).unwrap();
+        let below = boxed[start..].matches('\n').count();
+        assert_eq!(below, fox_rows_up(lines.len(), fox_top));
+        // Taller text (a provider problem): the fox is centered instead.
+        let tall: Vec<(String, String)> = (0..12).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
+        let (lines, fox_top) = fox_beside(&fox, &tall);
+        assert_eq!(lines.len(), 12);
+        assert_eq!(fox_top, (12 - crate::mascot::ROWS) / 2);
+        let boxed = content_box(&lines, theme::BRAND, 100, false);
+        let start = boxed.find(&fox[0]).unwrap();
+        assert_eq!(boxed[start..].matches('\n').count(), fox_rows_up(lines.len(), fox_top));
+    }
+
+    #[test]
     fn checkpoints_group_by_prompt() {
         let t = |s: i64| Utc.timestamp_opt(1_700_000_000 + s, 0).unwrap();
         let prompts = vec![(t(10), "first".to_string()), (t(100), "second".to_string())];
@@ -1430,5 +1833,69 @@ mod tests {
         assert_eq!(skipped, 3);
         let text = lines.join("\n");
         assert!(!text.contains("prompt 2") && text.contains("prompt 3") && text.contains("answer 8"));
+    }
+
+    #[test]
+    fn compact_header_drops_version_then_branch_then_model() {
+        let full = compact_header_text(Some("crucible"), "~/code/meccha", Some("master"), 120);
+        assert_eq!(full, format!("Meccha v{VERSION} · crucible · ~/code/meccha · master"));
+        // 44-hdr40: the version goes first, then the branch, then the model.
+        let at = |w| compact_header_text(Some("crucible"), "~/code/meccha", Some("master"), w);
+        assert_eq!(at(48), "Meccha · crucible · ~/code/meccha · master");
+        assert_eq!(at(40), "Meccha · crucible · ~/code/meccha");
+        assert_eq!(at(30), "Meccha · ~/code/meccha");
+        // A long path is shortened in the middle, never below a readable
+        // length while other segments could go instead.
+        let path = "/tmp/claude-1000/project/scratchpad/pt-ptf";
+        for width in [40, 50, 60, 70, 80] {
+            let text = compact_header_text(Some("crucible"), path, Some("master"), width);
+            assert!(theme::str_width(&text) + 2 < width, "{width}: {text}");
+            assert!(!text.contains('…') || text.split(" · ").any(|p| theme::str_width(p) >= 28), "{width}: {text}");
+        }
+        assert_eq!(
+            compact_header_text(Some("crucible"), path, Some("master"), 40),
+            format!("Meccha · {}", middle_ellipsis(path, 28))
+        );
+    }
+
+    #[test]
+    fn welcome_names_the_model_and_host_never_the_protocol() {
+        assert_eq!(model_host_line("crucible", "192.168.1.2:8731"), "crucible · 192.168.1.2:8731");
+        assert_eq!(model_host_line("default", "api.anthropic.com"), "api.anthropic.com");
+        assert_eq!(model_host_line("gpt-x", ""), "gpt-x");
+    }
+
+    #[test]
+    fn tips_drop_segments_that_do_not_fit() {
+        let segs = ["/init to set up MECCHA.md", "/help for commands"];
+        assert_eq!(fit_segments(&segs, 80), "/init to set up MECCHA.md · /help for commands");
+        assert_eq!(fit_segments(&segs, 37), "/init to set up MECCHA.md");
+    }
+
+    #[test]
+    fn workspace_kind_spots_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(workspace_kind(dir.path(), &["notes.txt".to_string()]), Workspace::NoCode);
+        assert_eq!(workspace_kind(dir.path(), &["src/app.py".to_string()]), Workspace::Project);
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        assert_eq!(workspace_kind(dir.path(), &[]), Workspace::Project);
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(workspace_kind(&home, &["src/app.py".to_string()]), Workspace::Home);
+        }
+    }
+
+    #[test]
+    fn styled_values_wrap_and_keep_their_color() {
+        let value = format!("\x1b[32m✓\x1b[0m {}", theme::paint_hex(theme::ERROR, "provider reachable on the local network", true));
+        let rows = wrap_styled(&value, 20);
+        assert!(rows.len() > 1, "{rows:?}");
+        for row in &rows {
+            assert!(theme::visible_width(row) <= 20, "{row:?}");
+        }
+        // The error color is reopened on the continuation row and closed.
+        assert!(rows[1].starts_with("\x1b["), "{:?}", rows[1]);
+        assert!(rows[0].ends_with("\x1b[0m"));
+        let plain: Vec<String> = rows.iter().map(|r| crate::interactive::complete::strip_ansi(r)).collect();
+        assert_eq!(plain.join(" "), "✓ provider reachable on the local network");
     }
 }

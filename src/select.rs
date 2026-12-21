@@ -23,6 +23,9 @@ pub struct Choice {
     pub description: Option<String>,
     /// Makes the row accept typed text while focused.
     pub input: Option<ChoiceInput>,
+    /// Pre-styled sample shown after the label's first line when it fits
+    /// (e.g. a theme's colors).
+    pub sample: Option<String>,
 }
 
 /// Typed text shown on its own line under the row's label while focused.
@@ -45,6 +48,11 @@ impl Choice {
         if !description.trim().is_empty() {
             self.description = Some(description);
         }
+        self
+    }
+
+    pub fn sample(mut self, styled: impl Into<String>) -> Self {
+        self.sample = Some(styled.into());
         self
     }
 
@@ -92,6 +100,19 @@ pub struct SelectSpec<'a> {
 
 /// How long after opening a dialog ignores answer keys (see `is_type_ahead`).
 const TYPE_AHEAD_GUARD: Duration = Duration::from_millis(350);
+
+/// After typing, how long the keyboard must be quiet before a digit or Enter
+/// answers an approval dialog.
+const TYPING_PAUSE: Duration = Duration::from_millis(700);
+
+/// The text a key would type, for handing stray typing to the composer draft.
+fn typed_text(key: &Key) -> Option<String> {
+    match key {
+        Key::Char(ch) => Some(ch.to_string()),
+        Key::Paste(text) => Some(text.clone()),
+        _ => None,
+    }
+}
 
 /// Keys that could answer a dialog by accident when typed ahead. Navigation,
 /// Esc, and Ctrl+C always work.
@@ -149,6 +170,8 @@ impl Dialog {
             return None;
         }
         let lock = DIALOG_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        // A dialog needs the user: leave the agent panel's viewer first.
+        crate::panel::close_viewer_and_wait();
         // Let the renderer print the pending tool header and clear its live
         // region first: once the dialog flag is up, renderer output is
         // deferred, which would push the header below the dialog.
@@ -174,6 +197,9 @@ impl Dialog {
     /// current frame. Lines must end with `\n`.
     pub fn print(&mut self, text: &str) {
         self.painter.erase();
+        if !text.is_empty() {
+            crate::input::note_scrollback_write();
+        }
         let rendered = theme::paint_canvas(text, self.color).replace('\n', "\r\n");
         self.painter.write(&rendered);
     }
@@ -192,6 +218,7 @@ impl Dialog {
         // Keys that arrive right as the dialog appears were typed for
         // something else (steering, the composer): never let them answer.
         let opened = std::time::Instant::now();
+        let mut last_typed: Option<std::time::Instant> = None;
         loop {
             let (width, height) = screen_size();
             let frame = render(spec, &state, width, height);
@@ -207,7 +234,33 @@ impl Dialog {
                 }
             };
             if opened.elapsed() < TYPE_AHEAD_GUARD && is_type_ahead(&key) {
+                if !spec.type_to_edit {
+                    if let Some(text) = typed_text(&key) {
+                        crate::input::append_to_draft(&text);
+                        last_typed = Some(std::time::Instant::now());
+                    }
+                }
                 continue;
+            }
+            // Approval dialogs open on their own while the user may be typing
+            // a message: letters, j/k, and digits or Enter that arrive in the
+            // middle of typing go to the composer draft, never to the dialog.
+            if !spec.type_to_edit && !state.editing(spec) {
+                let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
+                let to_draft = match &key {
+                    Key::Char(ch) if ch.is_ascii_digit() => typing,
+                    Key::Enter => typing,
+                    Key::Char(ch) => !spec.hotkeys.iter().any(|(k, _)| *k == ch.to_ascii_lowercase()),
+                    Key::Paste(_) => true,
+                    _ => false,
+                };
+                if to_draft {
+                    if let Some(text) = typed_text(&key) {
+                        crate::input::append_to_draft(&text);
+                    }
+                    last_typed = Some(std::time::Instant::now());
+                    continue;
+                }
             }
             if let Some(outcome) = state.handle(spec, key) {
                 self.painter.erase();
@@ -557,12 +610,20 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
             theme::paint_hex(if focused { theme::BRAND_BRIGHT } else { theme::MUTED }, &format!("{number} "), color)
         )
     };
-    for (i, part) in theme::wrap_plain(&choice.label, text_w).iter().enumerate() {
-        let styled = if focused {
+    let label_rows = theme::wrap_plain(&choice.label, text_w);
+    let single = label_rows.len() == 1;
+    for (i, part) in label_rows.iter().enumerate() {
+        let mut styled = if focused {
             theme::paint_bold(label_color, part, color)
         } else {
             theme::paint_hex(label_color, part, color)
         };
+        if let Some(sample) = choice.sample.as_ref().filter(|_| i == 0 && single) {
+            if theme::str_width(part) + 2 + theme::visible_width(sample) <= text_w {
+                styled.push_str("  ");
+                styled.push_str(sample);
+            }
+        }
         if i == 0 {
             lines.push(head(&styled));
         } else {
@@ -708,9 +769,9 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         let end = (start + page).min(total);
         body = body[start..end].to_vec();
         let status = if total > page {
-            format!("{}–{} of {total} · ↑↓ scroll · ctrl+o collapse", start + 1, end)
+            format!("{}–{} of {total} · ↑↓ to scroll · ctrl+o to collapse", start + 1, end)
         } else {
-            "ctrl+o collapse".to_string()
+            "ctrl+o to collapse".to_string()
         };
         body.push(muted(&status));
     } else {
@@ -939,7 +1000,7 @@ mod tests {
         s.title_right = Some("1/3".into());
         s.question = Some("Do you want to proceed?".into());
         s.body = Some(Box::new(|w| (0..40).map(|i| "x".repeat(w.min(5 + i))).collect()));
-        s.hints = vec![("enter", "select"), ("esc", "cancel")];
+        s.hints = vec![("enter", "to select"), ("esc", "to cancel")];
         let st = State::new(&s);
         for (width, height) in [(40, 12), (60, 20), (110, 40), (200, 50)] {
             let lines = render(&s, &st, width, height).lines;
@@ -1050,10 +1111,10 @@ mod tests {
 
     #[test]
     fn narrow_hints_keep_the_way_out() {
-        let hints = [("↑↓", "navigate"), ("enter", "select"), ("esc", "dismiss")];
+        let hints = [("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")];
         let fitted = fit_hints(&hints, 36, false);
-        assert!(fitted.contains("esc dismiss"), "{fitted}");
+        assert!(fitted.contains("esc to cancel"), "{fitted}");
         assert!(theme::visible_width(&fitted) <= 36);
-        assert!(fit_hints(&hints, 80, false).contains("navigate"));
+        assert!(fit_hints(&hints, 80, false).contains("to navigate"));
     }
 }

@@ -99,7 +99,7 @@ fn switch_model(agent: &mut Agent, id: &str, color: bool) {
 
 /// Apply `/theme <arg>` and save it. Returns false (after printing why) when
 /// the argument is not a theme.
-fn apply_theme(agent: &Agent, trimmed: &str, color: bool) -> Result<bool> {
+fn apply_theme(agent: &Agent, trimmed: &str, echo: &str, color: bool) -> Result<bool> {
     let lower = trimmed.to_ascii_lowercase();
     let hex_arg = trimmed.strip_prefix("bg ").map(str::trim).or_else(|| {
         (trimmed.starts_with('#') || (trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit())))
@@ -134,9 +134,63 @@ fn apply_theme(agent: &Agent, trimmed: &str, color: bool) -> Result<bool> {
     if color && (had_background || background.is_some()) {
         theme::clear_screen(color);
         print_banner_compact(agent, color);
+        // Repaint the command that the clear just wiped, so the transcript
+        // still reads `> /theme` then its result.
+        write_out("\n");
+        write_out(&user_echo(echo, theme::glyph::USER, theme::MUTED, color));
+        write_out("\n");
     }
     out_ok(&format!("Theme set to {}", theme::theme_display()), color);
     Ok(true)
+}
+
+/// Picker rows for `/resume`. Sessions are titled by their first prompt, so
+/// titles often repeat; those rows add their latest prompt and the exact
+/// time.
+fn resume_rows(cwd: &Path, sessions: &[crate::sessions::SessionInfo]) -> Vec<(String, String)> {
+    let width = out_width().saturating_sub(16);
+    sessions
+        .iter()
+        .map(|info| {
+            let repeated = sessions.iter().filter(|other| other.title == info.title).count() > 1;
+            let mut when = relative_time(&info.updated_at);
+            let mut lead = String::new();
+            if repeated {
+                let latest = SessionStore::open(cwd, &info.id)
+                    .ok()
+                    .and_then(|(_, messages)| last_prompt(&messages))
+                    .filter(|prompt| !info.title.starts_with(prompt.trim_end_matches('…')));
+                if let Some(prompt) = latest {
+                    lead = format!("last: {} · ", shorten(&prompt, 48));
+                }
+                // Exact times tell same-titled sessions apart where "2m
+                // ago" would not.
+                if let Ok(time) = chrono::DateTime::parse_from_rfc3339(&info.updated_at) {
+                    when = clock_time(&time.with_timezone(&chrono::Utc));
+                }
+            }
+            (
+                shorten(&info.title, width),
+                format!(
+                    "{lead}{when} · {} · {}",
+                    pluralize(info.message_count, "message"),
+                    info.id.chars().take(8).collect::<String>()
+                ),
+            )
+        })
+        .collect()
+}
+
+/// First line of the newest typed prompt in a conversation.
+fn last_prompt(messages: &[crate::provider::Message]) -> Option<String> {
+    messages.iter().rev().filter(|m| m.role == "user").find_map(|m| {
+        let text = m.text();
+        // Messages sent mid-turn are stored wrapped in `<steer>` tags.
+        let text = text.trim();
+        let text = text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")).unwrap_or(text);
+        let line = text.trim().lines().next()?.trim().to_string();
+        (!line.is_empty() && !line.starts_with('<')).then_some(line)
+    })
 }
 
 /// `11.2k tokens this session (8.1k in · 3.1k out) · pricing not configured`.
@@ -223,6 +277,140 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
         }
         Some(Err(err)) => out_err(&format!("{err:#}"), color),
     }
+}
+
+/// `/swarm`: slots in use, the limit, and the measured throughput table.
+/// `/swarm bench` re-measures; `/swarm N` or `/swarm auto` sets the limit.
+async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()> {
+    use crate::swarm::{self, Limit};
+    let config = agent.runtime.provider.config.clone();
+    swarm::prepare(&config, &agent.model);
+    let arg = args.trim().to_ascii_lowercase();
+    match arg.as_str() {
+        "" | "status" | "show" => {
+            let snap = swarm::snapshot();
+            let stats = snap.stats;
+            let mut slots = format!("{} of {} in use", stats.in_use, stats.capacity);
+            if stats.queued > 0 {
+                slots.push_str(&format!(" · {} queued", stats.queued));
+            }
+            let limit = match (snap.limit, &snap.measured) {
+                (Limit::Fixed(n), _) => format!("{n} (fixed)"),
+                (Limit::Auto, _) if snap.remote => format!("auto · {} for hosted APIs", swarm::REMOTE_DEFAULT),
+                (Limit::Auto, Some(m)) => {
+                    let when = chrono::DateTime::parse_from_rfc3339(&m.measured_at)
+                        .map(|t| t.with_timezone(&chrono::Local).format("%b %-d %H:%M").to_string())
+                        .unwrap_or_default();
+                    format!("auto · measured {} on {when}", m.k)
+                }
+                (Limit::Auto, None) => "auto · not measured yet".to_string(),
+            };
+            let mut rows: Vec<(&str, String)> = vec![("Slots", slots), ("Limit", limit)];
+            if let Some(m) = &snap.measured {
+                let table = m
+                    .samples
+                    .iter()
+                    .map(|(k, t)| format!("{k}→{}", t.round() as u64))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                rows.push(("Throughput", format!("{table} tok/s")));
+            }
+            rows.push(("Model", format!("{} · {}", agent.model, config.base_url)));
+            out_heading("Swarm", color);
+            out_kv(&rows, color);
+            write_out("\n");
+            out_note("/swarm bench re-measures · /swarm <N|auto> sets how many agents work at once", color);
+        }
+        "bench" | "measure" | "probe" => {
+            let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let step_for_probe = step.clone();
+            let model = agent.model.clone();
+            let input = crate::input::TurnInput::start(false);
+            let session = input.as_ref().map(|input| input.session());
+            let started = std::time::Instant::now();
+            let outcome = {
+                let mut run = Box::pin(swarm::bench(&config, &model, move |k| {
+                    step_for_probe.store(k, std::sync::atomic::Ordering::SeqCst);
+                }));
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
+                let mut frame = 0usize;
+                let interrupted = async {
+                    match &session {
+                        Some(session) => session.wait_interrupt().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(interrupted);
+                loop {
+                    tokio::select! {
+                        line = &mut run => break Some(line),
+                        _ = &mut interrupted => break None,
+                        _ = tick.tick() => {
+                            frame += 1;
+                            let glyph = theme::glyph::SPINNER[(frame / 2) % theme::glyph::SPINNER.len()];
+                            let k = step.load(std::sync::atomic::Ordering::SeqCst);
+                            let detail = if k == 0 {
+                                format!("(warming up · {}s · esc to cancel)", started.elapsed().as_secs())
+                            } else {
+                                format!("(k={k} · {}s · esc to cancel)", started.elapsed().as_secs())
+                            };
+                            let line = format!(
+                                "{} {} {}",
+                                theme::paint_hex(theme::BRAND, glyph, color),
+                                theme::paint_hex(theme::BRAND, "Measuring model throughput…", color),
+                                theme::paint_hex(theme::MUTED, &detail, color)
+                            );
+                            if crate::input::set_bottom_line(Some(line)) {
+                                crate::input::draw_bottom_line();
+                            }
+                        }
+                    }
+                }
+            };
+            crate::input::clear_bottom_line();
+            drop(input);
+            match outcome {
+                None => out_note("Measurement cancelled · limit unchanged", color),
+                Some(line) if line.contains("no answer") => out_err(&line, color),
+                Some(line) => {
+                    out_ok(&line, color);
+                    if let Limit::Fixed(n) = swarm::limit() {
+                        out_note(&format!("The limit is fixed at {n} · /swarm auto uses the measurement"), color);
+                    }
+                }
+            }
+        }
+        other => {
+            let Some(limit) = Limit::parse(other) else {
+                out_err(&format!("Unknown /swarm argument {other} · use a number, auto, or bench"), color);
+                return Ok(());
+            };
+            swarm::set_limit(limit);
+            swarm::prepare(&config, &agent.model);
+            let mut app = load_app_config().unwrap_or_default();
+            app.max_parallel_agents = match limit {
+                Limit::Auto => None,
+                Limit::Fixed(_) => Some(limit.to_value()),
+            };
+            save_app_config(&app)?;
+            let snap = swarm::snapshot();
+            match limit {
+                Limit::Fixed(n) => out_ok(
+                    &format!("Up to {n} agent{} work at once · saved", if n == 1 { "" } else { "s" }),
+                    color,
+                ),
+                Limit::Auto if snap.measured.is_some() || snap.remote => out_ok(
+                    &format!("Parallel agents: auto ({} now) · saved", snap.stats.capacity),
+                    color,
+                ),
+                Limit::Auto => out_ok(
+                    "Parallel agents: auto · measured on the first fan-out (/swarm bench measures now) · saved",
+                    color,
+                ),
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn handle_slash(
@@ -359,6 +547,18 @@ pub(crate) async fn handle_slash(
         "model" => {
             if args.is_empty() {
                 match agent.runtime.provider.list_models().await {
+                    // One model: nothing to pick, say how to use another.
+                    Ok(list) if list.models.len() == 1 => {
+                        let only = &list.models[0];
+                        let details = model_details(only);
+                        let current = if details.is_empty() {
+                            format!("Using {}", only.id)
+                        } else {
+                            format!("Using {} · {details}", only.id)
+                        };
+                        out_note(&current, color);
+                        out_note("The provider lists no other models · /model <id> to use another", color);
+                    }
                     Ok(list) if !list.models.is_empty() && picker_available() => {
                         let rows: Vec<(String, String)> = list
                             .models
@@ -588,6 +788,7 @@ pub(crate) async fn handle_slash(
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
+        "swarm" | "parallel" => swarm_command(agent, args, color).await?,
         "theme" | "appearance" | "background" | "bg" => {
             let trimmed = args.trim();
             if trimmed.eq_ignore_ascii_case("list") || (trimmed.is_empty() && !picker_available()) {
@@ -598,15 +799,17 @@ pub(crate) async fn handle_slash(
                     .iter()
                     .map(|(name, description, bg)| (name.to_string(), theme_description(description, *bg)))
                     .collect();
+                let samples: Vec<Option<String>> =
+                    theme::THEME_PRESETS.iter().map(|(_, _, bg)| theme_sample(*bg, color)).collect();
                 let index = theme::THEME_PRESETS.iter().position(|(name, _, _)| *name == current);
-                match pick("Theme", &rows, index, color) {
+                match pick_full("Theme", None, &rows, &samples, index, color) {
                     Picked::Chosen(index) => {
-                        apply_theme(agent, theme::THEME_PRESETS[index].0, color)?;
+                        apply_theme(agent, theme::THEME_PRESETS[index].0, line.trim(), color)?;
                     }
                     _ => out_note(&format!("Kept {}", theme::theme_display()), color),
                 }
             } else {
-                apply_theme(agent, trimmed, color)?;
+                apply_theme(agent, trimmed, line.trim(), color)?;
             }
         }
         "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
@@ -772,7 +975,9 @@ pub(crate) async fn handle_slash(
                     }
                 };
                 let cwd = agent.runtime.cwd.clone();
-                if !crate::viewer::open_subagents(records.clone(), focus, &cwd, color) {
+                let state = agent.state.clone();
+                let source: crate::viewer::RecordSource = Box::new(move || state.subagents.lock().unwrap().clone());
+                if !crate::viewer::open_subagents_live(records.clone(), Some(source), focus, &cwd, color) {
                     match focus {
                         Some(index) => print_subagent_detail(&records[index], &records, &cwd, color),
                         None => print_subagent_list(&records, color),
@@ -1094,20 +1299,7 @@ pub(crate) async fn handle_slash(
                     out_note("No other saved sessions in this directory", color);
                     return Ok(false);
                 }
-                let rows: Vec<(String, String)> = sessions
-                    .iter()
-                    .map(|info| {
-                        (
-                            shorten(&info.title, out_width().saturating_sub(16)),
-                            format!(
-                                "{} · {} · {}",
-                                relative_time(&info.updated_at),
-                                pluralize(info.message_count, "message"),
-                                info.id.chars().take(8).collect::<String>()
-                            ),
-                        )
-                    })
-                    .collect();
+                let rows = resume_rows(&agent.runtime.cwd, &sessions);
                 match pick("Resume session", &rows, None, color) {
                     Picked::Chosen(index) => Some(SessionStore::open(&agent.runtime.cwd, &sessions[index].id)?),
                     _ => {

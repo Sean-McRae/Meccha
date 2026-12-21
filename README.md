@@ -210,10 +210,13 @@ Auth styles:
   "auto_verify": true,
   "permission_mode": null,
   "max_turns": null,
+  "max_parallel_agents": "auto",
   "theme": null,
   "background": null
 }
 ```
+
+`max_parallel_agents` is how many agents (the main agent included) may talk to the model at once: `"auto"` (the default) or a number. See [Swarm scheduling](#swarm-scheduling).
 
 `theme` stores a preset name (`midnight`, `graphite`, `forest`, `plum`, `ocean`) or `custom`; `background` stores a custom `rrggbb` canvas color. Change both interactively with `/theme`.
 
@@ -272,6 +275,7 @@ Exit codes: `0` success; `1` runtime error, provider failure, failed `doctor`, o
 | `--plugin-dir <DIR>` | Load `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from a plugin directory; repeatable |
 | `--agents <JSON\|PATH>` | Additional agent definitions |
 | `--mcp-config <PATH\|JSON>` | Additional MCP server config; repeatable |
+| `--max-parallel-agents <N\|auto>` | How many agents work at once (default `auto`: measured per model); see [Swarm scheduling](#swarm-scheduling) |
 | `--max-turns <N>` | Maximum model turns per prompt (default 120, clamped 1-500) |
 | `--agent <NAME>` | Use a named agent definition for the main session |
 | `--auto-verify` / `--no-auto-verify` | Enable/disable automatic multi-file review (default on) |
@@ -331,8 +335,9 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 - **Welcome** — a compact card with the version, model and provider host, working directory and git branch. With no usable provider it says so and tells you how to fix it; in a project without `MECCHA.md` it suggests `/init`.
 - **Composer** — a `❯` prompt between two rules with a footer: `? for shortcuts` on the left, the permission mode on the right (`⏵⏵ accept edits on`, `⏸ plan mode on`). The rules turn pink for `!` shell mode and lavender for `#` memory mode. Placeholders suggest real files from your project. Large pastes collapse into `[Pasted text #1 +150 lines]` chips.
 - **Transcript** — every tool call uses one grammar: `● Verb(target)` with paths relative to your project, then `⎿` and a one-line summary (`Read 214 lines`, `Updated src/x.rs with 3 additions and 1 removal`) and at most a short preview. Edits show numbered diffs with colored bands and word-level emphasis. The bullet turns green on success and red on failure. Long output collapses to `… +N lines (ctrl+o to expand)`.
-- **Live region** — the spinner (`✻ Verb… (12s · ↓ 1.4k tokens · esc to interrupt)`), a rolling thinking preview, running tools, and one live row per running subagent are redrawn in place and never clutter scrollback. Thinking collapses to `✻ Thought for 4s` when it ends.
-- **Subagents** — each subagent shows a live tree while it works and prints one finished block (`⎿  Done (8 tool uses · 41s)`) when it completes; parallel subagents never interleave. `/subagents` opens a full-screen browser: arrow to any subagent and press Enter to read its entire session.
+- **Live region** — the spinner (`✻ Verb… (12s · ↓ 1.4k tokens · esc to interrupt)`), a rolling thinking preview, running tools, the composer, and the agent panel are redrawn in place and never clutter scrollback. Thinking collapses to `✻ Thought for 4s` when it ends.
+- **Agent panel** — while subagents work, a compact panel under the composer lists them one row each: status, a short name, what it is doing right now (`Reading parser.py`), and `elapsed · ↓ tokens`. Queued agents read `queued #3`, agents waiting on their own children `waiting on 2 agents`; finished ones flash `✓` and collapse. With dozens of agents the panel shows the most relevant and sums up the rest (`+42 queued · 17 done`). Press `↓` on an empty composer to move into the panel, `↑`/`↓` to select, `Enter` (or a click) to open that agent's full session live, `Esc` to go back; selecting `main` opens the transcript.
+- **Subagents** — each subagent prints one finished block (`⎿  Done (8 tool uses · 41s)`) when it completes; parallel subagents never interleave. `/subagents` opens a full-screen browser: arrow to any subagent and press Enter to read its entire session.
 - **Transcript viewer** — `Ctrl+O` opens the whole conversation full screen with every tool input and untruncated output. Arrow between tool calls, Enter to expand one or open a subagent's session, `/` to search, `Esc` to return. History survives `/compact`.
 - **Dialogs** — permission and question dialogs are arrow-key menus that show exactly what will happen (the command, or a diff of the edit) and erase themselves after you answer. `Esc` (or "No" with no note) stops the turn so you can say what to do instead; typing a note denies with feedback and lets Meccha continue. Subagents ask through the same dialog.
 - **Steering** — type while Meccha works and press Enter to steer the running turn. `/commands` typed mid-turn run when it ends.
@@ -348,6 +353,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `Ctrl+D` | Exit on an empty line |
 | `Shift+Tab` | Cycle permission mode (default → accept edits → plan) |
 | `Ctrl+O` | Open the transcript viewer |
+| `↓` (empty input, agents running) | Move into the agent panel · `↑↓` select · `Enter` or click to view · `Esc` back |
 | `Ctrl+R` | Search history |
 | `Ctrl+L` | Clear the screen |
 | `?` | Shortcuts |
@@ -385,6 +391,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/skills` | List skills |
 | `/agents` | List agents |
 | `/subagents [ID]` | Full-screen subagent browser: arrow to one and read its entire session |
+| `/swarm [N\|auto\|bench]` | Slots in use, queue length, and the measured throughput table; `/swarm bench` re-measures, `/swarm N` or `/swarm auto` sets (and saves) the limit |
 | `/mcp` | MCP server status |
 | `/hooks` | Configured hook events |
 | `/todos` | Current todo list |
@@ -427,9 +434,9 @@ Long or open-ended work often fails for two reasons: task state gets buried in a
 - **Persistent mission ledger.** `/goal <goal>` or the native `GoalUpdate` tool creates a mission record in the session `.files/state.json` with the goal, acceptance criteria and their evidence, verified facts, artifacts, blockers, and next steps. It is injected into the system prompt every turn and survives context compaction, `--resume`, `/resume`, `/fork-session`, and restarts.
 - **Task persistence.** `TodoWrite`, `TaskCreate`, `TaskUpdate`, and `TaskStop` are saved to the same ledger, so session todos and managed tasks come back after resume instead of disappearing.
 - **Evidence-only completion.** A criterion cannot be marked done without evidence. A mission cannot be marked done while criteria remain open, or blocked without a recorded blocker.
-- **Bounded autonomy.** While an active mission has open criteria, next steps, todos, or tasks, Meccha nudges itself to continue (up to 3 times per turn) instead of stopping at a plan or partial result. A genuinely blocked mission stops and asks for the missing user input or authorization.
+- **Bounded autonomy.** While an active mission has open criteria, next steps, todos, or tasks, Meccha nudges itself to continue instead of stopping at a plan or partial result: up to 3 times in a row without progress, with a fresh budget whenever the open work changed. A genuinely blocked mission stops and asks for the missing user input or authorization.
 - **Independent audit.** When the work looks complete, an isolated read-only `test-runner` audit inspects the real workspace against the mission and criteria. If it reports gaps, those findings go back to the agent for another pass (up to 2 audit rounds); if it confirms completion, the mission is marked done. Audit failure warns instead of pretending the work is verified.
-- **More room to work.** The default turn budget is 120 model turns per prompt (up to 500 with `--max-turns`), while automatic compaction preserves the ledger and its open work.
+- **No step limits.** Agents and subagents work until the task is done; `--max-turns` is opt-in. See [Long-running autonomous work](#long-running-autonomous-work) for what keeps a run alive for days.
 
 Memory stays local and inspectable: project and user memory files, durable lessons (`.meccha/lessons.jsonl`), reusable skills, and the append-only facts/evidence inside the mission ledger. No embedding service, vector database, account, or external memory daemon is required. The design borrows proven long-horizon patterns: explicit task state outside execution, fresh-context verification, evidence-gated status updates, and recording facts/decisions next to their source instead of trusting a summary.
 
@@ -437,9 +444,20 @@ Memory stays local and inspectable: project and user memory files, durable lesso
 
 <p align="center"><sub><code>/goal</code> shows the persisted mission, criteria with evidence, facts, artifacts, and open work; resumed sessions restore it from the session ledger.</sub></p>
 
+### Long-running autonomous work
+
+Meccha matches effort to the task: simple questions get a direct answer, and complex work (a large codebase audit, a migration, deep research) is planned, persisted, fanned out to subagents, and carried on until it is done, for hours or days if needed. What keeps such a run alive:
+
+- **Outages are waited out.** Connection refused/reset, timeouts, DNS failures, HTTP 408/409/425/429/5xx/529 and streams cut off mid-reply are retried with exponential backoff (jittered, capped at 60 s, `Retry-After` honoured) until the server is back. A half-streamed reply is discarded and regenerated, marked as such in the transcript. The status line counts down (`Connection lost · retrying in 30s (attempt 7)`) and Esc still interrupts. Auth and request errors (401/403/404/400/422) fail at once with a hint. Cap the retries with `"max_retries": N` in the provider config or `MECCHA_MAX_RETRIES=N`. A local model may stream for as long as it needs; only 30 minutes without a single byte (`MECCHA_STALL_TIMEOUT` seconds) counts as a dropped connection.
+- **Context never runs out.** Compaction keeps the most recent fifth of the window verbatim and carries the user's requests and the files edited forward exactly, so dozens of compactions do not decay into a summary of a summary; the mission ledger, todos, and tasks are re-injected every turn. If the summary call fails, older messages are dropped without a summary instead of stopping the run. Any tool output larger than about a tenth of the window is saved under the session's `tool-output/` with a head/tail preview and its path.
+- **Long commands run in the background.** Foreground `Bash` allows up to an hour and never holds more than a bounded head and tail of the output in memory. Longer builds and jobs use `run_in_background`; `BashOutput` returns only what is new since the last check and its `wait` parameter blocks until new output or exit, so polling for days stays cheap.
+- **Stalls are nudged, not fatal.** The same tool calls returning the same results get escalating nudges (after 3 and 5 repeats) and stop only after 8, with state saved. Empty replies are retried with a nudge up to 4 times. Polling whose result changes is progress, not a loop.
+- **Memory stays bounded.** Subagent traces kept for the live view are capped (full transcripts stay on disk), session logs are streamed rather than loaded whole, and the transcript viewer reads only the last 32 MB of a log.
+- **Crashes are survivable.** Messages are appended to the session log as they happen and the ledger is saved on every change. `meccha -c` (or `/resume`) after a crash closes calls that never finished and tells the model it is resuming, so it re-checks the real state before carrying on. Subagents log as they go, so the `Agent` tool's `resume` works even for a subagent that was killed mid-run.
+
 ## Built-in tools
 
-Meccha exposes 26 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
+Meccha exposes 27 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
 
 | Tool | Behavior |
 | --- | --- |
@@ -450,14 +468,15 @@ Meccha exposes 26 built-in tools. MCP tools are exposed alongside them as `mcp__
 | `NotebookEdit` | Edit Jupyter notebook cells (replace/insert/delete) |
 | `Glob` | Find files by glob pattern, respecting ignore files |
 | `Grep` | Search file contents with regex, glob, path, and context options |
-| `Bash` | Run shell commands with timeout (default 120s, max 600s), output truncation with saved overflow, and `run_in_background` |
-| `BashOutput` | Read status and output tail of a background Bash task |
+| `Bash` | Run shell commands with timeout (default 120s, max 1h), output truncation with saved overflow, and `run_in_background` |
+| `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until new output or exit |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text |
 | `WebSearch` | Search the web via DuckDuckGo HTML/lite, with Bing RSS and arXiv fallbacks for resilient results |
-| `Agent` | Run an isolated subagent and receive only its final report |
+| `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
+| `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
 | `Skill` | Load a skill's full instructions by name |
 | `TodoWrite` | Replace the session todo list |
-| `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process stop; managed tasks persist across resume |
+| `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Managed task list plus background process and background subagent stop; managed tasks persist across resume |
 | `GoalUpdate` | Persistent long-horizon mission ledger: goal, criteria with evidence, facts, artifacts, blockers, next steps |
 | `AskUserQuestion` | Ask one to four multiple-choice questions in interactive mode; unavailable headless |
 | `EnterPlanMode`, `ExitPlanMode` | Enter plan mode or request approval to leave it |
@@ -647,7 +666,15 @@ Agent capabilities are unlocked through the `Agent` tool itself, not new human c
 - **Skill preloading:** custom agents can list `skills:` in frontmatter, and any `Agent` call can pass `skills: [...]`; full skill instructions and base directories are injected into that subagent's context.
 - **Per-agent memory:** each agent type has `.meccha/agent-memory/<agent-name>.md`. Existing notes are loaded into its prompt; writable agents may update the file with durable findings (`memory: false` opts out in an agent definition).
 - **Shared long-horizon ledger:** subagents receive the parent session's persisted mission/task ledger as context and share the same ledger state, so delegated work sees open criteria, todos, and tasks.
-- **Turn control:** custom agents can set `max-turns`; an `Agent` call can override it with `max_turns` (capped by the session turn budget).
+- **No step limits by default:** agents and subagents run until the task is done, for as long as it takes. A custom agent's `max-turns`, an `Agent` call's `max_turns`, or `--max-turns` can opt into a cap (a subagent's cap never exceeds the session's).
+
+- **Background agents:** `run_in_background: true` returns the agent id immediately and the parent keeps working. The report arrives in the parent's conversation at its next step as an `<agent-report id=… description=… status=…>` message; `AgentWait` blocks for reports and `TaskStop` cancels one. A turn never ends while its background agents still run: if the model answers with agents outstanding, Meccha waits for the next report, delivers it, and continues. Esc stops all of them.
+
+### Swarm scheduling
+
+The model may spawn as many subagents as are useful; only N agents work at once and the rest wait in a first-come, first-served queue, taking a slot as one frees up (1000 queued agents cost almost nothing). Every agent holds one slot while it works, the main agent included. An agent that waits on its own subagents (a synchronous `Agent` call, `AgentWait`, or the end of a turn with background agents running) lends its slot to them and takes it back, ahead of fresh agents, when they report. Nested trees therefore never deadlock, even with N = 1.
+
+N comes from `max_parallel_agents` (config), `--max-parallel-agents`, or `/swarm N`. With `auto` (default), the first time a local model needs more than one agent at once Meccha measures it: k = 1, 2, 3… concurrent short streams, keeping each step only while aggregate output tokens/s improves by at least 10% (bounded at 16), and shows one line such as `Parallel agents: 3 (41 tok/s total; 1→18, 2→31, 3→41, 4→40)`. Time is counted from the first streamed token, so queueing on a busy shared server does not skew it. Results are cached per endpoint and model in `<config dir>/swarm.json`; `/swarm bench` re-measures. Hosted APIs (any non-local endpoint) are never probed and use 8. In `stream-json` output each scheduling change is a `{"type":"system","subtype":"subagent_state","agent_id":…,"state":"queued"|"running"|"waiting"}` record; `--verbose` prints them to stderr.
 
 Built-in agents:
 
@@ -783,14 +810,14 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Titles default to the first user prompt (80 chars); `--name` overrides.
 - `--resume`/`--continue` load message history and continue appending to the same session. `--fork-session` copies history to a new id with `parent_id` set in the transcript metadata and session listings.
 - `--no-persist` keeps history in memory only. `/clear` ends the old transcript and creates a new session.
-- `/compact` calls the model with a transcript summary prompt (bounded by context window), emits `PreCompact`/`PostCompact` hooks, replaces older history with a `<conversation_summary>` user message plus an assistant acknowledgement, saves a snapshot/summary, and persists the new state. It refuses to compact when there are 2 or fewer messages.
-- Auto-compaction runs before a model call when the estimated token count exceeds 80% of `context_window` and there are more than 4 messages; failures are surfaced as a notice rather than killing the turn when non-strict.
+- `/compact` calls the model with a transcript summary prompt (bounded by context window), emits `PreCompact`/`PostCompact` hooks, and replaces older history with a `<conversation_summary>` user message (the user's requests verbatim, the files edited, and the model's summary) followed by the most recent messages kept verbatim, then saves a snapshot/summary. It refuses to compact when there are 2 or fewer messages.
+- Auto-compaction runs before a model call when the estimated request (system prompt, history, and tool schemas) exceeds 80% of `context_window`. If the summary request fails, it falls back to dropping older messages without a model summary; long tool outputs are trimmed as a last resort. Subagents compact the same way.
 - Checkpoints: `Write`, `Edit`, `MultiEdit`, and `NotebookEdit` back up the previous file (or record a newly created file) under the session `.files/` directory. `/undo` restores the most recent checkpoint; `/rewind N` rolls back the newest `N` file checkpoints in reverse order; `/checkpoints` lists them. A file that did not exist before is removed.
 
 ## Reliability and provider behavior
 
 - Streaming SSE parsing handles UTF-8 boundaries, arbitrary chunk splits, SSE comments/multiple data lines, and CRLF. If a provider stream yields no usable events, Meccha falls back to a non-stream completion request.
-- Retries use exponential backoff for transient network errors, HTTP 408/409/425/429/5xx, with `Retry-After` support and bounded attempts. Request errors include status and response body excerpt.
+- Retries use exponential backoff with jitter (capped at 60 s) for transient network errors, streams cut off mid-reply, and HTTP 408/409/425/429/5xx, with `Retry-After` support, unlimited by default (`max_retries` / `MECCHA_MAX_RETRIES` cap them). Looping or malformed output is resampled twice. Request errors include status and response body excerpt. Headless runs report each retry on stderr (text) or as `{"type":"system","subtype":"api_retry",...}` (stream-json).
 - Tool calls are assembled from streaming deltas across Anthropic (`input_json_delta`) and OpenAI (`tool_calls` deltas with index-based argument accumulation).
 - Tool arguments that are invalid JSON or fail schema expectations become tool errors the model can recover from; they do not crash the CLI.
 - Streaming errors and max-turn exhaustion return structured error results with non-zero exit code in headless mode.
@@ -810,7 +837,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Plugin loading reads `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from explicit `--plugin-dir` roots. It does not install marketplaces, namespace plugin skills/commands automatically, or hot-reload plugins mid-session.
 - Fallback model switching happens once per turn after the primary model's retries fail. Model effort/reasoning-level settings and SDK-style programmatic custom tool callbacks are not exposed.
 - Subagents run synchronously from the caller's point of view: an `Agent` call waits for its result. Parallel `Agent` calls in one batch and resumable subagents are supported, but there is no background subagent that keeps running after the tool call returns, and no git-worktree isolation for subagents.
-- Subagent resume state is saved at the end of each subagent turn under the session directory. A crash before the end of the turn can lose that turn's subagent transcript.
+- Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Verification
 

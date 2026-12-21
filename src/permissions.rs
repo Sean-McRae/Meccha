@@ -168,7 +168,7 @@ fn is_edit_tool(tool: &str) -> bool {
 fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
     match tool {
         "Read" | "Glob" | "Grep" | "BashOutput" | "WebFetch" | "WebSearch" | "TodoWrite" | "TaskCreate"
-        | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "GoalUpdate" | "Skill" | "ToolSearch" | "EnterPlanMode"
+        | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "AgentWait" | "GoalUpdate" | "Skill" | "ToolSearch" | "EnterPlanMode"
         | "ExitPlanMode" | "AskUserQuestion" | "ListMcpResourcesTool" | "ReadMcpResourceTool" => true,
         "Agent" => {
             let agent = input
