@@ -496,27 +496,36 @@ impl Prompter for InteractivePrompter {
         } else {
             theme::paint_hex(theme::ERROR, "Denied", color)
         };
+        // Approvals leave no trace: the header bullet turns green when the
+        // tool succeeds. Denials and interrupts keep one explanatory line.
         let (choice, line) = match outcome {
-            SelectOutcome::Chosen { index: 0, .. } => (
-                PermissionChoice::Allow,
-                muted(if tool == "ExitPlanMode" { "Plan approved" } else { "Allowed once" }),
-            ),
-            SelectOutcome::Chosen { index, .. } if view.allow_always && index == 1 => (
-                PermissionChoice::AllowAlways,
-                format!("{}{}", muted("Allowed"), muted(&format!(" · {}", grant.summary()))),
-            ),
+            SelectOutcome::Chosen { index: 0, .. } => (PermissionChoice::Allow, None),
+            SelectOutcome::Chosen { index, .. } if view.allow_always && index == 1 => {
+                (PermissionChoice::AllowAlways, None)
+            }
             SelectOutcome::Chosen { text, .. } if !text.trim().is_empty() => {
                 let note = text.trim().to_string();
                 let shown = theme::truncate_visible(&note, theme::content_width().saturating_sub(20).max(20));
                 (
                     PermissionChoice::DenyWithFeedback(note),
-                    format!("{denied}{}", muted(&format!(" · \"{shown}\""))),
+                    Some(format!("{denied}{}", muted(&format!(" · \"{shown}\""))))
                 )
             }
-            SelectOutcome::Interrupted => (PermissionChoice::Interrupt, theme::paint_hex(theme::ERROR, "Interrupted", color)),
-            _ => (PermissionChoice::Deny, denied),
+            SelectOutcome::Interrupted => (
+                PermissionChoice::Interrupt,
+                Some(theme::paint_hex(theme::ERROR, "Interrupted", color)),
+            ),
+            _ => (PermissionChoice::Deny, Some(denied)),
         };
-        dialog.print(&outcome_line(&line, color));
+        match line {
+            None => dialog.print(""),
+            Some(line) => {
+                if tool != "ExitPlanMode" {
+                    dialog.recolor_header(theme::ERROR);
+                }
+                dialog.print(&outcome_line(&line, color));
+            }
+        }
         choice
     }
 

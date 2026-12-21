@@ -1186,7 +1186,12 @@ pub fn list_row(record: &SubagentRecord, depth: usize, selected: bool, width: us
     } else {
         record.prompt.as_str()
     };
-    let detail_line = sanitize(detail_src)
+    // Paths inside the working directory read better relative.
+    let cwd_prefix = std::env::current_dir()
+        .map(|d| format!("{}/", d.display()))
+        .unwrap_or_default();
+    let detail_src = if cwd_prefix.len() > 1 { detail_src.replace(&cwd_prefix, "") } else { detail_src.to_string() };
+    let detail_line = sanitize(&detail_src)
         .lines()
         .map(|l| l.trim().to_string())
         // Skip headings, rules, and table rows: the first sentence says more.
@@ -1228,7 +1233,6 @@ pub fn session_header(record: &SubagentRecord, width: usize, color: bool) -> Vec
     facts.retain(|f| !f.is_empty());
     let mut out = prefixed("", "", &theme::paint_bold(theme::TEXT, &sanitize(&record.description), color), width);
     out.extend(prefixed("", "", &theme::paint_hex(theme::MUTED, &facts.join(" · "), color), width));
-    out.push(theme::truncate_visible(&theme::paint_hex(theme::SUBTLE, &record.id, color), width));
     out
 }
 

@@ -160,6 +160,15 @@ impl Dialog {
         self.painter.write(&rendered);
     }
 
+    /// Erase the dialog and repaint the bullet of the tool header printed
+    /// directly above it (the renderer prints `● Name(target)` at column 0
+    /// right before a permission dialog opens).
+    pub fn recolor_header(&mut self, hex: &str) {
+        self.painter.erase();
+        let bullet = theme::paint_hex(hex, theme::glyph::BULLET, self.color);
+        self.painter.write(&format!("\x1b[1A\r{bullet}\r\x1b[1B"));
+    }
+
     pub fn select(&mut self, spec: &SelectSpec) -> SelectOutcome {
         let mut state = State::new(spec);
         loop {

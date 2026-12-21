@@ -1761,6 +1761,11 @@ fn highlight_code(line: &str, lang: &str, color: bool) -> String {
     if !color {
         return text;
     }
+    // Unlabeled or plain-text blocks are usually command output or prose:
+    // tinting numbers and quotes there is noise.
+    if matches!(lang, "" | "text" | "txt" | "plain" | "plaintext" | "console" | "output" | "log") {
+        return text;
+    }
     let hash_comments = matches!(
         lang,
         "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "toml" | "yaml" | "yml" | "ruby" | "rb" | "perl" | "r" | "dockerfile" | "make" | "makefile" | "conf" | "ini"
@@ -2673,19 +2678,13 @@ impl InteractiveUi {
             return;
         }
         if let Some(rest) = message.strip_prefix("Steering applied") {
+            // The `> steer` echo already shows what changed; just settle state.
             self.end_thinking();
             self.end_text();
             if rest.contains("stopping") {
                 // The stopped tools never report a result; record them now.
                 self.flush_unfinished();
             }
-            let detail = rest.trim_start_matches(" · ").trim();
-            let text = if detail.is_empty() {
-                "Steering applied".to_string()
-            } else {
-                format!("Steering applied · {detail}")
-            };
-            self.print_rows(&under(vec![theme::paint_hex(theme::MUTED, &text, color)], color));
             return;
         }
         self.end_thinking();

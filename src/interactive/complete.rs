@@ -131,29 +131,45 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
     entries
 }
 
+/// Directories never worth suggesting, even when no `.gitignore` covers them.
+const JUNK_DIRS: &[&str] = &[
+    ".git", "target", "node_modules", "dist", "build", ".meccha", "__pycache__",
+    ".venv", "venv", ".mypy_cache", ".pytest_cache", ".tox", ".next", ".cache", "coverage",
+];
+
+/// Extensions of generated or binary files that make poor `@` suggestions.
+const BINARY_EXTS: &[&str] = &[
+    "pyc", "pyo", "o", "a", "so", "dylib", "dll", "exe", "class", "jar", "png", "jpg", "jpeg",
+    "gif", "webp", "ico", "pdf", "zip", "gz", "tgz", "xz", "bz2", "7z", "wasm", "rlib", "bin",
+    "woff", "woff2", "ttf", "otf", "mp3", "mp4", "mov", "db", "sqlite", "lock",
+];
+
+pub(crate) fn is_suggestable_file(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    !matches!(ext, Some(e) if BINARY_EXTS.contains(&e.as_str()))
+}
+
+/// Project files for `@` completion and placeholder examples: honors
+/// `.gitignore`, skips hidden, cache, and binary files.
 pub(crate) fn collect_project_files(cwd: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    let walker = WalkDir::new(cwd).max_depth(6).into_iter().filter_entry(|entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        let name = entry.file_name().to_string_lossy();
-        if entry.file_type().is_dir() {
-            !matches!(
-                name.as_ref(),
-                ".git" | "target" | "node_modules" | "dist" | "build" | ".meccha"
-            ) && !name.starts_with('.')
-        } else {
-            true
-        }
-    });
+    let walker = ignore::WalkBuilder::new(cwd)
+        .max_depth(Some(6))
+        .hidden(true)
+        .git_ignore(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && JUNK_DIRS.contains(&name.as_ref()))
+        })
+        .build();
     for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
         if let Ok(rel) = entry.path().strip_prefix(cwd) {
             let text = rel.to_string_lossy().replace('\\', "/");
-            if text.len() <= 120 {
+            if text.len() <= 120 && is_suggestable_file(&text) {
                 out.push(text);
             }
         }
@@ -163,6 +179,25 @@ pub(crate) fn collect_project_files(cwd: &Path) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn skips_caches_binaries_and_ignored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("__pycache__")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("__pycache__/calc.cpython-310.pyc"), "x").unwrap();
+        std::fs::write(root.join("src/app.py"), "x").unwrap();
+        std::fs::write(root.join("logo.png"), "x").unwrap();
+        std::fs::write(root.join("secret.log"), "x").unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        assert_eq!(collect_project_files(root), vec!["src/app.py".to_string()]);
+    }
 }
 
 // ── Matching ────────────────────────────────────────────────────────────────

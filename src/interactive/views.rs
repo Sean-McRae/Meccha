@@ -242,12 +242,17 @@ pub(crate) fn print_workflow_overview(color: bool) {
 pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
     let todos = agent.state.todos.lock().unwrap().clone();
     let mission = agent.state.mission.lock().unwrap().clone();
-    let sub_count = agent.state.subagents.lock().unwrap().len();
-    if todos.is_empty() && sub_count == 0 && mission.is_none() {
+    // Only surface work that is still open; finished todos and subagents are
+    // already in the transcript (and in /todos, /subagents).
+    let open_todos = todos
+        .iter()
+        .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
+    let active_mission = mission.as_ref().map(|m| m.status != "done").unwrap_or(false);
+    if !open_todos && !active_mission {
         return;
     }
     let mut parts: Vec<String> = Vec::new();
-    if let Some(mission) = &mission {
+    if let Some(mission) = mission.as_ref().filter(|_| active_mission) {
         let total = mission.criteria.len();
         let done = mission.done_criteria();
         parts.push(if total > 0 {
@@ -256,15 +261,12 @@ pub(crate) fn print_workflow_strip(agent: &Agent, color: bool) {
             format!("goal · {}", mission.status)
         });
     }
-    if !todos.is_empty() {
+    if open_todos {
         let done = todos
             .iter()
             .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
             .count();
         parts.push(format!("todos {done}/{}", todos.len()));
-    }
-    if sub_count > 0 {
-        parts.push(format!("{sub_count} subagent{}", if sub_count == 1 { "" } else { "s" }));
     }
     write_out(&format!(
         "\n{}",
