@@ -6,38 +6,61 @@
 
 use super::*;
 
-/// Print a multi-line message from a tool helper: the first line as a
-/// confirmation (or a muted note for "nothing to do"), `- item` lines below.
-fn out_tool_message(message: &str, cwd: &Path, color: bool) {
-    let mut lines = message.lines();
-    let first = lines.next().unwrap_or("").trim().trim_end_matches('.');
-    if first.starts_with("No ") {
-        out_note(first, color);
-    } else {
-        out_ok(first.trim_end_matches(':'), color);
-    }
-    for line in lines {
-        let item = line.trim().trim_start_matches("- ");
-        if item.is_empty() {
-            continue;
+/// Files a checkpoint restore touched, from the tool helper's message:
+/// (path, removed). Later entries for the same path win, since rewinding
+/// restores newest first and the oldest backup is what ends up on disk.
+fn reverted_files(message: &str) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    for line in message.lines() {
+        let line = line.trim().trim_start_matches("- ");
+        let parsed = if let Some(path) = line.strip_prefix("Restored ") {
+            Some((PathBuf::from(path), false))
+        } else {
+            line.strip_prefix("Removed newly created file ").map(|path| (PathBuf::from(path), true))
+        };
+        if let Some((path, removed)) = parsed {
+            out.retain(|(p, _)| *p != path);
+            out.push((path, removed));
         }
-        let item = item
-            .split_whitespace()
-            .map(|word| {
-                if word.starts_with('/') {
-                    theme::display_path(word, cwd)
-                } else {
-                    word.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+    }
+    out
+}
+
+/// Print what a restore did and tell the model, so it does not trust stale
+/// tool results about these files.
+fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(PathBuf, bool)], list: bool, color: bool) {
+    let cwd = agent.runtime.cwd.clone();
+    out_ok(headline, color);
+    let width = out_width().saturating_sub(16);
+    for (path, removed) in files.iter().filter(|_| list) {
+        let verb = if *removed { "removed" } else { "restored" };
         write_out(&format!(
-            "    {} {}\n",
+            "    {} {}  {}\n",
             theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
-            theme::truncate_visible(&item, out_width().saturating_sub(6))
+            theme::paint_hex(theme::TEXT, &theme::fit_path(&nice_path(path, &cwd), width), color),
+            theme::paint_hex(theme::MUTED, verb, color)
         ));
     }
+    let list: Vec<String> = files
+        .iter()
+        .map(|(path, removed)| {
+            let shown = nice_path(path, &cwd);
+            if *removed {
+                format!("{shown} (deleted; it was created earlier in this session)")
+            } else {
+                format!("{shown} (restored to its earlier content)")
+            }
+        })
+        .collect();
+    let note = format!(
+        "<system-reminder>\nThe user ran {command} and reverted these files on disk: {}. Earlier tool results and edits for them are out of date; re-read a file before changing it, and do not recreate a deleted file unless asked.\n</system-reminder>",
+        list.join("; ")
+    );
+    let message = crate::provider::Message::user_text(note);
+    if let Some(session) = agent.session.as_mut() {
+        let _ = session.append_message(&message);
+    }
+    agent.messages.push(message);
 }
 
 fn mode_name(mode: PermissionMode) -> &'static str {
@@ -47,6 +70,160 @@ fn mode_name(mode: PermissionMode) -> &'static str {
         PermissionMode::Plan => "plan",
         PermissionMode::BypassPermissions => "bypass permissions",
         PermissionMode::DontAsk => "don't ask",
+    }
+}
+
+/// True when arrow-key pickers can run (both ends are terminals).
+fn picker_available() -> bool {
+    std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+}
+
+fn model_details(model: &crate::provider::ModelInfo) -> String {
+    match (model.context_window, model.max_output) {
+        (Some(c), Some(m)) => format!(
+            "{} context · {} output",
+            theme::format_tokens(c as usize),
+            theme::format_tokens(m as usize)
+        ),
+        (Some(c), None) => format!("{} context", theme::format_tokens(c as usize)),
+        _ => String::new(),
+    }
+}
+
+fn switch_model(agent: &mut Agent, id: &str, color: bool) {
+    agent.model = id.to_string();
+    if let Some(session) = &mut agent.session {
+        session.meta.model = agent.model.clone();
+    }
+    out_ok(&format!("Switched to {}", agent.model), color);
+}
+
+/// Apply `/theme <arg>` and save it. Returns false (after printing why) when
+/// the argument is not a theme.
+fn apply_theme(agent: &Agent, trimmed: &str, color: bool) -> Result<bool> {
+    let lower = trimmed.to_ascii_lowercase();
+    let hex_arg = trimmed.strip_prefix("bg ").map(str::trim).or_else(|| {
+        (trimmed.starts_with('#') || (trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit())))
+            .then_some(trimmed)
+    });
+    let (name, background): (String, Option<String>) =
+        if matches!(lower.as_str(), "off" | "default" | "meccha" | "none") {
+            ("default".to_string(), None)
+        } else if let Some(raw) = hex_arg {
+            match theme::normalize_hex(raw) {
+                Some(hex) => ("custom".to_string(), Some(hex)),
+                None => {
+                    out_err("Use a 6-digit hex color, e.g. /theme bg #102a3a", color);
+                    return Ok(false);
+                }
+            }
+        } else if let Some(resolved) = theme::resolve_theme(trimmed) {
+            match resolved {
+                Some(hex) => (lower, Some(hex.to_string())),
+                None => ("default".to_string(), None),
+            }
+        } else {
+            out_err(&format!("Unknown theme {trimmed} · /theme lists themes"), color);
+            return Ok(false);
+        };
+    let had_background = theme::active_background().is_some();
+    let mut app = load_app_config().unwrap_or_default();
+    app.theme = if name == "default" { None } else { Some(name.clone()) };
+    app.background = background.clone();
+    save_app_config(&app)?;
+    theme::set_theme(&name, background.as_deref());
+    if color && (had_background || background.is_some()) {
+        theme::clear_screen(color);
+        print_banner_compact(agent, color);
+    }
+    out_ok(&format!("Theme set to {}", theme::theme_display()), color);
+    Ok(true)
+}
+
+/// `11.2k tokens this session (8.1k in · 3.1k out) · pricing not configured`.
+fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::ProviderPricing>, resumed: bool) -> String {
+    let scope = if resumed { "since resume" } else { "this session" };
+    let mut parts = vec![
+        format!("{} in", theme::format_tokens(usage.input_tokens as usize)),
+        format!("{} out", theme::format_tokens(usage.output_tokens as usize)),
+    ];
+    let cached = usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
+    if cached > 0 {
+        parts.push(format!("{} cached", theme::format_tokens(cached as usize)));
+    }
+    let cost = match pricing {
+        Some(pricing) => format!("${:.4}", usage.cost_usd(pricing)),
+        None => "pricing not configured".to_string(),
+    };
+    format!(
+        "{} tokens {scope} ({}) · {cost}",
+        theme::format_tokens(usage.total() as usize),
+        parts.join(" · ")
+    )
+}
+
+/// `/compact` with a live `✻ Compacting conversation… (12s)` row; Esc
+/// cancels and leaves the history untouched.
+async fn compact_with_spinner(agent: &mut Agent, color: bool) {
+    let before = agent.messages.len();
+    if before <= 2 {
+        out_note("Conversation is too short to compact", color);
+        return;
+    }
+    let input = crate::input::TurnInput::start(false);
+    let session = input.as_ref().map(|input| input.session());
+    let started = std::time::Instant::now();
+    let outcome = {
+        let mut run = Box::pin(agent.compact_now(&None));
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
+        let mut frame = 0usize;
+        let interrupted = async {
+            match &session {
+                Some(session) => session.wait_interrupt().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(interrupted);
+        loop {
+            tokio::select! {
+                result = &mut run => break Some(result),
+                _ = &mut interrupted => break None,
+                _ = tick.tick() => {
+                    frame += 1;
+                    let glyph = theme::glyph::SPINNER[(frame / 2) % theme::glyph::SPINNER.len()];
+                    let secs = started.elapsed().as_secs();
+                    let line = format!(
+                        "{} {} {}",
+                        theme::paint_hex(theme::BRAND, glyph, color),
+                        theme::paint_hex(theme::BRAND, "Compacting conversation…", color),
+                        theme::paint_hex(theme::MUTED, &format!("({secs}s · esc to cancel)"), color)
+                    );
+                    if crate::input::set_bottom_line(Some(line)) {
+                        crate::input::draw_bottom_line();
+                    }
+                }
+            }
+        }
+    };
+    crate::input::clear_bottom_line();
+    drop(input);
+    match outcome {
+        None => out_note("Compaction cancelled · history unchanged", color),
+        Some(Ok(message)) if message.contains("too short") => out_note(message.trim().trim_end_matches('.'), color),
+        Some(Ok(message)) => {
+            // "Compacted conversation into a N-character summary."
+            let chars = message
+                .split_whitespace()
+                .find_map(|word| word.strip_suffix("-character"))
+                .and_then(|n| n.parse::<usize>().ok());
+            let mut line = format!("Compacted {}", pluralize(before, "message"));
+            if let Some(chars) = chars {
+                line.push_str(&format!(" · summary {} chars", theme::format_tokens(chars)));
+            }
+            line.push_str(" · ctrl+o shows the summary");
+            out_ok(&line, color);
+        }
+        Some(Err(err)) => out_err(&format!("{err:#}"), color),
     }
 }
 
@@ -77,10 +254,17 @@ pub(crate) async fn handle_slash(
     }
     match cmd.as_str() {
         "exit" | "quit" | "q" => return Ok(true),
-        "" | "help" | "h" | "?" | "commands" | "shortcuts" => print_command_palette(agent, color),
+        "" | "help" | "h" | "?" | "commands" | "shortcuts" => {
+            if args.eq_ignore_ascii_case("all") {
+                print_all_commands(agent, color);
+            } else {
+                print_command_palette(agent, color);
+            }
+        }
         "clear" | "new" | "reset" => {
             let mode = agent.permissions.current_mode().to_string();
             let old_id = agent.session_id.clone();
+            let old_saved = agent.session.is_some() && !agent.messages.is_empty();
             let end = agent
                 .runtime
                 .hooks
@@ -104,6 +288,14 @@ pub(crate) async fn handle_slash(
                 write_out("\x1b[2J\x1b[3J\x1b[H");
             }
             print_banner_compact(agent, color);
+            *agent.state.usage.lock().unwrap() = Default::default();
+            set_resumed(false);
+            let short: String = old_id.chars().take(8).collect();
+            if old_saved {
+                out_ok(&format!("New session · previous saved as {short} (meccha -r {short})"), color);
+            } else {
+                out_ok("New session", color);
+            }
             for message in end.system_messages.iter().chain(start.system_messages.iter()) {
                 out_note(message, color);
             }
@@ -169,6 +361,18 @@ pub(crate) async fn handle_slash(
         "model" => {
             if args.is_empty() {
                 match agent.runtime.provider.list_models().await {
+                    Ok(list) if !list.models.is_empty() && picker_available() => {
+                        let rows: Vec<(String, String)> = list
+                            .models
+                            .iter()
+                            .map(|model| (model.id.clone(), model_details(model)))
+                            .collect();
+                        let current = list.models.iter().position(|m| m.id == agent.model);
+                        match pick("Select model", &rows, current, color) {
+                            Picked::Chosen(index) => switch_model(agent, &list.models[index].id, color),
+                            _ => out_note(&format!("Kept {}", model_label(agent)), color),
+                        }
+                    }
                     Ok(list) if !list.models.is_empty() => {
                         out_heading("Models", color);
                         let rows: Vec<(String, String, String)> = list
@@ -186,16 +390,7 @@ pub(crate) async fn handle_slash(
                                 } else {
                                     theme::paint_hex(theme::TEXT, &model.id, color)
                                 };
-                                let details = match (model.context_window, model.max_output) {
-                                    (Some(c), Some(m)) => format!(
-                                        "{} context · {} output",
-                                        theme::format_tokens(c as usize),
-                                        theme::format_tokens(m as usize)
-                                    ),
-                                    (Some(c), None) => format!("{} context", theme::format_tokens(c as usize)),
-                                    _ => String::new(),
-                                };
-                                (marker, name, details)
+                                (marker, name, model_details(model))
                             })
                             .collect();
                         out_list(&rows, color);
@@ -208,11 +403,7 @@ pub(crate) async fn handle_slash(
                     }
                 }
             } else {
-                agent.model = args.trim().to_string();
-                if let Some(session) = &mut agent.session {
-                    session.meta.model = agent.model.clone();
-                }
-                out_ok(&format!("Switched to {}", agent.model), color);
+                switch_model(agent, args.trim(), color);
             }
         }
         "provider" => {
@@ -246,7 +437,6 @@ pub(crate) async fn handle_slash(
         "permissions" | "permission" | "perms" => {
             if args.is_empty() {
                 let current = agent.permissions.current_mode();
-                out_heading("Permission mode", color);
                 let modes = [
                     (PermissionMode::Default, "Ask before edits and mutating commands"),
                     (PermissionMode::AcceptEdits, "Auto-approve edits in the workspace; shell still asks"),
@@ -254,6 +444,25 @@ pub(crate) async fn handle_slash(
                     (PermissionMode::BypassPermissions, "Allow everything except deny rules and dangerous commands"),
                     (PermissionMode::DontAsk, "Never ask; unapproved actions are denied"),
                 ];
+                let picker_rows: Vec<(String, String)> = modes
+                    .iter()
+                    .map(|(mode, desc)| (mode_name(*mode).to_string(), desc.to_string()))
+                    .collect();
+                let current_index = modes.iter().position(|(m, _)| *m == current);
+                match pick("Permission mode", &picker_rows, current_index, color) {
+                    Picked::Chosen(index) => {
+                        let mode = modes[index].0;
+                        agent.permissions.set_mode(mode);
+                        out_ok(&format!("Permission mode set to {}", mode_name(mode)), color);
+                        return Ok(false);
+                    }
+                    Picked::Cancelled => {
+                        out_note(&format!("Kept {}", mode_name(current)), color);
+                        return Ok(false);
+                    }
+                    Picked::Unavailable => {}
+                }
+                out_heading("Permission mode", color);
                 let rows: Vec<(String, String, String)> = modes
                     .iter()
                     .map(|(mode, desc)| {
@@ -380,62 +589,26 @@ pub(crate) async fn handle_slash(
                 }
             }
         }
-        "compact" => match agent.compact_now(&None).await {
-            Ok(message) => {
-                let message = message.trim().trim_end_matches('.');
-                if message.contains("too short") {
-                    out_note(message, color);
-                } else {
-                    out_ok(message, color);
-                }
-            }
-            Err(err) => out_err(&format!("Compaction failed: {err:#}"), color),
-        },
+        "compact" => compact_with_spinner(agent, color).await,
         "theme" | "appearance" | "background" | "bg" => {
             let trimmed = args.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            if trimmed.eq_ignore_ascii_case("list") || (trimmed.is_empty() && !picker_available()) {
                 print_theme_palette(color);
-            } else {
-                let lower = trimmed.to_ascii_lowercase();
-                let hex_arg = trimmed
-                    .strip_prefix("bg ")
-                    .map(str::trim)
-                    .or_else(|| {
-                        (trimmed.starts_with('#')
-                            || (trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit())))
-                        .then_some(trimmed)
-                    });
-                let (name, background): (String, Option<String>) =
-                    if matches!(lower.as_str(), "off" | "default" | "meccha" | "none") {
-                        ("default".to_string(), None)
-                    } else if let Some(raw) = hex_arg {
-                        match theme::normalize_hex(raw) {
-                            Some(hex) => ("custom".to_string(), Some(hex)),
-                            None => {
-                                out_err("Use a 6-digit hex color, e.g. /theme bg #102a3a", color);
-                                return Ok(false);
-                            }
-                        }
-                    } else if let Some(resolved) = theme::resolve_theme(trimmed) {
-                        match resolved {
-                            Some(hex) => (lower, Some(hex.to_string())),
-                            None => ("default".to_string(), None),
-                        }
-                    } else {
-                        out_err(&format!("Unknown theme {trimmed} · /theme lists themes"), color);
-                        return Ok(false);
-                    };
-                let had_background = theme::active_background().is_some();
-                let mut app = load_app_config().unwrap_or_default();
-                app.theme = if name == "default" { None } else { Some(name.clone()) };
-                app.background = background.clone();
-                save_app_config(&app)?;
-                theme::set_theme(&name, background.as_deref());
-                if color && (had_background || background.is_some()) {
-                    theme::clear_screen(color);
-                    print_banner_compact(agent, color);
+            } else if trimmed.is_empty() {
+                let current = theme::active_theme_name();
+                let rows: Vec<(String, String)> = theme::THEME_PRESETS
+                    .iter()
+                    .map(|(name, description, bg)| (name.to_string(), theme_description(description, *bg)))
+                    .collect();
+                let index = theme::THEME_PRESETS.iter().position(|(name, _, _)| *name == current);
+                match pick("Theme", &rows, index, color) {
+                    Picked::Chosen(index) => {
+                        apply_theme(agent, theme::THEME_PRESETS[index].0, color)?;
+                    }
+                    _ => out_note(&format!("Kept {}", theme::theme_display()), color),
                 }
-                out_ok(&format!("Theme set to {}", theme::theme_display()), color);
+            } else {
+                apply_theme(agent, trimmed, color)?;
             }
         }
         "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
@@ -457,74 +630,84 @@ pub(crate) async fn handle_slash(
             let window = agent.runtime.context_window.max(1);
             let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
             out_heading("Context", color);
-            let loaded = &agent.runtime.loaded;
-            let mut parts: Vec<String> = Vec::new();
-            for (count, label) in [
-                (loaded.memory_files.len(), "memory file"),
-                (loaded.skills.len(), "skill"),
-                (loaded.commands.len(), "command"),
-                (loaded.agents.len(), "agent"),
-                (agent.runtime.mcp.tool_defs().len(), "MCP tool"),
-            ] {
-                if count > 0 {
-                    parts.push(format!("{count} {label}{}", if count == 1 { "" } else { "s" }));
-                }
-            }
-            out_kv(
-                &[
-                    (
-                        "used",
-                        format!(
-                            "{}  {pct}% · {} of {} tokens",
-                            context_bar(estimate, window, color),
-                            theme::format_tokens(estimate),
-                            theme::format_tokens(window)
-                        ),
+            let mut rows: Vec<(&str, String)> = vec![
+                (
+                    "used",
+                    format!(
+                        "{}  {pct}% · {} of {} tokens",
+                        context_bar(estimate, window, color),
+                        theme::format_tokens(estimate),
+                        theme::format_tokens(window)
                     ),
-                    ("messages", agent.messages.len().to_string()),
-                    ("system", format!("{} tokens", theme::format_tokens(system_prompt.len() / 4))),
-                    ("loaded", if parts.is_empty() { "nothing extra".to_string() } else { parts.join(" · ") }),
-                ],
-                color,
-            );
+                ),
+                ("messages", agent.messages.len().to_string()),
+                ("system", format!("{} tokens", theme::format_tokens(system_prompt.len() / 4))),
+            ];
+            let memory = agent.runtime.loaded.memory_files.len();
+            if memory > 0 {
+                rows.push(("memory", pluralize(memory, "file")));
+            }
+            let mcp_tools = agent.runtime.mcp.tool_defs().len();
+            if mcp_tools > 0 {
+                rows.push(("MCP", pluralize(mcp_tools, "tool")));
+            }
+            out_kv(&rows, color);
             write_out("\n");
             out_note("Auto-compacts at 80% · /compact to do it now", color);
         }
         "cost" | "usage" => {
             let usage = agent.state.total_usage();
-            out_heading("Usage", color);
-            let mut rows: Vec<(&str, String)> = vec![
-                ("input", theme::format_number(usage.input_tokens as usize)),
-                ("output", theme::format_number(usage.output_tokens as usize)),
-            ];
-            if usage.cache_read_input_tokens > 0 {
-                rows.push(("cache read", theme::format_number(usage.cache_read_input_tokens as usize)));
-            }
-            if usage.cache_creation_input_tokens > 0 {
-                rows.push(("cache write", theme::format_number(usage.cache_creation_input_tokens as usize)));
-            }
-            rows.push(("total", theme::format_number(usage.total() as usize)));
             let pricing = agent.runtime.provider.config.pricing.as_ref().filter(|p| p.configured());
-            if let Some(pricing) = pricing {
-                rows.push(("cost", format!("${:.4}", usage.cost_usd(pricing))));
-            }
-            out_kv(&rows, color);
-            if pricing.is_none() {
-                write_out("\n");
-                out_note("No cost shown · provider pricing is not configured", color);
+            if usage.total() == 0 {
+                out_note(
+                    if was_resumed() {
+                        "No tokens used since resume · usage before it was not recorded"
+                    } else {
+                        "No tokens used yet in this session"
+                    },
+                    color,
+                );
+            } else {
+                write_out(&theme::status_note(&usage_line(&usage, pricing, was_resumed()), color));
             }
         }
         "memory" => {
-            if agent.runtime.loaded.memory_files.is_empty() {
-                out_note("No memory files loaded · /init creates MECCHA.md", color);
+            let lessons = evolve::load_lessons(&agent.runtime.cwd);
+            let files = &agent.runtime.loaded.memory_files;
+            if files.is_empty() && lessons.is_empty() {
+                out_note("No memory yet · /init creates MECCHA.md · # <lesson> remembers one thing", color);
             } else {
-                out_heading("Memory", color);
-                for file in &agent.runtime.loaded.memory_files {
-                    write_out(&format!(
-                        "    {}\n",
-                        theme::display_path(file, &agent.runtime.cwd)
-                    ));
+                let cwd = agent.runtime.cwd.clone();
+                let width = out_width().saturating_sub(6);
+                if !files.is_empty() {
+                    out_heading("Memory files", color);
+                    for file in files {
+                        write_out(&format!(
+                            "    {}\n",
+                            theme::fit_path(&theme::display_path(file, &cwd), width)
+                        ));
+                    }
                 }
+                if !lessons.is_empty() {
+                    if !files.is_empty() {
+                        write_out("\n");
+                    }
+                    let path = nice_path(&evolve::lessons_path(&cwd), &cwd);
+                    out_heading_with("Lessons", &path, color);
+                    let shown = 10usize;
+                    for lesson in lessons.iter().rev().take(shown).collect::<Vec<_>>().into_iter().rev() {
+                        write_out(&format!(
+                            "    {} {}\n",
+                            theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
+                            theme::truncate_visible(lesson.lesson.trim(), width.saturating_sub(2))
+                        ));
+                    }
+                    if lessons.len() > shown {
+                        out_note(&format!("… {} older lessons in {path}", lessons.len() - shown), color);
+                    }
+                }
+                write_out("\n");
+                out_note("# <lesson> remembers something · loaded into every session here", color);
             }
         }
         "skills" => {
@@ -736,49 +919,124 @@ pub(crate) async fn handle_slash(
         "undo" => {
             let ctx = agent.tool_context();
             match undo_last_checkpoint(&ctx) {
-                Ok(message) => out_tool_message(&message, &agent.runtime.cwd, color),
+                Ok(message) => {
+                    let files = reverted_files(&message);
+                    match files.as_slice() {
+                        [] => out_note("No file changes to undo", color),
+                        [(path, removed)] => {
+                            let shown = nice_path(path, &agent.runtime.cwd);
+                            let headline = if *removed {
+                                format!("Removed {shown} · it was new")
+                            } else {
+                                format!("Restored {shown}")
+                            };
+                            report_revert(agent, "/undo", &headline, &files, false, color);
+                        }
+                        _ => report_revert(agent, "/undo", "Undid the last change", &files, true, color),
+                    }
+                }
                 Err(err) => out_err(&format!("Undo failed: {err:#}"), color),
             }
         }
         "rewind" => {
-            let ctx = agent.tool_context();
+            let groups = checkpoint_groups(agent);
+            if groups.is_empty() {
+                out_note("No file changes to rewind in this session", color);
+                return Ok(false);
+            }
+            let total = agent.state.checkpoints.lock().unwrap().len();
             let count = if args.trim().is_empty() {
-                1
+                // Newest prompt first; rewinding to a prompt restores every
+                // change made since it was sent.
+                let cwd = agent.runtime.cwd.clone();
+                let width = out_width().saturating_sub(14);
+                let rows: Vec<(String, String)> = groups
+                    .iter()
+                    .rev()
+                    .map(|group| {
+                        let prompt = group.prompt.as_deref().unwrap_or("Changes before the first prompt");
+                        (
+                            format!("{}  {}", clock_time(&group.time), shorten(prompt.lines().next().unwrap_or(""), width)),
+                            files_summary(&group.files, &cwd, width),
+                        )
+                    })
+                    .collect();
+                if !picker_available() {
+                    out_usage("/rewind <n> restores the last n file changes · /checkpoints lists them", color);
+                    return Ok(false);
+                }
+                let index = match pick("Rewind code to before…", &rows, None, color) {
+                    Picked::Chosen(index) => groups.len() - 1 - index,
+                    _ => {
+                        out_note("Rewind cancelled · no files changed", color);
+                        return Ok(false);
+                    }
+                };
+                let group = &groups[index];
+                let undone = total - group.first;
+                let files: usize = groups[index..].iter().map(|g| g.files.len()).sum();
+                let confirm = vec![
+                    (format!("Yes, restore {}", pluralize(files, "file")), "The conversation stays; Meccha is told what changed".to_string()),
+                    ("No".to_string(), String::new()),
+                ];
+                match pick("Confirm rewind", &confirm, None, color) {
+                    Picked::Chosen(0) => undone,
+                    _ => {
+                        out_note("Rewind cancelled · no files changed", color);
+                        return Ok(false);
+                    }
+                }
             } else {
                 match args.trim().parse::<usize>() {
-                    Ok(value) if value >= 1 => value,
+                    Ok(value) if value >= 1 => value.min(total),
                     _ => {
                         out_usage("/rewind [n]  (n ≥ 1)", color);
                         return Ok(false);
                     }
                 }
             };
+            let ctx = agent.tool_context();
             match rewind_checkpoints(&ctx, count) {
-                Ok(message) => out_tool_message(&message, &agent.runtime.cwd, color),
+                Ok(message) => {
+                    let files = reverted_files(&message);
+                    let headline = format!("Rewound {}", pluralize(count, "change"));
+                    report_revert(agent, "/rewind", &headline, &files, true, color);
+                }
                 Err(err) => out_err(&format!("Rewind failed: {err:#}"), color),
             }
         }
         "checkpoints" => {
-            let ctx = agent.tool_context();
-            let listing = list_checkpoints(&ctx);
-            let mut lines = listing.lines();
-            let first = lines.next().unwrap_or("");
-            if first.starts_with("No ") {
-                out_note(first.trim_end_matches('.'), color);
+            let groups = checkpoint_groups(agent);
+            if groups.is_empty() {
+                out_note("No file changes in this session yet", color);
             } else {
-                out_heading("Checkpoints", color);
-                let width = out_width().saturating_sub(6);
-                for line in lines {
-                    let item = line.trim().trim_start_matches("- ");
-                    let item = item
-                        .split_whitespace()
-                        .map(|w| if w.starts_with('/') { theme::display_path(w, &agent.runtime.cwd) } else { w.to_string() })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    write_out(&format!("    {}\n", theme::truncate_visible(&item, width)));
+                let changes = agent.state.checkpoints.lock().unwrap().len();
+                out_heading_with(
+                    "Checkpoints",
+                    &format!("{} · {}", pluralize(groups.len(), "prompt"), pluralize(changes, "file change")),
+                    color,
+                );
+                let cwd = agent.runtime.cwd.clone();
+                let number_w = groups.len().to_string().len();
+                let width = out_width();
+                for (n, group) in groups.iter().rev().enumerate() {
+                    let time = clock_time(&group.time);
+                    let prompt = group.prompt.as_deref().unwrap_or("Before the first prompt");
+                    let lead = 4 + number_w + 2 + theme::str_width(&time) + 2;
+                    write_out(&format!(
+                        "    {}  {}  {}\n",
+                        theme::paint_hex(theme::MUTED, &format!("{:>number_w$}", n + 1), color),
+                        theme::paint_hex(theme::MUTED, &time, color),
+                        theme::paint_hex(theme::TEXT, &shorten(prompt.lines().next().unwrap_or(""), width.saturating_sub(lead + 1)), color)
+                    ));
+                    write_out(&format!(
+                        "{}{}\n",
+                        " ".repeat(lead),
+                        theme::paint_hex(theme::MUTED, &files_summary(&group.files, &cwd, width.saturating_sub(lead)), color)
+                    ));
                 }
                 write_out("\n");
-                out_note("/undo restores the latest · /rewind <n> restores several", color);
+                out_note("/rewind picks a prompt to restore to · /undo reverts the last change", color);
             }
         }
         "rename" => {
@@ -798,41 +1056,74 @@ pub(crate) async fn handle_slash(
         }
         "sessions" => print_sessions(&agent.runtime.cwd, &agent.session_id, color),
         "resume" => {
-            let loaded = if args.is_empty() {
-                SessionStore::latest(&agent.runtime.cwd)?
-            } else {
+            let loaded = if !args.is_empty() {
                 Some(SessionStore::open(&agent.runtime.cwd, args.trim())?)
+            } else if picker_available() {
+                let current = agent.session_id.clone();
+                let sessions: Vec<_> = list_sessions(Some(&agent.runtime.cwd))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|info| info.id != current)
+                    .take(10)
+                    .collect();
+                if sessions.is_empty() {
+                    out_note("No other saved sessions in this directory", color);
+                    return Ok(false);
+                }
+                let rows: Vec<(String, String)> = sessions
+                    .iter()
+                    .map(|info| {
+                        (
+                            shorten(&info.title, out_width().saturating_sub(16)),
+                            format!(
+                                "{} · {} · {}",
+                                relative_time(&info.updated_at),
+                                pluralize(info.message_count, "message"),
+                                info.id.chars().take(8).collect::<String>()
+                            ),
+                        )
+                    })
+                    .collect();
+                match pick("Resume session", &rows, None, color) {
+                    Picked::Chosen(index) => Some(SessionStore::open(&agent.runtime.cwd, &sessions[index].id)?),
+                    _ => {
+                        out_note("Resume cancelled", color);
+                        return Ok(false);
+                    }
+                }
+            } else {
+                SessionStore::latest(&agent.runtime.cwd)?
             };
             match loaded {
                 Some((store, messages)) => {
-                    let id: String = store.id().chars().take(8).collect();
-                    let count = messages.len();
                     agent.load_session(store, messages);
                     agent.permissions.set_mode(agent.runtime.initial_permission_mode);
-                    let title = agent.session_meta().and_then(|m| m.title.clone());
-                    out_ok(
-                        &format!(
-                            "Resumed {} · {count} message{}",
-                            title.unwrap_or(id),
-                            if count == 1 { "" } else { "s" }
-                        ),
-                        color,
-                    );
+                    *agent.state.usage.lock().unwrap() = Default::default();
+                    print_resumed(agent, color);
                 }
                 None => out_note("No saved session in this directory", color),
             }
         }
         "export" => {
             let meta = agent.session_meta().cloned();
+            if agent.messages.is_empty() {
+                out_note("Nothing to export yet", color);
+                return Ok(false);
+            }
             let markdown = export_markdown(&agent.messages, meta.as_ref());
-            let path = if args.is_empty() {
-                agent.runtime.cwd.join(format!(
-                    "meccha-session-{}.md",
-                    &agent.session_id.chars().take(8).collect::<String>()
-                ))
-            } else {
+            let path = if !args.is_empty() {
                 crate::config::resolve_user_path(args, &agent.runtime.cwd)
+            } else {
+                match &meta {
+                    Some(meta) => crate::sessions::default_export_path(meta),
+                    None => crate::config::config_dir()
+                        .join("exports")
+                        .join(format!("{}.md", agent.session_id.chars().take(8).collect::<String>())),
+                }
             };
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             std::fs::write(&path, markdown)?;
             out_ok(&format!("Exported to {}", nice_path(&path, &agent.runtime.cwd)), color);
         }

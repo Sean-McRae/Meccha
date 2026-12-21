@@ -797,7 +797,7 @@ fn under(rows: Vec<String>, color: bool) -> Vec<String> {
 /// Keep at most `max` rows, ending with `… +N lines (ctrl+o to expand)`.
 /// A single hidden row is simply shown.
 fn collapse(mut rows: Vec<String>, max: usize, color: bool) -> Vec<String> {
-    if rows.len() > max + 1 {
+    if rows.len() > max.saturating_add(1) {
         let hidden = rows.len() - max;
         rows.truncate(max);
         rows.push(collapse_hint(hidden, color));
@@ -1191,6 +1191,10 @@ fn render_diff(rows: &[DiffRow], width: usize, max: usize, color: bool) -> Vec<S
         })
         .collect();
     collapse(rendered, max, color)
+}
+
+pub fn unified_diff_lines(diff: &str, width: usize, color: bool) -> Vec<String> {
+    render_diff(&parse_unified_diff(diff), width, usize::MAX, color)
 }
 
 fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
