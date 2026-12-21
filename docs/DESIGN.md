@@ -241,24 +241,43 @@ Permission and question dialogs are arrow-key menus:
   the workspace, hook reasons) appear, in `WARNING`.
 - Previews: Bash shows the command and its description (muted); Edit shows a
   numbered diff with `DIFF_*_BG` bands; Write shows the new file (or a diff
-  when overwriting); plans render light markdown. Long previews end with
-  `… +N lines`, and the dialog always fits the screen height.
+  when overwriting); plans render light markdown in full. Long previews end
+  with `… +N lines (ctrl+o to expand)`; Ctrl+O shows the whole preview in a
+  scrollable window (↑↓/PgUp/PgDn scroll, `12–40 of 52` status, Esc or
+  Ctrl+O collapses). The dialog always fits the screen height.
 - Focus starts on `Yes`; the pointer `❯` and focused label are `BRAND_BRIGHT`,
   numbers and descriptions `MUTED`.
-- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`/`n`
-  jump to Yes/No, Esc denies, Ctrl+C denies and interrupts the turn.
+- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`
+  chooses Yes. Other letters (including `n`) jump to the note on the last
+  row and are typed into it.
 - Option 2 names the exact session grant: `for cargo test commands`, `for
-  this exact command` (pipes, lists, redirects), `Yes, allow all edits this
-  session` (workspace files), `for fetches from docs.rs`.
-- Option 3 is editable: typing (or focusing it) opens an inline note that is
-  returned to the model with the denial (tool result starts `User denied`).
+  python3 -m pytest commands` (also when piped into read-only filters such
+  as `| tail -20`), `for this exact command` (chains, redirects), `Yes,
+  allow all edits this session` (workspace files), `for fetches from
+  docs.rs`. Plans offer `Yes, and auto-accept edits` / `Yes, and manually
+  approve edits` / `No, keep planning`.
+- The last row, `No, and tell Meccha what to do differently (esc)`, opens an
+  optional note. Enter with no note, Esc, or Ctrl+C rejects the call **and
+  stops the turn**: the transcript shows `⎿  Interrupted · What should Meccha
+  do instead?` and the composer takes the user's instruction (the model is
+  told the call was rejected and to wait). Enter with a note denies the call
+  and the turn continues with the note (tool result starts `User denied`).
+- Calls that cannot run in parallel go dialog → run → result one at a time.
+  Subagents use the same dialog, titled `Bash command · Explore subagent`.
 - Questions (AskUserQuestion) use the same frame: header as title, `1/3`
   progress on the right, options with muted descriptions, multi-select
-  checkboxes (`☐`/`☒`, space toggles), and an `Other` row for free text. A
-  key-hint footer sits under the frame.
-- After answering, the dialog is erased and replaced with one line:
-  `  ⎿  Allowed once`, `  ⎿  Allowed · won't ask again for cargo test
-  commands`, `  ⎿  Denied · "use pnpm instead"`, `  ⎿  Auth: OAuth`.
+  checkboxes (`☐`/`☒`, space toggles), and an `Other` row whose answer is
+  typed on the line under it. A key-hint footer sits under the frame; at
+  narrow widths the least important hints drop first and `esc dismiss`
+  always stays.
+- After answering, the dialog is erased. Approvals leave nothing (the tool
+  header's bullet turns green with the result); a note leaves
+  `  ⎿  Denied · "use pnpm instead"`; questions leave `  ⎿  Auth: OAuth`.
+- Resizes: the dialog redraws at the new width; the old frame's rows are
+  recomputed for the reflowed width and cleared row by row (never "erase
+  below" from the top-left corner, which tmux turns into scrollback).
+- SIGTERM/SIGHUP/SIGQUIT restore the terminal (cursor, termios, bracketed
+  paste, alt screen) before exiting with 128+signal.
 - Without a TTY (or when raw mode is unavailable) dialogs fall back to a plain
   numbered prompt.
 

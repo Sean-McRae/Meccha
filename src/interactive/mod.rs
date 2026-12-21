@@ -61,18 +61,18 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
         let mut run = Box::pin(agent.run_turn(prompt, &maybe_tx));
-        let mut interrupted = false;
+        let interrupted;
         if let Some(input) = input.as_ref() {
             let session = input.session();
             tokio::select! {
-                _ = &mut run => {}
+                result = &mut run => interrupted = result.subtype == "interrupted",
                 _ = session.wait_interrupt() => {
                     interrupted = true;
                 }
             }
         } else {
             tokio::select! {
-                _ = &mut run => {}
+                result = &mut run => interrupted = result.subtype == "interrupted",
                 _ = tokio::signal::ctrl_c() => {
                     interrupted = true;
                 }
@@ -262,6 +262,7 @@ fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
 }
 
 pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()> {
+    crate::input::install_exit_handlers();
     let history_path = agent.runtime.config_dir.join("history.txt");
     if let Some(parent) = history_path.parent() {
         let _ = std::fs::create_dir_all(parent);

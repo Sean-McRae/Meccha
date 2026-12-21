@@ -13,7 +13,7 @@ use crate::tools::{
     builtin_tool_defs, execute_tool, AppState, SubagentEntry, SubagentRecord, ToolContext,
     ToolOutcome,
 };
-use crate::ui::{DenyPrompter, PermissionChoice, Prompter};
+use crate::ui::{PermissionChoice, Prompter};
 use anyhow::{anyhow, Context as _, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,8 @@ struct PreparedCall {
     context: Vec<String>,
     /// ToolStart was already emitted (before its permission dialog).
     announced: bool,
+    /// The user rejected this call and stopped the turn.
+    stops_turn: bool,
 }
 
 enum MissionGateAction {
@@ -157,8 +159,50 @@ pub struct Agent {
     pub allowed_tools: Option<Vec<String>>,
     pub disallowed_tools: Vec<String>,
     pub output_schema: Option<Value>,
+    /// Subagent type (e.g. `Explore`) shown on its permission dialogs.
+    pub agent_label: Option<String>,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
+}
+
+/// Why a built-in tool's input cannot run: a missing required field, a wrong
+/// type, or a blank path/command. `None` for valid input and for MCP tools
+/// (their servers validate).
+fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
+    if name == "Agent" {
+        return None; // resumes omit fields; the tool reports its own errors
+    }
+    let def = crate::tools::builtin_tool_defs().into_iter().find(|def| def.name == name)?;
+    let Some(object) = input.as_object() else {
+        return Some("arguments must be a JSON object".to_string());
+    };
+    let required: Vec<&str> = def
+        .input_schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let properties = def.input_schema.get("properties").and_then(|v| v.as_object());
+    for key in &required {
+        let Some(value) = object.get(*key) else {
+            return Some(format!("missing required field `{key}`"));
+        };
+        let expected = properties
+            .and_then(|props| props.get(*key))
+            .and_then(|prop| prop.get("type"))
+            .and_then(|t| t.as_str());
+        if expected == Some("string") {
+            let Some(text) = value.as_str() else {
+                return Some(format!("`{key}` must be a string"));
+            };
+            // Targets must name something; content fields may be empty.
+            let names_target = key.ends_with("path") || matches!(*key, "command" | "pattern" | "url" | "query" | "skill" | "prompt");
+            if names_target && text.trim().is_empty() {
+                return Some(format!("`{key}` is empty"));
+            }
+        }
+    }
+    None
 }
 
 fn event_tx(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
@@ -285,6 +329,7 @@ impl Agent {
             allowed_tools,
             disallowed_tools,
             output_schema: None,
+            agent_label: None,
             sent_init: false,
             event_tx: None,
         }
@@ -701,6 +746,21 @@ impl Agent {
                 ))),
                 context: pre_context,
                 announced: false,
+                stops_turn: false,
+            };
+        }
+        // Reject malformed calls before anyone is asked to approve them.
+        if let Some(problem) = invalid_tool_input(name, &input) {
+            return PreparedCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                input,
+                pre_outcome: Some(ToolOutcome::err(format!(
+                    "Invalid input for {name}: {problem}. Fix the arguments and call it again."
+                ))),
+                context: pre_context,
+                announced: false,
+                stops_turn: false,
             };
         }
         let mut decision = self.permissions.check(name, &input);
@@ -729,6 +789,7 @@ impl Agent {
                 pre_outcome: None,
                 context: pre_context,
                 announced: false,
+                stops_turn: false,
             },
             Decision::Deny(reason) => PreparedCall {
                 id: id.to_string(),
@@ -737,48 +798,53 @@ impl Agent {
                 pre_outcome: Some(ToolOutcome::err(format!("Permission denied: {reason}"))),
                 context: pre_context,
                 announced: false,
+                stops_turn: false,
             },
             Decision::Ask(reason) => {
-                if !self.interactive && self.prompter.ask_permission(name, &input, &reason) == PermissionChoice::Deny {
-                    // Headless prompter always denies; use a precise message.
+                let call = |pre_outcome: Option<ToolOutcome>, input: Value, context: Vec<String>| PreparedCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    input,
+                    pre_outcome,
+                    context,
+                    announced: false,
+                    stops_turn: false,
+                };
+                if !self.interactive {
+                    // Nobody can approve: deny with a message that keeps the
+                    // model from retrying (the user sees it in the transcript).
                     let target = permission_target(name, &input);
                     let label = if target.is_empty() { name.to_string() } else { format!("{name}({target})") };
-                    return PreparedCall {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        input,
-                        pre_outcome: Some(ToolOutcome::err(format!(
-                            "Permission needed for {label} ({reason}), but interactive approval is unavailable. Pass --allowedTools, set a permission rule, or use --permission-mode bypassPermissions."
-                        ))),
-                        context: pre_context,
-                        announced: false,
-                    };
+                    let message = format!(
+                        "Permission denied for {label} ({reason}): this session cannot ask the user for approval. \
+Do not retry this call or a variant of it; continue without it, and mention in your final answer what was skipped."
+                    );
+                    return call(Some(ToolOutcome::err(message)), input, pre_context);
                 }
-                if self.interactive {
-                    let notification = self
-                        .runtime
-                        .hooks
-                        .run(
-                            "Notification",
-                            &self.session_id,
-                            &mode,
-                            &json!({
-                                "message": format!("Meccha needs approval to use {name}"),
-                                "title": "Permission required",
-                                "notification_type": "permission_required",
-                            }),
-                            Some(name),
-                        )
-                        .await;
-                    for warning in &notification.warnings {
-                        self.emit_tx(tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
-                    }
-                    for message in &notification.system_messages {
-                        self.emit_tx(tx, AgentEvent::Notice(message.clone()));
-                    }
+                let notification = self
+                    .runtime
+                    .hooks
+                    .run(
+                        "Notification",
+                        &self.session_id,
+                        &mode,
+                        &json!({
+                            "message": format!("Meccha needs approval to use {name}"),
+                            "title": "Permission required",
+                            "notification_type": "permission_required",
+                        }),
+                        Some(name),
+                    )
+                    .await;
+                for warning in &notification.warnings {
+                    self.emit_tx(tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
+                }
+                for message in &notification.system_messages {
+                    self.emit_tx(tx, AgentEvent::Notice(message.clone()));
                 }
                 // Show the tool header above the dialog so its outcome line
-                // lands under the call it decides.
+                // lands under the call it decides. (A subagent's events feed
+                // its live tree instead; its dialog is labeled with its type.)
                 self.emit_tx(
                     tx,
                     AgentEvent::ToolStart {
@@ -788,50 +854,45 @@ impl Agent {
                     },
                 );
                 event_tx(tx, AgentEvent::PromptActive(true));
-                let choice = self.prompter.ask_permission(name, &input, &reason);
+                let choice = match &self.agent_label {
+                    Some(agent) if self.depth > 0 => self.prompter.ask_subagent_permission(agent, name, &input, &reason),
+                    _ => self.prompter.ask_permission(name, &input, &reason),
+                };
                 event_tx(tx, AgentEvent::PromptActive(false));
-                let mut call = match choice {
-                    PermissionChoice::Allow => PreparedCall {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        input,
-                        pre_outcome: None,
-                        context: pre_context,
-                        announced: false,
-                    },
+                let mut prepared = match choice {
+                    PermissionChoice::Allow => call(None, input, pre_context),
+                    PermissionChoice::AllowAlways if name == "ExitPlanMode" => {
+                        // "Yes, and auto-accept edits": leave plan mode for acceptEdits.
+                        self.permissions.set_mode(PermissionMode::AcceptEdits);
+                        let outcome = ToolOutcome::ok(
+                            "Plan approved. Plan mode is off and file edits are auto-accepted. Implement the plan.",
+                        );
+                        call(Some(outcome), input, pre_context)
+                    }
                     PermissionChoice::AllowAlways => {
                         self.permissions.remember_session(name, &input);
-                        PreparedCall {
-                            id: id.to_string(),
-                            name: name.to_string(),
-                            input,
-                            pre_outcome: None,
-                            context: pre_context,
-                            announced: false,
-                        }
+                        call(None, input, pre_context)
                     }
-                    PermissionChoice::Deny | PermissionChoice::Interrupt => PreparedCall {
-                        id: id.to_string(),
-                        name: name.to_string(),
+                    PermissionChoice::Deny => {
+                        call(Some(ToolOutcome::err(crate::ui::denial_message(name, None))), input, pre_context)
+                    }
+                    PermissionChoice::DenyWithFeedback(feedback) => call(
+                        Some(ToolOutcome::err(crate::ui::denial_message(name, Some(&feedback)))),
                         input,
-                        pre_outcome: Some(ToolOutcome::err(crate::ui::denial_message(name, None))),
-                        context: pre_context,
-                        announced: false,
-                    },
-                    PermissionChoice::DenyWithFeedback(feedback) => PreparedCall {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        input,
-                        pre_outcome: Some(ToolOutcome::err(crate::ui::denial_message(
-                            name,
-                            Some(&feedback),
-                        ))),
-                        context: pre_context,
-                        announced: false,
-                    },
+                        pre_context,
+                    ),
+                    PermissionChoice::Interrupt => {
+                        let mut stopped = call(
+                            Some(ToolOutcome::err(crate::ui::interrupted_denial_message(name))),
+                            input,
+                            pre_context,
+                        );
+                        stopped.stops_turn = true;
+                        stopped
+                    }
                 };
-                call.announced = true;
-                call
+                prepared.announced = true;
+                prepared
             }
         }
     }
@@ -954,15 +1015,60 @@ impl Agent {
         outcome
     }
 
+    /// Run one batch of tool calls. The flag is true when the user stopped
+    /// the turn at a permission dialog: nothing in the batch ran, and every
+    /// call has a result explaining why, so the history stays valid.
     async fn execute_tool_batch(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         tool_uses: &[(String, String, Value)],
-    ) -> Vec<Block> {
+    ) -> (Vec<Block>, bool) {
         let ctx = self.tool_context();
+        // Calls that cannot run in parallel go one at a time: dialog, run,
+        // result. Each result lands right under the header its dialog showed.
+        let may_parallel = tool_uses.len() > 1
+            && (tool_uses.iter().any(|(_, name, _)| name == "Agent")
+                || tool_uses.iter().all(|(_, name, _)| tool_is_read_only_for_parallel(name)));
+        let mut result_blocks = Vec::with_capacity(tool_uses.len());
+        if !may_parallel {
+            for (index, (id, name, input)) in tool_uses.iter().enumerate() {
+                let call = self.prepare_tool_call(tx, id, name, input).await;
+                if call.stops_turn {
+                    let rest = self.stopped_batch(tx, std::slice::from_ref(&call), &tool_uses[index..]);
+                    result_blocks.extend(rest);
+                    return (result_blocks, true);
+                }
+                if !call.announced {
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::ToolStart {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            input: call.input.clone(),
+                        },
+                    );
+                }
+                let outcome = match &call.pre_outcome {
+                    Some(outcome) => outcome.clone(),
+                    None => execute_tool(&ctx, &call.name, &call.input).await,
+                };
+                let outcome = self.finalize_tool_call(tx, &call, outcome).await;
+                result_blocks.push(Block::ToolResult {
+                    tool_use_id: call.id.clone(),
+                    content: outcome.output,
+                    is_error: outcome.is_error,
+                });
+            }
+            return (self.after_tool_batch(tx, result_blocks).await, false);
+        }
         let mut prepared = Vec::with_capacity(tool_uses.len());
         for (id, name, input) in tool_uses {
-            prepared.push(self.prepare_tool_call(tx, id, name, input).await);
+            let call = self.prepare_tool_call(tx, id, name, input).await;
+            let stop = call.stops_turn;
+            prepared.push(call);
+            if stop {
+                return (self.stopped_batch(tx, &prepared, tool_uses), true);
+            }
         }
         for call in prepared.iter().filter(|call| !call.announced) {
             self.emit_tx(
@@ -1004,7 +1110,6 @@ impl Agent {
                 outcomes[index] = Some(execute_tool(&ctx, &call.name, &call.input).await);
             }
         }
-        let mut result_blocks = Vec::with_capacity(prepared.len());
         for (index, call) in prepared.iter().enumerate() {
             let outcome = outcomes[index]
                 .take()
@@ -1017,7 +1122,15 @@ impl Agent {
                 is_error: outcome.is_error,
             });
         }
-        // PostToolBatch: one hook per batch, before the next model request.
+        (self.after_tool_batch(tx, result_blocks).await, false)
+    }
+
+    /// PostToolBatch: one hook per batch, before the next model request.
+    async fn after_tool_batch(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        mut result_blocks: Vec<Block>,
+    ) -> Vec<Block> {
         let mode = self.permissions.current_mode().to_string();
         let batch_tools: Vec<Value> = result_blocks
             .iter()
@@ -1057,6 +1170,49 @@ impl Agent {
             });
         }
         result_blocks
+    }
+
+    /// Results for the calls of `tool_uses` (the rest of a batch) after the
+    /// user stopped the turn at the dialog of the `stops_turn` call in
+    /// `prepared`. Nothing more runs and no hooks fire. Only calls whose header is already on
+    /// screen get a result event: the rejected one (rendered silently, the
+    /// turn's interrupt line follows) and approved ones that never ran.
+    fn stopped_batch(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        prepared: &[PreparedCall],
+        tool_uses: &[(String, String, Value)],
+    ) -> Vec<Block> {
+        tool_uses
+            .iter()
+            .map(|(id, name, _)| {
+                let call = prepared.iter().find(|call| &call.id == id);
+                let content = match call {
+                    Some(call) if call.stops_turn => call
+                        .pre_outcome
+                        .as_ref()
+                        .map(|outcome| outcome.output.clone())
+                        .unwrap_or_else(|| crate::ui::interrupted_denial_message(name)),
+                    _ => crate::ui::NOT_RUN_MESSAGE.to_string(),
+                };
+                if call.is_some_and(|call| call.announced) {
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::ToolResult {
+                            tool_use_id: id.clone(),
+                            name: name.clone(),
+                            output: content.clone(),
+                            is_error: true,
+                        },
+                    );
+                }
+                Block::ToolResult {
+                    tool_use_id: id.clone(),
+                    content,
+                    is_error: true,
+                }
+            })
+            .collect()
     }
 
     async fn run_auto_review(
@@ -1453,12 +1609,12 @@ impl Agent {
                 None
             };
             let mut steered_tools = false;
-            let result_blocks = if let Some(session) = steer_session {
+            let (result_blocks, stopped) = if let Some(session) = steer_session {
                 tokio::select! {
-                    blocks = self.execute_tool_batch(tx, &tool_uses) => blocks,
+                    batch = self.execute_tool_batch(tx, &tool_uses) => batch,
                     _ = session.wait_steer() => {
                         steered_tools = true;
-                        tool_uses
+                        let blocks = tool_uses
                             .iter()
                             .map(|(id, _, _)| Block::ToolResult {
                                 tool_use_id: id.clone(),
@@ -1466,12 +1622,23 @@ impl Agent {
                                     .to_string(),
                                 is_error: true,
                             })
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        (blocks, false)
                     }
                 }
             } else {
                 self.execute_tool_batch(tx, &tool_uses).await
             };
+            if stopped {
+                // The user rejected a call to say what to do instead: record
+                // the results and end the turn; the next prompt continues.
+                let tool_message = Message::user_blocks(result_blocks);
+                self.messages.push(tool_message.clone());
+                self.persist_message(&tool_message);
+                self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
+                subtype = "interrupted".to_string();
+                break;
+            }
             if steered_tools {
                 let tool_message = Message::user_blocks(result_blocks);
                 self.messages.push(tool_message.clone());
@@ -1545,7 +1712,11 @@ impl Agent {
         result.model_usage = model_usage;
         result.stop_reason = stop_reason;
         result.structured_output = structured_output;
-        self.emit_tx(tx, AgentEvent::Result(result.clone()));
+        // A turn the user stopped at a dialog has no summary: the caller
+        // prints `Interrupted · What should Meccha do instead?`.
+        if subtype != "interrupted" {
+            self.emit_tx(tx, AgentEvent::Result(result.clone()));
+        }
         self.event_tx = None;
         result
     }
@@ -2133,8 +2304,10 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
         child_session_id.clone(),
         child_session_dir.clone(),
         child_messages,
-        Arc::new(DenyPrompter),
-        false,
+        // Subagents ask through the same dialogs as the main agent (labeled
+        // with their type); headless runs deny with a do-not-retry message.
+        ctx.prompter.clone(),
+        ctx.runtime.interactive,
         ctx.depth + 1,
         child_max_turns,
         system_prompt,
@@ -2143,6 +2316,7 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
         def.disallowed_tools.clone(),
     );
     child.output_schema = output_schema;
+    child.agent_label = Some(agent_type.clone());
     let (child_tx, mut child_rx) = unbounded_channel::<AgentEvent>();
     let state_forward = ctx.state.clone();
     let parent_tx_forward = ctx.event_tx.clone();
@@ -2350,6 +2524,26 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_tool_input_is_rejected_before_asking() {
+        let bad = |name: &str, input: Value| invalid_tool_input(name, &input);
+        assert_eq!(bad("Write", json!({"file_path": "", "content": "x"})).as_deref(), Some("`file_path` is empty"));
+        assert_eq!(bad("Write", json!({"content": "x"})).as_deref(), Some("missing required field `file_path`"));
+        assert_eq!(bad("Bash", json!({"command": "  "})).as_deref(), Some("`command` is empty"));
+        assert_eq!(bad("Edit", json!({"file_path": 3, "old_string": "a", "new_string": "b"})).as_deref(), Some("`file_path` must be a string"));
+        // Empty content and replacement strings are legitimate.
+        assert_eq!(bad("Write", json!({"file_path": "a.txt", "content": ""})), None);
+        assert_eq!(bad("Edit", json!({"file_path": "a", "old_string": "x", "new_string": ""})), None);
+        assert_eq!(bad("mcp__x__y", json!({})), None);
+    }
+
+    #[test]
+    fn rejected_calls_tell_the_model_to_wait() {
+        let message = crate::ui::interrupted_denial_message("Bash");
+        assert!(message.starts_with(crate::ui::USER_DENIED_PREFIX));
+        assert!(message.contains("wait for the user's next message"));
+    }
 
     #[test]
     fn token_estimate_grows_with_messages() {

@@ -7,7 +7,8 @@
 //!
 //! Keys: ↑/↓ (or k/j, Tab/Shift+Tab) move, Enter confirms, number keys jump
 //! and confirm, Space toggles in multi-select, Esc cancels, Ctrl+C
-//! interrupts. Rows marked editable accept inline text while focused.
+//! interrupts, Ctrl+O expands a trimmed body into a scrollable view. Rows
+//! marked editable accept inline text while focused.
 
 use crate::input::{Key, KeyReader, LineEditor};
 use crate::theme::{self, glyph};
@@ -24,13 +25,11 @@ pub struct Choice {
     pub input: Option<ChoiceInput>,
 }
 
+/// Typed text shown on its own line under the row's label while focused.
 #[derive(Clone, Debug)]
 pub struct ChoiceInput {
     /// Dim text shown while nothing has been typed.
     pub placeholder: String,
-    /// `true`: typed text replaces the label ("Other" rows).
-    /// `false`: typed text appears on its own line under the label.
-    pub replaces_label: bool,
 }
 
 impl Choice {
@@ -49,10 +48,9 @@ impl Choice {
         self
     }
 
-    pub fn editable(mut self, placeholder: impl Into<String>, replaces_label: bool) -> Self {
+    pub fn editable(mut self, placeholder: impl Into<String>) -> Self {
         self.input = Some(ChoiceInput {
             placeholder: placeholder.into(),
-            replaces_label,
         });
         self
     }
@@ -68,17 +66,22 @@ pub struct SelectSpec<'a> {
     /// Muted text at the right end of the frame's top border (e.g. `1/3`).
     pub title_right: Option<String>,
     /// Content above the question, laid out for the given width (each line
-    /// must fit). May be trimmed to fit the screen height.
+    /// must fit). Trimmed to `body_limit` lines and to the screen height;
+    /// Ctrl+O shows all of it in a scrollable view.
     pub body: Option<BodyFn<'a>>,
+    /// Most body lines shown before `… +N lines (ctrl+o to expand)`.
+    pub body_limit: usize,
     /// The question, shown right above the choices.
     pub question: Option<String>,
     pub choices: Vec<Choice>,
     pub multi: bool,
     pub initial: usize,
-    /// Single-key shortcuts that confirm a row (e.g. `y` → 0), only when no
-    /// editable row is focused.
+    /// Single-key shortcuts (e.g. `y` → 0), only when no editable row is
+    /// focused. A shortcut to a plain row confirms it; one to an editable row
+    /// focuses it and types the key.
     pub hotkeys: Vec<(char, usize)>,
-    /// Footer key hints shown under the choices.
+    /// Footer key hints shown under the choices, most important last: at
+    /// narrow widths hints are dropped from the front.
     pub hints: Vec<(&'static str, &'static str)>,
     pub color: bool,
 }
@@ -89,6 +92,7 @@ impl<'a> SelectSpec<'a> {
             title: None,
             title_right: None,
             body: None,
+            body_limit: usize::MAX,
             question: None,
             choices,
             multi: false,
@@ -173,11 +177,13 @@ impl Dialog {
         let mut state = State::new(spec);
         loop {
             let (width, height) = screen_size();
-            let lines = render(spec, &state, width, height);
-            self.painter.draw(&lines, width, spec.color);
-            let key = match self.reader.read(Duration::from_millis(200)) {
+            let frame = render(spec, &state, width, height);
+            state.scroll = state.scroll.min(frame.max_scroll);
+            state.page = frame.page;
+            self.painter.draw(&frame.lines, width, spec.color);
+            let key = match self.reader.read(Duration::from_millis(100)) {
                 Ok(Some(key)) => key,
-                Ok(None) => continue, // re-check size; redraw is cheap and flicker-free
+                Ok(None) => continue, // re-check size; redraw only when something changed
                 Err(()) => {
                     self.painter.erase();
                     return SelectOutcome::Cancelled;
@@ -192,6 +198,12 @@ impl Dialog {
             }
         }
     }
+
+    /// Ask the running turn to stop (the caller decided an answer means
+    /// "stop and let me say what to do instead").
+    pub fn interrupt_turn(&self) {
+        self.reader.interrupt_turn();
+    }
 }
 
 impl Drop for Dialog {
@@ -203,23 +215,24 @@ impl Drop for Dialog {
     }
 }
 
-/// Terminal size (columns, rows) with sane floors.
+/// Terminal size (columns, rows) read fresh from the terminal (not cached:
+/// a resize must be seen before the next redraw or erase).
 fn screen_size() -> (usize, usize) {
-    let width = theme::terminal_width();
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rows = if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_row > 0 {
-        ws.ws_row as usize
+    let (cols, rows) = if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+        (ws.ws_col as usize, ws.ws_row as usize)
     } else {
-        24
+        (theme::terminal_width(), 24)
     };
-    (width.max(20), rows.max(8))
+    (cols.max(20), rows.max(8))
 }
 
 // ── Painter ─────────────────────────────────────────────────────────────────
 
-/// Draws a block of lines in place and remembers its height so it can be
-/// redrawn or erased. Lines never exceed the width they were drawn for, so
-/// one line is one row, unless the terminal was resized since.
+/// Draws a block of lines in place and remembers exactly what it drew so it
+/// can be redrawn or erased. Lines never exceed the width they were drawn
+/// for; when the terminal is resized afterwards, reflowing terminals re-wrap
+/// each drawn row, so the rows to rewind are recomputed at the new width.
 #[derive(Default)]
 struct Painter {
     /// Visible width of each drawn line.
@@ -234,6 +247,30 @@ fn rows_for(widths: &[usize], width: usize) -> usize {
     widths.iter().map(|w| w.div_ceil(width).max(1)).sum()
 }
 
+/// Move from the row below a block of `rows` rows to the block's first row.
+fn up(rows: usize) -> String {
+    if rows == 0 {
+        "\r".to_string()
+    } else {
+        format!("\r\x1b[{rows}A")
+    }
+}
+
+/// Blank `rows` rows starting at the cursor's row and return to it. Rows are
+/// cleared one by one instead of with "erase below": at the top-left corner
+/// tmux turns "erase below" into "push the screen into scrollback", which
+/// would leave the whole dialog in the history.
+fn clear_rows(rows: usize) -> String {
+    let mut out = String::from("\r\x1b[2K");
+    for _ in 1..rows {
+        out.push_str("\x1b[1B\x1b[2K");
+    }
+    if rows > 1 {
+        out.push_str(&format!("\x1b[{}A", rows - 1));
+    }
+    out
+}
+
 impl Painter {
     fn write(&self, text: &str) {
         let mut out = std::io::stdout().lock();
@@ -241,28 +278,26 @@ impl Painter {
         let _ = out.flush();
     }
 
-    fn rewind(&self, width: usize) -> String {
-        let rows = rows_for(&self.drawn, width);
-        if rows == 0 {
-            "\r".to_string()
-        } else {
-            format!("\r\x1b[{rows}A")
-        }
-    }
-
     fn draw(&mut self, lines: &[String], width: usize, color: bool) {
         if lines == self.last.as_slice() && width == self.last_width {
             return;
         }
+        let old_rows = rows_for(&self.drawn, width);
         // Synchronized update: terminals that support it swap the frame
         // atomically; the rest overwrite line by line without clearing first.
         let mut out = String::from("\x1b[?2026h");
-        out.push_str(&self.rewind(width));
+        out.push_str(&up(old_rows));
+        if width != self.last_width && old_rows > 0 {
+            // The old frame re-wrapped: blank all of it before drawing, since
+            // its fragments do not line up with the new rows.
+            out.push_str(&clear_rows(old_rows));
+        }
         for line in lines {
             out.push_str("\x1b[2K");
             out.push_str(&theme::paint_canvas(line, color));
             out.push_str("\r\n");
         }
+        // Below the last line (never the top-left corner): safe to clear.
         out.push_str("\x1b[J\x1b[?2026l");
         self.write(&out);
         self.drawn = lines.iter().map(|l| theme::visible_width(l)).collect();
@@ -275,7 +310,8 @@ impl Painter {
             return;
         }
         let (width, _) = screen_size();
-        let out = format!("{}\x1b[J", self.rewind(width));
+        let rows = rows_for(&self.drawn, width);
+        let out = format!("\x1b[?2026h{}{}\x1b[?2026l", up(rows), clear_rows(rows));
         self.write(&out);
         self.drawn.clear();
         self.last.clear();
@@ -288,6 +324,11 @@ struct State {
     focus: usize,
     checked: Vec<bool>,
     editors: Vec<LineEditor>,
+    /// The body is shown in full, scrolled to `scroll` (Ctrl+O).
+    expanded: bool,
+    scroll: usize,
+    /// Body rows visible in the expanded view, from the last render.
+    page: usize,
 }
 
 impl State {
@@ -297,6 +338,9 @@ impl State {
             focus: spec.initial.min(n.saturating_sub(1)),
             checked: vec![false; n],
             editors: (0..n).map(|_| LineEditor::default()).collect(),
+            expanded: false,
+            scroll: 0,
+            page: 1,
         }
     }
 
@@ -337,6 +381,36 @@ impl State {
             return Some(SelectOutcome::Cancelled);
         }
         let editing = self.editing(spec);
+        if key == Key::Ctrl('o') && spec.body.is_some() {
+            self.expanded = !self.expanded;
+            self.scroll = 0;
+            return None;
+        }
+        if self.expanded {
+            // The expanded body owns the vertical keys; Esc collapses it.
+            let page = self.page.max(1);
+            match key {
+                Key::Esc => {
+                    self.expanded = false;
+                    return None;
+                }
+                Key::Up => self.scroll = self.scroll.saturating_sub(1),
+                Key::Down => self.scroll += 1,
+                Key::PageUp => self.scroll = self.scroll.saturating_sub(page),
+                Key::PageDown => self.scroll += page,
+                Key::Char('k') if !editing => self.scroll = self.scroll.saturating_sub(1),
+                Key::Char('j') if !editing => self.scroll += 1,
+                Key::Home if !editing => self.scroll = 0,
+                Key::End if !editing => self.scroll = usize::MAX / 2,
+                _ => return self.handle_list(spec, key, editing),
+            }
+            return None;
+        }
+        self.handle_list(spec, key, editing)
+    }
+
+    fn handle_list(&mut self, spec: &SelectSpec, key: Key, editing: bool) -> Option<SelectOutcome> {
+        let n = spec.choices.len();
         match key {
             Key::Ctrl('c') => return Some(SelectOutcome::Interrupted),
             Key::Esc => return Some(SelectOutcome::Cancelled),
@@ -377,23 +451,19 @@ impl State {
             }
             Key::Char(ch) => {
                 let lower = ch.to_ascii_lowercase();
-                if let Some(&(_, index)) = spec.hotkeys.iter().find(|(k, _)| *k == lower) {
-                    if index < n {
-                        self.focus = index;
-                        if spec.choices[index].input.is_none() {
-                            return Some(self.confirm(spec, index));
-                        }
-                    }
-                } else if !ch.is_control() {
-                    // Typing on a list that has an editable row jumps there.
-                    if let Some(index) = spec.choices.iter().position(|c| c.input.is_some()) {
-                        if !ch.is_ascii_digit() && ch != ' ' {
-                            self.focus = index;
-                            let _ = self.editors[index].apply(&Key::Char(ch));
-                            if spec.multi {
-                                self.checked[index] = true;
-                            }
-                        }
+                let hotkey = spec.hotkeys.iter().find(|(k, _)| *k == lower).map(|&(_, i)| i).filter(|&i| i < n);
+                if let Some(index) = hotkey.filter(|&i| spec.choices[i].input.is_none()) {
+                    self.focus = index;
+                    return Some(self.confirm(spec, index));
+                }
+                // Typing jumps to the editable row (the hotkey's, or the
+                // first) and the key becomes the first character of the text.
+                let target = hotkey.or_else(|| spec.choices.iter().position(|c| c.input.is_some()));
+                if let Some(index) = target.filter(|_| !ch.is_control() && !ch.is_ascii_digit() && ch != ' ') {
+                    self.focus = index;
+                    let _ = self.editors[index].apply(&Key::Char(ch));
+                    if spec.multi {
+                        self.checked[index] = true;
                     }
                 }
             }
@@ -453,10 +523,7 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
     let mut lines = Vec::new();
 
     let editor = &state.editors[index];
-    let input = choice.input.as_ref();
     let typed = !editor.text.is_empty();
-    // Rows whose label is replaced by the typed text.
-    let inline_text = input.map(|i| i.replaces_label).unwrap_or(false) && (typed || focused);
     let head = |first: &str| {
         let check = if spec.multi {
             let hex = if state.checked[index] { theme::SUCCESS } else { theme::MUTED };
@@ -469,34 +536,16 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
             theme::paint_hex(if focused { theme::BRAND_BRIGHT } else { theme::MUTED }, &format!("{number} "), color)
         )
     };
-    if inline_text {
-        let pieces = input_lines(
-            &editor.text,
-            editor.cursor,
-            focused,
-            &input.unwrap().placeholder,
-            text_w,
-            color,
-        );
-        for (i, piece) in pieces.into_iter().enumerate() {
-            if i == 0 {
-                lines.push(head(&piece));
-            } else {
-                lines.push(format!("{indent}{piece}"));
-            }
-        }
-    } else {
-        for (i, part) in theme::wrap_plain(&choice.label, text_w).iter().enumerate() {
-            let styled = if focused {
-                theme::paint_bold(label_color, part, color)
-            } else {
-                theme::paint_hex(label_color, part, color)
-            };
-            if i == 0 {
-                lines.push(head(&styled));
-            } else {
-                lines.push(format!("{indent}{styled}"));
-            }
+    for (i, part) in theme::wrap_plain(&choice.label, text_w).iter().enumerate() {
+        let styled = if focused {
+            theme::paint_bold(label_color, part, color)
+        } else {
+            theme::paint_hex(label_color, part, color)
+        };
+        if i == 0 {
+            lines.push(head(&styled));
+        } else {
+            lines.push(format!("{indent}{styled}"));
         }
     }
     if let Some(description) = &choice.description {
@@ -504,8 +553,8 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
             lines.push(format!("{indent}{}", theme::paint_hex(theme::MUTED, &part, color)));
         }
     }
-    if let Some(input) = input {
-        if !input.replaces_label && (focused || typed) {
+    if let Some(input) = &choice.input {
+        if focused || typed {
             for piece in input_lines(&editor.text, editor.cursor, focused, &input.placeholder, text_w, color) {
                 lines.push(format!("{indent}{piece}"));
             }
@@ -570,10 +619,30 @@ fn input_lines(text: &str, cursor: usize, focused: bool, placeholder: &str, widt
     lines
 }
 
+/// A laid-out dialog.
+struct Frame {
+    lines: Vec<String>,
+    /// Largest useful body scroll offset in the expanded view.
+    max_scroll: usize,
+    /// Body rows shown per page in the expanded view.
+    page: usize,
+}
+
+/// Key hints that fit in `width`, dropping the least important (first) ones.
+fn fit_hints(hints: &[(&str, &str)], width: usize, color: bool) -> String {
+    for start in 0..hints.len() {
+        let line = theme::key_hints(&hints[start..], color);
+        if theme::visible_width(&line) <= width {
+            return line;
+        }
+    }
+    theme::truncate_visible(&theme::key_hints(&hints[hints.len().saturating_sub(1)..], color), width)
+}
+
 /// Build the full frame: optional border, body, question, choices, hints.
 /// Every returned line fits in `width` columns and the total fits in
 /// `height - 1` rows.
-fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Vec<String> {
+fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Frame {
     let color = spec.color;
     let framed = spec.title.is_some();
     let inner = if framed { body_width(width) } else { width.saturating_sub(4).max(10) };
@@ -595,27 +664,44 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Vec<
     let hints = if spec.hints.is_empty() {
         None
     } else {
-        Some(theme::truncate_visible(&theme::key_hints(&spec.hints, color), width.saturating_sub(2)))
+        Some(fit_hints(&spec.hints, width.saturating_sub(2), color))
     };
 
     // Height budget: frame (2 borders + top/bottom padding) + body + blank +
     // question + choices + hints.
-    let chrome = if framed { 4 } else { 0 } + usize::from(hints.is_some()) * 1;
+    let chrome = if framed { 4 } else { 0 } + usize::from(hints.is_some());
     let gap = usize::from(!body.is_empty() && (!question.is_empty() || !choice_blocks.is_empty()));
     let budget = height.saturating_sub(1).max(6);
     let choice_rows: usize = choice_blocks.iter().map(Vec::len).sum();
     let fixed = chrome + question.len() + gap;
-    // Trim the body first, keeping its head and a `… +N lines` marker.
     let room_for_body = budget.saturating_sub(fixed + choice_rows);
-    if body.len() > room_for_body {
-        let keep = room_for_body.saturating_sub(1);
-        let hidden = body.len() - keep;
-        body.truncate(keep);
-        if room_for_body > 0 {
-            body.push(format!(
-                "  {}",
-                theme::paint_hex(theme::MUTED, &format!("… +{hidden} lines"), color)
-            ));
+    let muted = |s: &str| format!("  {}", theme::paint_hex(theme::MUTED, s, color));
+    let mut max_scroll = 0;
+    let mut page = 1;
+    if state.expanded && !body.is_empty() {
+        // Scrollable window over the whole body, with a status line.
+        let total = body.len();
+        page = room_for_body.saturating_sub(1).max(1);
+        max_scroll = total.saturating_sub(page);
+        let start = state.scroll.min(max_scroll);
+        let end = (start + page).min(total);
+        body = body[start..end].to_vec();
+        let status = if total > page {
+            format!("{}–{} of {total} · ↑↓ scroll · ctrl+o collapse", start + 1, end)
+        } else {
+            "ctrl+o collapse".to_string()
+        };
+        body.push(muted(&status));
+    } else {
+        // Trim to the limit and the room, keeping the head and a marker.
+        let limit = spec.body_limit.min(room_for_body);
+        if body.len() > limit {
+            let keep = limit.saturating_sub(1);
+            let hidden = body.len() - keep;
+            body.truncate(keep);
+            if limit > 0 {
+                body.push(muted(&format!("… +{hidden} lines (ctrl+o to expand)")));
+            }
         }
     }
     // Then window the choices around the focused row.
@@ -713,7 +799,7 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Vec<
     if let Some(hints) = hints {
         lines.push(format!("  {hints}"));
     }
-    lines
+    Frame { lines, max_scroll, page }
 }
 
 /// `╭─ Title ─────────── 1/3 ─╮`
@@ -784,7 +870,7 @@ mod tests {
     #[test]
     fn editable_row_takes_text() {
         let mut s = spec(&["Yes", "No"]);
-        s.choices.push(Choice::new("Other").editable("Type something", true));
+        s.choices.push(Choice::new("Other").editable("Type something"));
         let mut st = State::new(&s);
         // Typing a letter jumps to the editable row.
         st.handle(&s, Key::Char('h'));
@@ -809,7 +895,7 @@ mod tests {
     fn frame_fits_width_and_height() {
         let long = "a very long option label that will certainly need to wrap across lines at narrow widths";
         let mut s = SelectSpec::new(
-            vec![Choice::new(long).describe(long), Choice::new("short"), Choice::new("other").editable("Type", true)],
+            vec![Choice::new(long).describe(long), Choice::new("short"), Choice::new("other").editable("Type")],
             false,
         );
         s.title = Some("Bash command".into());
@@ -819,7 +905,7 @@ mod tests {
         s.hints = vec![("enter", "select"), ("esc", "cancel")];
         let st = State::new(&s);
         for (width, height) in [(40, 12), (60, 20), (110, 40), (200, 50)] {
-            let lines = render(&s, &st, width, height);
+            let lines = render(&s, &st, width, height).lines;
             assert!(lines.len() < height, "{width}x{height}: {} lines", lines.len());
             for line in &lines {
                 assert!(theme::visible_width(line) <= width, "{width}: {line:?}");
@@ -845,5 +931,92 @@ mod tests {
     #[test]
     fn rows_account_for_wrapping() {
         assert_eq!(rows_for(&[10, 0, 25], 10), 1 + 1 + 3);
+        // An 80-column frame row after narrowing to 50 takes two rows.
+        assert_eq!(rows_for(&[80; 11], 50), 22);
+        assert_eq!(rows_for(&[50; 13], 110), 13);
+    }
+
+    #[test]
+    fn erase_never_uses_erase_below() {
+        // "\e[J" at the top-left corner makes tmux push the screen into
+        // scrollback; erasing clears row by row instead.
+        let seq = clear_rows(3);
+        assert!(!seq.contains("\x1b[J"));
+        assert_eq!(seq.matches("\x1b[2K").count(), 3);
+        assert!(seq.ends_with("\x1b[2A"));
+    }
+
+    #[test]
+    fn hotkey_to_editable_row_types_the_key() {
+        let mut s = spec(&["Yes", "Always"]);
+        s.choices.push(Choice::new("No").editable("note"));
+        s.hotkeys = vec![('y', 0), ('n', 2)];
+        let mut st = State::new(&s);
+        for ch in "no files 日本語 🎉 please".chars() {
+            assert_eq!(st.handle(&s, Key::Char(ch)), None);
+        }
+        assert_eq!(st.focus, 2);
+        // `y` inside the note is text, not "Yes".
+        st.handle(&s, Key::Char('y'));
+        assert_eq!(
+            st.handle(&s, Key::Enter),
+            Some(SelectOutcome::Chosen { index: 2, text: "no files 日本語 🎉 pleasey".into() })
+        );
+        // Outside the note, `y` still chooses Yes.
+        let mut st = State::new(&s);
+        assert_eq!(st.handle(&s, Key::Char('y')), Some(SelectOutcome::Chosen { index: 0, text: String::new() }));
+    }
+
+    fn long_body_spec() -> SelectSpec<'static> {
+        let mut s = spec(&["Yes", "No"]);
+        s.title = Some("Create file".into());
+        s.body = Some(Box::new(|_| (1..=52).map(|i| format!("line {i}")).collect()));
+        s.body_limit = 16;
+        s
+    }
+
+    #[test]
+    fn long_body_collapses_with_expand_hint() {
+        let s = long_body_spec();
+        let st = State::new(&s);
+        let frame = render(&s, &st, 80, 40);
+        let text = frame.lines.join("\n");
+        assert!(text.contains("line 15"));
+        assert!(!text.contains("line 16 "));
+        assert!(text.contains("… +37 lines (ctrl+o to expand)"), "{text}");
+    }
+
+    #[test]
+    fn ctrl_o_expands_and_arrows_scroll() {
+        let s = long_body_spec();
+        let mut st = State::new(&s);
+        st.handle(&s, Key::Ctrl('o'));
+        assert!(st.expanded);
+        let frame = render(&s, &st, 80, 30);
+        assert!(frame.lines.len() < 30);
+        assert!(frame.max_scroll > 0);
+        st.page = frame.page;
+        st.handle(&s, Key::PageDown);
+        st.handle(&s, Key::Down);
+        assert_eq!(st.scroll, frame.page + 1);
+        // Focus did not move, and Esc only collapses.
+        assert_eq!(st.focus, 0);
+        assert_eq!(st.handle(&s, Key::Esc), None);
+        assert!(!st.expanded);
+        st.handle(&s, Key::Ctrl('o'));
+        st.scroll = 1000;
+        let frame = render(&s, &st, 80, 30);
+        assert!(frame.lines.join("\n").contains("line 52"));
+        // Enter still answers while expanded.
+        assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 0, text: String::new() }));
+    }
+
+    #[test]
+    fn narrow_hints_keep_the_way_out() {
+        let hints = [("↑↓", "navigate"), ("enter", "select"), ("esc", "dismiss")];
+        let fitted = fit_hints(&hints, 36, false);
+        assert!(fitted.contains("esc dismiss"), "{fitted}");
+        assert!(theme::visible_width(&fitted) <= 36);
+        assert!(fit_hints(&hints, 80, false).contains("navigate"));
     }
 }

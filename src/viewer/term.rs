@@ -42,6 +42,11 @@ fn install_panic_hook() {
     });
 }
 
+/// True while a viewer holds the alternate screen.
+pub fn is_active() -> bool {
+    SAVED.lock().map(|saved| saved.is_some()).unwrap_or(false)
+}
+
 /// True when the viewer can take over the terminal.
 pub fn available() -> bool {
     std::io::stdin().is_terminal()

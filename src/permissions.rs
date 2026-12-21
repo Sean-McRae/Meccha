@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -349,7 +349,8 @@ pub struct PermissionEngine {
     ask: Vec<Rule>,
     pub cwd: PathBuf,
     additional_dirs: Vec<PathBuf>,
-    session_allowed: Mutex<HashSet<String>>,
+    /// "Don't ask again" grants, shared with subagents' engines.
+    session_allowed: Arc<Mutex<HashSet<String>>>,
     pub interactive: bool,
 }
 
@@ -381,7 +382,7 @@ impl PermissionEngine {
             ask,
             cwd,
             additional_dirs,
-            session_allowed: Mutex::new(HashSet::new()),
+            session_allowed: Arc::new(Mutex::new(HashSet::new())),
             interactive,
         }
     }
@@ -399,7 +400,7 @@ impl PermissionEngine {
             ask: self.ask.clone(),
             cwd: self.cwd.clone(),
             additional_dirs: self.additional_dirs.clone(),
-            session_allowed: Mutex::new(HashSet::new()),
+            session_allowed: self.session_allowed.clone(),
             interactive: false,
         }
     }
@@ -438,7 +439,7 @@ impl PermissionEngine {
         }
         if tool == "Bash" {
             let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(words) = simple_command_words(command) {
+            if let Some(words) = grant_words(command) {
                 let joined = words.join(" ");
                 return allowed.iter().any(|key| {
                     key.strip_prefix("bash\0").is_some_and(|prefix| {
@@ -653,6 +654,41 @@ fn simple_command_words(command: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+/// Words of the command a grant is about: a simple command, or the first
+/// command of a pipeline whose later stages only filter its output
+/// (`pytest -q | tail -20`). Anything that chains, redirects, or substitutes
+/// returns `None` and is granted exactly.
+fn grant_words(command: &str) -> Option<Vec<String>> {
+    if let Some(words) = simple_command_words(command) {
+        return Some(words);
+    }
+    // `2>&1` before a pipe only merges stderr into the filtered output.
+    let command = command.replace(" 2>&1 |", " |");
+    let command = command.as_str();
+    if command.contains(['\n', ';', '&', '<', '>', '`', '$', '(', ')', '{', '}', '\\']) || command.contains("||") {
+        return None;
+    }
+    let mut stages = command.split('|');
+    let words = simple_command_words(stages.next()?)?;
+    let filters_only = stages.all(|stage| {
+        let args: Vec<&str> = stage.split_whitespace().collect();
+        let flags_only = args.iter().skip(1).all(|a| a.starts_with('-'));
+        match args.first().copied() {
+            Some("tail" | "head" | "grep" | "egrep" | "wc" | "cat" | "less" | "cut" | "tr") => true,
+            Some("uniq") => flags_only,
+            Some("sort") => !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--output")),
+            // Only `sed -n '1,20p'`-style printing.
+            Some("sed") => {
+                args.len() == 3
+                    && args[1] == "-n"
+                    && args[2].trim_matches(['\'', '"']).chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | 'p'))
+            }
+            _ => false,
+        }
+    });
+    filters_only.then_some(words)
+}
+
 /// The scope of a "don't ask again" answer for this call. The permission
 /// dialog shows it verbatim, and [`PermissionEngine::remember_session`]
 /// applies exactly this scope.
@@ -661,9 +697,17 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
     match tool {
         "Bash" => {
             let command = str_field("command");
-            if let Some(words) = simple_command_words(&command) {
+            if let Some(words) = grant_words(&command) {
                 let first = words[0].as_str();
                 let quoted = |w: &str| w.contains(['"', '\'']);
+                // `python3 -m pytest`: the module is the program.
+                if matches!(first, "python" | "python3") && words.get(1).map(String::as_str) == Some("-m") {
+                    if let Some(module) = words.get(2).filter(|m| {
+                        !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                    }) {
+                        return SessionGrant::BashPrefix(format!("{first} -m {module}"));
+                    }
+                }
                 if !NO_PREFIX_TOOLS.contains(&first) && !quoted(first) {
                     let prefix = match words.get(1) {
                         Some(sub)
@@ -785,6 +829,28 @@ mod tests {
         ));
         e.remember_session("Edit", &json!({"file_path": "src/a.rs"}));
         assert_eq!(e.check("Write", &json!({"file_path": "src/b.rs"})), Decision::Allow);
+    }
+
+    #[test]
+    fn piped_filters_grant_the_first_command() {
+        let cwd = Path::new("/work/project");
+        let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
+        assert_eq!(grant("python3 -m pytest -q | tail -20"), SessionGrant::BashPrefix("python3 -m pytest".into()));
+        assert_eq!(grant("cargo test 2>&1 | tail -5"), SessionGrant::BashPrefix("cargo test".into()));
+        assert!(matches!(grant("cargo test 2>&1"), SessionGrant::Exact { .. }));
+        assert_eq!(grant("npm test | grep -v warn | head -n 40"), SessionGrant::BashPrefix("npm test".into()));
+        assert_eq!(grant("pytest | sed -n '1,20p'"), SessionGrant::BashPrefix("pytest".into()));
+        for exact in ["pytest | sh", "pytest | sort -o out", "pytest | sed -n 'w x'", "pytest | uniq a b", "make; ls | wc", "pytest || tail"] {
+            assert!(matches!(grant(exact), SessionGrant::Exact { .. }), "{exact}");
+        }
+        assert!(matches!(grant("python3 script.py"), SessionGrant::Exact { .. }));
+
+        let e = engine(PermissionMode::Default);
+        e.remember_session("Bash", &json!({"command": "python3 -m pytest -q | tail -20"}));
+        assert_eq!(e.check("Bash", &json!({"command": "python3 -m pytest tests/ | tail -n 5"})), Decision::Allow);
+        assert_eq!(e.check("Bash", &json!({"command": "python3 -m pytest -x"})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "python3 -m pytest | sh"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "python3 -c 'x'"})), Decision::Ask(_)));
         assert!(matches!(e.check("Write", &json!({"file_path": "/etc/passwd"})), Decision::Ask(_)));
     }
 
