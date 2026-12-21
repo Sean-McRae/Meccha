@@ -47,9 +47,23 @@ fn doc_width(cols: usize) -> usize {
 
 // ── Inline (non-TTY) renderings ─────────────────────────────────────────────
 
+/// Events of the main session: the live history, plus everything before a
+/// compaction recovered from the append-only session log at `log`.
+fn main_events(messages: &[Message], log: Option<&Path>) -> Vec<Event> {
+    let text = log.and_then(|path| std::fs::read_to_string(path).ok());
+    lines::session_events(messages, text.as_deref())
+}
+
 /// The whole transcript as lines for printing into scrollback.
-pub fn transcript_lines(messages: &[Message], records: &[SubagentRecord], cwd: &Path, width: usize, color: bool) -> Vec<String> {
-    let mut events = lines::events_from_messages(messages);
+pub fn transcript_lines(
+    messages: &[Message],
+    log: Option<&Path>,
+    records: &[SubagentRecord],
+    cwd: &Path,
+    width: usize,
+    color: bool,
+) -> Vec<String> {
+    let mut events = main_events(messages, log);
     lines::link_subagents(&mut events, &records);
     let ctx = RenderCtx { width, color, cwd, subagents: records };
     lines::build_doc(&events, &ctx, Fold::None, &HashSet::new()).lines
@@ -97,6 +111,9 @@ struct DocView {
     top: usize,
     /// Scroll to the end on the next layout (transcript opens at the bottom).
     pin_end: bool,
+    /// Body height of the last layout, to tell whether the view sat at the
+    /// bottom before a resize or rebuild.
+    last_body_h: usize,
     /// Selected item, as an event index.
     sel: Option<usize>,
     toggled: HashSet<usize>,
@@ -114,6 +131,7 @@ impl DocView {
             dirty: true,
             top: 0,
             pin_end,
+            last_body_h: 0,
             sel: None,
             toggled: HashSet::new(),
             search: Search::default(),
@@ -173,6 +191,9 @@ impl App {
         let records = &self.records;
         let cwd = self.cwd.clone();
         let Some(View::Doc(view)) = self.stack.last_mut() else { return };
+        // A view resting at the bottom stays there through resizes.
+        let at_end = view.last_body_h > 0 && view.top >= pager::max_top(view.doc.len(), view.last_body_h);
+        view.last_body_h = body_h;
         if view.dirty || view.built_width != width {
             // Anchor the reading position on the event at the top.
             let anchor = if view.built_width == 0 {
@@ -203,7 +224,7 @@ impl App {
                     .or_else(|| pager::next_hit(&view.search.hits, view.top));
             }
         }
-        if view.pin_end {
+        if view.pin_end || at_end {
             view.top = pager::max_top(view.doc.len(), body_h);
             view.pin_end = false;
         }
@@ -246,20 +267,20 @@ impl App {
                 } else if view.search.hits.is_empty() {
                     "no matches".to_string()
                 } else {
-                    format!("{} match{}", view.search.hits.len(), if view.search.hits.len() == 1 { "" } else { "es" })
+                    plural_es(view.search.hits.len(), "match")
                 };
                 let left = format!("/{typed}{}", if color { "\x1b[7m \x1b[0m" } else { "_" });
                 let right = theme::key_hints(&[("enter", "done"), ("esc", "cancel")], color);
                 let right = if status.is_empty() { right } else { format!("{}  {right}", theme::paint_hex(theme::MUTED, &status, color)) };
                 bar(&left, &right, span)
             }
-            _ => footer_bar(&hints, &position, span, color),
+            _ => footer_bar(&hints, &position.0, &position.1, span, color),
         };
         out.push(footer);
         out
     }
 
-    fn list_frame(&self, list: &ListView, cols: usize, body_h: usize) -> (String, String, Vec<String>, Vec<(&'static str, &'static str)>, String) {
+    fn list_frame(&self, list: &ListView, cols: usize, body_h: usize) -> Frame {
         let color = self.color;
         let width = doc_width(cols) + GUTTER;
         let title = format!(
@@ -282,10 +303,10 @@ impl App {
         let body: Vec<String> = rows.into_iter().skip(top).take(body_h).collect();
         let hints = vec![("↑↓", "select"), ("enter", "open"), ("esc", "close")];
         let position = if self.order.len() > 1 { format!("{} of {}", list.sel + 1, self.order.len()) } else { String::new() };
-        (title, String::new(), body, hints, position)
+        (title, String::new(), body, hints, (position.clone(), position))
     }
 
-    fn doc_frame(&self, view: &DocView, cols: usize, body_h: usize) -> (String, String, Vec<String>, Vec<(&'static str, &'static str)>, String) {
+    fn doc_frame(&self, view: &DocView, cols: usize, body_h: usize) -> Frame {
         let color = self.color;
         let (title, right) = match view.kind {
             DocKind::Transcript => {
@@ -316,10 +337,14 @@ impl App {
                 (title, right)
             }
         };
+        // The pointer sits on the block's first visible row, so a long block
+        // scrolled past its header still shows as selected.
         let sel_line = view
             .sel
             .and_then(|event| view.doc.item_for_event(event))
-            .map(|i| view.doc.items[i].start);
+            .map(|i| &view.doc.items[i])
+            .filter(|item| item.end > view.top)
+            .map(|item| item.start.max(view.top));
         let current_hit = view.search.current.and_then(|c| view.search.hits.get(c));
         let mut body = Vec::with_capacity(body_h);
         for line_no in view.top..(view.top + body_h).min(view.doc.len()) {
@@ -369,14 +394,17 @@ impl App {
                 hints.push(("esc", "back"));
             }
         }
-        let mut position = pager::position_label(view.top, body_h, view.doc.len());
+        let range = pager::position_label(view.top, body_h, view.doc.len());
+        // Narrow footers keep the percentage, or the search state when a
+        // search is active.
+        let mut position = (range.clone(), range.rsplit(" · ").next().unwrap_or(&range).to_string());
         if !view.search.query.is_empty() {
             let found = match (view.search.current, view.search.hits.len()) {
-                (_, 0) => format!("no matches for \"{}\"", view.search.query),
+                (_, 0) => "no matches".to_string(),
                 (Some(c), n) => format!("match {} of {n} · n/N", c + 1),
-                (None, n) => format!("{n} matches · n/N"),
+                (None, n) => format!("{} · n/N", plural_es(n, "match")),
             };
-            position = format!("{found} · {position}");
+            position = (format!("{found} · {range}"), found);
         }
         (title, right, body, hints, position)
     }
@@ -501,9 +529,11 @@ impl App {
                 } else {
                     view.toggled.extend(collapsible);
                 }
-                view.dirty = true;
+                let ctx = RenderCtx { width: view.built_width, color: self.color, cwd: &self.cwd, subagents: &self.records };
+                rebuild_anchored(view, &ctx, body_h);
             }
             Key::Enter if is_transcript => return self.activate(body_h),
+            Key::Esc if !view.search.query.is_empty() => view.search = Search::default(),
             Key::Esc | Key::Char('q') | Key::Backspace => return Flow::Back,
             Key::Ctrl('o') if is_transcript => return Flow::Quit,
             Key::Left | Key::Right | Key::Tab | Key::BackTab | Key::Char('h') | Key::Char('l') => {
@@ -540,7 +570,7 @@ impl App {
     fn activate(&mut self, body_h: usize) -> Flow {
         let records = &self.records;
         let Some(View::Doc(view)) = self.stack.last_mut() else { return Flow::Stay };
-        let visible = |item: &lines::Item, top: usize| item.start >= top && item.start < top + body_h;
+        let visible = |item: &lines::Item, top: usize| item.start < top + body_h && item.end > top;
         let selected = view
             .sel
             .and_then(|e| view.doc.item_for_event(e))
@@ -559,23 +589,48 @@ impl App {
             return Flow::Stay;
         }
         if item.collapsible {
-            let row = item.start.saturating_sub(view.top);
             if !view.toggled.remove(&item.event) {
                 view.toggled.insert(item.event);
             }
-            // Rebuild now so the header stays on the same screen row.
-            let width = view.built_width;
-            let ctx = RenderCtx { width, color: self.color, cwd: &self.cwd, subagents: &self.records };
-            view.doc = lines::build_doc(&view.events, &ctx, Fold::Auto, &view.toggled);
+            let ctx = RenderCtx { width: view.built_width, color: self.color, cwd: &self.cwd, subagents: &self.records };
+            rebuild_anchored(view, &ctx, body_h);
+            // Bring the expanded body into view, header first.
             if let Some(i) = view.doc.item_for_event(item.event) {
-                view.top = view.doc.items[i].start.saturating_sub(row);
-            }
-            if !view.search.query.is_empty() {
-                view.search.hits = pager::find(&view.doc.plain, &view.search.query);
-                view.search.current = None;
+                let (start, end) = (view.doc.items[i].start, view.doc.items[i].end);
+                view.top = pager::reveal(view.top, start, end, view.doc.len(), body_h);
             }
         }
         Flow::Stay
+    }
+}
+
+/// Rebuild the transcript after folding changes, keeping the selected item
+/// (or else the block at the top) on the same screen row.
+fn rebuild_anchored(view: &mut DocView, ctx: &RenderCtx, body_h: usize) {
+    let top = view.top;
+    let selected = view
+        .sel
+        .and_then(|e| view.doc.item_for_event(e).map(|i| (e, &view.doc.items[i])))
+        .filter(|(_, item)| item.start < top + body_h && item.end > top)
+        .map(|(e, item)| (e, item.start));
+    let anchor = selected.or_else(|| {
+        let event = view.doc.blocks.iter().rposition(|start| *start <= view.top)?;
+        Some((event, view.doc.blocks[event]))
+    });
+    let row = anchor.map(|(_, start)| start as isize - view.top as isize).unwrap_or(0);
+    view.doc = lines::build_doc(&view.events, ctx, Fold::Auto, &view.toggled);
+    view.dirty = false;
+    if let Some((event, _)) = anchor {
+        if let Some(start) = view.doc.blocks.get(event) {
+            view.top = (*start as isize - row).max(0) as usize;
+        }
+    }
+    view.top = view.top.min(pager::max_top(view.doc.len(), body_h));
+    // Not "at the bottom" any more just because the document grew.
+    view.last_body_h = body_h;
+    if !view.search.query.is_empty() {
+        view.search.hits = pager::find(&view.doc.plain, &view.search.query);
+        view.search.current = None;
     }
 }
 
@@ -586,10 +641,11 @@ fn select_step(view: &mut DocView, dir: isize, body_h: usize) {
     let top = view.top;
     let bottom = top + body_h;
     let on_screen = |start: usize| start >= top && start < bottom;
+    let visible = |item: &lines::Item| item.start < bottom && item.end > top;
     let current = view
         .sel
         .and_then(|e| view.doc.item_for_event(e))
-        .filter(|i| on_screen(view.doc.items[*i].start));
+        .filter(|i| visible(&view.doc.items[*i]));
     let candidate = if dir > 0 {
         match current {
             Some(i) => view.doc.items.get(i + 1),
@@ -601,6 +657,11 @@ fn select_step(view: &mut DocView, dir: isize, body_h: usize) {
             None => view.doc.items.iter().rev().find(|item| item.start < bottom),
         }
     };
+    if let Some(item) = candidate.filter(|item| current.is_none() && !on_screen(item.start) && visible(item)) {
+        // A long block fills the screen: select it where it is.
+        view.sel = Some(item.event);
+        return;
+    }
     match candidate {
         Some(item) if on_screen(item.start) => {
             view.sel = Some(item.event);
@@ -646,6 +707,10 @@ fn show_hit(view: &mut DocView, body_h: usize) {
     }
 }
 
+fn plural_es(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "es" })
+}
+
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
@@ -663,8 +728,12 @@ fn bar(left: &str, right: &str, cols: usize) -> String {
     format!("{left}{}{right}", " ".repeat(gap))
 }
 
+/// Title, title right side, body rows, key hints, and the footer position
+/// (full and short forms).
+type Frame = (String, String, Vec<String>, Vec<(&'static str, &'static str)>, (String, String));
+
 /// Footer: as many key hints as fit on the left, the position on the right.
-fn footer_bar(hints: &[(&str, &str)], position: &str, cols: usize, color: bool) -> String {
+fn footer_bar(hints: &[(&str, &str)], position: &str, short_position: &str, cols: usize, color: bool) -> String {
     // Least important first: search, then movement keys, then enter; how to
     // leave is never dropped.
     let rank = |key: &str| match key {
@@ -673,12 +742,11 @@ fn footer_bar(hints: &[(&str, &str)], position: &str, cols: usize, color: bool) 
         "enter" => 2,
         _ => 3,
     };
-    let short_position = position.rsplit(" · ").next().unwrap_or(position).to_string();
     let mut kept: Vec<(&str, &str)> = hints.to_vec();
     loop {
         // Keep hints before keeping the long position label.
         let left = theme::key_hints(&kept, color);
-        for pos in [position, short_position.as_str()] {
+        for pos in [position, short_position] {
             let right = theme::paint_hex(theme::MUTED, pos, color);
             if theme::visible_width(&left) + theme::visible_width(&right) + 6 <= cols {
                 return bar(&left, &right, cols);
@@ -737,16 +805,22 @@ fn run(mut app: App) {
 
 /// Open the main-session transcript. Returns false when the terminal cannot
 /// host the viewer (callers print inline instead).
-pub fn open_transcript(messages: &[Message], records: Vec<SubagentRecord>, cwd: &Path, color: bool) -> bool {
+pub fn open_transcript(
+    messages: &[Message],
+    log: Option<&Path>,
+    records: Vec<SubagentRecord>,
+    cwd: &Path,
+    color: bool,
+) -> bool {
     if !available() {
         return false;
     }
-    let mut events = lines::events_from_messages(messages);
+    let mut events = main_events(messages, log);
     lines::link_subagents(&mut events, &records);
     let mut app = App::new(records, cwd, color);
     let mut view = DocView::new(DocKind::Transcript, events);
-    // Start with the last tool call selected so Enter works right away.
-    view.sel = view.events.iter().rposition(|e| matches!(e, Event::Tool(_)));
+    // Start with the last selectable block so Enter works right away.
+    view.sel = view.events.iter().rposition(|e| matches!(e, Event::Tool(_) | Event::Meta(_)));
     app.stack.push(View::Doc(view));
     run(app);
     true
@@ -864,6 +938,52 @@ mod tests {
     }
 
     #[test]
+    fn bottom_stays_bottom_through_resize() {
+        let mut app = transcript(6);
+        app.frame(100, 30);
+        app.frame(60, 20);
+        let v = view(&app);
+        assert_eq!(v.top, pager::max_top(v.doc.len(), body_height(20)));
+        let rows = app.frame(120, 40);
+        assert!(rows[39].contains("100%"), "{}", rows[39]);
+    }
+
+    #[test]
+    fn expand_all_keeps_the_selection_on_its_row() {
+        let mut app = transcript(6);
+        app.frame(100, 30);
+        app.handle(Key::Up, 100, 30);
+        let row_of = |app: &App| {
+            let v = view(app);
+            let item = v.doc.item_for_event(v.sel.unwrap()).unwrap();
+            v.doc.items[item].start as isize - v.top as isize
+        };
+        let before = row_of(&app);
+        app.handle(Key::Char('e'), 100, 30);
+        app.frame(100, 30);
+        assert_eq!(row_of(&app), before);
+        app.handle(Key::Char('e'), 100, 30);
+        app.frame(100, 30);
+        assert_eq!(row_of(&app), before);
+    }
+
+    #[test]
+    fn committed_search_shows_matches_and_esc_clears_first() {
+        let mut app = transcript(4);
+        app.frame(60, 20);
+        app.handle(Key::Char('/'), 60, 20);
+        for c in "echo".chars() {
+            app.handle(Key::Char(c), 60, 20);
+        }
+        app.handle(Key::Enter, 60, 20);
+        let rows = app.frame(60, 20);
+        assert!(rows[19].contains("match") && rows[19].contains("of 4"), "{}", rows[19]);
+        assert!(app.handle(Key::Esc, 60, 20) == Flow::Stay);
+        assert!(view(&app).search.query.is_empty());
+        assert!(app.handle(Key::Esc, 60, 20) == Flow::Quit);
+    }
+
+    #[test]
     fn escape_backs_out_and_quits() {
         let mut app = transcript(1);
         app.frame(80, 20);
@@ -873,12 +993,12 @@ mod tests {
     #[test]
     fn footer_drops_hints_to_fit() {
         let hints = [("↑↓", "select"), ("enter", "expand"), ("/", "search"), ("esc", "close")];
-        let row = footer_bar(&hints, "1–20 of 300 · 5%", 48, false);
+        let row = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 48, false);
         assert!(theme::visible_width(&row) <= 48);
         assert!(row.contains("esc close"));
         assert!(row.contains("enter expand"), "enter outranks search: {row}");
         assert!(!row.contains("search"));
-        let tiny = footer_bar(&hints, "1–20 of 300 · 5%", 30, false);
+        let tiny = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 30, false);
         assert!(theme::visible_width(&tiny) <= 30);
         assert!(tiny.contains("esc close"));
     }

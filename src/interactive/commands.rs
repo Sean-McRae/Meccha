@@ -601,16 +601,17 @@ pub(crate) async fn handle_slash(
         }
         "transcript" => {
             let records = agent.state.subagents.lock().unwrap().clone();
+            let log = agent.session.as_ref().map(|s| s.path.as_path());
             let cwd = agent.runtime.cwd.clone();
             if agent.messages.is_empty() {
                 write_out(&format!(
                     "\n{}",
                     theme::status_note("Nothing to show yet · the transcript fills in as you chat", color)
                 ));
-            } else if !crate::viewer::open_transcript(&agent.messages, records.clone(), &cwd, color) {
+            } else if !crate::viewer::open_transcript(&agent.messages, log, records.clone(), &cwd, color) {
                 let width = theme::content_width();
                 write_out("\n");
-                for line in crate::viewer::transcript_lines(&agent.messages, &records, &cwd, width, color) {
+                for line in crate::viewer::transcript_lines(&agent.messages, log, &records, &cwd, width, color) {
                     write_out(&format!("{line}\n"));
                 }
             }
