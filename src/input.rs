@@ -1149,6 +1149,13 @@ pub fn steer_snapshot() -> Option<(String, usize)> {
     Some((text, queued))
 }
 
+/// Steering messages queued but not yet applied, oldest first.
+pub fn queued_steers() -> Vec<String> {
+    active_session()
+        .map(|session| session.state.steers.lock().unwrap().iter().cloned().collect())
+        .unwrap_or_default()
+}
+
 /// True when the turn has a live raw-input session with the composer enabled.
 pub fn steer_enabled() -> bool {
     active_session()

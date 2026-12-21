@@ -2389,6 +2389,15 @@ fn report_preview(lines: &[String]) -> Option<String> {
     lines.first().map(|l| l.trim_start_matches('#').trim().to_string())
 }
 
+/// `activeForm` (or content) of the todo marked in progress, if any.
+fn current_active_form(input: &serde_json::Value) -> Option<String> {
+    let todos = input.get("todos").and_then(|v| v.as_array())?;
+    let todo = todos.iter().find(|t| input_str(t, "status") == "in_progress")?;
+    let form = input_str(todo, "activeForm");
+    let form = if form.trim().is_empty() { input_str(todo, "content") } else { form };
+    Some(flat(form)).filter(|f| !f.is_empty())
+}
+
 /// Byte index just past the first sentence of `text` (`.`, `!` or `?`
 /// followed by a space), or its length.
 fn sentence_end(text: &str) -> usize {
@@ -2730,17 +2739,6 @@ impl InteractiveUi {
     fn tool_start(&mut self, id: String, name: String, input: serde_json::Value) {
         self.end_thinking();
         self.end_text();
-        if name == "TodoWrite" {
-            self.active_form = input
-                .get("todos")
-                .and_then(|v| v.as_array())
-                .and_then(|todos| {
-                    todos.iter().find(|t| input_str(t, "status") == "in_progress").map(|t| {
-                        let form = input_str(t, "activeForm");
-                        if form.is_empty() { input_str(t, "content") } else { form }.to_string()
-                    })
-                });
-        }
         let creates = name == "Write" && {
             let raw = input_str(&input, "file_path");
             let p = Path::new(raw);
@@ -2796,6 +2794,11 @@ impl InteractiveUi {
         };
         if self.finished_agent_tools.remove(id) {
             return;
+        }
+        // The spinner names the todo in progress (only after the list was
+        // accepted; none in progress means no todo verb).
+        if tool.name == "TodoWrite" && !is_error {
+            self.active_form = current_active_form(&tool.input);
         }
         // The Write tool says whether it created or overwrote the file.
         if output.starts_with("Created ") {
@@ -2938,7 +2941,11 @@ impl InteractiveUi {
         let cwd = self.cwd();
         let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) else { return };
         match kind {
-            "thinking" => view.thinking = true,
+            "thinking" => {
+                view.thinking = true;
+                // Subagent output counts toward the turn's streamed tokens.
+                self.streamed_chars += text.chars().count();
+            }
             "tool_start" => {
                 view.thinking = false;
                 view.tool_uses += 1;
@@ -3048,7 +3055,7 @@ impl InteractiveUi {
             self.end_text();
             if rest.contains("stopping") {
                 // The stopped tools never report a result; record them now.
-                self.flush_unfinished();
+                self.flush_unfinished(Some("Stopped · steering applied"));
             }
             return;
         }
@@ -3078,7 +3085,7 @@ impl InteractiveUi {
     fn print_result(&mut self, result: &TurnResult) {
         self.end_thinking();
         self.end_text();
-        self.flush_unfinished();
+        self.flush_unfinished(None);
         let color = self.color;
         if result.is_error {
             let raw = result.result.trim();
@@ -3136,7 +3143,7 @@ impl InteractiveUi {
 
     /// Put anything still running into scrollback (interrupt or turn end) so
     /// the transcript shows what was in flight.
-    fn flush_unfinished(&mut self) {
+    fn flush_unfinished(&mut self, outcome: Option<&str>) {
         let subagents = std::mem::take(&mut self.subagents);
         for view in &subagents {
             // Each running agent becomes a finished block, like one that ended.
@@ -3155,8 +3162,17 @@ impl InteractiveUi {
                 continue;
             }
             let header = self.header_for(tool, theme::MUTED);
-            self.print_block(&[header]);
-            hangs = true;
+            match outcome {
+                Some(text) => {
+                    let mut block = vec![header];
+                    block.extend(under(vec![theme::paint_hex(theme::MUTED, text, self.color)], self.color));
+                    self.print_block(&block);
+                }
+                None => {
+                    self.print_block(&[header]);
+                    hangs = true;
+                }
+            }
         }
         if hangs {
             INTERRUPT_HANGS.store(true, Ordering::SeqCst);
@@ -3184,30 +3200,43 @@ impl InteractiveUi {
         } else {
             verb.clone()
         };
-        let mut hints: Vec<String> = vec![short_elapsed(elapsed_ms / 1000)];
+        // (priority, hint): the elapsed time always stays and "esc to
+        // interrupt" goes last; the rest drop lowest priority first.
+        let mut hints: Vec<(u8, String)> = vec![(0, short_elapsed(elapsed_ms / 1000))];
         let tokens = self.streamed_chars / 4;
         if tokens > 0 {
-            hints.push(format!("↓ {} tokens", theme::format_tokens(tokens)));
+            hints.push((3, format!("↓ {} tokens", theme::format_tokens(tokens))));
         }
         if self.thinking.is_some() {
-            hints.push("thinking".to_string());
+            hints.push((5, "thinking".to_string()));
         }
         if self.queued_steers > 0 {
-            hints.push(format!("{} queued", self.queued_steers));
+            hints.push((4, format!("{} queued", self.queued_steers)));
         }
         if self.composing {
-            hints.push("enter to queue".to_string());
+            hints.push((2, "enter to queue".to_string()));
         }
-        hints.push("esc to interrupt".to_string());
+        hints.push((1, "esc to interrupt".to_string()));
         let base_w = 2 + theme::str_width(&verb);
-        while hints.len() > 1 {
-            let paren = hints.join(" · ");
-            if base_w + theme::str_width(&paren) + 3 <= width {
+        loop {
+            let paren = hints.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" · ");
+            if hints.len() <= 1 || base_w + theme::str_width(&paren) + 3 <= width {
                 break;
             }
-            // Drop the least important hint first (they are in priority order).
-            hints.pop();
+            let drop = hints
+                .iter()
+                .enumerate()
+                .filter(|(_, (p, _))| *p > 0)
+                .max_by_key(|(_, (p, _))| *p)
+                .map(|(i, _)| i);
+            match drop {
+                Some(i) => {
+                    hints.remove(i);
+                }
+                None => break,
+            }
         }
+        let hints: Vec<String> = hints.into_iter().map(|(_, h)| h).collect();
         format!(
             "{} {} {}",
             theme::paint_hex(theme::BRAND, glyph, color),
@@ -3318,7 +3347,13 @@ impl InteractiveUi {
             .nth(400)
             .map(|(i, _)| i)
             .unwrap_or(0);
-        let tail = flat(&state.text[tail_start..]);
+        let mut tail = flat(&state.text[tail_start..]);
+        if tail_start > 0 {
+            // Start at a word boundary, not halfway through a word.
+            if let Some(space) = tail.find(' ') {
+                tail = tail[space + 1..].to_string();
+            }
+        }
         if tail.is_empty() {
             return Vec::new();
         }
@@ -3335,7 +3370,9 @@ impl InteractiveUi {
         if self.prompt_active || crate::input::dialog_active() {
             return;
         }
-        let width = theme::terminal_width().min(theme::MAX_CONTENT_WIDTH);
+        // One column short of the edge: rows never fill the last column, so
+        // they are never clipped with "…" or left in the pending-wrap state.
+        let width = theme::terminal_width().min(theme::MAX_CONTENT_WIDTH).saturating_sub(1).max(20);
         let height = crate::input::terminal_height();
         let color = self.color;
         let steer = crate::input::steer_snapshot();
@@ -3359,6 +3396,11 @@ impl InteractiveUi {
         rows.push(String::new());
         rows.push(self.status_line(width));
         rows.extend(self.thinking_preview(width));
+        // Queued steering messages wait here, dim, until they are applied.
+        for queued in crate::input::queued_steers() {
+            let text = format!("↳ queued: {}", flat(&queued));
+            rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
+        }
         let mut show_cursor = false;
         if let Some((buffer, _)) = steer {
             if !buffer.is_empty() {
@@ -3443,7 +3485,7 @@ impl InteractiveUi {
     fn finish(&mut self) {
         self.end_thinking();
         self.end_text();
-        self.flush_unfinished();
+        self.flush_unfinished(None);
         crate::input::clear_bottom_line();
     }
 }
