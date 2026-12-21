@@ -941,6 +941,9 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
+        "Agent" if output.starts_with("Started background agent") => {
+            vec![ctx.muted("Running in the background · its report arrives when it finishes")]
+        }
         "Agent" => vec![theme::paint_hex(theme::TEXT, "Done", ctx.color)],
         _ => generic_rows(ctx, out),
     };
