@@ -636,8 +636,14 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Vec<
                 break;
             }
         }
+        // Align with the labels: pointer, space, number column, space.
+        let label_col = 2 + spec.choices.len().to_string().len() + 2;
         let more = |n: usize, arrow: &str| {
-            format!("    {}", theme::paint_hex(theme::MUTED, &format!("{arrow} {n} more"), color))
+            format!(
+                "{}{}",
+                " ".repeat(label_col),
+                theme::paint_hex(theme::MUTED, &format!("{arrow} {n} more"), color)
+            )
         };
         if start > 0 {
             options.push(more(start, "↑"));
