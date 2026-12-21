@@ -1408,31 +1408,11 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
             let api_started = Instant::now();
-            let steer_session = if self.depth == 0 {
-                crate::input::active_session()
-            } else {
-                None
-            };
-            let mut steer_restart = false;
-            let response = if let Some(session) = steer_session {
-                tokio::select! {
-                    res = self.runtime.provider.stream(&request, &on_delta) => res,
-                    _ = session.wait_steer() => {
-                        steer_restart = true;
-                        Err(anyhow!("steering restart"))
-                    }
-                }
-            } else {
-                self.runtime.provider.stream(&request, &on_delta).await
-            };
+            // Messages the user sends mid-turn never cut a response or a tool
+            // short: they wait (shown as queued) and reach the model before
+            // its next step, like Claude Code.
+            let response = self.runtime.provider.stream(&request, &on_delta).await;
             api_ms += api_started.elapsed().as_millis() as u64;
-            if steer_restart {
-                self.emit_tx(
-                    tx,
-                    AgentEvent::Notice("Steering applied · restarting response".to_string()),
-                );
-                continue;
-            }
             let response = match response {
                 Ok(r) => r,
                 Err(err) => {
@@ -1647,32 +1627,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             if !response.text().trim().is_empty() {
                 final_text = response.text();
             }
-            let steer_session = if self.depth == 0 {
-                crate::input::active_session()
-            } else {
-                None
-            };
-            let mut steered_tools = false;
-            let (result_blocks, stopped) = if let Some(session) = steer_session {
-                tokio::select! {
-                    batch = self.execute_tool_batch(tx, &tool_uses) => batch,
-                    _ = session.wait_steer() => {
-                        steered_tools = true;
-                        let blocks = tool_uses
-                            .iter()
-                            .map(|(id, _, _)| Block::ToolResult {
-                                tool_use_id: id.clone(),
-                                content: "Interrupted by user steering before this tool finished."
-                                    .to_string(),
-                                is_error: true,
-                            })
-                            .collect::<Vec<_>>();
-                        (blocks, false)
-                    }
-                }
-            } else {
-                self.execute_tool_batch(tx, &tool_uses).await
-            };
+            let (result_blocks, stopped) = self.execute_tool_batch(tx, &tool_uses).await;
             if stopped {
                 // The user rejected a call to say what to do instead: record
                 // the results and end the turn; the next prompt continues.
@@ -1682,17 +1637,6 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
                 subtype = "interrupted".to_string();
                 break;
-            }
-            if steered_tools {
-                let tool_message = Message::user_blocks(result_blocks);
-                self.messages.push(tool_message.clone());
-                self.persist_message(&tool_message);
-                self.emit_tx(
-                    tx,
-                    AgentEvent::Notice("Steering applied · stopping current tools".to_string()),
-                );
-                self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
-                continue;
             }
             let tool_message = Message::user_blocks(result_blocks);
             self.messages.push(tool_message.clone());
@@ -1706,7 +1650,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
         }
         if subtype == "error_max_turns" {
             final_text = format!(
-                "Reached the maximum of {max_turns} model turns before the task finished. Mission and task state is saved. Resume the session or send another prompt to continue, or raise --max-turns.{}",
+                "Stopped after {max_turns} model calls: the configured --max-turns limit. Mission and task state is saved; send another prompt to continue, or remove the limit.{}",
                 if final_text.is_empty() { String::new() } else { format!("\n\nLast assistant text:\n{final_text}") }
             );
         }
@@ -2227,11 +2171,13 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     let requested_max_turns = input
         .get("max_turns")
         .and_then(|v| v.as_u64())
-        .map(|v| v.clamp(1, 500) as usize)
-        .or_else(|| def.max_turns.map(|v| v.clamp(1, 500)));
+        .map(|v| v.max(1) as usize)
+        .or_else(|| def.max_turns.map(|v| v.max(1)));
+    // Subagents get the same budget as the session (unlimited unless the user
+    // set one); a per-call or per-agent cap only ever narrows it.
     let child_max_turns = requested_max_turns
         .map(|value| value.min(ctx.runtime.max_turns.max(1)))
-        .unwrap_or_else(|| ctx.runtime.max_turns.clamp(8, 30));
+        .unwrap_or(ctx.runtime.max_turns.max(1));
     let (child_session_id, child_session_dir, child_messages) = if let Some(id) = resume_id {
         let dir = resume_dir.expect("resume dir exists");
         (id, dir, saved_messages.unwrap_or_default())

@@ -649,7 +649,7 @@ Agent capabilities are unlocked through the `Agent` tool itself, not new human c
 - **Skill preloading:** custom agents can list `skills:` in frontmatter, and any `Agent` call can pass `skills: [...]`; full skill instructions and base directories are injected into that subagent's context.
 - **Per-agent memory:** each agent type has `.meccha/agent-memory/<agent-name>.md`. Existing notes are loaded into its prompt; writable agents may update the file with durable findings (`memory: false` opts out in an agent definition).
 - **Shared long-horizon ledger:** subagents receive the parent session's persisted mission/task ledger as context and share the same ledger state, so delegated work sees open criteria, todos, and tasks.
-- **Turn control:** custom agents can set `max-turns`; an `Agent` call can override it with `max_turns` (capped by the session turn budget).
+- **No step limits by default:** agents and subagents run until the task is done, for as long as it takes. A custom agent's `max-turns`, an `Agent` call's `max_turns`, or `--max-turns` can opt into a cap (a subagent's cap never exceeds the session's).
 
 Built-in agents:
 

@@ -106,7 +106,7 @@ fn emit_stream_json(value: &serde_json::Value) {
 /// Whether diagnostics written to stderr may use color.
 pub fn stderr_color_enabled(no_color: bool) -> bool {
     use std::io::IsTerminal;
-    !no_color && std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    crate::theme::styling_enabled(no_color, std::io::stderr().is_terminal())
 }
 
 /// Rewrite raw provider/transport error text into something a person can act

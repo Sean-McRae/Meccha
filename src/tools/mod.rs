@@ -1087,7 +1087,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                     "model": {"type": "string", "description": "Optional model override; 'small' uses the configured small/fast model."},
                     "output_schema": {"type": "object", "description": "Optional JSON Schema. The subagent's final answer must be valid JSON matching it, retried up to 2 times on mismatch."},
                     "skills": {"type": "array", "items": {"type": "string"}, "description": "Optional skill names to preload into this subagent's context for this run."},
-                    "max_turns": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Optional model-turn cap for this subagent run."},
+                    "max_turns": {"type": "integer", "minimum": 1, "description": "Optional cap on this subagent's model calls. Omit it (the default): subagents work until their task is done, however long that takes."},
                     "resume": {"type": "string", "description": "Agent id from a prior Agent result to continue with its saved conversation context."}
                 },
                 "required": ["description", "subagent_type"]

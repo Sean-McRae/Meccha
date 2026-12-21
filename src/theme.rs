@@ -170,6 +170,63 @@ fn bg_seq(hex: &str) -> String {
     }
 }
 
+/// Set when the user asked for no color (`NO_COLOR`, `--no-color`) on a real
+/// terminal: output keeps its attributes (bold, dim, italic, reverse) but no
+/// foreground or background colors, per the NO_COLOR convention.
+static MONOCHROME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn monochrome() -> bool {
+    MONOCHROME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_monochrome(on: bool) {
+    MONOCHROME.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether output to a stream may carry escape sequences at all. A terminal
+/// always gets styling; with `NO_COLOR` or `--no-color` it is monochrome
+/// (attributes only). Pipes and files get plain text.
+pub fn styling_enabled(no_color_flag: bool, is_terminal: bool) -> bool {
+    if !is_terminal {
+        return false;
+    }
+    if no_color_flag || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        set_monochrome(true);
+    }
+    true
+}
+
+/// The attribute that stands in for a semantic color in monochrome mode.
+fn mono_attr(fg: &str) -> Option<&'static str> {
+    match fg {
+        MUTED | SUBTLE => Some("2"),
+        ERROR => Some("1"),
+        _ => None,
+    }
+}
+
+/// Keep only non-color SGR parameters (bold, dim, italic, underline,
+/// reverse…) of a raw `a;b;c` code list.
+fn strip_color_params(code: &str) -> String {
+    let parts: Vec<&str> = code.split(';').collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let p = parts[i];
+        match p.parse::<u16>().unwrap_or(0) {
+            38 | 48 => {
+                // 38;5;n or 38;2;r;g;b
+                i += if parts.get(i + 1) == Some(&"2") { 5 } else { 3 };
+                continue;
+            }
+            30..=37 | 39 | 40..=47 | 49 | 90..=97 | 100..=107 => {}
+            _ => out.push(p),
+        }
+        i += 1;
+    }
+    out.join(";")
+}
+
 pub fn style_hex(
     fg: Option<&str>,
     bg: Option<&str>,
@@ -179,6 +236,21 @@ pub fn style_hex(
 ) -> String {
     if !color {
         return text.to_string();
+    }
+    if monochrome() {
+        let mut codes: Vec<&str> = Vec::new();
+        if !attrs.is_empty() {
+            codes.push(attrs);
+        }
+        if let Some(attr) = fg.and_then(mono_attr) {
+            if !attrs.split(';').any(|a| a == attr) {
+                codes.push(attr);
+            }
+        }
+        if codes.is_empty() {
+            return text.to_string();
+        }
+        return format!("\x1b[{}m{}\x1b[0m", codes.join(";"), text);
     }
     let (fg, bg) = match bg.and_then(band_foreground) {
         Some(band_fg) if !use_truecolor() => (
@@ -224,7 +296,13 @@ pub fn paint_bg(fg: &str, bg: &str, text: &str, color: bool) -> String {
 }
 
 pub fn paint_code(code: &str, text: &str, color: bool) -> String {
-    if color {
+    if color && monochrome() {
+        let code = strip_color_params(code);
+        if code.is_empty() {
+            return text.to_string();
+        }
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else if color {
         format!("\x1b[{code}m{text}\x1b[0m")
     } else {
         text.to_string()
@@ -582,7 +660,7 @@ pub fn theme_display() -> String {
 /// with a background is active. ANSI resets inside styled spans re-apply the
 /// canvas so the background is continuous across the whole line.
 pub fn paint_canvas(text: &str, color: bool) -> String {
-    if !color {
+    if !color || monochrome() {
         return text.to_string();
     }
     let Some(background) = active_background() else {
@@ -679,6 +757,17 @@ pub fn reset_canvas() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn monochrome_keeps_attributes_and_drops_colors() {
+        assert_eq!(super::strip_color_params("1;38;2;10;20;30"), "1");
+        assert_eq!(super::strip_color_params("2;3;38;5;244;48;5;17"), "2;3");
+        assert_eq!(super::strip_color_params("7"), "7");
+        assert_eq!(super::strip_color_params("31;42;97"), "");
+        assert_eq!(super::mono_attr(super::MUTED), Some("2"));
+        assert_eq!(super::mono_attr(super::ERROR), Some("1"));
+        assert_eq!(super::mono_attr(super::BRAND), None);
+    }
+
     use super::*;
 
     #[test]
@@ -782,30 +871,52 @@ pub const INDENT: &str = "  ";
 
 /// `  ✓ message` in success color.
 pub fn status_ok(message: &str, color: bool) -> String {
-    format!("{INDENT}{} {}\n", paint_hex(SUCCESS, glyph::CHECK, color), message)
+    status_line(Some((SUCCESS, glyph::CHECK)), None, message, color)
 }
 
 /// `  ✗ message` in error color.
 pub fn status_err(message: &str, color: bool) -> String {
-    format!(
-        "{INDENT}{} {}\n",
-        paint_hex(ERROR, glyph::CROSS, color),
-        paint_hex(ERROR, message, color)
-    )
+    status_line(Some((ERROR, glyph::CROSS)), Some(ERROR), message, color)
 }
 
 /// `  ⚠ message` in warning color.
 pub fn status_warn(message: &str, color: bool) -> String {
-    format!(
-        "{INDENT}{} {}\n",
-        paint_hex(WARNING, glyph::WARN, color),
-        paint_hex(WARNING, message, color)
-    )
+    status_line(Some((WARNING, glyph::WARN)), Some(WARNING), message, color)
 }
 
 /// `  message` muted: hints, usage, and secondary notes.
 pub fn status_note(message: &str, color: bool) -> String {
-    format!("{INDENT}{}\n", paint_hex(MUTED, message, color))
+    status_line(None, Some(MUTED), message, color)
+}
+
+/// One status message, wrapped to the content width with a hanging indent
+/// under the text (never hard-wrapped mid-word by the terminal). Messages that
+/// already carry styling are printed as they are.
+fn status_line(mark: Option<(&str, &str)>, tint: Option<&str>, message: &str, color: bool) -> String {
+    let lead = match mark {
+        Some((hex, glyph)) => format!("{INDENT}{} ", paint_hex(hex, glyph, color)),
+        None => INDENT.to_string(),
+    };
+    let lead_w = visible_width(&lead);
+    let paint = |text: &str| match tint {
+        Some(hex) => paint_hex(hex, text, color),
+        None => text.to_string(),
+    };
+    let room = content_width().saturating_sub(lead_w + 1).max(20);
+    if message.contains('\x1b') || visible_width(message) <= room {
+        return format!("{lead}{}\n", paint(message));
+    }
+    let mut out = String::new();
+    for (index, part) in message.lines().flat_map(|line| wrap_plain(line, room)).enumerate() {
+        if index == 0 {
+            out.push_str(&lead);
+        } else {
+            out.push_str(&" ".repeat(lead_w));
+        }
+        out.push_str(&paint(&part));
+        out.push('\n');
+    }
+    out
 }
 
 /// A section heading: bold text, no decoration.

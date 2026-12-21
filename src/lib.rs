@@ -6,6 +6,7 @@ pub mod evolve;
 pub mod harness;
 pub mod hooks;
 pub mod input;
+pub mod mascot;
 pub mod interactive;
 pub mod mcp;
 pub mod panel;
