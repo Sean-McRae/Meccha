@@ -156,6 +156,9 @@ impl Dialog {
     /// current frame. Lines must end with `\n`.
     pub fn print(&mut self, text: &str) {
         self.painter.erase();
+        if !text.is_empty() {
+            crate::input::note_scrollback_write();
+        }
         let rendered = theme::paint_canvas(text, self.color).replace('\n', "\r\n");
         self.painter.write(&rendered);
     }

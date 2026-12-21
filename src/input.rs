@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -760,6 +760,11 @@ static DEFERRED: Mutex<String> = Mutex::new(String::new());
 /// Set while the cursor is hidden by the live region, so it is always restored.
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
+/// Bumped by every write to scrollback, including text a dialog prints
+/// directly. The renderer compares it to tell whether a line it printed is
+/// still the last one in scrollback (and so can be repainted or retracted).
+static SCROLLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
 const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
@@ -780,6 +785,44 @@ pub fn set_dialog_active(active: bool) {
     DIALOG_ACTIVE.store(active, Ordering::SeqCst);
 }
 
+
+/// Current scrollback sequence number (see [`note_scrollback_write`]).
+pub fn scrollback_seq() -> u64 {
+    SCROLLBACK_SEQ.load(Ordering::SeqCst)
+}
+
+/// Record that text was written to scrollback outside [`write_stdout`]
+/// (dialogs printing their one-line outcome).
+pub fn note_scrollback_write() {
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Erase the last `rows` rows of scrollback (directly above the live region)
+/// and redraw the region in their place. Used to take back a tool header
+/// that was shown above a dialog once the dialog left nothing under it.
+pub fn retract_rows(rows: usize) {
+    if rows == 0 || !can_draw() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    let mut live = LIVE.lock().unwrap();
+    let width = screen_width();
+    let mut buf = String::from(SYNC_BEGIN);
+    if !live.drawn.is_empty() {
+        buf.push_str(&to_region_top(&live, width));
+        live.drawn.clear();
+    } else {
+        buf.push('\r');
+    }
+    buf.push_str(&format!("\x1b[{rows}A\x1b[J"));
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
+    if !live.lines.is_empty() {
+        paint_region(&mut live, width, &mut buf);
+    }
+    buf.push_str(SYNC_END);
+    let _ = out.write_all(buf.as_bytes());
+    let _ = out.flush();
+}
 
 /// Write output that was queued while a dialog was open, then redraw the live
 /// region below it.
@@ -892,6 +935,7 @@ pub fn write_stdout(text: &str) {
         DEFERRED.lock().unwrap().push_str(text);
         return;
     }
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
     let rendered = crate::theme::paint_canvas(text, true);
     let mut out = std::io::stdout().lock();
     let mut live = LIVE.lock().unwrap();

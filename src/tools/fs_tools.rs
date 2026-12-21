@@ -161,16 +161,26 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
+    // Overwrites report a unified diff (like Edit) so the change is visible.
+    let previous = if path.exists() { Some(fs::read_to_string(&path).unwrap_or_default()) } else { None };
     if let Err(err) = fs::write(&path, content) {
         return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
     }
     ctx.state.read_files.lock().unwrap().insert(path.clone());
     ctx.state.mark_edited(&path);
-    ToolOutcome::ok(format!(
-        "Wrote {} bytes to {}.",
-        content.len(),
-        rel_display(&ctx.cwd, &path)
-    ))
+    let shown = rel_display(&ctx.cwd, &path);
+    match previous {
+        None => ToolOutcome::ok(format!("Created {shown} ({} bytes).", content.len())),
+        Some(old) => {
+            let diff = TextDiff::from_lines(old.as_str(), content);
+            let unified = diff.unified_diff().header("before", "after").to_string();
+            ToolOutcome::ok(format!(
+                "Overwrote {shown} ({} bytes).\n{}",
+                content.len(),
+                truncate_text(unified.trim_end(), 6000)
+            ))
+        }
+    }
 }
 
 fn suspicious_truncation(old: &str, new: &str) -> bool {

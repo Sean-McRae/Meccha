@@ -561,12 +561,21 @@ mod headless_tests {
 
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 
-/// The line printed under a turn the user interrupted.
+/// True while the last block the interactive renderer printed is a tool call
+/// still waiting for its result (or nothing was printed yet), so the
+/// interrupt line can hang under it as that call's outcome.
+static INTERRUPT_HANGS: AtomicBool = AtomicBool::new(true);
+
+/// The line printed under a turn the user interrupted. It hangs under an
+/// unfinished tool call; after anything else (prose, a thinking summary, a
+/// finished block) it starts its own block so it does not read as part of it.
 pub fn interrupted_line(color: bool) -> String {
+    let lead = if INTERRUPT_HANGS.load(Ordering::SeqCst) { "" } else { "\n" };
     format!(
-        "  {}  {}{}\n",
+        "{lead}  {}  {}{}\n",
         theme::paint_hex(theme::SUBTLE, theme::glyph::RESULT, color),
         theme::paint_hex(theme::ERROR, "Interrupted", color),
         theme::paint_hex(theme::MUTED, " · What should Meccha do instead?", color)
@@ -673,7 +682,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
     };
     match name {
         "Read" => ("Read".into(), path("file_path")),
-        "Write" => (if creates { "Create" } else { "Write" }.into(), path("file_path")),
+        "Write" => (if creates { "Create" } else { "Update" }.into(), path("file_path")),
         "Edit" | "MultiEdit" => ("Update".into(), path("file_path")),
         "NotebookEdit" => ("Update".into(), path("notebook_path")),
         "Bash" => ("Bash".into(), flat(input_str(input, "command"))),
@@ -797,10 +806,20 @@ fn under(rows: Vec<String>, color: bool) -> Vec<String> {
 /// Keep at most `max` rows, ending with `… +N lines (ctrl+o to expand)`.
 /// A single hidden row is simply shown.
 fn collapse(mut rows: Vec<String>, max: usize, color: bool) -> Vec<String> {
-    if rows.len() > max + 1 {
+    if rows.len() > max.saturating_add(1) {
         let hidden = rows.len() - max;
         rows.truncate(max);
         rows.push(collapse_hint(hidden, color));
+    }
+    rows
+}
+
+/// Keep the last `max` rows, preceded by `… +N lines (ctrl+o to expand)`.
+fn collapse_tail(mut rows: Vec<String>, max: usize, color: bool) -> Vec<String> {
+    if rows.len() > max.saturating_add(1) {
+        let hidden = rows.len() - max;
+        rows.drain(..hidden);
+        rows.insert(0, collapse_hint(hidden, color));
     }
     rows
 }
@@ -855,6 +874,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "Bash" => bash_rows(ctx, out, is_error),
         _ if is_error => error_rows(ctx, out),
         "Read" => read_rows(ctx, out),
+        "Write" if output.starts_with("Overwrote ") => edit_rows(ctx, out),
         "Write" => write_rows(ctx),
         "Edit" | "MultiEdit" => edit_rows(ctx, out),
         "Grep" | "Glob" => search_rows(ctx, out),
@@ -918,15 +938,39 @@ fn read_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     if out.ends_with("(empty file)") {
         return vec![format!("Read {} lines", bold_num(0, color))];
     }
-    let count = out
+    let (count, total) = read_counts(out);
+    let num = |n: usize| theme::paint_bold(theme::TEXT, &theme::format_number(n), color);
+    let unit = if total.unwrap_or(count) == 1 { "line" } else { "lines" };
+    match total {
+        Some(total) if total != count => vec![format!("Read {} of {} {unit}", num(count), num(total))],
+        _ => vec![format!("Read {} {unit}", num(count))],
+    }
+}
+
+/// Lines a Read call returned and, when it did not return the whole file,
+/// the file's total line count. The count is the requested range (first to
+/// last numbered line, so a middle elided for size still counts); the total
+/// comes from the `[... N more lines; call Read with offset=M …]` trailer, or
+/// from the last line number when reading started past line 1.
+fn read_counts(out: &str) -> (usize, Option<usize>) {
+    let numbers: Vec<usize> = out
         .lines()
-        .filter(|line| {
-            line.split_once('\t')
-                .map(|(num, _)| num.trim().parse::<usize>().is_ok())
-                .unwrap_or(false)
-        })
-        .count();
-    vec![format!("Read {} {}", bold_num(count, color), if count == 1 { "line" } else { "lines" })]
+        .filter_map(|line| line.split_once('\t').and_then(|(num, _)| num.trim().parse::<usize>().ok()))
+        .collect();
+    let (Some(first), Some(last)) = (numbers.first(), numbers.last()) else {
+        return (0, None);
+    };
+    let count = last + 1 - first;
+    let more = out.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("[... ")?;
+        let (n, tail) = rest.split_once(' ')?;
+        tail.starts_with("more lines").then(|| n.parse::<usize>().ok()).flatten()
+    });
+    match more {
+        Some(more) => (count, Some(last + more)),
+        None if *first > 1 => (count, Some(*last)),
+        None => (count, None),
+    }
 }
 
 fn code_preview(ctx: &ResultCtx, content: &str, first_line: usize, max: usize) -> Vec<String> {
@@ -1279,8 +1323,10 @@ fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
     if rows.is_empty() && result.is_empty() {
         result.push(ctx.muted("(No content)"));
     }
+    // The end of command output carries the verdict (test summaries, the
+    // error that made it fail), so a long result shows its tail.
     let max = if ctx.verbose { 40 } else if result.is_empty() { 4 } else { 3 };
-    result.extend(collapse(rows, max, color));
+    result.extend(collapse_tail(rows, max, color));
     if let Some(path) = saved {
         result.push(ctx.muted(&format!("Full output saved to {}", theme::display_path(&path, ctx.cwd))));
     }
@@ -2188,6 +2234,59 @@ impl Markdown {
     }
 }
 
+/// The first sentence of substance in a subagent report. Headings, table
+/// rows, rules, lead-ins ending in `:`, and filler openers ("I have
+/// everything I need.", "Let me…", "Now…", "Done.") say less than what
+/// follows, so they are skipped (sentence by sentence within a line).
+fn report_preview(lines: &[String]) -> Option<String> {
+    const FILLER: &[&str] = &[
+        "i'll ", "i will ", "i have everything", "i have enough", "i have all", "i've gathered", "i now have",
+        "i'm ready", "i am ready", "let me ", "let's ", "now ", "now,", "done", "ok", "okay", "great", "alright",
+        "all right", "perfect", "sure", "here's ", "here is ", "here are ", "below is ", "based on ",
+    ];
+    let is_filler = |sentence: &str| {
+        let lower = sentence.trim().to_ascii_lowercase();
+        let short = lower.split_whitespace().count() <= 10;
+        lower.is_empty() || (short && FILLER.iter().any(|f| lower.starts_with(f)))
+    };
+    let structural = |l: &str| {
+        l.starts_with('#') || l.starts_with('|') || l.starts_with("---") || l.starts_with("===") || l.ends_with(':')
+    };
+    for line in lines {
+        let line = line.trim();
+        if structural(line) {
+            continue;
+        }
+        let line = line.trim_start_matches(['-', '*', '•', ' ']);
+        // Split into sentences and drop leading filler ones.
+        let mut rest = line;
+        loop {
+            let end = sentence_end(rest);
+            let (sentence, tail) = rest.split_at(end);
+            if !is_filler(sentence) {
+                return Some(rest.trim().to_string());
+            }
+            if tail.trim().is_empty() {
+                break;
+            }
+            rest = tail.trim_start();
+        }
+    }
+    lines.first().map(|l| l.trim_start_matches('#').trim().to_string())
+}
+
+/// Byte index just past the first sentence of `text` (`.`, `!` or `?`
+/// followed by a space), or its length.
+fn sentence_end(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(b, b'.' | b'!' | b'?') && bytes.get(i + 1).map(|n| *n == b' ').unwrap_or(true) {
+            return i + 1;
+        }
+    }
+    text.len()
+}
+
 // ── Live state ─────────────────────────────────────────────────────────────
 
 struct ToolCall {
@@ -2196,10 +2295,14 @@ struct ToolCall {
     input: serde_json::Value,
     started: Instant,
     creates: bool,
-    /// The header is already in scrollback (it was shown above a dialog).
+    /// The header is in scrollback (it was shown above a dialog).
     header_printed: bool,
-    /// Blocks printed to scrollback since the header was printed.
-    printed_after_header: bool,
+    /// `input::scrollback_seq()` right after the header was printed: while it
+    /// is unchanged the header is the last scrollback line, directly above
+    /// the live region, so it can be repainted or taken back.
+    header_seq: u64,
+    /// Visible width of the printed header.
+    header_width: usize,
 }
 
 struct SubagentView {
@@ -2234,8 +2337,6 @@ struct InteractiveUi {
     subagents: Vec<SubagentView>,
     finished_agent_tools: HashSet<String>,
     prompt_active: bool,
-    /// Tool id whose header is the last line in scrollback, if any.
-    last_header: Option<String>,
     queued_steers: usize,
     composing: bool,
 }
@@ -2243,6 +2344,7 @@ struct InteractiveUi {
 impl InteractiveUi {
     fn new(opts: RenderOptions) -> Self {
         let color = opts.color;
+        INTERRUPT_HANGS.store(true, Ordering::SeqCst);
         Self {
             opts,
             color,
@@ -2257,7 +2359,6 @@ impl InteractiveUi {
             subagents: Vec::new(),
             finished_agent_tools: HashSet::new(),
             prompt_active: false,
-            last_header: None,
             queued_steers: 0,
             composing: false,
         }
@@ -2281,7 +2382,7 @@ impl InteractiveUi {
             text.push_str(row);
             text.push('\n');
         }
-        self.mark_printed();
+        self.before_print();
         stdout_write(&text);
     }
 
@@ -2295,17 +2396,35 @@ impl InteractiveUi {
             text.push_str(row);
             text.push('\n');
         }
-        self.mark_printed();
+        self.before_print();
         stdout_write(&text);
     }
 
-    fn mark_printed(&mut self) {
-        self.last_header = None;
-        for tool in &mut self.tools {
-            if tool.header_printed {
-                tool.printed_after_header = true;
-            }
+    /// Something else is about to reach scrollback. A tool header shown above
+    /// a dialog that left nothing under it (an approval) would end up with
+    /// no result under it, so take it back: the call returns to the live
+    /// region and prints as one block when it finishes.
+    fn before_print(&mut self) {
+        INTERRUPT_HANGS.store(false, Ordering::SeqCst);
+        if self.prompt_active {
+            return;
         }
+        let seq = crate::input::scrollback_seq();
+        if let Some(index) = self.tools.iter().position(|t| t.header_printed && t.header_seq == seq) {
+            self.retract_header(index);
+        }
+    }
+
+    fn retract_header(&mut self, index: usize) {
+        let rows = 1 + self.tools[index].header_width.div_ceil(theme::terminal_width().max(1)).max(1);
+        crate::input::retract_rows(rows);
+        let tool = &mut self.tools[index];
+        tool.header_printed = false;
+    }
+
+    /// True when the tool's header is the last line in scrollback.
+    fn header_adjacent(&self, tool: &ToolCall) -> bool {
+        tool.header_printed && !self.prompt_active && tool.header_seq == crate::input::scrollback_seq()
     }
 
     // ── Text ──
@@ -2463,7 +2582,8 @@ impl InteractiveUi {
             started: Instant::now(),
             creates,
             header_printed: false,
-            printed_after_header: false,
+            header_seq: 0,
+            header_width: 0,
         });
     }
 
@@ -2472,15 +2592,16 @@ impl InteractiveUi {
     fn prompt_opening(&mut self) {
         self.end_thinking();
         self.end_text();
-        self.prompt_active = true;
         if let Some(index) = self.tools.iter().rposition(|t| !t.header_printed) {
             let header = self.header_for(&self.tools[index], theme::MUTED);
-            self.print_block(&[header]);
+            self.print_block(std::slice::from_ref(&header));
+            INTERRUPT_HANGS.store(true, Ordering::SeqCst);
             let tool = &mut self.tools[index];
             tool.header_printed = true;
-            tool.printed_after_header = false;
-            self.last_header = Some(tool.id.clone());
+            tool.header_seq = crate::input::scrollback_seq();
+            tool.header_width = theme::visible_width(&header);
         }
+        self.prompt_active = true;
         crate::input::clear_bottom_line();
         crate::input::prompt_ready();
     }
@@ -2488,7 +2609,7 @@ impl InteractiveUi {
     fn tool_result(&mut self, id: &str, name: &str, output: &str, is_error: bool) {
         self.end_thinking();
         self.end_text();
-        let tool = match self.tools.iter().position(|t| t.id == id) {
+        let mut tool = match self.tools.iter().position(|t| t.id == id) {
             Some(index) => self.tools.remove(index),
             None => ToolCall {
                 id: id.to_string(),
@@ -2497,11 +2618,18 @@ impl InteractiveUi {
                 started: Instant::now(),
                 creates: false,
                 header_printed: false,
-                printed_after_header: false,
+                header_seq: 0,
+                header_width: 0,
             },
         };
         if self.finished_agent_tools.remove(id) {
             return;
+        }
+        // The Write tool says whether it created or overwrote the file.
+        if output.starts_with("Created ") {
+            tool.creates = true;
+        } else if output.starts_with("Overwrote ") {
+            tool.creates = false;
         }
         if output.starts_with(crate::ui::USER_DENIED_PREFIX)
             || (tool.name == "AskUserQuestion"
@@ -2526,16 +2654,19 @@ impl InteractiveUi {
             .collect();
         let bullet = if is_error { theme::ERROR } else { theme::SUCCESS };
         let header = self.header_for(&tool, bullet);
-        if tool.header_printed && self.last_header.as_deref() == Some(id) && !self.prompt_active {
-            // The header is still the last line: repaint its bullet in place.
-            let mut text = format!("\x1b[1A\r{header}\x1b[K\n");
+        if self.header_adjacent(&tool) {
+            // The header is still the last line: repaint its bullet in place
+            // and put the result under it.
+            let rows_up = tool.header_width.div_ceil(theme::terminal_width().max(1)).max(1);
+            let mut text = format!("\x1b[{rows_up}A\r\x1b[J{header}\n");
             for row in &rows {
                 text.push_str(row);
                 text.push('\n');
             }
-            self.mark_printed();
             stdout_write(&text);
-        } else if tool.header_printed && !tool.printed_after_header {
+        } else if tool.header_printed {
+            // Something was printed under the header (only a dialog's own
+            // line can do that); never print the header twice.
             self.print_rows(&rows);
         } else {
             let mut block = vec![header];
@@ -2559,6 +2690,13 @@ impl InteractiveUi {
                 })
             })
             .map(|t| t.id.clone());
+        // The live tree shows this call from now on; take back the header
+        // printed above its approval dialog so it is not shown twice.
+        if let Some(index) = tool_id.as_ref().and_then(|tid| self.tools.iter().position(|t| &t.id == tid)) {
+            if self.header_adjacent(&self.tools[index]) {
+                self.retract_header(index);
+            }
+        }
         self.subagents.push(SubagentView {
             id,
             agent_type,
@@ -2601,6 +2739,17 @@ impl InteractiveUi {
         let view = self.subagents.remove(index);
         self.end_thinking();
         self.end_text();
+        let block = self.subagent_block(&view, status, summary, duration_ms, tool_calls);
+        if let Some(tool_id) = view.tool_id {
+            self.tools.retain(|t| t.id != tool_id);
+            self.finished_agent_tools.insert(tool_id);
+        }
+        self.print_block(&block);
+    }
+
+    /// `● Task(description) · type` / `⎿  Done (N tool uses · 41s)`, then the
+    /// report's first line of substance and the collapse hint.
+    fn subagent_block(&self, view: &SubagentView, status: &str, summary: &str, duration_ms: u64, tool_calls: usize) -> Vec<String> {
         let color = self.color;
         let ok = status == "done";
         let mut header = header_line(
@@ -2621,47 +2770,32 @@ impl InteractiveUi {
             short_elapsed(duration_ms / 1000)
         );
         let width = self.width().saturating_sub(5);
-        let mut rows = vec![if ok {
-            format!("Done {}", theme::paint_hex(theme::MUTED, &counts, color))
-        } else {
-            format!(
-                "{} {}",
-                theme::paint_hex(theme::ERROR, "Failed", color),
-                theme::paint_hex(theme::MUTED, &counts, color)
-            )
-        }];
+        let label = match status {
+            "done" => theme::paint_hex(theme::TEXT, "Done", color),
+            "interrupted" => theme::paint_hex(theme::ERROR, "Interrupted", color),
+            _ => theme::paint_hex(theme::ERROR, "Failed", color),
+        };
+        let mut rows = vec![format!("{label} {}", theme::paint_hex(theme::MUTED, &counts, color))];
         let lines: Vec<String> = summary
             .lines()
             .map(|l| sanitize(l.trim()))
             .filter(|l| !l.is_empty() && !l.starts_with("[agent_id:"))
             .collect();
-        // Preview the first sentence of substance: headings and table rows
-        // repeat the task description and say less.
-        let preview = lines
-            .iter()
-            .position(|l| !l.starts_with('#') && !l.starts_with('|') && !l.starts_with("---") && !l.ends_with(':'))
-            .unwrap_or(0);
-        if let Some(first) = lines.get(preview) {
-            let first = first.trim_start_matches('#').trim();
+        if let Some(first) = report_preview(&lines) {
             let base = Style { fg: Some(if ok { theme::MUTED } else { theme::ERROR }), ..Style::default() };
-            let mut chars = parse_inline(first, base);
+            let mut chars = parse_inline(&first, base);
             for (_, style) in chars.iter_mut() {
                 style.bold = false;
                 style.code = false;
             }
-            let shown = clip(&render_styled(&chars, color), width);
-            rows.push(shown);
+            rows.push(clip(&render_styled(&chars, color), width));
             if lines.len() > 1 {
                 rows.push(collapse_hint(lines.len() - 1, color));
             }
         }
         let mut block = vec![header];
         block.extend(under(rows, color));
-        if let Some(tool_id) = view.tool_id {
-            self.tools.retain(|t| t.id != tool_id);
-            self.finished_agent_tools.insert(tool_id);
-        }
-        self.print_block(&block);
+        block
     }
 
     // ── Notices and results ──
@@ -2762,18 +2896,29 @@ impl InteractiveUi {
     /// Put anything still running into scrollback (interrupt or turn end) so
     /// the transcript shows what was in flight.
     fn flush_unfinished(&mut self) {
-        let tools = std::mem::take(&mut self.tools);
         let subagents = std::mem::take(&mut self.subagents);
         for view in &subagents {
-            let header = header_line("Agent", "Task", &flat(&view.description), theme::MUTED, self.width(), self.color);
-            self.print_block(&[header]);
+            // Each running agent becomes a finished block, like one that ended.
+            let elapsed = view.started.elapsed().as_millis() as u64;
+            let block = self.subagent_block(view, "interrupted", "", elapsed, view.tool_uses);
+            if let Some(tool_id) = &view.tool_id {
+                self.tools.retain(|t| &t.id != tool_id);
+            }
+            self.print_block(&block);
         }
+        let tools = std::mem::take(&mut self.tools);
+        let mut hangs = false;
         for tool in &tools {
-            if tool.header_printed || (tool.name == "Agent" && subagents.iter().any(|s| s.tool_id.as_deref() == Some(tool.id.as_str()))) {
+            if tool.header_printed {
+                hangs |= self.header_adjacent(tool);
                 continue;
             }
             let header = self.header_for(tool, theme::MUTED);
             self.print_block(&[header]);
+            hangs = true;
+        }
+        if hangs {
+            INTERRUPT_HANGS.store(true, Ordering::SeqCst);
         }
     }
 
@@ -3014,7 +3159,6 @@ impl InteractiveUi {
                     self.prompt_opening();
                 } else {
                     self.prompt_active = false;
-                    self.last_header = None;
                 }
             }
             AgentEvent::TextDelta(text) => self.feed_text(&text),
@@ -3216,7 +3360,9 @@ mod tests {
         let out = "stdout:\n1\n2\n3\n4\n5\n6\n\nstderr:\nboom\n\nExit code: 2";
         let rows = bash_rows(&ctx, out, true);
         assert_eq!(rows[0], "Exit code 2");
-        assert_eq!(rows.last().unwrap(), "… +5 lines (ctrl+o to expand)");
+        // The tail (where the verdict is) stays visible; the head collapses.
+        assert_eq!(rows[1], "… +5 lines (ctrl+o to expand)");
+        assert_eq!(rows.last().unwrap(), "boom");
     }
 
     #[test]
