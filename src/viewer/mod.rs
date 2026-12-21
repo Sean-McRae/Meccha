@@ -267,7 +267,7 @@ impl App {
                 } else if view.search.hits.is_empty() {
                     "no matches".to_string()
                 } else {
-                    format!("{} match{}", view.search.hits.len(), if view.search.hits.len() == 1 { "" } else { "es" })
+                    plural_es(view.search.hits.len(), "match")
                 };
                 let left = format!("/{typed}{}", if color { "\x1b[7m \x1b[0m" } else { "_" });
                 let right = theme::key_hints(&[("enter", "done"), ("esc", "cancel")], color);
@@ -398,7 +398,7 @@ impl App {
             let found = match (view.search.current, view.search.hits.len()) {
                 (_, 0) => "no matches".to_string(),
                 (Some(c), n) => format!("match {} of {n} · n/N", c + 1),
-                (None, n) => format!("{n} matches · n/N"),
+                (None, n) => format!("{} · n/N", plural_es(n, "match")),
             };
             position = (format!("{found} · {range}"), found);
         }
@@ -694,6 +694,10 @@ fn show_hit(view: &mut DocView, body_h: usize) {
             view.top = target.min(pager::max_top(view.doc.len(), body_h));
         }
     }
+}
+
+fn plural_es(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "es" })
 }
 
 fn plural(n: usize, word: &str) -> String {

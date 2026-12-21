@@ -23,6 +23,29 @@ pub struct ToolCall {
     pub is_error: bool,
     /// Subagent spawned by this call (`Agent` tool), when known.
     pub subagent_id: Option<String>,
+    /// A `Write` that created its file (headed `Create`, as in scrollback).
+    pub creates: bool,
+}
+
+/// Mark `Write` calls that created their file: Write refuses to overwrite a
+/// file the session has not read, so a successful Write to a path no earlier
+/// call touched made a new file.
+pub fn mark_creates(events: &mut [Event]) {
+    let mut seen: HashSet<String> = HashSet::new();
+    for event in events.iter_mut() {
+        let Event::Tool(call) = event else { continue };
+        if !matches!(call.name.as_str(), "Read" | "Write" | "Edit" | "MultiEdit") {
+            continue;
+        }
+        let Some(path) = str_field(&call.input, &["file_path"]) else { continue };
+        let ok = call.result.is_some() && !call.is_error;
+        if call.name == "Write" && ok && !seen.contains(path) {
+            call.creates = true;
+        }
+        if ok {
+            seen.insert(path.to_string());
+        }
+    }
 }
 
 /// A block of a session, in order.
@@ -222,6 +245,7 @@ pub fn events_from_messages(messages: &[Message]) -> Vec<Event> {
     for message in messages {
         builder.message(message);
     }
+    mark_creates(&mut builder.events);
     builder.events
 }
 
@@ -279,6 +303,7 @@ pub fn session_events(current: &[Message], log: Option<&str>) -> Vec<Event> {
         }
         previous_last = segment.last().cloned();
     }
+    mark_creates(&mut builder.events);
     builder.events
 }
 
@@ -375,6 +400,7 @@ pub fn subagent_events(record: &SubagentRecord) -> Vec<Event> {
         Some(messages) => events_from_messages(&messages),
         None => events_from_trace(record),
     };
+    mark_creates(&mut events);
     if record.prompt.trim().is_empty() {
         // Old records: the first user message of a saved session is the prompt.
     } else if !matches!(events.first(), Some(Event::User(_))) {
@@ -817,7 +843,10 @@ pub fn thousands(n: usize) -> String {
 /// clipped; subagents add their type: `● Task(desc) · Explore`.
 fn tool_header(call: &ToolCall, bullet_hex: &str, ctx: &RenderCtx) -> Vec<String> {
     let color = ctx.color;
-    let (verb, mut target) = crate::render::tool_verb_target(&call.name, &call.input, ctx.cwd);
+    let (mut verb, mut target) = crate::render::tool_verb_target(&call.name, &call.input, ctx.cwd);
+    if call.creates && verb == "Write" {
+        verb = "Create".to_string();
+    }
     if target.is_empty() && call.input.as_object().map(|o| o.is_empty()).unwrap_or(true) {
         target = call.target_hint.clone();
     }
@@ -1717,6 +1746,31 @@ mod tests {
         assert!(lines.iter().all(|l| !l.contains("@@") && !l.contains("--- before")), "{lines:#?}");
         assert!(lines.iter().any(|l| l.trim_start().starts_with("2 - let x = 1;")), "{lines:#?}");
         assert!(lines.iter().any(|l| l.trim_start().starts_with("2 + let x = 2;")), "{lines:#?}");
+    }
+
+    #[test]
+    fn writes_to_new_files_read_as_create() {
+        let write = |path: &str| {
+            Event::Tool(ToolCall {
+                name: "Write".into(),
+                input: json!({"file_path": path, "content": "x\n"}),
+                result: Some("Wrote 2 bytes.".into()),
+                ..ToolCall::default()
+            })
+        };
+        let read = Event::Tool(ToolCall {
+            name: "Read".into(),
+            input: json!({"file_path": "/w/old.py"}),
+            result: Some("     1\tx".into()),
+            ..ToolCall::default()
+        });
+        let mut events = vec![write("/w/new.py"), read, write("/w/old.py"), write("/w/new.py")];
+        mark_creates(&mut events);
+        let heads: Vec<String> = events.iter().map(|e| match e {
+            Event::Tool(call) => tool_block(call, false, &ctx(60)).0[0].clone(),
+            _ => String::new(),
+        }).collect();
+        assert_eq!(heads, vec!["● Create(new.py)", "● Read(old.py)", "● Write(old.py)", "● Write(new.py)"]);
     }
 
     #[test]
