@@ -30,6 +30,17 @@ const MIN_ROWS: usize = 5;
 /// Two-column gutter for the selection pointer.
 const GUTTER: usize = 2;
 
+/// Terminals at least this tall get a blank row under the title and above
+/// the footer.
+const SPACED_ROWS: usize = 12;
+
+/// Rows available for content: everything but the title and footer lines
+/// (and their spacing on taller terminals).
+fn body_height(rows: usize) -> usize {
+    let chrome = if rows >= SPACED_ROWS { 4 } else { 2 };
+    rows.saturating_sub(chrome).max(1)
+}
+
 fn doc_width(cols: usize) -> usize {
     cols.saturating_sub(GUTTER + 1).clamp(16, theme::MAX_CONTENT_WIDTH)
 }
@@ -38,7 +49,8 @@ fn doc_width(cols: usize) -> usize {
 
 /// The whole transcript as lines for printing into scrollback.
 pub fn transcript_lines(messages: &[Message], records: &[SubagentRecord], cwd: &Path, width: usize, color: bool) -> Vec<String> {
-    let events = lines::events_from_messages(messages);
+    let mut events = lines::events_from_messages(messages);
+    lines::link_subagents(&mut events, &records);
     let ctx = RenderCtx { width, color, cwd, subagents: records };
     lines::build_doc(&events, &ctx, Fold::None, &HashSet::new()).lines
 }
@@ -207,7 +219,8 @@ impl App {
             out[0] = theme::truncate_visible("Terminal too small · q to close", cols);
             return out;
         }
-        let body_h = rows - 2;
+        let body_h = body_height(rows);
+        let spaced = rows >= SPACED_ROWS;
         self.ensure_doc(cols, body_h);
         let (title, title_right, body, hints, position) = match self.stack.last() {
             Some(View::List(list)) => self.list_frame(list, cols, body_h),
@@ -216,6 +229,9 @@ impl App {
         };
         let mut out = Vec::with_capacity(rows);
         out.push(bar(&title, &title_right, cols));
+        if spaced {
+            out.push(String::new());
+        }
         out.extend(body);
         while out.len() < rows - 1 {
             out.push(String::new());
@@ -314,14 +330,18 @@ impl App {
             let text = if hits.is_empty() {
                 view.doc.lines[line_no].clone()
             } else {
-                pager::highlight(&view.doc.plain[line_no], &hits, current_hit)
+                pager::highlight_styled(&view.doc.lines[line_no], &hits, current_hit, color)
             };
             body.push(theme::truncate_visible(&format!("{gutter}{text}"), cols));
         }
         let mut hints: Vec<(&'static str, &'static str)> = Vec::new();
         match view.kind {
             DocKind::Transcript => {
-                let selected = sel_line.is_some();
+                let selected_item = view
+                    .sel
+                    .and_then(|e| view.doc.item_for_event(e))
+                    .filter(|_| sel_line.is_some())
+                    .map(|i| &view.doc.items[i]);
                 let opens = view
                     .sel
                     .and_then(|e| view.doc.item_for_event(e))
@@ -331,8 +351,9 @@ impl App {
                 hints.push(("↑↓", "select"));
                 if opens {
                     hints.push(("enter", "open subagent"));
-                } else if selected {
-                    hints.push(("enter", "expand"));
+                } else if let Some(item) = selected_item.filter(|i| i.collapsible) {
+                    let expanded = view.toggled.contains(&item.event);
+                    hints.push(("enter", if expanded { "collapse" } else { "expand" }));
                 }
                 hints.push(("/", "search"));
                 hints.push(("esc", "close"));
@@ -364,7 +385,7 @@ impl App {
         if key == Key::Ctrl('c') || key == Key::Eof {
             return Flow::Quit;
         }
-        let body_h = rows.saturating_sub(2).max(1);
+        let body_h = body_height(rows);
         let flow = match self.stack.last_mut() {
             Some(View::List(_)) => self.handle_list(key),
             Some(View::Doc(_)) => self.handle_doc(key, body_h),
@@ -629,7 +650,7 @@ fn plural(n: usize, word: &str) -> String {
 
 /// One full-width row: `left` at column 1, `right` flush right, both clipped.
 fn bar(left: &str, right: &str, cols: usize) -> String {
-    let left = format!(" {left}");
+    let left = format!("  {left}");
     let right_w = theme::visible_width(right);
     let room = cols.saturating_sub(right_w + 3);
     let left = theme::truncate_visible(&left, room.max(1));
@@ -703,8 +724,9 @@ pub fn open_transcript(messages: &[Message], records: Vec<SubagentRecord>, cwd: 
     if !available() {
         return false;
     }
+    let mut events = lines::events_from_messages(messages);
+    lines::link_subagents(&mut events, &records);
     let mut app = App::new(records, cwd, color);
-    let events = lines::events_from_messages(messages);
     let mut view = DocView::new(DocKind::Transcript, events);
     // Start with the last tool call selected so Enter works right away.
     view.sel = view.events.iter().rposition(|e| matches!(e, Event::Tool(_)));
@@ -768,7 +790,7 @@ mod tests {
             assert!(theme::visible_width(row) <= 80, "row too wide: {row}");
         }
         let v = view(&app);
-        assert_eq!(v.top, pager::max_top(v.doc.len(), 18));
+        assert_eq!(v.top, pager::max_top(v.doc.len(), body_height(20)));
         assert!(rows[19].contains("100%"));
     }
 
@@ -801,7 +823,7 @@ mod tests {
         let v = view(&app);
         assert_eq!(v.search.hits.len(), 1);
         let line = v.search.hits[0].line;
-        assert!(line >= v.top && line < v.top + 18);
+        assert!(line >= v.top && line < v.top + body_height(20));
         let rows = app.frame(80, 20);
         assert!(rows[19].contains("match 1 of 1"));
     }

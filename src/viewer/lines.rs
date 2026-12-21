@@ -117,6 +117,35 @@ pub fn events_from_messages(messages: &[Message]) -> Vec<Event> {
     events
 }
 
+/// Link `Agent` calls that carry no `[agent_id: …]` (interrupted or failed
+/// before reporting) to their subagent record by matching the prompt.
+pub fn link_subagents(events: &mut [Event], records: &[SubagentRecord]) {
+    let mut used: HashSet<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Tool(call) => call.subagent_id.clone(),
+            _ => None,
+        })
+        .collect();
+    for event in events.iter_mut() {
+        let Event::Tool(call) = event else { continue };
+        if call.name != "Agent" || call.subagent_id.is_some() {
+            continue;
+        }
+        let prompt = str_field(&call.input, &["prompt"]).unwrap_or("").trim();
+        let description = str_field(&call.input, &["description"]).unwrap_or("").trim();
+        let found = records.iter().find(|r| {
+            !used.contains(&r.id)
+                && ((!prompt.is_empty() && r.prompt.trim() == prompt)
+                    || (r.prompt.is_empty() && !description.is_empty() && r.description.trim() == description))
+        });
+        if let Some(record) = found {
+            used.insert(record.id.clone());
+            call.subagent_id = Some(record.id.clone());
+        }
+    }
+}
+
 /// Convert a live subagent trace into session events (used while a saved
 /// `messages.json` is not available).
 pub fn events_from_trace(record: &SubagentRecord) -> Vec<Event> {
@@ -405,13 +434,102 @@ fn split_numbered(text: &str) -> Option<(&str, &str)> {
     Some((&text[..digits + 1], body))
 }
 
+fn is_table_line(line: &str) -> bool {
+    line.len() > 1 && line.starts_with('|') && line.ends_with('|')
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+    // Split on pipes outside inline code.
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    for ch in inner.chars() {
+        match ch {
+            '`' => {
+                in_code = !in_code;
+                current.push(ch);
+            }
+            '|' if !in_code => cells.push(std::mem::take(&mut current).trim().to_string()),
+            _ => current.push(ch),
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
+}
+
+fn is_separator_row(cells: &[String]) -> bool {
+    cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+}
+
+/// A markdown table as aligned `│ a │ b │` rows, like the main transcript.
+/// Falls back to clipped raw rows when it cannot fit.
+fn table(rows: &[&str], width: usize, color: bool) -> Vec<String> {
+    let parsed: Vec<Vec<String>> = rows.iter().map(|r| table_cells(r)).collect();
+    let has_header = parsed.len() > 1 && is_separator_row(&parsed[1]);
+    let body: Vec<&Vec<String>> = parsed.iter().filter(|r| !is_separator_row(r)).collect();
+    let cols = body.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut widths = vec![0usize; cols];
+    for row in &body {
+        for (i, cell) in row.iter().enumerate() {
+            let plain = crate::render::format_inline(cell, false);
+            widths[i] = widths[i].max(theme::str_width(&plain));
+        }
+    }
+    let total: usize = widths.iter().sum::<usize>() + cols * 3 + 1;
+    let bar = |s: &str| theme::paint_hex(theme::SUBTLE, s, color);
+    if total > width || cols == 0 {
+        return rows
+            .iter()
+            .map(|r| theme::truncate_visible(&crate::render::format_inline(r, color), width))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for (row_index, row) in body.iter().enumerate() {
+        let mut line = bar("│");
+        for (i, w) in widths.iter().enumerate() {
+            let cell = row.get(i).map(String::as_str).unwrap_or("");
+            let styled = if has_header && row_index == 0 {
+                theme::paint_bold(theme::TEXT, &crate::render::format_inline(cell, false), color)
+            } else {
+                crate::render::format_inline(cell, color)
+            };
+            line.push(' ');
+            line.push_str(&theme::pad_visible(&styled, *w));
+            line.push(' ');
+            line.push_str(&bar("│"));
+        }
+        out.push(line);
+        if has_header && row_index == 0 {
+            let segments: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+            out.push(bar(&format!("├{}┤", segments.join("┼"))));
+        }
+    }
+    out
+}
+
 /// Render markdown into styled lines at `width`.
 pub fn markdown(text: &str, width: usize, color: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut in_code = false;
     let mut last_blank = true;
-    for raw in sanitize(text).lines() {
+    let clean = sanitize(text);
+    let source: Vec<&str> = clean.lines().collect();
+    let mut index = 0usize;
+    while index < source.len() {
+        let raw = source[index];
+        index += 1;
         let trimmed = raw.trim();
+        if !in_code && is_table_line(trimmed) {
+            let mut rows = vec![trimmed];
+            while index < source.len() && is_table_line(source[index].trim()) {
+                rows.push(source[index].trim());
+                index += 1;
+            }
+            out.extend(table(&rows, width, color));
+            last_blank = false;
+            continue;
+        }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_code = !in_code;
             continue;
@@ -441,10 +559,6 @@ pub fn markdown(text: &str, width: usize, color: bool) -> Vec<String> {
         }
         if trimmed.chars().all(|c| c == '-' || c == '*' || c == '_') && trimmed.len() >= 3 {
             out.push(theme::paint_hex(theme::SUBTLE, &"─".repeat(width.min(40)), color));
-            continue;
-        }
-        if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            out.push(theme::truncate_visible(&crate::render::format_inline(trimmed, color), width));
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>').filter(|r| r.is_empty())) {
@@ -817,8 +931,21 @@ pub fn thinking_block(text: &str, ctx: &RenderCtx) -> Vec<String> {
             }
             continue;
         }
-        for part in wrap_styled(line.trim_end(), ctx.width.saturating_sub(2).max(8)) {
-            out.push(format!("  {}", theme::style_hex(Some(theme::INACTIVE), None, "2;3", &part, ctx.color)));
+        // Hang list items so wrapped lines align after the marker.
+        let trimmed = line.trim_start();
+        let lead = line.len() - trimmed.len();
+        let marker = ["- ", "* ", "• "]
+            .iter()
+            .find(|m| trimmed.starts_with(**m))
+            .map(|m| m.len())
+            .or_else(|| split_numbered(trimmed).map(|(num, _)| num.len() + 1))
+            .unwrap_or(0);
+        let hang = " ".repeat(lead.min(8) + marker);
+        let parts = wrap_styled(line.trim_end(), ctx.width.saturating_sub(2 + hang.len()).max(8));
+        for (i, part) in parts.iter().enumerate() {
+            let pad = if i == 0 { "" } else { hang.as_str() };
+            let text = if i == 0 { part.as_str() } else { part.trim_start() };
+            out.push(format!("  {pad}{}", theme::style_hex(Some(theme::INACTIVE), None, "2;3", text, ctx.color)));
         }
     }
     out
@@ -1043,8 +1170,9 @@ pub fn list_row(record: &SubagentRecord, depth: usize, selected: bool, width: us
     };
     let detail_line = sanitize(detail_src)
         .lines()
-        .map(|l| l.trim().trim_start_matches('#').trim().to_string())
-        .find(|l| !l.is_empty())
+        .map(|l| l.trim().to_string())
+        // Skip headings, rules, and table rows: the first sentence says more.
+        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('|') && !l.starts_with("---"))
         .unwrap_or_default();
     let mut out = vec![theme::truncate_visible(&row, width)];
     let pad = format!("  {indent}  ");
@@ -1063,41 +1191,26 @@ fn strip_md_inline(text: &str) -> String {
     text.replace("**", "").replace('`', "")
 }
 
-/// Header rows for a subagent session.
+/// Header rows for a subagent session: the description, then one muted line
+/// of facts.
 pub fn session_header(record: &SubagentRecord, width: usize, color: bool) -> Vec<String> {
     let started = chrono::DateTime::parse_from_rfc3339(&record.started_at)
-        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+        .map(|t| t.with_timezone(&chrono::Local).format("started %H:%M:%S").to_string())
         .unwrap_or_default();
-    let mut rows: Vec<(&str, String)> = vec![
-        ("type", record.agent_type.clone()),
-        ("status", theme::paint_hex(status_hex(&record.status), &record.status, color)),
-        ("model", record.model.clone()),
-        (
-            "duration",
-            format!(
-                "{} · {} · {}",
-                theme::format_duration(record_duration(record)),
-                plural(record.turns, "turn"),
-                plural(record.tool_calls, "tool use")
-            ),
-        ),
+    let mut facts = vec![
+        record.status.clone(),
+        record.model.clone(),
+        theme::format_duration(record_duration(record)),
+        if record.turns > 0 { plural(record.turns, "turn") } else { String::new() },
+        plural(record.tool_calls, "tool use"),
     ];
     if !started.is_empty() {
-        rows.push(("started", started));
+        facts.push(started);
     }
-    rows.push(("id", theme::paint_hex(theme::MUTED, &record.id, color)));
-    let key_w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-    let mut out = Vec::new();
-    out.extend(prefixed(
-        "",
-        "",
-        &theme::paint_bold(theme::TEXT, &sanitize(&record.description), color),
-        width,
-    ));
-    for (key, value) in rows {
-        let label = theme::paint_hex(theme::MUTED, &format!("{key:<key_w$}  "), color);
-        out.push(theme::truncate_visible(&format!("{label}{value}"), width));
-    }
+    facts.retain(|f| !f.is_empty());
+    let mut out = prefixed("", "", &theme::paint_bold(theme::TEXT, &sanitize(&record.description), color), width);
+    out.extend(prefixed("", "", &theme::paint_hex(theme::MUTED, &facts.join(" · "), color), width));
+    out.push(theme::truncate_visible(&theme::paint_hex(theme::SUBTLE, &record.id, color), width));
     out
 }
 
@@ -1105,8 +1218,6 @@ pub fn session_header(record: &SubagentRecord, width: usize, color: bool) -> Vec
 pub fn session_doc(record: &SubagentRecord, events: &[Event], ctx: &RenderCtx) -> Doc {
     let mut doc = Doc::default();
     doc.extend(session_header(record, ctx.width, ctx.color));
-    doc.push(String::new());
-    doc.push(theme::paint_hex(theme::SUBTLE, &"─".repeat(ctx.width), ctx.color));
     doc.push(String::new());
     let body = build_doc(events, ctx, Fold::None, &HashSet::new());
     if body.is_empty() {

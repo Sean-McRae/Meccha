@@ -115,6 +115,58 @@ pub fn highlight(plain: &str, hits: &[&Hit], current: Option<&Hit>) -> String {
     out
 }
 
+/// Highlight hits inside an already-styled line, keeping its own styling.
+/// Other hits use reverse video; the current hit a bright marker background.
+pub fn highlight_styled(styled: &str, hits: &[&Hit], current: Option<&Hit>, color: bool) -> String {
+    let on_for = |hit: &Hit| -> &'static str {
+        if current.map(|c| c == hit).unwrap_or(false) {
+            if color { "\x1b[1;30;103m" } else { "\x1b[1;7m" }
+        } else {
+            "\x1b[7m"
+        }
+    };
+    let off = "\x1b[22;27;39;49m";
+    let mut out = String::with_capacity(styled.len() + 32);
+    let mut col = 0usize; // visible char index
+    let mut active: Option<&Hit> = None;
+    let mut chars = styled.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            out.push(ch);
+            out.push(chars.next().unwrap());
+            for next in chars.by_ref() {
+                out.push(next);
+                if next.is_ascii_alphabetic() || next == '~' {
+                    break;
+                }
+            }
+            // The line's own styling may reset ours mid-hit; re-assert it.
+            if let Some(hit) = active {
+                out.push_str(on_for(hit));
+            }
+            continue;
+        }
+        if active.is_none() {
+            if let Some(hit) = hits.iter().find(|h| h.start == col && h.len > 0) {
+                active = Some(hit);
+                out.push_str(on_for(hit));
+            }
+        }
+        out.push(ch);
+        col += 1;
+        if let Some(hit) = active {
+            if col >= hit.start + hit.len {
+                active = None;
+                out.push_str(off);
+            }
+        }
+    }
+    if active.is_some() {
+        out.push_str(off);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +211,16 @@ mod tests {
         assert_eq!(prev_hit(&hits, 2), Some(0));
         let line_hits: Vec<&Hit> = hits.iter().filter(|h| h.line == 2).collect();
         assert_eq!(highlight(&lines[2], &line_hits, None), "\x1b[7mfoo\x1b[0m \x1b[7mFOO\x1b[0m");
+    }
+
+    #[test]
+    fn styled_highlight_keeps_line_styling() {
+        let hit = Hit { line: 0, start: 2, len: 3 };
+        let out = highlight_styled("\x1b[3mab\x1b[0mcde", &[&hit], None, false);
+        assert_eq!(out, "\x1b[3mab\x1b[0m\x1b[7mcde\x1b[22;27;39;49m");
+        let out = highlight_styled("\x1b[3mabcd\x1b[0mef", &[&Hit { line: 0, start: 1, len: 4 }], None, false);
+        // The reset inside the hit is followed by the highlight again.
+        assert!(out.contains("\x1b[0m\x1b[7m"));
     }
 
     #[test]
