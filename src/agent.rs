@@ -393,6 +393,14 @@ impl Agent {
         self.persist_harness_state()
     }
 
+    /// Append a user-side context message (e.g. a `!` shell command and its
+    /// output) so the model sees it on the next turn, and persist it.
+    pub fn add_context_message(&mut self, text: String) {
+        let message = Message::user_text(text);
+        self.messages.push(message.clone());
+        self.persist_message(&message);
+    }
+
     fn persist_message(&mut self, message: &Message) {
         if let Some(session) = &mut self.session {
             let _ = session.append_message(message);

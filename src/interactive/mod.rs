@@ -365,7 +365,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     continue;
                 }
                 if let Some(command) = trimmed.strip_prefix('!') {
-                    run_shell(&agent, command.trim(), color).await;
+                    run_shell(&mut agent, command.trim(), color).await;
                     continue;
                 }
                 write_out(&user_echo(&shown, theme::glyph::USER, theme::MUTED, color));
@@ -481,7 +481,7 @@ const SHELL_SAVE_CHARS: usize = 30_000;
 
 /// `! command`: run a shell command directly and show its output under the
 /// echo, with a live `Running…` row while it runs (Esc interrupts).
-async fn run_shell(agent: &Agent, command: &str, color: bool) {
+async fn run_shell(agent: &mut Agent, command: &str, color: bool) {
     write_out(&user_echo(command, "!", theme::MODE_SHELL, color));
     if command.is_empty() {
         write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a command after !, e.g. ! git status", color)], color));
@@ -536,6 +536,7 @@ async fn run_shell(agent: &Agent, command: &str, color: bool) {
     drop(input);
     let Some(outcome) = outcome else {
         write_out(&result_block(&[theme::paint_hex(theme::ERROR, "Interrupted", color)], color));
+        agent.add_context_message(shell_context(command, "", "", None, true));
         return;
     };
     let output = match outcome {
@@ -555,6 +556,67 @@ async fn run_shell(agent: &Agent, command: &str, color: bool) {
     let width = theme::content_width().saturating_sub(5).max(20);
     let lines = shell_result_lines(&stdout, &stderr, output.status.code(), saved.as_deref(), width, color);
     write_out(&result_block(&lines, color));
+    agent.add_context_message(shell_context(command, &stdout, &stderr, output.status.code(), false));
+}
+
+/// Most of a `!` command's output the model sees; the rest is elided from the
+/// middle so both the start and the (usually decisive) end survive.
+const SHELL_CONTEXT_CHARS: usize = 12_000;
+
+/// The context message recording a `!` command the user ran themselves, so
+/// follow-ups like "fix that error" work.
+pub(crate) fn shell_context(command: &str, stdout: &str, stderr: &str, code: Option<i32>, interrupted: bool) -> String {
+    fn clip(text: &str, max: usize) -> String {
+        let text = text.trim_end();
+        let count = text.chars().count();
+        if count <= max {
+            return text.to_string();
+        }
+        let head: String = text.chars().take(max / 2).collect();
+        let tail: String = text.chars().skip(count - max / 2).collect();
+        format!("{head}\n[… {} characters omitted …]\n{tail}", count - max)
+    }
+    let mut out = format!(
+        "<user-shell-command>\nThe user ran this shell command themselves (not a tool call):\n$ {command}\n"
+    );
+    if interrupted {
+        out.push_str("The user interrupted it before it finished.\n");
+    } else {
+        if !stdout.trim().is_empty() {
+            out.push_str(&format!("<stdout>\n{}\n</stdout>\n", clip(stdout, SHELL_CONTEXT_CHARS)));
+        }
+        if !stderr.trim().is_empty() {
+            out.push_str(&format!("<stderr>\n{}\n</stderr>\n", clip(stderr, SHELL_CONTEXT_CHARS / 2)));
+        }
+        match code {
+            Some(code) => out.push_str(&format!("Exit code: {code}\n")),
+            None => out.push_str("Terminated by a signal.\n"),
+        }
+    }
+    out.push_str("</user-shell-command>");
+    out
+}
+
+#[cfg(test)]
+mod shell_context_tests {
+    use super::shell_context;
+
+    #[test]
+    fn records_command_output_and_exit() {
+        let text = shell_context("cargo test", "ok\n", "warn\n", Some(1), false);
+        assert!(text.contains("$ cargo test"));
+        assert!(text.contains("<stdout>\nok\n</stdout>"));
+        assert!(text.contains("<stderr>\nwarn\n</stderr>"));
+        assert!(text.contains("Exit code: 1"));
+    }
+
+    #[test]
+    fn elides_the_middle_of_huge_output() {
+        let big = "x".repeat(50_000);
+        let text = shell_context("yes", &big, "", Some(0), false);
+        assert!(text.len() < 20_000);
+        assert!(text.contains("characters omitted"));
+    }
 }
 
 /// `Running… (3s · esc to interrupt)` for the live row under a `!` command.
