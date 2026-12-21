@@ -132,7 +132,9 @@ terminals, drop backgrounds and color only the sign and text.
 - Turn end prints nothing for short turns; turns of 30s or more end with a
   muted `✻ Worked for 54s`. Turn errors lead with the cause and wrap
   (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
-  failed: <provider message>`) in `ERROR`, with one actionable `⎿` hint. Notices are `  · message` (muted) or
+  failed: <provider message>`, or `● No API key configured` when no key was
+  sent) in `ERROR`, with one actionable `⎿` hint; commands in the hint read
+  in primary text, without backticks. Notices are `  · message` (muted) or
   `  ⚠ message` for warnings; a message sent mid-turn waits as
   `↳ queued: text` until the current step (response or tool) finishes, then
   echoes as `> text` when it reaches the model. Nothing is cut short.
@@ -255,8 +257,11 @@ height.
 
 ## Welcome
 
-A small rounded `BRAND` box sized to its content: `✻ Welcome to Meccha  vX`,
-then `model · provider host` and `cwd · branch` (muted, middle-ellipsized).
+A small rounded `BRAND` box sized to its content, never wider than the
+composer rules (a long path fills it to exactly their width):
+`✻ Welcome to Meccha  vX`, then `model · host` and `cwd · branch` (muted,
+middle-ellipsized). The model is always the model, never the protocol (that
+lives in `/status`); the `default` placeholder is left out, leaving the host.
 The robot fox (`src/mascot.rs`, 20×16 hand-pixelled half-block art with its
 own fixed colors) sits on the left of the box with the text vertically
 centered beside it. While the composer is empty it idles: irregular blinks,
@@ -269,10 +274,16 @@ or with `MECCHA_NO_ANIMATION=1`; 256-color terminals get the nearest colors.
 When the provider cannot work (built-in defaults with no key, or a hosted
 API without a key) the box ends with `⚠ No provider configured` and the next
 step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
-commands`). A resumed session (`-c`, `-r`, `/resume`) replays its last six
+commands`); segments that do not fit are dropped, never wrapped. Outside a
+project nothing suggests `/init` or "explain this codebase": the home
+directory gets `You're in your home directory · start Meccha in a project
+folder for best results`, a folder without code `No code in this folder yet
+· /help for commands`. A resumed session (`-c`, `-r`, `/resume`) replays its last six
 prompts in the transcript grammar (results collapsed), then
 `Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
-header instead: `✻ Meccha vX · model · cwd`.
+header instead: `✻ Meccha vX · model · cwd · branch`. When it does not fit,
+segments drop (version, then branch, then model) before the path is
+shortened below ~28 columns.
 
 ## Composer
 
@@ -291,20 +302,29 @@ header instead: `✻ Meccha vX · model · cwd`.
   the frame renders reliably inside rustyline. Both rules and the footer are
   visible while typing. The chevron is `BRAND`; rules and chevron tint
   `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for `#`.
-- Footer: `? for shortcuts` on the left (or `! for shell mode`,
-  `# to remember`, `Press ctrl+c again to exit`, `Press esc again to clear`;
-  these two stay until another key is pressed, no timers); permission mode on the
+- Footer: `? for shortcuts` on the left (or the mode the line is in,
+  `shell mode · enter to run` / `memory mode · enter to remember`, or
+  `Press ctrl+c again to exit` / `Press esc again to clear`; these two clear
+  after 1.5s, repainted in place, and a press after that arms again);
+  permission mode on the
   right when it is not default (`⏵⏵ accept edits on`, `⏸ plan mode on`,
   `⏵⏵ bypass permissions on` in `MODE_*`), and
   `Context left until auto-compact: N%` only below 20%.
 - The placeholder rotates (after model turns only) through example prompts
-  that fit any project, naming the most recently edited source file.
+  that fit any project, naming the most recently edited source file. Outside
+  a project it offers general prompts; without a working provider it says
+  how to start (`Set ANTHROPIC_API_KEY or run meccha config set-provider to
+  start`, shortened on narrow terminals).
 - Typing `/` replaces the footer with a live menu (max 8 rows): `›` pointer
   (not `❯`, which is the prompt right above), command name padded, muted
-  description, footer `↑↓ navigate · enter to run · tab to complete`. No
+  description, footer `↑↓ to navigate · enter to run · tab to complete`. No
   match shows `No matching commands · did you mean /x? tab to use it`; Enter
   then keeps the text instead of running it. Esc hides the menu. After
-  `/cmd ` the footer shows the command's argument signature. `@` shows files.
+  `/cmd ` the footer shows the command's argument signature. `@` shows files
+  and directories (`src/`; choosing one keeps completing inside it), every
+  match counted (`1 of 67`), ranked name prefix, path prefix, name substring,
+  path substring, then fuzzy (letters in order); no match reads
+  `No matching files`.
 - Esc on a draft arms (`Press esc again to clear`); the second Esc clears it
   and puts it in history, so ↑ brings it back.
 - Pastes over 8 lines or 800 chars collapse to a muted
@@ -312,6 +332,9 @@ header instead: `✻ Meccha vX · model · cwd`.
   submit; the echo keeps the chip.
 - Ctrl+R keeps the frame: the prompt row reads `❯ search history: query  ›
   match`, the footer `enter to run · tab to edit · esc to cancel`.
+- Key hints everywhere (menus, pickers, dialogs, viewer footers) use one
+  grammar, `key to verb`, with the same words: `↑↓ to navigate`, `enter to
+  select`, `esc to cancel` (`esc to close` / `esc to go back` in the viewer).
 - Implementation: rustyline's prompt is only `❯ `; the top rule is repainted
   on the row above with cursor moves, so resizes and Ctrl+R never disturb the
   layout math.
@@ -324,11 +347,19 @@ header instead: `✻ Meccha vX · model · cwd`.
 
 Every slash command uses the same grammar (`views.rs`): a bold heading,
 key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
-value column) or two-column lists (`out_list`, one line each), and at most one
-muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
+value column; styled values such as `/doctor` checks wrap too) or
+two-column lists (`out_list`, one line each; below 60 columns each
+description goes on its own indented line under the name instead of being
+cut), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
 `/theme`, `/permissions`, `/resume`, `/rewind`) open an arrow-key picker with
-the current item marked `✓`; Esc changes nothing. Slow commands (`/compact`)
+the current item marked `✓`; Esc changes nothing. `/theme` shows a sample of
+each canvas (`❯ Aa` on its color) next to its name; choosing a canvas clears
+the screen and repaints the header, the `> /theme` echo, and the result.
+`/model` with a single model prints it and how to use another
+(`/model <id>`) instead of a one-row picker. `/resume` lists other sessions
+(never the current one); rows whose titles repeat add their latest prompt
+and exact time. Slow commands (`/compact`)
 show a live `✻ … (12s · esc to cancel)` row. `!` shell output and `#`
 confirmations sit under the echo with `⎿`. While a `!` command runs, a live
 row shows `⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupted`.

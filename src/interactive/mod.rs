@@ -248,8 +248,17 @@ fn example_file(cwd: &Path, files: &[String]) -> Option<String> {
         .map(|(_, f)| f.clone())
 }
 
-fn placeholder(turn: usize, file: Option<&str>) -> String {
-    let candidates: Vec<&str> = PLACEHOLDERS
+/// Example prompts for a folder without code (or the home directory).
+const EMPTY_PLACEHOLDERS: &[&str] = &["what can you help me with?", "set up a new project here"];
+
+/// The empty composer's placeholder. Without a working provider it says how
+/// to get one instead of suggesting a prompt that would fail.
+fn placeholder(turn: usize, file: Option<&str>, workspace: Workspace, problem: Option<&crate::setup::ProviderProblem>) -> String {
+    if let Some(problem) = problem {
+        return problem.placeholder();
+    }
+    let pool = if workspace == Workspace::Project { PLACEHOLDERS } else { EMPTY_PLACEHOLDERS };
+    let candidates: Vec<&str> = pool
         .iter()
         .copied()
         .filter(|p| file.is_some() || !p.contains("{file}"))
@@ -321,7 +330,14 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 == PermissionMode::BypassPermissions
                 || mode == PermissionMode::BypassPermissions;
             state.width = width;
-            state.placeholder = placeholder(turn, example_file(&agent.runtime.cwd, &files).as_deref());
+            let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
+            state.placeholder = placeholder(
+                turn,
+                example_file(&agent.runtime.cwd, &files).as_deref(),
+                workspace_kind(&agent.runtime.cwd, &files),
+                problem.as_ref(),
+            );
+            state.placeholder_short = problem.as_ref().map(|p| p.placeholder_short());
             state.context_note = context_note(&agent);
             state.show_shortcuts = false;
             state.action = None;
@@ -330,6 +346,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
             state.saved_input = None;
             state.esc_armed = false;
             state.exit_armed = false;
+            state.reading = true;
             state.searching = false;
             state.paste = None;
             state.rule_drawn = 0;
@@ -348,6 +365,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         let chosen_mode = {
             let mut state = shared.state.lock().unwrap();
             state.searching = false;
+            state.reading = false;
             state.mode
         };
         if chosen_mode != agent.permissions.current_mode() {
@@ -812,10 +830,19 @@ mod tests {
     #[test]
     fn placeholders_never_assume_project_tooling() {
         for turn in 0..8 {
-            let text = placeholder(turn, Some("src/app.py"));
+            let text = placeholder(turn, Some("src/app.py"), Workspace::Project, None);
             assert!(!text.contains("lint"), "{text}");
-            assert!(!placeholder(turn, None).contains('@'));
+            assert!(!placeholder(turn, None, Workspace::Project, None).contains('@'));
+            let home = placeholder(turn, Some("src/app.py"), Workspace::Home, None);
+            assert!(!home.contains("codebase") && !home.contains('@'), "{home}");
         }
+    }
+
+    #[test]
+    fn placeholder_says_how_to_start_without_a_provider() {
+        let problem = crate::setup::ProviderProblem::NotConfigured;
+        let text = placeholder(0, None, Workspace::Project, Some(&problem));
+        assert_eq!(text, "Set ANTHROPIC_API_KEY or run meccha config set-provider to start");
     }
 
     #[test]

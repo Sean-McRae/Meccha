@@ -99,7 +99,7 @@ fn switch_model(agent: &mut Agent, id: &str, color: bool) {
 
 /// Apply `/theme <arg>` and save it. Returns false (after printing why) when
 /// the argument is not a theme.
-fn apply_theme(agent: &Agent, trimmed: &str, color: bool) -> Result<bool> {
+fn apply_theme(agent: &Agent, trimmed: &str, echo: &str, color: bool) -> Result<bool> {
     let lower = trimmed.to_ascii_lowercase();
     let hex_arg = trimmed.strip_prefix("bg ").map(str::trim).or_else(|| {
         (trimmed.starts_with('#') || (trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit())))
@@ -134,9 +134,63 @@ fn apply_theme(agent: &Agent, trimmed: &str, color: bool) -> Result<bool> {
     if color && (had_background || background.is_some()) {
         theme::clear_screen(color);
         print_banner_compact(agent, color);
+        // Repaint the command that the clear just wiped, so the transcript
+        // still reads `> /theme` then its result.
+        write_out("\n");
+        write_out(&user_echo(echo, theme::glyph::USER, theme::MUTED, color));
+        write_out("\n");
     }
     out_ok(&format!("Theme set to {}", theme::theme_display()), color);
     Ok(true)
+}
+
+/// Picker rows for `/resume`. Sessions are titled by their first prompt, so
+/// titles often repeat; those rows add their latest prompt and the exact
+/// time.
+fn resume_rows(cwd: &Path, sessions: &[crate::sessions::SessionInfo]) -> Vec<(String, String)> {
+    let width = out_width().saturating_sub(16);
+    sessions
+        .iter()
+        .map(|info| {
+            let repeated = sessions.iter().filter(|other| other.title == info.title).count() > 1;
+            let mut when = relative_time(&info.updated_at);
+            let mut lead = String::new();
+            if repeated {
+                let latest = SessionStore::open(cwd, &info.id)
+                    .ok()
+                    .and_then(|(_, messages)| last_prompt(&messages))
+                    .filter(|prompt| !info.title.starts_with(prompt.trim_end_matches('…')));
+                if let Some(prompt) = latest {
+                    lead = format!("last: {} · ", shorten(&prompt, 48));
+                }
+                // Exact times tell same-titled sessions apart where "2m
+                // ago" would not.
+                if let Ok(time) = chrono::DateTime::parse_from_rfc3339(&info.updated_at) {
+                    when = clock_time(&time.with_timezone(&chrono::Utc));
+                }
+            }
+            (
+                shorten(&info.title, width),
+                format!(
+                    "{lead}{when} · {} · {}",
+                    pluralize(info.message_count, "message"),
+                    info.id.chars().take(8).collect::<String>()
+                ),
+            )
+        })
+        .collect()
+}
+
+/// First line of the newest typed prompt in a conversation.
+fn last_prompt(messages: &[crate::provider::Message]) -> Option<String> {
+    messages.iter().rev().filter(|m| m.role == "user").find_map(|m| {
+        let text = m.text();
+        // Messages sent mid-turn are stored wrapped in `<steer>` tags.
+        let text = text.trim();
+        let text = text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")).unwrap_or(text);
+        let line = text.trim().lines().next()?.trim().to_string();
+        (!line.is_empty() && !line.starts_with('<')).then_some(line)
+    })
 }
 
 /// `11.2k tokens this session (8.1k in · 3.1k out) · pricing not configured`.
@@ -493,6 +547,18 @@ pub(crate) async fn handle_slash(
         "model" => {
             if args.is_empty() {
                 match agent.runtime.provider.list_models().await {
+                    // One model: nothing to pick, say how to use another.
+                    Ok(list) if list.models.len() == 1 => {
+                        let only = &list.models[0];
+                        let details = model_details(only);
+                        let current = if details.is_empty() {
+                            format!("Using {}", only.id)
+                        } else {
+                            format!("Using {} · {details}", only.id)
+                        };
+                        out_note(&current, color);
+                        out_note("The provider lists no other models · /model <id> to use another", color);
+                    }
                     Ok(list) if !list.models.is_empty() && picker_available() => {
                         let rows: Vec<(String, String)> = list
                             .models
@@ -733,15 +799,17 @@ pub(crate) async fn handle_slash(
                     .iter()
                     .map(|(name, description, bg)| (name.to_string(), theme_description(description, *bg)))
                     .collect();
+                let samples: Vec<Option<String>> =
+                    theme::THEME_PRESETS.iter().map(|(_, _, bg)| theme_sample(*bg, color)).collect();
                 let index = theme::THEME_PRESETS.iter().position(|(name, _, _)| *name == current);
-                match pick("Theme", &rows, index, color) {
+                match pick_full("Theme", None, &rows, &samples, index, color) {
                     Picked::Chosen(index) => {
-                        apply_theme(agent, theme::THEME_PRESETS[index].0, color)?;
+                        apply_theme(agent, theme::THEME_PRESETS[index].0, line.trim(), color)?;
                     }
                     _ => out_note(&format!("Kept {}", theme::theme_display()), color),
                 }
             } else {
-                apply_theme(agent, trimmed, color)?;
+                apply_theme(agent, trimmed, line.trim(), color)?;
             }
         }
         "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
@@ -1231,20 +1299,7 @@ pub(crate) async fn handle_slash(
                     out_note("No other saved sessions in this directory", color);
                     return Ok(false);
                 }
-                let rows: Vec<(String, String)> = sessions
-                    .iter()
-                    .map(|info| {
-                        (
-                            shorten(&info.title, out_width().saturating_sub(16)),
-                            format!(
-                                "{} · {} · {}",
-                                relative_time(&info.updated_at),
-                                pluralize(info.message_count, "message"),
-                                info.id.chars().take(8).collect::<String>()
-                            ),
-                        )
-                    })
-                    .collect();
+                let rows = resume_rows(&agent.runtime.cwd, &sessions);
                 match pick("Resume session", &rows, None, color) {
                     Picked::Chosen(index) => Some(SessionStore::open(&agent.runtime.cwd, &sessions[index].id)?),
                     _ => {

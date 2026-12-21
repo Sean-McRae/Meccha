@@ -919,6 +919,28 @@ fn status_line(mark: Option<(&str, &str)>, tint: Option<&str>, message: &str, co
     out
 }
 
+/// A muted hint wrapped to `width`, with `code` spans shown as commands
+/// (primary text, no backticks) instead of literal backticks.
+pub fn hint_rows(text: &str, width: usize, color: bool) -> Vec<String> {
+    let mut in_code = false;
+    wrap_plain(text, width)
+        .into_iter()
+        .map(|row| {
+            let mut out = String::new();
+            for (index, part) in row.split('`').enumerate() {
+                if index > 0 {
+                    in_code = !in_code;
+                }
+                if part.is_empty() {
+                    continue;
+                }
+                out.push_str(&paint_hex(if in_code { TEXT } else { MUTED }, part, color));
+            }
+            out
+        })
+        .collect()
+}
+
 /// A section heading: bold text, no decoration.
 pub fn heading(title: &str, color: bool) -> String {
     format!("{INDENT}{}\n", paint_bold(TEXT, title, color))
@@ -1023,6 +1045,16 @@ pub fn format_tokens(n: usize) -> String {
 #[cfg(test)]
 mod design_tests {
     use super::*;
+
+    #[test]
+    fn hints_show_commands_without_backticks() {
+        let rows = hint_rows("Set ANTHROPIC_API_KEY or run `meccha config set-provider`", 80, false);
+        assert_eq!(rows, vec!["Set ANTHROPIC_API_KEY or run meccha config set-provider".to_string()]);
+        // A command split across rows stays styled as a command.
+        let rows = hint_rows("Run `meccha config set-provider` now", 22, true);
+        assert!(rows.len() >= 2);
+        assert!(rows.iter().all(|r| !r.contains('`')));
+    }
 
     #[test]
     fn wide_chars_count_two_columns() {

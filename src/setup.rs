@@ -23,6 +23,28 @@ impl ProviderProblem {
         }
     }
 
+    /// The empty composer's placeholder: what to do before the first prompt.
+    pub fn placeholder(&self) -> String {
+        match self {
+            ProviderProblem::NotConfigured => {
+                "Set ANTHROPIC_API_KEY or run meccha config set-provider to start".to_string()
+            }
+            ProviderProblem::MissingKey { env: Some(env) } => format!("Set {env} to start"),
+            ProviderProblem::MissingKey { env: None } => {
+                "Run meccha config set-provider --api-key-env <VAR> to start".to_string()
+            }
+        }
+    }
+
+    /// A shorter placeholder for narrow terminals.
+    pub fn placeholder_short(&self) -> String {
+        match self {
+            ProviderProblem::NotConfigured => "Set ANTHROPIC_API_KEY to start".to_string(),
+            ProviderProblem::MissingKey { env: Some(env) } => format!("Set {env} to start"),
+            ProviderProblem::MissingKey { env: None } => "Set an API key to start".to_string(),
+        }
+    }
+
     /// The next step, as a short command line.
     pub fn next_step(&self) -> String {
         match self {

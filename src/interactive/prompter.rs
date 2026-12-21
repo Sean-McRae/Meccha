@@ -599,9 +599,9 @@ impl Prompter for InteractivePrompter {
             spec.multi = q.multi;
             // Least important first: narrow screens drop from the front.
             spec.hints = if q.multi {
-                vec![("↑↓", "navigate"), ("space", "toggle"), ("enter", "submit"), ("esc", "dismiss")]
+                vec![("↑↓", "to navigate"), ("space", "to toggle"), ("enter", "to submit"), ("esc", "to cancel")]
             } else {
-                vec![("↑↓", "navigate"), ("enter", "select"), ("esc", "dismiss")]
+                vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")]
             };
             let picked = match dialog.select(&spec) {
                 SelectOutcome::Chosen { index, text } => {

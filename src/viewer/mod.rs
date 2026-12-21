@@ -305,7 +305,7 @@ impl App {
                     plural_es(view.search.hits.len(), "match")
                 };
                 let left = format!("/{typed}{}", if color { "\x1b[7m \x1b[0m" } else { "_" });
-                let right = theme::key_hints(&[("enter", "done"), ("esc", "cancel")], color);
+                let right = theme::key_hints(&[("enter", "to finish"), ("esc", "to cancel")], color);
                 let right = if status.is_empty() { right } else { format!("{}  {right}", theme::paint_hex(theme::MUTED, &status, color)) };
                 bar(&left, &right, span)
             }
@@ -336,7 +336,7 @@ impl App {
         }
         let top = pager::reveal(list.top, sel_range.0, sel_range.1, rows.len(), body_h);
         let body: Vec<String> = rows.into_iter().skip(top).take(body_h).collect();
-        let hints = vec![("↑↓", "select"), ("enter", "open"), ("esc", "close")];
+        let hints = vec![("↑↓", "to select"), ("enter", "to open"), ("esc", "to close")];
         let position = if self.order.len() > 1 { format!("{} of {}", list.sel + 1, self.order.len()) } else { String::new() };
         (title, String::new(), body, hints, (position.clone(), position))
     }
@@ -410,23 +410,23 @@ impl App {
                     .and_then(|i| view.doc.items[i].subagent.as_ref())
                     .map(|id| self.records.iter().any(|r| &r.id == id))
                     .unwrap_or(false);
-                hints.push(("↑↓", "select"));
+                hints.push(("↑↓", "to select"));
                 if opens {
-                    hints.push(("enter", "open subagent"));
+                    hints.push(("enter", "to open subagent"));
                 } else if let Some(item) = selected_item.filter(|i| i.collapsible) {
                     let expanded = view.toggled.contains(&item.event);
-                    hints.push(("enter", if expanded { "collapse" } else { "expand" }));
+                    hints.push(("enter", if expanded { "to collapse" } else { "to expand" }));
                 }
-                hints.push(("/", "search"));
-                hints.push(("esc", "close"));
+                hints.push(("/", "to search"));
+                hints.push(("esc", "to close"));
             }
             DocKind::Subagent(_) => {
-                hints.push(("↑↓", "scroll"));
+                hints.push(("↑↓", "to scroll"));
                 if self.order.len() > 1 {
-                    hints.push(("←→", "prev/next"));
+                    hints.push(("←→", "to switch"));
                 }
-                hints.push(("/", "search"));
-                hints.push(("esc", "back"));
+                hints.push(("/", "to search"));
+                hints.push(("esc", "to go back"));
             }
         }
         let range = pager::position_label(view.top, body_h, view.doc.len());
@@ -1098,14 +1098,14 @@ mod tests {
 
     #[test]
     fn footer_drops_hints_to_fit() {
-        let hints = [("↑↓", "select"), ("enter", "expand"), ("/", "search"), ("esc", "close")];
-        let row = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 48, false);
-        assert!(theme::visible_width(&row) <= 48);
-        assert!(row.contains("esc close"));
-        assert!(row.contains("enter expand"), "enter outranks search: {row}");
+        let hints = [("↑↓", "to select"), ("enter", "to expand"), ("/", "to search"), ("esc", "to close")];
+        let row = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 56, false);
+        assert!(theme::visible_width(&row) <= 56);
+        assert!(row.contains("esc to close"));
+        assert!(row.contains("enter to expand"), "enter outranks search: {row}");
         assert!(!row.contains("search"));
         let tiny = footer_bar(&hints, "1–20 of 300 · 5%", "5%", 30, false);
         assert!(theme::visible_width(&tiny) <= 30);
-        assert!(tiny.contains("esc close"));
+        assert!(tiny.contains("esc to close"));
     }
 }
