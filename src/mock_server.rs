@@ -14,6 +14,8 @@ pub enum Reply {
     Text(String),
     /// A complete streamed reply that calls one tool.
     Tool { name: String, input: Value },
+    /// A tool call whose arguments stop partway: the output limit was hit.
+    CutOffTool { name: String, partial_json: String },
     /// An HTTP error status with extra headers and a body.
     Status { code: u16, headers: Vec<(String, String)>, body: String },
     /// Start streaming this text, then close the connection mid-response.
@@ -58,12 +60,16 @@ fn text_events(text: &str, complete: bool) -> String {
 }
 
 fn tool_events(name: &str, input: &Value, n: usize) -> String {
+    partial_tool_events(name, &input.to_string(), "tool_use", n)
+}
+
+fn partial_tool_events(name: &str, partial_json: &str, stop_reason: &str, n: usize) -> String {
     let mut out = String::new();
     out.push_str(&sse(&json!({"type": "message_start", "message": {"model": "mock", "usage": {"input_tokens": 10}}})));
     out.push_str(&sse(&json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": format!("toolu_{n}"), "name": name, "input": {}}})));
-    out.push_str(&sse(&json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}})));
+    out.push_str(&sse(&json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": partial_json}})));
     out.push_str(&sse(&json!({"type": "content_block_stop", "index": 0})));
-    out.push_str(&sse(&json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}})));
+    out.push_str(&sse(&json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 5}})));
     out.push_str(&sse(&json!({"type": "message_stop"})));
     out
 }
@@ -140,6 +146,9 @@ impl MockServer {
                     let out = match reply {
                         Reply::Text(text) => format!("{sse_head}{}", text_events(&text, true)),
                         Reply::Tool { name, input } => format!("{sse_head}{}", tool_events(&name, &input, n)),
+                        Reply::CutOffTool { name, partial_json } => {
+                            format!("{sse_head}{}", partial_tool_events(&name, &partial_json, "max_tokens", n))
+                        }
                         Reply::DropMidStream(text) => format!("{sse_head}{}", text_events(&text, false)),
                         Reply::Status { code, headers, body } => {
                             let mut head = format!("HTTP/1.1 {code} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", body.len());

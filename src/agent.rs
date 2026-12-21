@@ -251,6 +251,21 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 
 /// Empty replies in a row before a turn stops (state saved).
 const MAX_EMPTY_RESPONSES: usize = 4;
+/// The result for a tool call that was not run because its arguments were
+/// incomplete.
+fn incomplete_call_message(cut_off: bool, max_tokens: u32, detail: &str) -> String {
+    let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+    if cut_off {
+        format!(
+            "Not run: your reply reached the output limit ({max_tokens} tokens, reasoning included) before this call's arguments were complete{detail}. Nothing was executed or written. Large outputs must be split: write a file's first part with Write, then add the remaining parts with Edit, one call per part; keep reasoning short and put content directly in the tool call rather than drafting it first."
+        )
+    } else {
+        format!(
+            "Not run: this call's arguments were not valid JSON{detail}, which usually means they were cut off. Nothing was executed or written. Send the call again; split large content into several smaller calls."
+        )
+    }
+}
+
 fn event_tx(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
     if let Some(tx) = tx {
         let _ = tx.send(event);
@@ -534,7 +549,7 @@ impl Agent {
             });
         }
         let found = content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
-        if found {
+        if found && response.stop_reason != "max_tokens" {
             response.stop_reason = "tool_use".to_string();
         }
         response.content = content;
@@ -1962,7 +1977,29 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             if !response.text().trim().is_empty() {
                 final_text = response.text();
             }
-            let (result_blocks, stopped) = self.execute_tool_batch(tx, &tool_uses).await;
+            // A call cut off by the output limit, or whose arguments did not
+            // parse, never runs: half a file must not be written. The model
+            // is told plainly why, so its next attempt can be smaller.
+            let cut_off = response.stop_reason == "max_tokens";
+            let last_id = tool_uses.last().map(|(id, _, _)| id.clone());
+            let (blocked, runnable): (Vec<_>, Vec<_>) = tool_uses.iter().cloned().partition(|(id, _, input)| {
+                input.get(crate::provider::INCOMPLETE_ARGS_KEY).is_some() || (cut_off && Some(id) == last_id.as_ref())
+            });
+            let (mut result_blocks, stopped) = if runnable.is_empty() {
+                (Vec::new(), false)
+            } else {
+                self.execute_tool_batch(tx, &runnable).await
+            };
+            for (id, name, input) in &blocked {
+                let detail = input.get(crate::provider::INCOMPLETE_ARGS_KEY).and_then(Value::as_str).unwrap_or("");
+                let output = incomplete_call_message(cut_off, self.runtime.max_tokens, detail);
+                self.emit_tx(tx, AgentEvent::ToolStart { id: id.clone(), name: name.clone(), input: json!({}) });
+                self.emit_tx(
+                    tx,
+                    AgentEvent::ToolResult { tool_use_id: id.clone(), name: name.clone(), output: output.clone(), is_error: true },
+                );
+                result_blocks.push(Block::ToolResult { tool_use_id: id.clone(), content: output, is_error: true });
+            }
             if stopped {
                 // The user rejected a call to say what to do instead: record
                 // the results and end the turn; the next prompt continues.
@@ -3338,6 +3375,34 @@ mod tests {
         }
         assert!(shown.contains("Fixing it."), "{shown}");
         assert!(!shown.contains("<function="), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_call_cut_off_by_the_output_limit_is_never_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("big.py");
+        let partial = format!("{{\"file_path\": \"{}\", \"content\": \"class A:\\n    pass\\nclass TestBasics(", target.display());
+        let server = MockServer::start(vec![
+            Reply::CutOffTool { name: "Write".into(), partial_json: partial },
+            Reply::Text("ok, writing it in parts".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("write big.py", &None).await;
+        assert_eq!(result.result, "ok, writing it in parts", "{}", result.result);
+        assert!(!target.exists(), "a truncated file must never be written");
+        let results: Vec<String> = agent
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                Block::ToolResult { content, is_error: true, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(results.iter().any(|r| r.contains("Not run: your reply reached the output limit")), "{results:?}");
+        // One request each: truncation is reported, not resampled.
+        assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

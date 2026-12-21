@@ -919,12 +919,7 @@ impl ProviderClient {
                     let input = if trimmed.is_empty() {
                         initial
                     } else {
-                        serde_json::from_str::<Value>(trimmed).map_err(|e| {
-                            ProviderError::Invalid(format!(
-                                "tool '{name}' returned invalid JSON arguments: {e}; raw={}",
-                                trimmed.chars().take(300).collect::<String>()
-                            ))
-                        })?
+                        incomplete_arguments(trimmed)
                     };
                     content.push(Block::ToolUse { id, name, input });
                 }
@@ -1205,12 +1200,7 @@ impl ProviderClient {
             let input = if trimmed.is_empty() {
                 json!({})
             } else {
-                serde_json::from_str::<Value>(trimmed).map_err(|e| {
-                    ProviderError::Invalid(format!(
-                        "tool '{name}' returned invalid JSON arguments: {e}; raw={}",
-                        trimmed.chars().take(300).collect::<String>()
-                    ))
-                })?
+                incomplete_arguments(trimmed)
             };
             content.push(Block::ToolUse { id, name, input });
         }
@@ -1458,6 +1448,19 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
         usage,
         model: String::new(),
     })
+}
+
+/// Key marking a tool call whose arguments did not parse (most often cut off
+/// by the output limit). The agent never runs such a call; it tells the
+/// model what happened instead. Resampling would not help: the same long
+/// reply would be cut off again.
+pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
+
+fn incomplete_arguments(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => value,
+        Err(err) => json!({ INCOMPLETE_ARGS_KEY: format!("{err} (after {} characters)", raw.chars().count()) }),
+    }
 }
 
 /// Index of the first message of the current tool loop: just after the last
