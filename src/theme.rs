@@ -16,11 +16,25 @@ pub const ERROR: &str = "ff6b80";
 pub const WARNING: &str = "ffc107";
 pub const TEXT: &str = "f8fafc";
 pub const INACTIVE: &str = "9ca3af";
-pub const MUTED: &str = "6b7280";
-pub const SUBTLE: &str = "4b5563";
+pub const MUTED: &str = "8b8f98";
+pub const SUBTLE: &str = "505662";
 
-pub const DIFF_ADD_BG: &str = "163d25";
-pub const DIFF_DEL_BG: &str = "4a202a";
+pub const DIFF_ADD_BG: &str = "225c2b";
+pub const DIFF_DEL_BG: &str = "7a2936";
+/// Word-level emphasis inside a changed line.
+pub const DIFF_ADD_WORD: &str = "38a660";
+pub const DIFF_DEL_WORD: &str = "b3596b";
+/// Dimmed diff backgrounds for rejected or superseded changes.
+pub const DIFF_ADD_DIM: &str = "47584a";
+pub const DIFF_DEL_DIM: &str = "69484d";
+
+/// Permission-mode signal colors (composer border and footer).
+pub const MODE_PLAN: &str = "48968c";
+pub const MODE_ACCEPT: &str = "af87ff";
+pub const MODE_BYPASS: &str = "ff6b80";
+/// Composer border for `!` shell mode and `#` memory mode.
+pub const MODE_SHELL: &str = "fd5db1";
+pub const MODE_MEMORY: &str = "b1b9f9";
 
 fn hex_rgb(hex: &str) -> (u8, u8, u8) {
     let hex = hex.trim_start_matches('#');

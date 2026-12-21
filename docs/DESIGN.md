@@ -67,8 +67,21 @@ directory) and fitted with `theme::fit_path`.
      +6 more tool uses
   ⎿  Done (8 tool uses · 41s)
 
-✻ Thought for 4s                                  thinking, collapsed after it ends
+✻ Thought for 4s (ctrl+o to show thinking)        thinking, collapsed after it ends
 ```
+
+Thinking streams as a dim, rolling preview in the live region while it
+happens, then collapses to one line in scrollback. Full thinking is in the
+transcript viewer (and printed inline with `--verbose`).
+
+Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
+("Interrupted" in `ERROR`, the rest muted). Edit headers say `Update(path)`,
+or `Create(path)` for new files. Read results say `Read N lines`; Write says
+`Wrote N lines to path` followed by a short preview; Edit says
+`Updated path with N additions and M removals`. Diffs use a line-number
+gutter, a `+`/`-` sign, and full-row `DIFF_ADD_BG`/`DIFF_DEL_BG` bands with
+word-level emphasis (`DIFF_*_WORD`) on paired lines. On 256-color or
+16-color terminals, drop backgrounds and color only the sign and text.
 
 - The bullet of a tool call is muted while running, green on success, red on
   error. Assistant prose bullets are `BRAND`.
@@ -79,6 +92,14 @@ directory) and fitted with `theme::fit_path`.
   `… +N lines (ctrl+o to expand)` when collapsed.
 - Errors render in `ERROR` under `⎿` with the first meaningful line.
 - A blank line separates top-level blocks; nothing inside a block.
+
+## Live region
+
+Everything that is still happening lives in a live region at the bottom of
+the screen, redrawn in place, never in scrollback: the spinner, a rolling
+thinking preview, running subagents (one row each with their latest
+activity), and the steering composer. When something finishes it is printed
+once, permanently, into scrollback.
 
 ## Live status line
 
@@ -99,8 +120,15 @@ while a turn runs, the status line yields to the steering composer:
   ? for shortcuts                          ⏵⏵ accept edits · shift+tab
 ```
 
-- Full content width, rounded, `SUBTLE` border; border tints with the
-  permission mode (plan, accept edits, bypass).
+- Full content width, rounded, `SUBTLE` border. The border tints with the
+  input mode: `MODE_SHELL` when the line starts with `!`, `MODE_MEMORY` for
+  `#`. The footer shows the permission mode when it is not default:
+  `⏵⏵ accept edits on (shift+tab to cycle)` in `MODE_ACCEPT`,
+  `⏸ plan mode on (shift+tab to cycle)` in `MODE_PLAN`,
+  `⏵⏵ bypass permissions on` in `MODE_BYPASS`.
+- The placeholder rotates through example prompts (`Try "refactor @file"`).
+- Context is shown only when it matters:
+  `Context left until auto-compact: 18%`, in warning color below 20%.
 - Footer line: shortcut hint on the left, mode / context on the right.
 - After submit, the composer is replaced in scrollback by the user turn echo.
 
