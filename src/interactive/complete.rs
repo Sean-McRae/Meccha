@@ -13,7 +13,6 @@ use rustyline::{
     Modifiers, Movement, RepeatCount,
 };
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/help", "Show commands and shortcuts"),
@@ -276,10 +275,13 @@ pub(crate) fn next_mode(mode: PermissionMode, bypass_allowed: bool) -> Permissio
     }
 }
 
-/// Rows a string occupies when written from column 0 of a `cols`-wide
-/// terminal. Mirrors rustyline's own layout (ANSI SGR is zero width; a line
-/// that exactly fills the width does not add a row until more text follows).
-pub(crate) fn layout_end_row(text: &str, cols: usize) -> usize {
+const TAB_STOP: usize = 8;
+
+/// Where `text` leaves the cursor when written from column 0 of a
+/// `cols`-wide terminal, mirroring rustyline's own layout: ANSI escapes are
+/// zero width, a wide char that does not fit wraps whole, tabs jump to stops.
+/// The column may equal `cols` when the last row is filled to the edge.
+fn layout_raw(text: &str, cols: usize) -> (usize, usize) {
     let cols = cols.max(1);
     let plain = strip_ansi(text);
     let mut row = 0usize;
@@ -290,17 +292,50 @@ pub(crate) fn layout_end_row(text: &str, cols: usize) -> usize {
             col = 0;
             continue;
         }
-        let w = theme::char_width(ch);
+        let w = if ch == '\t' { TAB_STOP - (col % TAB_STOP) } else { theme::char_width(ch) };
         col += w;
         if col > cols {
             row += 1;
             col = w;
         }
     }
-    if col == cols {
-        row += 1;
+    (row, col)
+}
+
+/// Row the cursor ends on after writing `text` from column 0. Like rustyline,
+/// a row filled exactly to the edge counts as moving to the next row.
+pub(crate) fn layout_end_row(text: &str, cols: usize) -> usize {
+    let (row, col) = layout_raw(text, cols);
+    if col >= cols.max(1) {
+        row + 1
+    } else {
+        row
     }
-    row
+}
+
+/// True when `text` ends exactly at the right edge. The terminal then sits in
+/// its pending-wrap state while rustyline already counts the next row, so a
+/// following `\n` would be one row short of rustyline's layout.
+pub(crate) fn ends_at_edge(text: &str, cols: usize) -> bool {
+    let (_, col) = layout_raw(text, cols);
+    col > 0 && col >= cols.max(1)
+}
+
+/// Terminal columns straight from the kernel (no minimum, no cache), so the
+/// composer matches rustyline's idea of the width right after a resize.
+pub(crate) fn real_cols() -> usize {
+    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO, libc::STDERR_FILENO] {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+    }
+    theme::terminal_width()
+}
+
+/// Width of the composer rules and footer.
+pub(crate) fn composer_width() -> usize {
+    real_cols().min(theme::MAX_CONTENT_WIDTH)
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
@@ -366,6 +401,9 @@ pub(crate) enum ComposerAction {
     /// Redraw the composer with `saved_input` (used for `\`+Enter newlines,
     /// which rustyline cannot express as a single command).
     Reenter,
+    /// Esc twice: the draft in `saved_input` goes to history (so ↑ brings it
+    /// back) and the composer comes back empty.
+    ClearDraft,
 }
 
 pub(crate) struct ComposerState {
@@ -379,7 +417,12 @@ pub(crate) struct ComposerState {
     pub(crate) menu_index: usize,
     pub(crate) menu_dismissed: Option<String>,
     pub(crate) show_shortcuts: bool,
-    pub(crate) exit_armed: Option<Instant>,
+    /// Ctrl+C on an empty line: the footer says `Press ctrl+c again to
+    /// exit` until another key is pressed. No timeout, so the hint never
+    /// lingers on screen after it stopped being true.
+    pub(crate) exit_armed: bool,
+    /// First Esc on a non-empty draft: a second one clears it (same rule).
+    pub(crate) esc_armed: bool,
     pub(crate) action: Option<ComposerAction>,
     pub(crate) saved_input: Option<(String, usize)>,
     pub(crate) accept_override: Option<String>,
@@ -389,6 +432,14 @@ pub(crate) struct ComposerState {
     /// a recalled entry, and arrows keep browsing history while it is shown.
     pub(crate) pending_history: bool,
     pub(crate) history_line: Option<String>,
+    /// Number of history entries (Ctrl+R does nothing on an empty history).
+    pub(crate) history_len: usize,
+    /// Ctrl+R reverse search is active.
+    pub(crate) searching: bool,
+    /// Text of a bracketed paste being received key by key.
+    pub(crate) paste: Option<String>,
+    /// Width of the top rule last painted (0 before the first paint).
+    pub(crate) rule_drawn: usize,
 }
 
 impl Default for ComposerState {
@@ -403,7 +454,8 @@ impl Default for ComposerState {
             menu_index: 0,
             menu_dismissed: None,
             show_shortcuts: false,
-            exit_armed: None,
+            exit_armed: false,
+            esc_armed: false,
             action: None,
             saved_input: None,
             accept_override: None,
@@ -411,25 +463,61 @@ impl Default for ComposerState {
             last_hint: String::new(),
             pending_history: false,
             history_line: None,
+            history_len: 0,
+            searching: false,
+            paste: None,
+            rule_drawn: 0,
         }
     }
 }
 
-const EXIT_WINDOW: Duration = Duration::from_millis(2000);
 const MENU_ROWS: usize = 8;
 
-impl ComposerState {
-    pub(crate) fn exit_armed(&self) -> bool {
-        self.exit_armed
-            .map(|at| at.elapsed() < EXIT_WINDOW)
-            .unwrap_or(false)
+/// Large pastes collapse to a chip; this is when.
+pub(crate) fn is_large_paste(text: &str) -> bool {
+    text.lines().count() > 8 || text.chars().count() > 800
+}
+
+/// `[Pasted text #1 +150 lines]` (Claude Code's wording).
+pub(crate) fn paste_chip(id: usize, text: &str) -> String {
+    let lines = text.trim_end_matches('\n').lines().count();
+    if lines <= 1 {
+        format!("[Pasted text #{id}]")
+    } else {
+        format!("[Pasted text #{id} +{lines} lines]")
     }
+}
+
+/// Replace paste chips with the text they stand for. `pastes[0]` is #1.
+pub(crate) fn expand_pastes(line: &str, pastes: &[String]) -> String {
+    let mut out = line.to_string();
+    for (index, text) in pastes.iter().enumerate().rev() {
+        let chip = paste_chip(index + 1, text);
+        if out.contains(&chip) {
+            out = out.replace(&chip, text.trim_end_matches('\n'));
+        }
+    }
+    out
+}
+
+/// Byte length of a paste chip that ends exactly at `pos`, for deleting it
+/// with one Backspace.
+fn chip_before(line: &str, pos: usize, pastes: &[String]) -> Option<usize> {
+    let before = line.get(..pos)?;
+    pastes
+        .iter()
+        .enumerate()
+        .map(|(index, text)| paste_chip(index + 1, text))
+        .find(|chip| before.ends_with(chip.as_str()))
+        .map(|chip| chip.chars().count())
 }
 
 pub(crate) struct Shared {
     pub(crate) state: Mutex<ComposerState>,
     pub(crate) commands: Vec<SlashEntry>,
     pub(crate) files: Mutex<Vec<String>>,
+    /// Texts behind `[Pasted text #N …]` chips, for the whole session.
+    pub(crate) pastes: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -544,15 +632,85 @@ fn input_tint(line: &str) -> Option<&'static str> {
     }
 }
 
-/// The prompt: top rule and chevron.
-pub(crate) fn composer_prompt(width: usize, line: &str, color: bool) -> String {
+/// The prompt rustyline lays out: just the chevron. The top rule lives on
+/// the row above and is repainted by [`composer_prompt`] with cursor moves, so
+/// the prompt's geometry never depends on the terminal width (resizes and
+/// Ctrl+R's own prompt keep the frame intact).
+pub(crate) const RAW_PROMPT: &str = "❯ ";
+
+/// Redraw the top rule on the row above the prompt, then return to the prompt
+/// row. Zero net cursor movement. `fragments` rows above it are blanked first:
+/// after the terminal narrows, it re-wraps the previous wider rule into
+/// several rows and only the last one would be repainted.
+fn top_rule(width: usize, hex: &str, color: bool, fragments: usize) -> String {
+    let mut out = String::from("\x1b[A");
+    if fragments > 0 {
+        for _ in 0..fragments {
+            out.push_str("\x1b[A\r\x1b[2K");
+        }
+        out.push_str(&format!("\x1b[{fragments}B"));
+    }
+    out.push_str(&format!("\r\x1b[2K{}\x1b[B\r", rule(width, hex, color)));
+    out
+}
+
+/// Rows a rule of `drawn` columns spills into above the last one at `cols`.
+pub(crate) fn rule_fragments(drawn: usize, cols: usize) -> usize {
+    drawn.div_ceil(cols.max(1)).saturating_sub(1)
+}
+
+/// The prompt as drawn: top rule (on the row above) and chevron.
+pub(crate) fn composer_prompt(width: usize, line: &str, color: bool, fragments: usize) -> String {
     let tint = input_tint(line);
     let text = format!(
-        "{}\n{} ",
-        rule(width, tint.unwrap_or(theme::SUBTLE), color),
+        "{}{} ",
+        top_rule(width, tint.unwrap_or(theme::SUBTLE), color, fragments),
         theme::paint_bold(tint.unwrap_or(theme::BRAND), glyph_pointer(), color)
     );
     theme::paint_prompt_canvas(text, color)
+}
+
+/// rustyline's reverse-search prompt (`(reverse-i-search)`q': `) restyled in
+/// exactly the same number of columns, under the composer's top rule.
+pub(crate) fn search_prompt(raw: &str, width: usize, color: bool, fragments: usize) -> Option<String> {
+    let (failed, rest) = if let Some(rest) = raw.strip_prefix("(failed reverse-i-search)`") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("(failed i-search)`") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("(reverse-i-search)`") {
+        (false, rest)
+    } else if let Some(rest) = raw.strip_prefix("(i-search)`") {
+        (false, rest)
+    } else {
+        return None;
+    };
+    let query = rest.strip_suffix("': ")?;
+    let total = theme::str_width(raw);
+    let qw = theme::str_width(query);
+    let labels: &[&str] = if failed {
+        &["no matching prompt: ", "no match: ", ""]
+    } else {
+        &["search history: ", "search: ", ""]
+    };
+    let label = labels
+        .iter()
+        .find(|label| 2 + theme::str_width(label) + qw + 2 <= total)
+        .copied()
+        .unwrap_or("");
+    let used = 2 + theme::str_width(label) + qw;
+    let pad = total.saturating_sub(used);
+    let mut text = top_rule(width, theme::SUBTLE, color, fragments);
+    text.push_str(&theme::paint_bold(theme::BRAND, glyph_pointer(), color));
+    text.push(' ');
+    text.push_str(&theme::paint_hex(theme::MUTED, label, color));
+    text.push_str(&theme::paint_bold(if failed { theme::ERROR } else { theme::TEXT }, query, color));
+    if pad >= 2 {
+        text.push_str(&" ".repeat(pad - 2));
+        text.push_str(&theme::paint_hex(theme::SUBTLE, "› ", color));
+    } else {
+        text.push_str(&" ".repeat(pad));
+    }
+    Some(theme::paint_prompt_canvas(text, color))
 }
 
 fn glyph_pointer() -> &'static str {
@@ -576,8 +734,12 @@ pub(crate) fn mode_indicator(mode: PermissionMode, compact: bool) -> Option<(Str
 
 fn footer(state: &ComposerState, line: &str, color: bool) -> String {
     let width = state.width;
-    let left = if state.exit_armed() {
-        theme::paint_hex(theme::MUTED, "Press Ctrl+C again to exit", color)
+    let left = if state.exit_armed {
+        theme::paint_hex(theme::MUTED, "Press ctrl+c again to exit", color)
+    } else if state.esc_armed && !line.is_empty() {
+        theme::paint_hex(theme::MUTED, "Press esc again to clear", color)
+    } else if state.searching {
+        theme::paint_hex(theme::MUTED, "enter to run · tab to edit · esc to cancel", color)
     } else if line.starts_with('!') {
         theme::paint_hex(theme::MODE_SHELL, "! for shell mode", color)
     } else if line.starts_with('#') {
@@ -623,7 +785,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("@", "for file paths"),
         ("!", "for shell mode"),
         ("#", "to remember"),
-        ("\\⏎", "for newline"),
+        ("\\⏎ or ctrl+j", "for newline"),
         ("↑↓", "for history"),
     ];
     let right: &[(&str, &str)] = &[
@@ -631,8 +793,8 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("ctrl+o", "for transcript"),
         ("ctrl+r", "to search history"),
         ("ctrl+l", "to clear screen"),
-        ("esc", "to clear input"),
-        ("ctrl+c ×2", "to exit"),
+        ("esc twice", "to clear input"),
+        ("ctrl+c twice", "to exit"),
     ];
     let cell = |(key, action): &(&str, &str)| {
         format!(
@@ -668,8 +830,10 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
         .clamp(8, 22);
     for (index, item) in menu.items[start..end].iter().enumerate() {
         let is_sel = start + index == selected;
+        // `›`, not the prompt's `❯`, so the selection never reads as a
+        // second prompt right under `❯ /`.
         let pointer = if is_sel {
-            theme::paint_hex(theme::BRAND, glyph_pointer(), color)
+            theme::paint_bold(theme::BRAND, "›", color)
         } else {
             " ".to_string()
         };
@@ -695,7 +859,7 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
         out.push(row);
     }
     let action = match menu.kind {
-        MenuKind::Slash => "tab to complete",
+        MenuKind::Slash => "enter to run · tab to complete",
         MenuKind::File => "tab to insert",
     };
     let more = if total > end - start {
@@ -705,7 +869,7 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
     };
     out.push(format!(
         "  {}",
-        theme::paint_hex(theme::SUBTLE, &format!("{more}↑↓ to navigate · {action}"), color)
+        theme::paint_hex(theme::SUBTLE, &format!("{more}↑↓ navigate · {action}"), color)
     ));
     out
 }
@@ -727,7 +891,7 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     let mut state = shared.state.lock().unwrap();
     if !line.is_empty() {
         state.show_shortcuts = false;
-        state.exit_armed = None;
+        state.exit_armed = false;
     }
     if let Some(menu) = &menu {
         if state.menu_key != menu.key {
@@ -740,10 +904,21 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
             state.menu_dismissed = None;
         }
     }
+    if state.last_line != line {
+        state.esc_armed = false;
+    }
     state.last_line = line.to_string();
+    // Follow resizes: rustyline repaints on SIGWINCH and asks for a new hint.
+    state.width = composer_width();
     let width = state.width;
     let mut out = String::new();
-    if line.is_empty() && !state.show_shortcuts && !state.placeholder.is_empty() {
+    // A line that ends exactly at the right edge leaves the terminal in its
+    // pending-wrap state while rustyline already counts the next row. One
+    // space moves both to the same place before the `\n` below.
+    if ends_at_edge(&format!("{RAW_PROMPT}{line}"), real_cols()) {
+        out.push(' ');
+    }
+    if line.is_empty() && !state.show_shortcuts && !state.searching && !state.placeholder.is_empty() {
         out.push_str(&theme::paint_hex(
             theme::MUTED,
             &theme::truncate_visible(&state.placeholder, width.saturating_sub(3)),
@@ -759,13 +934,12 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
         shortcuts_panel(width, color)
     } else if let Some(usage) = slash_usage(&shared.commands, line, width, color) {
         vec![usage]
-    } else if line.starts_with('/') && !line.chars().any(char::is_whitespace) && line.len() > 1 {
-        let query = &line[1..];
+    } else if let Some(guess) = unknown_command(&shared.commands, line) {
         let mut text = format!("  {}", theme::paint_hex(theme::MUTED, "No matching commands", color));
-        if let Some(guess) = suggest_command(query, &shared.commands) {
+        if let Some(guess) = guess {
             text.push_str(&theme::paint_hex(theme::MUTED, " · did you mean ", color));
             text.push_str(&theme::paint_bold(theme::BRAND, &guess, color));
-            text.push_str(&theme::paint_hex(theme::MUTED, "?", color));
+            text.push_str(&theme::paint_hex(theme::MUTED, "? tab to use it", color));
         }
         vec![text]
     } else {
@@ -775,9 +949,20 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
         out.push('\n');
         out.push_str(&theme::truncate_visible(&row, width));
     }
+    // Nothing belongs below the footer: wipe what a resize re-wrapped there.
+    out.push_str("\x1b[J");
     let out = theme::paint_prompt_canvas(out, color);
     state.last_hint = out.clone();
     out
+}
+
+/// For `/xyz` that matches no command at all: `Some(suggestion)`.
+fn unknown_command(entries: &[SlashEntry], line: &str) -> Option<Option<String>> {
+    let query = line.strip_prefix('/')?;
+    if query.is_empty() || line.chars().any(char::is_whitespace) || !filter_commands(entries, query).is_empty() {
+        return None;
+    }
+    Some(suggest_command(query, entries))
 }
 
 /// `/model [id]  List models or switch model` once a known command is followed
@@ -826,6 +1011,7 @@ impl MecchaHelper {
                 state: Mutex::new(ComposerState::default()),
                 commands: all_slash_entries(agent),
                 files: Mutex::new(collect_project_files(&agent.runtime.cwd)),
+                pastes: Mutex::new(Vec::new()),
             }),
             color,
         }
@@ -863,7 +1049,7 @@ impl Highlighter for MecchaHelper {
                 None => theme::paint_bold(theme::BRAND, line, true),
             }
         } else {
-            highlight_mentions(line)
+            highlight_chips(&highlight_mentions(line))
         };
         Cow::Owned(theme::paint_prompt_canvas(rendered, true))
     }
@@ -871,13 +1057,20 @@ impl Highlighter for MecchaHelper {
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
         &'s self,
         prompt: &'p str,
-        _default: bool,
+        default: bool,
     ) -> Cow<'b, str> {
-        if !self.color || !prompt.contains('\n') {
-            return Cow::Borrowed(prompt);
-        }
-        let state = self.shared.state.lock().unwrap();
-        Cow::Owned(composer_prompt(state.width, &state.last_line, true))
+        let mut state = self.shared.state.lock().unwrap();
+        let fragments = rule_fragments(state.rule_drawn, real_cols());
+        let text = if default && prompt == RAW_PROMPT {
+            composer_prompt(state.width, &state.last_line, self.color, fragments)
+        } else {
+            match search_prompt(prompt, state.width, self.color, fragments) {
+                Some(text) => text,
+                None => return Cow::Borrowed(prompt),
+            }
+        };
+        state.rule_drawn = state.width;
+        Cow::Owned(text)
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
@@ -889,6 +1082,22 @@ impl Highlighter for MecchaHelper {
         // (rustyline passes no hint there), hiding the footer.
         false
     }
+}
+
+/// Mute `[Pasted text #N …]` chips so they read as placeholders.
+fn highlight_chips(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("[Pasted text #") {
+        let Some(len) = rest[start..].find(']') else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&theme::paint_hex(theme::MUTED, &rest[start..start + len + 1], true));
+        rest = &rest[start + len + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Tint `@path` mentions.
@@ -935,6 +1144,13 @@ enum Key {
     Question,
     CtrlL,
     CtrlO,
+    CtrlR,
+    Backspace,
+    PasteStart,
+    PasteEnd,
+    /// Every key without its own binding: collects bracketed-paste text and
+    /// notices when Ctrl+R search ends.
+    Other,
 }
 
 struct KeyHandler {
@@ -942,10 +1158,22 @@ struct KeyHandler {
     shared: Arc<Shared>,
 }
 
+/// The character a key stands for inside a bracketed paste.
+fn paste_char(evt: &Event) -> Option<char> {
+    let KeyEvent(code, mods) = evt.get(0)?.clone();
+    match code {
+        KeyCode::Char(c) if mods == Modifiers::NONE || mods == Modifiers::SHIFT => Some(c),
+        KeyCode::Char('J') | KeyCode::Char('M') if mods == Modifiers::CTRL => Some('\n'),
+        KeyCode::Enter => Some('\n'),
+        KeyCode::Tab => Some('\t'),
+        _ => None,
+    }
+}
+
 impl ConditionalEventHandler for KeyHandler {
     fn handle(
         &self,
-        _evt: &Event,
+        evt: &Event,
         _n: RepeatCount,
         _positive: bool,
         ctx: &EventContext,
@@ -953,23 +1181,79 @@ impl ConditionalEventHandler for KeyHandler {
         let line = ctx.line();
         let pos = ctx.pos();
         let shared = &self.shared;
+        // Inside a bracketed paste every key is text: collect it, show nothing
+        // until the paste ends (a huge paste never floods the screen).
+        {
+            let mut state = shared.state.lock().unwrap();
+            if let Some(paste) = state.paste.as_mut() {
+                if matches!(self.key, Key::PasteEnd) {
+                    let text = state.paste.take().unwrap_or_default();
+                    return Some(finish_paste(shared, text));
+                }
+                if let Some(c) = paste_char(evt) {
+                    paste.push(c);
+                }
+                return Some(Cmd::Noop);
+            }
+            if state.searching {
+                match self.key {
+                    // Typing, deleting, and Ctrl+R itself keep searching.
+                    Key::Other => {
+                        let keeps = matches!(
+                            evt.get(0),
+                            Some(KeyEvent(KeyCode::Char(_), Modifiers::NONE))
+                                | Some(KeyEvent(KeyCode::Char(_), Modifiers::SHIFT))
+                                | Some(KeyEvent(KeyCode::Backspace, _))
+                        ) || evt.get(0) == Some(&KeyEvent::ctrl('S'));
+                        if !keeps {
+                            state.searching = false;
+                        }
+                        return None;
+                    }
+                    Key::Backspace | Key::Question | Key::CtrlR => {}
+                    Key::Esc | Key::CtrlC => {
+                        state.searching = false;
+                        return Some(Cmd::Abort);
+                    }
+                    Key::Enter => {
+                        state.searching = false;
+                        return Some(Cmd::AcceptLine);
+                    }
+                    Key::Tab => {
+                        state.searching = false;
+                        return Some(Cmd::Move(Movement::EndOfLine));
+                    }
+                    _ => {
+                        state.searching = false;
+                        return Some(Cmd::Move(Movement::EndOfLine));
+                    }
+                }
+            }
+        }
         match self.key {
+            Key::Other => None,
+            Key::PasteStart => {
+                shared.state.lock().unwrap().paste = Some(String::new());
+                Some(Cmd::Noop)
+            }
+            Key::PasteEnd => Some(Cmd::Noop),
             Key::ShiftTab => {
                 let mut state = shared.state.lock().unwrap();
                 state.mode = next_mode(state.mode, state.bypass_allowed);
-                state.exit_armed = None;
+                state.exit_armed = false;
                 Some(Cmd::Repaint)
             }
             Key::CtrlC => {
                 let mut state = shared.state.lock().unwrap();
+                state.esc_armed = false;
                 if !line.is_empty() {
-                    state.exit_armed = None;
+                    state.exit_armed = false;
                     return Some(Cmd::Kill(Movement::WholeBuffer));
                 }
-                if state.exit_armed() {
+                if state.exit_armed {
                     return Some(Cmd::EndOfFile);
                 }
-                state.exit_armed = Some(Instant::now());
+                state.exit_armed = true;
                 state.show_shortcuts = false;
                 Some(Cmd::Repaint)
             }
@@ -979,15 +1263,23 @@ impl ConditionalEventHandler for KeyHandler {
                     return Some(Cmd::Repaint);
                 }
                 let mut state = shared.state.lock().unwrap();
-                if state.show_shortcuts || state.exit_armed.is_some() {
+                if state.show_shortcuts || state.exit_armed {
                     state.show_shortcuts = false;
-                    state.exit_armed = None;
+                    state.exit_armed = false;
                     return Some(Cmd::Repaint);
                 }
-                if !line.is_empty() {
-                    return Some(Cmd::Kill(Movement::WholeBuffer));
+                if line.is_empty() {
+                    return Some(Cmd::Noop);
                 }
-                Some(Cmd::Noop)
+                if state.esc_armed {
+                    // Second Esc: clear, but keep the draft one ↑ away.
+                    state.esc_armed = false;
+                    state.saved_input = Some((line.to_string(), 0));
+                    state.action = Some(ComposerAction::ClearDraft);
+                    return Some(Cmd::Interrupt);
+                }
+                state.esc_armed = true;
+                Some(Cmd::Repaint)
             }
             Key::Up | Key::Down => {
                 let Some(menu) = shared.open_menu(line, pos) else {
@@ -1008,6 +1300,14 @@ impl ConditionalEventHandler for KeyHandler {
             }
             Key::Tab => {
                 let Some(menu) = shared.open_menu(line, pos) else {
+                    // `/hepl` + Tab takes the suggestion.
+                    if let Some(Some(guess)) = unknown_command(&shared.commands, line) {
+                        let text = format!("{guess} ");
+                        let mut state = shared.state.lock().unwrap();
+                        state.saved_input = Some((text.clone(), text.len()));
+                        state.action = Some(ComposerAction::Reenter);
+                        return Some(Cmd::Interrupt);
+                    }
                     return Some(Cmd::Noop);
                 };
                 Some(complete_cmd(shared, line, pos, &menu, shared.selected_index(&menu)))
@@ -1021,6 +1321,11 @@ impl ConditionalEventHandler for KeyHandler {
                     ));
                     state.action = Some(ComposerAction::Reenter);
                     return Some(Cmd::Interrupt);
+                }
+                // An unknown `/command` stays in the composer (the footer
+                // already says so) instead of vanishing into an error.
+                if unknown_command(&shared.commands, line).is_some() {
+                    return Some(Cmd::Noop);
                 }
                 let menu = shared.open_menu(line, pos)?;
                 let selected = shared.selected_index(&menu);
@@ -1036,14 +1341,30 @@ impl ConditionalEventHandler for KeyHandler {
                     }
                 }
             }
+            Key::Backspace => {
+                let pastes = shared.pastes.lock().unwrap();
+                let chars = chip_before(line, pos, &pastes)?;
+                Some(Cmd::Kill(Movement::BackwardChar(chars as RepeatCount)))
+            }
             Key::Question => {
                 if !line.is_empty() {
                     return None;
                 }
                 let mut state = shared.state.lock().unwrap();
                 state.show_shortcuts = !state.show_shortcuts;
-                state.exit_armed = None;
+                state.exit_armed = false;
                 Some(Cmd::Repaint)
+            }
+            Key::CtrlR => {
+                let mut state = shared.state.lock().unwrap();
+                if state.history_len == 0 {
+                    return Some(Cmd::Noop);
+                }
+                state.searching = true;
+                state.show_shortcuts = false;
+                state.exit_armed = false;
+                state.esc_armed = false;
+                Some(Cmd::ReverseSearchHistory)
             }
             Key::CtrlL | Key::CtrlO => {
                 let mut state = shared.state.lock().unwrap();
@@ -1057,6 +1378,22 @@ impl ConditionalEventHandler for KeyHandler {
             }
         }
     }
+}
+
+/// End of a bracketed paste: small pastes are inserted as typed, large ones
+/// become a `[Pasted text #N +M lines]` chip that expands on submit.
+fn finish_paste(shared: &Shared, text: String) -> Cmd {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if text.is_empty() {
+        return Cmd::Noop;
+    }
+    if !is_large_paste(&text) {
+        return Cmd::Insert(1, text);
+    }
+    let mut pastes = shared.pastes.lock().unwrap();
+    pastes.push(text);
+    let id = pastes.len();
+    Cmd::Insert(1, paste_chip(id, &pastes[id - 1]))
 }
 
 /// The input after choosing `selected`: (new line, new cursor byte offset).
@@ -1106,7 +1443,18 @@ pub(crate) fn bind_composer_keys(
     bind(KeyEvent::new('?', Modifiers::NONE), Key::Question);
     bind(KeyEvent::ctrl('L'), Key::CtrlL);
     bind(KeyEvent::ctrl('O'), Key::CtrlO);
+    bind(KeyEvent::ctrl('R'), Key::CtrlR);
+    bind(KeyEvent(KeyCode::Backspace, Modifiers::NONE), Key::Backspace);
+    bind(KeyEvent(KeyCode::BracketedPasteStart, Modifiers::NONE), Key::PasteStart);
+    bind(KeyEvent(KeyCode::BracketedPasteEnd, Modifiers::NONE), Key::PasteEnd);
+    editor.bind_sequence(
+        Event::Any,
+        EventHandler::Conditional(Box::new(KeyHandler { key: Key::Other, shared: shared.clone() })),
+    );
+    // Alt+Enter and Ctrl+J insert a newline (Ctrl+J is what many terminals
+    // send for Shift+Enter).
     editor.bind_sequence(KeyEvent(KeyCode::Enter, Modifiers::ALT), EventHandler::Simple(Cmd::Newline));
+    editor.bind_sequence(KeyEvent::ctrl('J'), EventHandler::Simple(Cmd::Newline));
 }
 
 #[cfg(test)]
@@ -1172,6 +1520,75 @@ mod tests {
     }
 
     #[test]
+    fn layout_matches_rustyline_for_wrapped_prompts() {
+        // `❯ ` + n chars at 80 columns: 1–6 rows, including exact multiples.
+        for (n, rows) in [(10, 0), (78, 1), (79, 1), (158, 2), (159, 2), (318, 4), (398, 5), (420, 5), (478, 6)] {
+            let text = format!("❯ {}", "x".repeat(n));
+            assert_eq!(layout_end_row(&text, 80), rows, "n={n}");
+        }
+        assert!(ends_at_edge(&format!("❯ {}", "x".repeat(78)), 80));
+        assert!(ends_at_edge(&format!("❯ {}", "x".repeat(158)), 80));
+        assert!(!ends_at_edge(&format!("❯ {}", "x".repeat(79)), 80));
+        assert!(!ends_at_edge("", 80));
+        assert!(!ends_at_edge("abc\n", 3));
+        // A wide char that does not fit wraps whole and leaves a gap.
+        assert_eq!(layout_end_row("abcdefghi日", 10), 1);
+        assert!(!ends_at_edge("abcdefghi日", 10));
+        assert!(ends_at_edge("abcdefgh日", 10));
+        // Explicit newlines and tab stops.
+        assert_eq!(layout_end_row("❯ a\nb\nc", 80), 2);
+        assert_eq!(layout_end_row("\tx", 8), 1);
+        assert_eq!(layout_end_row("\x1b[1;31m❯\x1b[0m hi", 4), 1);
+    }
+
+    #[test]
+    fn search_prompt_keeps_rustyline_geometry() {
+        for raw in ["(reverse-i-search)`': ", "(reverse-i-search)`foo': ", "(failed reverse-i-search)`zzq': ", "(i-search)`ab': "] {
+            let text = search_prompt(raw, 80, false, 0).unwrap();
+            // Strip the top-rule repaint (it returns to the prompt row).
+            let row = strip_ansi(text.rsplit('\r').next().unwrap());
+            assert_eq!(theme::str_width(&row), theme::str_width(raw), "{raw}");
+            assert!(row.starts_with("❯ "));
+        }
+        assert!(search_prompt("(arg: 2) ", 80, false, 0).is_none());
+    }
+
+    #[test]
+    fn rule_fragments_after_narrowing() {
+        assert_eq!(rule_fragments(0, 80), 0);
+        assert_eq!(rule_fragments(80, 80), 0);
+        assert_eq!(rule_fragments(110, 60), 1);
+        assert_eq!(rule_fragments(120, 40), 2);
+    }
+
+    #[test]
+    fn large_pastes_become_chips_and_expand() {
+        let big: String = (1..=150).map(|i| format!("line {i}\n")).collect();
+        assert!(is_large_paste(&big));
+        assert!(!is_large_paste("a\nb\nc"));
+        assert!(is_large_paste(&"x".repeat(801)));
+        assert_eq!(paste_chip(1, &big), "[Pasted text #1 +150 lines]");
+        assert_eq!(paste_chip(2, &"x".repeat(900)), "[Pasted text #2]");
+        let pastes = vec![big.clone(), "x".repeat(900)];
+        let line = "count [Pasted text #1 +150 lines] and [Pasted text #2]";
+        let expanded = expand_pastes(line, &pastes);
+        assert!(expanded.starts_with("count line 1\nline 2"));
+        assert!(expanded.contains("line 150 and xxx"));
+        assert_eq!(chip_before("a [Pasted text #2]", 18, &pastes), Some(16));
+        assert_eq!(chip_before("a [Pasted text #2] ", 19, &pastes), None);
+    }
+
+    #[test]
+    fn unknown_commands_are_detected_with_suggestion() {
+        let e = entries();
+        assert_eq!(unknown_command(&e, "/hepl"), Some(Some("/help".to_string())));
+        assert_eq!(unknown_command(&e, "/mo"), None);
+        assert_eq!(unknown_command(&e, "/qqqqqq"), Some(None));
+        assert_eq!(unknown_command(&e, "/hepl me"), None);
+        assert_eq!(unknown_command(&e, "hello"), None);
+    }
+
+    #[test]
     fn footer_drops_left_when_tight() {
         let out = footer_layout("  ? for shortcuts", "plan", 30);
         assert_eq!(theme::visible_width(&out), 30);
@@ -1219,7 +1636,7 @@ mod tests {
             for row in &rows[..MENU_ROWS] {
                 assert!(theme::visible_width(row) <= width, "{row}");
             }
-            assert!(rows.iter().any(|r| r.contains("❯ /")));
+            assert!(rows.iter().any(|r| r.contains("› /")));
         }
     }
 }
