@@ -39,7 +39,10 @@ pub fn mark_creates(events: &mut [Event]) {
         }
         let Some(path) = str_field(&call.input, &["file_path"]) else { continue };
         let ok = call.result.is_some() && !call.is_error;
-        if call.name == "Write" && ok && !seen.contains(path) {
+        // Newer Write results say so outright; older logs need the inference.
+        let said = call.result.as_deref().map(|r| r.starts_with("Created ")).unwrap_or(false);
+        let overwrote = call.result.as_deref().map(|r| r.starts_with("Overwrote ")).unwrap_or(false);
+        if call.name == "Write" && ok && (said || (!overwrote && !seen.contains(path))) {
             call.creates = true;
         }
         if ok {
@@ -844,7 +847,7 @@ pub fn thousands(n: usize) -> String {
 fn tool_header(call: &ToolCall, bullet_hex: &str, ctx: &RenderCtx) -> Vec<String> {
     let color = ctx.color;
     let (mut verb, mut target) = crate::render::tool_verb_target(&call.name, &call.input, ctx.cwd);
-    if call.creates && verb == "Write" {
+    if call.creates && call.name == "Write" {
         verb = "Create".to_string();
     }
     if target.is_empty() && call.input.as_object().map(|o| o.is_empty()).unwrap_or(true) {
@@ -1089,9 +1092,8 @@ fn edit_rows(call: &ToolCall, out: &str, ctx: &RenderCtx) -> Vec<String> {
     let path = theme::display_path(str_field(&call.input, &[key]).unwrap_or(""), ctx.cwd);
     let diff = out.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
     let (adds, dels, rows) = crate::render::diff_rows(diff, ctx.width, color);
-    let verb = if call.name == "Write" { "Wrote" } else { "Updated" };
     let mut result = vec![format!(
-        "{verb} {}{}",
+        "Updated {}{}",
         theme::paint_bold(theme::TEXT, &path, color),
         change_counts(adds, dels, color)
     )];
