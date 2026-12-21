@@ -17,3 +17,4 @@ pub mod sessions;
 pub mod theme;
 pub mod tools;
 pub mod ui;
+pub mod viewer;

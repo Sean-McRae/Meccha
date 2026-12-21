@@ -1866,6 +1866,18 @@ fn emit_optional(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
     }
 }
 
+struct SubagentAbandonGuard {
+    state: Arc<AppState>,
+    id: String,
+}
+
+impl Drop for SubagentAbandonGuard {
+    fn drop(&mut self) {
+        // No-op once finish_subagent has set a final status.
+        self.state.abandon_subagent(&self.id);
+    }
+}
+
 fn trace_preview(text: &str, max: usize) -> String {
     let flat = text.replace('\r', "");
     if flat.chars().count() <= max {
@@ -2038,6 +2050,7 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
     if ctx.state.has_subagent(&child_session_id) {
         ctx.state
             .prepare_subagent_resume(&child_session_id, &agent_type, &description, &model);
+        ctx.state.set_subagent_prompt(&child_session_id, &prompt);
     } else {
         ctx.state.start_subagent(SubagentRecord {
             id: child_session_id.clone(),
@@ -2053,8 +2066,16 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
             thinking: String::new(),
             report: String::new(),
             entries: Vec::new(),
+            prompt: prompt.clone(),
+            session_dir: child_session_dir.display().to_string(),
         });
     }
+    // If this future is dropped (the turn was interrupted), the record must not
+    // stay "running" forever.
+    let _abandon_guard = SubagentAbandonGuard {
+        state: ctx.state.clone(),
+        id: child_session_id.clone(),
+    };
     emit_optional(
         &ctx.event_tx,
         AgentEvent::SubagentStart {
@@ -2129,15 +2150,10 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
                     last_was_text = false;
                     last_was_thinking = false;
                     let target = permission_target(&name, &input);
-                    state_forward.record_subagent_entry(
-                        &child_id_forward,
-                        SubagentEntry {
-                            kind: "tool".to_string(),
-                            name: Some(name.clone()),
-                            text: target.clone(),
-                            is_error: false,
-                        },
-                    );
+                    let mut entry =
+                        SubagentEntry::new("tool", Some(name.clone()), target.clone(), false);
+                    entry.input = Some(input.clone());
+                    state_forward.record_subagent_entry(&child_id_forward, entry);
                     state_forward.increment_subagent_tools(&child_id_forward);
                     emit_optional(
                         &parent_tx_forward,
@@ -2161,12 +2177,12 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
                     let preview = trace_preview(&output, 600);
                     state_forward.record_subagent_entry(
                         &child_id_forward,
-                        SubagentEntry {
-                            kind: "tool_result".to_string(),
-                            name: Some(name.clone()),
-                            text: preview.clone(),
+                        SubagentEntry::new(
+                            "tool_result",
+                            Some(name.clone()),
+                            trace_preview(&output, 200_000),
                             is_error,
-                        },
+                        ),
                     );
                     emit_optional(
                         &parent_tx_forward,
@@ -2184,12 +2200,7 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
                     last_was_thinking = false;
                     state_forward.record_subagent_entry(
                         &child_id_forward,
-                        SubagentEntry {
-                            kind: "notice".to_string(),
-                            name: None,
-                            text: message.clone(),
-                            is_error: false,
-                        },
+                        SubagentEntry::new("notice", None, message.clone(), false),
                     );
                     emit_optional(
                         &parent_tx_forward,

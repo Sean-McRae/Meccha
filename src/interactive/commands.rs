@@ -693,44 +693,52 @@ pub(crate) async fn handle_slash(
         }
         "subagents" | "subagent" => {
             let records = agent.state.subagents.lock().unwrap().clone();
+            let query = args.trim();
             if records.is_empty() {
-                let width = theme::terminal_width().min(110).max(48);
-                write_out("\n");
-                for part in theme::wrap_plain(
-                    "No subagents have been spawned in this session. Ask Meccha to delegate work with Explore, Plan, researcher, code-reviewer, test-runner, ux-reviewer, file-picker, or general-purpose.",
-                    width.saturating_sub(4).max(24),
-                ) {
-                    write_out(&format!("  {}\n", theme::paint_dim(&part, color)));
-                }
+                write_out(&format!(
+                    "\n{}",
+                    theme::status_note(
+                        "No subagents yet · ask Meccha to delegate (\"use an Explore subagent to…\") and they will show up here",
+                        color
+                    )
+                ));
             } else {
-                let selected = if args.trim().is_empty() {
-                    print_subagent_list(&records, color);
-                    write_out(&format!(
-                        "  {} ",
-                        theme::paint_hex(theme::LAVENDER, "Select [number or id] · Esc cancels ›", color)
-                    ));
-                    match crate::input::read_line_prompt() {
-                        crate::input::LineOutcome::Line(answer) if !answer.is_empty() => {
-                            pick_subagent(&records, &answer)
-                        }
-                        crate::input::LineOutcome::Cancelled
-                        | crate::input::LineOutcome::Interrupted => {
-                            write_out(&prompt_hint(color, "Selection cancelled."));
-                            None
-                        }
-                        _ => None,
-                    }
+                let focus = if query.is_empty() {
+                    None
                 } else {
-                    pick_subagent(&records, args.trim())
+                    match pick_subagent(&records, query) {
+                        Some(found) => records.iter().position(|r| r.id == found.id),
+                        None => {
+                            write_out(&theme::status_err(
+                                &format!("No subagent matches '{query}' · /subagents lists them"),
+                                color,
+                            ));
+                            return Ok(false);
+                        }
+                    }
                 };
-                match selected {
-                    Some(record) => print_subagent_detail(&record, color),
-                    None if !args.trim().is_empty() => write_out(&format!(
-                        "  {} {}\n",
-                        theme::paint_hex(theme::ERROR, "✗", color),
-                        theme::paint_hex(theme::ERROR, &format!("No subagent matches '{}'.", args.trim()), color)
-                    )),
-                    None => {}
+                let cwd = agent.runtime.cwd.clone();
+                if !crate::viewer::open_subagents(records.clone(), focus, &cwd, color) {
+                    match focus {
+                        Some(index) => print_subagent_detail(&records[index], &records, &cwd, color),
+                        None => print_subagent_list(&records, color),
+                    }
+                }
+            }
+        }
+        "transcript" => {
+            let records = agent.state.subagents.lock().unwrap().clone();
+            let cwd = agent.runtime.cwd.clone();
+            if agent.messages.is_empty() {
+                write_out(&format!(
+                    "\n{}",
+                    theme::status_note("Nothing to show yet · the transcript fills in as you chat", color)
+                ));
+            } else if !crate::viewer::open_transcript(&agent.messages, records.clone(), &cwd, color) {
+                let width = theme::content_width();
+                write_out("\n");
+                for line in crate::viewer::transcript_lines(&agent.messages, &records, &cwd, width, color) {
+                    write_out(&format!("{line}\n"));
                 }
             }
         }

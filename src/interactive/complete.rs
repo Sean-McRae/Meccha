@@ -5,6 +5,7 @@ use super::*;
 pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/help", "Show commands, shortcuts, and usage"),
     ("Session", "/status", "Show session, model, permissions, context, and theme"),
+    ("Session", "/transcript", "Open the full transcript viewer (ctrl+o)"),
     ("Session", "/theme [name|bg #hex]", "Switch appearance or set a custom background color"),
     ("Session", "/clear", "Start a fresh session"),
     ("Session", "/rename <name>", "Rename the current session"),
@@ -35,7 +36,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/verify [focus]", "Run focused checks and report evidence, gaps, and residual risk"),
     ("Workflow", "/ship [message]", "Verify, review, and create a clean local commit (add 'push' to push)"),
     ("Agents & tools", "/agents", "List available subagent types"),
-    ("Agents & tools", "/subagents [id]", "Inspect spawned subagents, thinking, and reports"),
+    ("Agents & tools", "/subagents [id]", "Browse subagents and read each one's full session"),
     ("Agents & tools", "/mcp", "Show MCP server status"),
     ("Agents & tools", "/hooks", "Show configured hook events"),
     ("Agents & tools", "/todos", "Show the current todo list"),

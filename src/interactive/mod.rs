@@ -5,7 +5,7 @@ use crate::agent::{estimate_tokens, Agent, AgentEvent};
 use crate::config::{load_app_config, save_app_config, PermissionMode, VERSION};
 use crate::evolve;
 use crate::permissions::permission_target;
-use crate::render::{format_inline, render_events, OutputFormat, RenderOptions};
+use crate::render::{render_events, OutputFormat, RenderOptions};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::theme;
 use crate::tools::{list_background_tasks, list_checkpoints, rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
