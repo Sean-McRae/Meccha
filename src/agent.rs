@@ -251,6 +251,9 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 
 /// Empty replies in a row before a turn stops (state saved).
 const MAX_EMPTY_RESPONSES: usize = 4;
+/// Longest auto-review report handed back to the model.
+const AUTO_REVIEW_REPORT_CHARS: usize = 3_000;
+
 /// A subagent's permission mode: its parent's, unless its definition asks
 /// for a stricter one (read-only Plan, or DontAsk). A definition can narrow
 /// what a subagent may do but never widen it: a subagent never asks where
@@ -1581,7 +1584,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             listing.push_str(&format!("- {rel}\n"));
         }
         let prompt = format!(
-            "Files edited in this turn:\n{listing}\nReview these changes for real defects only: things that make the change wrong for what it was meant to do (incorrect behaviour, crashes, data loss, security holes, regressions). Read the edited files (and related files if needed); use Bash `git diff` if this is a git repository. Report each defect you are confident about, with file and line or symbol, a concrete failure scenario, and the smallest fix. Do not report style, naming, refactors, extra features, docs, or test ideas: those are not defects. If there are no real defects, reply exactly 'No blocking issues found'."
+            "Files edited in this turn:\n{listing}\nReview these changes for real defects only: things that make the change wrong for what it was meant to do (incorrect behaviour, crashes, data loss, security holes, regressions). Read the edited files (and related files if needed); use Bash `git diff` if this is a git repository. Report at most the 3 most serious defects you are confident about (Critical or High only), most severe first, each in a few lines: file and line or symbol, a concrete failure scenario, and the smallest fix. Do not report style, naming, refactors, extra features, docs, test ideas, or minor issues: those are not defects. If there are no real defects, reply exactly 'No blocking issues found'."
         );
         // The subagent's own Task block shows the review; no extra notice.
         let input = json!({
@@ -1923,6 +1926,18 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                         let report = self.run_auto_review(tx, &edited).await;
                         // A clean review needs no reply: the turn is done.
                         let report = report.filter(|r| !r.contains("No blocking issues found"));
+                        // The model acts on a short, bounded list: a long
+                        // report invites triaging everything at once.
+                        let report = report.map(|r| {
+                            let r = r.trim();
+                            if r.chars().count() <= AUTO_REVIEW_REPORT_CHARS {
+                                r.to_string()
+                            } else {
+                                // Findings come most severe first: keep the head.
+                                let head: String = r.chars().take(AUTO_REVIEW_REPORT_CHARS).collect();
+                                format!("{head}\n[… the rest of the review is less severe and was left out]")
+                            }
+                        });
                         if let Some(report) = report {
                             // Tagged as injected context: transcripts show it
                             // as a system note, never as something the user typed.
