@@ -595,14 +595,26 @@ static INTERRUPT_HANGS: AtomicBool = AtomicBool::new(true);
 /// unfinished tool call; after anything else (prose, a thinking summary, a
 /// finished block) it starts its own block so it does not read as part of it.
 pub fn interrupted_line(color: bool) -> String {
-    let lead = if INTERRUPT_HANGS.load(Ordering::SeqCst) { "" } else { "\n" };
+    // A subagent block that just printed `⎿  Interrupted (2 tool uses · 26s)`
+    // as the last line takes the question too, as one line.
+    let merged = INTERRUPTED_AGENT_ROW.lock().unwrap().take().and_then(|(seq, counts)| {
+        (seq == crate::input::scrollback_seq() && crate::input::retract_rows(1)).then_some(counts)
+    });
+    let (lead, counts) = match merged {
+        Some(counts) => ("", format!(" {counts}")),
+        None => (if INTERRUPT_HANGS.load(Ordering::SeqCst) { "" } else { "\n" }, String::new()),
+    };
     format!(
         "{lead}  {}  {}{}\n",
         theme::paint_hex(theme::SUBTLE, theme::glyph::RESULT, color),
         theme::paint_hex(theme::ERROR, "Interrupted", color),
-        theme::paint_hex(theme::MUTED, " · What should Meccha do instead?", color)
+        theme::paint_hex(theme::MUTED, &format!("{counts} · What should Meccha do instead?"), color)
     )
 }
+
+/// The last subagent block printed ended with its `Interrupted (…)` row:
+/// (scrollback sequence after printing it, the counts in parentheses).
+static INTERRUPTED_AGENT_ROW: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
 
 const SPINNER_VERBS: &[&str] = &[
     "Brewing", "Calibrating", "Cogitating", "Conjuring", "Deliberating", "Distilling",
@@ -2558,8 +2570,11 @@ impl InteractiveUi {
         }
     }
 
+    /// Layout width: the content width, one column short of the terminal
+    /// edge, so streamed prose shown in the live region is never clipped
+    /// with `…` and rows never fill the last column.
     fn width(&self) -> usize {
-        theme::content_width()
+        theme::content_width().min(crate::input::screen_cols().saturating_sub(1)).max(20)
     }
 
     fn cwd(&self) -> PathBuf {
@@ -3031,11 +3046,22 @@ impl InteractiveUi {
         view.done_at = Some(Instant::now());
         view.phase = crate::panel::Phase::Done { ok: status == "done" };
         view.final_secs = duration_ms / 1000;
+        let uses = tool_calls.max(view.tool_uses);
         if let Some(tool_id) = view.tool_id.clone() {
             self.tools.retain(|t| t.id != tool_id);
             self.finished_agent_tools.insert(tool_id);
         }
         self.print_block(&block);
+        if status == "interrupted" && block.len() == 2 {
+            self.note_interrupted_block(duration_ms, uses);
+        }
+    }
+
+    /// Remember an interrupted subagent block's counts, so the turn's
+    /// interrupt line can merge into its last row.
+    fn note_interrupted_block(&self, duration_ms: u64, tool_calls: usize) {
+        let counts = format!("({} · {})", plural(tool_calls, "tool use", "tool uses"), short_elapsed(duration_ms / 1000));
+        *INTERRUPTED_AGENT_ROW.lock().unwrap() = Some((crate::input::scrollback_seq(), counts));
     }
 
     /// `● Task(description) · type` / `⎿  Done (N tool uses · 41s)`, then the
@@ -3204,7 +3230,8 @@ impl InteractiveUi {
     /// the transcript shows what was in flight.
     fn flush_unfinished(&mut self, outcome: Option<&str>) {
         let subagents = std::mem::take(&mut self.subagents);
-        for view in &subagents {
+        // Agents that already finished printed their block.
+        for view in subagents.iter().filter(|v| v.done_at.is_none()) {
             // Each running agent becomes a finished block, like one that ended.
             let elapsed = view.started.elapsed().as_millis() as u64;
             let block = self.subagent_block(view, "interrupted", "", elapsed, view.tool_uses);
@@ -3212,6 +3239,7 @@ impl InteractiveUi {
                 self.tools.retain(|t| &t.id != tool_id);
             }
             self.print_block(&block);
+            self.note_interrupted_block(elapsed, view.tool_uses);
         }
         let tools = std::mem::take(&mut self.tools);
         let mut hangs = false;
@@ -3408,7 +3436,7 @@ impl InteractiveUi {
         }
         // One column short of the edge: rows never fill the last column, so
         // they are never clipped with "…" or left in the pending-wrap state.
-        let width = theme::terminal_width().min(theme::MAX_CONTENT_WIDTH).saturating_sub(1).max(20);
+        let width = crate::input::screen_cols().saturating_sub(1).clamp(20, theme::MAX_CONTENT_WIDTH);
         let height = crate::input::terminal_height();
         let color = self.color;
         let steer = crate::input::steer_snapshot();
@@ -3451,7 +3479,9 @@ impl InteractiveUi {
             } else {
                 None
             };
-            rows.extend(turn_composer(&buffer, queued, width, color, hint, !focused));
+            // Same width as the idle composer (`composer_width`).
+            let rule_width = crate::input::screen_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH);
+            rows.extend(turn_composer(&buffer, queued, width, rule_width, color, hint, !focused));
         }
         let first = rows.len();
         let mut targets = Vec::new();
@@ -3613,7 +3643,17 @@ const TURN_PLACEHOLDER: &str = "Message Meccha while it works";
 /// The real cursor stays hidden; the live region owns the cursor position.
 /// `hint` replaces the footer's left side (the agent panel's keys);
 /// `cursor` is false while focus is in the agent panel.
-pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bool, hint: Option<&str>, cursor: bool) -> Vec<String> {
+/// The rules span `rule_width` columns, the idle composer's width, so the
+/// frame does not change size when a turn starts or ends.
+pub(crate) fn turn_composer(
+    buffer: &str,
+    queued: usize,
+    width: usize,
+    rule_width: usize,
+    color: bool,
+    hint: Option<&str>,
+    cursor: bool,
+) -> Vec<String> {
     const MAX_DRAFT_ROWS: usize = 4;
     let draw_cursor = cursor;
     let cursor = |ch: &str| {
@@ -3626,7 +3666,7 @@ pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bo
         }
     };
     let pointer = theme::paint_bold(theme::BRAND, theme::glyph::POINTER, color);
-    let rule = theme::paint_hex(theme::SUBTLE, &"─".repeat(width), color);
+    let rule = theme::paint_hex(theme::SUBTLE, &"─".repeat(rule_width.max(width)), color);
     let mut rows = vec![String::new(), rule.clone()];
     if buffer.is_empty() {
         let mut chars = TURN_PLACEHOLDER.chars();
@@ -3698,20 +3738,20 @@ pub(crate) fn turn_composer(buffer: &str, queued: usize, width: usize, color: bo
 mod tests {
     #[test]
     fn turn_composer_is_always_drawn() {
-        let empty = super::turn_composer("", 0, 60, false, None, true);
+        let empty = super::turn_composer("", 0, 60, 60, false, None, true);
         assert_eq!(empty.len(), 5, "{empty:#?}");
         assert!(empty[2].contains("Message Meccha while it works") || empty[2].contains("essage Meccha"));
-        let typed = super::turn_composer("fix the test", 0, 60, false, None, true);
+        let typed = super::turn_composer("fix the test", 0, 60, 60, false, None, true);
         assert!(typed[2].starts_with("❯ fix the test"), "{typed:#?}");
         assert!(typed[4].contains("enter to send"));
-        let queued = super::turn_composer("", 2, 60, false, None, true);
+        let queued = super::turn_composer("", 2, 60, 60, false, None, true);
         assert!(queued[4].contains("↑ to edit queued"));
     }
 
     #[test]
     fn turn_composer_keeps_the_newest_rows_of_a_long_draft() {
         let long = "word ".repeat(200);
-        let rows = super::turn_composer(&long, 0, 40, false, None, true);
+        let rows = super::turn_composer(&long, 0, 40, 40, false, None, true);
         // blank, rule, at most 4 draft rows, rule, footer
         assert!(rows.len() <= 8, "{rows:#?}");
         assert!(rows[2].starts_with("… "), "{rows:#?}");

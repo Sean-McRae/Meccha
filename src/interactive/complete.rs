@@ -334,8 +334,13 @@ pub(crate) fn real_cols() -> usize {
 }
 
 /// Width of the composer rules and footer.
+/// Width of the composer frame, idle or mid-turn (the live composer uses the
+/// same width, so the frame never changes size when a turn starts or ends).
+/// One column short of the edge: a row that fills the last column is joined
+/// with the next one when the terminal reflows it after a resize, which
+/// strands blank rows and stale frames.
 pub(crate) fn composer_width() -> usize {
-    real_cols().min(theme::MAX_CONTENT_WIDTH)
+    real_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH)
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
@@ -646,16 +651,16 @@ fn input_tint(line: &str) -> Option<&'static str> {
 pub(crate) const RAW_PROMPT: &str = "❯ ";
 
 /// Redraw the top rule on the row above the prompt, then return to the prompt
-/// row. Zero net cursor movement. `fragments` rows above it are blanked first:
-/// after the terminal narrows, it re-wraps the previous wider rule into
-/// several rows and only the last one would be repainted.
+/// row. After the terminal narrows, it re-wraps the previous wider rule into
+/// several rows: the `fragments` rows above the last one are deleted (not
+/// blanked), pulling the prompt up with them, so resizes never leave a
+/// growing gap above the composer. The cursor ends on the prompt row.
 fn top_rule(width: usize, hex: &str, color: bool, fragments: usize) -> String {
-    let mut out = String::from("\x1b[A");
+    let mut out = String::new();
     if fragments > 0 {
-        for _ in 0..fragments {
-            out.push_str("\x1b[A\r\x1b[2K");
-        }
-        out.push_str(&format!("\x1b[{fragments}B"));
+        out.push_str(&format!("\x1b[{}A\r\x1b[{fragments}M", fragments + 1));
+    } else {
+        out.push_str("\x1b[A");
     }
     out.push_str(&format!("\r\x1b[2K{}\x1b[B\r", rule(width, hex, color)));
     out

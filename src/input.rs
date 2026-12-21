@@ -1139,7 +1139,15 @@ fn to_region_top(live: &LiveRegion, width: usize) -> String {
     }
 }
 
-/// Clip and lay out the region's rows for the current terminal size.
+/// Terminal width in columns, asked of the kernel.
+pub fn screen_cols() -> usize {
+    screen_width()
+}
+
+/// Clip and lay out the region's rows for the current terminal size. Rows
+/// stop one column short of the edge, so they are never clipped with `…`,
+/// never left in the pending-wrap state, and never joined with the next row
+/// when the terminal reflows after a resize.
 fn region_rows(live: &LiveRegion, width: usize) -> Vec<String> {
     let max_rows = terminal_height().saturating_sub(2).max(1);
     let skip = live.lines.len().saturating_sub(max_rows);
