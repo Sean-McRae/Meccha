@@ -110,6 +110,7 @@ pub fn meta_label(tag: &str) -> String {
     let (base, name) = tag.split_once(':').unwrap_or((tag, ""));
     let label = match base {
         "auto_verify" => "Auto-review findings",
+        "stop_hook_feedback" => "Stop hook feedback",
         "conversation_summary" => "Conversation summary",
         "hook_context" | "post_tool_batch" => "Hook context",
         "system-reminder" | "system_reminder" => "System reminder",
@@ -133,6 +134,10 @@ pub fn meta_label(tag: &str) -> String {
 /// the viewer shows only the findings.
 pub fn strip_preamble(tag: &str, body: &str) -> String {
     let skip = matches!(tag, "auto_verify" | "conversation_summary");
+    if tag == "stop_hook_feedback" {
+        let body = body.trim_start_matches("Stop hook feedback:").trim();
+        return body.strip_suffix("Address this before finishing.").unwrap_or(body).trim().to_string();
+    }
     match body.split_once("\n\n") {
         Some((_, rest)) if skip && !rest.trim().is_empty() => rest.trim().to_string(),
         _ => body.to_string(),
@@ -166,8 +171,48 @@ struct EventBuilder {
     tool_index: std::collections::HashMap<String, usize>,
 }
 
+/// Harness follow-ups that continue a turn without the user (review
+/// findings, Stop hook feedback). Sessions saved before they were tagged
+/// hold them as plain text; this gives them their tag back.
+fn untagged_followup(text: &str) -> Option<String> {
+    let t = text.trim_start();
+    let tag = if t.starts_with("Auto-review findings") {
+        "auto_verify"
+    } else if t.starts_with("Stop hook feedback") {
+        "stop_hook_feedback"
+    } else if t.starts_with("Your final response did not match") {
+        "output_schema_retry"
+    } else if t.starts_with("Repeated tool call") {
+        "repeat_warning"
+    } else {
+        return None;
+    };
+    Some(format!("<{tag}>\n{}\n</{tag}>", t.trim_end()))
+}
+
+/// Injected follow-ups worth a line in the transcript: they explain why
+/// the assistant keeps working after its answer.
+const FOLLOWUP_TAGS: &[&str] = &["auto_verify", "stop_hook_feedback"];
+
+/// A turn follow-up as a collapsed system note (`· Auto-review findings`
+/// and its first finding or the expand hint), or `None` for other text.
+/// Live and replayed transcripts both use it.
+pub fn followup_note(text: &str, ctx: &RenderCtx) -> Option<Vec<String>> {
+    let tagged = if is_meta_text(text) { text.to_string() } else { untagged_followup(text)? };
+    let (tag, _) = split_meta(&tagged);
+    if !FOLLOWUP_TAGS.contains(&tag.as_str()) {
+        return None;
+    }
+    // Scrollback cannot expand in place; the transcript (ctrl+o) can.
+    Some(meta_block(&tagged, true, ctx).0.into_iter().map(|row| row.replace("(enter to expand)", "(ctrl+o to expand)")).collect())
+}
+
 impl EventBuilder {
     fn user_text(&mut self, text: &str) {
+        if let Some(tagged) = untagged_followup(text) {
+            self.events.push(Event::Meta(tagged));
+            return;
+        }
         if is_meta_text(text) {
             let (tag, body) = split_meta(text);
             if tag == "steer" {
@@ -1852,6 +1897,24 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert_eq!(thousands(1234567), "1,234,567");
         assert_eq!(thousands(999), "999");
+    }
+
+    #[test]
+    fn followups_are_system_notes_not_prompts() {
+        let legacy = "Auto-review findings (an isolated code-reviewer subagent checked the 2 files changed this turn). Fix the real issues; ignore suggestions that are wrong.\n\n- **bug** in `a.rs`";
+        let events = events_from_messages(&[Message::user_text("go"), Message::user_text(legacy)]);
+        assert!(matches!(&events[1], Event::Meta(_)), "{events:?}");
+        assert_eq!(followup_note(legacy, &ctx(60)).unwrap(), vec!["· Auto-review findings: • bug in a.rs"]);
+        let tagged = "<auto_verify>\nPreamble.\n\n1. one\n2. two\n</auto_verify>";
+        let note = followup_note(tagged, &ctx(60)).unwrap();
+        assert_eq!(note[0], "· Auto-review findings");
+        assert!(note[1].contains("+2 lines (ctrl+o to expand)"), "{note:?}");
+        assert_eq!(
+            followup_note("Stop hook feedback: run the tests\nAddress this before finishing.", &ctx(60)).unwrap(),
+            vec!["· Stop hook feedback: run the tests"]
+        );
+        assert!(followup_note("<system-reminder>x</system-reminder>", &ctx(60)).is_none());
+        assert!(followup_note("fix the bug", &ctx(60)).is_none());
     }
 
     #[test]

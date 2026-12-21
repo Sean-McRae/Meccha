@@ -28,6 +28,34 @@ pub struct Choice {
     pub sample: Option<String>,
 }
 
+/// A label row with `` `code` `` spans (e.g. the rule in "don't ask again
+/// for `cargo test` commands") in `CODE_INLINE`, backticks removed.
+/// `in_code` carries an open span across wrapped rows.
+fn paint_label(part: &str, label_color: &str, focused: bool, in_code: &mut bool, color: bool) -> String {
+    let paint = |text: &str, code: bool| -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let hex = if code { theme::CODE_INLINE } else { label_color };
+        if focused {
+            theme::paint_bold(hex, text, color)
+        } else {
+            theme::paint_hex(hex, text, color)
+        }
+    };
+    if !part.contains('`') && !*in_code {
+        return paint(part, false);
+    }
+    let mut out = String::new();
+    for (i, piece) in part.split('`').enumerate() {
+        if i > 0 {
+            *in_code = !*in_code;
+        }
+        out.push_str(&paint(piece, *in_code));
+    }
+    out
+}
+
 /// Typed text shown on its own line under the row's label while focused.
 #[derive(Clone, Debug)]
 pub struct ChoiceInput {
@@ -612,12 +640,9 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
     };
     let label_rows = theme::wrap_plain(&choice.label, text_w);
     let single = label_rows.len() == 1;
+    let mut in_code = false;
     for (i, part) in label_rows.iter().enumerate() {
-        let mut styled = if focused {
-            theme::paint_bold(label_color, part, color)
-        } else {
-            theme::paint_hex(label_color, part, color)
-        };
+        let mut styled = paint_label(part, label_color, focused, &mut in_code, color);
         if let Some(sample) = choice.sample.as_ref().filter(|_| i == 0 && single) {
             if theme::str_width(part) + 2 + theme::visible_width(sample) <= text_w {
                 styled.push_str("  ");

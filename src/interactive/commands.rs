@@ -871,51 +871,14 @@ pub(crate) async fn handle_slash(
             out_note(&format!("From {} · secrets are never shown", agent.runtime.provider_source), color);
         }
         "permissions" | "permission" | "perms" => {
+            let args = args.trim();
             if args.is_empty() {
-                let current = agent.permissions.current_mode();
-                let modes = [
-                    (PermissionMode::Default, "Ask before edits and mutating commands"),
-                    (PermissionMode::AcceptEdits, "Auto-approve edits in the workspace; shell still asks"),
-                    (PermissionMode::Plan, "Read and plan only; edits are blocked"),
-                    (PermissionMode::BypassPermissions, "Allow everything except deny rules and dangerous commands"),
-                    (PermissionMode::DontAsk, "Never ask; unapproved actions are denied"),
-                ];
-                let picker_rows: Vec<(String, String)> = modes
-                    .iter()
-                    .map(|(mode, desc)| (mode_name(*mode).to_string(), desc.to_string()))
-                    .collect();
-                let current_index = modes.iter().position(|(m, _)| *m == current);
-                match pick("Permission mode", &picker_rows, current_index, color) {
-                    Picked::Chosen(index) => {
-                        let mode = modes[index].0;
-                        agent.permissions.set_mode(mode);
-                        out_ok(&format!("Permission mode set to {}", mode_name(mode)), color);
-                        return Ok(false);
-                    }
-                    Picked::Cancelled => return Ok(false),
-                    Picked::Unavailable => {}
+                permissions_menu(agent, color);
+            } else if let Some(rule) = args.strip_prefix("remove ").map(str::trim) {
+                match permission_entries(agent).into_iter().find(|e| e.rule == rule) {
+                    Some(entry) => remove_permission_entry(agent, &entry, color),
+                    None => out_note(&format!("No rule or session grant named {rule} · /permissions lists them"), color),
                 }
-                out_heading("Permission mode", color);
-                let rows: Vec<(String, String, String)> = modes
-                    .iter()
-                    .map(|(mode, desc)| {
-                        let active = *mode == current;
-                        let marker = if active {
-                            theme::paint_hex(theme::BRAND, theme::glyph::BULLET, color)
-                        } else {
-                            String::new()
-                        };
-                        let name = if active {
-                            theme::paint_bold(theme::TEXT, &mode.to_string(), color)
-                        } else {
-                            theme::paint_hex(theme::TEXT, &mode.to_string(), color)
-                        };
-                        (marker, name, desc.to_string())
-                    })
-                    .collect();
-                out_list(&rows, color);
-                write_out("\n");
-                out_note("shift+tab cycles modes · /permissions <mode> sets one", color);
             } else {
                 let mode: PermissionMode = args.parse()?;
                 agent.permissions.set_mode(mode);
@@ -1672,4 +1635,151 @@ mod tests {
         assert!(line.ends_with("pricing not configured"));
         assert!(usage_line(&usage, None, true).contains("since resume"));
     }
+}
+
+// ── /permissions ────────────────────────────────────────────────────────────
+
+const PERMISSION_MODES: [(PermissionMode, &str); 5] = [
+    (PermissionMode::Default, "Ask before edits and mutating commands"),
+    (PermissionMode::AcceptEdits, "Auto-approve edits in the workspace; shell still asks"),
+    (PermissionMode::Plan, "Read and plan only; edits are blocked"),
+    (PermissionMode::BypassPermissions, "Allow everything except deny rules and dangerous commands"),
+    (PermissionMode::DontAsk, "Never ask; unapproved actions are denied"),
+];
+
+/// A rule or session grant `/permissions` can show and remove.
+struct PermissionEntry {
+    /// `Bash(cargo test:*)`
+    rule: String,
+    /// `Allow · this session · cargo test commands`
+    detail: String,
+    source: EntrySource,
+}
+
+enum EntrySource {
+    Session(crate::permissions::SessionGrant),
+    Configured(crate::permissions::RuleKind),
+}
+
+/// Session grants (newest first), then configured deny/ask/allow rules.
+fn permission_entries(agent: &Agent) -> Vec<PermissionEntry> {
+    let mut entries: Vec<PermissionEntry> = agent
+        .permissions
+        .session_grants()
+        .into_iter()
+        .rev()
+        .map(|grant| PermissionEntry {
+            rule: grant.rule_text(),
+            detail: format!("Allow · this session · {}", grant.describe()),
+            source: EntrySource::Session(grant),
+        })
+        .collect();
+    for (kind, raw) in agent.permissions.configured_rules() {
+        entries.push(PermissionEntry {
+            rule: raw,
+            detail: format!("{} · settings", kind.label()),
+            source: EntrySource::Configured(kind),
+        });
+    }
+    entries
+}
+
+fn remove_permission_entry(agent: &Agent, entry: &PermissionEntry, color: bool) {
+    match &entry.source {
+        EntrySource::Session(grant) => {
+            agent.permissions.revoke_grant(grant);
+            out_ok_hint(&format!("Removed {}", entry.rule), "Meccha will ask again", color);
+        }
+        EntrySource::Configured(kind) => {
+            agent.permissions.remove_rule(*kind, &entry.rule);
+            out_ok_hint(
+                &format!("Removed {} rule {}", kind.label().to_ascii_lowercase(), entry.rule),
+                "for this session · edit your settings file to remove it for good",
+                color,
+            );
+        }
+    }
+}
+
+/// `/permissions`: the mode, then every rule and "don't ask again" grant
+/// in effect. Choosing the mode changes it; choosing a rule offers to
+/// remove it.
+fn permissions_menu(agent: &Agent, color: bool) {
+    let current = agent.permissions.current_mode();
+    let entries = permission_entries(agent);
+    let mut rows: Vec<(String, String)> = vec![(
+        format!("Mode: {}", mode_name(current)),
+        if entries.is_empty() {
+            "Change how Meccha asks · no rules or session grants yet".to_string()
+        } else {
+            "Change how Meccha asks before acting".to_string()
+        },
+    )];
+    rows.extend(entries.iter().map(|e| (e.rule.clone(), e.detail.clone())));
+    match pick("Permissions", &rows, None, color) {
+        Picked::Chosen(0) => pick_permission_mode(agent, color),
+        Picked::Chosen(index) => {
+            let entry = &entries[index - 1];
+            let question = format!("Remove {}?", entry.rule);
+            let options = vec![
+                ("Yes, remove it".to_string(), match entry.source {
+                    EntrySource::Session(_) => "Meccha asks again next time".to_string(),
+                    EntrySource::Configured(_) => "For this session; your settings file is not changed".to_string(),
+                }),
+                ("No, keep it".to_string(), String::new()),
+            ];
+            if let Picked::Chosen(0) = pick_with("Remove rule", Some(&question), &options, None, color) {
+                remove_permission_entry(agent, entry, color);
+            }
+        }
+        Picked::Cancelled => {}
+        Picked::Unavailable => print_permissions(agent, &entries, color),
+    }
+}
+
+fn pick_permission_mode(agent: &Agent, color: bool) {
+    let current = agent.permissions.current_mode();
+    let picker_rows: Vec<(String, String)> = PERMISSION_MODES
+        .iter()
+        .map(|(mode, desc)| (mode_name(*mode).to_string(), desc.to_string()))
+        .collect();
+    let current_index = PERMISSION_MODES.iter().position(|(m, _)| *m == current);
+    if let Picked::Chosen(index) = pick("Permission mode", &picker_rows, current_index, color) {
+        let mode = PERMISSION_MODES[index].0;
+        agent.permissions.set_mode(mode);
+        out_ok(&format!("Permission mode set to {}", mode_name(mode)), color);
+    }
+}
+
+/// Static listing for terminals without the picker.
+fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
+    let current = agent.permissions.current_mode();
+    out_heading("Permission mode", color);
+    let rows: Vec<(String, String, String)> = PERMISSION_MODES
+        .iter()
+        .map(|(mode, desc)| {
+            let active = *mode == current;
+            let marker = if active { theme::paint_hex(theme::BRAND, theme::glyph::BULLET, color) } else { String::new() };
+            let name = if active {
+                theme::paint_bold(theme::TEXT, &mode.to_string(), color)
+            } else {
+                theme::paint_hex(theme::TEXT, &mode.to_string(), color)
+            };
+            (marker, name, desc.to_string())
+        })
+        .collect();
+    out_list(&rows, color);
+    write_out("\n");
+    out_heading("Rules", color);
+    if entries.is_empty() {
+        out_note("No rules or session grants yet", color);
+    } else {
+        let rows: Vec<(String, String, String)> = entries
+            .iter()
+            .map(|e| (String::new(), theme::paint_hex(theme::TEXT, &e.rule, color), e.detail.clone()))
+            .collect();
+        out_list(&rows, color);
+    }
+    write_out("\n");
+    out_note("/permissions <mode> sets the mode · /permissions remove <rule> removes one", color);
 }

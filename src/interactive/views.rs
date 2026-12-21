@@ -612,9 +612,15 @@ pub(crate) fn replay_lines(messages: &[Message], records: &[SubagentRecord], cwd
                 }
             }
             Event::Meta(text) if split_meta(text).0 == "conversation_summary" => replay_summary_block(text, width, color),
+            Event::Meta(text) => match crate::viewer::lines::followup_note(
+                text,
+                &crate::viewer::lines::RenderCtx { width, color, cwd, subagents: records },
+            ) {
+                Some(rows) => rows.into_iter().map(|r| format!("  {r}")).collect(),
+                None => continue,
+            },
             // Thinking collapses out of scrollback; it never splits a run of reads.
-            Event::Thinking(_) => continue,
-            Event::Meta(_) | Event::Notice(_) | Event::Report(_) | Event::Compacted => continue,
+            Event::Thinking(_) | Event::Notice(_) | Event::Report(_) | Event::Compacted => continue,
         };
         group.clear();
         blocks.push(block);

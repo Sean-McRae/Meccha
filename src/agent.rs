@@ -1870,7 +1870,7 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 if stop.denied() && stop_hook_blocks < 2 {
                     stop_hook_blocks += 1;
                     let feedback = Message::user_text(format!(
-                        "Stop hook feedback: {}\nAddress this before finishing.",
+                        "<stop_hook_feedback>\nStop hook feedback: {}\nAddress this before finishing.\n</stop_hook_feedback>",
                         stop.denial_reason()
                     ));
                     self.messages.push(feedback.clone());
@@ -1886,8 +1886,10 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                     if edited.len() >= 2 {
                         reviewed_this_turn = true;
                         if let Some(report) = self.run_auto_review(tx, &edited).await {
+                            // Tagged as injected context: transcripts show it
+                            // as a system note, never as something the user typed.
                             let feedback = Message::user_text(format!(
-                                "Auto-review findings (an isolated code-reviewer subagent checked the {} files changed this turn). Fix the real issues; ignore suggestions that are wrong.\n\n{}",
+                                "<auto_verify>\nAuto-review findings: an isolated code-reviewer subagent checked the {} files changed this turn. Fix the real issues; ignore suggestions that are wrong.\n\n{}\n</auto_verify>",
                                 edited.len(),
                                 report.trim()
                             ));
@@ -3067,6 +3069,21 @@ async fn run_subagent_inner(
                             kind: "notice".to_string(),
                             name: None,
                             text: message,
+                            is_error: false,
+                        },
+                    );
+                }
+                // A dialog is about to open for this agent's call: the
+                // renderer puts the agent's Task row in scrollback above it.
+                AgentEvent::PromptActive(active) => {
+                    emit_optional(
+                        &parent_tx_forward,
+                        AgentEvent::SubagentActivity {
+                            id: child_id_forward.clone(),
+                            agent_type: agent_type_forward.clone(),
+                            kind: "prompt".to_string(),
+                            name: None,
+                            text: if active { "open" } else { "close" }.to_string(),
                             is_error: false,
                         },
                     );

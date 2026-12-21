@@ -486,6 +486,93 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Wrap text exactly as written, for commands and code: indentation, blank
+/// lines, and runs of spaces are kept (tabs become four spaces). A long
+/// line breaks between words and continues `hang` columns deeper than its
+/// own indent; a word too long for any row is split where the row ends, so
+/// a short word is never left alone before it (`cd /very/long/path`).
+pub fn wrap_verbatim(text: &str, width: usize, hang: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        let line = raw.trim_end_matches('\r').replace('\t', "    ");
+        if str_width(&line) <= width {
+            out.push(line);
+            continue;
+        }
+        let indent = (line.len() - line.trim_start_matches(' ').len()).min(width / 2);
+        let cont = " ".repeat((indent + hang).min(width / 2));
+        let cont_w = cont.len();
+        // (spaces, word) pairs; the first pair carries the indent.
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut spaces = String::new();
+        let mut word = String::new();
+        for c in line.chars() {
+            if c == ' ' {
+                if !word.is_empty() {
+                    pairs.push((std::mem::take(&mut spaces), std::mem::take(&mut word)));
+                }
+                spaces.push(c);
+            } else {
+                word.push(c);
+            }
+        }
+        if !word.is_empty() || !spaces.is_empty() {
+            pairs.push((spaces, word));
+        }
+        let mut row = String::new();
+        let mut row_w = 0usize;
+        // `fresh`: the row holds only its indent; `cont_row`: it is a
+        // continuation, where the spaces at the break are dropped.
+        let mut fresh = true;
+        let mut cont_row = false;
+        for (sp, w) in pairs {
+            let sp_w = if fresh && cont_row { 0 } else { sp.len() };
+            let w_w = str_width(&w);
+            if row_w + sp_w + w_w <= width {
+                if sp_w > 0 {
+                    row.push_str(&sp);
+                }
+                row.push_str(&w);
+                row_w += sp_w + w_w;
+                fresh = w.is_empty() && fresh;
+                continue;
+            }
+            if !fresh && w_w <= width - cont_w {
+                // Move the word to a fresh continuation row.
+                out.push(std::mem::take(&mut row));
+                row = cont.clone();
+                row.push_str(&w);
+                row_w = cont_w + w_w;
+                fresh = false;
+                cont_row = true;
+                continue;
+            }
+            // Too long for any row: fill this row, then continue below.
+            if row_w + sp_w < width && sp_w > 0 {
+                row.push_str(&sp);
+                row_w += sp_w;
+            }
+            for c in w.chars() {
+                let cw = char_width(c);
+                if row_w + cw > width {
+                    out.push(std::mem::take(&mut row));
+                    row = cont.clone();
+                    row_w = cont_w;
+                    cont_row = true;
+                }
+                row.push(c);
+                row_w += cw;
+            }
+            fresh = false;
+        }
+        if !row.trim().is_empty() || row.is_empty() {
+            out.push(row);
+        }
+    }
+    out
+}
+
 /// Truncate a string to `max` visible columns, keeping ANSI SGR sequences intact
 /// and appending an ellipsis when content is removed.
 pub fn truncate_visible(text: &str, max: usize) -> String {
@@ -757,6 +844,32 @@ pub fn reset_canvas() {
 
 #[cfg(test)]
 mod tests {
+    use super::wrap_verbatim;
+
+    #[test]
+    fn verbatim_wrap_keeps_spacing_and_hangs() {
+        let code = "python3 - <<'PY'\nimport sys\n\nfor x in y:\n    if  x:\n\tprint(x)\nPY";
+        assert_eq!(
+            wrap_verbatim(code, 40, 2),
+            vec!["python3 - <<'PY'", "import sys", "", "for x in y:", "    if  x:", "    print(x)", "PY"]
+        );
+        // Long lines break between words with a hanging indent under their own indent.
+        let rows = wrap_verbatim("    echo one two three four five six", 20, 2);
+        assert_eq!(rows, vec!["    echo one two", "      three four", "      five six"]);
+        assert!(rows.iter().all(|r| super::str_width(r) <= 20));
+        // A short word stays with a token too long for any row.
+        let rows = wrap_verbatim("cd /tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && ls", 20, 2);
+        assert_eq!(rows[0], "cd /tmp/aaaaaaaaaaaa");
+        assert!(rows.iter().all(|r| super::str_width(r) <= 20), "{rows:?}");
+        assert!(rows.last().unwrap().ends_with("a && ls"), "{rows:?}");
+        assert!(rows[1..].iter().all(|r| r.starts_with("  ")));
+        for width in [8, 13, 31, 80, 200] {
+            for row in wrap_verbatim("a  b\tc ddddddddddddddddddddddddddddddddddddd e", width, 2) {
+                assert!(super::str_width(&row) <= width.max(8), "{width}: {row:?}");
+            }
+        }
+    }
+
     #[test]
     fn monochrome_keeps_attributes_and_drops_colors() {
         assert_eq!(super::strip_color_params("1;38;2;10;20;30"), "1");
