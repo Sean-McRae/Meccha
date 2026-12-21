@@ -228,7 +228,9 @@ impl App {
             None => return Vec::new(),
         };
         let mut out = Vec::with_capacity(rows);
-        out.push(bar(&title, &title_right, cols));
+        // Title and footer span the content column, not the whole screen.
+        let span = (doc_width(cols) + GUTTER + 1).min(cols);
+        out.push(bar(&title, &title_right, span));
         if spaced {
             out.push(String::new());
         }
@@ -249,9 +251,9 @@ impl App {
                 let left = format!("/{typed}{}", if color { "\x1b[7m \x1b[0m" } else { "_" });
                 let right = theme::key_hints(&[("enter", "done"), ("esc", "cancel")], color);
                 let right = if status.is_empty() { right } else { format!("{}  {right}", theme::paint_hex(theme::MUTED, &status, color)) };
-                bar(&left, &right, cols)
+                bar(&left, &right, span)
             }
-            _ => footer_bar(&hints, &position, cols, color),
+            _ => footer_bar(&hints, &position, span, color),
         };
         out.push(footer);
         out
@@ -672,27 +674,27 @@ fn footer_bar(hints: &[(&str, &str)], position: &str, cols: usize, color: bool) 
         _ => 3,
     };
     let short_position = position.rsplit(" · ").next().unwrap_or(position).to_string();
-    for pos in [position.to_string(), short_position] {
-        let right = theme::paint_hex(theme::MUTED, &pos, color);
-        let right_w = theme::visible_width(&right);
-        let mut kept: Vec<(&str, &str)> = hints.to_vec();
-        loop {
-            let left = theme::key_hints(&kept, color);
-            if theme::visible_width(&left) + right_w + 6 <= cols {
+    let mut kept: Vec<(&str, &str)> = hints.to_vec();
+    loop {
+        // Keep hints before keeping the long position label.
+        let left = theme::key_hints(&kept, color);
+        for pos in [position, short_position.as_str()] {
+            let right = theme::paint_hex(theme::MUTED, pos, color);
+            if theme::visible_width(&left) + theme::visible_width(&right) + 6 <= cols {
                 return bar(&left, &right, cols);
             }
-            let drop = kept
-                .iter()
-                .enumerate()
-                .filter(|(_, (k, _))| rank(k) < 3)
-                .min_by_key(|(i, (k, _))| (rank(k), usize::MAX - i))
-                .map(|(i, _)| i);
-            match drop {
-                Some(i) => {
-                    kept.remove(i);
-                }
-                None => break,
+        }
+        let drop = kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (k, _))| rank(k) < 3)
+            .min_by_key(|(i, (k, _))| (rank(k), usize::MAX - i))
+            .map(|(i, _)| i);
+        match drop {
+            Some(i) => {
+                kept.remove(i);
             }
+            None => break,
         }
     }
     let left = theme::key_hints(&hints[hints.len().saturating_sub(1)..], color);
@@ -871,8 +873,8 @@ mod tests {
     #[test]
     fn footer_drops_hints_to_fit() {
         let hints = [("↑↓", "select"), ("enter", "expand"), ("/", "search"), ("esc", "close")];
-        let row = footer_bar(&hints, "1–20 of 300 · 5%", 60, false);
-        assert!(theme::visible_width(&row) <= 60);
+        let row = footer_bar(&hints, "1–20 of 300 · 5%", 48, false);
+        assert!(theme::visible_width(&row) <= 48);
         assert!(row.contains("esc close"));
         assert!(row.contains("enter expand"), "enter outranks search: {row}");
         assert!(!row.contains("search"));
