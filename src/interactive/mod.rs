@@ -166,7 +166,7 @@ fn echo_band() -> Option<String> {
         .and_then(|v| v.rsplit(';').next().and_then(|b| b.parse::<u8>().ok()))
         .map(|b| b == 7 || b >= 9)
         .unwrap_or(false);
-    if light { None } else { Some("373737".to_string()) }
+    if light { None } else { Some("2e2e2e".to_string()) }
 }
 
 /// The user turn as it stays in scrollback: `> prompt`, muted, on a faint band.

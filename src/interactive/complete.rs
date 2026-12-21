@@ -177,7 +177,7 @@ pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize>
         let name = entry.command_plain().to_ascii_lowercase();
         if name.starts_with(&q) {
             prefix.push(index);
-        } else if !q.is_empty() && name.contains(&q) {
+        } else if q.len() >= 3 && name.contains(&q) {
             contains.push(index);
         }
     }
@@ -644,9 +644,9 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
         } else {
             theme::paint_hex(theme::TEXT, &label, color)
         };
-        let mut row = format!("  {pointer} {}", theme::pad_visible(&name, name_w));
+        let mut row = format!("{pointer} {}", theme::pad_visible(&name, name_w));
         if !item.description.is_empty() {
-            let used = 4 + name_w + 2;
+            let used = 2 + name_w + 2;
             if width > used + 8 {
                 let desc = theme::truncate_visible(&item.description, width - used);
                 row.push_str("  ");
@@ -660,7 +660,7 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
         out.push(row);
     }
     let action = match menu.kind {
-        MenuKind::Slash => "tab to complete · enter to run",
+        MenuKind::Slash => "tab to complete",
         MenuKind::File => "tab to insert",
     };
     let more = if total > end - start {
@@ -669,8 +669,8 @@ pub(crate) fn render_menu(menu: &Menu, selected: usize, width: usize, color: boo
         String::new()
     };
     out.push(format!(
-        "    {}",
-        theme::paint_hex(theme::SUBTLE, &format!("{more}↑↓ to navigate · {action} · esc to dismiss"), color)
+        "  {}",
+        theme::paint_hex(theme::SUBTLE, &format!("{more}↑↓ to navigate · {action}"), color)
     ));
     out
 }
@@ -1094,7 +1094,7 @@ mod tests {
         let e = entries();
         let hits = filter_commands(&e, "st");
         assert_eq!(e[hits[0]].command(), "/status");
-        assert!(hits.iter().any(|&i| e[i].command() == "/checkpoints") || true);
+        assert!(!hits.iter().any(|&i| e[i].command() == "/cost"));
         let hits = filter_commands(&e, "view");
         assert!(hits.iter().any(|&i| e[i].command() == "/review"));
         assert_eq!(filter_commands(&e, "").len(), e.len());
