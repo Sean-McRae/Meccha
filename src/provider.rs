@@ -462,9 +462,19 @@ impl DeltaLoopGuard {
 }
 
 /// Seconds without a single byte from the server before a request counts as
-/// stalled. Generous: local servers can take minutes on prompt processing of
-/// a huge context before the first token.
-const STALL_TIMEOUT_SECS: u64 = 600;
+/// stalled and is retried. Generous: a local server can spend many minutes
+/// processing a huge prompt before the first token. `MECCHA_STALL_TIMEOUT`
+/// (seconds) overrides it.
+const STALL_TIMEOUT_SECS: u64 = 1800;
+
+fn stall_timeout() -> Duration {
+    let secs = std::env::var("MECCHA_STALL_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(STALL_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
 
 pub struct ProviderClient {
     pub config: ProviderConfig,
@@ -480,7 +490,7 @@ impl ProviderClient {
             // for many minutes. A server that goes silent mid-request (no
             // bytes at all, not even SSE pings or the first token) for this
             // long is treated as a dropped connection and retried.
-            .read_timeout(Duration::from_secs(STALL_TIMEOUT_SECS))
+            .read_timeout(stall_timeout())
             .user_agent(format!("meccha/{}", crate::config::VERSION))
             .build()
             .context("building HTTP client")?;
