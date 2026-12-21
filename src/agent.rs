@@ -669,7 +669,11 @@ impl Agent {
         let estimated = self.estimate_request_tokens();
         let context_window = self.runtime.context_window.max(8_000);
         let threshold = context_window * 4 / 5;
-        if estimated > threshold && self.messages.len() > 2 {
+        // When the system prompt and tool schemas alone nearly fill the
+        // window, compacting a short history frees nothing: only compact
+        // once the history itself is a real share of the window.
+        let history = estimate_tokens("", &self.messages);
+        if estimated > threshold && self.messages.len() > 2 && history > context_window / 8 {
             self.emit_tx(
                 tx,
                 AgentEvent::Notice(format!(
