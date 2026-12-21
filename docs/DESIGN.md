@@ -150,7 +150,12 @@ are clipped to the terminal width and the region to its height.
 
 A small rounded `BRAND` box sized to its content: `✻ Welcome to Meccha  vX`,
 then `model · provider host` and `cwd · branch` (muted, middle-ellipsized).
-Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
+When the provider cannot work (built-in defaults with no key, or a hosted
+API without a key) the box ends with `⚠ No provider configured` and the next
+step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
+commands`). A resumed session (`-c`, `-r`, `/resume`) replays its last six
+prompts in the transcript grammar (results collapsed), then
+`Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
 header instead: `✻ Meccha vX · model · cwd`.
 
 ## Composer
@@ -188,7 +193,10 @@ Every slash command uses the same grammar (`views.rs`): a bold heading,
 key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
 value column) or two-column lists (`out_list`, one line each), and at most one
 muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
-muted line (`No todos · …`). `!` shell output and `#` confirmations sit under
+muted line (`No todos · …`). Commands that choose one thing (`/model`,
+`/theme`, `/permissions`, `/resume`, `/rewind`) open an arrow-key picker with
+the current item marked `✓`; Esc changes nothing. Slow commands (`/compact`)
+show a live `✻ … (12s · esc to cancel)` row. `!` shell output and `#` confirmations sit under
 the echo with `⎿`.
 
 ## Dialogs
