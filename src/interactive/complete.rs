@@ -300,12 +300,7 @@ pub(crate) fn at_token(before: &str) -> Option<(usize, &str)> {
 
 /// Next permission mode for Shift+Tab.
 pub(crate) fn next_mode(mode: PermissionMode, bypass_allowed: bool) -> PermissionMode {
-    match mode {
-        PermissionMode::Default => PermissionMode::AcceptEdits,
-        PermissionMode::AcceptEdits => PermissionMode::Plan,
-        PermissionMode::Plan if bypass_allowed => PermissionMode::BypassPermissions,
-        _ => PermissionMode::Default,
-    }
+    mode.next(bypass_allowed)
 }
 
 const TAB_STOP: usize = 8;

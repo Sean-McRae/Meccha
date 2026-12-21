@@ -59,7 +59,9 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         cwd: agent.runtime.cwd.clone(),
     };
     let mut renderer = tokio::spawn(render_events(rx, opts));
-    crate::input::set_turn_mode(mode_indicator(agent.permissions.current_mode(), true));
+    let bypass_allowed = agent.runtime.initial_permission_mode == PermissionMode::BypassPermissions
+        || agent.permissions.current_mode() == PermissionMode::BypassPermissions;
+    crate::input::set_turn_mode(agent.permissions.clone(), bypass_allowed, |mode| mode_indicator(mode, true));
     // The agent panel opens sessions from here while the turn runs. The
     // session log has the main history; without one, snapshot it.
     let log = agent.session.as_ref().map(|s| s.path.clone());
@@ -413,7 +415,6 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 }
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
-                let _ = crate::input::take_transcript_request();
                 let _ = crate::input::take_leftover();
                 let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
                 turn += 1;
@@ -459,12 +460,6 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 }
                 if quit {
                     break;
-                }
-                // Ctrl+O pressed mid-turn opens the transcript once it ends.
-                if crate::input::take_transcript_request() {
-                    if let Err(err) = handle_slash(&mut agent, "/transcript", color, verbose).await {
-                        write_out(&theme::status_err(&format!("{err:#}"), color));
-                    }
                 }
             }
             Err(ReadlineError::Interrupted) => {

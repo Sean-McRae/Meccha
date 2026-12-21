@@ -3604,8 +3604,8 @@ impl InteractiveUi {
         let height = crate::input::terminal_height();
         let color = self.color;
         let steer = crate::input::steer_snapshot();
-        self.queued_steers = steer.as_ref().map(|(_, q)| *q).unwrap_or(0);
-        self.composing = steer.as_ref().map(|(b, _)| !b.is_empty()).unwrap_or(false);
+        self.queued_steers = steer.as_ref().map(|(_, _, q)| *q).unwrap_or(0);
+        self.composing = steer.as_ref().map(|(b, _, _)| !b.is_empty()).unwrap_or(false);
         let mut rows: Vec<String> = Vec::new();
         if let Some(md) = self.md.as_ref() {
             let preview = md.preview(&self.text_buf);
@@ -3627,6 +3627,11 @@ impl InteractiveUi {
             let text = format!("↳ queued: {}", flat(&queued));
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
         }
+        // `/commands` typed mid-turn run when it ends.
+        for queued in crate::input::queued_commands() {
+            let text = format!("↳ after turn: {}", flat(&queued));
+            rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
+        }
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
         // the screen, up to two fifths of it.
@@ -3635,7 +3640,7 @@ impl InteractiveUi {
         let budget = room.min((height * 2 / 5).max(4)).max(2);
         let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
         let (focused, _) = crate::panel::focus_state();
-        if let Some((buffer, queued)) = steer {
+        if let Some((buffer, cursor_at, queued)) = steer {
             let hint = if focused {
                 Some("↑↓ select · enter to view · esc to go back")
             } else if panel.rows.len() > 2 && buffer.is_empty() && queued == 0 {
@@ -3645,7 +3650,7 @@ impl InteractiveUi {
             };
             // Same width as the idle composer (`composer_width`).
             let rule_width = crate::input::screen_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH);
-            rows.extend(turn_composer(&buffer, queued, width, rule_width, color, hint, !focused));
+            rows.extend(turn_composer(&buffer, queued, width, rule_width, color, hint, !focused, cursor_at));
         }
         let first = rows.len();
         let mut targets = Vec::new();
@@ -3822,6 +3827,70 @@ fn split_numbered_item(text: &str) -> Option<(&str, &str)> {
 /// Placeholder in the composer while a turn runs.
 const TURN_PLACEHOLDER: &str = "Message Meccha while it works";
 
+/// Wrap the draft into rows of at most `room` columns without changing a
+/// byte, so the cursor maps onto the screen: each row is a byte range of
+/// `text` (a row's trailing `\n` is not included). Rows break after the last
+/// space that fits, or mid-word when a word is longer than a row. Returns the
+/// rows and the cursor's (row, byte index). A cursor at the end of a full
+/// row moves to a new, empty row so its cell never overflows.
+fn wrap_draft(text: &str, cursor: usize, room: usize) -> (Vec<(usize, usize)>, (usize, usize)) {
+    let room = room.max(1);
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let line_end = line_start + line.len();
+        let mut start = line_start;
+        loop {
+            // Longest prefix of [start, line_end) that fits.
+            let mut width = 0;
+            let mut end = start;
+            let mut last_space: Option<usize> = None;
+            for (offset, ch) in text[start..line_end].char_indices() {
+                let w = theme::char_width(ch).max(if ch == '\t' { 1 } else { 0 });
+                if width + w > room {
+                    break;
+                }
+                width += w;
+                end = start + offset + ch.len_utf8();
+                if ch == ' ' {
+                    last_space = Some(end);
+                }
+            }
+            if end < line_end {
+                if let Some(space) = last_space.filter(|s| *s > start) {
+                    end = space;
+                }
+                if end == start {
+                    // A single character wider than the row.
+                    end = start + text[start..].chars().next().map(char::len_utf8).unwrap_or(1);
+                }
+                rows.push((start, end));
+                start = end;
+            } else {
+                rows.push((start, line_end));
+                break;
+            }
+        }
+        line_start = line_end + 1;
+    }
+    // The cursor's row: the first row that contains it, or ends at it as
+    // the last row of its line.
+    let mut cursor_row = rows.len() - 1;
+    for (index, (start, end)) in rows.iter().copied().enumerate() {
+        let line_ends_here = end == text.len() || text[end..].starts_with('\n');
+        if cursor >= start && (cursor < end || (cursor == end && line_ends_here)) {
+            cursor_row = index;
+            break;
+        }
+    }
+    let (start, end) = rows[cursor_row];
+    if cursor == end && theme::str_width(&text[start..end]) >= room {
+        rows.insert(cursor_row + 1, (end, end));
+        cursor_row += 1;
+    }
+    (rows, (cursor_row, cursor))
+}
+
 /// Rows of the composer kept on screen while a turn runs, so the user can
 /// always type, steer, or queue a follow-up: a blank line, a rule, the `❯`
 /// draft (wrapped, newest rows kept) with a drawn cursor, a rule, and a footer.
@@ -3838,6 +3907,7 @@ pub(crate) fn turn_composer(
     color: bool,
     hint: Option<&str>,
     cursor: bool,
+    cursor_at: usize,
 ) -> Vec<String> {
     const MAX_DRAFT_ROWS: usize = 4;
     let draw_cursor = cursor;
@@ -3859,25 +3929,9 @@ pub(crate) fn turn_composer(
         rows.push(format!("{pointer} {}{}", cursor(&first), theme::paint_hex(theme::SUBTLE, chars.as_str(), color)));
     } else {
         let room = width.saturating_sub(3).max(10);
-        let mut lines: Vec<String> = Vec::new();
-        for (index, part) in buffer.split('\n').enumerate() {
-            let part = part.replace('\t', "    ").replace('\r', "");
-            let wrapped = theme::wrap_plain(&part, room);
-            if wrapped.is_empty() || part.is_empty() {
-                lines.push(String::new());
-            } else {
-                lines.extend(wrapped);
-            }
-            let _ = index;
-        }
-        // The cursor sits after the last character, on its own cell; start a
-        // new row when the last one is full.
-        if lines.last().map(|l| theme::str_width(l) >= room).unwrap_or(false) {
-            lines.push(String::new());
-        }
-        let skip = lines.len().saturating_sub(MAX_DRAFT_ROWS);
-        let last = lines.len() - 1;
-        for (index, line) in lines.iter().enumerate().skip(skip) {
+        let (lines, (cursor_row, cursor_at)) = wrap_draft(buffer, cursor_at.min(buffer.len()), room);
+        let skip = lines.len().saturating_sub(MAX_DRAFT_ROWS).min(cursor_row);
+        for (index, (start, end)) in lines.iter().copied().enumerate().skip(skip).take(MAX_DRAFT_ROWS) {
             let lead = if index == 0 {
                 format!("{pointer} ")
             } else if index == skip {
@@ -3885,12 +3939,24 @@ pub(crate) fn turn_composer(
             } else {
                 "  ".to_string()
             };
-            let text = theme::paint_hex(theme::TEXT, line, color);
-            if index == last {
-                rows.push(format!("{lead}{text}{}", cursor(" ")));
+            let shown = |text: &str| text.replace(['\n', '\t', '\r'], " ");
+            let line = if index == cursor_row {
+                let at = cursor_at.clamp(start, end);
+                let before = shown(&buffer[start..at]);
+                let (under, after) = match buffer[at..end].chars().next() {
+                    Some(ch) if ch != '\n' => (shown(&ch.to_string()), shown(&buffer[at + ch.len_utf8()..end])),
+                    _ => (" ".to_string(), String::new()),
+                };
+                format!(
+                    "{}{}{}",
+                    theme::paint_hex(theme::TEXT, &before, color),
+                    cursor(&under),
+                    theme::paint_hex(theme::TEXT, &after, color)
+                )
             } else {
-                rows.push(format!("{lead}{text}"));
-            }
+                theme::paint_hex(theme::TEXT, &shown(&buffer[start..end]), color)
+            };
+            rows.push(format!("{lead}{line}"));
         }
     }
     rows.push(rule);
@@ -3923,23 +3989,48 @@ pub(crate) fn turn_composer(
 mod tests {
     #[test]
     fn turn_composer_is_always_drawn() {
-        let empty = super::turn_composer("", 0, 60, 60, false, None, true);
+        let empty = super::turn_composer("", 0, 60, 60, false, None, true, 0);
         assert_eq!(empty.len(), 5, "{empty:#?}");
         assert!(empty[2].contains("Message Meccha while it works") || empty[2].contains("essage Meccha"));
-        let typed = super::turn_composer("fix the test", 0, 60, 60, false, None, true);
+        let typed = super::turn_composer("fix the test", 0, 60, 60, false, None, true, 12);
         assert!(typed[2].starts_with("❯ fix the test"), "{typed:#?}");
         assert!(typed[4].contains("enter to send"));
-        let queued = super::turn_composer("", 2, 60, 60, false, None, true);
+        let queued = super::turn_composer("", 2, 60, 60, false, None, true, 0);
         assert!(queued[4].contains("↑ to edit queued"));
     }
 
     #[test]
     fn turn_composer_keeps_the_newest_rows_of_a_long_draft() {
         let long = "word ".repeat(200);
-        let rows = super::turn_composer(&long, 0, 40, 40, false, None, true);
+        let rows = super::turn_composer(&long, 0, 40, 40, false, None, true, long.len());
         // blank, rule, at most 4 draft rows, rule, footer
         assert!(rows.len() <= 8, "{rows:#?}");
         assert!(rows[2].starts_with("… "), "{rows:#?}");
+    }
+
+    #[test]
+    fn draft_wrapping_keeps_every_byte_and_finds_the_cursor() {
+        let text = "fix the typo in the parser\nand tests";
+        let (rows, (row, at)) = super::wrap_draft(text, 2, 12);
+        let joined: String = rows.iter().map(|(s, e)| &text[*s..*e]).collect::<Vec<_>>().join("|");
+        assert_eq!(joined, "fix the |typo in the |parser|and tests");
+        assert_eq!((row, at), (0, 2));
+        // End of a row that wrapped: the cursor is at the start of the next.
+        assert_eq!(super::wrap_draft(text, 8, 12).1 .0, 1);
+        // End of a logical line stays on it.
+        assert_eq!(super::wrap_draft(text, 26, 12).1 .0, 2);
+        // A full last row moves the cursor cell to a new row.
+        let (rows, (row, _)) = super::wrap_draft("abcd", 4, 4);
+        assert_eq!((rows.len(), row), (2, 1));
+        // A long word breaks mid-word.
+        let (rows, _) = super::wrap_draft("abcdefghij", 0, 4);
+        assert_eq!(rows, vec![(0, 4), (4, 8), (8, 10)]);
+    }
+
+    #[test]
+    fn mid_turn_cursor_is_drawn_where_it_is() {
+        let rows = super::turn_composer("fix teh typo", 0, 60, 60, true, None, true, 5);
+        assert!(rows[2].contains("\x1b[7me\x1b[27m"), "{rows:#?}");
     }
 
     use super::*;
