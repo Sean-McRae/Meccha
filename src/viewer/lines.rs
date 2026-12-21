@@ -203,7 +203,8 @@ pub fn followup_note(text: &str, ctx: &RenderCtx) -> Option<Vec<String>> {
     if !FOLLOWUP_TAGS.contains(&tag.as_str()) {
         return None;
     }
-    Some(meta_block(&tagged, true, ctx).0)
+    // Scrollback cannot expand in place; the transcript (ctrl+o) can.
+    Some(meta_block(&tagged, true, ctx).0.into_iter().map(|row| row.replace("(enter to expand)", "(ctrl+o to expand)")).collect())
 }
 
 impl EventBuilder {
@@ -1907,7 +1908,7 @@ mod tests {
         let tagged = "<auto_verify>\nPreamble.\n\n1. one\n2. two\n</auto_verify>";
         let note = followup_note(tagged, &ctx(60)).unwrap();
         assert_eq!(note[0], "· Auto-review findings");
-        assert!(note[1].contains("+2 lines"), "{note:?}");
+        assert!(note[1].contains("+2 lines (ctrl+o to expand)"), "{note:?}");
         assert_eq!(
             followup_note("Stop hook feedback: run the tests\nAddress this before finishing.", &ctx(60)).unwrap(),
             vec!["· Stop hook feedback: run the tests"]
