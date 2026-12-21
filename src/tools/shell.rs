@@ -6,7 +6,62 @@ use std::fs;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+/// Lines of a running command shown live (and kept when it is interrupted).
+const LIVE_TAIL_LINES: usize = 5;
+/// Bytes of recent combined output kept to compute the live tail.
+const LIVE_TAIL_BYTES: usize = 8 * 1024;
+
+/// Output of the foreground command the main agent is running, for the tool
+/// result when the user interrupts it.
+static PARTIAL_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Take what the interrupted foreground command had printed (its last lines).
+pub fn take_partial_output() -> Option<String> {
+    PARTIAL_OUTPUT.lock().unwrap().take()
+}
+
+/// The last `max` non-empty lines of raw terminal output: carriage returns
+/// keep only the text after them (progress bars), ANSI escapes are dropped.
+pub(crate) fn output_tail(bytes: &[u8], max: usize) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            let line = line.trim_end_matches('\r');
+            let line = line.rsplit('\r').next().unwrap_or("");
+            strip_escapes(line).replace('\t', "    ").trim_end().to_string()
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let skip = lines.len().saturating_sub(max);
+    lines.drain(..skip);
+    lines
+}
+
+fn strip_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 fn benign_exit_one(command: &str) -> bool {
     let cleaned = command.replace("2>/dev/null", "");
@@ -183,21 +238,94 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = match command_builder.spawn() {
+    let mut child = match command_builder.spawn() {
         Ok(c) => c,
         Err(err) => return ToolOutcome::err(format!("Failed to start bash: {err}")),
     };
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            format_process_output(ctx, command, &stdout, &stderr, output.status.code())
+    // Stream both pipes so the user sees the command's latest lines while it
+    // runs (main agent only), and so an interrupt keeps what it printed.
+    let live = ctx.event_tx.clone();
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let (mut stdout, mut stderr, mut recent) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut out_buf, mut err_buf) = ([0u8; 8192], [0u8; 8192]);
+    let mut status = None;
+    let mut exited_at: Option<tokio::time::Instant> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut shown: Vec<String> = Vec::new();
+    if live.is_some() {
+        *PARTIAL_OUTPUT.lock().unwrap() = None;
+    }
+    let record = |recent: &mut Vec<u8>, chunk: &[u8]| {
+        recent.extend_from_slice(chunk);
+        if recent.len() > LIVE_TAIL_BYTES {
+            recent.drain(..recent.len() - LIVE_TAIL_BYTES);
         }
-        Ok(Err(err)) => ToolOutcome::err(format!("Command failed to run: {err}")),
-        Err(_) => ToolOutcome::err(format!(
-            "Command timed out after {} seconds and was terminated.",
-            timeout_ms / 1000
-        )),
+    };
+    loop {
+        if out_pipe.is_none() && err_pipe.is_none() && status.is_some() {
+            break;
+        }
+        // A background grandchild can hold the pipes open after the command
+        // itself exits: stop reading shortly after the exit.
+        let grace = exited_at.map(|at| at + Duration::from_secs(2));
+        tokio::select! {
+            read = async { out_pipe.as_mut().unwrap().read(&mut out_buf).await }, if out_pipe.is_some() => match read {
+                Ok(0) | Err(_) => out_pipe = None,
+                Ok(n) => {
+                    stdout.extend_from_slice(&out_buf[..n]);
+                    record(&mut recent, &out_buf[..n]);
+                }
+            },
+            read = async { err_pipe.as_mut().unwrap().read(&mut err_buf).await }, if err_pipe.is_some() => match read {
+                Ok(0) | Err(_) => err_pipe = None,
+                Ok(n) => {
+                    stderr.extend_from_slice(&err_buf[..n]);
+                    record(&mut recent, &err_buf[..n]);
+                }
+            },
+            exit = child.wait(), if status.is_none() => {
+                status = Some(exit);
+                exited_at = Some(tokio::time::Instant::now());
+            }
+            _ = tick.tick(), if live.is_some() => {
+                let tail = output_tail(&recent, LIVE_TAIL_LINES);
+                if tail != shown {
+                    *PARTIAL_OUTPUT.lock().unwrap() = Some(tail.join("\n"));
+                    if let Some(tx) = &live {
+                        let _ = tx.send(crate::agent::AgentEvent::ToolProgress { tail: tail.clone() });
+                    }
+                    shown = tail;
+                }
+            }
+            _ = async { tokio::time::sleep_until(grace.unwrap()).await }, if grace.is_some() => {
+                out_pipe = None;
+                err_pipe = None;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.start_kill();
+                if live.is_some() {
+                    *PARTIAL_OUTPUT.lock().unwrap() = None;
+                }
+                return ToolOutcome::err(format!(
+                    "Command timed out after {} seconds and was terminated.",
+                    timeout_ms / 1000
+                ));
+            }
+        }
+    }
+    if live.is_some() {
+        *PARTIAL_OUTPUT.lock().unwrap() = None;
+    }
+    match status {
+        Some(Ok(exit)) => {
+            let stdout = String::from_utf8_lossy(&stdout);
+            let stderr = String::from_utf8_lossy(&stderr);
+            format_process_output(ctx, command, &stdout, &stderr, exit.code())
+        }
+        Some(Err(err)) => ToolOutcome::err(format!("Command failed to run: {err}")),
+        None => ToolOutcome::err("Command failed to run.".to_string()),
     }
 }
 
@@ -207,6 +335,21 @@ mod tests {
     use crate::tools::execute_tool;
     use crate::tools::tests::test_context;
     use serde_json::json;
+
+    #[test]
+    fn live_tail_keeps_last_lines_and_progress_bar_state() {
+        let raw = b"one\ntwo\n\nthree\n10%\r50%\r90%\n\x1b[32mgreen\x1b[0m\n";
+        assert_eq!(output_tail(raw, 3), vec!["three", "90%", "green"]);
+        assert!(output_tail(b"", 5).is_empty());
+    }
+
+    #[tokio::test]
+    async fn streamed_output_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let out = execute_tool(&ctx, "Bash", &json!({"command": "for i in 1 2 3; do echo line$i; echo err$i >&2; done"})).await;
+        assert!(out.output.contains("line3") && out.output.contains("err3"), "{}", out.output);
+    }
 
     #[tokio::test]
     async fn bash_runs_and_reports_exit_code() {

@@ -85,6 +85,11 @@ pub enum AgentEvent {
         id: String,
         state: SubagentState,
     },
+    /// The last lines a running foreground command printed (main agent only),
+    /// shown live under its header.
+    ToolProgress {
+        tail: Vec<String>,
+    },
     /// Tokens a subagent streamed so far (cumulative), for the agent panel.
     SubagentTokens {
         id: String,
@@ -531,7 +536,14 @@ impl Agent {
     /// any dangling tool calls so the next prompt starts from valid history.
     pub fn abort_interrupted_turn(&mut self) {
         self.event_tx = None;
-        self.repair_dangling_tool_uses("Interrupted by user before this tool finished.");
+        // A command cut short still printed something: the model sees it.
+        let reason = match crate::tools::shell::take_partial_output() {
+            Some(partial) => format!(
+                "Interrupted by user before this tool finished. Output so far (last lines):\n{partial}"
+            ),
+            None => "Interrupted by user before this tool finished.".to_string(),
+        };
+        self.repair_dangling_tool_uses(&reason);
         self.state.clear_edited_this_turn();
         if self.depth == 0 {
             let _ = self.persist_harness_state();

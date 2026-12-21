@@ -475,7 +475,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
             AgentEvent::PromptActive(_) => {}
-            AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } => {}
+            AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } => {}
             AgentEvent::Notice(message) => match opts.format {
                 OutputFormat::Text => {
                     if opts.verbose {
@@ -2435,6 +2435,8 @@ struct ToolCall {
     header_seq: u64,
     /// Visible width of the printed header.
     header_width: usize,
+    /// Latest lines a running command printed (see `AgentEvent::ToolProgress`).
+    tail: Vec<String>,
 }
 
 /// A run of adjacent Read/search results merged into one block.
@@ -2785,6 +2787,7 @@ impl InteractiveUi {
             header_printed: false,
             header_seq: 0,
             header_width: 0,
+            tail: Vec::new(),
         });
     }
 
@@ -2821,6 +2824,7 @@ impl InteractiveUi {
                 header_printed: false,
                 header_seq: 0,
                 header_width: 0,
+                tail: Vec::new(),
             },
         };
         if self.finished_agent_tools.remove(id) {
@@ -3247,11 +3251,30 @@ impl InteractiveUi {
         let tools = std::mem::take(&mut self.tools);
         let mut hangs = false;
         for tool in &tools {
+            let kept: Vec<String> = tool
+                .tail
+                .iter()
+                .map(|line| theme::paint_hex(theme::MUTED, &theme::truncate_visible(line, self.width().saturating_sub(6).max(10)), self.color))
+                .collect();
             if tool.header_printed {
-                hangs |= self.header_adjacent(tool);
+                let adjacent = self.header_adjacent(tool);
+                if adjacent && !kept.is_empty() {
+                    let rows = under(kept, self.color);
+                    self.print_rows(&rows);
+                }
+                hangs |= adjacent;
                 continue;
             }
             let header = self.header_for(tool, theme::MUTED);
+            if !kept.is_empty() && outcome.is_none() {
+                // What the command printed before it was stopped stays, with
+                // the turn's interrupt line hanging under it.
+                let mut block = vec![header];
+                block.extend(under(kept, self.color));
+                self.print_block(&block);
+                hangs = true;
+                continue;
+            }
             match outcome {
                 Some(text) => {
                     let mut block = vec![header];
@@ -3338,24 +3361,46 @@ impl InteractiveUi {
         let bullet = if blink { theme::MUTED } else { theme::SUBTLE };
         let mut rows = Vec::new();
         for tool in &self.tools {
-            if tool.header_printed {
+            if tool.name == "Agent" && self.subagents.iter().any(|s| s.tool_id.as_deref() == Some(tool.id.as_str())) {
                 continue;
             }
-            if tool.name == "Agent" && self.subagents.iter().any(|s| s.tool_id.as_deref() == Some(tool.id.as_str())) {
+            if tool.header_printed {
+                // The header sits in scrollback right above (it was shown over
+                // a dialog): only its live output continues under it.
+                if self.header_adjacent(tool) && !tool.tail.is_empty() {
+                    rows.extend(self.tail_rows(tool, width));
+                }
                 continue;
             }
             rows.push(String::new());
             rows.push(self.header_for(tool, bullet));
-            let secs = tool.started.elapsed().as_secs();
-            if secs >= 2 {
+            if !tool.tail.is_empty() {
+                rows.extend(self.tail_rows(tool, width));
+            } else if tool.started.elapsed().as_secs() >= 2 {
+                let secs = tool.started.elapsed().as_secs();
                 rows.extend(under(
                     vec![theme::paint_hex(theme::MUTED, &format!("Running… ({})", short_elapsed(secs)), color)],
                     color,
                 ));
             }
         }
-        let _ = width;
         rows
+    }
+
+    /// A running command's latest lines, dim, under its header, ending with
+    /// the elapsed time once it has run a while.
+    fn tail_rows(&self, tool: &ToolCall, width: usize) -> Vec<String> {
+        let room = width.saturating_sub(6).max(10);
+        let mut lines: Vec<String> = tool
+            .tail
+            .iter()
+            .map(|line| theme::paint_hex(theme::MUTED, &theme::truncate_visible(line, room), self.color))
+            .collect();
+        let secs = tool.started.elapsed().as_secs();
+        if secs >= 2 {
+            lines.push(theme::paint_hex(theme::SUBTLE, &format!("Running… ({})", short_elapsed(secs)), self.color));
+        }
+        under(lines, self.color)
     }
 
     /// The agent panel's view of the turn's subagents.
@@ -3537,6 +3582,13 @@ impl InteractiveUi {
                 self.subagent_activity(&id, &kind, name, &text, is_error)
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
+            AgentEvent::ToolProgress { tail } => {
+                // Foreground commands run one at a time: the newest running
+                // Bash call owns the tail.
+                if let Some(tool) = self.tools.iter_mut().rev().find(|t| t.name == "Bash") {
+                    tool.tail = tail;
+                }
+            }
             AgentEvent::SubagentTokens { id, tokens } => self.subagent_tokens(&id, tokens),
             AgentEvent::SubagentEnd { id, status, summary, duration_ms, tool_calls, .. } => {
                 self.subagent_end(&id, &status, &summary, duration_ms, tool_calls)

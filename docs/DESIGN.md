@@ -172,6 +172,11 @@ the live region, framed by the same rules as the idle composer, with a drawn
   enter to send · ctrl+c to clear      ⏵⏵ accept edits on
 ```
 
+A running Bash command streams its last five lines, dim, under its header
+(`⎿  step 4 of 20` … `Running… (3s)`); when it is interrupted those lines
+stay in scrollback above the interrupt line, and the model is told what the
+command had printed.
+
 Enter sends the draft to the running turn (it reaches the model at its next
 step and echoes as `> text`); `/commands` run after the turn. A message that
 arrives after the model's last step runs as the next turn. ↑ on an empty
