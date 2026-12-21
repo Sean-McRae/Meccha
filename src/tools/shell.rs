@@ -99,6 +99,41 @@ fn save_full_output(ctx: &ToolContext, output: &str) -> Option<std::path::PathBu
     Some(path)
 }
 
+/// Why a command ended without an exit code: the signal that killed it, in
+/// words, so the model never has to guess at a bare failure.
+fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let signal = status.signal()?;
+        let name = match signal {
+            1 => "SIGHUP",
+            2 => "SIGINT",
+            6 => "SIGABRT",
+            9 => "SIGKILL",
+            11 => "SIGSEGV (crash)",
+            13 => "SIGPIPE",
+            15 => "SIGTERM",
+            _ => "a signal",
+        };
+        let mut note = format!("The command was killed by {name} ({signal}) before it finished.");
+        let self_kill = ["pkill", "killall", "pgrep", "kill "].iter().any(|k| command.contains(k)) && command.contains("-f");
+        if self_kill || (signal == 15 || signal == 9) && command.contains("kill") {
+            note.push_str(
+                " A process-matching kill (`pkill -f PATTERN`, `kill $(pgrep -f PATTERN)`) also matches the shell running this command, because PATTERN appears in its own command line, so it can kill itself. Match by exact PID, or make the pattern not match itself (e.g. `pkill -f '[f]irefox'`).",
+            );
+        } else if signal == 9 {
+            note.push_str(" SIGKILL often means the system ran out of memory (OOM killer).");
+        }
+        Some(note)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (status, command);
+        None
+    }
+}
+
 fn format_process_output(
     ctx: &ToolContext,
     command: &str,
@@ -315,7 +350,14 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let _ = fs::remove_file(&stdout_path);
     let _ = fs::remove_file(&stderr_path);
     match waited {
-        Ok(Ok(status)) => format_process_output(ctx, command, &stdout, &stderr, status.code()),
+        Ok(Ok(status)) => {
+            let mut out = format_process_output(ctx, command, &stdout, &stderr, status.code());
+            if let Some(note) = termination_note(&status, command) {
+                out.output = format!("{}\n\n{note}", out.output);
+                out.is_error = true;
+            }
+            out
+        }
         Ok(Err(err)) => ToolOutcome::err(format!("Command failed to run: {err}")),
         Err(_) => {
             let mut out = format_process_output(ctx, command, &stdout, &stderr, None);
@@ -363,6 +405,16 @@ mod tests {
     use crate::tools::execute_tool;
     use crate::tools::tests::test_context;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_command_that_kills_itself_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let out = execute_tool(&ctx, "Bash", &json!({"command": "pkill -f 'unique-marker-xyz'; echo unique-marker-xyz"})).await;
+        assert!(out.is_error);
+        assert!(out.output.contains("killed by SIGTERM (15)"), "{}", out.output);
+        assert!(out.output.contains("matches the shell running this command"), "{}", out.output);
+    }
 
     #[test]
     fn live_tail_keeps_last_lines_and_progress_bar_state() {

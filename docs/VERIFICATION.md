@@ -23,7 +23,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
 
 - `cargo test`: 270 + 5 passed, 2 ignored; release build warning-free.
 - Live (interactive, tmux): Bash streams its last lines while running and keeps them on Esc; typing into an open approval dialog lands in the draft and never answers it; swarm with `--max-parallel-agents 2` and 5 agents queues and drains in the agent panel.
-- Mock-provider tests cover unbounded retry with backoff (dead port, 5xx, 429 retry-after, stream cut off midway), compaction over 40 steps in a small context, loop nudges, empty-reply nudges, resumable subagents, and tool calls written as text (`<tool_call>`, `<function=…>`, `[TOOL_CALLS]`) being run instead of printed.
+- Mock-provider tests cover unbounded retry with backoff (dead port, 5xx, 429 retry-after, stream cut off midway), compaction over 40 steps in a small context, empty replies resampled, resumable subagents, and tool calls written as text (`<tool_call>`, `<function=…>`, `[TOOL_CALLS]`) being run instead of printed.
 
 ## Unit and compile checks
 
@@ -456,7 +456,7 @@ Focused fixes for keyboard control and live steering in interactive mode, verifi
 - **Steer during an 8 s stream:** typing `hey` + Enter cancelled the streaming response and restarted in **0.32 s**; the second request contained `<steer>hey</steer>` and returned `STEERED_STREAM_OK`. Partial text was closed by the steering notice before the new response.
 - **Repeated tool-call guard:** a mock that always returns the same `Bash(echo hi)` call stopped after 3 consecutive identical requests with `subtype=error_repeated_tool_calls` and a clear result message instead of looping to `max-turns` (3 requests total, exit 1).
 - **Empty response guard:** a mock that always returns empty text retried once, then returned `subtype=error_empty_response` (2 requests total, exit 1).
-- **Degenerate stream guard:** a mock that streamed a repeating 6-line thinking loop was stopped on the first request with `provider output started repeating in a loop; response stopped` (1 request, exit 1). The same line-loop guard is installed in both Anthropic and OpenAI streaming paths.
+- **Looping (root causes, 2026-12-21):** the line-loop stream guard and all repeat nudges were removed in favour of fixing the causes found in a real looping session: the server decoded greedily when no sampling was sent (three identical replies to the same prompt; varied with temperature 0.7), every past thinking block was replayed to a non-Anthropic server (up to 40k characters of looping reasoning per turn in context), and commands killed by a signal (a `pkill -f` matching its own shell) returned a bare `(no output)` error. Unit tests cover the sampling rule, thinking replay scoped to the current tool loop, and the self-kill explanation.
 - **Dangling tool repair:** each new turn closes a trailing assistant tool call with synthetic error results before appending the user prompt, so a session saved by a killed process still sends a valid request.
 - **Visual composer overhaul:** the idle composer is now a bordered box with `╭─ mode · model · N% ctx` header, `│ ❯` prompt, and `╰─` footer; the bottom status line remains the live steering composer during turns.
 - **Unit tests:** `cargo test` reports **60/60 passed** after these fixes.

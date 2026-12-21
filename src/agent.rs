@@ -251,40 +251,6 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 
 /// Empty replies in a row before a turn stops (state saved).
 const MAX_EMPTY_RESPONSES: usize = 4;
-/// Identical call-and-result rounds in a row: nudges at the first two
-/// marks, a stop (state saved) at the last.
-const REPEAT_NUDGE_1: usize = 3;
-const REPEAT_NUDGE_2: usize = 5;
-const REPEAT_STOP: usize = 8;
-
-/// What makes two tool rounds "the same": every call and every result.
-fn repeat_signature(tool_uses: &[(String, String, Value)], results: &[Block]) -> String {
-    let mut out = String::new();
-    for (_, name, input) in tool_uses {
-        out.push_str(&format!("{name}:{input}\n"));
-    }
-    for block in results {
-        if let Block::ToolResult { content, is_error, .. } = block {
-            out.push_str(&format!("{is_error}:{content}\n"));
-        }
-    }
-    out
-}
-
-/// The note appended to a repeated round's results, if one is due.
-fn repeat_nudge(count: usize, names: &str) -> Option<String> {
-    let text = match count {
-        REPEAT_NUDGE_1 => format!(
-            "Repeated tool call: this exact {names} call returned the same result {count} times in a row. Repeating it will not change the outcome. Re-read the result, then try a different approach (another command, a fix, a smaller step), or wait on long work with BashOutput's wait parameter."
-        ),
-        REPEAT_NUDGE_2 => format!(
-            "Repeated tool call: {count} identical {names} calls with identical results. You appear stuck. Change approach now. If you are truly blocked, record the blocker (GoalUpdate / TodoWrite) and explain what you need instead of retrying. The turn stops at {REPEAT_STOP} repeats."
-        ),
-        _ => return None,
-    };
-    Some(format!("<repeat_warning>\n{text}\n</repeat_warning>"))
-}
-
 fn event_tx(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
     if let Some(tx) = tx {
         let _ = tx.send(event);
@@ -1698,8 +1664,6 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             .as_ref()
             .map(|mission| mission.status == "done")
             .unwrap_or(false);
-        let mut last_tool_signature: Option<String> = None;
-        let mut repeated_tool_calls = 0usize;
         let mut empty_response_retries = 0usize;
 
         loop {
@@ -1731,12 +1695,8 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             }
             if self.depth == 0 && self.inject_steered_messages(tx) {
                 // New human direction means a repeated tool call is intentional.
-                last_tool_signature = None;
-                repeated_tool_calls = 0;
             }
             if self.inject_agent_reports(tx) {
-                last_tool_signature = None;
-                repeated_tool_calls = 0;
             }
             // A steer can cut a lend short; take the slot back before the
             // next model call (a no-op while it is held).
@@ -1841,8 +1801,8 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 Block::Thinking { .. } => false,
             });
             if !has_actionable {
-                // Escalate: a fresh sample, then an explicit nudge, then stop
-                // with state saved rather than spin forever.
+                // A fresh sample (sampling is never greedy, so it differs);
+                // after several, stop with state saved.
                 empty_response_retries += 1;
                 if empty_response_retries <= MAX_EMPTY_RESPONSES {
                     self.emit_tx(
@@ -1851,13 +1811,6 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                             "The model returned an empty reply · retrying ({empty_response_retries} of {MAX_EMPTY_RESPONSES})…"
                         )),
                     );
-                    if empty_response_retries >= 2 {
-                        let nudge = Message::user_text(
-                            "<empty_reply>\nYour last reply was empty. Continue the task: call the next tool, or give your final answer if the work is done.\n</empty_reply>",
-                        );
-                        self.messages.push(nudge.clone());
-                        self.persist_message(&nudge);
-                    }
                     continue;
                 }
                 subtype = "error_empty_response".to_string();
@@ -1878,10 +1831,6 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                     _ => None,
                 })
                 .collect();
-            if tool_uses.is_empty() {
-                last_tool_signature = None;
-                repeated_tool_calls = 0;
-            }
             let assistant_message = Message::assistant_blocks(response.content.clone());
             self.messages.push(assistant_message.clone());
             self.persist_message(&assistant_message);
@@ -2022,44 +1971,10 @@ Do not retry this call or a variant of it; continue without it, and mention in y
                 subtype = "interrupted".to_string();
                 break;
             }
-            // Stall check: the same calls giving the same results again and
-            // again. Polls whose result changes (a running task's status,
-            // new output) are progress. Escalating nudges, then a stop with
-            // state saved, so a stuck run never burns tokens forever.
-            let mut result_blocks = result_blocks;
-            let signature = repeat_signature(&tool_uses, &result_blocks);
-            if last_tool_signature.as_deref() == Some(signature.as_str()) {
-                repeated_tool_calls += 1;
-            } else {
-                last_tool_signature = Some(signature);
-                repeated_tool_calls = 1;
-            }
-            let names = tool_uses
-                .iter()
-                .map(|(_, name, _)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let stuck = repeated_tool_calls >= REPEAT_STOP;
-            if let Some(nudge) = repeat_nudge(repeated_tool_calls, &names) {
-                self.emit_tx(
-                    tx,
-                    AgentEvent::Notice(format!(
-                        "Same {names} call and result {repeated_tool_calls} times in a row · nudging the model to change approach"
-                    )),
-                );
-                result_blocks.push(Block::Text { text: nudge });
-            }
             let tool_message = Message::user_blocks(result_blocks);
             self.messages.push(tool_message.clone());
             self.persist_message(&tool_message);
             self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
-            if stuck {
-                subtype = "error_repeated_tool_calls".to_string();
-                final_text = format!(
-                    "Stopped: the model made the same {names} call with the same result {repeated_tool_calls} times in a row, even after being told to change approach. Session, mission and task state are saved; send a prompt with new direction (or resume) to continue."
-                );
-                break;
-            }
         }
 
         self.state.clear_edited_this_turn();
@@ -3338,22 +3253,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stuck_call_is_nudged_then_stopped_with_state_saved() {
-        let dir = tempfile::tempdir().unwrap();
-        let stuck = Reply::Tool { name: "Bash".into(), input: json!({"command": "cat /nonexistent/file"}) };
-        let server = MockServer::start(vec![stuck]).await;
-        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
-        let result = agent.run_turn("read it", &None).await;
-        assert_eq!(result.subtype, "error_repeated_tool_calls");
-        assert!(result.result.contains("state are saved"), "{}", result.result);
-        assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), REPEAT_STOP);
-        let texts = tool_texts(&agent);
-        assert_eq!(texts.matches("<repeat_warning>").count(), 2, "{texts}");
-        // The history is valid for the next prompt: every call has a result.
-        assert_eq!(agent.messages.last().unwrap().role, "user");
-    }
-
-    #[tokio::test]
     async fn tool_calls_written_as_text_are_run_not_printed() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.py");
@@ -3398,13 +3297,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_replies_are_retried_with_a_nudge_then_stop() {
+    async fn empty_replies_are_resampled_without_nudges_then_stop() {
         let dir = tempfile::tempdir().unwrap();
         let server = MockServer::start(vec![Reply::Text(String::new()), Reply::Text(String::new()), Reply::Text("done".into())]).await;
         let mut agent = mock_agent(dir.path(), &server.url, 100_000);
         let result = agent.run_turn("go", &None).await;
         assert_eq!(result.subtype, "success", "{}", result.result);
-        assert!(tool_texts(&agent).contains("<empty_reply>"));
+        // Nothing is injected into the conversation: only fresh samples.
+        assert!(agent.messages.iter().all(|m| m.role != "user" || !m.text().contains("empty")));
 
         let server = MockServer::start(vec![Reply::Text(String::new())]).await;
         let mut agent = mock_agent(dir.path(), &server.url, 100_000);
