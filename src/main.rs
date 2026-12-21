@@ -504,7 +504,7 @@ fn provider_rows(summary: &Value) -> Vec<(&'static str, String)> {
     vec![
         ("protocol", s("protocol")),
         ("base url", s("base_url")),
-        ("model", s("model")),
+        ("model", meccha::setup::shown_model(&s("model")).unwrap_or("not set").to_string()),
         ("small model", summary.get("small_model").and_then(|v| v.as_str()).unwrap_or("same as model").to_string()),
         ("auth", auth),
         ("max tokens", n("max_tokens")),
@@ -553,6 +553,9 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                 cli_out::muted(source_label(&resolved.source), color)
             );
             print!("{}", theme::kv_rows(&provider_rows(&provider), color));
+            if let Some(problem) = meccha::setup::provider_problem(&resolved.config, &resolved.source) {
+                print!("{}", theme::status_warn(&format!("{} · {}", problem.summary(), problem.next_step()), color));
+            }
             println!();
             print!("{}", cli_out::title("Defaults", color));
             let default = |v: Option<String>, d: &str| {
@@ -572,7 +575,7 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                         ("auto-review", default(app.auto_verify.map(|v| if v { "on".into() } else { "off".into() }), "on")),
                         ("max turns", default(app.max_turns.map(|v| v.to_string()), "120")),
                         ("fallback", default(app.fallback_model.clone(), "none")),
-                        ("theme", default(app.theme.clone(), "auto")),
+                        ("theme", default(app.theme.clone(), "default")),
                     ],
                     color
                 )

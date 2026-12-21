@@ -119,6 +119,7 @@ pub(crate) fn banner_lines(
     host: &str,
     cwd: &str,
     problem: Option<(&str, &str)>,
+    inner: usize,
     color: bool,
 ) -> Vec<(String, String)> {
     let title_plain = format!("✻ Welcome to Meccha  v{VERSION}");
@@ -143,7 +144,9 @@ pub(crate) fn banner_lines(
         let warn = format!("{} {summary}", theme::glyph::WARN);
         lines.push((String::new(), String::new()));
         lines.push((format!("  {warn}"), format!("  {}", theme::paint_hex(theme::WARNING, &warn, color))));
-        lines.push((format!("    {next}"), format!("    {}", theme::paint_hex(theme::MUTED, next, color))));
+        for part in theme::wrap_plain(next, inner.saturating_sub(4).max(16)) {
+            lines.push((format!("    {part}"), format!("    {}", theme::paint_hex(theme::MUTED, &part, color))));
+        }
     }
     lines
 }
@@ -183,6 +186,7 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) {
         &provider_host(agent),
         &cwd,
         problem_text.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+        max_width.saturating_sub(4),
         color,
     );
     write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
