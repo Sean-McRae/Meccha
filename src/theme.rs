@@ -837,3 +837,12 @@ mod design_tests {
         assert_eq!(format_tokens(42_100), "42k");
     }
 }
+
+// ── transcript additions ──
+
+/// Inline `code` in assistant prose.
+pub const CODE_INLINE: &str = "b1b9f9";
+/// Light syntax tint for fenced code blocks.
+pub const CODE_KEYWORD: &str = "c792ea";
+pub const CODE_STRING: &str = "c3e88d";
+pub const CODE_NUMBER: &str = "f78c6c";

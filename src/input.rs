@@ -351,15 +351,9 @@ impl InputSession {
 }
 
 static ACTIVE: OnceLock<Mutex<Option<Arc<InputSession>>>> = OnceLock::new();
-static BOTTOM_LINE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static BOTTOM_DRAWN: AtomicBool = AtomicBool::new(false);
 
 fn active_slot() -> &'static Mutex<Option<Arc<InputSession>>> {
     ACTIVE.get_or_init(|| Mutex::new(None))
-}
-
-fn bottom_slot() -> &'static Mutex<Option<String>> {
-    BOTTOM_LINE.get_or_init(|| Mutex::new(None))
 }
 
 pub fn active_session() -> Option<Arc<InputSession>> {
@@ -458,60 +452,252 @@ fn write_prompt_echo(text: &str) {
     write_stdout(text);
 }
 
-/// Write text to stdout, keeping the live steer composer line intact.
+// ---------------------------------------------------------------------------
+// Live region
+//
+// While a turn runs, the bottom of the screen holds a small "live region":
+// the spinner, a rolling thinking preview, running tools and subagents, and
+// the steering composer. It is redrawn in place: the cursor always rests at
+// the end of the region's last row, so redrawing means moving up to its first
+// row and overwriting. Text written to scrollback through `write_stdout`
+// erases the region first and redraws it below the new text, all in a single
+// write, so the screen never flickers or keeps stale rows.
+// ---------------------------------------------------------------------------
+
+struct LiveRegion {
+    /// Rows to show, already styled. Each is clipped to the terminal width.
+    lines: Vec<String>,
+    /// Show the terminal cursor at the end of the last row (steering composer).
+    show_cursor: bool,
+    /// Visible widths of the rows currently on screen; empty when not drawn.
+    drawn: Vec<usize>,
+}
+
+static LIVE: Mutex<LiveRegion> = Mutex::new(LiveRegion {
+    lines: Vec::new(),
+    show_cursor: false,
+    drawn: Vec::new(),
+});
+/// True when the last scrollback write ended with a newline, so the region can
+/// be drawn on a fresh row without clobbering a half-written line.
+static AT_LINE_START: AtomicBool = AtomicBool::new(true);
+static DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEFERRED: Mutex<String> = Mutex::new(String::new());
+/// Set while the cursor is hidden by the live region, so it is always restored.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+const SYNC_BEGIN: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
+
+/// True while a permission or question dialog owns the screen.
+pub fn dialog_active() -> bool {
+    DIALOG_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Mark a dialog as on screen. While set, `write_stdout` queues its text and
+/// the live region is not drawn; call `flush_deferred_output` after clearing.
+pub fn set_dialog_active(active: bool) {
+    DIALOG_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+/// The renderer has printed the pending tool header and cleared the live
+/// region, so a dialog may draw now.
+pub fn prompt_ready() {}
+
+/// Write output that was queued while a dialog was open, then redraw the live
+/// region below it.
+pub fn flush_deferred_output() {
+    let pending = std::mem::take(&mut *DEFERRED.lock().unwrap());
+    if pending.is_empty() {
+        draw_bottom_line();
+    } else {
+        write_stdout(&pending);
+    }
+}
+
+/// Terminal height in rows (24 when unknown).
+pub fn terminal_height() -> usize {
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_row > 0 {
+            return ws.ws_row as usize;
+        }
+    }
+    24
+}
+
+/// Rows the region currently occupies at terminal width `width`, accounting
+/// for rows that re-wrapped after the terminal narrowed.
+fn drawn_rows(drawn: &[usize], width: usize) -> usize {
+    let width = width.max(1);
+    drawn.iter().map(|w| (*w).div_ceil(width).max(1)).sum()
+}
+
+/// Escape sequence that moves from the end of the drawn region to the start of
+/// its first row.
+fn to_region_top(live: &LiveRegion, width: usize) -> String {
+    let rows = drawn_rows(&live.drawn, width);
+    if rows > 1 {
+        format!("\r\x1b[{}A", rows - 1)
+    } else {
+        "\r".to_string()
+    }
+}
+
+/// Clip and lay out the region's rows for the current terminal size.
+fn region_rows(live: &LiveRegion, width: usize) -> Vec<String> {
+    let max_rows = terminal_height().saturating_sub(2).max(1);
+    let skip = live.lines.len().saturating_sub(max_rows);
+    live.lines
+        .iter()
+        .skip(skip)
+        .map(|line| crate::theme::truncate_visible(line, width.saturating_sub(1).max(1)))
+        .collect()
+}
+
+/// Append the drawing of the region (starting at the cursor's row) to `buf`.
+fn paint_region(live: &mut LiveRegion, width: usize, buf: &mut String) {
+    let rows = region_rows(live, width);
+    live.drawn.clear();
+    if rows.is_empty() {
+        buf.push_str("\x1b[J");
+        if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+            buf.push_str("\x1b[?25h");
+        }
+        return;
+    }
+    if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25l");
+    }
+    for (index, row) in rows.iter().enumerate() {
+        buf.push_str(&crate::theme::paint_canvas(row, true));
+        buf.push_str("\x1b[K");
+        if index + 1 < rows.len() {
+            buf.push_str("\r\n");
+        }
+        live.drawn.push(crate::theme::visible_width(row));
+    }
+    buf.push_str("\x1b[J");
+    if live.show_cursor && CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25h");
+    }
+}
+
+fn can_draw() -> bool {
+    !dialog_active() && AT_LINE_START.load(Ordering::SeqCst)
+}
+
+/// Write text to stdout above the live region, keeping the region intact.
+/// While a dialog is open the text is queued instead.
 pub fn write_stdout(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if dialog_active() {
+        DEFERRED.lock().unwrap().push_str(text);
+        return;
+    }
     let rendered = crate::theme::paint_canvas(text, true);
     let mut out = std::io::stdout().lock();
-    erase_bottom(&mut out);
-    let _ = out.write_all(rendered.as_bytes());
-    if text.ends_with('\n') {
-        restore_bottom(&mut out);
+    let mut live = LIVE.lock().unwrap();
+    let width = crate::theme::terminal_width();
+    let mut buf = String::with_capacity(rendered.len() + 256);
+    let redraw = !live.drawn.is_empty() || !live.lines.is_empty();
+    if redraw {
+        buf.push_str(SYNC_BEGIN);
     }
+    if !live.drawn.is_empty() {
+        buf.push_str(&to_region_top(&live, width));
+        buf.push_str("\x1b[J");
+        live.drawn.clear();
+    }
+    buf.push_str(&rendered);
+    let at_start = text.ends_with('\n');
+    AT_LINE_START.store(at_start, Ordering::SeqCst);
+    if at_start && !live.lines.is_empty() {
+        paint_region(&mut live, width, &mut buf);
+    } else if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25h");
+    }
+    if redraw {
+        buf.push_str(SYNC_END);
+    }
+    let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
 }
 
-fn erase_bottom(out: &mut impl Write) {
-    if BOTTOM_DRAWN.swap(false, Ordering::SeqCst) {
-        let _ = out.write_all(b"\r\x1b[K");
-    }
-}
-
-fn restore_bottom(out: &mut impl Write) {
-    let Some(line) = bottom_slot().lock().unwrap().clone() else {
-        return;
-    };
-    if line.is_empty() {
-        return;
-    }
-    let rendered = crate::theme::paint_canvas(&line, true);
-    let _ = out.write_all(b"\r\x1b[K");
-    let _ = out.write_all(rendered.as_bytes());
-    BOTTOM_DRAWN.store(true, Ordering::SeqCst);
-}
-
-/// Store the current bottom composer line. Returns true when its content changed.
-pub fn set_bottom_line(line: Option<String>) -> bool {
-    let mut slot = bottom_slot().lock().unwrap();
-    if *slot == line {
+/// Replace the live region's rows. Returns true when they changed. Call
+/// `draw_bottom_line` to put the change on screen.
+pub fn set_live_region(lines: Vec<String>, show_cursor: bool) -> bool {
+    let mut live = LIVE.lock().unwrap();
+    if live.lines == lines && live.show_cursor == show_cursor {
         return false;
     }
-    *slot = line;
+    live.lines = lines;
+    live.show_cursor = show_cursor;
     true
 }
 
+/// Store a single-row live region (or none). Returns true when it changed.
+pub fn set_bottom_line(line: Option<String>) -> bool {
+    set_live_region(line.into_iter().collect(), false)
+}
+
+/// Redraw the live region in place.
 pub fn draw_bottom_line() {
+    if !can_draw() {
+        return;
+    }
     let mut out = std::io::stdout().lock();
-    erase_bottom(&mut out);
-    restore_bottom(&mut out);
+    let mut live = LIVE.lock().unwrap();
+    if live.lines.is_empty() && live.drawn.is_empty() {
+        return;
+    }
+    let width = crate::theme::terminal_width();
+    let mut buf = String::from(SYNC_BEGIN);
+    if !live.drawn.is_empty() {
+        buf.push_str(&to_region_top(&live, width));
+    } else {
+        buf.push('\r');
+    }
+    paint_region(&mut live, width, &mut buf);
+    buf.push_str(SYNC_END);
+    let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
 }
 
+/// Erase the live region and forget its rows. Dialogs call this before they
+/// draw; the renderer refills the region when the turn continues.
 pub fn clear_bottom_line() {
-    let changed = set_bottom_line(None);
-    if changed || BOTTOM_DRAWN.load(Ordering::SeqCst) {
-        let mut out = std::io::stdout().lock();
-        erase_bottom(&mut out);
+    let mut out = std::io::stdout().lock();
+    let mut live = LIVE.lock().unwrap();
+    live.lines.clear();
+    live.show_cursor = false;
+    let mut buf = String::new();
+    if !live.drawn.is_empty() {
+        let width = crate::theme::terminal_width();
+        buf.push_str(&to_region_top(&live, width));
+        buf.push_str("\x1b[J");
+        live.drawn.clear();
+    }
+    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25h");
+    }
+    if !buf.is_empty() {
+        let _ = out.write_all(buf.as_bytes());
         let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn drawn_rows_account_for_rewrap() {
+        assert_eq!(drawn_rows(&[10, 0, 5], 80), 3);
+        assert_eq!(drawn_rows(&[100], 40), 3);
+        assert_eq!(drawn_rows(&[], 40), 0);
     }
 }
 

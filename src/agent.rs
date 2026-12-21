@@ -2128,7 +2128,7 @@ async fn run_subagent_inner(ctx: &ToolContext, input: &Value) -> Result<String> 
                 AgentEvent::ToolStart { name, input, .. } => {
                     last_was_text = false;
                     last_was_thinking = false;
-                    let target = permission_target(&name, &input);
+                    let target = crate::render::activity_target(&name, &input);
                     state_forward.record_subagent_entry(
                         &child_id_forward,
                         SubagentEntry {

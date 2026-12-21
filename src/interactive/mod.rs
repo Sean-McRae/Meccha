@@ -67,6 +67,7 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         verbose,
         interactive: true,
         color,
+        cwd: agent.runtime.cwd.clone(),
     };
     let mut renderer = tokio::spawn(render_events(rx, opts));
     let interrupted = {

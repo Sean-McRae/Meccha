@@ -28,3 +28,6 @@ impl Prompter for DenyPrompter {
         Err("interactive questions are unavailable in this mode; make a reasonable assumption or ask in the final response".to_string())
     }
 }
+
+/// Prefix of a tool result for a call the user denied in a dialog.
+pub const USER_DENIED_PREFIX: &str = "User denied";
