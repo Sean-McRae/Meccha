@@ -674,6 +674,11 @@ fn input_detail(call: &ToolCall, shown: &[&str], ctx: &RenderCtx) -> Vec<String>
     let width = ctx.width;
     let mut out = Vec::new();
     let detail_pad = "    ";
+    // Edit results already carry a unified diff; show it once, there.
+    let result_has_diff = call.result.as_deref().map(|r| r.contains("\n@@")).unwrap_or(false);
+    if result_has_diff && matches!(call.name.as_str(), "Edit" | "MultiEdit") {
+        return out;
+    }
     match call.name.as_str() {
         "Edit" => {
             let old = str_field(&call.input, &["old_string"]).unwrap_or("");
@@ -813,10 +818,23 @@ fn result_lines(call: &ToolCall, collapsed: bool, ctx: &RenderCtx) -> (Vec<Strin
     let body: Vec<String> = if call.name == "Agent" && !call.is_error {
         markdown(shown, width.saturating_sub(5), color)
     } else {
-        let hex = if call.is_error { theme::ERROR } else { theme::TEXT };
+        let is_edit = matches!(call.name.as_str(), "Edit" | "MultiEdit" | "Write" | "NotebookEdit");
         let clean = sanitize(shown);
         let mut lines = Vec::new();
         for line in clean.lines() {
+            let hex = if call.is_error {
+                theme::ERROR
+            } else if !is_edit {
+                theme::TEXT
+            } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+                theme::MUTED
+            } else if line.starts_with('+') {
+                theme::SUCCESS
+            } else if line.starts_with('-') {
+                theme::ERROR
+            } else {
+                theme::TEXT
+            };
             for part in wrap_styled(line, width.saturating_sub(5).max(8)) {
                 lines.push(theme::paint_hex(hex, &part, color));
             }

@@ -663,25 +663,40 @@ fn bar(left: &str, right: &str, cols: usize) -> String {
 
 /// Footer: as many key hints as fit on the left, the position on the right.
 fn footer_bar(hints: &[(&str, &str)], position: &str, cols: usize, color: bool) -> String {
-    let right = theme::paint_hex(theme::MUTED, position, color);
-    let right_w = theme::visible_width(&right);
-    let mut take = hints.len();
-    loop {
-        let left = theme::key_hints(&hints[..take], color);
-        if take == 0 || theme::visible_width(&left) + right_w + 4 <= cols {
-            return bar(&left, &right, cols);
-        }
-        // Drop hints from the middle-out, keeping the last (how to leave).
-        take -= 1;
-        if take > 0 && take < hints.len() {
-            let mut kept: Vec<(&str, &str)> = hints[..take.saturating_sub(1)].to_vec();
-            kept.push(*hints.last().unwrap());
+    // Least important first: search, then movement keys, then enter; how to
+    // leave is never dropped.
+    let rank = |key: &str| match key {
+        "/" => 0,
+        "↑↓" | "←→" => 1,
+        "enter" => 2,
+        _ => 3,
+    };
+    let short_position = position.rsplit(" · ").next().unwrap_or(position).to_string();
+    for pos in [position.to_string(), short_position] {
+        let right = theme::paint_hex(theme::MUTED, &pos, color);
+        let right_w = theme::visible_width(&right);
+        let mut kept: Vec<(&str, &str)> = hints.to_vec();
+        loop {
             let left = theme::key_hints(&kept, color);
-            if theme::visible_width(&left) + right_w + 4 <= cols {
+            if theme::visible_width(&left) + right_w + 6 <= cols {
                 return bar(&left, &right, cols);
+            }
+            let drop = kept
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| rank(k) < 3)
+                .min_by_key(|(i, (k, _))| (rank(k), usize::MAX - i))
+                .map(|(i, _)| i);
+            match drop {
+                Some(i) => {
+                    kept.remove(i);
+                }
+                None => break,
             }
         }
     }
+    let left = theme::key_hints(&hints[hints.len().saturating_sub(1)..], color);
+    bar(&left, "", cols)
 }
 
 // ── Entry points ────────────────────────────────────────────────────────────
@@ -856,8 +871,13 @@ mod tests {
     #[test]
     fn footer_drops_hints_to_fit() {
         let hints = [("↑↓", "select"), ("enter", "expand"), ("/", "search"), ("esc", "close")];
-        let row = footer_bar(&hints, "1–20 of 300 · 5%", 44, false);
-        assert!(theme::visible_width(&row) <= 44);
+        let row = footer_bar(&hints, "1–20 of 300 · 5%", 60, false);
+        assert!(theme::visible_width(&row) <= 60);
         assert!(row.contains("esc close"));
+        assert!(row.contains("enter expand"), "enter outranks search: {row}");
+        assert!(!row.contains("search"));
+        let tiny = footer_bar(&hints, "1–20 of 300 · 5%", 30, false);
+        assert!(theme::visible_width(&tiny) <= 30);
+        assert!(tiny.contains("esc close"));
     }
 }
