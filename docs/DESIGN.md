@@ -80,7 +80,9 @@ transcript viewer (and printed inline with `--verbose`).
 
 Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
 (under an interrupted subagent block it joins that block's own row:
-`⎿  Interrupted (2 tool uses · 26s) · What should Meccha do instead?`)
+`⎿  Interrupted (2 tool uses · 26s) · What should Meccha do instead?`;
+a subagent's `● Task(…)` row that went to scrollback above its dialog is
+replaced by that block, never printed twice)
 ("Interrupted" in `ERROR`, the rest muted), hanging under an unfinished tool
 call, or as its own block (after a blank line) after anything else. Edit and
 Write headers say `Update(path)`, or `Create(path)` when the file did not
@@ -404,8 +406,15 @@ alternate screen:
   PgUp/PgDn page (a muted `↓ N more rows below · pgdn to scroll` row marks a
   scrolled view), Home/End jump, ←/→ (Tab/Shift+Tab) on an empty draft move
   to the previous/next agent, Ctrl+O opens the full session document (every
-  call untruncated), Esc goes back. The mouse wheel scrolls; a click on a
-  panel row opens it.
+  call untruncated), Esc goes back. The mouse is the terminal's (drag
+  selects text): its wheel arrives as ↑/↓ and scrolls, and a wheel turn or
+  held ↓ that reaches the bottom stops there instead of entering the panel.
+  As in the main view, mouse reporting is on only while the panel has focus
+  (a click opens a row, the wheel moves the selection).
+- The composer is the main one: a large paste becomes a `[Pasted text #N +M
+  lines]` chip (one Backspace removes it; it expands when delivered), a
+  dragged-in file becomes an @-mention, Ctrl+Z suspends from any viewer
+  screen (the shell gets the main screen back; `fg` returns to the view).
 
 ## Welcome
 
@@ -459,9 +468,21 @@ While work is open, one muted line above the composer says how far along it
 is and what is next, so it reads on its own: `goal 1 of 3 met · 2 of 4
 todos done · next: <todo> · /todos · 1 background task · /tasks`. Parts
 appear only when they apply (an active `/goal`, open todos, background
-commands still running). The todo takes the room that is left; on a narrow
-terminal `/todos` goes first, then the todo. The line prints after every
+commands still running). The todo is what the line is for and takes the
+room that is left: when it would get under 16 columns, `/todos` goes first,
+then the counts take their short forms (`goal 1/3 · todos 2/4 · next: … ·
+1 in background · /tasks`, which keeps the todo readable at 80 columns);
+only if even that is too wide does the todo go. The line prints after every
 model turn, but after a command (`/cost`, `!ls`) only when it changed.
+
+A background command that ends while the composer waits (after the turn
+that started it) is announced once, in one muted line written into the
+blank row above the composer, so the draft and cursor stay put:
+`✓ bg_2 finished · exit 0 · /tasks` (`✗ bg_3 failed · exit 1`, `✗ bg_4
+killed by SIGTERM`; several join on one line; a command the user stopped is
+not announced). One that ends while a command (`/cost`, `!ls`) runs is
+announced when the composer opens again; the turn reports on its own
+commands.
 
 Long-running work in the transcript:
 
@@ -560,6 +581,10 @@ Long-running work in the transcript:
   faint full-width band. Slash-command output follows after one blank line.
 
 ## Command output
+
+Keys typed while a slash command runs are not echoed into the transcript;
+they wait and land in the composer when it opens (an editor a command
+opens gets the terminal as the user had it).
 
 Every slash command uses the same grammar (`views.rs`): a bold heading,
 key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
@@ -664,6 +689,9 @@ Permission and question dialogs are arrow-key menus:
 ╰──────────────────────────────────────────────────────────────────────╯
 ```
 
+- Every dialog frame is exactly as wide as the composer rules (one column
+  short of the edge, at most 120), so it lines up with the welcome box and
+  the rules it replaces.
 - One layout for every dialog: `LAVENDER` frame titled by kind (`Bash
   command`, `Edit file`, `Create file`, `Overwrite file`, `Fetch`, `Web
   search`, `Subagent`, `MCP tool`, `Ready to code?`), the minimum content to
@@ -754,8 +782,8 @@ Permission and question dialogs are arrow-key menus:
 | ←/→, Home/End, Alt+←/→ (Alt+B/F), Ctrl+A/E/B/F, Delete, Ctrl+D | every text field | move and delete at the cursor |
 | Ctrl+W/U/K, Ctrl+Y | every text field | cut word / to line start / to line end; put the cut back |
 | ↑ / ↓ | multi-line draft | move between lines (idle: then history) |
-| Shift+Enter | terminals that report it (kitty protocol, modifyOtherKeys) | newline |
-| Ctrl+Z | composer, running turn, dialogs | suspend; `fg` brings Meccha back with the draft |
+| Shift+Enter | terminals that report it (kitty protocol, modifyOtherKeys) | newline (idle and mid-turn) |
+| Ctrl+Z | composer, running turn, dialogs, viewer and subagent view | suspend; `fg` brings Meccha back with the draft |
 | ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
 | Enter | subagent view | steer the agent (queued until its next model call) |
@@ -836,6 +864,9 @@ REPL:
     See saved sessions with `meccha sessions list`  hint when one is known
 ```
 
+- Key hints name the variable the configured provider reads its key from
+  (`OPENAI_API_KEY` for an OpenAI provider, a configured `api_key_env`, or
+  the config file when the key is written there), never another protocol's.
 - Quiet success: one `✓` line, optionally one muted follow-up line.
 - Lists are aligned tables with a muted header row; ids are shortened,
   times are relative (`2h ago`), long text is cut to the content width on

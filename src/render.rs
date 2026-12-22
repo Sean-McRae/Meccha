@@ -260,8 +260,26 @@ fn lower_first(text: &str) -> String {
     }
 }
 
+/// The variable holding the configured provider's key (see
+/// `ProviderConfig::key_env_name`), for hints about a missing or rejected
+/// key. Set once the provider is resolved.
+static KEY_ENV: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_key_env(name: Option<String>) {
+    *KEY_ENV.lock().unwrap_or_else(|p| p.into_inner()) = name;
+}
+
 /// A next step for a known class of failure, or `None`.
-pub fn error_hint(message: &str) -> Option<&'static str> {
+pub fn error_hint(message: &str) -> Option<String> {
+    static_error_hint(message).map(|hint| match KEY_ENV.lock().unwrap_or_else(|p| p.into_inner()).as_deref() {
+        Some(env) if hint == KEY_HINT => hint.replace("the API key", env),
+        _ => hint.to_string(),
+    })
+}
+
+const KEY_HINT: &str = "Check the API key or run `meccha config set-provider`";
+
+fn static_error_hint(message: &str) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
     if m.contains("error sending request")
         || m.contains("could not reach")
@@ -279,7 +297,7 @@ pub fn error_hint(message: &str) -> Option<&'static str> {
         || m.contains("api key")
         || m.contains("api-key")
     {
-        return Some("Set ANTHROPIC_API_KEY or run `meccha config set-provider`");
+        return Some(KEY_HINT);
     }
     if m.contains("http 404") && m.contains("model") {
         return Some("Check the model id with `meccha doctor`");
@@ -328,7 +346,7 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     if let Some(hint) = error_hint(&all).or_else(|| error_hint(&shown)) {
-        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, hint, color)));
+        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, &hint, color)));
     }
     out
 }
@@ -730,7 +748,9 @@ mod headless_tests {
         assert_eq!(friendly_error(raw), "No API key configured");
         let wrong = r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
         assert_eq!(friendly_error(wrong), "Authentication failed: invalid x-api-key");
-        assert!(error_hint(raw).unwrap().contains("ANTHROPIC_API_KEY"));
+        set_key_env(Some("OPENAI_API_KEY".into()));
+        assert_eq!(error_hint(raw).unwrap(), "Check OPENAI_API_KEY or run `meccha config set-provider`");
+        assert_eq!(repl_error_hint(raw).unwrap(), "Check the API key · /provider to change it");
         assert_eq!(friendly_error("HTTP 500: oops"), "Provider error (HTTP 500): oops");
     }
 
@@ -4033,14 +4053,9 @@ impl InteractiveUi {
         }
         self.end_thinking();
         self.end_text();
-        // Its Task row is still the last thing above its dialogs: replace it
-        // with the finished block instead of printing the header twice.
         let view = &self.subagents[index];
-        if view.header_printed && !self.prompt_active && view.header_seq == self.seq() {
-            let rows = 1 + self.rows_for(view.header_width);
-            if self.retract(rows) {
-                self.subagents[index].header_printed = false;
-            }
+        if self.retract_subagent_header(view.header_printed, view.header_seq, view.header_width) {
+            self.subagents[index].header_printed = false;
         }
         let block = self.subagent_block(&self.subagents[index], status, summary, duration_ms, tool_calls);
         let now = self.now();
@@ -4066,6 +4081,17 @@ impl InteractiveUi {
         if status == "interrupted" && block.len() == 2 {
             self.note_interrupted_block(duration_ms, uses);
         }
+    }
+
+    /// A subagent's Task row printed above its dialogs is still the last
+    /// thing in scrollback: take it back so the finished (or interrupted)
+    /// block replaces it instead of repeating the header.
+    fn retract_subagent_header(&mut self, printed: bool, seq: u64, width: usize) -> bool {
+        if !printed || self.prompt_active || seq != self.seq() {
+            return false;
+        }
+        let rows = 1 + self.rows_for(width);
+        self.retract(rows)
     }
 
     /// Remember an interrupted subagent block's counts, so the turn's
@@ -4242,6 +4268,7 @@ impl InteractiveUi {
             // Each running agent becomes a finished block, like one that ended.
             let elapsed = self.since(view.started).as_millis() as u64;
             let block = self.subagent_block(view, "interrupted", "", elapsed, view.tool_uses);
+            self.retract_subagent_header(view.header_printed, view.header_seq, view.header_width);
             if let Some(tool_id) = &view.tool_id {
                 self.tools.retain(|t| &t.id != tool_id);
             }
@@ -5334,6 +5361,48 @@ mod tests {
             color: false,
             cwd: PathBuf::from("/w"),
         })
+    }
+
+    /// An interrupted subagent whose Task row went to scrollback above its
+    /// dialog ends as one block: the row is replaced, not repeated.
+    #[test]
+    fn interrupted_subagent_replaces_its_dialog_header() {
+        let opts = RenderOptions {
+            format: OutputFormat::Text,
+            include_partial: false,
+            verbose: false,
+            interactive: true,
+            color: false,
+            cwd: PathBuf::from("/w"),
+        };
+        for interrupt_on_dialog in [false, true] {
+            let mut ui = InteractiveUi::with_sink(opts.clone(), Sink::Buffer { rows: Vec::new(), seq: 0, width: 80 });
+            ui.handle_event(AgentEvent::SubagentStart {
+                id: "a1".into(),
+                agent_type: "code-reviewer".into(),
+                description: "Review changes".into(),
+                model: "m".into(),
+                parent_id: String::new(),
+            });
+            let prompt = |text: &str| AgentEvent::SubagentActivity {
+                id: "a1".into(),
+                agent_type: "code-reviewer".into(),
+                kind: "prompt".into(),
+                name: None,
+                text: text.into(),
+                is_error: false,
+            };
+            ui.handle_event(prompt("open"));
+            if !interrupt_on_dialog {
+                ui.handle_event(prompt("close"));
+            }
+            ui.subagent_prompt("a1", false);
+            ui.finish();
+            let Sink::Buffer { rows, .. } = &ui.sink else { unreachable!() };
+            let headers = rows.iter().filter(|r| r.contains("Task(Review changes)")).count();
+            assert_eq!(headers, 1, "{rows:#?}");
+            assert!(rows.iter().any(|r| r.contains("Interrupted")), "{rows:#?}");
+        }
     }
 
     #[test]

@@ -833,6 +833,7 @@ dependencies = [
  "globset",
  "ignore",
  "libc",
+ "log",
  "regex",
  "reqwest",
  "rustyline",

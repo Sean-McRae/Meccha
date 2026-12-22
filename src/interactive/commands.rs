@@ -191,12 +191,9 @@ fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
         out_note(&format!("{shown} · set $EDITOR to open it from here"), color);
         return;
     };
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("sh")
-        .arg(path)
-        .status();
+    let status = crate::input::QuietTypeahead::echoing(|| {
+        std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(path).status()
+    });
     match status {
         Ok(status) if status.success() => out_ok(&format!("Edited {shown} · changes load in the next session"), color),
         Ok(_) => out_err(&format!("The editor exited with an error · {shown} is unchanged unless you saved it"), color),

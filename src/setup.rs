@@ -128,14 +128,22 @@ pub fn repl_provider_hint(message: &str) -> String {
     "Start the server, or /provider to use another".to_string()
 }
 
-/// Hint under a failed provider check.
-pub fn provider_hint(message: &str, source: &str) -> String {
+/// Hint under a failed provider check, naming the variable the configured
+/// provider reads its key from.
+pub fn provider_hint(message: &str, source: &str, cfg: &ProviderConfig) -> String {
+    let env = cfg.key_env_name();
     if source == "built-in" {
-        return "No provider is configured. Export ANTHROPIC_API_KEY, or set one with:\nmeccha config set-provider --base-url <URL> --model <MODEL>".to_string();
+        let env = env.unwrap_or_else(|| "ANTHROPIC_API_KEY".to_string());
+        return format!("No provider is configured. Export {env}, or set one with:\nmeccha config set-provider --base-url <URL> --model <MODEL>");
     }
     let m = message.to_ascii_lowercase();
     if m.contains("401") || m.contains("403") || m.contains("auth") || m.contains("api key") || m.contains("api-key") {
-        return "Set an API key with:\nmeccha config set-provider --api-key-env <VAR>".to_string();
+        let have_key = cfg.resolved_api_key().is_some();
+        return match (env, have_key) {
+            (Some(env), true) => format!("The provider rejected the key in {env}. Check it, or use another with:\nmeccha config set-provider --api-key-env <VAR>"),
+            (Some(env), false) => format!("Export {env}=…, or set the key's variable with:\nmeccha config set-provider --api-key-env <VAR>"),
+            (None, _) => "The provider rejected the key in the config file. Check it, or change it with:\nmeccha config set-provider --api-key-env <VAR>".to_string(),
+        };
     }
     if m.contains("http 404") {
         return "Check the base URL; OpenAI-compatible servers usually end in /v1".to_string();
@@ -153,6 +161,23 @@ mod tests {
             api_key_env: Some("MECCHA_TEST_UNSET_KEY_VAR".into()),
             ..ProviderConfig::default()
         }
+    }
+
+    #[test]
+    fn key_hints_name_the_providers_variable() {
+        let openai = ProviderConfig {
+            protocol: Protocol::Openai,
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_env: None,
+            ..ProviderConfig::default()
+        };
+        let hint = provider_hint("HTTP 401: Incorrect API key", "config", &openai);
+        assert!(hint.starts_with("Export OPENAI_API_KEY=…"), "{hint}");
+        assert!(!hint.contains("ANTHROPIC"), "{hint}");
+        let custom = ProviderConfig { api_key_env: Some("MY_GATEWAY_KEY".into()), ..openai.clone() };
+        assert!(provider_hint("HTTP 401", "config", &custom).contains("MY_GATEWAY_KEY"));
+        let inline = ProviderConfig { api_key: Some("sk-x".into()), ..openai };
+        assert!(provider_hint("HTTP 401", "config", &inline).contains("rejected the key in the config file"));
     }
 
     #[test]

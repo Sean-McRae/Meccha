@@ -676,7 +676,8 @@ impl Agent {
         let messages = if self.depth == 0 {
             crate::input::drain_steers()
         } else {
-            crate::agent_control::drain_steers(&self.session_id)
+            // Paste chips typed in its session view expand on delivery.
+            crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)).collect()
         };
         if messages.is_empty() {
             return false;
