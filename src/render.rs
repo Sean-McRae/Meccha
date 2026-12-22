@@ -2995,6 +2995,26 @@ pub fn prose_rows(text: &str, width: usize, color: bool) -> Vec<String> {
     rows
 }
 
+/// Prose rendered exactly as scrollback renders it, without the bullet
+/// column: the transcript viewer's markdown (code wraps with a hanging
+/// indent, blank lines between blocks are kept).
+pub fn markdown_body(text: &str, width: usize, color: bool) -> Vec<String> {
+    let mut md = Markdown::new(width + 2, color);
+    md.bullet_pending = false;
+    let mut rows = Vec::new();
+    for line in text.trim_end().lines() {
+        rows.extend(md.push_line(line));
+    }
+    rows.extend(md.finish());
+    // Drop the bullet column the scrollback block carries.
+    let mut rows: Vec<String> =
+        rows.into_iter().map(|row| row.strip_prefix("  ").map(str::to_string).unwrap_or(row)).collect();
+    while rows.first().is_some_and(|r| r.is_empty()) {
+        rows.remove(0);
+    }
+    rows
+}
+
 /// Layout width of scrollback blocks: the content width, one column short of
 /// the terminal edge, so streamed prose shown in the live region is never
 /// clipped with `…` and rows never fill the last column.
