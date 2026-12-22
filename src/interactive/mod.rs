@@ -37,11 +37,13 @@ pub(crate) fn write_out(text: &str) {
 
 
 mod commands;
+mod provider_setup;
 mod complete;
 mod prompter;
 mod views;
 pub use prompter::InteractivePrompter;
 use commands::*;
+use provider_setup::*;
 use complete::*;
 #[allow(unused_imports)]
 use views::*;
@@ -219,6 +221,39 @@ pub(crate) fn result_block(lines: &[String], color: bool) -> String {
         }
     }
     out
+}
+
+/// `@path` mentions in a prompt that name nothing on disk. Only words that
+/// look like paths count (`@team` or an email address does not).
+pub(crate) fn missing_mentions(text: &str, cwd: &Path) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(raw) = word.strip_prefix('@') else { continue };
+        let path = raw
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ','  | ';' | '!' | '?'))
+            .trim_end_matches(['.', ':']);
+        // `@file#L10-20` and `@file:12` name lines of a file.
+        let path = path.split('#').next().unwrap_or(path);
+        let path = match path.rsplit_once(':') {
+            Some((file, line)) if !line.is_empty() && line.chars().all(|c| c.is_ascii_digit() || c == '-') => file,
+            _ => path,
+        };
+        if path.is_empty() || path.contains('@') || !(path.contains('/') || path.contains('.')) {
+            continue;
+        }
+        let resolved = if let Some(rest) = path.strip_prefix("~/") {
+            match dirs::home_dir() {
+                Some(home) => home.join(rest),
+                None => continue,
+            }
+        } else {
+            cwd.join(path)
+        };
+        if !resolved.exists() && !missing.iter().any(|m| m == path) {
+            missing.push(path.to_string());
+        }
+    }
+    missing
 }
 
 /// Example prompts for the empty composer. Only ones that make sense in any
@@ -447,6 +482,18 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                     run_shell(&mut agent, command.trim(), color).await;
                     continue;
                 }
+                // A provider that cannot work would only fail the turn: connect
+                // one first, then send. Esc puts the prompt back untouched.
+                if !trimmed.starts_with('/')
+                    && crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source).is_some()
+                    && picker_available()
+                {
+                    if !connect_provider(&mut agent, Some("Connect a provider to send this prompt"), color).await {
+                        pending = Some((shown.clone(), shown.len()));
+                        continue;
+                    }
+                    write_out("\n");
+                }
                 write_out(&user_echo(&shown, theme::glyph::USER, theme::MUTED, color));
                 if trimmed.starts_with('/') {
                     let name = trimmed[1..].split_whitespace().next().unwrap_or("");
@@ -455,13 +502,21 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                     match handle_slash(&mut agent, trimmed, color, verbose).await {
                         Ok(true) => break,
                         Ok(false) => {}
-                        Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
+                        Err(err) => out_failure(&err, color),
                     }
                     // A rewound prompt comes back for editing.
                     if let Some(draft) = take_composer_draft() {
                         pending = Some((draft.clone(), draft.len()));
                     }
                     continue;
+                }
+                // Say up front when an @mention names nothing, instead of
+                // leaving it to the model to discover.
+                let missing = missing_mentions(trimmed, &agent.runtime.cwd);
+                if !missing.is_empty() {
+                    let names: Vec<String> = missing.iter().map(|m| format!("@{m}")).collect();
+                    let line = format!("Not found: {} · sent as written", names.join(", "));
+                    write_out(&result_block(&[theme::paint_hex(theme::MUTED, &line, color)], color));
                 }
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
@@ -508,7 +563,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                             break;
                         }
                         Ok(false) => {}
-                        Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
+                        Err(err) => out_failure(&err, color),
                     }
                     if let Some(draft) = take_composer_draft() {
                         pending = Some((draft.clone(), draft.len()));
@@ -906,10 +961,23 @@ mod tests {
     }
 
     #[test]
+    fn missing_mentions_only_count_paths() {
+        let dir = std::env::temp_dir().join(format!("meccha-mentions-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        let found = missing_mentions(
+            "explain @src/main.rs, @src/main.rs#L1-2 and @src/ and @nope.rs. ask @team or me@x.io about @src/gone/",
+            &dir,
+        );
+        assert_eq!(found, vec!["nope.rs".to_string(), "src/gone/".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn placeholder_says_how_to_start_without_a_provider() {
         let problem = crate::setup::ProviderProblem::NotConfigured;
         let text = placeholder(0, None, Workspace::Project, Some(&problem));
-        assert_eq!(text, "Set ANTHROPIC_API_KEY or run meccha config set-provider to start");
+        assert_eq!(text, "Type /provider to connect a model, or ask anything to start");
     }
 
     #[test]

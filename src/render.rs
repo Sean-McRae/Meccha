@@ -146,12 +146,30 @@ pub fn friendly_error(message: &str) -> String {
             text = rest.to_string();
         }
     }
-    // "gave up after 3 retries: <cause>" → "<cause> · gave up after 3 retries":
-    // the cause is what the reader acts on.
-    if let Some((give_up, cause)) = text.split_once(": ") {
-        if give_up.to_ascii_lowercase().starts_with("gave up after ") && !cause.trim().is_empty() {
-            return format!("{} · {}", friendly_error(cause), give_up.to_ascii_lowercase());
-        }
+    // Context wrapped around a transport error ("the provider refused the
+    // request (…): HTTP 401: {…}", "gave up after 3 retries: error sending
+    // …") only restates it: lead with the cause, keep a retry count.
+    static CAUSE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let cause = CAUSE.get_or_init(|| {
+        regex::Regex::new(r": (HTTP \d{3}: |error sending request for url \()").expect("valid regex")
+    });
+    if let Some(found) = cause.find(&text) {
+        let head = &text[..found.start()];
+        let inner = friendly_error(&text[found.start() + 2..]);
+        let retries = regex::Regex::new(r"gave up after (\d+) retr")
+            .ok()
+            .and_then(|re| re.captures(head).map(|c| c[1].to_string()));
+        // Any other "gave up after …" context (a provider never reached)
+        // follows the cause as it was written.
+        let gave_up = head
+            .to_ascii_lowercase()
+            .find("gave up after ")
+            .map(|at| head[at..].split(':').next().unwrap_or("").trim().to_ascii_lowercase());
+        return match (retries, gave_up) {
+            (Some(n), _) => format!("{inner} · gave up after {n} {}", if n == "1" { "retry" } else { "retries" }),
+            (None, Some(note)) => format!("{inner} · {note}"),
+            (None, None) => inner,
+        };
     }
     // "error sending request for url (URL): ROOT" → "Can't reach host (root)"
     if let Some(rest) = text.strip_prefix("error sending request for url (") {
@@ -180,11 +198,12 @@ pub fn friendly_error(message: &str) -> String {
             let msg = serde_json::from_str::<serde_json::Value>(body)
                 .ok()
                 .and_then(|value| {
-                    value
-                        .pointer("/error/message")
-                        .or_else(|| value.get("message"))
-                        .or_else(|| value.get("error"))
-                        .and_then(|v| v.as_str())
+                    // The shapes servers use: {error:{message}}, {message},
+                    // {error:"…"}, {detail:"…"} (FastAPI), {errors:[{message}]}.
+                    ["/error/message", "/message", "/error", "/detail", "/errors/0/message", "/detail/0/msg"]
+                        .iter()
+                        .filter_map(|p| value.pointer(p).and_then(|v| v.as_str()))
+                        .find(|m| !m.trim().is_empty())
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| one_line(body, 200));
@@ -272,6 +291,21 @@ pub fn error_hint(message: &str) -> Option<&'static str> {
         return Some("See saved sessions with `meccha sessions list`");
     }
     None
+}
+
+/// `error_hint` in the words of the REPL: slash commands instead of
+/// subcommands.
+pub fn repl_error_hint(message: &str) -> Option<String> {
+    let hint = error_hint(message)?;
+    Some(if hint.contains("config set-provider") {
+        "Check the API key · /provider to change it".to_string()
+    } else if hint.contains("meccha sessions list") {
+        "/resume lists saved sessions".to_string()
+    } else if hint.contains("meccha config path") {
+        "Fix the file or move it aside · /config shows where it is".to_string()
+    } else {
+        hint.replace("`meccha doctor`", "/doctor")
+    })
 }
 
 /// `✗ message` + muted detail lines + muted hint, for stderr.
@@ -698,6 +732,24 @@ mod headless_tests {
         assert_eq!(friendly_error(wrong), "Authentication failed: invalid x-api-key");
         assert!(error_hint(raw).unwrap().contains("ANTHROPIC_API_KEY"));
         assert_eq!(friendly_error("HTTP 500: oops"), "Provider error (HTTP 500): oops");
+    }
+
+    #[test]
+    fn server_messages_come_out_of_any_json_shape() {
+        let fastapi = r#"HTTP 404: {"detail":"model 'x' not found"}"#;
+        assert_eq!(friendly_error(fastapi), "Not found: model 'x' not found");
+        let refused = r#"the provider refused the request (check the model name and base URL: `meccha doctor`): HTTP 404: {"type":"error","error":{"type":"not_found_error","message":"model: x"}}"#;
+        let block = error_block(refused, &[], false);
+        assert_eq!(block.matches("meccha doctor").count(), 1, "{block}");
+        assert!(!block.contains('{'), "{block}");
+    }
+
+    #[test]
+    fn context_around_a_cause_is_dropped() {
+        let refused = r#"the provider refused the request (check the API key and auth settings: `meccha doctor`): HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        assert_eq!(friendly_error(refused), "Authentication failed: invalid x-api-key");
+        let retried = "gave up after 3 retries: network error: error sending request for url (http://h:1/v1): Connection refused (os error 111)";
+        assert_eq!(friendly_error(retried), "Can't reach h:1 (connection refused) · gave up after 3 retries");
     }
 
     #[test]
@@ -4114,7 +4166,7 @@ impl InteractiveUi {
             // In the REPL, commands are slash commands.
             let hint = error_hint(raw)
                 .or_else(|| error_hint(&message))
-                .map(|h| h.replace("`meccha doctor`", "/doctor"))
+                .map(|_| repl_error_hint(raw).or_else(|| repl_error_hint(&message)).unwrap_or_default())
                 .unwrap_or_else(|| {
                     match result.subtype.as_str() {
                         "error_max_turns" => "Send another message to continue, or raise --max-turns",

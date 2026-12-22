@@ -52,6 +52,41 @@ impl Runtime {
         }
     }
 
+    /// A copy of this runtime talking to another provider (`/provider`).
+    /// Everything else (context, hooks, MCP, permissions) is shared; running
+    /// subagents keep the runtime they started with.
+    pub fn with_provider(&self, config: ProviderConfig, source: &str) -> anyhow::Result<Runtime> {
+        let provider = ProviderClient::new(config.clone())?;
+        Ok(Runtime {
+            provider,
+            provider_source: source.to_string(),
+            server_version: None,
+            model: config.model.clone(),
+            small_model: config.small_model.clone(),
+            fallback_model: self.fallback_model.clone(),
+            max_tokens: config.max_tokens.max(1),
+            context_window: config.context_window,
+            cwd: self.cwd.clone(),
+            config_dir: self.config_dir.clone(),
+            loaded: self.loaded.clone(),
+            system_prompt: self.system_prompt.clone(),
+            permissions: self.permissions.clone(),
+            hooks: self.hooks.clone(),
+            mcp: self.mcp.clone(),
+            agents: self.agents.clone(),
+            auto_verify: self.auto_verify,
+            verbose: self.verbose,
+            interactive: self.interactive,
+            max_turns: self.max_turns,
+            max_total_tokens: self.max_total_tokens,
+            max_budget_usd: self.max_budget_usd,
+            app_config: self.app_config.clone(),
+            session_start_context: self.session_start_context.clone(),
+            add_dirs: self.add_dirs.clone(),
+            initial_permission_mode: self.initial_permission_mode,
+        })
+    }
+
     pub fn skill(&self, name: &str) -> Option<&Skill> {
         self.loaded.skills.get(name)
     }

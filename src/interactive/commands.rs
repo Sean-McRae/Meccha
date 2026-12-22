@@ -299,7 +299,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
     points
 }
 
-fn mode_name(mode: PermissionMode) -> &'static str {
+pub(crate) fn mode_name(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
         PermissionMode::AcceptEdits => "accept edits",
@@ -310,7 +310,7 @@ fn mode_name(mode: PermissionMode) -> &'static str {
 }
 
 /// True when arrow-key pickers can run (both ends are terminals).
-fn picker_available() -> bool {
+pub(crate) fn picker_available() -> bool {
     std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
 }
 
@@ -902,8 +902,18 @@ pub(crate) async fn handle_slash(
             };
             out_heading("Status", color);
             let mut rows: Vec<(&str, String)> = vec![
-                ("model", agent.model.clone()),
-                ("provider", format!("{} · {host}", agent.runtime.provider.config.protocol)),
+                ("model", crate::setup::shown_model(&agent.model).unwrap_or("not set").to_string()),
+                (
+                    "provider",
+                    match crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source) {
+                        Some(problem) => format!(
+                            "{} {}",
+                            theme::paint_hex(theme::WARNING, &format!("{} {}", theme::glyph::WARN, problem.summary()), color),
+                            theme::paint_hex(theme::MUTED, &format!("· {}", problem.repl_step()), color)
+                        ),
+                        None => format!("{} · {host}", agent.runtime.provider.config.protocol),
+                    },
+                ),
                 (
                     "permissions",
                     match mode_indicator(mode, true) {
@@ -988,14 +998,26 @@ pub(crate) async fn handle_slash(
                     }
                     Ok(_) => out_note(&format!("Using {} · the provider lists no models", agent.model), color),
                     Err(err) => {
-                        out_err(&format!("Could not list models: {}", shorten(&format!("{err:#}"), 120)), color);
+                        let raw = format!("{err:#}");
+                        match crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source) {
+                            Some(problem) => out_err_hint(&problem.summary(), &problem.repl_step(), color),
+                            None => out_err_hint(
+                                &format!("Could not list models · {}", crate::render::friendly_error(&raw)),
+                                &format!("{} · /model <id> uses one by name", crate::setup::repl_provider_hint(&raw)),
+                                color,
+                            ),
+                        }
                     }
                 }
             } else {
                 switch_model(agent, args.trim(), color);
             }
         }
-        "provider" => {
+        "provider" | "login" if args.is_empty() && picker_available() => {
+            connect_provider(agent, None, color).await;
+        }
+        "config" | "settings" => config_menu(agent, color).await?,
+        "provider" | "login" => {
             let summary = agent.runtime.provider.config.public_summary();
             out_heading("Provider", color);
             let mut rows: Vec<(&str, String)> = Vec::new();
@@ -1021,7 +1043,7 @@ pub(crate) async fn handle_slash(
             }
             out_kv(&rows, color);
             write_out("\n");
-            out_note(&format!("From {} · secrets are never shown", agent.runtime.provider_source), color);
+            out_note(&format!("From {} · secrets are never shown · /provider to change it", agent.runtime.provider_source), color);
         }
         "permissions" | "permission" | "perms" => {
             let args = args.trim();
