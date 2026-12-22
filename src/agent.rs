@@ -211,6 +211,10 @@ pub struct Agent {
     /// oldest first, keyed by the prompt's text: rewinding the conversation
     /// to before a prompt restores them too.
     pub prompt_states: Vec<(String, SessionState)>,
+    /// Results of the current batch's calls that already finished: if the
+    /// turn is interrupted, they are kept instead of being reported as
+    /// interrupted (a todo update that ran stays done).
+    finished_results: std::sync::Mutex<Vec<Block>>,
 }
 
 /// Why a built-in tool's input cannot run: a missing required field, a wrong
@@ -453,6 +457,7 @@ impl Agent {
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
+            finished_results: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -689,15 +694,19 @@ impl Agent {
                     .collect()
             })
             .unwrap_or_default();
+        let finished = std::mem::take(&mut *self.finished_results.lock().unwrap());
         if pending.is_empty() {
             return;
         }
         let blocks = pending
             .into_iter()
-            .map(|id| Block::ToolResult {
-                tool_use_id: id,
-                content: reason.to_string(),
-                is_error: true,
+            .map(|id| {
+                let done = finished.iter().find(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if *tool_use_id == id));
+                done.cloned().unwrap_or(Block::ToolResult {
+                    tool_use_id: id,
+                    content: reason.to_string(),
+                    is_error: true,
+                })
             })
             .collect();
         let message = Message::user_blocks(blocks);
@@ -1415,6 +1424,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         tool_uses: &[(String, String, Value)],
     ) -> (Vec<Block>, bool) {
         let ctx = self.tool_context();
+        self.finished_results.lock().unwrap().clear();
         // Calls that cannot run in parallel go one at a time: dialog, run,
         // result. Each result lands right under the header its dialog showed.
         let may_parallel = tool_uses.len() > 1
@@ -1444,12 +1454,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     None => execute_tool(&ctx, &call.name, &call.input).await,
                 };
                 let outcome = self.finalize_tool_call(tx, &call, outcome).await;
-                result_blocks.push(Block::ToolResult {
+                let block = Block::ToolResult {
                     tool_use_id: call.id.clone(),
                     content: outcome.output,
                     is_error: outcome.is_error,
-                });
+                };
+                self.finished_results.lock().unwrap().push(block.clone());
+                result_blocks.push(block);
             }
+            self.finished_results.lock().unwrap().clear();
             return (self.after_tool_batch(tx, result_blocks).await, false);
         }
         let mut prepared = Vec::with_capacity(tool_uses.len());
@@ -1515,12 +1528,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 .or_else(|| call.pre_outcome.clone())
                 .unwrap_or_else(|| ToolOutcome::err("Tool did not run."));
             let outcome = self.finalize_tool_call(tx, call, outcome).await;
-            result_blocks.push(Block::ToolResult {
+            let block = Block::ToolResult {
                 tool_use_id: call.id.clone(),
                 content: outcome.output,
                 is_error: outcome.is_error,
-            });
+            };
+            self.finished_results.lock().unwrap().push(block.clone());
+            result_blocks.push(block);
         }
+        self.finished_results.lock().unwrap().clear();
         (self.after_tool_batch(tx, result_blocks).await, false)
     }
 
@@ -3448,6 +3464,30 @@ mod tests {
             let tokens = body.to_string().len() / 4;
             assert!(tokens < 8_000, "request of ~{tokens} tokens");
         }
+    }
+
+    #[test]
+    fn an_interrupt_keeps_the_results_that_already_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+        let call = |id: &str, name: &str| Block::ToolUse { id: id.into(), name: name.into(), input: json!({}) };
+        agent.messages.push(Message { role: "assistant".into(), content: vec![call("t", "TodoWrite"), call("b", "Bash")] });
+        agent.finished_results.lock().unwrap().push(Block::ToolResult {
+            tool_use_id: "t".into(),
+            content: "Updated 5 todos".into(),
+            is_error: false,
+        });
+        agent.abort_interrupted_turn();
+        let results: Vec<(String, bool)> = agent.messages[1]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolResult { content, is_error, .. } => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results[0], ("Updated 5 todos".to_string(), false));
+        assert!(results[1].1 && results[1].0.starts_with("Interrupted"), "{results:?}");
     }
 
     #[tokio::test]
