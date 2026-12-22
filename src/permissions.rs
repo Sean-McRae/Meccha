@@ -551,9 +551,15 @@ impl PermissionEngine {
     /// The scope is exactly what [`session_grant`] describes to the user.
     pub fn remember_session(&self, tool: &str, input: &Value) {
         let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
+        let each = match grant {
+            SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
+            grant => vec![grant],
+        };
         let mut grants = self.session_allowed.lock().unwrap();
-        if !grants.contains(&grant) {
-            grants.push(grant);
+        for grant in each {
+            if !grants.contains(&grant) {
+                grants.push(grant);
+            }
         }
     }
 
@@ -739,6 +745,9 @@ pub enum SessionGrant {
     /// Shell commands whose words start with these (`python3 -m pytest`),
     /// alone or chained with read-only commands. Written `Bash(prefix:*)`.
     BashPrefix(String),
+    /// Several programs one command chains (`python3 -m py_compile x &&
+    /// blender -b …`): remembered as one `BashPrefix` each.
+    BashPrefixes(Vec<String>),
     /// Exactly this call (tool + target).
     Exact { tool: String, target: String },
     /// File edits anywhere inside the working directory.
@@ -783,6 +792,9 @@ impl SessionGrant {
     pub fn rule_text(&self) -> String {
         match self {
             SessionGrant::BashPrefix(prefix) => format!("Bash({prefix}:*)"),
+            SessionGrant::BashPrefixes(prefixes) => {
+                prefixes.iter().map(|p| format!("Bash({p}:*)")).collect::<Vec<_>>().join(", ")
+            }
             SessionGrant::Exact { tool, target } => format!("{tool}({target})"),
             SessionGrant::WorkspaceEdits => "Edit(**)".to_string(),
             SessionGrant::Domain(host) => format!("WebFetch(domain:{host})"),
@@ -802,6 +814,13 @@ impl SessionGrant {
     fn scope(&self) -> String {
         match self {
             SessionGrant::BashPrefix(prefix) => format!("`{prefix}` commands"),
+            SessionGrant::BashPrefixes(prefixes) => {
+                let quoted: Vec<String> = prefixes.iter().map(|p| format!("`{p}`")).collect();
+                match quoted.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => format!("{} and {last} commands", rest.join(", ")),
+                    _ => format!("{} commands", quoted.join("")),
+                }
+            }
             SessionGrant::Exact { tool, target } => match tool.as_str() {
                 "Bash" => "this exact command".to_string(),
                 "Read" | "Glob" | "Grep" => format!("reads of {target}"),
@@ -975,9 +994,14 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
             // tail -20; pytest --version`): grant that prefix.
             if let Some(segments) = crate::shell::parse(&stripped) {
                 let segments: Vec<_> = segments.iter().map(|s| without_scratch_writes(s, cwd, scratch)).collect();
+                let needs = |s: &crate::shell::Segment| !crate::shell::segment_read_only(s) && !makes_scratch_dirs(s, cwd, scratch);
+                // A program fed by a pipe that needs approval (`pytest |
+                // sort -o out`) is a filter used to write: not granted
+                // alongside another program.
+                let piped_writer = segments.windows(2).any(|w| matches!(w[0].op.as_str(), "|" | "|&") && needs(&w[1]));
                 let prefixes: Option<Vec<String>> = segments
                     .iter()
-                    .filter(|s| !crate::shell::segment_read_only(s) && !makes_scratch_dirs(s, cwd, scratch))
+                    .filter(|s| needs(s))
                     .map(|s| {
                         if s.writes_file() || !s.assignments.is_empty() {
                             None
@@ -989,8 +1013,12 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
                 if let Some(mut prefixes) = prefixes {
                     prefixes.sort_unstable();
                     prefixes.dedup();
-                    if let [only] = prefixes.as_slice() {
-                        return SessionGrant::BashPrefix(only.clone());
+                    match prefixes.len() {
+                        1 => return SessionGrant::BashPrefix(prefixes.remove(0)),
+                        // A few programs read as one answer; more is too
+                        // broad to grant at a glance.
+                        2..=3 if !piped_writer => return SessionGrant::BashPrefixes(prefixes),
+                        _ => {}
                     }
                 }
             }
@@ -1132,6 +1160,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_of_a_few_programs_grants_each_of_them() {
+        let cwd = Path::new("/work/project");
+        let chain = "python3 -m py_compile build.py && echo OK && timeout 2400 blender -b --python build.py 2>&1 | tail -5";
+        let grant = session_grant("Bash", &json!({"command": chain}), cwd);
+        assert_eq!(grant, SessionGrant::BashPrefixes(vec!["blender".into(), "python3 -m py_compile".into()]));
+        assert_eq!(grant.option_label(), "Yes, and don't ask again for `blender` and `python3 -m py_compile` commands");
+        let e = engine(PermissionMode::Default);
+        e.remember_session("Bash", &json!({"command": chain}));
+        assert_eq!(e.session_grants().len(), 2);
+        assert_eq!(e.check("Bash", &json!({"command": chain})), Decision::Allow);
+        assert_eq!(e.check("Bash", &json!({"command": "blender -b other.blend"})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "blender -b x && make"})), Decision::Ask(_)));
+        // Programs that are never granted by prefix keep it exact.
+        assert!(matches!(session_grant("Bash", &json!({"command": "make && rm -rf build"}), cwd), SessionGrant::Exact { .. }));
+    }
+
+    #[test]
     fn a_timing_or_priority_wrapper_does_not_hide_the_command() {
         let cwd = Path::new("/work/project");
         let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
@@ -1181,7 +1226,6 @@ mod tests {
             "pytest | sort -o out",
             "pytest | sed -n 'w x'",
             "pytest | uniq a b",
-            "make && cargo build",
             "python3 script.py",
             "python3 -c 'import os'",
             "node index.js",
@@ -1198,9 +1242,10 @@ mod tests {
         }
         // Exact grants drop the `cd <cwd> &&`, so the next identical call matches.
         assert_eq!(
-            grant("cd /work/project && make && cargo build"),
-            SessionGrant::Exact { tool: "Bash".into(), target: "make && cargo build".into() }
+            grant("cd /work/project && make && rm -rf build"),
+            SessionGrant::Exact { tool: "Bash".into(), target: "make && rm -rf build".into() }
         );
+        assert_eq!(grant("make && cargo build"), SessionGrant::BashPrefixes(vec!["cargo build".into(), "make".into()]));
 
         let e = engine(PermissionMode::Default);
         e.remember_session("Bash", &json!({"command": "cd /work/project && python3 -m pytest -q 2>&1 | tail -20"}));
