@@ -244,6 +244,25 @@ impl ProviderConfig {
         }
     }
 
+    /// The environment variable that holds this provider's key: the one
+    /// configured, else the protocol's standard one (`ANTHROPIC_API_KEY`,
+    /// `OPENAI_API_KEY`). None when the key is written in the config file.
+    pub fn key_env_name(&self) -> Option<String> {
+        if let Some(env) = self.api_key_env.as_ref().filter(|e| !e.trim().is_empty()) {
+            return Some(env.clone());
+        }
+        if self.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()) {
+            return None;
+        }
+        Some(
+            match self.protocol {
+                Protocol::Anthropic => "ANTHROPIC_API_KEY",
+                Protocol::Openai => "OPENAI_API_KEY",
+            }
+            .to_string(),
+        )
+    }
+
     pub fn resolved_api_key(&self) -> Option<String> {
         if let Some(env_name) = &self.api_key_env {
             if let Ok(value) = env::var(env_name) {
@@ -398,6 +417,12 @@ pub fn save_app_config(config: &AppConfigFile) -> Result<()> {
     let text = serde_json::to_string_pretty(config)?;
     std::fs::write(&path, format!("{text}\n"))
         .with_context(|| format!("writing config {}", path.display()))?;
+    // The file may hold a literal API key: keep it private to the user.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 

@@ -19,7 +19,7 @@ use anyhow::{anyhow, Context as _, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -40,6 +40,13 @@ pub enum AgentEvent {
     },
     TextDelta(String),
     ThinkingDelta(String),
+    /// The model call behind the next `AssistantMessage`: which model
+    /// answered, why it stopped, and the tokens it used.
+    AssistantMeta {
+        model: String,
+        stop_reason: String,
+        usage: Usage,
+    },
     AssistantMessage(Message),
     UserMessage(Message),
     ToolStart {
@@ -54,6 +61,11 @@ pub enum AgentEvent {
         is_error: bool,
     },
     Notice(String),
+    /// The context window filled up: older history is being summarized.
+    Compacting,
+    /// Automatic compaction ended; `summarized` earlier messages were replaced
+    /// by a summary (0 when it did not happen).
+    Compacted { summarized: usize },
     /// A model request failed transiently (connection lost, timeout, 429,
     /// 5xx, a stream cut off) and is retried after `delay_ms`. When
     /// `discarded_partial`, text already streamed for this reply was thrown
@@ -146,7 +158,7 @@ pub struct TurnResult {
 }
 
 impl TurnResult {
-    fn new(session_id: &str, subtype: &str, is_error: bool) -> Self {
+    pub fn new(session_id: &str, subtype: &str, is_error: bool) -> Self {
         Self {
             record_type: "result".to_string(),
             subtype: subtype.to_string(),
@@ -184,6 +196,22 @@ enum MissionGateAction {
     FinishWithNote(String),
 }
 
+/// How many earlier messages a compaction summarized, from its report
+/// (`… : 16 earlier messages summarized, …`).
+pub fn compacted_count(report: &str) -> Option<usize> {
+    let (head, _) = report.split_once(" earlier messages summarized")?;
+    head.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The notice when a turn ends with the goal still open: the work is saved
+/// and picks up again with the next message.
+fn stopped_with_open_goal(open: usize) -> String {
+    format!(
+        "Paused with {open} open goal item{} · progress is saved · send a message to continue",
+        if open == 1 { "" } else { "s" }
+    )
+}
+
 pub struct Agent {
     pub runtime: Arc<Runtime>,
     pub state: Arc<AppState>,
@@ -207,6 +235,14 @@ pub struct Agent {
     pub slot: Option<Arc<swarm::AgentSlot>>,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
+    /// The mission, todos and tasks as they stood when each prompt was sent,
+    /// oldest first, keyed by the prompt's text: rewinding the conversation
+    /// to before a prompt restores them too.
+    pub prompt_states: Vec<(String, SessionState)>,
+    /// Results of the current batch's calls that already finished: if the
+    /// turn is interrupted, they are kept instead of being reported as
+    /// interrupted (a todo update that ran stays done).
+    finished_results: std::sync::Mutex<Vec<Block>>,
 }
 
 /// Why a built-in tool's input cannot run: a missing required field, a wrong
@@ -253,6 +289,39 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 const MAX_EMPTY_RESPONSES: usize = 4;
 /// Longest auto-review report handed back to the model.
 const AUTO_REVIEW_REPORT_CHARS: usize = 3_000;
+
+/// How many of a turn's successful shell commands the auto-reviewer is shown.
+const AUTO_REVIEW_COMMANDS: usize = 8;
+
+/// The distinct shell commands in `messages` whose results were not errors,
+/// most recent last, at most [`AUTO_REVIEW_COMMANDS`] of them.
+fn succeeded_commands(messages: &[Message], cwd: &Path) -> Vec<String> {
+    let failed: HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, is_error: true, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut commands: Vec<String> = Vec::new();
+    for block in messages.iter().flat_map(|m| &m.content) {
+        let Block::ToolUse { id, name, input } = block else { continue };
+        if name != "Bash" || failed.contains(id.as_str()) {
+            continue;
+        }
+        let Some(command) = input.get("command").and_then(Value::as_str).map(|c| crate::shell::strip_cd_cwd(c.trim(), cwd).trim()) else {
+            continue;
+        };
+        if command.is_empty() || command.chars().count() > 400 {
+            continue;
+        }
+        commands.retain(|c| c != command);
+        commands.push(command.to_string());
+    }
+    let skip = commands.len().saturating_sub(AUTO_REVIEW_COMMANDS);
+    commands.split_off(skip)
+}
 
 /// A subagent's permission mode: its parent's, unless its definition asks
 /// for a stricter one (read-only Plan, or DontAsk). A definition can narrow
@@ -417,6 +486,8 @@ impl Agent {
             slot: None,
             sent_init: false,
             event_tx: None,
+            prompt_states: Vec::new(),
+            finished_results: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -494,6 +565,11 @@ impl Agent {
 
     pub fn restore_harness_state(&mut self) {
         let state = SessionState::load(&self.session_dir);
+        self.apply_harness_state(state);
+    }
+
+    /// Make `state` the live mission, todos and tasks.
+    pub fn apply_harness_state(&mut self, state: SessionState) {
         *self.state.mission.lock().unwrap() = state.mission;
         *self.state.todos.lock().unwrap() = state.todos;
         *self.state.tasks.lock().unwrap() = state.tasks;
@@ -594,8 +670,15 @@ impl Agent {
         }
     }
 
+    /// Deliver messages the user typed for this agent while it worked: the
+    /// main composer's for the main agent, its session view's for a subagent.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
-        let messages = crate::input::drain_steers();
+        let messages = if self.depth == 0 {
+            crate::input::drain_steers()
+        } else {
+            // Paste chips typed in its session view expand on delivery.
+            crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)).collect()
+        };
         if messages.is_empty() {
             return false;
         }
@@ -648,15 +731,19 @@ impl Agent {
                     .collect()
             })
             .unwrap_or_default();
+        let finished = std::mem::take(&mut *self.finished_results.lock().unwrap());
         if pending.is_empty() {
             return;
         }
         let blocks = pending
             .into_iter()
-            .map(|id| Block::ToolResult {
-                tool_use_id: id,
-                content: reason.to_string(),
-                is_error: true,
+            .map(|id| {
+                let done = finished.iter().find(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if *tool_use_id == id));
+                done.cloned().unwrap_or(Block::ToolResult {
+                    tool_use_id: id,
+                    content: reason.to_string(),
+                    is_error: true,
+                })
             })
             .collect();
         let message = Message::user_blocks(blocks);
@@ -760,13 +847,11 @@ impl Agent {
         // once the history itself is a real share of the window.
         let history = estimate_tokens("", &self.messages);
         if estimated > threshold && self.messages.len() > 2 && history > context_window / 8 {
-            self.emit_tx(
-                tx,
-                AgentEvent::Notice(format!(
-                    "Context is near its limit (~{estimated} / {context_window} tokens). Compacting automatically…"
-                )),
-            );
-            self.compact_internal("auto", tx, true).await?;
+            self.emit_tx(tx, AgentEvent::Compacting);
+            let outcome = self.compact_internal("auto", tx, true).await;
+            let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+            self.emit_tx(tx, AgentEvent::Compacted { summarized });
+            outcome?;
             // Last resort (a huge system prompt or tail): cut long tool
             // outputs so the next request still fits.
             if self.estimate_request_tokens() > threshold {
@@ -1360,6 +1445,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     _ = session.wait_steer() => {}
                 }
             }
+            // A subagent's session view can steer it while it waits.
+            None if self.depth > 0 => {
+                let id = self.session_id.clone();
+                tokio::select! {
+                    _ = wait => {}
+                    _ = crate::agent_control::wait_steer(&id) => {}
+                }
+            }
             None => wait.await,
         }
         true
@@ -1374,6 +1467,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         tool_uses: &[(String, String, Value)],
     ) -> (Vec<Block>, bool) {
         let ctx = self.tool_context();
+        self.finished_results.lock().unwrap().clear();
         // Calls that cannot run in parallel go one at a time: dialog, run,
         // result. Each result lands right under the header its dialog showed.
         let may_parallel = tool_uses.len() > 1
@@ -1403,12 +1497,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     None => execute_tool(&ctx, &call.name, &call.input).await,
                 };
                 let outcome = self.finalize_tool_call(tx, &call, outcome).await;
-                result_blocks.push(Block::ToolResult {
+                let block = Block::ToolResult {
                     tool_use_id: call.id.clone(),
                     content: outcome.output,
                     is_error: outcome.is_error,
-                });
+                };
+                self.finished_results.lock().unwrap().push(block.clone());
+                result_blocks.push(block);
             }
+            self.finished_results.lock().unwrap().clear();
             return (self.after_tool_batch(tx, result_blocks).await, false);
         }
         let mut prepared = Vec::with_capacity(tool_uses.len());
@@ -1474,12 +1571,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 .or_else(|| call.pre_outcome.clone())
                 .unwrap_or_else(|| ToolOutcome::err("Tool did not run."));
             let outcome = self.finalize_tool_call(tx, call, outcome).await;
-            result_blocks.push(Block::ToolResult {
+            let block = Block::ToolResult {
                 tool_use_id: call.id.clone(),
                 content: outcome.output,
                 is_error: outcome.is_error,
-            });
+            };
+            self.finished_results.lock().unwrap().push(block.clone());
+            result_blocks.push(block);
         }
+        self.finished_results.lock().unwrap().clear();
         (self.after_tool_batch(tx, result_blocks).await, false)
     }
 
@@ -1584,11 +1684,20 @@ Do not retry this call or a variant that changes the same things; use an allowed
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         files: &[PathBuf],
+        commands: &[String],
     ) -> Option<String> {
         let mut listing = String::new();
         for file in files {
             let rel = crate::tools::fs_tools::rel_display(&self.runtime.cwd, file);
             listing.push_str(&format!("- {rel}\n"));
+        }
+        // The reviewer starts fresh: hand it what this turn already learned
+        // about running things here, so it does not rediscover the setup.
+        if !commands.is_empty() {
+            listing.push_str("\nCommands that ran successfully this turn (they show how to run and test code here; reuse them rather than rediscovering the setup):\n");
+            for command in commands {
+                listing.push_str(&format!("$ {command}\n"));
+            }
         }
         let prompt = format!(
             "Files edited in this turn:\n{listing}\nReview these changes for real defects only: things that make the change wrong for what it was meant to do (incorrect behaviour, crashes, data loss, security holes, regressions). Read the edited files (and related files if needed); use Bash `git diff` if this is a git repository. Report at most the 3 most serious defects you are confident about (Critical or High only), most severe first, each in a few lines: file and line or symbol, a concrete failure scenario, and the smallest fix. Do not report style, naming, refactors, extra features, docs, test ideas, or minor issues: those are not defects. If there are no real defects, reply exactly 'No blocking issues found'."
@@ -1674,6 +1783,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
         let user_message = Message::user_text(effective_prompt);
+        if self.depth == 0 {
+            self.prompt_states.push((user_message.text().trim().to_string(), self.harness_state()));
+        }
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
@@ -1697,6 +1809,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
+        let turn_start = self.messages.len();
         let mut mission_nudges = 0usize;
         let mut mission_open_seen = String::new();
         let mut mission_audits = 0usize;
@@ -1738,7 +1851,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     }
                 }
             }
-            if self.depth == 0 && self.inject_steered_messages(tx) {
+            if self.inject_steered_messages(tx) {
                 // New human direction means a repeated tool call is intentional.
             }
             if self.inject_agent_reports(tx) {
@@ -1889,10 +2002,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
             let assistant_message = Message::assistant_blocks(response.content.clone());
             self.messages.push(assistant_message.clone());
             self.persist_message(&assistant_message);
+            self.emit_tx(
+                tx,
+                AgentEvent::AssistantMeta {
+                    model: response.model.clone(),
+                    stop_reason: response.stop_reason.clone(),
+                    usage: response.usage.clone(),
+                },
+            );
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
 
             if tool_uses.is_empty() {
-                if self.depth == 0 && self.inject_steered_messages(tx) {
+                if self.inject_steered_messages(tx) {
                     continue;
                 }
                 // Not done while background agents still run: wait (lending the
@@ -1940,7 +2061,8 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     let edited = self.state.edited_this_turn_snapshot();
                     if edited.len() >= 2 {
                         reviewed_this_turn = true;
-                        let report = self.run_auto_review(tx, &edited).await;
+                        let commands = succeeded_commands(&self.messages[turn_start.min(self.messages.len())..], &self.runtime.cwd);
+                        let report = self.run_auto_review(tx, &edited, &commands).await;
                         // A clean review needs no reply: the turn is done.
                         let report = report.filter(|r| !r.contains("No blocking issues found"));
                         // The model acts on a short, bounded list: a long
@@ -2077,7 +2199,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         }
         if subtype == "error_max_turns" {
             final_text = format!(
-                "Stopped after {max_turns} model calls: the configured --max-turns limit. Mission and task state is saved; send another prompt to continue, or remove the limit.{}",
+                "Stopped after {max_turns} model calls: the --max-turns limit. Work so far is kept; continue the session (another prompt, or `meccha -c`) to pick up from here, or raise the limit.{}",
                 if final_text.is_empty() { String::new() } else { format!("\n\nLast assistant text:\n{final_text}") }
             );
         }
@@ -2140,7 +2262,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(
-                        "Long-horizon audit returned no report; continuing without blocking.".to_string(),
+                        "Goal audit returned no report · finishing without it".to_string(),
                     ),
                 );
                 None
@@ -2148,7 +2270,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             Err(err) => {
                 self.emit_tx(
                     tx,
-                    AgentEvent::Notice(format!("Long-horizon audit could not run: {err:#}")),
+                    AgentEvent::Notice(format!("Goal audit could not run: {err:#}")),
                 );
                 None
             }
@@ -2189,7 +2311,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(format!(
-                        "Long-horizon mission: {} open item{} remain; continuing (nudge {} of 3)…",
+                        "Goal not met yet · {} open item{} · continuing ({} of 3)",
                         open.len(),
                         if open.len() == 1 { "" } else { "s" },
                         *nudges
@@ -2197,6 +2319,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 );
                 return MissionGateAction::Continue(state.continuation_prompt(&open));
             }
+            self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
             return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&open));
         }
         if *audits >= 2 {
@@ -2208,7 +2331,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         self.emit_tx(
             tx,
             AgentEvent::Notice(format!(
-                "Long-horizon audit: independently verifying the active mission (round {} of 2)…",
+                "Checking the goal is met · independent audit (round {} of 2)",
                 *audits
             )),
         );
@@ -2228,7 +2351,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(
-                        "Long-horizon audit confirmed the mission is complete.".to_string(),
+                        "Goal met · confirmed by an independent audit".to_string(),
                     ),
                 );
                 MissionGateAction::Finish
@@ -2245,6 +2368,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 }
                 let _ = self.persist_harness_state();
                 if *audits >= 2 {
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
+                    );
                     return MissionGateAction::FinishWithNote(format!(
                         "Long-horizon note: the independent audit still reports gaps after {} rounds. Mission state is saved; send another prompt or resume this session to continue.\n\n{}",
                         *audits,
@@ -2254,8 +2381,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(
-                        "Long-horizon audit found gaps; feeding findings back for another pass."
-                            .to_string(),
+                        "The audit found gaps · continuing with its findings".to_string(),
                     ),
                 );
                 MissionGateAction::Continue(harness::audit_feedback_prompt(&report))
@@ -2583,6 +2709,7 @@ fn background_task(
     Box::pin(async move {
         let result = run_subagent_inner(&task_ctx, &task_input, Some(task_id.clone()), Some(started_tx)).await;
         let (status, text) = match result {
+            Ok((text, _)) if crate::agent_control::is_stopped(&task_id) => ("stopped", text),
             Ok((text, false)) => ("done", text),
             Ok((text, true)) => ("error", text),
             Err(err) => ("error", format!("Subagent failed: {err:#}")),
@@ -2770,6 +2897,10 @@ impl Drop for SubagentAbandonGuard {
     fn drop(&mut self) {
         // No-op once finish_subagent has set a final status.
         self.state.abandon_subagent(&self.id);
+        // Likewise its session view (a no-op once it ended).
+        if let Some(screen) = crate::render::screen::get(&self.id) {
+            screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);
+        }
     }
 }
 
@@ -2972,6 +3103,9 @@ async fn run_subagent_inner(
         state: ctx.state.clone(),
         id: child_session_id.clone(),
     };
+    crate::agent_control::begin(&child_session_id);
+    // Its session view: the main view's renderer, fed its own stream.
+    let screen = crate::render::screen::start(&child_session_id, &prompt);
     emit_optional(
         &ctx.event_tx,
         AgentEvent::SubagentStart {
@@ -3016,11 +3150,15 @@ async fn run_subagent_inner(
     let parent_tx_forward = ctx.event_tx.clone();
     let child_id_forward = child_session_id.clone();
     let agent_type_forward = agent_type.clone();
+    let screen_forward = screen.clone();
     let forward = tokio::spawn(async move {
         let mut last_was_text = false;
         let mut last_was_thinking = false;
         let mut tokens = StreamedTokens::default();
         while let Some(event) = child_rx.recv().await {
+            if let Some(screen) = &screen_forward {
+                screen.lock().unwrap_or_else(|p| p.into_inner()).feed(event.clone());
+            }
             if let AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) = &event {
                 if tokens.add(text) {
                     emit_optional(
@@ -3033,6 +3171,14 @@ async fn run_subagent_inner(
                 // Scheduling and token counts of nested subagents go up to
                 // the agent panel unchanged (they carry their own ids).
                 event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. }) => {
+                    emit_optional(&parent_tx_forward, event);
+                }
+                // So do its own subagents' lives, so every agent of the tree
+                // is in the panel and can be opened; their finished blocks
+                // stay in this agent's session.
+                event @ (AgentEvent::SubagentStart { .. }
+                | AgentEvent::SubagentActivity { .. }
+                | AgentEvent::SubagentEnd { .. }) => {
                     emit_optional(&parent_tx_forward, event);
                 }
                 AgentEvent::ThinkingDelta(text) => {
@@ -3181,10 +3327,23 @@ async fn run_subagent_inner(
         }
     });
     let child_tx_opt = Some(child_tx);
-    let turn = child.run_turn(&prompt, &child_tx_opt).await;
+    // The user can stop it from its session view: the turn is dropped,
+    // which cancels its tools (stopping their commands' process groups)
+    // and its own subagents.
+    let stop_id = child_session_id.clone();
+    let turn = tokio::select! {
+        turn = child.run_turn(&prompt, &child_tx_opt) => Some(turn),
+        _ = crate::agent_control::wait_stop(&stop_id) => None,
+    };
     child.event_tx = None;
     drop(child_tx_opt);
     let _ = forward.await;
+    let Some(turn) = turn else {
+        return Ok(finish_stopped(ctx, &child, &child_session_id, &agent_type, &description, &model, screen.as_ref()));
+    };
+    if let Some(screen) = &screen {
+        screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Finished { ok: !turn.is_error });
+    }
     let tool_calls = ctx
         .state
         .subagents
@@ -3277,6 +3436,64 @@ async fn run_subagent_inner(
     }
 }
 
+/// A subagent the user stopped from its session view: record it, tell the
+/// UI, and give the parent a result that says so plainly.
+#[allow(clippy::too_many_arguments)]
+fn finish_stopped(
+    ctx: &ToolContext,
+    child: &Agent,
+    id: &str,
+    agent_type: &str,
+    description: &str,
+    model: &str,
+    screen: Option<&Arc<std::sync::Mutex<crate::render::screen::AgentScreen>>>,
+) -> (String, bool) {
+    let elapsed = ctx
+        .state
+        .subagents
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|record| record.id == id)
+        .map(|record| (crate::viewer::lines::record_duration(record), record.tool_calls))
+        .unwrap_or((0, 0));
+    let (duration_ms, tool_calls) = elapsed;
+    if let Some(screen) = screen {
+        screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Stopped);
+    }
+    let meta = SubagentMeta {
+        id: id.to_string(),
+        agent_type: agent_type.to_string(),
+        description: description.to_string(),
+        model: model.to_string(),
+        status: "stopped".to_string(),
+        duration_ms,
+        tool_calls,
+    };
+    save_subagent_state(&child.session_dir, &meta, &child.messages);
+    let report = "Stopped by the user before it finished.".to_string();
+    ctx.state.finish_subagent(id, "stopped", report.clone(), duration_ms, 0);
+    emit_optional(
+        &ctx.event_tx,
+        AgentEvent::SubagentEnd {
+            id: id.to_string(),
+            agent_type: agent_type.to_string(),
+            description: description.to_string(),
+            status: "stopped".to_string(),
+            summary: report,
+            duration_ms,
+            turns: 0,
+            tool_calls,
+        },
+    );
+    (
+        format!(
+            "The user stopped subagent '{agent_type}' ({description}) before it finished; it has no report. Do not start it again unless the user asks; carry on without it, or ask the user how to proceed.\n\n[agent_id: {id}]"
+        ),
+        false,
+    )
+}
+
 /// Estimated tokens a subagent streamed, reported at most every 250 ms.
 /// Local servers send about one token per delta; chunkier streams are
 /// estimated at four characters per token.
@@ -3323,6 +3540,23 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 mod tests {
     use super::*;
     use crate::mock_server::{MockServer, Reply};
+
+    #[test]
+    fn the_reviewer_sees_the_commands_that_worked() {
+        let call = |id: &str, command: &str| Block::ToolUse {
+            id: id.into(),
+            name: "Bash".into(),
+            input: json!({"command": command}),
+        };
+        let result = |id: &str, is_error: bool| Block::ToolResult { tool_use_id: id.into(), content: String::new(), is_error };
+        let messages = vec![
+            Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")] },
+            Message { role: "user".into(), content: vec![result("a", true), result("b", false)] },
+            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "cd /w && PYTHONPATH=src python3 -m pytest -q")] },
+            Message { role: "user".into(), content: vec![result("c", false), result("d", false)] },
+        ];
+        assert_eq!(succeeded_commands(&messages, Path::new("/w")), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
+    }
 
     /// A main agent talking to a mock model server.
     fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
@@ -3376,6 +3610,50 @@ mod tests {
             let tokens = body.to_string().len() / 4;
             assert!(tokens < 8_000, "request of ~{tokens} tokens");
         }
+    }
+
+    #[test]
+    fn an_interrupt_keeps_the_results_that_already_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+        let call = |id: &str, name: &str| Block::ToolUse { id: id.into(), name: name.into(), input: json!({}) };
+        agent.messages.push(Message { role: "assistant".into(), content: vec![call("t", "TodoWrite"), call("b", "Bash")] });
+        agent.finished_results.lock().unwrap().push(Block::ToolResult {
+            tool_use_id: "t".into(),
+            content: "Updated 5 todos".into(),
+            is_error: false,
+        });
+        agent.abort_interrupted_turn();
+        let results: Vec<(String, bool)> = agent.messages[1]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolResult { content, is_error, .. } => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results[0], ("Updated 5 todos".to_string(), false));
+        assert!(results[1].1 && results[1].0.starts_with("Interrupted"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn each_prompt_remembers_the_ledger_it_started_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "GoalUpdate".into(), input: json!({"goal": "Train the model"}) },
+            Reply::Text("started".into()),
+            Reply::Text("ok".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        agent.run_turn("train it", &None).await;
+        agent.run_turn("also plot it", &None).await;
+        let states: Vec<(&str, bool)> =
+            agent.prompt_states.iter().map(|(text, state)| (text.as_str(), state.mission.is_some())).collect();
+        // Before "train it" there was no mission; before "also plot it" there was.
+        assert_eq!(states, vec![("train it", false), ("also plot it", true)]);
+        agent.apply_harness_state(agent.prompt_states[0].1.clone());
+        assert!(agent.state.mission.lock().unwrap().is_none());
     }
 
     #[tokio::test]

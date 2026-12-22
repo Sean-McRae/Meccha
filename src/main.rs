@@ -96,13 +96,10 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         .collect();
 
     let resolved = resolve_provider(&provider_overrides(cli))?;
+    meccha::render::set_key_env(resolved.config.key_env_name());
     let app: AppConfigFile = load_app_config().unwrap_or_default();
 
-    let stdin_is_tty = std::io::stdin().is_terminal();
-    let interactive = !cli.print
-        && cli.prompt.is_empty()
-        && cli.input_format == InputFormat::Text
-        && stdin_is_tty;
+    let interactive = runs_interactive(cli);
 
     let mut sources = match &cli.setting_sources {
         Some(value) => SettingSources::parse(value)?,
@@ -347,6 +344,17 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         startup_messages,
         persist,
     })
+}
+
+/// The REPL runs when both ends are a terminal and nothing asked for a
+/// one-shot run: `meccha` and `meccha "first prompt"` open a session (the
+/// prompt becomes its first turn); `-p`, piped stdin, redirected stdout, or
+/// stream-json input answer once and exit.
+fn runs_interactive(cli: &Cli) -> bool {
+    !cli.print
+        && cli.input_format == InputFormat::Text
+        && std::io::stdin().is_terminal()
+        && (cli.prompt.is_empty() || std::io::stdout().is_terminal())
 }
 
 fn print_json(value: &Value) {
@@ -844,7 +852,7 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             row(cli_out::Check::Fail, "Provider reachable", Some(list_ms), "");
             if !json_out {
                 print!("{}", cli_out::check_detail(&meccha::render::friendly_error(&raw), true, color));
-                print!("{}", cli_out::check_detail(&meccha::setup::provider_hint(&raw, &prepared.resolved.source), false, color));
+                print!("{}", cli_out::check_detail(&meccha::setup::provider_hint(&raw, &prepared.resolved.source, &prepared.resolved.config), false, color));
             }
         }
     }
@@ -1475,6 +1483,42 @@ async fn headless_status(
     clear(&mut shown);
 }
 
+/// How long a prompt argument waits for piped stdin to start (or close)
+/// before running without it: a parent that leaves stdin open but never
+/// writes (an IDE, a job runner) must not hang the run.
+const STDIN_WAIT_MS: i32 = 3000;
+
+/// Read piped stdin. Alone it is the prompt, so it is read to the end; next to
+/// a prompt argument it is context, read only if it starts within
+/// [`STDIN_WAIT_MS`].
+fn read_piped_stdin(have_argument: bool) -> Result<Option<String>> {
+    #[cfg(unix)]
+    if have_argument {
+        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd for stdin, which stays open.
+        let ready = unsafe { libc::poll(&mut fd, 1, STDIN_WAIT_MS) };
+        if ready == 0 {
+            eprintln!("meccha: stdin sent nothing in {}s; running without it", STDIN_WAIT_MS / 1000);
+            return Ok(None);
+        }
+    }
+    let _ = have_argument;
+    let mut buffer = String::new();
+    std::io::stdin().read_to_string(&mut buffer).context("reading the prompt from stdin")?;
+    let text = buffer.trim();
+    Ok((!text.is_empty()).then(|| text.to_string()))
+}
+
+/// `git diff | meccha -p "review this"`: the instruction first, then the piped
+/// text it refers to.
+fn join_prompt(argument: &str, piped: &str) -> String {
+    match (argument.trim(), piped.trim()) {
+        (a, "") => a.to_string(),
+        ("", p) => p.to_string(),
+        (a, p) => format!("{a}\n\n{p}"),
+    }
+}
+
 fn extract_stream_prompt(value: &Value) -> Option<String> {
     if let Some(prompt) = value.get("prompt").and_then(|v| v.as_str()) {
         return Some(prompt.to_string());
@@ -1770,7 +1814,8 @@ async fn run(mut cli: Cli) -> Result<i32> {
             }
         }
         let color = term_color_enabled(cli.no_color);
-        run_repl(agent, cli.verbose, color).await?;
+        let first = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
+        run_repl(agent, cli.verbose, color, first).await?;
         return Ok(0);
     }
 
@@ -1829,18 +1874,19 @@ async fn run(mut cli: Cli) -> Result<i32> {
         return Ok(exit_code);
     }
 
-    let prompt = if !cli.prompt.is_empty() {
-        cli.prompt.join(" ")
-    } else if std::io::stdin().is_terminal() {
-        return Err(anyhow!(
-            "no prompt provided. Pass a prompt, pipe text on stdin, or omit -p for interactive mode."
-        ));
+    let argument = cli.prompt.join(" ");
+    let piped = if std::io::stdin().is_terminal() {
+        None
     } else {
-        let mut buffer = String::new();
-        std::io::stdin().read_to_string(&mut buffer)?;
-        buffer.trim().to_string()
+        read_piped_stdin(!argument.trim().is_empty())?
     };
-    if prompt.trim().is_empty() {
+    if argument.trim().is_empty() && piped.is_none() && std::io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "no prompt given · pass one (meccha -p \"…\"), pipe it on stdin, or drop -p for an interactive session"
+        ));
+    }
+    let prompt = join_prompt(&argument, piped.as_deref().unwrap_or(""));
+    if prompt.is_empty() {
         return Err(anyhow!("prompt is empty · pass one with meccha -p \"…\", or pipe text on stdin"));
     }
     let result = run_headless_turn(&mut agent, &prompt, render_opts).await;
@@ -1853,3 +1899,16 @@ async fn run(mut cli: Cli) -> Result<i32> {
 // build the crate with warnings denied.
 #[allow(dead_code)]
 fn _event_type(_: AgentEvent, _: AppState, _: BTreeMap<String, Value>, _: AtomicU64) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piped_input_follows_the_prompt_argument() {
+        assert_eq!(join_prompt("review this", "diff --git a b\n"), "review this\n\ndiff --git a b");
+        assert_eq!(join_prompt("", " task from stdin \n"), "task from stdin");
+        assert_eq!(join_prompt("just this", "  "), "just this");
+        assert_eq!(join_prompt(" ", ""), "");
+    }
+}

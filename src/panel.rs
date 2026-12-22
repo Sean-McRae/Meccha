@@ -154,6 +154,43 @@ pub fn short_names(agents: &[(&str, &str)]) -> Vec<String> {
     names
 }
 
+/// Names already given to agents, by id and description: an agent keeps
+/// its name for its whole life, even as siblings finish and leave the panel
+/// (with one agent left, the words it shared with them would otherwise
+/// become its name: `ui/interactive` turning into `map`).
+static GIVEN_NAMES: Mutex<Vec<((String, String), String)>> = Mutex::new(Vec::new());
+
+/// [`short_names`] for every agent in the panel, reusing each agent's
+/// earlier name and picking new ones only for agents seen for the first time.
+fn stable_names(agents: &[AgentRow]) -> Vec<String> {
+    let fresh = short_names(&agents.iter().map(|a| (a.agent_type.as_str(), a.description.as_str())).collect::<Vec<_>>());
+    let mut given = GIVEN_NAMES.lock().unwrap();
+    let key = |a: &AgentRow| (a.id.clone(), a.description.clone());
+    let mut names: Vec<String> = agents
+        .iter()
+        .map(|a| given.iter().find(|(k, _)| *k == key(a)).map(|(_, n)| n.clone()).unwrap_or_default())
+        .collect();
+    for (index, agent) in agents.iter().enumerate() {
+        if !names[index].is_empty() {
+            continue;
+        }
+        let mut name = fresh[index].clone();
+        let mut k = 2;
+        while names.contains(&name) {
+            name = format!("{}-{k}", theme::truncate_visible(&fresh[index], NAME_MAX - 2));
+            k += 1;
+        }
+        given.push((key(agent), name.clone()));
+        names[index] = name;
+    }
+    // A long session must not grow this without bound.
+    if given.len() > 4096 {
+        let drop = given.len() - 2048;
+        given.drain(..drop);
+    }
+    names
+}
+
 fn file_name(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
     trimmed.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(trimmed)
@@ -312,9 +349,8 @@ pub fn layout(
             order.iter().enumerate().filter(|(p, _)| !chosen.contains(p)).map(|(_, o)| *o).collect();
         (shown, hidden)
     };
-    let names = short_names(
-        &shown.iter().map(|(i, _)| (agents[*i].agent_type.as_str(), agents[*i].description.as_str())).collect::<Vec<_>>(),
-    );
+    let all_names = stable_names(agents);
+    let names: Vec<String> = shown.iter().map(|(i, _)| all_names[*i].clone()).collect();
     let max_depth = shown.iter().map(|(_, d)| *d).max().unwrap_or(0);
     let name_w = names
         .iter()
@@ -376,7 +412,16 @@ pub fn layout(
                 };
                 (text, theme::MUTED)
             }
-            Phase::Done { ok } => ((if *ok { "Done" } else { "Failed" }).to_string(), theme::MUTED),
+            Phase::Done { ok } => {
+                let label = if *ok {
+                    "Done"
+                } else if agent.activity == "Stopped" {
+                    "Stopped"
+                } else {
+                    "Failed"
+                };
+                (label.to_string(), theme::MUTED)
+            }
             Phase::Running => (
                 if agent.activity.is_empty() { "Waiting for model".to_string() } else { agent.activity.clone() },
                 theme::MUTED,
@@ -628,6 +673,48 @@ pub fn cursor_report(row: usize) -> Option<Target> {
     })
 }
 
+// ── Agents for session views ────────────────────────────────────────────────
+
+/// The panel's agents as the live turn last saw them, and how many finished
+/// and collapsed. `None` when no turn is drawing a panel.
+static AGENTS: Mutex<Option<(Vec<AgentRow>, usize)>> = Mutex::new(None);
+
+/// The renderer's current agent rows (`None` when the turn ended), so the
+/// session viewer can show the same panel under its own composer.
+pub fn publish_agents(rows: Option<(Vec<AgentRow>, usize)>) {
+    *AGENTS.lock().unwrap_or_else(|p| p.into_inner()) = rows;
+}
+
+/// The agents a session view lists: the live turn's panel rows, or (after
+/// the turn, while background agents run) the running records.
+pub fn agent_rows(records: &[SubagentRecord]) -> (Vec<AgentRow>, usize) {
+    if let Some(rows) = AGENTS.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        return rows;
+    }
+    let rows: Vec<AgentRow> = records
+        .iter()
+        .filter(|r| r.status == "running")
+        .map(|r| AgentRow {
+            id: r.id.clone(),
+            parent_id: r.parent_id.clone(),
+            agent_type: r.agent_type.clone(),
+            description: r.description.split_whitespace().collect::<Vec<_>>().join(" "),
+            phase: Phase::Running,
+            activity: r
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.kind == "tool")
+                .map(|e| activity_phrase(e.name.as_deref().unwrap_or("Tool"), &e.text))
+                .unwrap_or_default(),
+            elapsed_secs: crate::viewer::lines::record_duration(r) / 1000,
+            tokens: 0,
+        })
+        .collect();
+    let done = records.len() - rows.len();
+    (rows, done)
+}
+
 // ── Viewer source ───────────────────────────────────────────────────────────
 
 /// What the viewer needs to show sessions while a turn runs.
@@ -729,6 +816,16 @@ pub fn open(target: &Target) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_keeps_its_name_when_its_siblings_leave() {
+        let id = |n: &str| format!("stable-names-test-{n}");
+        let a = AgentRow { id: id("a"), description: "Map agent core subsystem".into(), ..agent("", "", Phase::Running) };
+        let b = AgentRow { id: id("b"), description: "Map UI/interactive subsystem".into(), ..agent("", "", Phase::Running) };
+        let both = stable_names(&[a.clone(), b.clone()]);
+        assert_eq!(both[1], "ui/interactive");
+        assert_eq!(stable_names(&[b]), vec![both[1].clone()]);
+    }
 
     fn agent(id: &str, desc: &str, phase: Phase) -> AgentRow {
         AgentRow {

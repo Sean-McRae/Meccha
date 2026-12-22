@@ -54,6 +54,8 @@ pub struct Checkpoint {
 pub struct BackgroundTask {
     pub id: String,
     pub command: String,
+    /// The call's `description` (what the command is for), if it had one.
+    pub description: String,
     pub output_path: PathBuf,
     pub child: Arc<Mutex<Option<Child>>>,
     pub status: Arc<Mutex<String>>,
@@ -68,6 +70,7 @@ impl Clone for BackgroundTask {
         Self {
             id: self.id.clone(),
             command: self.command.clone(),
+            description: self.description.clone(),
             output_path: self.output_path.clone(),
             child: self.child.clone(),
             status: self.status.clone(),
@@ -603,7 +606,8 @@ fn restore_checkpoint(checkpoint: &Checkpoint) -> anyhow::Result<String> {
 }
 
 pub fn list_background_tasks(state: &AppState) -> String {
-    let tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().cloned().collect();
+    let mut tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().cloned().collect();
+    tasks.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
     if tasks.is_empty() {
         return "No background tasks.".to_string();
     }
@@ -1253,7 +1257,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "pattern": {"type": "string", "description": "Regular expression to search for."},
                     "path": {"type": "string", "description": "File or directory to search (default: working directory)."},
-                    "glob": {"type": "string", "description": "Glob filter such as *.rs or src/**/*.ts."},
+                    "glob": {"type": "string", "description": "Glob filter such as *.rs or src/**/*.ts; a leading ! excludes instead (!*_test.go)."},
                     "type": {"type": "string", "description": "File type shortcut."},
                     "output_mode": {"type": "string", "enum": ["files_with_matches", "content", "count"], "default": "files_with_matches"},
                     "-i": {"type": "boolean", "description": "Case-insensitive search."},

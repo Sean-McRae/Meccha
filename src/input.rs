@@ -48,6 +48,55 @@ impl TermiosGuard {
     }
 }
 
+/// While a command runs between prompts the terminal is in its normal
+/// mode, so keys typed ahead would be echoed into the transcript as raw
+/// text (`^[todo`). This keeps them unseen; they stay buffered and reach
+/// the composer when it opens. Restores the terminal on drop.
+pub struct QuietTypeahead(Option<libc::termios>);
+
+pub fn quiet_typeahead() -> QuietTypeahead {
+    if !std::io::stdin().is_terminal() {
+        return QuietTypeahead(None);
+    }
+    let mut original: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 || original.c_lflag & libc::ECHO == 0 {
+        return QuietTypeahead(None);
+    }
+    let mut quiet = original;
+    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) } != 0 {
+        return QuietTypeahead(None);
+    }
+    QuietTypeahead(Some(original))
+}
+
+impl QuietTypeahead {
+    /// Run `f` (a program the user talks to, such as an editor) with the
+    /// terminal as it was.
+    pub fn echoing<T>(f: impl FnOnce() -> T) -> T {
+        let mut current: libc::termios = unsafe { std::mem::zeroed() };
+        let saved = std::io::stdin().is_terminal() && unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut current) } == 0;
+        if saved {
+            let mut echo = current;
+            echo.c_lflag |= libc::ECHO;
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &echo) };
+        }
+        let out = f();
+        if saved {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current) };
+        }
+        out
+    }
+}
+
+impl Drop for QuietTypeahead {
+    fn drop(&mut self) {
+        if let Some(original) = &self.0 {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, original) };
+        }
+    }
+}
+
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
         unsafe {
@@ -248,15 +297,18 @@ fn read_raw_byte(timeout_ms: i32) -> RawRead {
     }
 }
 
+/// Longest wait between the bytes of one escape sequence or UTF-8 character.
+/// Windows Terminal/ConPTY (WSL) and SSH can deliver a sequence in pieces;
+/// a piece that arrives late must still belong to its sequence, never leak
+/// into the draft as text.
+const SEQ_GAP_MS: i32 = 75;
+
 /// Decode one key whose first byte is `first`. `next(timeout_ms)` returns the
 /// following byte, or `None` when nothing arrives in time. A lone Esc is told
 /// apart from an escape sequence by the short gap after it.
 fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
-    const SEQ_GAP_MS: i32 = 30;
     // A lone Esc interrupts the turn, so be generous before deciding an Esc
-    // stands alone: Windows Terminal/ConPTY (WSL) and SSH can deliver an
-    // arrow key's `ESC [ A` in pieces, and a split sequence must never read as
-    // Esc. 75ms is still well below what a person perceives as lag.
+    // stands alone (75ms is still well below what a person perceives as lag).
     const ESC_ALONE_MS: i32 = 75;
     match first {
         0x1b => {
@@ -265,21 +317,23 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
             };
             match second {
                 b'[' => decode_csi(next),
-                b'O' => match next(SEQ_GAP_MS) {
-                    Some(b'A') => Key::Up,
-                    Some(b'B') => Key::Down,
-                    Some(b'C') => Key::Right,
-                    Some(b'D') => Key::Left,
-                    Some(b'H') => Key::Home,
-                    Some(b'F') => Key::End,
-                    Some(b'M') => Key::Enter,
-                    _ => Key::Unknown,
-                },
+                b'O' => decode_ss3(next),
+                // OSC, DCS, APC, PM, SOS: a string up to BEL or ST. Never
+                // typed, but consumed whole so none of it reaches the draft.
+                b']' | b'P' | b'_' | b'^' | b'X' => {
+                    skip_string_sequence(next);
+                    Key::Unknown
+                }
                 b'\r' | b'\n' => Key::AltEnter,
                 b'b' => Key::WordLeft,
                 b'f' => Key::WordRight,
                 0x1b => Key::Esc,
-                0x7f => Key::Ctrl('w'),
+                0x7f | 0x08 => Key::Ctrl('w'),
+                // Alt + a multi-byte character: consume the whole character.
+                b if b >= 0xc0 => {
+                    let _ = decode_key(b, next);
+                    Key::Unknown
+                }
                 _ => Key::Unknown,
             }
         }
@@ -316,19 +370,100 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
     }
 }
 
+/// Consume an OSC/DCS-style string through its terminator (BEL or `ESC \\`).
+fn skip_string_sequence(next: &mut dyn FnMut(i32) -> Option<u8>) {
+    let mut prev = 0u8;
+    for _ in 0..4096 {
+        match next(SEQ_GAP_MS) {
+            None | Some(0x07) => return,
+            Some(b'\\') if prev == 0x1b => return,
+            Some(byte) => prev = byte,
+        }
+    }
+}
+
+/// `ESC O` sequences (SS3): arrows and Home/End in application mode, F1–F4,
+/// keypad Enter. Modifier digits (`ESC O 5 D`) are consumed with the key.
+fn decode_ss3(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
+    let mut modifier = 0u8;
+    for _ in 0..8 {
+        match next(SEQ_GAP_MS) {
+            Some(digit @ b'0'..=b'9') => modifier = modifier.saturating_mul(10).saturating_add(digit - b'0'),
+            Some(b';') => {}
+            Some(final_byte) => return arrow_key(final_byte, modifier),
+            None => return Key::Unknown,
+        }
+    }
+    Key::Unknown
+}
+
+/// An arrow or Home/End final byte with an xterm modifier parameter
+/// (`m - 1` is a bit set: shift 1, alt 2, ctrl 4). Alt or Ctrl with
+/// Left/Right moves by word.
+fn arrow_key(final_byte: u8, modifier: u8) -> Key {
+    let word = modifier.saturating_sub(1) & 0b110 != 0;
+    match final_byte {
+        b'A' => Key::Up,
+        b'B' => Key::Down,
+        b'C' if word => Key::WordRight,
+        b'D' if word => Key::WordLeft,
+        b'C' => Key::Right,
+        b'D' => Key::Left,
+        b'H' => Key::Home,
+        b'F' => Key::End,
+        b'M' => Key::Enter,
+        _ => Key::Unknown,
+    }
+}
+
+/// A key reported with its code point and modifiers, as terminals do under
+/// the kitty keyboard protocol (`CSI code ; mod u`) or xterm's
+/// modifyOtherKeys (`CSI 27 ; mod ; code ~`). Shift/Alt/Ctrl+Enter insert a
+/// newline, like Alt+Enter.
+fn coded_key(code: u32, modifier: u8) -> Key {
+    let bits = modifier.saturating_sub(1);
+    let (shift, alt, ctrl) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+    match code {
+        13 if shift || alt || ctrl => Key::AltEnter,
+        13 => Key::Enter,
+        9 if shift => Key::BackTab,
+        9 => Key::Tab,
+        27 => Key::Esc,
+        8 | 127 if alt || ctrl => Key::Ctrl('w'),
+        8 | 127 => Key::Backspace,
+        _ => match char::from_u32(code) {
+            Some(ch) if ctrl && ch.is_ascii_alphabetic() => Key::Ctrl(ch.to_ascii_lowercase()),
+            Some('b') if alt => Key::WordLeft,
+            Some('f') if alt => Key::WordRight,
+            Some(ch) if !ch.is_control() && !ctrl && !alt => Key::Char(ch),
+            _ => Key::Unknown,
+        },
+    }
+}
+
 fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
     let mut params = String::new();
     let final_byte = loop {
-        let Some(byte) = next(30) else {
+        let Some(byte) = next(SEQ_GAP_MS) else {
             return Key::Unknown;
         };
+        // Linux console F1–F5: `ESC [ [ A`.
+        if byte == b'[' && params.is_empty() {
+            let _ = next(SEQ_GAP_MS);
+            return Key::Unknown;
+        }
         if (0x40..=0x7e).contains(&byte) {
             break byte;
         }
-        if params.len() > 24 {
+        if !(0x20..=0x3f).contains(&byte) {
+            // Not part of a CSI sequence: the sequence was cut short.
             return Key::Unknown;
         }
-        params.push(byte as char);
+        // An over-long sequence is still consumed to its end, so its tail
+        // never reaches the draft as text.
+        if params.len() < 64 {
+            params.push(byte as char);
+        }
     };
     let first_param = params.split(';').next().unwrap_or("");
     if let Some(mouse) = params.strip_prefix('<') {
@@ -349,30 +484,18 @@ fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
             return Key::CursorPos { row: *row, col: *col };
         }
     }
-    // `ESC [ 1 ; m D`: an arrow with modifiers (m - 1 is a bit set: shift 1,
-    // alt 2, ctrl 4). Alt or Ctrl with Left/Right moves by word.
-    let word_mod = params
-        .split(';')
-        .nth(1)
-        .and_then(|m| m.parse::<u8>().ok())
-        .map(|m| m.saturating_sub(1) & 0b110 != 0)
-        .unwrap_or(false);
+    let modifier = csi_numbers(&params).get(1).copied().unwrap_or(1).min(255) as u8;
     match final_byte {
-        b'A' => Key::Up,
-        b'B' => Key::Down,
-        b'C' if word_mod => Key::WordRight,
-        b'D' if word_mod => Key::WordLeft,
-        b'C' => Key::Right,
-        b'D' => Key::Left,
-        b'H' => Key::Home,
-        b'F' => Key::End,
+        b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => arrow_key(final_byte, modifier),
         b'Z' => Key::BackTab,
+        b'u' => coded_csi_key(&params, final_byte),
         b'~' => match first_param {
             "1" | "7" => Key::Home,
             "4" | "8" => Key::End,
             "3" => Key::Delete,
             "5" => Key::PageUp,
             "6" => Key::PageDown,
+            "27" => coded_csi_key(&params, final_byte),
             "200" => Key::Paste(read_paste(next)),
             _ => Key::Unknown,
         },
@@ -380,21 +503,99 @@ fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
     }
 }
 
-/// Collect a bracketed paste up to the closing `ESC [ 201 ~`.
+fn csi_numbers(params: &str) -> Vec<u32> {
+    params.split(';').map(|n| n.split(':').next().unwrap_or("").parse().unwrap_or(0)).collect()
+}
+
+/// A key the terminal reported by code point (`CSI code ; mod u`, or
+/// `CSI 27 ; mod ; code ~`), from the sequence's parameter bytes and final
+/// byte. Shared with the idle composer, whose line editor cannot parse
+/// these sequences itself.
+pub(crate) fn coded_csi_key(params: &str, final_byte: u8) -> Key {
+    let nums = csi_numbers(params);
+    let modifier = nums.get(1).copied().unwrap_or(1).min(255) as u8;
+    match final_byte {
+        b'u' if !params.starts_with(['?', '>', '=']) => coded_key(nums[0], modifier),
+        b'~' if nums.first() == Some(&27) => coded_key(nums.get(2).copied().unwrap_or(0), modifier),
+        _ => Key::Unknown,
+    }
+}
+
+/// Collect a bracketed paste up to the closing `ESC [ 201 ~`. Text past the
+/// size cap is read and dropped, so it never arrives as typed keys (a
+/// newline in it would send a message). Escape sequences and control
+/// characters inside are removed.
 fn read_paste(next: &mut dyn FnMut(i32) -> Option<u8>) -> String {
     const END: &[u8] = b"\x1b[201~";
+    const CAP: usize = 4 << 20;
     let mut bytes: Vec<u8> = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
     while let Some(byte) = next(500) {
-        bytes.push(byte);
-        if bytes.ends_with(END) {
-            bytes.truncate(bytes.len() - END.len());
-            break;
-        }
-        if bytes.len() > 1 << 20 {
-            break;
+        if bytes.len() < CAP {
+            bytes.push(byte);
+            if bytes.ends_with(END) {
+                bytes.truncate(bytes.len() - END.len());
+                break;
+            }
+        } else {
+            tail.push(byte);
+            if tail.len() > END.len() {
+                tail.remove(0);
+            }
+            if tail == END {
+                break;
+            }
         }
     }
-    String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n")
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
+    strip_terminal_sequences(&text)
+}
+
+/// Remove what a terminal would interpret rather than show: escape
+/// sequences (CSI, OSC and other string sequences, two-byte escapes), C0
+/// and C1 control characters and DEL. Newlines and tabs stay.
+pub fn strip_terminal_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    // Parameters and intermediates, then one final byte.
+                    while let Some(&c) = chars.peek() {
+                        chars.next();
+                        if ('\u{40}'..='\u{7e}').contains(&c) || !('\u{20}'..='\u{3f}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    let mut prev = ' ';
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                            break;
+                        }
+                        prev = c;
+                    }
+                }
+                Some('(' | ')' | '*' | '+' | '#' | '%') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{9b}' => {
+                while let Some(c) = chars.next() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Read the next key from the terminal, polling `stop` so the reader thread
@@ -416,6 +617,13 @@ fn read_key_stoppable(stop: Option<&AtomicBool>) -> KeyInput {
             }
         }
     }
+}
+
+/// Read one key from a terminal already in raw mode (the full-screen
+/// viewer), decoded like the composer's keys: pastes, mouse reports, word
+/// moves. `Ok(None)` after `timeout`; `Err(())` when stdin closed.
+pub fn read_key(timeout: Duration) -> Result<Option<Key>, ()> {
+    read_key_timeout(timeout)
 }
 
 /// Read one key directly from the terminal with a timeout (`None` on timeout).
@@ -497,12 +705,20 @@ impl SessionState {
             // Shift+Tab cycles the permission mode of the running agent; the
             // next permission check reads it.
             Key::BackTab => cycle_turn_mode(),
+            // Ctrl+Z stops Meccha until `fg`, the turn included.
+            Key::Ctrl('z') => {
+                suspend();
+            }
+            // Ctrl+L clears the screen; the live region is redrawn at the top.
+            Key::Ctrl('l') => clear_screen_live(),
             _ if !self.steer_enabled.load(Ordering::SeqCst) => {}
             Key::Enter => {
                 let message = {
                     let mut buffer = self.steer_buffer.lock().unwrap();
                     buffer.take().trim().to_string()
                 };
+                // Queued text keeps its paste chips (they read better in the
+                // queue); they expand when the message reaches the model.
                 if message.starts_with('/') {
                     // Slash commands run after the turn; never sent to the model.
                     QUEUED_COMMANDS.lock().unwrap().push(message);
@@ -514,11 +730,18 @@ impl SessionState {
             Key::AltEnter | Key::Ctrl('j') => {
                 self.steer_buffer.lock().unwrap().insert_text("\n");
             }
-            // ↑ on an empty composer takes the newest queued message (or
-            // queued command) back for editing.
+            // Pastes and chip-aware Backspace, as in every composer.
+            key @ (Key::Paste(_) | Key::Backspace) => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                composer_edit(&mut self.steer_buffer.lock().unwrap(), &key, &cwd);
+            }
+            // ↑ moves up a line in a multi-line draft; on an empty composer
+            // it takes the newest queued message (or queued command) back
+            // for editing.
             Key::Up => {
                 let mut buffer = self.steer_buffer.lock().unwrap();
-                if buffer.text.is_empty() {
+                if buffer.move_line(true) {
+                } else if buffer.text.is_empty() {
                     if let Some(last) = self.steers.lock().unwrap().pop_back() {
                         buffer.set(last);
                     } else if let Some(last) = QUEUED_COMMANDS.lock().unwrap().pop() {
@@ -754,6 +977,9 @@ pub fn wait_prompt_ready(timeout: Duration) {
 pub struct KeyReader {
     session: Option<Arc<InputSession>>,
     _guard: Option<TermiosGuard>,
+    /// Bracketed paste was turned on for this reader (no turn running), so
+    /// a pasted newline never confirms a choice.
+    paste: bool,
 }
 
 impl KeyReader {
@@ -766,13 +992,19 @@ impl KeyReader {
                 return Some(Self {
                     session: Some(session),
                     _guard: None,
+                    paste: false,
                 });
             }
         }
         let guard = TermiosGuard::enter()?;
+        let paste = std::io::stdout().is_terminal() && !PASTE_ON.swap(true, Ordering::SeqCst);
+        if paste {
+            write_stdout_raw("\x1b[?2004h");
+        }
         Some(Self {
             session: None,
             _guard: Some(guard),
+            paste,
         })
     }
 
@@ -798,7 +1030,343 @@ impl Drop for KeyReader {
             session.state.queue.lock().unwrap().clear();
             session.state.prompt_active.store(false, Ordering::SeqCst);
         }
+        if self.paste {
+            write_stdout_raw("\x1b[?2004l");
+            PASTE_ON.store(false, Ordering::SeqCst);
+        }
     }
+}
+
+fn write_stdout_raw(seq: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
+// ── Suspend (Ctrl+Z) and clear (Ctrl+L) ─────────────────────────────────────
+
+/// Set while Meccha is stopped by Ctrl+Z: output is deferred, nothing draws.
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a shell with job control can bring Meccha back after it stops:
+/// Meccha's process group owns the terminal, and its parent (the shell)
+/// sits in another group of the same session. Stopping otherwise would
+/// leave nobody to send `fg`.
+pub(crate) fn can_suspend() -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    unsafe {
+        let group = libc::getpgrp();
+        let parent = libc::getppid();
+        libc::tcgetpgrp(libc::STDIN_FILENO) == group
+            && libc::getpgid(parent) != group
+            && libc::getsid(parent) == libc::getsid(0)
+    }
+}
+
+/// Ctrl+Z: hand the terminal back to the shell in the state Meccha found it
+/// (cooked mode, cursor shown, bracketed paste and mouse off), stop until
+/// `fg`, then take it back. Callers redraw what they own afterwards. Does
+/// nothing (returns false) when no shell could resume Meccha.
+pub fn suspend() -> bool {
+    if !can_suspend() || SUSPENDED.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    crate::panel::unfocus();
+    {
+        let mut out = std::io::stdout().lock();
+        let mut live = LIVE.lock().unwrap();
+        let mut buf = String::new();
+        if !live.drawn.is_empty() {
+            buf.push_str(&to_region_top(&live, screen_width()));
+            buf.push_str(CLEAR_BELOW);
+            live.drawn.clear();
+        } else if !AT_LINE_START.load(Ordering::SeqCst) {
+            buf.push_str("\r\n");
+        }
+        buf.push_str("\x1b[0m");
+        buf.push_str(crate::panel::mouse_off_sequence());
+        if PASTE_ON.load(Ordering::SeqCst) {
+            buf.push_str("\x1b[?2004l");
+        }
+        buf.push_str("\x1b[?25h");
+        buf.push_str(&crate::theme::paint_hex(crate::theme::MUTED, "Meccha is suspended · run fg to bring it back", true));
+        buf.push_str("\x1b[0m\r\n");
+        CURSOR_HIDDEN.store(false, Ordering::SeqCst);
+        let _ = out.write_all(buf.as_bytes());
+        let _ = out.flush();
+    }
+    let mut current: libc::termios = unsafe { std::mem::zeroed() };
+    let have_current = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut current) } == 0;
+    let cooked = match STARTUP_TERMIOS.get() {
+        Some(Some(startup)) => Some(*startup),
+        _ => have_current.then(|| {
+            let mut cooked = current;
+            cooked.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN;
+            cooked.c_iflag |= libc::IXON | libc::ICRNL;
+            cooked
+        }),
+    };
+    unsafe {
+        if let Some(cooked) = cooked {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &cooked);
+        }
+        // The whole group stops; the kernel may stop this thread only
+        // after it has run on (writing the frame and raw mode meant for
+        // after `fg`), so the signal is also raised on this thread, which
+        // stops here before the next instruction.
+        libc::kill(0, libc::SIGTSTP);
+        libc::raise(libc::SIGTSTP);
+        // Running again (`fg`).
+        if have_current {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current);
+        }
+    }
+    if PASTE_ON.load(Ordering::SeqCst) {
+        write_stdout_raw("\x1b[?2004h");
+    }
+    AT_LINE_START.store(true, Ordering::SeqCst);
+    SUSPENDED.store(false, Ordering::SeqCst);
+    flush_deferred_output();
+    true
+}
+
+/// Ctrl+L during a turn: clear the screen (scrollback keeps everything) and
+/// redraw the live region at the top, as the idle composer does.
+fn clear_screen_live() {
+    if dialog_active() || !std::io::stdout().is_terminal() {
+        return;
+    }
+    {
+        let mut live = LIVE.lock().unwrap();
+        if !live.drawn.is_empty() {
+            let mut buf = to_region_top(&live, screen_width());
+            buf.push_str(CLEAR_BELOW);
+            write_stdout_raw(&buf);
+            live.drawn.clear();
+        }
+    }
+    crate::theme::clear_screen(true);
+    AT_LINE_START.store(true, Ordering::SeqCst);
+    draw_bottom_line();
+}
+
+// ── Pastes ──────────────────────────────────────────────────────────────────
+
+/// Texts behind `[Pasted text #N …]` chips, for the whole session, shared by
+/// the idle composer and the one live during a turn (a chip typed in one
+/// can be sent from the other). `#1` is index 0.
+static PASTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Pastes over 8 lines or 800 characters collapse to a chip.
+pub fn is_large_paste(text: &str) -> bool {
+    text.lines().count() > 8 || text.chars().count() > 800
+}
+
+/// `[Pasted text #1 +150 lines]` (Claude Code's wording).
+pub fn paste_chip(id: usize, text: &str) -> String {
+    let lines = text.trim_end_matches('\n').lines().count();
+    if lines <= 1 {
+        format!("[Pasted text #{id}]")
+    } else {
+        format!("[Pasted text #{id} +{lines} lines]")
+    }
+}
+
+/// Keep `text` behind a new chip and return the chip.
+pub fn store_paste(text: String) -> String {
+    let mut pastes = PASTES.lock().unwrap_or_else(|p| p.into_inner());
+    pastes.push(text);
+    paste_chip(pastes.len(), &pastes[pastes.len() - 1])
+}
+
+/// Replace paste chips with the text they stand for.
+pub fn expand_pastes(line: &str) -> String {
+    let pastes = PASTES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut out = line.to_string();
+    for (index, text) in pastes.iter().enumerate().rev() {
+        let chip = paste_chip(index + 1, text);
+        if out.contains(&chip) {
+            out = out.replace(&chip, text.trim_end_matches('\n'));
+        }
+    }
+    out
+}
+
+/// Byte length of a paste chip that ends exactly at `pos`, for deleting it
+/// with one Backspace (chips are ASCII, so bytes and chars agree).
+pub fn chip_before(line: &str, pos: usize) -> Option<usize> {
+    let before = line.get(..pos)?;
+    if !before.ends_with(']') {
+        return None;
+    }
+    let pastes = PASTES.lock().unwrap_or_else(|p| p.into_inner());
+    pastes
+        .iter()
+        .enumerate()
+        .map(|(index, text)| paste_chip(index + 1, text))
+        .find(|chip| before.ends_with(chip.as_str()))
+        .map(|chip| chip.len())
+}
+
+/// What a bracketed paste puts in a composer: dragged-in files become
+/// mentions, a large paste becomes a chip, anything else is inserted as is
+/// (minus terminal sequences and the newline a copied line drags along).
+pub fn paste_insert(text: &str, cwd: &std::path::Path) -> String {
+    let text = strip_terminal_sequences(&text.replace("\r\n", "\n").replace('\r', "\n"));
+    if let Some(mentions) = dropped_paths(&text, cwd) {
+        return mentions;
+    }
+    if is_large_paste(&text) {
+        return store_paste(text);
+    }
+    text.strip_suffix('\n').unwrap_or(&text).to_string()
+}
+
+/// The editing every composer shares beyond plain keys (the mid-turn one
+/// and a subagent's session view; the idle one does the same through its
+/// line editor): a large paste becomes a `[Pasted text #N +M lines]` chip,
+/// a dragged-in file becomes an @-mention, and one Backspace removes a whole
+/// chip. Returns false for any other key.
+pub(crate) fn composer_edit(editor: &mut LineEditor, key: &Key, cwd: &std::path::Path) -> bool {
+    match key {
+        Key::Paste(text) => {
+            let insert = paste_insert(text, cwd);
+            editor.insert_text(&insert);
+            true
+        }
+        Key::Backspace => {
+            let cursor = editor.cursor;
+            match chip_before(&editor.text, cursor) {
+                Some(len) => {
+                    editor.text.replace_range(cursor - len..cursor, "");
+                    editor.cursor = cursor - len;
+                }
+                None => {
+                    let _ = editor.apply(&Key::Backspace);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Split a paste the way a shell would (quotes, backslash escapes), for
+/// paths dropped onto the terminal.
+fn shell_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = text.trim().chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => word.push(chars.next()?),
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.push(chars.next()?);
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// A path as a terminal drops it: absolute, `~/…`, a `file://` URI, or a
+/// Windows path (Windows Terminal on WSL) reachable under `/mnt`.
+fn dropped_path(word: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let path = if let Some(uri) = word.strip_prefix("file://") {
+        let uri = uri.strip_prefix("localhost").unwrap_or(uri);
+        PathBuf::from(percent_decode(uri)?)
+    } else if let Some(rest) = word.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else if word.starts_with('/') {
+        PathBuf::from(word)
+    } else {
+        let bytes = word.as_bytes();
+        if bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            PathBuf::from(format!("/mnt/{drive}/{}", word[3..].replace('\\', "/")))
+        } else {
+            return None;
+        }
+    };
+    path.exists().then_some(path)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut iter = text.bytes();
+    while let Some(byte) = iter.next() {
+        if byte == b'%' {
+            let hex = [iter.next()?, iter.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// When a paste is nothing but existing files dropped onto the terminal,
+/// the text to insert instead: each file as an `@`-mention (relative to the
+/// project when inside it), or a quoted path when it contains spaces, then
+/// a space so typing can go on.
+pub fn dropped_paths(text: &str, cwd: &std::path::Path) -> Option<String> {
+    if text.trim().is_empty() || text.trim().contains('\n') {
+        return None;
+    }
+    let words = shell_words(text)?;
+    if words.is_empty() || words.len() > 32 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for word in &words {
+        let path = dropped_path(word)?;
+        let shown = match path.strip_prefix(cwd) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().to_string(),
+            _ => path.to_string_lossy().to_string(),
+        };
+        let shown = if path.is_dir() && !shown.ends_with('/') { format!("{shown}/") } else { shown };
+        out.push(if shown.chars().any(char::is_whitespace) {
+            format!("\"{}\"", shown.replace('"', "\\\""))
+        } else {
+            format!("@{shown}")
+        });
+    }
+    Some(format!("{} ", out.join(" ")))
 }
 
 /// Read a dialog or selection line with Esc to cancel and Ctrl+C to interrupt.
@@ -829,7 +1397,7 @@ pub fn read_line_prompt() -> LineOutcome {
 }
 
 /// A single-line editor: insert anywhere, ←/→/Home/End, Backspace/Delete,
-/// Ctrl+U/Ctrl+W, and pastes (newlines become spaces). Echo is written
+/// Ctrl+U/K/W/Y, and pastes (newlines become spaces). Echo is written
 /// incrementally; the final echo chunk (newline or `^C`) is returned so the
 /// caller can write it after the outcome is known.
 fn read_line_from(mut next: impl FnMut() -> Option<Key>) -> (LineOutcome, String) {
@@ -859,12 +1427,18 @@ fn read_line_from(mut next: impl FnMut() -> Option<Key>) -> (LineOutcome, String
 /// One implementation serves every raw-mode text field: dialog inputs
 /// (single line) and the composer that stays live while a turn runs
 /// (`multiline`: pastes keep their newlines, Home/End/Ctrl+U/Ctrl+K act on
-/// the cursor's line).
+/// the cursor's line, ↑/↓ move between lines).
+///
+/// The keys are the readline ones the idle composer has: Ctrl+A/E, Ctrl+B/F,
+/// Alt+B/F, Ctrl+D (delete forward), Ctrl+W/U/K cut and Ctrl+Y pastes the
+/// last cut back.
 #[derive(Default)]
 pub(crate) struct LineEditor {
     pub(crate) text: String,
     pub(crate) cursor: usize,
     pub(crate) multiline: bool,
+    /// The last text cut with Ctrl+W/U/K, for Ctrl+Y.
+    killed: String,
 }
 
 /// Byte index of the start of the word before `cursor` (Alt+Left).
@@ -920,6 +1494,51 @@ impl LineEditor {
         self.cursor += s.len();
     }
 
+    /// Move the cursor to the previous (`up`) or next line of a multi-line
+    /// draft, keeping its column where the line is long enough. False on
+    /// the first (last) line, so the caller can give ↑/↓ their other use.
+    pub(crate) fn move_line(&mut self, up: bool) -> bool {
+        if !self.multiline {
+            return false;
+        }
+        let start = self.line_start();
+        let column = crate::theme::str_width(&self.text[start..self.cursor]);
+        let (from, to) = if up {
+            if start == 0 {
+                return false;
+            }
+            let end = start - 1;
+            (self.text[..end].rfind('\n').map(|i| i + 1).unwrap_or(0), end)
+        } else {
+            let end = self.line_end();
+            if end == self.text.len() {
+                return false;
+            }
+            let from = end + 1;
+            (from, self.text[from..].find('\n').map(|i| from + i).unwrap_or(self.text.len()))
+        };
+        let mut at = from;
+        let mut width = 0;
+        for (index, ch) in self.text[from..to].char_indices() {
+            let w = crate::theme::str_width(ch.encode_utf8(&mut [0; 4]));
+            if width + w > column {
+                break;
+            }
+            width += w;
+            at = from + index + ch.len_utf8();
+        }
+        self.cursor = at;
+        true
+    }
+
+    /// Cut `range` (Ctrl+W/U/K), remembering it for Ctrl+Y.
+    fn cut(&mut self, range: std::ops::Range<usize>) {
+        if !range.is_empty() {
+            self.killed = self.text[range.clone()].to_string();
+        }
+        self.text.replace_range(range, "");
+    }
+
     /// Start of the cursor's line (0 unless multiline).
     fn line_start(&self) -> usize {
         self.text[..self.cursor].rfind('\n').map(|i| i + 1).unwrap_or(0)
@@ -956,18 +1575,20 @@ impl LineEditor {
     pub(crate) fn apply(&mut self, key: &Key) -> String {
         match key {
             Key::Char(ch) => self.insert(&ch.to_string()),
-            Key::Paste(text) if self.multiline => {
-                let clean: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
-                self.insert(&clean)
-            }
+            Key::Paste(text) if self.multiline => self.insert(&strip_terminal_sequences(text)),
             Key::Paste(text) => {
-                let flat: String = text
+                let flat: String = strip_terminal_sequences(text)
                     .chars()
                     .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
-                    .filter(|c| !c.is_control())
                     .collect();
                 self.insert(&flat)
             }
+            Key::Ctrl('y') => {
+                let killed = self.killed.clone();
+                self.insert(&killed)
+            }
+            Key::Up if self.move_line(true) => String::new(),
+            Key::Down if self.move_line(false) => String::new(),
             Key::Backspace | Key::Ctrl('h') => {
                 let Some(prev) = self.prev_boundary() else {
                     return String::new();
@@ -977,7 +1598,7 @@ impl LineEditor {
                 self.cursor = prev;
                 self.redraw_tail(prev, removed, removed)
             }
-            Key::Delete => {
+            Key::Delete | Key::Ctrl('d') => {
                 let Some(next) = self.next_boundary() else {
                     return String::new();
                 };
@@ -1028,20 +1649,20 @@ impl LineEditor {
             Key::Ctrl('u') => {
                 let start = self.line_start();
                 let removed = crate::theme::str_width(&self.text[start..self.cursor]);
-                self.text.replace_range(start..self.cursor, "");
+                self.cut(start..self.cursor);
                 self.cursor = start;
                 self.redraw_tail(start, removed, removed)
             }
             Key::Ctrl('k') => {
                 let end = self.line_end();
                 let removed = crate::theme::str_width(&self.text[self.cursor..end]);
-                self.text.replace_range(self.cursor..end, "");
+                self.cut(self.cursor..end);
                 self.redraw_tail(self.cursor, 0, removed)
             }
             Key::Ctrl('w') => {
                 let cut = delete_word_before(&self.text, self.cursor);
                 let removed = crate::theme::str_width(&self.text[cut..self.cursor]);
-                self.text.replace_range(cut..self.cursor, "");
+                self.cut(cut..self.cursor);
                 self.cursor = cut;
                 self.redraw_tail(cut, removed, removed)
             }
@@ -1125,7 +1746,7 @@ pub fn begin_live_region() {
 /// True while a permission or question dialog, or the agent panel's
 /// full-screen viewer, owns the screen.
 pub fn dialog_active() -> bool {
-    DIALOG_ACTIVE.load(Ordering::SeqCst) || VIEWER_ACTIVE.load(Ordering::SeqCst)
+    DIALOG_ACTIVE.load(Ordering::SeqCst) || VIEWER_ACTIVE.load(Ordering::SeqCst) || SUSPENDED.load(Ordering::SeqCst)
 }
 
 /// The agent panel opened the full-screen viewer mid-turn: like a dialog,
@@ -1186,6 +1807,9 @@ pub fn retract_rows(rows: usize) -> bool {
     }
     let mut out = std::io::stdout().lock();
     let mut live = LIVE.lock().unwrap();
+    if !can_draw() {
+        return false;
+    }
     let width = screen_width();
     let mut buf = String::from(SYNC_BEGIN);
     if !live.drawn.is_empty() {
@@ -1325,10 +1949,16 @@ pub fn write_stdout(text: &str) {
         DEFERRED.lock().unwrap().push_str(text);
         return;
     }
-    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
     let rendered = crate::theme::paint_canvas(text, true);
     let mut out = std::io::stdout().lock();
     let mut live = LIVE.lock().unwrap();
+    // Checked again under the locks: a dialog or Ctrl+Z may have taken the
+    // screen while this thread waited for them.
+    if dialog_active() {
+        DEFERRED.lock().unwrap().push_str(text);
+        return;
+    }
+    SCROLLBACK_SEQ.fetch_add(1, Ordering::SeqCst);
     let width = screen_width();
     let mut buf = String::with_capacity(rendered.len() + 256);
     let redraw = !live.drawn.is_empty() || !live.lines.is_empty();
@@ -1385,7 +2015,7 @@ pub fn draw_bottom_line() {
     }
     let mut out = std::io::stdout().lock();
     let mut live = LIVE.lock().unwrap();
-    if live.lines.is_empty() && live.drawn.is_empty() {
+    if (live.lines.is_empty() && live.drawn.is_empty()) || !can_draw() {
         return;
     }
     let width = screen_width();
@@ -1441,13 +2071,13 @@ mod live_tests {
         assert_eq!(queued_command_count(), 0);
     }
 
-    fn type_keys(session: &InputSession, keys: &[Key]) {
+    pub(super) fn type_keys(session: &InputSession, keys: &[Key]) {
         for key in keys {
             session.state.handle_key(KeyInput::Key(key.clone()));
         }
     }
 
-    fn draft(session: &InputSession) -> (String, usize) {
+    pub(super) fn draft(session: &InputSession) -> (String, usize) {
         let editor = session.state.steer_buffer.lock().unwrap();
         (editor.text.clone(), editor.cursor)
     }
@@ -1648,7 +2278,7 @@ pub fn drain_steers() -> Vec<String> {
     let mut out = Vec::new();
     let mut steers = session.state.steers.lock().unwrap();
     while let Some(message) = steers.pop_front() {
-        out.push(message);
+        out.push(expand_pastes(&message));
     }
     out
 }
@@ -1687,6 +2317,7 @@ pub fn steer_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::live_tests::{draft, type_keys};
     use super::*;
 
     fn decode(bytes: &[u8]) -> Key {
@@ -1752,6 +2383,184 @@ mod tests {
         assert_eq!(e.text, "bcx y");
         e.apply(&Key::Ctrl('w'));
         assert_eq!(e.text, "bcx ");
+    }
+
+    /// Decode every key in `bytes`, as the reader thread would.
+    fn decode_all(bytes: &[u8]) -> Vec<Key> {
+        let mut rest: VecDeque<u8> = bytes.iter().copied().collect();
+        let mut keys = Vec::new();
+        while let Some(first) = rest.pop_front() {
+            let mut next = |_: i32| rest.pop_front();
+            keys.push(decode_key(first, &mut next));
+        }
+        keys
+    }
+
+    #[test]
+    fn unknown_sequences_never_leak_as_text() {
+        // F-keys (xterm, rxvt, Linux console), focus reports, an SGR
+        // sequence, an OSC title, DCS, over-long CSI, Alt+multi-byte.
+        for seq in [
+            &b"\x1b[15~"[..],
+            b"\x1b[24;5~",
+            b"\x1bOP",
+            b"\x1b[[A",
+            b"\x1b[[E",
+            b"\x1b[I",
+            b"\x1b[O",
+            b"\x1b[0m",
+            b"\x1b[38;5;196m",
+            b"\x1b]0;title\x07",
+            b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+            b"\x1bPq#0;2;0;0;0\x1b\\",
+            b"\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30m",
+            "\x1bé".as_bytes(),
+        ] {
+            let keys = decode_all(seq);
+            assert!(
+                keys.iter().all(|k| !matches!(k, Key::Char(_) | Key::Paste(_))),
+                "{:?} decoded to {keys:?}",
+                String::from_utf8_lossy(seq)
+            );
+        }
+        // Typing goes on normally right after.
+        assert_eq!(decode_all(b"\x1b[[Ax"), vec![Key::Unknown, Key::Char('x')]);
+    }
+
+    #[test]
+    fn decodes_modified_and_alternate_encodings() {
+        // Application-mode arrows, with modifiers too.
+        assert_eq!(decode(b"\x1bOA"), Key::Up);
+        assert_eq!(decode(b"\x1bOH"), Key::Home);
+        assert_eq!(decode(b"\x1bO5D"), Key::WordLeft);
+        assert_eq!(decode(b"\x1b[1;3D"), Key::WordLeft);
+        assert_eq!(decode(b"\x1b[1;5C"), Key::WordRight);
+        assert_eq!(decode(b"\x1b[1;5A"), Key::Up);
+        assert_eq!(decode(b"\x1b[7~"), Key::Home);
+        assert_eq!(decode(b"\x1b[8~"), Key::End);
+        assert_eq!(decode(b"\x1b[5~"), Key::PageUp);
+        // Kitty keyboard protocol and xterm modifyOtherKeys.
+        assert_eq!(decode(b"\x1b[13;2u"), Key::AltEnter);
+        assert_eq!(decode(b"\x1b[13u"), Key::Enter);
+        assert_eq!(decode(b"\x1b[27;2;13~"), Key::AltEnter);
+        assert_eq!(decode(b"\x1b[99;5u"), Key::Ctrl('c'));
+        assert_eq!(decode(b"\x1b[9;2u"), Key::BackTab);
+        assert_eq!(decode(b"\x1b[27u"), Key::Esc);
+        assert_eq!(decode(b"\x1b[97u"), Key::Char('a'));
+        // Alt+Backspace cuts a word; Ctrl+H is Backspace.
+        assert_eq!(decode(b"\x1b\x7f"), Key::Ctrl('w'));
+        assert_eq!(decode(b"\x08"), Key::Backspace);
+        assert_eq!(decode(b"\x1a"), Key::Ctrl('z'));
+        assert_eq!(decode(b"\x0c"), Key::Ctrl('l'));
+        assert_eq!(decode(b"\x19"), Key::Ctrl('y'));
+    }
+
+    #[test]
+    fn pastes_keep_indentation_and_drop_terminal_sequences() {
+        let code = "fn main() {\r\n    if x {\r\n\ty();\r\n    }\r\n}";
+        let mut bytes = b"\x1b[200~".to_vec();
+        bytes.extend_from_slice(code.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        assert_eq!(decode(&bytes), Key::Paste("fn main() {\n    if x {\n\ty();\n    }\n}".into()));
+        let dirty = b"\x1b[200~red \x1b[31mRED\x1b[0m bell\x07 \x1b]0;t\x07ok\x1b[201~";
+        assert_eq!(decode(dirty), Key::Paste("red RED bell ok".into()));
+        // A paste is one key: nothing after it is lost or doubled.
+        assert_eq!(decode_all(b"\x1b[200~a\nb\x1b[201~c"), vec![Key::Paste("a\nb".into()), Key::Char('c')]);
+    }
+
+    #[test]
+    fn strips_terminal_sequences() {
+        assert_eq!(strip_terminal_sequences("a\x1b[1;31mb\x1b[mc"), "abc");
+        assert_eq!(strip_terminal_sequences("x\x1b]8;;http://e\x1b\\link\x1b]8;;\x1b\\y"), "xlinky");
+        assert_eq!(strip_terminal_sequences("\x1b(Bplain\u{9b}2Jtext\x7f"), "plaintext");
+        assert_eq!(strip_terminal_sequences("tab\tnew\nline"), "tab\tnew\nline");
+        assert_eq!(strip_terminal_sequences("日本 ✓"), "日本 ✓");
+    }
+
+    #[test]
+    fn editor_cuts_yanks_and_deletes_forward() {
+        let mut e = LineEditor::default();
+        e.set("one two three".into());
+        e.apply(&Key::Ctrl('w'));
+        assert_eq!(e.text, "one two ");
+        e.apply(&Key::Ctrl('a'));
+        e.apply(&Key::Ctrl('y'));
+        assert_eq!(e.text, "threeone two ");
+        e.apply(&Key::Ctrl('a'));
+        e.apply(&Key::Ctrl('d'));
+        assert_eq!(e.text, "hreeone two ");
+        e.apply(&Key::Ctrl('k'));
+        assert_eq!(e.text, "");
+        e.apply(&Key::Ctrl('y'));
+        assert_eq!(e.text, "hreeone two ");
+    }
+
+    #[test]
+    fn multiline_editor_moves_between_lines() {
+        let mut e = LineEditor::multiline();
+        e.set("first line\nab\nthird".into());
+        // From the end of `third` (column 5) up to `ab` (shorter: its end).
+        assert!(e.move_line(true));
+        assert_eq!(e.cursor, "first line\nab".len());
+        assert!(e.move_line(true));
+        assert_eq!(e.cursor, 2);
+        assert!(!e.move_line(true));
+        assert!(e.move_line(false));
+        assert_eq!(e.cursor, "first line\nab".len());
+        assert!(e.move_line(false));
+        assert!(!e.move_line(false));
+        // A single-line editor never moves this way.
+        let mut single = LineEditor::default();
+        single.set("a\nb".into());
+        assert!(!single.move_line(true));
+    }
+
+    #[test]
+    fn dropped_files_become_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/main.rs"), "").unwrap();
+        std::fs::write(cwd.join("my notes.md"), "").unwrap();
+        let main = cwd.join("src/main.rs").display().to_string();
+        let notes = cwd.join("my notes.md").display().to_string();
+        assert_eq!(dropped_paths(&main, cwd).as_deref(), Some("@src/main.rs "));
+        assert_eq!(dropped_paths(&format!("'{main}' "), cwd).as_deref(), Some("@src/main.rs "));
+        assert_eq!(dropped_paths(&notes.replace(' ', "\\ "), cwd).as_deref(), Some("\"my notes.md\" "));
+        assert_eq!(dropped_paths(&format!("file://{}", notes.replace(' ', "%20")), cwd).as_deref(), Some("\"my notes.md\" "));
+        assert_eq!(
+            dropped_paths(&format!("{main} '{notes}'"), cwd).as_deref(),
+            Some("@src/main.rs \"my notes.md\" ")
+        );
+        assert_eq!(dropped_paths(&cwd.join("src").display().to_string(), cwd).as_deref(), Some("@src/ "));
+        // Text that merely mentions a path, or a missing file, stays text.
+        assert_eq!(dropped_paths(&format!("see {main}"), cwd), None);
+        assert_eq!(dropped_paths("/no/such/file.rs", cwd), None);
+        assert_eq!(dropped_paths(&format!("{main}\n{main}"), cwd), None);
+    }
+
+    #[test]
+    fn large_pastes_mid_turn_become_chips() {
+        let session = InputSession::new(true);
+        let big: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+        type_keys(&session, &[Key::Char('x'), Key::Char(' '), Key::Paste(big.clone())]);
+        let (text, cursor) = draft(&session);
+        assert!(text.starts_with("x [Pasted text #") && text.ends_with(" +20 lines]"), "{text}");
+        assert_eq!(cursor, text.len());
+        assert_eq!(expand_pastes(&text), format!("x {}", big.trim_end()));
+        // One Backspace removes the whole chip.
+        type_keys(&session, &[Key::Backspace]);
+        assert_eq!(draft(&session).0, "x ");
+        // Small pastes go in as typed, without the trailing newline.
+        type_keys(&session, &[Key::Paste("short\n".into())]);
+        assert_eq!(draft(&session).0, "x short");
+    }
+
+    #[test]
+    fn mid_turn_arrows_move_inside_a_multiline_draft() {
+        let session = InputSession::new(true);
+        type_keys(&session, &[Key::Paste("ab\ncd".into()), Key::Up, Key::Char('X')]);
+        assert_eq!(draft(&session).0, "abX\ncd");
     }
 
     #[test]

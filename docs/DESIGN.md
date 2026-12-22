@@ -80,7 +80,9 @@ transcript viewer (and printed inline with `--verbose`).
 
 Interrupts read `  ⎿  Interrupted · What should Meccha do instead?`
 (under an interrupted subagent block it joins that block's own row:
-`⎿  Interrupted (2 tool uses · 26s) · What should Meccha do instead?`)
+`⎿  Interrupted (2 tool uses · 26s) · What should Meccha do instead?`;
+a subagent's `● Task(…)` row that went to scrollback above its dialog is
+replaced by that block, never printed twice)
 ("Interrupted" in `ERROR`, the rest muted), hanging under an unfinished tool
 call, or as its own block (after a blank line) after anything else. Edit and
 Write headers say `Update(path)`, or `Create(path)` when the file did not
@@ -135,18 +137,29 @@ terminals, drop backgrounds and color only the sign and text.
 - Prose markdown: headings bold (H1 underlined), lists hang-indent under
   their marker (`•`, `◦`, `▪`; numbers kept; `☐`/`☒` for task lists), quotes
   get a `SUBTLE` `▎` bar in muted italic, links read `text (url)`, inline
-  code is `CODE_INLINE`. Fenced code is indented two columns with a light
-  keyword/string/number/comment tint and no border. Tables have a bold
-  header, a `─┼─` rule, `│` between columns, and wrap cells between words to
-  fit; when columns would shrink under ~8 columns the table becomes one
+  code is `CODE_INLINE` (in monochrome it keeps its backticks). Fenced code
+  is indented two columns with a light keyword/string/number/comment tint
+  (`diff` fences tint `+`/`-` lines `SUCCESS`/`ERROR`) and no border; long
+  lines wrap, never clip, with continuation rows hanging two columns past the
+  line's own indent. Tables have a bold header, a `─┼─` rule, `│` between
+  columns, and wrap cells between words to fit, shrinking whichever column
+  costs the fewest extra rows (a long header label wraps before a column of
+  prose); when columns would shrink under ~8 columns the table becomes one
   `Header: value` record per row.
+- Streaming prose never shows markdown it will take back: the unfinished line
+  renders with its open bold/italic/code spans closed, a link shows its label
+  until the target is complete, and a line that is only a marker so far
+  (`-`, `1.`, `##`, `- [ ]`), a fence or a partial table row waits for the
+  rest of the line.
 - Turn end prints nothing for short turns; turns of 30s or more end with a
-  muted `✻ Worked for 54s`. Turn errors lead with the cause and wrap
+  muted `✻ Worked for 54s` (times keep two units: `4m 12s`, `2h 05m`,
+  `3d 4h`). Turn errors lead with the cause and wrap
   (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
   failed: <provider message>`, or `● No API key configured` when no key was
   sent) in `ERROR`, with one actionable `⎿` hint; commands in the hint read
   in primary text, without backticks. Notices are `  · message` (muted) or
-  `  ⚠ message` for warnings; a message sent mid-turn waits as
+  `  ⚠ message` for warnings, wrapped with a hanging indent (never cut,
+  their last words are often what to do next); a message sent mid-turn waits as
   `↳ queued: text` until the current step (response or tool) finishes, then
   echoes as `> text` when it reaches the model. Nothing is cut short.
 
@@ -166,7 +179,12 @@ When something finishes it is printed once, permanently, into scrollback.
 Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
 parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
 elapsed time always stays. The verb is a random whimsical word per turn, or
-the `activeForm` of the todo currently in progress. `thinking` and `N
+the `activeForm` of the todo currently in progress, and while this turn's
+todo list is open `2/5 done` joins the hints. While the context is
+compacted automatically the verb reads `Compacting conversation…`; when it
+is done one muted row goes to scrollback:
+`✻ Conversation compacted · 16 earlier messages summarized (ctrl+o for
+history)`. `thinking` and `N
 queued` join the hints when they apply; when nothing has arrived for 4s
 (no token, tool call or result) and no tool or subagent is running,
 `waiting for model` joins them instead of a token count that looks frozen.
@@ -183,8 +201,20 @@ hints (it outlasts the token count when narrow):
 ✻ Connection lost · retrying in 30s (4m 12s · attempt 7 · esc to interrupt)
 ```
 
-Reasons are short and calm: `Connection lost`, `Request timed out`, `Server
-unreachable (DNS)`, `Rate limited`, `Server overloaded`, `Server error 502`.
+Reasons are short, calm and honest: `Connection lost` (a connection that
+was made broke), `Can't reach 127.0.0.1:9 (connection refused)` or `Can't
+reach host (DNS lookup failed)` (no connection could be made), `Request
+timed out`, `Rate limited`, `Server overloaded`, `Server error 502`.
+
+One rule decides how long to keep trying, the same in every mode: a
+provider that has answered at least once in this process (any HTTP status
+counts) is in an outage, and requests are retried for as long as the retry
+policy allows (unlimited by default), so a run of hours or days survives a
+server restart. A provider that has never answered and still cannot be
+connected to is most likely down or misconfigured: it gets a grace period
+(5 minutes, `MECCHA_CONNECT_GRACE` seconds overrides it) to come up, then
+the turn fails with the cause first: `✗ Can't reach 127.0.0.1:9 (connection
+refused) · gave up after 5m without ever reaching it` and a hint.
 At zero it reads `retrying now`; the next token, tool call, or result clears
 it. If text had already streamed when the connection dropped, one warning row
 goes to scrollback under the partial text, so it is not mistaken for the
@@ -213,8 +243,14 @@ command had printed.
 The mid-turn draft is edited with the same `LineEditor` as dialog inputs
 (`input.rs`), so editing keys behave the same everywhere: ←/→, Home/End
 (Ctrl+A/E, per line), Alt/Ctrl+←/→ (Alt+B/F) by word, Backspace and Delete at
-the cursor, Ctrl+W, Ctrl+U/Ctrl+K to the line start/end; pastes keep their
-newlines. The inverse cursor is drawn on the character it sits on (rows wrap
+the cursor, Ctrl+D deletes forward, Ctrl+W, Ctrl+U/Ctrl+K cut to the line
+start/end and Ctrl+Y puts the last cut back, ↑/↓ move between the lines of a
+multi-line draft; pastes keep their newlines and indentation, and large ones
+collapse to the same `[Pasted text #N +M lines]` chip as the idle composer
+(chips are numbered once per session, so a chip left in an interrupted
+draft still expands from the idle composer; queued messages show the chip
+and the model gets the text). Ctrl+L clears the screen and redraws the live
+region at the top. The inverse cursor is drawn on the character it sits on (rows wrap
 without dropping a byte, and the four visible rows follow the cursor).
 Shift+Tab cycles the permission mode of the running agent; the next
 permission check uses it, and the footer reads the live mode every frame
@@ -286,12 +322,15 @@ height.
   Esc or ← returns to the composer and never interrupts; typing anything
   returns to the composer with that key. `↑` on an empty composer still takes
   back the newest queued message.
-- Enter opens the agent's session in the full-screen viewer, live: it opens
-  at the latest step and follows the agent while it runs; ←/→ move between
-  agents; Esc/q return to the turn with the live region intact. `main` opens
-  the transcript. The turn keeps running underneath; its output is deferred
-  and printed when the viewer closes. A permission dialog closes the viewer
-  so it can ask.
+- Enter opens the agent's session view (below), live: it opens at the
+  latest step and follows the agent while it runs; Esc returns to the turn
+  with the live region intact. `main` opens the transcript. The turn keeps
+  running underneath; its output is deferred and printed when the viewer
+  closes. A permission dialog closes the viewer so it can ask.
+- Nested agents report up the tree, so every agent of the turn is in the
+  panel (indented under its parent) and can be opened; a nested agent's
+  finished `● Task(…)` block is printed in its parent's session, not in the
+  main transcript.
 - Mouse: while the panel has focus (and only then, so the terminal keeps
   its own wheel scrolling and text selection the rest of the time), SGR mouse
   reporting is on: a click on a row opens it, the wheel moves the selection.
@@ -302,6 +341,81 @@ height.
   footer into `2 agents running · ↓ to view`; ↓ on the empty composer opens
   the `/subagents` browser, which updates live.
 
+## Subagent session view
+
+Opening an agent (panel, `/subagents`, or Enter on a `Task` in the
+transcript) shows its session exactly as the main view shows a turn, on the
+alternate screen:
+
+```
+✻ Audit ext/uri for memory bugs · Explore · 1m 03s          esc to go back
+
+> Audit ext/uri for memory bugs …                 its task, as the user turn
+● Read 3 files (ctrl+o to expand)
+● Bash(make test)
+  ⎿  step 4 of 20
+     Running… (12s)
+
+✻ Reticulating… (1m 03s · ↓ 12k tokens · ctrl+c to stop)
+↳ queued: also check the zip code
+
+──────────────────────────────────────────────────────────────────────
+❯ Message this agent while it works
+──────────────────────────────────────────────────────────────────────
+  esc to go back · ctrl+c to stop · ↓ to view agents
+
+  ● main
+  ✻ ext/uri     Running make test                    1m 03s · ↓ 12k tokens
+```
+
+- One code path: each subagent gets the main view's renderer
+  (`render::screen`), fed with its own event stream, whose finished blocks go
+  to a buffer instead of scrollback. Grammar, colours, spacing, grouped
+  reads, diffs, red failed commands, thinking lines, the status line
+  (`waiting for model`, retries, `Queued #N · waiting for a slot` while it
+  has no slot, `Waiting on its agents` while it lends it), running tools with
+  a Bash command's live tail, and the agent panel are the main view's own.
+  A resize lays the session out again at the new width. Agents that ran
+  before the view existed (earlier turns, resumed sessions) are laid out from
+  their records by the same renderer.
+- Header: status glyph (spinner, `✓`, `✗`), the description in bold, then
+  muted `type · state · elapsed`; `esc to go back` on the right. The
+  description is cut before the facts are dropped.
+- Composer: the main composer's frame and editing keys. Enter steers the
+  agent: the message waits as `↳ queued: text` and reaches it before its
+  next model call (an agent that is queued or lending its slot gets it when
+  it next runs), then echoes as `> text`. ↑ on an empty draft takes the
+  newest queued message back. Drafts are kept per agent, so switching views
+  never loses typing. A message still queued when the agent ends is listed
+  as `· Not delivered (the agent had finished): text`.
+- Stop: Ctrl+C clears a draft; on an empty one it arms
+  (`Press ctrl+c again to stop this agent`, 1.5s) and a second press stops
+  the agent, foreground or background. Its turn is dropped: running tools
+  are cancelled (Bash process groups are stopped) and its own subagents go
+  with it. The session ends with `⎿  Stopped · its parent agent was told`;
+  the parent's tool result says the user stopped it and not to restart it
+  unless asked; its `● Task(…)` block reads `Stopped` and its panel row `✗
+  Stopped`.
+- Footer hints, least important dropped first: `esc to go back · ctrl+c to
+  stop · ↑ to edit queued · ↓ to view agents`; with a draft `enter to send ·
+  ctrl+c to clear`; once ended `esc to go back · ctrl+o to expand` (the
+  composer then reads `This agent has finished` / `was stopped`).
+- Keys: ↑/↓ on an empty draft scroll the transcript, ↓ at the bottom enters
+  the agent panel (`↑↓ select · enter to view · esc to go back`; Enter on
+  `main` returns to the main view, on another agent switches to it).
+  PgUp/PgDn page (a muted `↓ N more rows below · pgdn to scroll` row marks a
+  scrolled view), Home/End jump, ←/→ (Tab/Shift+Tab) on an empty draft move
+  to the previous/next agent, Ctrl+O opens the full session document (every
+  call untruncated), Esc goes back. The mouse is the terminal's (drag
+  selects text): its wheel arrives as ↑/↓ and scrolls, and a wheel turn or
+  held ↓ that reaches the bottom stops there instead of entering the panel.
+  As in the main view, mouse reporting is on only while the panel has focus
+  (a click opens a row, the wheel moves the selection).
+- The composer is the main one: a large paste becomes a `[Pasted text #N +M
+  lines]` chip (one Backspace removes it; it expands when delivered), a
+  dragged-in file becomes an @-mention, Ctrl+Z suspends from any viewer
+  screen (the shell gets the main screen back; `fg` returns to the view).
+
 ## Welcome
 
 A small rounded `BRAND` box sized to its content, never wider than the
@@ -309,29 +423,32 @@ composer rules (a long path fills it to exactly their width):
 `✻ Welcome to Meccha  vX`, then `model · host` and `cwd · branch` (muted,
 middle-ellipsized). The model is always the model, never the protocol (that
 lives in `/status`); the `default` placeholder is left out, leaving the host.
-The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 30×22
-pixel canvas (11 rows), drawn from data: five sprites (front, crouch, side,
+The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 20×14
+pixel canvas (7 rows), drawn from data: five sprites (front, crouch, side,
 back, curled up), small patches (stride, breath, ear twitch, tail flick),
 eyelids and glances applied to any sprite's eye pixels, and a keyframe list
-for the intro. It sits on the left of the box with the text vertically
-centered beside it. When animated, its corner starts empty; once the composer
-is up the fox drops in from above the canvas (clipped to it, never over the
-border or text), lands with a squash, blinks, turns a circle like a cat
-(side, back, other side, front, legs striding), and curls up with its tail
-round the front, in about 2.7 s at ~18 fps. Then it idles at 10 fps, writing
-only when something changes: a slow breath (the back rises a pixel), irregular
-blinks, an occasional glance, ear twitch or tail flick, a slow eye/gem glow,
-and now and then a doze with drifting "z"s. Each frame is one `write()` of
-the changed rows (cursor saved and restored). Typing, searching, or pasting
-holds the resting frame (and skips the rest of the intro); it stops for good
-(resting frame) once anything is submitted, on a resize, or when it could
-have scrolled off screen. No fox without color, in monochrome, narrower than
-68 columns, or shorter than 23 rows; the still resting fox when not a TTY or
-with `MECCHA_NO_ANIMATION=1`; 256-color terminals get the nearest colors,
-with a few hand-picked so shades stay apart.
-When the provider cannot work (built-in defaults with no key, or a hosted
-API without a key) the box ends with `⚠ No provider configured` and the next
-step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
+for the intro. It sits centered in a 30×11 corner on the left of the box (the
+box's size does not depend on the fox's), with the text vertically centered
+beside it; on terminals too narrow for that the corner narrows to the fox plus
+a column either side before the fox is dropped. When animated, its corner
+starts empty; once the composer is up the fox drops in from above the canvas
+(clipped to it, never over the border or text), lands with a squash, blinks,
+turns a circle like a cat (side, back, other side, front, legs striding), and
+curls up with its tail round the front, in about 2.7 s at ~18 fps. Then it
+idles at 10 fps, writing only when something changes: a slow breath (the back
+rises a pixel), irregular blinks, an occasional glance, ear twitch or tail
+flick, a slow eye/gem glow, and now and then a doze with drifting "z"s. Each
+frame is one `write()` of the changed rows (cursor saved and restored).
+Typing, searching, or pasting holds the resting frame (and skips the rest of
+the intro); it stops for good (resting frame) once anything is submitted, on a
+resize, or when it could have scrolled off screen. No fox without color, in
+monochrome, narrower than 60 columns, or shorter than 23 rows; the still
+resting fox when not a TTY or with `MECCHA_NO_ANIMATION=1`; 256-color
+terminals get the nearest colors, with a few hand-picked so shades stay apart.
+When the provider cannot work (built-in defaults with no key, or a known
+hosted API without a key; any other server, of either protocol, may run
+keyless, so only its own 401/403 says otherwise) the box ends with
+`⚠ No provider configured` and the next step, `/provider to connect one`. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
 commands`); segments that do not fit are dropped, never wrapped. Outside a
 project nothing suggests `/init` or "explain this codebase": the home
 directory gets `You're in your home directory · start Meccha in a project
@@ -341,14 +458,47 @@ prompts through the same block renderers as a live turn (headers, result
 summaries, merged reads, `Denied · "note"`, subagent `Done` blocks; a
 compacted session shows `Conversation compacted` and the summary's first
 lines), then
-`Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
+`Resumed "<title>" · N messages · last active 3h ago` (the age only when it
+is not "just now"). Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
 header instead: `✻ Meccha vX · model · cwd · branch`. When it does not fit,
 segments drop (version, then branch, then model) before the path is
 shortened below ~28 columns.
 
-While todos are open, one muted line above the composer names them so it
-reads on its own: `2 of 4 todos done · next: <todo> · /todos` (the todo is
-cut to the width; an active `/goal` leads the line).
+While work is open, one muted line above the composer says how far along it
+is and what is next, so it reads on its own: `goal 1 of 3 met · 2 of 4
+todos done · next: <todo> · /todos · 1 background task · /tasks`. Parts
+appear only when they apply (an active `/goal`, open todos, background
+commands still running). The todo is what the line is for and takes the
+room that is left: when it would get under 16 columns, `/todos` goes first,
+then the counts take their short forms (`goal 1/3 · todos 2/4 · next: … ·
+1 in background · /tasks`, which keeps the todo readable at 80 columns);
+only if even that is too wide does the todo go. The line prints after every
+model turn, but after a command (`/cost`, `!ls`) only when it changed.
+
+A background command that ends while the composer waits (after the turn
+that started it) is announced once, in one muted line written into the
+blank row above the composer, so the draft and cursor stay put:
+`✓ bg_2 finished · exit 0 · /tasks` (`✗ bg_3 failed · exit 1`, `✗ bg_4
+killed by SIGTERM`; several join on one line; a command the user stopped is
+not announced). One that ends while a command (`/cost`, `!ls`) runs is
+announced when the composer opens again; the turn reports on its own
+commands.
+
+Long-running work in the transcript:
+
+- `● Update Todos` lists the whole plan the first time in a turn; later
+  updates of the same plan (same items, same order) show only the items
+  whose status changed and `3 of 5 done` (`All 5 todos done` at the end),
+  so hours of work don't repeat the list at every step. A changed plan
+  prints in full again. Checklists everywhere use `☒` done (muted, struck),
+  `◼` in progress (bold), `☐` open, `✗` blocked.
+- `● Update Goal` shows the goal when it is set, the criteria as a
+  checklist, and `Goal met` / `Blocked: <first blocker>`; an update that
+  only records notes reads `next: <step> · 2 facts noted`.
+- When a turn ends with the goal still open, Meccha continues by itself
+  (`· Goal not met yet · 6 open items · continuing (1 of 3)`; progress
+  resets the count). When it stops, it says so: `· Paused with 6 open goal
+  items · progress is saved · send a message to continue`.
 
 ## Composer
 
@@ -379,12 +529,21 @@ cut to the width; an active `/goal` leads the line).
   that fit any project, naming the most recently edited source file of at
   least 200 bytes (never an empty `__init__.py` or a stub). Outside
   a project it offers general prompts; without a working provider it says
-  how to start (`Set ANTHROPIC_API_KEY or run meccha config set-provider to
-  start`, shortened on narrow terminals).
+  how to start (`Type /provider to connect a model, or ask anything to
+  start`, `/provider to connect a model` on narrow terminals).
+- Sending a prompt while the provider cannot work opens the `/provider`
+  dialog (`Connect a provider to send this prompt`) instead of failing the
+  turn; once connected the prompt is echoed and sent, and Esc puts it back
+  in the composer untouched.
+- An `@path` that looks like a path (has `/` or `.`; `@team` and emails do
+  not count; `#L10-20` and `:12` suffixes are ignored) but names nothing on
+  disk adds one muted `⎿  Not found: @nope.rs · sent as written` under the
+  echo; the prompt is still sent.
 - Typing `/` replaces the footer with a live menu (max 8 rows): `›` pointer
   (not `❯`, which is the prompt right above), command name padded, muted
   description, footer `↑↓ to navigate · enter to run · tab to complete`. No
-  match shows `No matching commands · did you mean /x? tab to use it`; Enter
+  match shows `No matching commands · did you mean /x? tab to use it` (or
+  `· /help lists every command` when nothing is close); Enter
   then keeps the text instead of running it. Esc hides the menu. After
   `/cmd ` the footer shows the command's argument signature. `@` shows files
   and directories (`src/`; choosing one keeps completing inside it), every
@@ -396,6 +555,18 @@ cut to the width; an active `/goal` leads the line).
 - Pastes over 8 lines or 800 chars collapse to a muted
   `[Pasted text #N +M lines]` chip (one Backspace deletes it) that expands on
   submit; the echo keeps the chip.
+- Pastes never carry terminal sequences: colors, titles and control
+  characters in pasted text are removed whole (no `[0m` remnants), in every
+  text field. Indentation, tabs and newlines stay.
+- Files dropped onto the terminal (a paste that is only existing paths:
+  absolute, `~/`, quoted or backslash-escaped, `file://` URIs, or Windows
+  `C:\…` paths under WSL) become `@src/main.rs` mentions, relative to the
+  project when inside it, or a quoted path when the name has spaces.
+- `/copy` copies the last answer; when it has code blocks a picker offers
+  the whole answer or one block (`/copy N`, `/copy all` skip it). It sends
+  OSC 52 (works over SSH), loads tmux's buffer inside tmux, and uses
+  `wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip.exe` when present. When only OSC
+  52 went out the confirmation says so, since some terminals ignore it.
 - Ctrl+R keeps the frame: the prompt row reads `❯ search history: query  ›
   match`, the footer `enter to run · tab to edit · esc to cancel`.
 - Key hints everywhere (menus, pickers, dialogs, viewer footers) use one
@@ -411,6 +582,10 @@ cut to the width; an active `/goal` leads the line).
 
 ## Command output
 
+Keys typed while a slash command runs are not echoed into the transcript;
+they wait and land in the composer when it opens (an editor a command
+opens gets the terminal as the user had it).
+
 Every slash command uses the same grammar (`views.rs`): a bold heading,
 key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
 value column; styled values such as `/doctor` checks wrap too) or
@@ -418,7 +593,7 @@ two-column lists (`out_list`, one line each; below 60 columns each
 description goes on its own indented line under the name instead of being
 cut), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
-`/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`) open an arrow-key
+`/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`, `/config`) open an arrow-key
 picker with the current item marked `✓`; Esc changes nothing and prints
 nothing (no "Kept …" or "… cancelled" lines). `/theme` shows a sample of
 each canvas (`❯ Aa` on its color) next to its name; choosing a canvas clears
@@ -426,7 +601,14 @@ the screen and repaints the header, the `> /theme` echo, and the result.
 `/model` with a single model prints it and how to use another
 (`/model <id>`) instead of a one-row picker. `/resume` lists other sessions
 (never the current one); rows whose titles repeat add their latest prompt
-and exact time. Slow commands (`/compact`)
+and exact time. `/todos` heads its checklist with `Todos  3 of 5 done`;
+`/goal` shows `Goal  1 of 3 met`, the goal, its criteria, `Next` and
+`Blocked by`. `/tasks` lists background commands, one row each (`● bg_1
+Watch build · running · 4m 12s`, `✓ … · exited 0`, `✗ … · exited 1`, muted
+`· stopped`) with the last line each printed under it, and how to stop one;
+`/tasks stop [id]` stops a command and everything it started (the only
+running one when no id is given). `/cost` rounds to cents (`$0.67`; four
+decimals only below a cent). Slow commands (`/compact`)
 show a live `✻ … (12s · esc to cancel)` row.
 
 - `/rewind` lists every prompt of the live conversation, newest first
@@ -452,6 +634,43 @@ row shows `⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupt
 Output shows the first lines (stderr tail kept), `… +N lines`, `Exit code N`
 in `ERROR` when non-zero, and `Full output: <path>` when it was saved.
 
+Errors from slash commands use one shape: `✗ What happened` (capitalized,
+raw provider text reduced by `friendly_error`: context such as "the
+provider refused the request (…)" dropped, JSON bodies reduced to the
+server's message whatever its shape) and, when a next step is known, one
+muted line under it in REPL words (`/provider`, `/doctor`, `/resume`, never
+`meccha …` subcommands):
+
+```
+  ✗ Authentication failed: invalid x-api-key
+    Nothing was saved · /provider to try another key
+```
+
+### Provider setup and settings
+
+`/provider` (alias `/login`) connects a provider in one framed dialog,
+`Connect a provider`: where prompts go (`Anthropic API`, `OpenAI API`, `A
+server on this machine`, `Another server`), then the key or address, then
+the model. Local servers (Ollama, LM Studio, llama.cpp, vLLM on their
+default ports) are probed while the first question is open and listed
+`running · 2 models` first, or `not running`; `Another address` takes a URL
+(`localhost:11434/v1` gets `http://`). The key step offers `$VAR` when it
+is set in this shell, `Keep the current key` for the same server, a masked
+`Paste a key` row (`•` per character; the config file is written `0600`),
+and for custom servers `No key` and a variable name. The server is checked
+before anything is saved: a 401/403 saves nothing; an unreachable server is
+saved with `Saved anyway · start the server, then /model to pick a model`.
+A reachable one with several models opens `Select model`. Success is one
+line, `✓ Connected to Ollama · llama3.1 · saved to <config file>`, and the
+running session switches over (subagents already running keep theirs). Esc
+at any step changes nothing and prints nothing. Without a terminal,
+`/provider` prints the provider's settings instead.
+
+`/config` (alias `/settings`) is one picker over every setting with its
+current value (`Provider`, `Model`, `Permissions`, `Theme`, `Memory`);
+choosing one opens that command. Without a terminal it prints the same rows
+and the config file's path.
+
 ## Dialogs
 
 Permission and question dialogs are arrow-key menus:
@@ -470,6 +689,9 @@ Permission and question dialogs are arrow-key menus:
 ╰──────────────────────────────────────────────────────────────────────╯
 ```
 
+- Every dialog frame is exactly as wide as the composer rules (one column
+  short of the edge, at most 120), so it lines up with the welcome box and
+  the rules it replaces.
 - One layout for every dialog: `LAVENDER` frame titled by kind (`Bash
   command`, `Edit file`, `Create file`, `Overwrite file`, `Fetch`, `Web
   search`, `Subagent`, `MCP tool`, `Ready to code?`), the minimum content to
@@ -557,14 +779,28 @@ Permission and question dialogs are arrow-key menus:
 | Ctrl+D | composer (empty) | exit |
 | Shift+Tab | composer, running turn | cycle permission mode (applies to the running agent's next tool call) |
 | Ctrl+O | composer, running turn | open transcript viewer (live during a turn) |
-| ←/→, Home/End, Alt+←/→, Delete, Ctrl+W/U/K | composer, running turn | edit at the cursor |
+| ←/→, Home/End, Alt+←/→ (Alt+B/F), Ctrl+A/E/B/F, Delete, Ctrl+D | every text field | move and delete at the cursor |
+| Ctrl+W/U/K, Ctrl+Y | every text field | cut word / to line start / to line end; put the cut back |
+| ↑ / ↓ | multi-line draft | move between lines (idle: then history) |
+| Shift+Enter | terminals that report it (kitty protocol, modifyOtherKeys) | newline (idle and mid-turn) |
+| Ctrl+Z | composer, running turn, dialogs, viewer and subagent view | suspend; `fg` brings Meccha back with the draft |
 | ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
-| Ctrl+L | composer | clear screen |
+| Enter | subagent view | steer the agent (queued until its next model call) |
+| Ctrl+C, Ctrl+C | subagent view (empty draft) | stop the agent |
+| Esc | subagent view | back (the draft is kept) |
+| ↑ | subagent view, empty draft | take the newest queued message back |
+| ← / →, Tab / Shift+Tab | subagent view, empty draft | previous / next agent |
+| PgUp / PgDn, Home / End | subagent view (Home/End: empty draft) | scroll |
+| Ctrl+L | composer, running turn | clear screen |
 | Ctrl+R | composer | search history |
 | ↑ / ↓ | composer | history |
 | Tab | composer | complete command or @file |
 | ? | empty composer | shortcuts |
+
+Unknown or unsupported escape sequences (F-keys, focus reports, Linux
+console and rxvt encodings, over-long CSI) are consumed whole and never
+reach a draft as text; the pieces of a sequence may arrive up to 75ms apart.
 
 ## Transcript viewer and subagents
 
@@ -579,7 +815,9 @@ content width, with a two-column gutter for the `❯` selection pointer.
   bullet carries status color, with a muted `⎿` line under each (first line
   of the report, or the prompt). Nested subagents indent under their parent.
   ↑/↓ or j/k select, Enter/→ opens, 1–9 open directly, Esc/q closes.
-- Subagent session: description, one muted facts line, the id; then the
+  Opening a subagent shows its session view (above).
+- Subagent session document (Ctrl+O in the session view): description, one
+  muted facts line, the id; then the
   prompt as a user turn, full thinking, prose, every tool call with full
   input and untruncated result, and the final `Report`. ↑/↓/j/k scroll,
   PgUp/PgDn/space/b page, g/G or Home/End jump, ←/→ (Tab/Shift+Tab) move to
@@ -626,6 +864,9 @@ REPL:
     See saved sessions with `meccha sessions list`  hint when one is known
 ```
 
+- Key hints name the variable the configured provider reads its key from
+  (`OPENAI_API_KEY` for an OpenAI provider, a configured `api_key_env`, or
+  the config file when the key is written there), never another protocol's.
 - Quiet success: one `✓` line, optionally one muted follow-up line.
 - Lists are aligned tables with a muted header row; ids are shortened,
   times are relative (`2h ago`), long text is cut to the content width on
@@ -634,7 +875,25 @@ REPL:
   `NO_COLOR` nor `--no-color` is set. `--json` and `-p` outputs never
   contain ANSI, and `-p` writes only the answer to stdout.
 - `--help` headers use `BRAND`, flags are bold, placeholders muted; every
-  command ends with an Examples block where one helps.
+  command ends with an Examples block where one helps. `--help` (not `-h`)
+  adds the `-p` output formats and the exit codes.
+
+### Run modes
+
+- Interactive when stdin and stdout are terminals and `-p` is absent.
+  `meccha "…"` opens the same session (welcome box, fox at rest) and submits
+  the prompt as the first turn, echoed exactly like a typed one.
+- Print mode otherwise (`-p`, piped stdin, redirected stdout): one run,
+  then exit. Piped stdin is the prompt, or follows a prompt argument after
+  a blank line; stdin that stays open and silent for 3s is skipped with a
+  one-line note on stderr, so no parent process can hang a run.
+- stdout carries only the answer (`text`), one result object (`json`), or
+  NDJSON events (`stream-json`). Every `assistant` event carries `model`,
+  `stop_reason`, and that call's `usage`; `result` is always last.
+- Exit codes: `0` success, `1` failed or stopped at a limit (the result's
+  `error_*` subtype says which), `2` bad arguments, `128 + signal` when
+  stopped by a signal. Limit messages say how to continue (another prompt,
+  or `meccha -c`).
 
 ## Memory
 

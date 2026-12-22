@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.5.1-a78bfa?style=for-the-badge" alt="Version 0.5.1" />
+  <img src="https://img.shields.io/badge/version-v0.6.0-a78bfa?style=for-the-badge" alt="Version 0.6.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -135,10 +135,11 @@ meccha doctor --full
 ### 3. Run
 
 ```bash
-meccha                              # interactive REPL in the current directory
-meccha "Fix the failing tests"      # one-shot interactive-style run (non-TTY stdin required for approval)
-meccha -p "Summarize this repo"     # print mode (non-interactive)
-meccha -p --output-format json "…"
+meccha                              # interactive session in the current directory
+meccha "Fix the failing tests"      # interactive session that starts on this prompt
+meccha -p "Summarize this repo"     # answer once, print to stdout, exit
+git diff | meccha -p "review this"  # piped text is added after the prompt
+meccha -p --output-format json "…"  # one JSON result object for scripts
 meccha --continue                   # resume the latest session in this directory
 meccha --resume <session-id>
 ```
@@ -229,14 +230,18 @@ Shared options are global: they work before or after a subcommand.
 | Option | Description |
 | --- | --- |
 | `[PROMPT]...` | Prompt text; trailing arguments are joined with spaces |
-| `-p`, `--print` | Non-interactive mode |
+| `-p`, `--print` | Answer once and exit (print mode) |
 | `--output-format text\|json\|stream-json` | Output format (default `text`) |
 | `--input-format text\|stream-json` | Input format (default `text`) |
 | `--include-partial-messages` | Emit `stream_event` deltas in `stream-json` output |
-| `--verbose` | Show extra tool activity and hook diagnostics |
-| `--no-color` | Disable ANSI colors in interactive mode |
+| `--verbose` | Show tool activity and diagnostics (on stderr with `-p`) |
+| `--no-color` | Disable ANSI colors (`NO_COLOR` is honored too) |
 
-Without a prompt and with a terminal on stdin, Meccha starts the interactive REPL. With `-p` and no prompt, it reads the prompt from stdin. With `--input-format stream-json`, it reads one JSON user message per line; consecutive messages share one session.
+When stdin and stdout are both a terminal and `-p` is absent, Meccha opens an interactive session; a prompt argument becomes its first turn. Otherwise it runs once and exits (print mode): with `-p`, when stdin is piped, or when stdout is redirected.
+
+In print mode the prompt comes from the arguments, stdin, or both. Piped stdin alone is the prompt. Next to a prompt argument it is added after it (`git diff | meccha -p "review this"`); if stdin stays open but sends nothing for 3 seconds, Meccha notes that on stderr and runs without it. With `--input-format stream-json`, it reads one JSON user message per line; consecutive messages share one session.
+
+Text output writes only the final answer to stdout. Errors, `--verbose` activity, and (when stderr is a terminal) a self-erasing `✻ Working… (12s · 3 tool uses)` line go to stderr, so `meccha -p … > answer.md` captures just the answer.
 
 `stream-json` input accepts either form per line:
 
@@ -247,9 +252,33 @@ Without a prompt and with a terminal on stdin, Meccha starts the interactive REP
 
 Text lines that are not valid JSON are treated as plain prompts. Unknown event types are ignored with a note on stderr.
 
-`json` output produces one `result` object. `stream-json` emits NDJSON events: `system/init`, `user` (prompts and tool results), `assistant` (complete messages with tool calls), `stream_event` (deltas when requested), `system/status` notices, and `result`. The `result` object includes `subtype`, `is_error`, `result`, `session_id`, `num_turns`, `duration_ms`, `duration_api_ms`, `stop_reason`, `usage`, `modelUsage`, `structured_output` (when `--json-schema` succeeds), and `total_cost_usd` (estimated only when `provider.pricing` is configured).
+`json` output produces one `result` object. `stream-json` emits NDJSON events, one per line, each with `type` and `session_id`:
 
-Exit codes: `0` success; `1` runtime error, provider failure, failed `doctor`, or `error_max_turns`; `2` command-line parsing error from the argument parser.
+| Event | Contents |
+| --- | --- |
+| `system` / `init` | `model`, `cwd`, `tools`, `mcp_servers`, `permissionMode`, `meccha_version` |
+| `user` | `message` with the prompt, or with `tool_result` blocks |
+| `assistant` | `message`: `role`, `content` (text, thinking and `tool_use` blocks), `model`, `stop_reason`, and that call's `usage` |
+| `stream_event` | Text and thinking deltas (only with `--include-partial-messages`) |
+| `system` / `status`, `api_retry`, `subagent_state` | Notices, retries, and subagent progress |
+| `result` | Always last; the same object `json` prints |
+
+```json
+{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"Done."}],"model":"…","stop_reason":"end_turn","usage":{"input_tokens":812,"output_tokens":41,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"…","parent_tool_use_id":null}
+```
+
+ The `result` object includes `subtype`, `is_error`, `result`, `session_id`, `num_turns`, `duration_ms`, `duration_api_ms`, `stop_reason`, `usage`, `modelUsage`, `structured_output` (when `--json-schema` succeeds), and `total_cost_usd` (estimated only when `provider.pricing` is configured).
+
+The `result` `subtype` is `success` or one of `error_max_turns`, `error_max_budget`, `error_invalid_output`, `error_empty_response`, `error_during_execution`.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | The run failed or stopped at a limit (any `error_*` subtype), a provider or config error, or a failed `doctor` check |
+| `2` | Invalid command-line arguments |
+| `130`, `143` | Stopped by Ctrl+C (SIGINT) or SIGTERM (128 + the signal number); commands Meccha started are stopped too |
+
+`meccha --help` lists these too.
 
 ### Provider and context
 
@@ -276,7 +305,7 @@ Exit codes: `0` success; `1` runtime error, provider failure, failed `doctor`, o
 | `--agents <JSON\|PATH>` | Additional agent definitions |
 | `--mcp-config <PATH\|JSON>` | Additional MCP server config; repeatable |
 | `--max-parallel-agents <N\|auto>` | How many agents work at once (default `auto`: measured per model); see [Swarm scheduling](#swarm-scheduling) |
-| `--max-turns <N>` | Maximum model turns per prompt (default 120, clamped 1-500) |
+| `--max-turns <N>` | Stop a prompt after `N` model calls (`error_max_turns`, exit 1). Default: no limit |
 | `--agent <NAME>` | Use a named agent definition for the main session |
 | `--auto-verify` / `--no-auto-verify` | Enable/disable automatic multi-file review (default on) |
 

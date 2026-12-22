@@ -191,12 +191,9 @@ fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
         out_note(&format!("{shown} · set $EDITOR to open it from here"), color);
         return;
     };
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("sh")
-        .arg(path)
-        .status();
+    let status = crate::input::QuietTypeahead::echoing(|| {
+        std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(path).status()
+    });
     match status {
         Ok(status) if status.success() => out_ok(&format!("Edited {shown} · changes load in the next session"), color),
         Ok(_) => out_err(&format!("The editor exited with an error · {shown} is unchanged unless you saved it"), color),
@@ -299,7 +296,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
     points
 }
 
-fn mode_name(mode: PermissionMode) -> &'static str {
+pub(crate) fn mode_name(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
         PermissionMode::AcceptEdits => "accept edits",
@@ -310,7 +307,7 @@ fn mode_name(mode: PermissionMode) -> &'static str {
 }
 
 /// True when arrow-key pickers can run (both ends are terminals).
-fn picker_available() -> bool {
+pub(crate) fn picker_available() -> bool {
     std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
 }
 
@@ -431,6 +428,160 @@ fn last_prompt(messages: &[crate::provider::Message]) -> Option<String> {
 }
 
 /// `11.2k tokens this session (8.1k in · 3.1k out) · pricing not configured`.
+/// The last line a background command printed (its progress), cleaned of
+/// control sequences. Reads only the end of the log.
+fn last_log_line(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .rev()
+        .map(crate::render::sanitize)
+        .map(|l| l.trim().to_string())
+        .find(|l| !l.is_empty())
+}
+
+/// What a background command is for: its description, else the command.
+fn task_label(task: &crate::tools::BackgroundTask, cwd: &std::path::Path) -> String {
+    // The command as the user would type it here, without `cd <cwd> &&`.
+    let command = crate::shell::strip_cd_cwd(task.command.trim(), cwd);
+    let text = if task.description.is_empty() { command } else { task.description.as_str() };
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `/tasks`: background commands (status, age, last output line) and the
+/// managed task list.
+fn print_tasks(agent: &Agent, color: bool) {
+    let mut background: Vec<crate::tools::BackgroundTask> = agent.state.background.lock().unwrap().values().cloned().collect();
+    background.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
+    let tasks = agent.state.tasks.lock().unwrap().clone();
+    if background.is_empty() && tasks.is_empty() {
+        out_note("No background tasks · Meccha starts one when a command should keep running while it works", color);
+        return;
+    }
+    let width = out_width().saturating_sub(6);
+    if !background.is_empty() {
+        out_heading("Background tasks", color);
+        let id_w = background.iter().map(|t| t.id.len()).max().unwrap_or(4);
+        for task in &background {
+            let status = task.status.lock().unwrap().clone();
+            let (glyph, hex) = match status.as_str() {
+                "running" => (theme::glyph::BULLET, theme::BRAND),
+                "exited 0" => (theme::glyph::CHECK, theme::SUCCESS),
+                "stopped" => (theme::glyph::BULLET, theme::MUTED),
+                _ => (theme::glyph::CROSS, theme::ERROR),
+            };
+            let state = if status == "running" {
+                let secs = chrono::DateTime::parse_from_rfc3339(&task.started_at)
+                    .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
+                    .unwrap_or(0);
+                format!("running · {}", crate::render::short_elapsed(secs))
+            } else {
+                status.clone()
+            };
+            let lead = 2 + id_w + 2;
+            let room = width.saturating_sub(lead + theme::str_width(&state) + 3).max(12);
+            write_out(&format!(
+                "    {} {}  {} {}\n",
+                theme::paint_hex(hex, glyph, color),
+                theme::paint_hex(theme::MUTED, &format!("{:<id_w$}", task.id), color),
+                theme::truncate_visible(&task_label(task, &agent.runtime.cwd), room),
+                theme::paint_hex(theme::MUTED, &format!("· {state}"), color)
+            ));
+            if let Some(line) = last_log_line(&task.output_path) {
+                write_out(&format!(
+                    "    {}{}\n",
+                    " ".repeat(lead),
+                    theme::paint_hex(theme::MUTED, &theme::truncate_visible(&line, width.saturating_sub(lead)), color)
+                ));
+            }
+        }
+    }
+    if !tasks.is_empty() {
+        if !background.is_empty() {
+            write_out("\n");
+        }
+        out_heading("Tasks", color);
+        for task in tasks {
+            let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+            let (mark, hex) = match status {
+                "completed" => (theme::glyph::TODO_DONE, theme::SUCCESS),
+                "in_progress" | "running" => (theme::glyph::TODO_ACTIVE, theme::BRAND),
+                "stopped" => (theme::glyph::CROSS, theme::ERROR),
+                _ => (theme::glyph::TODO_OPEN, theme::MUTED),
+            };
+            let subject = task.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+            let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            write_out(&format!(
+                "    {} {} {}\n",
+                theme::paint_hex(hex, mark, color),
+                theme::truncate_visible(subject, width.saturating_sub(id.len() + 3)),
+                theme::paint_hex(theme::MUTED, &format!("#{id}"), color)
+            ));
+        }
+    }
+    let running: Vec<&crate::tools::BackgroundTask> =
+        background.iter().filter(|t| t.status.lock().unwrap().as_str() == "running").collect();
+    match running.as_slice() {
+        [] => {}
+        [one] => {
+            write_out("\n");
+            out_note(&format!("/tasks stop {} stops it", one.id), color);
+        }
+        _ => {
+            write_out("\n");
+            out_note("/tasks stop <id> stops one", color);
+        }
+    }
+}
+
+/// `/tasks stop [id]`: stop a background command (the only running one when
+/// no id is given) and everything it started.
+async fn stop_background_task(agent: &Agent, id: Option<&str>, color: bool) {
+    let running = crate::interactive::views::running_background(agent);
+    let id = match (id, running.as_slice()) {
+        (Some(id), _) => id.to_string(),
+        (None, [one]) => one.id.clone(),
+        (None, []) => {
+            out_note("No background task is running", color);
+            return;
+        }
+        (None, _) => {
+            out_usage("/tasks stop <id> · /tasks lists them", color);
+            return;
+        }
+    };
+    let task = agent.state.background.lock().unwrap().get(&id).cloned();
+    let Some(task) = task else {
+        out_note(&format!("No background task {id} · /tasks lists them"), color);
+        return;
+    };
+    let status = task.status.lock().unwrap().clone();
+    if status != "running" {
+        out_note(&format!("{id} is not running ({status})"), color);
+        return;
+    }
+    let outcome = crate::tools::execute_tool(&agent.tool_context(), "TaskStop", &json!({"task_id": id})).await;
+    if outcome.is_error {
+        out_err(&outcome.output, color);
+    } else {
+        out_ok(&format!("Stopped {id} · {}", task_label(&task, &agent.runtime.cwd)), color);
+    }
+}
+
+/// `$12.34`, `$0.67`, and four decimals only below a cent (`$0.0042`).
+fn format_cost(usd: f64) -> String {
+    if usd >= 0.01 || usd == 0.0 {
+        format!("${usd:.2}")
+    } else {
+        format!("${usd:.4}")
+    }
+}
+
 fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::ProviderPricing>, resumed: bool) -> String {
     let scope = if resumed { "since resume" } else { "this session" };
     let mut parts = vec![
@@ -442,7 +593,7 @@ fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::Pr
         parts.push(format!("{} cached", theme::format_tokens(cached as usize)));
     }
     let cost = match pricing {
-        Some(pricing) => format!("${:.4}", usage.cost_usd(pricing)),
+        Some(pricing) => format_cost(usage.cost_usd(pricing)),
         None => "pricing not configured".to_string(),
     };
     format!(
@@ -506,7 +657,8 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
                 .split_whitespace()
                 .find_map(|word| word.strip_suffix("-character"))
                 .and_then(|n| n.parse::<usize>().ok());
-            let mut line = format!("Compacted {}", pluralize(before, "message"));
+            let summarized = crate::agent::compacted_count(&message).unwrap_or(before);
+            let mut line = format!("Compacted {}", pluralize(summarized, "earlier message"));
             if let Some(chars) = chars {
                 line.push_str(&format!(" · summary {} chars", theme::format_tokens(chars)));
             }
@@ -749,8 +901,18 @@ pub(crate) async fn handle_slash(
             };
             out_heading("Status", color);
             let mut rows: Vec<(&str, String)> = vec![
-                ("model", agent.model.clone()),
-                ("provider", format!("{} · {host}", agent.runtime.provider.config.protocol)),
+                ("model", crate::setup::shown_model(&agent.model).unwrap_or("not set").to_string()),
+                (
+                    "provider",
+                    match crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source) {
+                        Some(problem) => format!(
+                            "{} {}",
+                            theme::paint_hex(theme::WARNING, &format!("{} {}", theme::glyph::WARN, problem.summary()), color),
+                            theme::paint_hex(theme::MUTED, &format!("· {}", problem.repl_step()), color)
+                        ),
+                        None => format!("{} · {host}", agent.runtime.provider.config.protocol),
+                    },
+                ),
                 (
                     "permissions",
                     match mode_indicator(mode, true) {
@@ -835,14 +997,26 @@ pub(crate) async fn handle_slash(
                     }
                     Ok(_) => out_note(&format!("Using {} · the provider lists no models", agent.model), color),
                     Err(err) => {
-                        out_err(&format!("Could not list models: {}", shorten(&format!("{err:#}"), 120)), color);
+                        let raw = format!("{err:#}");
+                        match crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source) {
+                            Some(problem) => out_err_hint(&problem.summary(), &problem.repl_step(), color),
+                            None => out_err_hint(
+                                &format!("Could not list models · {}", crate::render::friendly_error(&raw)),
+                                &format!("{} · /model <id> uses one by name", crate::setup::repl_provider_hint(&raw)),
+                                color,
+                            ),
+                        }
                     }
                 }
             } else {
                 switch_model(agent, args.trim(), color);
             }
         }
-        "provider" => {
+        "provider" | "login" if args.is_empty() && picker_available() => {
+            connect_provider(agent, None, color).await;
+        }
+        "config" | "settings" => config_menu(agent, color).await?,
+        "provider" | "login" => {
             let summary = agent.runtime.provider.config.public_summary();
             out_heading("Provider", color);
             let mut rows: Vec<(&str, String)> = Vec::new();
@@ -868,7 +1042,7 @@ pub(crate) async fn handle_slash(
             }
             out_kv(&rows, color);
             write_out("\n");
-            out_note(&format!("From {} · secrets are never shown", agent.runtime.provider_source), color);
+            out_note(&format!("From {} · secrets are never shown · /provider to change it", agent.runtime.provider_source), color);
         }
         "permissions" | "permission" | "perms" => {
             let args = args.trim();
@@ -970,10 +1144,10 @@ pub(crate) async fn handle_slash(
                 "" | "status" | "show" => print_mission(agent, color),
                 "clear" | "off" | "reset" | "stop" => {
                     if agent.state.mission.lock().unwrap().is_none() {
-                        out_note("No active mission", color);
+                        out_note("No goal set", color);
                     } else {
                         agent.clear_mission()?;
-                        out_ok("Mission cleared · todos and tasks remain", color);
+                        out_ok("Goal cleared · todos and tasks remain", color);
                     }
                 }
                 "help" => {
@@ -981,7 +1155,7 @@ pub(crate) async fn handle_slash(
                 }
                 _ => {
                     agent.set_mission_goal(trimmed)?;
-                    out_ok("Mission set · Meccha keeps working until its criteria pass an audit", color);
+                    out_ok("Goal set · Meccha keeps working until an audit confirms it is met", color);
                 }
             }
         }
@@ -1214,70 +1388,27 @@ pub(crate) async fn handle_slash(
             if todos.is_empty() {
                 out_note("No todos · Meccha keeps a list when it plans multi-step work", color);
             } else {
-                out_heading("Todos", color);
+                let done = todos
+                    .iter()
+                    .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
+                    .count();
+                out_heading_with("Todos", &format!("{done} of {} done", todos.len()), color);
                 let width = out_width().saturating_sub(8);
                 for todo in todos {
                     let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
                     let text = todo.get("content").and_then(|v| v.as_str()).unwrap_or("");
                     let text = theme::truncate_visible(text, width);
-                    let row = match status {
-                        "completed" => format!(
-                            "{} {}",
-                            theme::paint_hex(theme::SUCCESS, theme::glyph::TODO_DONE, color),
-                            theme::style_hex(Some(theme::MUTED), None, "9", &text, color)
-                        ),
-                        "in_progress" => format!(
-                            "{} {}",
-                            theme::paint_hex(theme::BRAND, theme::glyph::TODO_ACTIVE, color),
-                            theme::paint_bold(theme::TEXT, &text, color)
-                        ),
-                        _ => format!(
-                            "{} {}",
-                            theme::paint_hex(theme::MUTED, theme::glyph::TODO_OPEN, color),
-                            text
-                        ),
-                    };
+                    let row = crate::render::checklist_row(status, &text, color);
                     write_out(&format!("    {row}\n"));
                 }
             }
         }
-        "tasks" => {
-            let background = list_background_tasks(&agent.state);
-            let tasks = agent.state.tasks.lock().unwrap().clone();
-            let processes: Vec<String> = background
-                .lines()
-                .map(|l| l.trim().trim_start_matches("- ").to_string())
-                .filter(|l| !l.is_empty() && l != "Background tasks:" && l != "No background tasks.")
-                .collect();
-            if processes.is_empty() && tasks.is_empty() {
-                out_note("No background processes or tasks", color);
-            } else {
-                out_heading("Tasks", color);
-                let width = out_width().saturating_sub(8);
-                for process in &processes {
-                    write_out(&format!(
-                        "    {} {}\n",
-                        theme::paint_hex(theme::WARNING, theme::glyph::BULLET, color),
-                        theme::truncate_visible(process, width)
-                    ));
-                }
-                for task in tasks {
-                    let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-                    let (mark, hex) = match status {
-                        "completed" => (theme::glyph::TODO_DONE, theme::SUCCESS),
-                        "in_progress" | "running" => (theme::glyph::TODO_ACTIVE, theme::BRAND),
-                        "stopped" => (theme::glyph::CROSS, theme::ERROR),
-                        _ => (theme::glyph::TODO_OPEN, theme::MUTED),
-                    };
-                    let subject = task.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                    let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                    write_out(&format!(
-                        "    {} {} {}\n",
-                        theme::paint_hex(hex, mark, color),
-                        theme::truncate_visible(subject, width.saturating_sub(id.len() + 3)),
-                        theme::paint_hex(theme::MUTED, &format!("#{id}"), color)
-                    ));
-                }
+        "tasks" | "bashes" => {
+            let mut words = args.split_whitespace();
+            match words.next() {
+                None | Some("list") => print_tasks(agent, color),
+                Some("stop" | "kill") => stop_background_task(agent, words.next(), color).await,
+                Some(_) => out_usage("/tasks · /tasks stop <id>", color),
             }
         }
         "undo" => {
@@ -1403,6 +1534,23 @@ pub(crate) async fn handle_slash(
                 }
             }
             if conversation {
+                // The mission, todos and tasks go back to how they stood when
+                // the prompt was sent (matched newest first, like the log).
+                let same_later = points[index..].iter().filter(|p| p.prompt == point.prompt).count();
+                let snapshot = agent
+                    .prompt_states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (text, _))| *text == point.prompt)
+                    .map(|(i, _)| i)
+                    .rev()
+                    .nth(same_later.saturating_sub(1));
+                if let Some(pos) = snapshot {
+                    let (_, state) = agent.prompt_states[pos].clone();
+                    agent.prompt_states.truncate(pos);
+                    agent.apply_harness_state(state);
+                    let _ = agent.persist_harness_state();
+                }
                 agent.messages.truncate(point.index);
                 if let Some(session) = agent.session.as_mut() {
                     let _ = session.save_snapshot(&agent.messages);
@@ -1510,6 +1658,7 @@ pub(crate) async fn handle_slash(
                 None => out_note("No saved session in this directory", color),
             }
         }
+        "copy" => copy_answer(agent, args, color),
         "export" => {
             let meta = agent.session_meta().cloned();
             if agent.messages.is_empty() {
@@ -1782,4 +1931,82 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
     }
     write_out("\n");
     out_note("/permissions <mode> sets the mode · /permissions remove <rule> removes one", color);
+}
+
+/// The text of the last answer: the newest assistant message with text.
+fn last_answer(agent: &Agent) -> Option<String> {
+    agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
+        let text: Vec<&str> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::provider::Block::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            })
+            .collect();
+        (!text.is_empty()).then(|| text.join("\n\n"))
+    })
+}
+
+fn line_count(text: &str) -> String {
+    match text.lines().count() {
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    }
+}
+
+/// `/copy`: put the last answer, or one of its code blocks, on the
+/// clipboard. With code blocks and a terminal, a picker asks which;
+/// `/copy N` takes block N directly and `/copy all` the whole answer.
+fn copy_answer(agent: &Agent, args: &str, color: bool) {
+    let Some(answer) = last_answer(agent) else {
+        out_note("Nothing to copy yet · /copy takes the last answer", color);
+        return;
+    };
+    let blocks = crate::clipboard::code_blocks(&answer);
+    let arg = args.trim();
+    let choice = if arg.eq_ignore_ascii_case("all") || blocks.is_empty() {
+        Some(0)
+    } else if let Ok(n) = arg.parse::<usize>() {
+        if n == 0 || n > blocks.len() {
+            let range = if blocks.len() == 1 { "1".to_string() } else { format!("1–{}", blocks.len()) };
+            out_err(&format!("No code block {n} · the last answer has {range}"), color);
+            return;
+        }
+        Some(n)
+    } else if !arg.is_empty() {
+        out_usage("/copy [n|all]", color);
+        return;
+    } else {
+        let mut rows = vec![("Whole answer".to_string(), line_count(&answer))];
+        for (index, (lang, code)) in blocks.iter().enumerate() {
+            let first = code.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            let lang = if lang.is_empty() { String::new() } else { format!("{lang} · ") };
+            rows.push((format!("Code block {}", index + 1), format!("{lang}{} · {first}", line_count(code))));
+        }
+        match pick("Copy", &rows, None, color) {
+            Picked::Chosen(index) => Some(index),
+            Picked::Cancelled => None,
+            Picked::Unavailable => Some(0),
+        }
+    };
+    let Some(choice) = choice else {
+        return;
+    };
+    let (what, text) = if choice == 0 {
+        ("last answer".to_string(), answer.clone())
+    } else {
+        (format!("code block {choice}"), blocks[choice - 1].1.clone())
+    };
+    let routes = crate::clipboard::copy(&text);
+    use crate::clipboard::Route;
+    if routes.is_empty() {
+        out_err("Could not reach a clipboard · no terminal and no clipboard tool", color);
+    } else if routes == [Route::Terminal] {
+        // Only the terminal escape went out: say so, since some terminals
+        // ignore it.
+        out_ok_hint(&format!("Copied {what}"), &format!("{} · via the terminal (OSC 52)", line_count(&text)), color);
+    } else {
+        out_ok_hint(&format!("Copied {what}"), &line_count(&text), color);
+    }
 }

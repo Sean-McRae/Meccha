@@ -8,7 +8,7 @@ use crate::permissions::permission_target;
 use crate::render::{render_events, OutputFormat, RenderOptions};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::theme;
-use crate::tools::{list_background_tasks, rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
+use crate::tools::{rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
 use crate::ui::{PermissionChoice, Prompter};
 use anyhow::{anyhow, Result};
 use rustyline::completion::{Completer, Pair};
@@ -37,11 +37,13 @@ pub(crate) fn write_out(text: &str) {
 
 
 mod commands;
+mod provider_setup;
 mod complete;
 mod prompter;
 mod views;
 pub use prompter::InteractivePrompter;
 use commands::*;
+use provider_setup::*;
 use complete::*;
 #[allow(unused_imports)]
 use views::*;
@@ -179,6 +181,24 @@ fn echo_band() -> Option<String> {
     if light { None } else { Some("2e2e2e".to_string()) }
 }
 
+/// One line of a user turn wrapped to `width`, keeping its leading
+/// indentation on every wrapped row: pasted code and tracebacks keep their
+/// shape. Tabs count as four spaces; very deep indents are capped so text
+/// still has room.
+fn wrap_indented(line: &str, width: usize) -> Vec<String> {
+    let body = line.trim_start();
+    let indent: usize = line[..line.len() - body.len()].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+    let indent = indent.min(width / 2);
+    let pad = " ".repeat(indent);
+    theme::wrap_plain(body, width - indent)
+        .into_iter()
+        .map(|part| if part.is_empty() { part } else { format!("{pad}{part}") })
+        .collect()
+}
+
+/// Rows a user turn takes in scrollback at most.
+const ECHO_MAX_ROWS: usize = 12;
+
 /// The user turn as it stays in scrollback: `> prompt`, muted, on a faint band.
 pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool) -> String {
     let width = theme::content_width();
@@ -186,7 +206,15 @@ pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool)
     let mut out = String::new();
     let body_w = width.saturating_sub(4).max(10);
     let mut first = true;
-    for part in text.lines().flat_map(|l| theme::wrap_plain(l, body_w)) {
+    let mut rows: Vec<String> = text.lines().flat_map(|l| wrap_indented(l, body_w)).collect();
+    // A long paste stays in the transcript (ctrl+o) but not in full here:
+    // it would push the conversation off the screen.
+    if rows.len() > ECHO_MAX_ROWS {
+        let hidden = rows.len() - (ECHO_MAX_ROWS - 1);
+        rows.truncate(ECHO_MAX_ROWS - 1);
+        rows.push(format!("… +{hidden} lines (ctrl+o to see all)"));
+    }
+    for part in rows {
         let lead = if first { marker } else { " " };
         first = false;
         let used = 2 + theme::str_width(&part);
@@ -219,6 +247,39 @@ pub(crate) fn result_block(lines: &[String], color: bool) -> String {
         }
     }
     out
+}
+
+/// `@path` mentions in a prompt that name nothing on disk. Only words that
+/// look like paths count (`@team` or an email address does not).
+pub(crate) fn missing_mentions(text: &str, cwd: &Path) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(raw) = word.strip_prefix('@') else { continue };
+        let path = raw
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ','  | ';' | '!' | '?'))
+            .trim_end_matches(['.', ':']);
+        // `@file#L10-20` and `@file:12` name lines of a file.
+        let path = path.split('#').next().unwrap_or(path);
+        let path = match path.rsplit_once(':') {
+            Some((file, line)) if !line.is_empty() && line.chars().all(|c| c.is_ascii_digit() || c == '-') => file,
+            _ => path,
+        };
+        if path.is_empty() || path.contains('@') || !(path.contains('/') || path.contains('.')) {
+            continue;
+        }
+        let resolved = if let Some(rest) = path.strip_prefix("~/") {
+            match dirs::home_dir() {
+                Some(home) => home.join(rest),
+                None => continue,
+            }
+        } else {
+            cwd.join(path)
+        };
+        if !resolved.exists() && !missing.iter().any(|m| m == path) {
+            missing.push(path.to_string());
+        }
+    }
+    missing
 }
 
 /// Example prompts for the empty composer. Only ones that make sense in any
@@ -292,7 +353,10 @@ fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
     Some((format!("Context left until auto-compact: {left}%"), hex))
 }
 
-pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()> {
+/// Run the interactive session. `initial` (the prompt from the command line,
+/// `meccha "…"`) is submitted as the first turn, as if typed.
+pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Option<String>) -> Result<()> {
+    let mut initial_prompt = initial;
     crate::input::install_exit_handlers();
     let history_path = agent.runtime.config_dir.join("history.txt");
     if let Some(parent) = history_path.parent() {
@@ -330,14 +394,40 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
     let mut failure: Option<anyhow::Error> = None;
+    // The open-work strip last printed. It is printed again after every model
+    // turn, but after a command or a cleared screen only when it changed, so
+    // `/cost`, `/tasks`, `!ls` don't each repeat it.
+    let mut shown_strip: Option<String> = None;
+    let mut strip_due = true;
+    // Background commands running when the composer last opened: one that
+    // ends before the next model turn is announced in one quiet line.
+    let mut watched: Vec<String> = Vec::new();
     loop {
         // A signal (terminal closed, `kill`) exits from another thread; it
         // prints the same resume hint as a normal exit.
         crate::input::set_exit_note(session_saved_line(&agent, false, color));
-        if let Some(strip) = workflow_strip(&agent, color) {
+        // Ended while a command ran or before the line could be painted.
+        let ended: Vec<(String, String)> = {
+            let tasks = agent.state.background.lock().unwrap();
+            watched
+                .iter()
+                .filter_map(|id| tasks.get(id).map(|t| (id.clone(), t.status.lock().unwrap().clone())))
+                .collect()
+        };
+        if let Some(line) = background_finished_line(&ended, composer_width(), color) {
             fox.before_output();
-            write_out(&strip);
+            write_out(&format!("\n{line}\n"));
         }
+        watched = running_background(&agent).into_iter().map(|t| t.id).collect();
+        let strip = workflow_strip(&agent, color);
+        if strip_due || strip != shown_strip {
+            if let Some(strip) = &strip {
+                fox.before_output();
+                write_out(strip);
+            }
+        }
+        shown_strip = strip;
+        strip_due = false;
         let width = composer_width();
         let files = collect_project_files(&agent.runtime.cwd);
         {
@@ -377,8 +467,26 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         write_out("\n\n");
         let (initial, cursor) = pending.take().unwrap_or_default();
         let cursor = cursor.min(initial.len());
+        // A command-line prompt skips the composer: rest the welcome fox
+        // where the prompt row would be, then return to the rule row, where
+        // a typed prompt's echo starts too.
+        let submitted = initial_prompt.take().filter(|p| !p.trim().is_empty());
+        let injected = submitted.is_some();
         fox.before_prompt(&shared);
-        let result = editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..]));
+        let result = match submitted {
+            Some(line) => {
+                fox.settle(0);
+                erase_up(1);
+                Ok(line)
+            }
+            None => {
+                let watch = BackgroundWatch::start(agent.state.clone(), watched.clone(), shared.clone());
+                let result = editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..]));
+                let shown = watch.finish();
+                watched.retain(|id| !shown.contains(id));
+                result
+            }
+        };
         fox.after_prompt();
         let chosen_mode = {
             let mut state = shared.state.lock().unwrap();
@@ -401,11 +509,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     erase_up(rows + 1);
                     continue;
                 }
-                fox.settle(rows - 1);
-                erase_up(rows);
+                if !injected {
+                    fox.settle(rows - 1);
+                    erase_up(rows);
+                }
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
                 let shown = override_line.unwrap_or(trimmed_raw);
-                let expanded = expand_pastes(&shown, &shared.pastes.lock().unwrap());
+                let expanded = expand_pastes(&shown);
                 let trimmed = expanded.as_str();
                 if trimmed == "?" {
                     write_out(&user_echo(trimmed, theme::glyph::USER, theme::MUTED, color));
@@ -420,12 +530,30 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     run_shell(&mut agent, command.trim(), color).await;
                     continue;
                 }
+                // A provider that cannot work would only fail the turn: connect
+                // one first, then send. Esc puts the prompt back untouched.
+                if !trimmed.starts_with('/')
+                    && crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source).is_some()
+                    && picker_available()
+                {
+                    if !connect_provider(&mut agent, Some("Connect a provider to send this prompt"), color).await {
+                        pending = Some((shown.clone(), shown.len()));
+                        continue;
+                    }
+                    write_out("\n");
+                }
                 write_out(&user_echo(&shown, theme::glyph::USER, theme::MUTED, color));
                 if trimmed.starts_with('/') {
-                    match handle_slash(&mut agent, trimmed, color, verbose).await {
+                    let name = trimmed[1..].split_whitespace().next().unwrap_or("");
+                    // A new session or cleared screen shows its open work again.
+                    strip_due = matches!(name, "clear" | "new" | "reset" | "theme" | "resume");
+                    let quiet = crate::input::quiet_typeahead();
+                    let outcome = handle_slash(&mut agent, trimmed, color, verbose).await;
+                    drop(quiet);
+                    match outcome {
                         Ok(true) => break,
                         Ok(false) => {}
-                        Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
+                        Err(err) => out_failure(&err, color),
                     }
                     // A rewound prompt comes back for editing.
                     if let Some(draft) = take_composer_draft() {
@@ -433,11 +561,22 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     }
                     continue;
                 }
+                // Say up front when an @mention names nothing, instead of
+                // leaving it to the model to discover.
+                let missing = missing_mentions(trimmed, &agent.runtime.cwd);
+                if !missing.is_empty() {
+                    let names: Vec<String> = missing.iter().map(|m| format!("@{m}")).collect();
+                    let line = format!("Not found: {} · sent as written", names.join(", "));
+                    write_out(&result_block(&[theme::paint_hex(theme::MUTED, &line, color)], color));
+                }
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
                 let _ = crate::input::take_leftover();
+                // The turn reports on its own commands.
+                watched.clear();
                 let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
                 turn += 1;
+                strip_due = true;
                 // Messages queued after the model's last step run next, as
                 // their own turn (Claude Code style). After an interrupt they
                 // return to the composer with any unsent draft instead.
@@ -452,7 +591,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                             pending = Some((draft.clone(), draft.len()));
                         }
                         write_out(&user_echo(&next, theme::glyph::USER, theme::MUTED, color));
-                        interrupted = run_one_interactive_turn(&mut agent, &next, verbose, color).await;
+                        interrupted = run_one_interactive_turn(&mut agent, &expand_pastes(&next), verbose, color).await;
                         turn += 1;
                         continue;
                     }
@@ -477,7 +616,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                             break;
                         }
                         Ok(false) => {}
-                        Err(err) => write_out(&theme::status_err(&format!("{err:#}"), color)),
+                        Err(err) => out_failure(&err, color),
                     }
                     if let Some(draft) = take_composer_draft() {
                         pending = Some((draft.clone(), draft.len()));
@@ -499,13 +638,14 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 };
                 // rustyline leaves the cursor after the hint, then a newline.
                 let rows = layout_end_row(&format!("{RAW_PROMPT}{shown}{hint}"), cols) + 2;
-                if matches!(action, Some(ComposerAction::ClearScreen | ComposerAction::Transcript)) {
+                if matches!(action, Some(ComposerAction::ClearScreen | ComposerAction::Transcript | ComposerAction::Suspend)) {
                     fox.settle(rows - 1);
                 }
                 erase_up(rows + 1);
                 pending = saved_input;
                 match action {
                     Some(ComposerAction::ClearScreen) => {
+                        strip_due = true;
                         theme::clear_screen(color);
                         print_banner_compact(&agent, color);
                     }
@@ -523,6 +663,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                         if let Some((draft, _)) = pending.take() {
                             let _ = editor.add_history_entry(draft.trim());
                         }
+                    }
+                    Some(ComposerAction::Suspend) => {
+                        crate::input::suspend();
                     }
                     Some(ComposerAction::Reenter) | None => {}
                 }
@@ -848,6 +991,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pasted_text_keeps_its_indentation() {
+        let echo = user_echo("why?\n  File \"a.py\", line 1\n    x = 1\n\tdone", ">", theme::MUTED, false);
+        let rows: Vec<&str> = echo.lines().collect();
+        assert_eq!(rows, vec!["> why?", "    File \"a.py\", line 1", "      x = 1", "      done"]);
+        let long: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        let rows: Vec<String> = user_echo(&long, ">", theme::MUTED, false).lines().map(str::to_string).collect();
+        assert_eq!(rows.len(), ECHO_MAX_ROWS);
+        assert_eq!(rows[ECHO_MAX_ROWS - 1], "  … +29 lines (ctrl+o to see all)");
+        // Wrapped rows of an indented line stay under its text.
+        assert_eq!(wrap_indented("    aaaa bbbb", 12), vec!["    aaaa", "    bbbb"]);
+    }
+
+    #[test]
     fn shell_output_previews_head_and_error_tail() {
         let out: String = (1..=30).map(|i| format!("{i}\n")).collect();
         let lines = shell_result_lines(&out, "ls: nope\n", Some(2), None, 60, false);
@@ -874,10 +1030,23 @@ mod tests {
     }
 
     #[test]
+    fn missing_mentions_only_count_paths() {
+        let dir = std::env::temp_dir().join(format!("meccha-mentions-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        let found = missing_mentions(
+            "explain @src/main.rs, @src/main.rs#L1-2 and @src/ and @nope.rs. ask @team or me@x.io about @src/gone/",
+            &dir,
+        );
+        assert_eq!(found, vec!["nope.rs".to_string(), "src/gone/".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn placeholder_says_how_to_start_without_a_provider() {
         let problem = crate::setup::ProviderProblem::NotConfigured;
         let text = placeholder(0, None, Workspace::Project, Some(&problem));
-        assert_eq!(text, "Set ANTHROPIC_API_KEY or run meccha config set-provider to start");
+        assert_eq!(text, "Type /provider to connect a model, or ask anything to start");
     }
 
     #[test]
