@@ -499,7 +499,7 @@ pub(crate) fn set_resumed(value: bool) {
 fn replay_agent_block(call: &crate::viewer::lines::ToolCall, records: &[SubagentRecord], cwd: &Path, width: usize, color: bool) -> Vec<String> {
     let result = call.result.as_deref().unwrap_or("");
     let record = call.subagent_id.as_ref().and_then(|id| records.iter().find(|r| &r.id == id));
-    let background = result.starts_with("Started background agent");
+    let background = crate::agent::is_background_start(result);
     if result.starts_with(crate::ui::USER_DENIED_PREFIX) || (background && record.is_none()) {
         return crate::render::finished_tool_block(&call.name, &call.input, result, call.is_error, false, cwd, width, color);
     }

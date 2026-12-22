@@ -2614,6 +2614,11 @@ fn background_task(
     })
 }
 
+/// True for the Agent result of starting (or queueing) a background agent.
+pub fn is_background_start(result: &str) -> bool {
+    result.starts_with("Started background agent") || result.starts_with("Queued background agent")
+}
+
 /// Start a subagent as a background task and return its id once it has
 /// started (or its error if it could not start).
 async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
@@ -2654,6 +2659,16 @@ async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<S
             .next()
             .unwrap_or_else(|| "the background agent did not start".to_string());
         return Err(anyhow!(text.trim_start_matches("Subagent failed: ").to_string()));
+    }
+    // With every model slot taken (one is the caller's own), it cannot start
+    // until a slot frees: say so, or the caller works on expecting a report
+    // that only comes once it waits or its turn ends.
+    let stats = swarm::pool().stats();
+    if stats.in_use >= stats.capacity {
+        let slots = if stats.capacity == 1 { "one agent".to_string() } else { format!("{} agents", stats.capacity) };
+        return Ok(format!(
+            "Queued background agent {id} ({description}). The model server runs {slots} at a time and every slot is busy (one is yours), so it starts only when a slot frees: at the latest when you call AgentWait, which lends it your slot, or when your turn ends. If you need its result to go on, call AgentWait now; otherwise keep working and expect the report later, as an <agent-report id=\"{id}\"> message. TaskStop cancels it.\n\n[agent_id: {id}]"
+        ));
     }
     Ok(format!(
         "Started background agent {id} ({description}). It works on its own; its report will arrive as an <agent-report id=\"{id}\"> message. Keep working, call AgentWait to block until it finishes, or TaskStop to cancel it.\n\n[agent_id: {id}]"

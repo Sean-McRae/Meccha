@@ -1145,7 +1145,10 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
-        "Agent" if output.starts_with("Started background agent") => {
+        "Agent" if output.starts_with("Queued background agent") => {
+            vec![ctx.muted("Queued · starts when a model slot frees up")]
+        }
+        "Agent" if crate::agent::is_background_start(output) => {
             vec![ctx.muted("Running in the background · its report arrives when it finishes")]
         }
         "Agent" => vec![theme::paint_hex(theme::TEXT, "Done", ctx.color)],
@@ -4399,6 +4402,14 @@ mod tests {
     fn splits_table_cells_with_inline_code_pipes() {
         let cells = split_table_cells("| `a | b` | result |");
         assert_eq!(cells, vec!["`a | b`".to_string(), "result".to_string()]);
+    }
+
+    #[test]
+    fn a_queued_background_agent_says_it_waits_for_a_slot() {
+        let rows = |out: &str| super::tool_result_block_rows("Agent", &serde_json::json!({}), out, false, Path::new("/w"), 80, false, false).join("\n");
+        assert!(rows("Queued background agent a1 (research).\n\n[agent_id: a1]").contains("Queued · starts when a model slot frees up"));
+        assert!(rows("Started background agent a1 (research).\n\n[agent_id: a1]").contains("Running in the background"));
+        assert!(crate::agent::is_background_start("Queued background agent a1 (x)"));
     }
 
     #[test]
