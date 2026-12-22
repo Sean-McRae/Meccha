@@ -194,6 +194,9 @@ fn wrap_indented(line: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// Rows a user turn takes in scrollback at most.
+const ECHO_MAX_ROWS: usize = 12;
+
 /// The user turn as it stays in scrollback: `> prompt`, muted, on a faint band.
 pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool) -> String {
     let width = theme::content_width();
@@ -201,7 +204,15 @@ pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool)
     let mut out = String::new();
     let body_w = width.saturating_sub(4).max(10);
     let mut first = true;
-    for part in text.lines().flat_map(|l| wrap_indented(l, body_w)) {
+    let mut rows: Vec<String> = text.lines().flat_map(|l| wrap_indented(l, body_w)).collect();
+    // A long paste stays in the transcript (ctrl+o) but not in full here:
+    // it would push the conversation off the screen.
+    if rows.len() > ECHO_MAX_ROWS {
+        let hidden = rows.len() - (ECHO_MAX_ROWS - 1);
+        rows.truncate(ECHO_MAX_ROWS - 1);
+        rows.push(format!("… +{hidden} lines (ctrl+o to see all)"));
+    }
+    for part in rows {
         let lead = if first { marker } else { " " };
         first = false;
         let used = 2 + theme::str_width(&part);
@@ -867,6 +878,10 @@ mod tests {
         let echo = user_echo("why?\n  File \"a.py\", line 1\n    x = 1\n\tdone", ">", theme::MUTED, false);
         let rows: Vec<&str> = echo.lines().collect();
         assert_eq!(rows, vec!["> why?", "    File \"a.py\", line 1", "      x = 1", "      done"]);
+        let long: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        let rows: Vec<String> = user_echo(&long, ">", theme::MUTED, false).lines().map(str::to_string).collect();
+        assert_eq!(rows.len(), ECHO_MAX_ROWS);
+        assert_eq!(rows[ECHO_MAX_ROWS - 1], "  … +29 lines (ctrl+o to see all)");
         // Wrapped rows of an indented line stay under its text.
         assert_eq!(wrap_indented("    aaaa bbbb", 12), vec!["    aaaa", "    bbbb"]);
     }
