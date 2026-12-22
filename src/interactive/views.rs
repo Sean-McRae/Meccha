@@ -543,7 +543,7 @@ fn replay_agent_block(call: &crate::viewer::lines::ToolCall, records: &[Subagent
     let (status, report, duration, uses) = match record {
         Some(r) => {
             let status = match r.status.as_str() {
-                "done" | "interrupted" => r.status.clone(),
+                "done" | "interrupted" | "stopped" => r.status.clone(),
                 // Still running when the session was saved: it did not finish.
                 "running" => "interrupted".to_string(),
                 _ => "error".to_string(),
