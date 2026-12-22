@@ -645,7 +645,25 @@ REPL:
   `NO_COLOR` nor `--no-color` is set. `--json` and `-p` outputs never
   contain ANSI, and `-p` writes only the answer to stdout.
 - `--help` headers use `BRAND`, flags are bold, placeholders muted; every
-  command ends with an Examples block where one helps.
+  command ends with an Examples block where one helps. `--help` (not `-h`)
+  adds the `-p` output formats and the exit codes.
+
+### Run modes
+
+- Interactive when stdin and stdout are terminals and `-p` is absent.
+  `meccha "…"` opens the same session (welcome box, fox at rest) and submits
+  the prompt as the first turn, echoed exactly like a typed one.
+- Print mode otherwise (`-p`, piped stdin, redirected stdout): one run,
+  then exit. Piped stdin is the prompt, or follows a prompt argument after
+  a blank line; stdin that stays open and silent for 3s is skipped with a
+  one-line note on stderr, so no parent process can hang a run.
+- stdout carries only the answer (`text`), one result object (`json`), or
+  NDJSON events (`stream-json`). Every `assistant` event carries `model`,
+  `stop_reason`, and that call's `usage`; `result` is always last.
+- Exit codes: `0` success, `1` failed or stopped at a limit (the result's
+  `error_*` subtype says which), `2` bad arguments, `128 + signal` when
+  stopped by a signal. Limit messages say how to continue (another prompt,
+  or `meccha -c`).
 
 ## Memory
 
