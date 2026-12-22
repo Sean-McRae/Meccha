@@ -5302,6 +5302,47 @@ mod tests {
     }
 
     #[test]
+    fn todo_updates_of_the_same_plan_show_only_what_changed() {
+        let list = |a: &str, b: &str, c: &str| {
+            serde_json::json!({"todos": [
+                {"content": "one", "status": a, "activeForm": "Doing one"},
+                {"content": "two", "status": b, "activeForm": "Doing two"},
+                {"content": "three", "status": c, "activeForm": "Doing three"},
+            ]})
+        };
+        let first = list("in_progress", "pending", "pending");
+        // No earlier list this turn: the whole plan prints.
+        assert!(todo_progress_rows(None, &first, 80, false).is_none());
+        let next = list("completed", "in_progress", "pending");
+        let rows = todo_progress_rows(first.get("todos"), &next, 80, false).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[0].contains("☒ one"));
+        assert!(rows[1].contains("◼ two"));
+        assert!(rows[2].ends_with("1 of 3 done"));
+        let done = list("completed", "completed", "completed");
+        let rows = todo_progress_rows(next.get("todos"), &done, 80, false).unwrap();
+        assert!(rows.last().unwrap().ends_with("All 3 todos done"));
+        // A changed plan prints in full again.
+        let replanned = serde_json::json!({"todos": [{"content": "four", "status": "pending", "activeForm": "x"}]});
+        assert!(todo_progress_rows(done.get("todos"), &replanned, 80, false).is_none());
+    }
+
+    #[test]
+    fn long_elapsed_times_keep_two_units() {
+        assert_eq!(short_elapsed(54), "54s");
+        assert_eq!(short_elapsed(252), "4m 12s");
+        assert_eq!(short_elapsed(7_500), "2h 05m");
+        assert_eq!(short_elapsed(3 * 86_400 + 4 * 3600 + 59), "3d 4h");
+    }
+
+    #[test]
+    fn compaction_reports_count_what_was_summarized() {
+        let report = "Compacted conversation (compaction 2): 16 earlier messages summarized, 4 recent kept verbatim.";
+        assert_eq!(crate::agent::compacted_count(report), Some(16));
+        assert_eq!(crate::agent::compacted_count("Conversation is too short to compact."), None);
+    }
+
+    #[test]
     fn sanitize_strips_control_sequences() {
         assert_eq!(sanitize("\x1b[31mred\x1b[0m"), "red");
         assert_eq!(sanitize("10%\r50%\r100%"), "100%");

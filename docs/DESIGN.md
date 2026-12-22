@@ -150,12 +150,14 @@ terminals, drop backgrounds and color only the sign and text.
   (`-`, `1.`, `##`, `- [ ]`), a fence or a partial table row waits for the
   rest of the line.
 - Turn end prints nothing for short turns; turns of 30s or more end with a
-  muted `✻ Worked for 54s`. Turn errors lead with the cause and wrap
+  muted `✻ Worked for 54s` (times keep two units: `4m 12s`, `2h 05m`,
+  `3d 4h`). Turn errors lead with the cause and wrap
   (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
   failed: <provider message>`, or `● No API key configured` when no key was
   sent) in `ERROR`, with one actionable `⎿` hint; commands in the hint read
   in primary text, without backticks. Notices are `  · message` (muted) or
-  `  ⚠ message` for warnings; a message sent mid-turn waits as
+  `  ⚠ message` for warnings, wrapped with a hanging indent (never cut,
+  their last words are often what to do next); a message sent mid-turn waits as
   `↳ queued: text` until the current step (response or tool) finishes, then
   echoes as `> text` when it reaches the model. Nothing is cut short.
 
@@ -175,7 +177,12 @@ When something finishes it is printed once, permanently, into scrollback.
 Spinner glyph and verb in `BRAND` (a soft shimmer sweeps the verb);
 parenthetical `MUTED`. Hints drop from the right as the terminal narrows; the
 elapsed time always stays. The verb is a random whimsical word per turn, or
-the `activeForm` of the todo currently in progress. `thinking` and `N
+the `activeForm` of the todo currently in progress, and while this turn's
+todo list is open `2/5 done` joins the hints. While the context is
+compacted automatically the verb reads `Compacting conversation…`; when it
+is done one muted row goes to scrollback:
+`✻ Conversation compacted · 16 earlier messages summarized (ctrl+o for
+history)`. `thinking` and `N
 queued` join the hints when they apply; when nothing has arrived for 4s
 (no token, tool call or result) and no tool or subagent is running,
 `waiting for model` joins them instead of a token count that looks frozen.
@@ -192,8 +199,20 @@ hints (it outlasts the token count when narrow):
 ✻ Connection lost · retrying in 30s (4m 12s · attempt 7 · esc to interrupt)
 ```
 
-Reasons are short and calm: `Connection lost`, `Request timed out`, `Server
-unreachable (DNS)`, `Rate limited`, `Server overloaded`, `Server error 502`.
+Reasons are short, calm and honest: `Connection lost` (a connection that
+was made broke), `Can't reach 127.0.0.1:9 (connection refused)` or `Can't
+reach host (DNS lookup failed)` (no connection could be made), `Request
+timed out`, `Rate limited`, `Server overloaded`, `Server error 502`.
+
+One rule decides how long to keep trying, the same in every mode: a
+provider that has answered at least once in this process (any HTTP status
+counts) is in an outage, and requests are retried for as long as the retry
+policy allows (unlimited by default), so a run of hours or days survives a
+server restart. A provider that has never answered and still cannot be
+connected to is most likely down or misconfigured: it gets a grace period
+(5 minutes, `MECCHA_CONNECT_GRACE` seconds overrides it) to come up, then
+the turn fails with the cause first: `✗ Can't reach 127.0.0.1:9 (connection
+refused) · gave up after 5m without ever reaching it` and a hint.
 At zero it reads `retrying now`; the next token, tool call, or result clears
 it. If text had already streamed when the connection dropped, one warning row
 goes to scrollback under the partial text, so it is not mistaken for the
@@ -423,14 +442,35 @@ prompts through the same block renderers as a live turn (headers, result
 summaries, merged reads, `Denied · "note"`, subagent `Done` blocks; a
 compacted session shows `Conversation compacted` and the summary's first
 lines), then
-`Resumed "<title>" · N messages`. Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
+`Resumed "<title>" · N messages · last active 3h ago` (the age only when it
+is not "just now"). Config warnings follow as `⚠` lines. `/clear` and Ctrl+L show a one-line
 header instead: `✻ Meccha vX · model · cwd · branch`. When it does not fit,
 segments drop (version, then branch, then model) before the path is
 shortened below ~28 columns.
 
-While todos are open, one muted line above the composer names them so it
-reads on its own: `2 of 4 todos done · next: <todo> · /todos` (the todo is
-cut to the width; an active `/goal` leads the line).
+While work is open, one muted line above the composer says how far along it
+is and what is next, so it reads on its own: `goal 1 of 3 met · 2 of 4
+todos done · next: <todo> · /todos · 1 background task · /tasks`. Parts
+appear only when they apply (an active `/goal`, open todos, background
+commands still running). The todo takes the room that is left; on a narrow
+terminal `/todos` goes first, then the todo. The line prints after every
+model turn, but after a command (`/cost`, `!ls`) only when it changed.
+
+Long-running work in the transcript:
+
+- `● Update Todos` lists the whole plan the first time in a turn; later
+  updates of the same plan (same items, same order) show only the items
+  whose status changed and `3 of 5 done` (`All 5 todos done` at the end),
+  so hours of work don't repeat the list at every step. A changed plan
+  prints in full again. Checklists everywhere use `☒` done (muted, struck),
+  `◼` in progress (bold), `☐` open, `✗` blocked.
+- `● Update Goal` shows the goal when it is set, the criteria as a
+  checklist, and `Goal met` / `Blocked: <first blocker>`; an update that
+  only records notes reads `next: <step> · 2 facts noted`.
+- When a turn ends with the goal still open, Meccha continues by itself
+  (`· Goal not met yet · 6 open items · continuing (1 of 3)`; progress
+  resets the count). When it stops, it says so: `· Paused with 6 open goal
+  items · progress is saved · send a message to continue`.
 
 ## Composer
 
@@ -508,7 +548,14 @@ the screen and repaints the header, the `> /theme` echo, and the result.
 `/model` with a single model prints it and how to use another
 (`/model <id>`) instead of a one-row picker. `/resume` lists other sessions
 (never the current one); rows whose titles repeat add their latest prompt
-and exact time. Slow commands (`/compact`)
+and exact time. `/todos` heads its checklist with `Todos  3 of 5 done`;
+`/goal` shows `Goal  1 of 3 met`, the goal, its criteria, `Next` and
+`Blocked by`. `/tasks` lists background commands, one row each (`● bg_1
+Watch build · running · 4m 12s`, `✓ … · exited 0`, `✗ … · exited 1`, muted
+`· stopped`) with the last line each printed under it, and how to stop one;
+`/tasks stop [id]` stops a command and everything it started (the only
+running one when no id is given). `/cost` rounds to cents (`$0.67`; four
+decimals only below a cent). Slow commands (`/compact`)
 show a live `✻ … (12s · esc to cancel)` row.
 
 - `/rewind` lists every prompt of the live conversation, newest first
