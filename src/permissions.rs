@@ -565,7 +565,7 @@ impl PermissionEngine {
         let grants = self.session_allowed.lock().unwrap();
         segments.iter().all(|segment| {
             let segment = &without_scratch_writes(segment, &self.cwd, self.scratch.as_deref());
-            if crate::shell::segment_read_only(segment) {
+            if crate::shell::segment_read_only(segment) || makes_scratch_dirs(segment, &self.cwd, self.scratch.as_deref()) {
                 return true;
             }
             // Rules and prefixes cover the program, not file writes or
@@ -932,6 +932,18 @@ fn without_scratch_writes(segment: &crate::shell::Segment, cwd: &Path, scratch: 
     segment
 }
 
+/// `mkdir [-p] dir…` with every directory inside the scratch directory.
+fn makes_scratch_dirs(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> bool {
+    let [program, args @ ..] = segment.words.as_slice() else { return false };
+    let (flags, dirs): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
+    program == "mkdir"
+        && segment.assignments.is_empty()
+        && !segment.writes_file()
+        && !dirs.is_empty()
+        && flags.iter().all(|f| matches!(f.as_str(), "-p" | "-v" | "-pv" | "-vp" | "--parents" | "--verbose"))
+        && dirs.iter().all(|d| in_dir(&resolve_user_path(d, cwd), scratch))
+}
+
 /// The scope of a "don't ask again" answer for this call. The permission
 /// dialog shows it verbatim, and [`PermissionEngine::remember_session`]
 /// applies exactly this scope.
@@ -952,7 +964,7 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
                 let segments: Vec<_> = segments.iter().map(|s| without_scratch_writes(s, cwd, scratch)).collect();
                 let prefixes: Option<Vec<String>> = segments
                     .iter()
-                    .filter(|s| !crate::shell::segment_read_only(s))
+                    .filter(|s| !crate::shell::segment_read_only(s) && !makes_scratch_dirs(s, cwd, scratch))
                     .map(|s| {
                         if s.writes_file() || !s.assignments.is_empty() {
                             None
@@ -1097,8 +1109,9 @@ mod tests {
         assert!(matches!(e.check("Bash", &json!({"command": run})), Decision::Ask(_)));
         e.remember_session("Bash", &json!({"command": run}));
         assert_eq!(e.session_grants(), vec![SessionGrant::BashPrefix("blender".into())]);
-        let next = "cat > /tmp/meccha-u/s1/two.py <<'EOF'\nx\nEOF\nblender -b --python /tmp/meccha-u/s1/two.py";
+        let next = "mkdir -p /tmp/meccha-u/s1/t && cat > /tmp/meccha-u/s1/t/two.py <<'EOF'\nx\nEOF\nblender -b --python /tmp/meccha-u/s1/t/two.py";
         assert_eq!(e.check("Bash", &json!({"command": next})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "mkdir -p /tmp/meccha-u/s1/t /etc/x"})), Decision::Ask(_)));
         // Subagents share the scratch directory; plan mode stays read-only.
         assert_eq!(e.child(PermissionMode::Default).check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Allow);
         let plan = engine(PermissionMode::Plan).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
