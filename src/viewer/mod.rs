@@ -6,6 +6,7 @@
 //! exactly on exit.
 
 pub mod lines;
+mod live;
 pub mod pager;
 pub mod term;
 
@@ -188,6 +189,8 @@ struct ListView {
 enum View {
     List(ListView),
     Doc(DocView),
+    /// A subagent's session drawn like the main view, with a composer.
+    Live(live::LiveView),
 }
 
 #[derive(PartialEq)]
@@ -248,6 +251,84 @@ impl App {
 
     fn subagent_view(&self, record: usize) -> DocView {
         DocView::new(DocKind::Subagent(record), lines::subagent_events(&self.records[record]))
+    }
+
+    /// A subagent's session as the main view shows a turn (see `live`).
+    fn live_view(&self, record: usize) -> View {
+        View::Live(live::LiveView::new(&self.records[record], self.color, &self.cwd))
+    }
+
+    /// Keys while a live session view is on top (decoded like the main
+    /// composer's: pastes, word moves, the mouse).
+    fn handle_live(&mut self, key: crate::input::Key) -> Flow {
+        let Some(View::Live(view)) = self.stack.last_mut() else { return Flow::Stay };
+        let action = view.handle(key);
+        if action != live::Action::Stay {
+            view.save_draft();
+        }
+        match action {
+            live::Action::Stay => Flow::Stay,
+            live::Action::Quit => Flow::Quit,
+            live::Action::Back => {
+                self.stack.pop();
+                if self.stack.is_empty() {
+                    Flow::Quit
+                } else {
+                    Flow::Stay
+                }
+            }
+            live::Action::Detail => {
+                let current = view.id.clone();
+                if let Some(index) = self.records.iter().position(|r| r.id == current) {
+                    let mut detail = self.subagent_view(index);
+                    detail.pin_end = true;
+                    self.stack.push(View::Doc(detail));
+                }
+                Flow::Stay
+            }
+            live::Action::Open(id) => {
+                if let Some(index) = self.records.iter().position(|r| r.id == id) {
+                    let fresh = self.live_view(index);
+                    self.replace_top(fresh, index);
+                }
+                Flow::Stay
+            }
+            live::Action::Switch(delta) => {
+                let current = view.id.clone();
+                let count = self.order.len();
+                if let Some(index) = self.records.iter().position(|r| r.id == current).filter(|_| count > 1) {
+                    let pos = self.position_in_order(index) as isize;
+                    let next = (pos + delta).rem_euclid(count as isize) as usize;
+                    let record = self.order[next].0;
+                    let fresh = self.live_view(record);
+                    self.replace_top(fresh, record);
+                }
+                Flow::Stay
+            }
+        }
+    }
+
+    /// Show `view` in place of the top view, keeping a list underneath in
+    /// step for when the user goes back.
+    fn replace_top(&mut self, view: View, record: usize) {
+        let pos = self.position_in_order(record);
+        if let Some(top) = self.stack.last_mut() {
+            *top = view;
+        }
+        let len = self.stack.len();
+        if len >= 2 {
+            if let View::List(list) = &mut self.stack[len - 2] {
+                list.sel = pos;
+            }
+        }
+    }
+
+    /// The live view on top, if any.
+    fn live_on_top(&self) -> Option<&live::LiveView> {
+        match self.stack.last() {
+            Some(View::Live(view)) => Some(view),
+            _ => None,
+        }
     }
 
     fn position_in_order(&self, record: usize) -> usize {
@@ -311,13 +392,16 @@ impl App {
             out[0] = theme::truncate_visible("Terminal too small · q to close", cols);
             return out;
         }
+        if let Some(View::Live(view)) = self.stack.last_mut() {
+            return view.frame(&self.records, cols, rows, color);
+        }
         let body_h = body_height(rows);
         let spaced = rows >= SPACED_ROWS;
         self.ensure_doc(cols, body_h);
         let (title, title_right, body, hints, position) = match self.stack.last() {
             Some(View::List(list)) => self.list_frame(list, cols, body_h),
             Some(View::Doc(view)) => self.doc_frame(view, cols, body_h),
-            None => return Vec::new(),
+            Some(View::Live(_)) | None => return Vec::new(),
         };
         let mut out = Vec::with_capacity(rows);
         // Title and footer span the content column, not the whole screen.
@@ -490,6 +574,7 @@ impl App {
         let flow = match self.stack.last_mut() {
             Some(View::List(_)) => self.handle_list(key),
             Some(View::Doc(_)) => self.handle_doc(key, body_h),
+            Some(View::Live(_)) => Flow::Stay,
             None => Flow::Quit,
         };
         match flow {
@@ -520,14 +605,14 @@ impl App {
                 if pos < count {
                     list.sel = pos;
                     let record = self.order[pos].0;
-                    let view = self.subagent_view(record);
-                    self.stack.push(View::Doc(view));
+                    let view = self.live_view(record);
+                    self.stack.push(view);
                 }
             }
             Key::Enter | Key::Right | Key::Char('l') => {
                 if let Some((record, _)) = self.order.get(list.sel).copied() {
-                    let view = self.subagent_view(record);
-                    self.stack.push(View::Doc(view));
+                    let view = self.live_view(record);
+                    self.stack.push(view);
                 }
             }
             Key::Esc | Key::Char('q') | Key::Left | Key::Char('h') | Key::Backspace => return Flow::Back,
@@ -655,8 +740,8 @@ impl App {
         };
         let item = view.doc.items[index].clone();
         if let Some(record) = item.subagent.as_ref().and_then(|id| records.iter().position(|r| &r.id == id)) {
-            let fresh = self.subagent_view(record);
-            self.stack.push(View::Doc(fresh));
+            let fresh = self.live_view(record);
+            self.stack.push(fresh);
             return Flow::Stay;
         }
         if item.collapsible {
@@ -842,11 +927,47 @@ fn footer_bar(hints: &[(&str, &str)], position: &str, short_position: &str, cols
 
 // ── Entry points ────────────────────────────────────────────────────────────
 
+/// The viewer's key for a composer-style key (lists and documents).
+fn view_key(key: &crate::input::Key) -> Key {
+    use crate::input::Key as K;
+    match key {
+        K::Char(c) => Key::Char(*c),
+        K::Enter => Key::Enter,
+        K::Tab => Key::Tab,
+        K::BackTab => Key::BackTab,
+        K::Backspace => Key::Backspace,
+        K::Esc => Key::Esc,
+        K::Up => Key::Up,
+        K::Down => Key::Down,
+        K::Left | K::WordLeft => Key::Left,
+        K::Right | K::WordRight => Key::Right,
+        K::Home => Key::Home,
+        K::End => Key::End,
+        K::PageUp => Key::PageUp,
+        K::PageDown => Key::PageDown,
+        K::Ctrl(c) => Key::Ctrl(*c),
+        // The wheel scrolls documents.
+        K::Mouse { button: 64, .. } => Key::Char('k'),
+        K::Mouse { button: 65, .. } => Key::Char('j'),
+        _ => Key::Unknown,
+    }
+}
+
+/// Mouse reporting: on while a live session view is on top (wheel scrolls,
+/// clicks open panel rows); the alternate screen has no scrollback to lose.
+fn set_view_mouse(on: bool) {
+    use std::io::Write as _;
+    let seq: &[u8] = if on { b"\x1b[?1000h\x1b[?1006h" } else { b"\x1b[?1006l\x1b[?1000l" };
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(seq);
+    let _ = out.flush();
+}
+
 fn run(mut app: App) {
     let Some(screen) = term::Screen::enter() else { return };
-    let mut keys = term::Keys::default();
     let mut last = (0usize, 0usize);
     let mut dirty = true;
+    let mut mouse = false;
     let mut last_refresh = std::time::Instant::now();
     CLOSE_REQUESTED.store(false, Ordering::SeqCst);
     loop {
@@ -854,6 +975,11 @@ fn run(mut app: App) {
         if size != last {
             last = size;
             dirty = true;
+        }
+        let live = app.live_on_top().is_some();
+        if live != mouse {
+            mouse = live;
+            set_view_mouse(mouse);
         }
         if dirty {
             let rows = app.frame(size.0, size.1);
@@ -863,24 +989,35 @@ fn run(mut app: App) {
         if CLOSE_REQUESTED.swap(false, Ordering::SeqCst) {
             break;
         }
-        let Some(key) = keys.next(Duration::from_millis(150)) else {
+        let tick = if live { Duration::from_millis(100) } else { Duration::from_millis(150) };
+        let key = match crate::input::read_key(tick) {
+            Ok(key) => key,
+            Err(()) => break,
+        };
+        let Some(key) = key else {
             if app.source.is_some() && last_refresh.elapsed() >= Duration::from_millis(400) {
                 last_refresh = std::time::Instant::now();
                 dirty |= app.refresh();
             }
+            // A live session animates (spinner, elapsed time, new rows).
+            dirty |= app.live_on_top().map(|v| v.animating()).unwrap_or(false);
             continue;
         };
         let (cols, rows) = term::size();
         if cols < MIN_COLS || rows < MIN_ROWS {
-            if matches!(key, Key::Char('q') | Key::Esc | Key::Ctrl('c') | Key::Eof) {
+            if matches!(key, crate::input::Key::Char('q') | crate::input::Key::Esc | crate::input::Key::Ctrl('c')) {
                 break;
             }
             continue;
         }
-        if app.handle(key, cols, rows) == Flow::Quit {
+        let flow = if app.live_on_top().is_some() { app.handle_live(key) } else { app.handle(view_key(&key), cols, rows) };
+        if flow == Flow::Quit {
             break;
         }
         dirty = true;
+    }
+    if mouse {
+        set_view_mouse(false);
     }
     drop(screen);
 }
@@ -903,13 +1040,11 @@ pub fn open_live_subagent(source: RecordSource, id: &str, cwd: &Path, color: boo
     }
     let records = source();
     let Some(index) = records.iter().position(|r| r.id == id) else { return false };
-    let running = records[index].status == "running";
     let mut app = App::new(records, cwd, color);
     app.source = Some(source);
-    let mut view = app.subagent_view(index);
-    // A running agent opens at its latest step.
-    view.pin_end = running;
-    app.stack.push(View::Doc(view));
+    // It opens at its latest step and follows the agent.
+    let view = app.live_view(index);
+    app.stack.push(view);
     run(app);
     true
 }
@@ -978,8 +1113,8 @@ pub fn open_subagents_live(
     let sel = focus.map(|i| app.position_in_order(i)).unwrap_or(0);
     app.stack.push(View::List(ListView { sel, top: 0 }));
     if let Some(record) = focus {
-        let view = app.subagent_view(record);
-        app.stack.push(View::Doc(view));
+        let view = app.live_view(record);
+        app.stack.push(view);
     }
     run(app);
     true

@@ -553,6 +553,13 @@ fn read_key_stoppable(stop: Option<&AtomicBool>) -> KeyInput {
     }
 }
 
+/// Read one key from a terminal already in raw mode (the full-screen
+/// viewer), decoded like the composer's keys: pastes, mouse reports, word
+/// moves. `Ok(None)` after `timeout`; `Err(())` when stdin closed.
+pub fn read_key(timeout: Duration) -> Result<Option<Key>, ()> {
+    read_key_timeout(timeout)
+}
+
 /// Read one key directly from the terminal with a timeout (`None` on timeout).
 /// `Err(())` means stdin closed.
 fn read_key_timeout(timeout: Duration) -> Result<Option<Key>, ()> {
