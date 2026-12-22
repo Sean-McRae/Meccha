@@ -135,11 +135,20 @@ terminals, drop backgrounds and color only the sign and text.
 - Prose markdown: headings bold (H1 underlined), lists hang-indent under
   their marker (`•`, `◦`, `▪`; numbers kept; `☐`/`☒` for task lists), quotes
   get a `SUBTLE` `▎` bar in muted italic, links read `text (url)`, inline
-  code is `CODE_INLINE`. Fenced code is indented two columns with a light
-  keyword/string/number/comment tint and no border. Tables have a bold
-  header, a `─┼─` rule, `│` between columns, and wrap cells between words to
-  fit; when columns would shrink under ~8 columns the table becomes one
+  code is `CODE_INLINE` (in monochrome it keeps its backticks). Fenced code
+  is indented two columns with a light keyword/string/number/comment tint
+  (`diff` fences tint `+`/`-` lines `SUCCESS`/`ERROR`) and no border; long
+  lines wrap, never clip, with continuation rows hanging two columns past the
+  line's own indent. Tables have a bold header, a `─┼─` rule, `│` between
+  columns, and wrap cells between words to fit, shrinking whichever column
+  costs the fewest extra rows (a long header label wraps before a column of
+  prose); when columns would shrink under ~8 columns the table becomes one
   `Header: value` record per row.
+- Streaming prose never shows markdown it will take back: the unfinished line
+  renders with its open bold/italic/code spans closed, a link shows its label
+  until the target is complete, and a line that is only a marker so far
+  (`-`, `1.`, `##`, `- [ ]`), a fence or a partial table row waits for the
+  rest of the line.
 - Turn end prints nothing for short turns; turns of 30s or more end with a
   muted `✻ Worked for 54s`. Turn errors lead with the cause and wrap
   (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
@@ -286,12 +295,15 @@ height.
   Esc or ← returns to the composer and never interrupts; typing anything
   returns to the composer with that key. `↑` on an empty composer still takes
   back the newest queued message.
-- Enter opens the agent's session in the full-screen viewer, live: it opens
-  at the latest step and follows the agent while it runs; ←/→ move between
-  agents; Esc/q return to the turn with the live region intact. `main` opens
-  the transcript. The turn keeps running underneath; its output is deferred
-  and printed when the viewer closes. A permission dialog closes the viewer
-  so it can ask.
+- Enter opens the agent's session view (below), live: it opens at the
+  latest step and follows the agent while it runs; Esc returns to the turn
+  with the live region intact. `main` opens the transcript. The turn keeps
+  running underneath; its output is deferred and printed when the viewer
+  closes. A permission dialog closes the viewer so it can ask.
+- Nested agents report up the tree, so every agent of the turn is in the
+  panel (indented under its parent) and can be opened; a nested agent's
+  finished `● Task(…)` block is printed in its parent's session, not in the
+  main transcript.
 - Mouse: while the panel has focus (and only then, so the terminal keeps
   its own wheel scrolling and text selection the rest of the time), SGR mouse
   reporting is on: a click on a row opens it, the wheel moves the selection.
@@ -302,6 +314,74 @@ height.
   footer into `2 agents running · ↓ to view`; ↓ on the empty composer opens
   the `/subagents` browser, which updates live.
 
+## Subagent session view
+
+Opening an agent (panel, `/subagents`, or Enter on a `Task` in the
+transcript) shows its session exactly as the main view shows a turn, on the
+alternate screen:
+
+```
+✻ Audit ext/uri for memory bugs · Explore · 1m 03s          esc to go back
+
+> Audit ext/uri for memory bugs …                 its task, as the user turn
+● Read 3 files (ctrl+o to expand)
+● Bash(make test)
+  ⎿  step 4 of 20
+     Running… (12s)
+
+✻ Reticulating… (1m 03s · ↓ 12k tokens · ctrl+c to stop)
+↳ queued: also check the zip code
+
+──────────────────────────────────────────────────────────────────────
+❯ Message this agent while it works
+──────────────────────────────────────────────────────────────────────
+  esc to go back · ctrl+c to stop · ↓ to view agents
+
+  ● main
+  ✻ ext/uri     Running make test                    1m 03s · ↓ 12k tokens
+```
+
+- One code path: each subagent gets the main view's renderer
+  (`render::screen`), fed with its own event stream, whose finished blocks go
+  to a buffer instead of scrollback. Grammar, colours, spacing, grouped
+  reads, diffs, red failed commands, thinking lines, the status line
+  (`waiting for model`, retries, `Queued #N · waiting for a slot` while it
+  has no slot, `Waiting on its agents` while it lends it), running tools with
+  a Bash command's live tail, and the agent panel are the main view's own.
+  A resize lays the session out again at the new width. Agents that ran
+  before the view existed (earlier turns, resumed sessions) are laid out from
+  their records by the same renderer.
+- Header: status glyph (spinner, `✓`, `✗`), the description in bold, then
+  muted `type · state · elapsed`; `esc to go back` on the right. The
+  description is cut before the facts are dropped.
+- Composer: the main composer's frame and editing keys. Enter steers the
+  agent: the message waits as `↳ queued: text` and reaches it before its
+  next model call (an agent that is queued or lending its slot gets it when
+  it next runs), then echoes as `> text`. ↑ on an empty draft takes the
+  newest queued message back. Drafts are kept per agent, so switching views
+  never loses typing. A message still queued when the agent ends is listed
+  as `· Not delivered (the agent had finished): text`.
+- Stop: Ctrl+C clears a draft; on an empty one it arms
+  (`Press ctrl+c again to stop this agent`, 1.5s) and a second press stops
+  the agent, foreground or background. Its turn is dropped: running tools
+  are cancelled (Bash process groups are stopped) and its own subagents go
+  with it. The session ends with `⎿  Stopped · its parent agent was told`;
+  the parent's tool result says the user stopped it and not to restart it
+  unless asked; its `● Task(…)` block reads `Stopped` and its panel row `✗
+  Stopped`.
+- Footer hints, least important dropped first: `esc to go back · ctrl+c to
+  stop · ↑ to edit queued · ↓ to view agents`; with a draft `enter to send ·
+  ctrl+c to clear`; once ended `esc to go back · ctrl+o to expand` (the
+  composer then reads `This agent has finished` / `was stopped`).
+- Keys: ↑/↓ on an empty draft scroll the transcript, ↓ at the bottom enters
+  the agent panel (`↑↓ select · enter to view · esc to go back`; Enter on
+  `main` returns to the main view, on another agent switches to it).
+  PgUp/PgDn page (a muted `↓ N more rows below · pgdn to scroll` row marks a
+  scrolled view), Home/End jump, ←/→ (Tab/Shift+Tab) on an empty draft move
+  to the previous/next agent, Ctrl+O opens the full session document (every
+  call untruncated), Esc goes back. The mouse wheel scrolls; a click on a
+  panel row opens it.
+
 ## Welcome
 
 A small rounded `BRAND` box sized to its content, never wider than the
@@ -309,26 +389,28 @@ composer rules (a long path fills it to exactly their width):
 `✻ Welcome to Meccha  vX`, then `model · host` and `cwd · branch` (muted,
 middle-ellipsized). The model is always the model, never the protocol (that
 lives in `/status`); the `default` placeholder is left out, leaving the host.
-The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 30×22
-pixel canvas (11 rows), drawn from data: five sprites (front, crouch, side,
+The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 20×14
+pixel canvas (7 rows), drawn from data: five sprites (front, crouch, side,
 back, curled up), small patches (stride, breath, ear twitch, tail flick),
 eyelids and glances applied to any sprite's eye pixels, and a keyframe list
-for the intro. It sits on the left of the box with the text vertically
-centered beside it. When animated, its corner starts empty; once the composer
-is up the fox drops in from above the canvas (clipped to it, never over the
-border or text), lands with a squash, blinks, turns a circle like a cat
-(side, back, other side, front, legs striding), and curls up with its tail
-round the front, in about 2.7 s at ~18 fps. Then it idles at 10 fps, writing
-only when something changes: a slow breath (the back rises a pixel), irregular
-blinks, an occasional glance, ear twitch or tail flick, a slow eye/gem glow,
-and now and then a doze with drifting "z"s. Each frame is one `write()` of
-the changed rows (cursor saved and restored). Typing, searching, or pasting
-holds the resting frame (and skips the rest of the intro); it stops for good
-(resting frame) once anything is submitted, on a resize, or when it could
-have scrolled off screen. No fox without color, in monochrome, narrower than
-68 columns, or shorter than 23 rows; the still resting fox when not a TTY or
-with `MECCHA_NO_ANIMATION=1`; 256-color terminals get the nearest colors,
-with a few hand-picked so shades stay apart.
+for the intro. It sits centered in a 30×11 corner on the left of the box (the
+box's size does not depend on the fox's), with the text vertically centered
+beside it; on terminals too narrow for that the corner narrows to the fox plus
+a column either side before the fox is dropped. When animated, its corner
+starts empty; once the composer is up the fox drops in from above the canvas
+(clipped to it, never over the border or text), lands with a squash, blinks,
+turns a circle like a cat (side, back, other side, front, legs striding), and
+curls up with its tail round the front, in about 2.7 s at ~18 fps. Then it
+idles at 10 fps, writing only when something changes: a slow breath (the back
+rises a pixel), irregular blinks, an occasional glance, ear twitch or tail
+flick, a slow eye/gem glow, and now and then a doze with drifting "z"s. Each
+frame is one `write()` of the changed rows (cursor saved and restored).
+Typing, searching, or pasting holds the resting frame (and skips the rest of
+the intro); it stops for good (resting frame) once anything is submitted, on a
+resize, or when it could have scrolled off screen. No fox without color, in
+monochrome, narrower than 60 columns, or shorter than 23 rows; the still
+resting fox when not a TTY or with `MECCHA_NO_ANIMATION=1`; 256-color
+terminals get the nearest colors, with a few hand-picked so shades stay apart.
 When the provider cannot work (built-in defaults with no key, or a hosted
 API without a key) the box ends with `⚠ No provider configured` and the next
 step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
@@ -560,6 +642,9 @@ Permission and question dialogs are arrow-key menus:
 | ←/→, Home/End, Alt+←/→, Delete, Ctrl+W/U/K | composer, running turn | edit at the cursor |
 | ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
+| Enter | subagent view | steer the agent (queued until its next model call) |
+| Ctrl+C, Ctrl+C | subagent view (empty draft) | stop the agent |
+| Esc | subagent view | back (the draft is kept) |
 | Ctrl+L | composer | clear screen |
 | Ctrl+R | composer | search history |
 | ↑ / ↓ | composer | history |
@@ -579,7 +664,9 @@ content width, with a two-column gutter for the `❯` selection pointer.
   bullet carries status color, with a muted `⎿` line under each (first line
   of the report, or the prompt). Nested subagents indent under their parent.
   ↑/↓ or j/k select, Enter/→ opens, 1–9 open directly, Esc/q closes.
-- Subagent session: description, one muted facts line, the id; then the
+  Opening a subagent shows its session view (above).
+- Subagent session document (Ctrl+O in the session view): description, one
+  muted facts line, the id; then the
   prompt as a user turn, full thinking, prose, every tool call with full
   input and untruncated result, and the final `Report`. ↑/↓/j/k scroll,
   PgUp/PgDn/space/b page, g/G or Home/End jump, ←/→ (Tab/Shift+Tab) move to
@@ -634,7 +721,25 @@ REPL:
   `NO_COLOR` nor `--no-color` is set. `--json` and `-p` outputs never
   contain ANSI, and `-p` writes only the answer to stdout.
 - `--help` headers use `BRAND`, flags are bold, placeholders muted; every
-  command ends with an Examples block where one helps.
+  command ends with an Examples block where one helps. `--help` (not `-h`)
+  adds the `-p` output formats and the exit codes.
+
+### Run modes
+
+- Interactive when stdin and stdout are terminals and `-p` is absent.
+  `meccha "…"` opens the same session (welcome box, fox at rest) and submits
+  the prompt as the first turn, echoed exactly like a typed one.
+- Print mode otherwise (`-p`, piped stdin, redirected stdout): one run,
+  then exit. Piped stdin is the prompt, or follows a prompt argument after
+  a blank line; stdin that stays open and silent for 3s is skipped with a
+  one-line note on stderr, so no parent process can hang a run.
+- stdout carries only the answer (`text`), one result object (`json`), or
+  NDJSON events (`stream-json`). Every `assistant` event carries `model`,
+  `stop_reason`, and that call's `usage`; `result` is always last.
+- Exit codes: `0` success, `1` failed or stopped at a limit (the result's
+  `error_*` subtype says which), `2` bad arguments, `128 + signal` when
+  stopped by a signal. Limit messages say how to continue (another prompt,
+  or `meccha -c`).
 
 ## Memory
 

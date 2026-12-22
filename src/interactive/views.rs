@@ -266,15 +266,44 @@ fn needs_init(cwd: &Path) -> bool {
 const FOX_GAP: usize = 3;
 /// Narrowest text column worth showing next to the fox (the title is 27).
 const FOX_MIN_TEXT: usize = 30;
+/// The fox's corner of the welcome box. The box keeps this size whatever
+/// the fox's own size; the fox sits centered in it.
+const FOX_SLOT_COLS: usize = 30;
+const FOX_SLOT_ROWS: usize = 11;
+/// On a narrow terminal the corner gives up width down to the fox and a
+/// column either side, before the box drops the fox.
+const FOX_SLOT_MIN_COLS: usize = crate::mascot::WIDTH + 2;
+/// Terminal rows the box, a tip and the composer need to still leave room
+/// for the conversation when the box has the fox in it.
+const FOX_MIN_TERM_ROWS: usize = FOX_SLOT_ROWS + 12;
 
-/// Lay the fox's rows to the left of the welcome text: text vertically
-/// centered on the fox (or the fox on top when the text is taller).
-/// Returns the merged lines and the fox's first content row.
-pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)]) -> (Vec<(String, String)>, usize) {
-    let height = fox.len().max(text.len());
+/// Width of the fox's corner in a box at most `max_width` wide, or `None`
+/// when there is no room for the fox beside the text.
+pub(crate) fn fox_slot_cols(max_width: usize) -> Option<usize> {
+    let cols = max_width.saturating_sub(4 + FOX_GAP + FOX_MIN_TEXT).min(FOX_SLOT_COLS);
+    (cols >= FOX_SLOT_MIN_COLS).then_some(cols)
+}
+
+/// Whether a terminal this tall has room for the box with the fox (unknown
+/// size: yes).
+pub(crate) fn fox_tall_enough(term_rows: Option<usize>) -> bool {
+    term_rows.is_none_or(|rows| rows >= FOX_MIN_TERM_ROWS)
+}
+
+/// Lay the fox's rows to the left of the welcome text, in a corner `slot`
+/// columns wide and at least [`FOX_SLOT_ROWS`] tall: the fox centered in
+/// it, the text vertically centered beside it (or the fox centered on the
+/// text when the text is taller). Returns the merged lines and the fox's
+/// first content row and its column within the corner.
+pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)], slot: usize) -> (Vec<(String, String)>, usize, usize) {
+    let width = crate::mascot::WIDTH;
+    let slot = slot.max(width);
+    let height = FOX_SLOT_ROWS.max(fox.len()).max(text.len());
     let text_top = (height - text.len()) / 2;
     let fox_top = (height - fox.len()) / 2;
-    let blank = " ".repeat(crate::mascot::WIDTH);
+    let left = (slot - width) / 2;
+    let blank = " ".repeat(slot);
+    let (lpad, rpad) = (" ".repeat(left), " ".repeat(slot - width - left));
     let gap = " ".repeat(FOX_GAP);
     let lines = (0..height)
         .map(|row| {
@@ -284,13 +313,14 @@ pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)]) -> (Vec<(Str
                 .and_then(|i| text.get(i))
                 .cloned()
                 .unwrap_or_default();
-            (
-                format!("{blank}{gap}{plain}"),
-                format!("{}{gap}{styled}", art.map(String::as_str).unwrap_or(&blank)),
-            )
+            let corner = match art {
+                Some(art) => format!("{lpad}{art}{rpad}"),
+                None => blank.clone(),
+            };
+            (format!("{blank}{gap}{plain}"), format!("{corner}{gap}{styled}"))
         })
         .collect();
-    (lines, fox_top)
+    (lines, fox_top, left)
 }
 
 /// Rows from the fox's top row down to the cursor after the welcome box:
@@ -390,11 +420,11 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     // As wide as the composer rules at most, so the two line up.
     let max_width = composer_width().max(20);
     let motion = crate::mascot::current_motion(color);
-    let text_width = max_width.saturating_sub(4 + crate::mascot::WIDTH + FOX_GAP);
     // Narrow or short terminals get the text-only box.
-    let with_fox = motion != crate::mascot::Motion::Hidden
-        && text_width >= FOX_MIN_TEXT
-        && crate::mascot::tall_enough(crate::mascot::term_rows());
+    let slot = fox_slot_cols(max_width)
+        .filter(|_| motion != crate::mascot::Motion::Hidden && fox_tall_enough(crate::mascot::term_rows()));
+    let with_fox = slot.is_some();
+    let text_width = max_width.saturating_sub(4 + slot.unwrap_or(0) + FOX_GAP);
     let inner = if with_fox { text_width } else { max_width.saturating_sub(4) };
     // Two columns of indent: a long path fills the box to the rule width.
     let cwd = cwd_line(agent, inner.saturating_sub(2));
@@ -424,11 +454,12 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
                 *plain = theme::truncate_visible(plain, text_width);
             }
         }
-        let (merged, fox_top) = fox_beside(&rows, &lines);
+        let (merged, fox_top, fox_left) = fox_beside(&rows, &lines, slot.unwrap_or(FOX_SLOT_COLS));
         let rows_up = fox_rows_up(merged.len(), fox_top);
         lines = merged;
         if motion == crate::mascot::Motion::Animated {
-            fox.spot = Some(FoxSpot { rows_up, col: 2, shown: rows, painter });
+            // Inside the border and its one column of padding.
+            fox.spot = Some(FoxSpot { rows_up, col: 2 + fox_left, shown: rows, painter });
         }
     }
     write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
@@ -512,7 +543,7 @@ fn replay_agent_block(call: &crate::viewer::lines::ToolCall, records: &[Subagent
     let (status, report, duration, uses) = match record {
         Some(r) => {
             let status = match r.status.as_str() {
-                "done" | "interrupted" => r.status.clone(),
+                "done" | "interrupted" | "stopped" => r.status.clone(),
                 // Still running when the session was saved: it did not finish.
                 "running" => "interrupted".to_string(),
                 _ => "error".to_string(),
@@ -1911,37 +1942,66 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     #[test]
-    fn welcome_fox_sits_left_of_centered_text_and_is_measured() {
-        let fox: Vec<String> =
-            (0..crate::mascot::ROWS).map(|i| char::from(b'a' + i as u8).to_string().repeat(crate::mascot::WIDTH)).collect();
+    fn welcome_fox_sits_centered_in_its_corner_and_is_measured() {
+        let w = crate::mascot::WIDTH;
+        let fox: Vec<String> = (0..crate::mascot::ROWS).map(|i| char::from(b'a' + i as u8).to_string().repeat(w)).collect();
         let text = vec![
             ("title".to_string(), "title".to_string()),
             (String::new(), String::new()),
             ("  model".to_string(), "  model".to_string()),
             ("  cwd".to_string(), "  cwd".to_string()),
         ];
-        let (lines, fox_top) = fox_beside(&fox, &text);
-        assert_eq!(lines.len(), crate::mascot::ROWS);
-        assert_eq!(fox_top, 0);
-        // Text centered on the fox, after the art and a gap.
-        let pad = " ".repeat(crate::mascot::WIDTH + FOX_GAP);
-        let mid = (crate::mascot::ROWS - text.len()) / 2;
-        assert_eq!(lines[mid].1, format!("{}{}title", fox[mid], " ".repeat(FOX_GAP)));
+        let (lines, fox_top, left) = fox_beside(&fox, &text, FOX_SLOT_COLS);
+        // The box keeps the corner's size, whatever the fox's.
+        assert_eq!(lines.len(), FOX_SLOT_ROWS);
+        assert_eq!(fox_top, (FOX_SLOT_ROWS - crate::mascot::ROWS) / 2);
+        assert_eq!(left, (FOX_SLOT_COLS - w) / 2);
+        // Text centered in the corner's height, after the corner and a gap.
+        let pad = " ".repeat(FOX_SLOT_COLS + FOX_GAP);
+        let mid = (FOX_SLOT_ROWS - text.len()) / 2;
         assert_eq!(lines[mid].0, format!("{pad}title"));
-        assert_eq!(lines[0].0.trim(), "");
+        let row = mid - fox_top;
+        let art = format!("{}{}{}", " ".repeat(left), fox[row], " ".repeat(FOX_SLOT_COLS - w - left));
+        assert_eq!(lines[mid].1, format!("{art}{}title", " ".repeat(FOX_GAP)));
+        assert_eq!(lines[0].1.trim(), "");
         // Count rows from the fox's top row to the cursor in the real box.
         let boxed = content_box(&lines, theme::BRAND, 100, false);
         let start = boxed.find(&fox[0]).unwrap();
         let below = boxed[start..].matches('\n').count();
         assert_eq!(below, fox_rows_up(lines.len(), fox_top));
+        // The fox's column on screen: border, padding, then the corner's.
+        let first = boxed.lines().find(|l| l.contains(&fox[0])).unwrap();
+        assert_eq!(theme::str_width(&first[..first.find(&fox[0]).unwrap()]), 2 + left);
         // Taller text (a provider problem): the fox is centered instead.
         let tall: Vec<(String, String)> = (0..14).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
-        let (lines, fox_top) = fox_beside(&fox, &tall);
+        let (lines, fox_top, _) = fox_beside(&fox, &tall, FOX_SLOT_COLS);
         assert_eq!(lines.len(), 14);
         assert_eq!(fox_top, (14 - crate::mascot::ROWS) / 2);
         let boxed = content_box(&lines, theme::BRAND, 100, false);
         let start = boxed.find(&fox[0]).unwrap();
         assert_eq!(boxed[start..].matches('\n').count(), fox_rows_up(lines.len(), fox_top));
+        // A narrow corner still holds the whole fox.
+        let (lines, _, left) = fox_beside(&fox, &text, FOX_SLOT_MIN_COLS);
+        assert_eq!(left, 1);
+        assert!(lines.iter().all(|(p, _)| p.starts_with(&" ".repeat(FOX_SLOT_MIN_COLS + FOX_GAP)) || p.trim().is_empty()));
+    }
+
+    #[test]
+    fn welcome_fox_corner_follows_terminal_size() {
+        // Wide: the full corner, and the text gets the rest.
+        assert_eq!(fox_slot_cols(159), Some(FOX_SLOT_COLS));
+        assert_eq!(fox_slot_cols(4 + FOX_SLOT_COLS + FOX_GAP + FOX_MIN_TEXT), Some(FOX_SLOT_COLS));
+        // Narrower: the corner gives up width before the text does.
+        assert_eq!(fox_slot_cols(4 + FOX_SLOT_COLS + FOX_GAP + FOX_MIN_TEXT - 1), Some(FOX_SLOT_COLS - 1));
+        let narrowest = 4 + FOX_SLOT_MIN_COLS + FOX_GAP + FOX_MIN_TEXT;
+        assert_eq!(fox_slot_cols(narrowest), Some(FOX_SLOT_MIN_COLS));
+        // Then no fox at all.
+        assert_eq!(fox_slot_cols(narrowest - 1), None);
+        assert_eq!(fox_slot_cols(0), None);
+        assert!(fox_tall_enough(None));
+        assert!(fox_tall_enough(Some(FOX_MIN_TERM_ROWS)));
+        assert!(!fox_tall_enough(Some(FOX_MIN_TERM_ROWS - 1)));
+        assert_eq!(FOX_MIN_TERM_ROWS, 23);
     }
 
     #[test]

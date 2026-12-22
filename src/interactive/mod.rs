@@ -292,7 +292,10 @@ fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
     Some((format!("Context left until auto-compact: {left}%"), hex))
 }
 
-pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()> {
+/// Run the interactive session. `initial` (the prompt from the command line,
+/// `meccha "…"`) is submitted as the first turn, as if typed.
+pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Option<String>) -> Result<()> {
+    let mut initial_prompt = initial;
     crate::input::install_exit_handlers();
     let history_path = agent.runtime.config_dir.join("history.txt");
     if let Some(parent) = history_path.parent() {
@@ -387,8 +390,20 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
         write_out("\n\n");
         let (initial, cursor) = pending.take().unwrap_or_default();
         let cursor = cursor.min(initial.len());
+        // A command-line prompt skips the composer: rest the welcome fox
+        // where the prompt row would be, then return to the rule row, where
+        // a typed prompt's echo starts too.
+        let submitted = initial_prompt.take().filter(|p| !p.trim().is_empty());
+        let injected = submitted.is_some();
         fox.before_prompt(&shared);
-        let result = editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..]));
+        let result = match submitted {
+            Some(line) => {
+                fox.settle(0);
+                erase_up(1);
+                Ok(line)
+            }
+            None => editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..])),
+        };
         fox.after_prompt();
         let chosen_mode = {
             let mut state = shared.state.lock().unwrap();
@@ -411,8 +426,10 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                     erase_up(rows + 1);
                     continue;
                 }
-                fox.settle(rows - 1);
-                erase_up(rows);
+                if !injected {
+                    fox.settle(rows - 1);
+                    erase_up(rows);
+                }
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
                 let shown = override_line.unwrap_or(trimmed_raw);
                 let expanded = expand_pastes(&shown, &shared.pastes.lock().unwrap());
