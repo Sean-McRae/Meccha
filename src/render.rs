@@ -4033,14 +4033,9 @@ impl InteractiveUi {
         }
         self.end_thinking();
         self.end_text();
-        // Its Task row is still the last thing above its dialogs: replace it
-        // with the finished block instead of printing the header twice.
         let view = &self.subagents[index];
-        if view.header_printed && !self.prompt_active && view.header_seq == self.seq() {
-            let rows = 1 + self.rows_for(view.header_width);
-            if self.retract(rows) {
-                self.subagents[index].header_printed = false;
-            }
+        if self.retract_subagent_header(view.header_printed, view.header_seq, view.header_width) {
+            self.subagents[index].header_printed = false;
         }
         let block = self.subagent_block(&self.subagents[index], status, summary, duration_ms, tool_calls);
         let now = self.now();
@@ -4066,6 +4061,17 @@ impl InteractiveUi {
         if status == "interrupted" && block.len() == 2 {
             self.note_interrupted_block(duration_ms, uses);
         }
+    }
+
+    /// A subagent's Task row printed above its dialogs is still the last
+    /// thing in scrollback: take it back so the finished (or interrupted)
+    /// block replaces it instead of repeating the header.
+    fn retract_subagent_header(&mut self, printed: bool, seq: u64, width: usize) -> bool {
+        if !printed || self.prompt_active || seq != self.seq() {
+            return false;
+        }
+        let rows = 1 + self.rows_for(width);
+        self.retract(rows)
     }
 
     /// Remember an interrupted subagent block's counts, so the turn's
@@ -4242,6 +4248,7 @@ impl InteractiveUi {
             // Each running agent becomes a finished block, like one that ended.
             let elapsed = self.since(view.started).as_millis() as u64;
             let block = self.subagent_block(view, "interrupted", "", elapsed, view.tool_uses);
+            self.retract_subagent_header(view.header_printed, view.header_seq, view.header_width);
             if let Some(tool_id) = &view.tool_id {
                 self.tools.retain(|t| &t.id != tool_id);
             }
@@ -5334,6 +5341,48 @@ mod tests {
             color: false,
             cwd: PathBuf::from("/w"),
         })
+    }
+
+    /// An interrupted subagent whose Task row went to scrollback above its
+    /// dialog ends as one block: the row is replaced, not repeated.
+    #[test]
+    fn interrupted_subagent_replaces_its_dialog_header() {
+        let opts = RenderOptions {
+            format: OutputFormat::Text,
+            include_partial: false,
+            verbose: false,
+            interactive: true,
+            color: false,
+            cwd: PathBuf::from("/w"),
+        };
+        for interrupt_on_dialog in [false, true] {
+            let mut ui = InteractiveUi::with_sink(opts.clone(), Sink::Buffer { rows: Vec::new(), seq: 0, width: 80 });
+            ui.handle_event(AgentEvent::SubagentStart {
+                id: "a1".into(),
+                agent_type: "code-reviewer".into(),
+                description: "Review changes".into(),
+                model: "m".into(),
+                parent_id: String::new(),
+            });
+            let prompt = |text: &str| AgentEvent::SubagentActivity {
+                id: "a1".into(),
+                agent_type: "code-reviewer".into(),
+                kind: "prompt".into(),
+                name: None,
+                text: text.into(),
+                is_error: false,
+            };
+            ui.handle_event(prompt("open"));
+            if !interrupt_on_dialog {
+                ui.handle_event(prompt("close"));
+            }
+            ui.subagent_prompt("a1", false);
+            ui.finish();
+            let Sink::Buffer { rows, .. } = &ui.sink else { unreachable!() };
+            let headers = rows.iter().filter(|r| r.contains("Task(Review changes)")).count();
+            assert_eq!(headers, 1, "{rows:#?}");
+            assert!(rows.iter().any(|r| r.contains("Interrupted")), "{rows:#?}");
+        }
     }
 
     #[test]
