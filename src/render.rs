@@ -796,6 +796,8 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
+        // Its result shows the mission; raw criteria JSON says nothing here.
+        "GoalUpdate" => ("Update Goal".into(), String::new()),
         "Skill" => ("Skill".into(), input_str(input, "skill").to_string()),
         "BashOutput" => ("BashOutput".into(), input_str(input, "bash_id").to_string()),
         "TaskStop" => ("TaskStop".into(), input_str(input, "task_id").to_string()),
@@ -4412,6 +4414,8 @@ mod tests {
         let glob = serde_json::json!({"pattern": "**/*.py", "path": "/work/proj"});
         assert_eq!(tool_label("Glob", &glob, cwd, false), ("Find".into(), "**/*.py".into()));
         assert_eq!(tool_label("Write", &input, cwd, false).0, "Update");
+        let goal = serde_json::json!({"criteria": [{"status": "open", "text": "Render at 4K"}]});
+        assert_eq!(tool_label("GoalUpdate", &goal, cwd, false), ("Update Goal".into(), String::new()));
         let agent = serde_json::json!({"description": "Audit errors"});
         assert_eq!(tool_label("Agent", &agent, cwd, false), ("Task".into(), "Audit errors".into()));
         assert_eq!(tool_label("mcp__gh__issues", &serde_json::json!({}), cwd, false).0, "gh - issues (MCP)");
