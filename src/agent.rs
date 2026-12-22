@@ -267,7 +267,7 @@ const AUTO_REVIEW_COMMANDS: usize = 8;
 
 /// The distinct shell commands in `messages` whose results were not errors,
 /// most recent last, at most [`AUTO_REVIEW_COMMANDS`] of them.
-fn succeeded_commands(messages: &[Message]) -> Vec<String> {
+fn succeeded_commands(messages: &[Message], cwd: &Path) -> Vec<String> {
     let failed: HashSet<&str> = messages
         .iter()
         .flat_map(|m| &m.content)
@@ -282,7 +282,9 @@ fn succeeded_commands(messages: &[Message]) -> Vec<String> {
         if name != "Bash" || failed.contains(id.as_str()) {
             continue;
         }
-        let Some(command) = input.get("command").and_then(Value::as_str).map(str::trim) else { continue };
+        let Some(command) = input.get("command").and_then(Value::as_str).map(|c| crate::shell::strip_cd_cwd(c.trim(), cwd).trim()) else {
+            continue;
+        };
         if command.is_empty() || command.chars().count() > 400 {
             continue;
         }
@@ -2010,7 +2012,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     let edited = self.state.edited_this_turn_snapshot();
                     if edited.len() >= 2 {
                         reviewed_this_turn = true;
-                        let commands = succeeded_commands(&self.messages[turn_start.min(self.messages.len())..]);
+                        let commands = succeeded_commands(&self.messages[turn_start.min(self.messages.len())..], &self.runtime.cwd);
                         let report = self.run_auto_review(tx, &edited, &commands).await;
                         // A clean review needs no reply: the turn is done.
                         let report = report.filter(|r| !r.contains("No blocking issues found"));
@@ -3406,10 +3408,10 @@ mod tests {
         let messages = vec![
             Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")] },
             Message { role: "user".into(), content: vec![result("a", true), result("b", false)] },
-            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "PYTHONPATH=src python3 -m pytest -q")] },
+            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "cd /w && PYTHONPATH=src python3 -m pytest -q")] },
             Message { role: "user".into(), content: vec![result("c", false), result("d", false)] },
         ];
-        assert_eq!(succeeded_commands(&messages), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
+        assert_eq!(succeeded_commands(&messages, Path::new("/w")), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
     }
 
     /// A main agent talking to a mock model server.
