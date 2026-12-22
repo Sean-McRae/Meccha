@@ -63,14 +63,14 @@ impl Segment {
 /// Split `command` into segments, or `None` when it uses constructs this
 /// reader does not follow.
 pub fn parse(command: &str) -> Option<Vec<Segment>> {
-    Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: false }.run()
+    Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: false, heredocs: Vec::new() }.run()
 }
 
 /// The first segment of `command` and the byte offset where the rest
 /// starts, read even when later parts use constructs [`parse`] refuses
 /// (a here-doc after `cd x &&`). `None` when the command is one segment.
 fn leading_segment(command: &str) -> Option<(Segment, usize)> {
-    let mut parser = Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: true };
+    let mut parser = Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: true, heredocs: Vec::new() };
     let mut segments = parser.clone_run()?;
     if segments.len() != 1 || segments[0].op.is_empty() {
         return None;
@@ -85,6 +85,9 @@ struct Parser<'a> {
     pos: usize,
     /// Stop after the first segment's operator.
     first_only: bool,
+    /// Here-docs opened on the current line, whose bodies start after it:
+    /// (delimiter, delimiter quoted, `<<-` strips leading tabs).
+    heredocs: Vec<(String, bool, bool)>,
 }
 
 impl Parser<'_> {
@@ -125,6 +128,9 @@ impl Parser<'_> {
             if let Some(op) = op {
                 let end = self.offset();
                 self.pos += op.chars().count();
+                if op == "\n" {
+                    self.heredoc_bodies()?;
+                }
                 seg.finish(self.src, end, op, &mut segments);
                 if self.first_only && !segments.is_empty() {
                     self.skip_blanks();
@@ -196,7 +202,8 @@ impl Parser<'_> {
                 }
             }
         }
-        if depth > 0 {
+        // A here-doc needs its body and closing line.
+        if depth > 0 || !self.heredocs.is_empty() {
             return None;
         }
         let end = self.src.len();
@@ -239,7 +246,7 @@ impl Parser<'_> {
         op.push(first);
         self.pos += 1;
         match (first, self.peek(0)) {
-            ('<', Some('<')) => return None, // here-doc / here-string
+            ('<', Some('<')) => return self.heredoc(op),
             ('<' | '>', Some('(')) => return None, // process substitution
             ('>', Some('>' | '|')) | ('<', Some('>')) => {
                 op.push(self.peek(0)?);
@@ -257,6 +264,55 @@ impl Parser<'_> {
         }
         let (target, _) = self.word()?;
         Some(Some((op, target)))
+    }
+
+    /// A here-doc operator (`<<EOF`, `<<'EOF'`, `<<-EOF`) after its first
+    /// `<`: the redirection, with the body read after the line ends. Here-
+    /// strings (`<<<`) are not followed.
+    fn heredoc(&mut self, mut op: String) -> Option<Option<(String, String)>> {
+        op.push('<');
+        self.pos += 1;
+        let strip_tabs = self.peek(0) == Some('-');
+        if strip_tabs {
+            op.push('-');
+            self.pos += 1;
+        }
+        if self.peek(0) == Some('<') {
+            return None;
+        }
+        self.skip_blanks();
+        let (delimiter, quoted) = self.word()?;
+        if delimiter.is_empty() {
+            return None;
+        }
+        self.heredocs.push((delimiter.clone(), quoted, strip_tabs));
+        Some(Some((op, delimiter)))
+    }
+
+    /// After a newline: skip the bodies of the line's here-docs, each up to
+    /// its delimiter line. A body the shell expands (unquoted delimiter)
+    /// may run commands through `$( … )` or backquotes, so one with `$` or
+    /// `` ` `` is not followed.
+    fn heredoc_bodies(&mut self) -> Option<()> {
+        for (delimiter, quoted, strip_tabs) in std::mem::take(&mut self.heredocs) {
+            loop {
+                let start = self.offset();
+                if start >= self.src.len() {
+                    return None;
+                }
+                let line_end = self.src[start..].find('\n').map_or(self.src.len(), |i| start + i);
+                let line = &self.src[start..line_end];
+                self.pos += line.chars().count() + usize::from(line_end < self.src.len());
+                let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
+                if line == delimiter {
+                    break;
+                }
+                if !quoted && line.contains(['$', '`']) {
+                    return None;
+                }
+            }
+        }
+        Some(())
     }
 
     /// One word with quotes and escapes resolved, and whether any part of
@@ -886,6 +942,22 @@ mod tests {
     }
 
     #[test]
+    fn here_doc_bodies_are_data_not_commands() {
+        let cmd = "cat > probe.py <<'EOF'\nimport os; os.system('rm -rf x') | y && z\n$(not run)\nEOF\nblender -b --python probe.py | tail -5";
+        let segments = parse(cmd).unwrap();
+        let words: Vec<String> = segments.iter().map(|s| s.normalized()).collect();
+        assert_eq!(words, vec!["cat", "blender -b --python probe.py", "tail -5"]);
+        assert_eq!(segments[0].redirects, vec![(">".to_string(), "probe.py".to_string()), ("<<".to_string(), "EOF".to_string())]);
+        assert!(segments[0].writes_file());
+        // Unquoted, tab-stripped, two on one line, and a body with no
+        // expansion in it.
+        let two = "cat <<A; cat <<-\"B\"\nplain text\nA\n\t$HOME stays\n\tB\necho done";
+        let words: Vec<String> = parse(two).unwrap().iter().map(|s| s.normalized()).collect();
+        assert_eq!(words, vec!["cat", "cat", "echo done"]);
+        assert!(is_read_only("cat <<'EOF'\nhello\nEOF"));
+    }
+
+    #[test]
     fn refuses_what_it_cannot_follow() {
         for cmd in [
             "cat $(rm x)",
@@ -896,7 +968,10 @@ mod tests {
             "(ls",
             "ls)",
             "(ls)x",
-            "cat <<EOF\nhi\nEOF",
+            "cat <<EOF\n$(rm x)\nEOF",
+            "cat <<EOF\n`rm x`\nEOF",
+            "cat <<'EOF'\nno end",
+            "cat <<<\"word\"",
             "diff <(ls a) <(ls b)",
             "echo 'unterminated",
             "f() { rm x; }",

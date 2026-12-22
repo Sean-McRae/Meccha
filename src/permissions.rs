@@ -387,6 +387,34 @@ pub struct PermissionEngine {
     /// subagents' engines.
     session_allowed: Arc<Mutex<Vec<SessionGrant>>>,
     pub interactive: bool,
+    /// This session's scratch directory: files written there (probe
+    /// scripts, test renders) never need approval.
+    scratch: Option<PathBuf>,
+}
+
+static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Create this session's scratch directory (private to the user, under the
+/// system temp dir) and return it. Later calls return the same directory.
+pub fn init_scratch_dir() -> Option<&'static Path> {
+    if let Some(dir) = SCRATCH_DIR.get() {
+        return Some(dir);
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    let parent = std::env::temp_dir().join(format!("meccha-{}", if user.is_empty() { "user".into() } else { user }));
+    let dir = parent.join(uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
+    }
+    Some(SCRATCH_DIR.get_or_init(|| dir))
+}
+
+/// The scratch directory, once [`init_scratch_dir`] made it.
+pub fn scratch_dir() -> Option<&'static Path> {
+    SCRATCH_DIR.get().map(PathBuf::as_path)
 }
 
 impl PermissionEngine {
@@ -419,7 +447,18 @@ impl PermissionEngine {
             additional_dirs,
             session_allowed: Arc::new(Mutex::new(Vec::new())),
             interactive,
+            scratch: None,
         }
+    }
+
+    /// Let writes into `dir` through without asking (see [`init_scratch_dir`]).
+    pub fn with_scratch(mut self, dir: Option<&Path>) -> Self {
+        self.scratch = dir.map(crate::config::normalize_path);
+        self
+    }
+
+    fn in_scratch(&self, path: &Path) -> bool {
+        in_dir(path, self.scratch.as_deref())
     }
 
     pub fn child(&self, mode: PermissionMode) -> Self {
@@ -437,6 +476,7 @@ impl PermissionEngine {
             additional_dirs: self.additional_dirs.clone(),
             session_allowed: self.session_allowed.clone(),
             interactive: false,
+            scratch: self.scratch.clone(),
         }
     }
 
@@ -497,7 +537,7 @@ impl PermissionEngine {
     /// Remember an "allow, don't ask again" answer for the rest of the session.
     /// The scope is exactly what [`session_grant`] describes to the user.
     pub fn remember_session(&self, tool: &str, input: &Value) {
-        let grant = session_grant(tool, input, &self.cwd);
+        let grant = session_grant_with(tool, input, &self.cwd, self.scratch.as_deref());
         let mut grants = self.session_allowed.lock().unwrap();
         if !grants.contains(&grant) {
             grants.push(grant);
@@ -509,7 +549,7 @@ impl PermissionEngine {
         if grants.is_empty() {
             return false;
         }
-        let grant = session_grant(tool, input, &self.cwd);
+        let grant = session_grant_with(tool, input, &self.cwd, self.scratch.as_deref());
         grants.contains(&grant)
     }
 
@@ -524,6 +564,7 @@ impl PermissionEngine {
         let allow = self.allow.read().unwrap();
         let grants = self.session_allowed.lock().unwrap();
         segments.iter().all(|segment| {
+            let segment = &without_scratch_writes(segment, &self.cwd, self.scratch.as_deref());
             if crate::shell::segment_read_only(segment) {
                 return true;
             }
@@ -630,6 +671,12 @@ impl PermissionEngine {
         if tool == "Bash" {
             let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
             if self.bash_segments_allowed(command) {
+                return Decision::Allow;
+            }
+        }
+        if is_edit_tool(tool) {
+            let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
+            if raw.is_some_and(|raw| !raw.is_empty() && self.in_scratch(&resolve_user_path(raw, &self.cwd))) {
                 return Decision::Allow;
             }
         }
@@ -870,10 +917,29 @@ pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
     Some(prefix.join(" "))
 }
 
+fn in_dir(path: &Path, dir: Option<&Path>) -> bool {
+    dir.is_some_and(|dir| crate::config::normalize_path(path).starts_with(dir))
+}
+
+/// The segment as far as approval goes: redirections into the scratch
+/// directory write nothing that needs asking about.
+fn without_scratch_writes(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> crate::shell::Segment {
+    let mut segment = segment.clone();
+    segment.redirects.retain(|(op, target)| {
+        let writes = op.contains('>') && !target.chars().all(|c| c.is_ascii_digit() || c == '-');
+        !(writes && in_dir(&resolve_user_path(target, cwd), scratch))
+    });
+    segment
+}
+
 /// The scope of a "don't ask again" answer for this call. The permission
 /// dialog shows it verbatim, and [`PermissionEngine::remember_session`]
 /// applies exactly this scope.
 pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
+    session_grant_with(tool, input, cwd, scratch_dir())
+}
+
+fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) -> SessionGrant {
     let str_field = |key: &str| input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool {
         "Bash" => {
@@ -883,6 +949,7 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
             // chained with or piped into read-only ones (`pytest -q 2>&1 |
             // tail -20; pytest --version`): grant that prefix.
             if let Some(segments) = crate::shell::parse(&stripped) {
+                let segments: Vec<_> = segments.iter().map(|s| without_scratch_writes(s, cwd, scratch)).collect();
                 let prefixes: Option<Vec<String>> = segments
                     .iter()
                     .filter(|s| !crate::shell::segment_read_only(s))
@@ -1013,6 +1080,29 @@ mod tests {
         assert_eq!(e.session_grants().len(), 2);
         assert!(e.revoke_grant(&SessionGrant::BashPrefix("cargo test".into())));
         assert!(matches!(e.check("Bash", &json!({"command": "cargo test"})), Decision::Ask(_)));
+    }
+
+    #[test]
+    fn writes_into_the_scratch_directory_never_ask() {
+        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        assert_eq!(e.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/probe.py"})), Decision::Allow);
+        assert!(matches!(e.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/../elsewhere.py"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Write", &json!({"file_path": "src/main.rs"})), Decision::Ask(_)));
+        let heredoc = "cat > /tmp/meccha-u/s1/probe.py <<'EOF'\nimport bpy\nEOF";
+        assert_eq!(e.check("Bash", &json!({"command": heredoc})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "cat > /tmp/other.py <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        // The program run after writing the script still needs approval,
+        // and approving it grants the program, not this exact command.
+        let run = format!("{heredoc}\nblender -b --python /tmp/meccha-u/s1/probe.py 2>&1 | tail -5");
+        assert!(matches!(e.check("Bash", &json!({"command": run})), Decision::Ask(_)));
+        e.remember_session("Bash", &json!({"command": run}));
+        assert_eq!(e.session_grants(), vec![SessionGrant::BashPrefix("blender".into())]);
+        let next = "cat > /tmp/meccha-u/s1/two.py <<'EOF'\nx\nEOF\nblender -b --python /tmp/meccha-u/s1/two.py";
+        assert_eq!(e.check("Bash", &json!({"command": next})), Decision::Allow);
+        // Subagents share the scratch directory; plan mode stays read-only.
+        assert_eq!(e.child(PermissionMode::Default).check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Allow);
+        let plan = engine(PermissionMode::Plan).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        assert!(matches!(plan.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Deny(_)));
     }
 
     #[test]
