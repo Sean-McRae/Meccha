@@ -457,7 +457,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 }
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
                 let shown = override_line.unwrap_or(trimmed_raw);
-                let expanded = expand_pastes(&shown, &shared.pastes.lock().unwrap());
+                let expanded = expand_pastes(&shown);
                 let trimmed = expanded.as_str();
                 if trimmed == "?" {
                     write_out(&user_echo(trimmed, theme::glyph::USER, theme::MUTED, color));
@@ -524,7 +524,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                             pending = Some((draft.clone(), draft.len()));
                         }
                         write_out(&user_echo(&next, theme::glyph::USER, theme::MUTED, color));
-                        interrupted = run_one_interactive_turn(&mut agent, &next, verbose, color).await;
+                        interrupted = run_one_interactive_turn(&mut agent, &expand_pastes(&next), verbose, color).await;
                         turn += 1;
                         continue;
                     }
@@ -571,7 +571,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 };
                 // rustyline leaves the cursor after the hint, then a newline.
                 let rows = layout_end_row(&format!("{RAW_PROMPT}{shown}{hint}"), cols) + 2;
-                if matches!(action, Some(ComposerAction::ClearScreen | ComposerAction::Transcript)) {
+                if matches!(action, Some(ComposerAction::ClearScreen | ComposerAction::Transcript | ComposerAction::Suspend)) {
                     fox.settle(rows - 1);
                 }
                 erase_up(rows + 1);
@@ -595,6 +595,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                         if let Some((draft, _)) = pending.take() {
                             let _ = editor.add_history_entry(draft.trim());
                         }
+                    }
+                    Some(ComposerAction::Suspend) => {
+                        crate::input::suspend();
                     }
                     Some(ComposerAction::Reenter) | None => {}
                 }

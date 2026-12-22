@@ -1532,6 +1532,7 @@ pub(crate) async fn handle_slash(
                 None => out_note("No saved session in this directory", color),
             }
         }
+        "copy" => copy_answer(agent, args, color),
         "export" => {
             let meta = agent.session_meta().cloned();
             if agent.messages.is_empty() {
@@ -1804,4 +1805,82 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
     }
     write_out("\n");
     out_note("/permissions <mode> sets the mode · /permissions remove <rule> removes one", color);
+}
+
+/// The text of the last answer: the newest assistant message with text.
+fn last_answer(agent: &Agent) -> Option<String> {
+    agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
+        let text: Vec<&str> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::provider::Block::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            })
+            .collect();
+        (!text.is_empty()).then(|| text.join("\n\n"))
+    })
+}
+
+fn line_count(text: &str) -> String {
+    match text.lines().count() {
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    }
+}
+
+/// `/copy`: put the last answer, or one of its code blocks, on the
+/// clipboard. With code blocks and a terminal, a picker asks which;
+/// `/copy N` takes block N directly and `/copy all` the whole answer.
+fn copy_answer(agent: &Agent, args: &str, color: bool) {
+    let Some(answer) = last_answer(agent) else {
+        out_note("Nothing to copy yet · /copy takes the last answer", color);
+        return;
+    };
+    let blocks = crate::clipboard::code_blocks(&answer);
+    let arg = args.trim();
+    let choice = if arg.eq_ignore_ascii_case("all") || blocks.is_empty() {
+        Some(0)
+    } else if let Ok(n) = arg.parse::<usize>() {
+        if n == 0 || n > blocks.len() {
+            let range = if blocks.len() == 1 { "1".to_string() } else { format!("1–{}", blocks.len()) };
+            out_err(&format!("No code block {n} · the last answer has {range}"), color);
+            return;
+        }
+        Some(n)
+    } else if !arg.is_empty() {
+        out_usage("/copy [n|all]", color);
+        return;
+    } else {
+        let mut rows = vec![("Whole answer".to_string(), line_count(&answer))];
+        for (index, (lang, code)) in blocks.iter().enumerate() {
+            let first = code.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            let lang = if lang.is_empty() { String::new() } else { format!("{lang} · ") };
+            rows.push((format!("Code block {}", index + 1), format!("{lang}{} · {first}", line_count(code))));
+        }
+        match pick("Copy", &rows, None, color) {
+            Picked::Chosen(index) => Some(index),
+            Picked::Cancelled => None,
+            Picked::Unavailable => Some(0),
+        }
+    };
+    let Some(choice) = choice else {
+        return;
+    };
+    let (what, text) = if choice == 0 {
+        ("last answer".to_string(), answer.clone())
+    } else {
+        (format!("code block {choice}"), blocks[choice - 1].1.clone())
+    };
+    let routes = crate::clipboard::copy(&text);
+    use crate::clipboard::Route;
+    if routes.is_empty() {
+        out_err("Could not reach a clipboard · no terminal and no clipboard tool", color);
+    } else if routes == [Route::Terminal] {
+        // Only the terminal escape went out: say so, since some terminals
+        // ignore it.
+        out_ok_hint(&format!("Copied {what}"), &format!("{} · via the terminal (OSC 52)", line_count(&text)), color);
+    } else {
+        out_ok_hint(&format!("Copied {what}"), &line_count(&text), color);
+    }
 }
