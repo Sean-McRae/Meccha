@@ -340,9 +340,10 @@ resize, or when it could have scrolled off screen. No fox without color, in
 monochrome, narrower than 60 columns, or shorter than 23 rows; the still
 resting fox when not a TTY or with `MECCHA_NO_ANIMATION=1`; 256-color
 terminals get the nearest colors, with a few hand-picked so shades stay apart.
-When the provider cannot work (built-in defaults with no key, or a hosted
-API without a key) the box ends with `⚠ No provider configured` and the next
-step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
+When the provider cannot work (built-in defaults with no key, or a known
+hosted API without a key; any other server, of either protocol, may run
+keyless, so only its own 401/403 says otherwise) the box ends with
+`⚠ No provider configured` and the next step, `/provider to connect one`. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
 commands`); segments that do not fit are dropped, never wrapped. Outside a
 project nothing suggests `/init` or "explain this codebase": the home
 directory gets `You're in your home directory · start Meccha in a project
@@ -390,12 +391,21 @@ cut to the width; an active `/goal` leads the line).
   that fit any project, naming the most recently edited source file of at
   least 200 bytes (never an empty `__init__.py` or a stub). Outside
   a project it offers general prompts; without a working provider it says
-  how to start (`Set ANTHROPIC_API_KEY or run meccha config set-provider to
-  start`, shortened on narrow terminals).
+  how to start (`Type /provider to connect a model, or ask anything to
+  start`, `/provider to connect a model` on narrow terminals).
+- Sending a prompt while the provider cannot work opens the `/provider`
+  dialog (`Connect a provider to send this prompt`) instead of failing the
+  turn; once connected the prompt is echoed and sent, and Esc puts it back
+  in the composer untouched.
+- An `@path` that looks like a path (has `/` or `.`; `@team` and emails do
+  not count; `#L10-20` and `:12` suffixes are ignored) but names nothing on
+  disk adds one muted `⎿  Not found: @nope.rs · sent as written` under the
+  echo; the prompt is still sent.
 - Typing `/` replaces the footer with a live menu (max 8 rows): `›` pointer
   (not `❯`, which is the prompt right above), command name padded, muted
   description, footer `↑↓ to navigate · enter to run · tab to complete`. No
-  match shows `No matching commands · did you mean /x? tab to use it`; Enter
+  match shows `No matching commands · did you mean /x? tab to use it` (or
+  `· /help lists every command` when nothing is close); Enter
   then keeps the text instead of running it. Esc hides the menu. After
   `/cmd ` the footer shows the command's argument signature. `@` shows files
   and directories (`src/`; choosing one keeps completing inside it), every
@@ -429,7 +439,7 @@ two-column lists (`out_list`, one line each; below 60 columns each
 description goes on its own indented line under the name instead of being
 cut), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
-`/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`) open an arrow-key
+`/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`, `/config`) open an arrow-key
 picker with the current item marked `✓`; Esc changes nothing and prints
 nothing (no "Kept …" or "… cancelled" lines). `/theme` shows a sample of
 each canvas (`❯ Aa` on its color) next to its name; choosing a canvas clears
@@ -462,6 +472,43 @@ confirmations sit under the echo with `⎿`. While a `!` command runs, a live
 row shows `⎿  Running… (3s · esc to interrupt)`; Esc prints `⎿  Interrupted`.
 Output shows the first lines (stderr tail kept), `… +N lines`, `Exit code N`
 in `ERROR` when non-zero, and `Full output: <path>` when it was saved.
+
+Errors from slash commands use one shape: `✗ What happened` (capitalized,
+raw provider text reduced by `friendly_error`: context such as "the
+provider refused the request (…)" dropped, JSON bodies reduced to the
+server's message whatever its shape) and, when a next step is known, one
+muted line under it in REPL words (`/provider`, `/doctor`, `/resume`, never
+`meccha …` subcommands):
+
+```
+  ✗ Authentication failed: invalid x-api-key
+    Nothing was saved · /provider to try another key
+```
+
+### Provider setup and settings
+
+`/provider` (alias `/login`) connects a provider in one framed dialog,
+`Connect a provider`: where prompts go (`Anthropic API`, `OpenAI API`, `A
+server on this machine`, `Another server`), then the key or address, then
+the model. Local servers (Ollama, LM Studio, llama.cpp, vLLM on their
+default ports) are probed while the first question is open and listed
+`running · 2 models` first, or `not running`; `Another address` takes a URL
+(`localhost:11434/v1` gets `http://`). The key step offers `$VAR` when it
+is set in this shell, `Keep the current key` for the same server, a masked
+`Paste a key` row (`•` per character; the config file is written `0600`),
+and for custom servers `No key` and a variable name. The server is checked
+before anything is saved: a 401/403 saves nothing; an unreachable server is
+saved with `Saved anyway · start the server, then /model to pick a model`.
+A reachable one with several models opens `Select model`. Success is one
+line, `✓ Connected to Ollama · llama3.1 · saved to <config file>`, and the
+running session switches over (subagents already running keep theirs). Esc
+at any step changes nothing and prints nothing. Without a terminal,
+`/provider` prints the provider's settings instead.
+
+`/config` (alias `/settings`) is one picker over every setting with its
+current value (`Provider`, `Model`, `Permissions`, `Theme`, `Memory`);
+choosing one opens that command. Without a terminal it prints the same rows
+and the config file's path.
 
 ## Dialogs
 

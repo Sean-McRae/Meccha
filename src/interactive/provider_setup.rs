@@ -149,7 +149,6 @@ fn ask_key(
     hosted: Option<&Hosted>,
     color: bool,
 ) -> Option<KeySource> {
-    let saved = config_file();
     let mut rows: Vec<(Choice, KeySource)> = Vec::new();
     let env_name = hosted.map(|h| h.key_env);
     if let Some(env) = env_name.filter(|env| env_set(env)) {
@@ -172,10 +171,9 @@ fn ask_key(
         ));
     }
     rows.push((
-        Choice::new("Paste a key").secret("paste here · enter to save").describe(format!(
-            "Saved in {}, readable only by you",
-            theme::short_path(&saved)
-        )),
+        Choice::new("Paste a key")
+            .secret("paste here · enter to save")
+            .describe("Kept in Meccha's config file, readable only by you"),
         KeySource::Literal(String::new()),
     ));
     match env_name.filter(|env| !env_set(env)) {
@@ -418,8 +416,7 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
             let lower = err.to_ascii_lowercase();
             let rejected = lower.contains("http 401") || lower.contains("http 403");
             if rejected {
-                out_err(&shown, color);
-                out_note("Nothing was saved · /provider to try another key", color);
+                out_err_hint(&shown, "Nothing was saved · /provider to try another key", color);
                 return false;
             }
             unreachable = Some(shown);
@@ -434,8 +431,11 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
         Err(err) => Err(err),
     };
     if let Err(err) = saved {
-        out_err(&format!("Could not save the config: {err:#}"), color);
-        out_note("Nothing was changed · fix or move the file, then /provider again", color);
+        out_err_hint(
+            &format!("Could not save the config: {err:#}"),
+            "Nothing was changed · fix or move the file, then /provider again",
+            color,
+        );
         return false;
     }
     let runtime = match agent.runtime.with_provider(config.clone(), "config") {
@@ -464,8 +464,11 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
             true
         }
         Some(reason) => {
-            out_err(&reason, color);
-            out_note(&format!("Saved anyway · start the server, then /model to pick a model · {saved_to}"), color);
+            out_err_hint(
+                &reason,
+                "Saved anyway · start the server, then /model to pick a model",
+                color,
+            );
             false
         }
     }
