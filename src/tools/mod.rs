@@ -446,6 +446,57 @@ pub struct ToolContext {
     pub event_tx: Option<UnboundedSender<AgentEvent>>,
 }
 
+/// Bring a tool call's arguments in line with the tool's JSON Schema where
+/// the intent is unambiguous: `"true"`/`"False"` for a boolean, `"30"` for a
+/// number, a JSON-encoded string for an object or array. Models (and
+/// servers' tool parsers) often send such strings; reading them as missing
+/// silently changes what the call does. Anything that doesn't convert
+/// cleanly is left as it was, for the tool to report.
+pub fn coerce_to_schema(value: &mut Value, schema: &Value) {
+    let kind = match schema.get("type") {
+        Some(Value::String(t)) => Some(t.as_str()),
+        Some(Value::Array(types)) => types.iter().filter_map(|t| t.as_str()).find(|t| *t != "null"),
+        _ => None,
+    };
+    if let Value::String(text) = value {
+        let trimmed = text.trim();
+        let converted = match kind {
+            Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" => Some(Value::Bool(true)),
+                "false" | "no" | "0" => Some(Value::Bool(false)),
+                _ => None,
+            },
+            Some("integer") => trimmed.parse::<i64>().ok().map(Value::from),
+            Some("number") => trimmed.parse::<f64>().ok().and_then(|n| serde_json::Number::from_f64(n)).map(Value::Number),
+            Some("object") => serde_json::from_str::<Value>(trimmed).ok().filter(Value::is_object),
+            Some("array") => serde_json::from_str::<Value>(trimmed).ok().filter(Value::is_array),
+            _ => None,
+        };
+        if let Some(converted) = converted {
+            *value = converted;
+        }
+    }
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Object(props)) = schema.get("properties") {
+                for (key, child) in map.iter_mut() {
+                    if let Some(child_schema) = props.get(key) {
+                        coerce_to_schema(child, child_schema);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for item in items {
+                    coerce_to_schema(item, item_schema);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn truncate_text(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -1773,4 +1824,20 @@ pub(crate) mod tests {
 
     #[allow(dead_code)]
     fn _keep_imports(_: LoadOptions, _: SettingSources) {}
+
+    #[test]
+    fn tool_arguments_are_coerced_to_the_schema_only_when_unambiguous() {
+        let schema = json!({"type": "object", "properties": {
+            "run_in_background": {"type": "boolean"},
+            "timeout": {"type": "integer"},
+            "command": {"type": "string"},
+            "edits": {"type": "array", "items": {"type": "object", "properties": {"replace_all": {"type": "boolean"}}}},
+        }});
+        let mut input = json!({"run_in_background": "True", "timeout": " 5000 ", "command": "true", "edits": "[{\"replace_all\": \"false\"}]"});
+        coerce_to_schema(&mut input, &schema);
+        assert_eq!(input, json!({"run_in_background": true, "timeout": 5000, "command": "true", "edits": [{"replace_all": false}]}));
+        let mut odd = json!({"run_in_background": "maybe", "timeout": "soon"});
+        coerce_to_schema(&mut odd, &schema);
+        assert_eq!(odd, json!({"run_in_background": "maybe", "timeout": "soon"}));
+    }
 }

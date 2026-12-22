@@ -1866,6 +1866,16 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
             empty_response_retries = 0;
 
+            // Arguments follow each tool's schema ("True" → true, "30" → 30),
+            // so a call never silently does something other than intended.
+            let mut response = response;
+            for block in response.content.iter_mut() {
+                if let Block::ToolUse { name, input, .. } = block {
+                    if let Some(def) = request.tools.iter().find(|t| &t.name == name) {
+                        crate::tools::coerce_to_schema(input, &def.input_schema);
+                    }
+                }
+            }
             let tool_uses: Vec<(String, String, Value)> = response
                 .content
                 .iter()

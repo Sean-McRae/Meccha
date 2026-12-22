@@ -1528,9 +1528,42 @@ fn print_error(err: &anyhow::Error, no_color: bool) {
     eprint!("{}", meccha::render::error_block(&err.to_string(), &causes, color));
 }
 
+/// Blank this process's visible command line after parsing, leaving only the
+/// program name. A prompt passed on the command line is task text: left
+/// visible, any `pkill -f` / `pgrep -f` pattern taken from the task matches
+/// Meccha itself (and other users could read it with `ps`). Arguments were
+/// already copied by the parser, so nothing here reads them again.
+fn hide_arguments() {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else { return };
+        // Fields after the `(comm)` field; arg_start/arg_end are fields 48/49.
+        let Some(rest) = stat.rsplit_once(") ").map(|(_, r)| r) else { return };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let (Some(start), Some(end)) = (
+            fields.get(45).and_then(|f| f.parse::<usize>().ok()),
+            fields.get(46).and_then(|f| f.parse::<usize>().ok()),
+        ) else {
+            return;
+        };
+        if start == 0 || end <= start || end - start > 1 << 20 {
+            return;
+        }
+        // SAFETY: [start, end) is this process's own argument area, mapped
+        // and writable; Rust's args were copied out of it at startup.
+        unsafe {
+            let area = std::slice::from_raw_parts_mut(start as *mut u8, end - start);
+            if let Some(first_nul) = area.iter().position(|b| *b == 0) {
+                area[first_nul..].fill(0);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = meccha::cli::parse();
+    hide_arguments();
     let no_color = cli.no_color;
     let code = match run(cli).await {
         Ok(code) => code,

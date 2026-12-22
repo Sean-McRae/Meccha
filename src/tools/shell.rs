@@ -166,6 +166,35 @@ fn save_full_output(ctx: &ToolContext, output: &str) -> Option<std::path::PathBu
     Some(path)
 }
 
+/// The signal that ended a process, if one did.
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+/// `SIGTERM (15)`.
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV (crash)",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => "signal",
+    };
+    format!("{name} ({signal})")
+}
+
 /// Why a command ended without an exit code: the signal that killed it, in
 /// words, so the model never has to guess at a bare failure.
 fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<String> {
@@ -173,17 +202,7 @@ fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<
     {
         use std::os::unix::process::ExitStatusExt;
         let signal = status.signal()?;
-        let name = match signal {
-            1 => "SIGHUP",
-            2 => "SIGINT",
-            6 => "SIGABRT",
-            9 => "SIGKILL",
-            11 => "SIGSEGV (crash)",
-            13 => "SIGPIPE",
-            15 => "SIGTERM",
-            _ => "a signal",
-        };
-        let mut note = format!("The command was killed by {name} ({signal}) before it finished.");
+        let mut note = format!("The command was killed by {} before it finished.", signal_name(signal));
         let self_kill = ["pkill", "killall", "pgrep", "kill "].iter().any(|k| command.contains(k)) && command.contains("-f");
         if self_kill || (signal == 15 || signal == 9) && command.contains("kill") {
             note.push_str(
@@ -312,8 +331,11 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 let done = if let Some(child) = guard.as_mut() {
                     match child.try_wait() {
                         Ok(Some(st)) => {
-                            let code = st.code().unwrap_or(-1);
-                            *waiter_status.lock().unwrap() = format!("exited {code}");
+                            *waiter_status.lock().unwrap() = match (st.code(), signal_of(&st)) {
+                                (Some(code), _) => format!("exited {code}"),
+                                (None, Some(sig)) => format!("killed by {}", signal_name(sig)),
+                                (None, None) => "ended".to_string(),
+                            };
                             true
                         }
                         Ok(None) => false,
