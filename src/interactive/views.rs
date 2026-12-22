@@ -220,12 +220,13 @@ pub(crate) fn banner_lines(
         theme::paint_hex(theme::MUTED, &format!("v{VERSION}"), color)
     );
     let model_line = model_host_line(model, host);
-    let mut lines = vec![
-        (title_plain, title),
-        (String::new(), String::new()),
-        (format!("  {model_line}"), format!("  {}", theme::paint_hex(theme::MUTED, &model_line, color))),
-        (format!("  {cwd}"), format!("  {}", theme::paint_hex(theme::MUTED, cwd, color))),
-    ];
+    let mut lines = vec![(title_plain, title), (String::new(), String::new())];
+    // With nothing configured, the built-in default host is not a choice the
+    // user made: naming it beside "No provider configured" only confuses.
+    if !model_line.is_empty() {
+        lines.push((format!("  {model_line}"), format!("  {}", theme::paint_hex(theme::MUTED, &model_line, color))));
+    }
+    lines.push((format!("  {cwd}"), format!("  {}", theme::paint_hex(theme::MUTED, cwd, color))));
     if let Some((summary, next)) = problem {
         let warn = format!("{} {summary}", theme::glyph::WARN);
         lines.push((String::new(), String::new()));
@@ -430,9 +431,12 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     let cwd = cwd_line(agent, inner.saturating_sub(2));
     let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
     let problem_text = problem.as_ref().map(|p| (p.summary(), p.repl_step()));
+    let unconfigured = problem == Some(crate::setup::ProviderProblem::NotConfigured);
+    let (shown_model, shown_host) =
+        if unconfigured { (String::new(), String::new()) } else { (agent.model.clone(), provider_host(agent)) };
     let mut lines = banner_lines(
-        &agent.model,
-        &provider_host(agent),
+        &shown_model,
+        &shown_host,
         &cwd,
         problem_text.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
         inner,
