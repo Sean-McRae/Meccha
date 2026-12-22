@@ -207,6 +207,10 @@ pub struct Agent {
     pub slot: Option<Arc<swarm::AgentSlot>>,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
+    /// The mission, todos and tasks as they stood when each prompt was sent,
+    /// oldest first, keyed by the prompt's text: rewinding the conversation
+    /// to before a prompt restores them too.
+    pub prompt_states: Vec<(String, SessionState)>,
 }
 
 /// Why a built-in tool's input cannot run: a missing required field, a wrong
@@ -448,6 +452,7 @@ impl Agent {
             slot: None,
             sent_init: false,
             event_tx: None,
+            prompt_states: Vec::new(),
         }
     }
 
@@ -525,6 +530,11 @@ impl Agent {
 
     pub fn restore_harness_state(&mut self) {
         let state = SessionState::load(&self.session_dir);
+        self.apply_harness_state(state);
+    }
+
+    /// Make `state` the live mission, todos and tasks.
+    pub fn apply_harness_state(&mut self, state: SessionState) {
         *self.state.mission.lock().unwrap() = state.mission;
         *self.state.todos.lock().unwrap() = state.todos;
         *self.state.tasks.lock().unwrap() = state.tasks;
@@ -1714,6 +1724,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
         let user_message = Message::user_text(effective_prompt);
+        if self.depth == 0 {
+            self.prompt_states.push((user_message.text().trim().to_string(), self.harness_state()));
+        }
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
@@ -3435,6 +3448,26 @@ mod tests {
             let tokens = body.to_string().len() / 4;
             assert!(tokens < 8_000, "request of ~{tokens} tokens");
         }
+    }
+
+    #[tokio::test]
+    async fn each_prompt_remembers_the_ledger_it_started_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "GoalUpdate".into(), input: json!({"goal": "Train the model"}) },
+            Reply::Text("started".into()),
+            Reply::Text("ok".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        agent.run_turn("train it", &None).await;
+        agent.run_turn("also plot it", &None).await;
+        let states: Vec<(&str, bool)> =
+            agent.prompt_states.iter().map(|(text, state)| (text.as_str(), state.mission.is_some())).collect();
+        // Before "train it" there was no mission; before "also plot it" there was.
+        assert_eq!(states, vec![("train it", false), ("also plot it", true)]);
+        agent.apply_harness_state(agent.prompt_states[0].1.clone());
+        assert!(agent.state.mission.lock().unwrap().is_none());
     }
 
     #[tokio::test]

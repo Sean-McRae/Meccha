@@ -1422,6 +1422,23 @@ pub(crate) async fn handle_slash(
                 }
             }
             if conversation {
+                // The mission, todos and tasks go back to how they stood when
+                // the prompt was sent (matched newest first, like the log).
+                let same_later = points[index..].iter().filter(|p| p.prompt == point.prompt).count();
+                let snapshot = agent
+                    .prompt_states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (text, _))| *text == point.prompt)
+                    .map(|(i, _)| i)
+                    .rev()
+                    .nth(same_later.saturating_sub(1));
+                if let Some(pos) = snapshot {
+                    let (_, state) = agent.prompt_states[pos].clone();
+                    agent.prompt_states.truncate(pos);
+                    agent.apply_harness_state(state);
+                    let _ = agent.persist_harness_state();
+                }
                 agent.messages.truncate(point.index);
                 if let Some(session) = agent.session.as_mut() {
                     let _ = session.save_snapshot(&agent.messages);

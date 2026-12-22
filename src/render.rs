@@ -781,6 +781,31 @@ fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What a mission update changes, in words: the new goal, else the status,
+/// else the parts it touches (`criteria, next steps`).
+fn goal_target(input: &serde_json::Value) -> String {
+    let goal = flat(input_str(input, "goal"));
+    if !goal.is_empty() {
+        return goal;
+    }
+    let status = input_str(input, "status");
+    if !status.is_empty() {
+        return status.to_string();
+    }
+    let parts: Vec<&str> = [
+        ("criteria", "criteria"),
+        ("facts", "facts"),
+        ("artifacts", "artifacts"),
+        ("nextSteps", "next steps"),
+        ("blockers", "blockers"),
+    ]
+    .iter()
+    .filter(|(key, _)| input.get(*key).is_some())
+    .map(|(_, words)| *words)
+    .collect();
+    parts.join(", ")
+}
+
 /// Friendly verb and target for a tool call: `("Update", "src/a.rs")`.
 fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) -> (String, String) {
     let path = |key: &str| theme::display_path(input_str(input, key), cwd);
@@ -808,6 +833,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "EnterPlanMode" => ("Plan mode".into(), String::new()),
         "ExitPlanMode" => ("Exit plan mode".into(), String::new()),
         "ToolSearch" => ("ToolSearch".into(), flat(input_str(input, "query"))),
+        "GoalUpdate" => ("Update Goal".into(), goal_target(input)),
         _ => {
             let verb = match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
                 Some((server, tool)) => format!("{server} - {tool} (MCP)"),
@@ -4421,6 +4447,10 @@ mod tests {
         let agent = serde_json::json!({"description": "Audit errors"});
         assert_eq!(tool_label("Agent", &agent, cwd, false), ("Task".into(), "Audit errors".into()));
         assert_eq!(tool_label("mcp__gh__issues", &serde_json::json!({}), cwd, false).0, "gh - issues (MCP)");
+        let goal = serde_json::json!({"artifacts": ["a.py"], "nextSteps": ["watch"], "criteria": []});
+        assert_eq!(tool_label("GoalUpdate", &goal, cwd, false), ("Update Goal".into(), "criteria, artifacts, next steps".into()));
+        let done = serde_json::json!({"status": "done", "criteria": []});
+        assert_eq!(tool_label("GoalUpdate", &done, cwd, false).1, "done");
     }
 
     #[test]
