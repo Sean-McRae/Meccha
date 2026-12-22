@@ -376,7 +376,16 @@ pub fn layout(
                 };
                 (text, theme::MUTED)
             }
-            Phase::Done { ok } => ((if *ok { "Done" } else { "Failed" }).to_string(), theme::MUTED),
+            Phase::Done { ok } => {
+                let label = if *ok {
+                    "Done"
+                } else if agent.activity == "Stopped" {
+                    "Stopped"
+                } else {
+                    "Failed"
+                };
+                (label.to_string(), theme::MUTED)
+            }
             Phase::Running => (
                 if agent.activity.is_empty() { "Waiting for model".to_string() } else { agent.activity.clone() },
                 theme::MUTED,
@@ -626,6 +635,48 @@ pub fn cursor_report(row: usize) -> Option<Target> {
         nav.selected = Some(target.clone());
         Some(target)
     })
+}
+
+// ── Agents for session views ────────────────────────────────────────────────
+
+/// The panel's agents as the live turn last saw them, and how many finished
+/// and collapsed. `None` when no turn is drawing a panel.
+static AGENTS: Mutex<Option<(Vec<AgentRow>, usize)>> = Mutex::new(None);
+
+/// The renderer's current agent rows (`None` when the turn ended), so the
+/// session viewer can show the same panel under its own composer.
+pub fn publish_agents(rows: Option<(Vec<AgentRow>, usize)>) {
+    *AGENTS.lock().unwrap_or_else(|p| p.into_inner()) = rows;
+}
+
+/// The agents a session view lists: the live turn's panel rows, or (after
+/// the turn, while background agents run) the running records.
+pub fn agent_rows(records: &[SubagentRecord]) -> (Vec<AgentRow>, usize) {
+    if let Some(rows) = AGENTS.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        return rows;
+    }
+    let rows: Vec<AgentRow> = records
+        .iter()
+        .filter(|r| r.status == "running")
+        .map(|r| AgentRow {
+            id: r.id.clone(),
+            parent_id: r.parent_id.clone(),
+            agent_type: r.agent_type.clone(),
+            description: r.description.split_whitespace().collect::<Vec<_>>().join(" "),
+            phase: Phase::Running,
+            activity: r
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.kind == "tool")
+                .map(|e| activity_phrase(e.name.as_deref().unwrap_or("Tool"), &e.text))
+                .unwrap_or_default(),
+            elapsed_secs: crate::viewer::lines::record_duration(r) / 1000,
+            tokens: 0,
+        })
+        .collect();
+    let done = records.len() - rows.len();
+    (rows, done)
 }
 
 // ── Viewer source ───────────────────────────────────────────────────────────

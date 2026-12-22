@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
+pub mod screen;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
     Text,
@@ -2790,6 +2792,7 @@ pub fn subagent_block(
     let label = match status {
         "done" => theme::paint_hex(theme::TEXT, "Done", color),
         "interrupted" => theme::paint_hex(theme::ERROR, "Interrupted", color),
+        "stopped" => theme::paint_hex(theme::ERROR, "Stopped", color),
         _ => theme::paint_hex(theme::ERROR, "Failed", color),
     };
     // A replayed agent whose counts were not saved shows none.
@@ -2866,6 +2869,9 @@ struct SubagentView {
     header_printed: bool,
     header_seq: u64,
     header_width: usize,
+    /// Started by another subagent of this view: it shows in the panel, but
+    /// its finished block belongs to its parent's session, not this one.
+    nested: bool,
 }
 
 /// Silence after which the status line says `waiting for model`.
@@ -2908,12 +2914,37 @@ struct InteractiveUi {
     /// When the model last produced anything (a token, a tool call) or a
     /// tool last returned: a long silence reads `waiting for model`.
     last_activity: Instant,
+    /// Where finished blocks go: the terminal (the main view) or a buffer of
+    /// rows (a subagent's session view).
+    sink: Sink,
+    /// Replaying a recorded session: the time of the event being handled,
+    /// so durations read as they did live.
+    clock: Option<Instant>,
+    /// The status line's last hint (`esc to interrupt` in the main view).
+    stop_hint: &'static str,
+    /// Replaces the spinner verb (a queued subagent waiting for a slot).
+    verb_override: Option<String>,
+    /// The last printed block is a call still waiting for its result (or
+    /// nothing was printed): a closing line hangs under it.
+    hangs: bool,
+}
+
+/// Where an [`InteractiveUi`] prints finished blocks. The main view writes
+/// to the terminal's scrollback; a subagent's session view collects the very
+/// same rows in a buffer the viewer draws, so both read alike.
+enum Sink {
+    Terminal,
+    Buffer { rows: Vec<String>, seq: u64, width: usize },
 }
 
 impl InteractiveUi {
     fn new(opts: RenderOptions) -> Self {
-        let color = opts.color;
         INTERRUPT_HANGS.store(true, Ordering::SeqCst);
+        Self::with_sink(opts, Sink::Terminal)
+    }
+
+    fn with_sink(opts: RenderOptions, sink: Sink) -> Self {
+        let color = opts.color;
         Self {
             opts,
             color,
@@ -2935,6 +2966,11 @@ impl InteractiveUi {
             composing: false,
             retry: None,
             last_activity: Instant::now(),
+            sink,
+            clock: None,
+            stop_hint: "esc to interrupt",
+            verb_override: None,
+            hangs: true,
         }
     }
 
@@ -2942,7 +2978,83 @@ impl InteractiveUi {
     /// edge, so streamed prose shown in the live region is never clipped
     /// with `…` and rows never fill the last column.
     fn width(&self) -> usize {
-        block_width()
+        match &self.sink {
+            Sink::Terminal => block_width(),
+            Sink::Buffer { width, .. } => *width,
+        }
+    }
+
+    fn on_terminal(&self) -> bool {
+        matches!(self.sink, Sink::Terminal)
+    }
+
+    /// Now, or the recorded time of the event being replayed.
+    fn now(&self) -> Instant {
+        self.clock.unwrap_or_else(Instant::now)
+    }
+
+    fn since(&self, at: Instant) -> Duration {
+        self.now().saturating_duration_since(at)
+    }
+
+    /// Write rows (each ending in `\n`) to the sink.
+    fn emit(&mut self, text: &str) {
+        match &mut self.sink {
+            Sink::Terminal => stdout_write(text),
+            Sink::Buffer { rows, seq, .. } => {
+                let body = text.strip_suffix('\n').unwrap_or(text);
+                rows.extend(body.split('\n').map(str::to_string));
+                *seq += 1;
+            }
+        }
+    }
+
+    /// Counter bumped by every write: unchanged means the last printed row
+    /// is still the last one, directly above the live region.
+    fn seq(&self) -> u64 {
+        match &self.sink {
+            Sink::Terminal => crate::input::scrollback_seq(),
+            Sink::Buffer { seq, .. } => *seq,
+        }
+    }
+
+    /// Take back the last `rows` printed rows.
+    fn retract(&mut self, rows: usize) -> bool {
+        match &mut self.sink {
+            Sink::Terminal => crate::input::retract_rows(rows),
+            Sink::Buffer { rows: buffer, seq, .. } => {
+                if rows == 0 || rows > buffer.len() {
+                    return false;
+                }
+                buffer.truncate(buffer.len() - rows);
+                *seq += 1;
+                true
+            }
+        }
+    }
+
+    /// Rows a printed line of `visible` columns occupies (the terminal wraps
+    /// long lines; a buffer keeps them as one row).
+    fn rows_for(&self, visible: usize) -> usize {
+        match &self.sink {
+            Sink::Terminal => visible.div_ceil(theme::terminal_width().max(1)).max(1),
+            Sink::Buffer { .. } => 1,
+        }
+    }
+
+    fn set_hangs(&mut self, value: bool) {
+        self.hangs = value;
+        if self.on_terminal() {
+            INTERRUPT_HANGS.store(value, Ordering::SeqCst);
+        }
+    }
+
+    /// A dialog is about to draw on the terminal: clear the live region.
+    fn hand_screen_to_dialog(&self) {
+        if self.on_terminal() {
+            crate::input::clear_bottom_line();
+            crate::input::prompt_ready();
+        }
     }
 
     fn cwd(&self) -> PathBuf {
@@ -2960,7 +3072,7 @@ impl InteractiveUi {
             text.push('\n');
         }
         self.before_print();
-        stdout_write(&text);
+        self.emit(&text);
     }
 
     /// Print rows that continue the previous block (no blank line).
@@ -2974,7 +3086,7 @@ impl InteractiveUi {
             text.push('\n');
         }
         self.before_print();
-        stdout_write(&text);
+        self.emit(&text);
     }
 
     /// Something else is about to reach scrollback. A tool header shown above
@@ -2982,26 +3094,26 @@ impl InteractiveUi {
     /// no result under it, so take it back: the call returns to the live
     /// region and prints as one block when it finishes.
     fn before_print(&mut self) {
-        INTERRUPT_HANGS.store(false, Ordering::SeqCst);
+        self.set_hangs(false);
         if self.prompt_active {
             return;
         }
-        let seq = crate::input::scrollback_seq();
+        let seq = self.seq();
         if let Some(index) = self.tools.iter().position(|t| t.header_printed && t.header_seq == seq) {
             self.retract_header(index);
         }
     }
 
     fn retract_header(&mut self, index: usize) {
-        let rows = 1 + self.tools[index].header_width.div_ceil(theme::terminal_width().max(1)).max(1);
-        if crate::input::retract_rows(rows) {
+        let rows = 1 + self.rows_for(self.tools[index].header_width);
+        if self.retract(rows) {
             self.tools[index].header_printed = false;
         }
     }
 
     /// True when the tool's header is the last line in scrollback.
     fn header_adjacent(&self, tool: &ToolCall) -> bool {
-        tool.header_printed && !self.prompt_active && tool.header_seq == crate::input::scrollback_seq()
+        tool.header_printed && !self.prompt_active && tool.header_seq == self.seq()
     }
 
     // ── Text ──
@@ -3060,8 +3172,9 @@ impl InteractiveUi {
         }
         self.streamed_chars += text.chars().count();
         let verbose = self.opts.verbose;
+        let now = self.now();
         let state = self.thinking.get_or_insert_with(|| ThinkingState {
-            started: Instant::now(),
+            started: now,
             text: String::new(),
             printed: 0,
         });
@@ -3106,8 +3219,8 @@ impl InteractiveUi {
             self.print_thinking_lines(true);
         }
         let Some(state) = self.thinking.take() else { return };
-        let secs = state.started.elapsed().as_secs().max(1);
-        if !self.opts.verbose && state.started.elapsed() < Duration::from_secs(3) {
+        let secs = self.since(state.started).as_secs().max(1);
+        if !self.opts.verbose && self.since(state.started) < Duration::from_secs(3) {
             // Brief thinking is not worth a line in the transcript.
             return;
         }
@@ -3143,7 +3256,7 @@ impl InteractiveUi {
             id,
             name,
             input,
-            started: Instant::now(),
+            started: self.now(),
             creates,
             header_printed: false,
             header_seq: 0,
@@ -3160,15 +3273,15 @@ impl InteractiveUi {
         if let Some(index) = self.tools.iter().rposition(|t| !t.header_printed) {
             let header = self.header_for(&self.tools[index], theme::MUTED);
             self.print_block(std::slice::from_ref(&header));
-            INTERRUPT_HANGS.store(true, Ordering::SeqCst);
+            self.set_hangs(true);
+            let seq = self.seq();
             let tool = &mut self.tools[index];
             tool.header_printed = true;
-            tool.header_seq = crate::input::scrollback_seq();
+            tool.header_seq = seq;
             tool.header_width = theme::visible_width(&header);
         }
         self.prompt_active = true;
-        crate::input::clear_bottom_line();
-        crate::input::prompt_ready();
+        self.hand_screen_to_dialog();
     }
 
     fn tool_result(&mut self, id: &str, name: &str, output: &str, is_error: bool) {
@@ -3180,7 +3293,7 @@ impl InteractiveUi {
                 id: id.to_string(),
                 name: name.to_string(),
                 input: serde_json::Value::Null,
-                started: Instant::now(),
+                started: self.now(),
                 creates: false,
                 header_printed: false,
                 header_seq: 0,
@@ -3217,13 +3330,17 @@ impl InteractiveUi {
         if self.header_adjacent(&tool) {
             // The header is still the last line: repaint its bullet in place
             // and put the result under it.
-            let rows_up = tool.header_width.div_ceil(theme::terminal_width().max(1)).max(1);
-            let mut text = format!("\x1b[{rows_up}A\r{}{header}\n", crate::input::CLEAR_BELOW_SEQ);
+            let rows_up = self.rows_for(tool.header_width);
+            let mut text = format!("{header}\n");
             for row in &rows {
                 text.push_str(row);
                 text.push('\n');
             }
-            stdout_write(&text);
+            if self.on_terminal() {
+                stdout_write(&format!("\x1b[{rows_up}A\r{}{text}", crate::input::CLEAR_BELOW_SEQ));
+            } else if self.retract(rows_up) {
+                self.emit(&text);
+            }
         } else if tool.header_printed {
             // Something was printed under the header (only a dialog's own
             // line can do that); never print the header twice.
@@ -3250,11 +3367,11 @@ impl InteractiveUi {
     /// before it when that was a Read/search too and nothing came between:
     /// `● Read 11 files` / `⎿  calc.py, util.py, … (ctrl+o to expand)`.
     fn print_grouped(&mut self, item: (bool, String), header: String, rows: Vec<String>) {
-        let width = theme::terminal_width();
+        let width = if self.on_terminal() { theme::terminal_width() } else { self.width() };
         let adjacent = self
             .read_group
             .as_ref()
-            .map(|g| g.seq == crate::input::scrollback_seq() && g.width == width)
+            .map(|g| g.seq == self.seq() && g.width == width)
             .unwrap_or(false);
         if !adjacent {
             let mut block = vec![header];
@@ -3263,13 +3380,13 @@ impl InteractiveUi {
             self.read_group = Some(ReadGroup {
                 items: vec![item],
                 rows: block.len() + 1,
-                seq: crate::input::scrollback_seq(),
+                seq: self.seq(),
                 width,
             });
             return;
         }
         let Some(mut group) = self.read_group.take() else { return };
-        if !crate::input::retract_rows(group.rows) {
+        if !self.retract(group.rows) {
             let mut block = vec![header];
             block.extend(rows);
             self.print_block(&block);
@@ -3279,7 +3396,7 @@ impl InteractiveUi {
         let block = group_block(&group.items, self.width(), self.color);
         self.print_block(&block);
         group.rows = block.len() + 1;
-        group.seq = crate::input::scrollback_seq();
+        group.seq = self.seq();
         self.read_group = Some(group);
     }
 
@@ -3288,13 +3405,15 @@ impl InteractiveUi {
     fn subagent_start(&mut self, id: String, agent_type: String, description: String, parent_id: String) {
         // A resumed agent starts over.
         self.subagents.retain(|s| s.id != id);
+        let nested = self.subagents.iter().any(|s| s.id == parent_id);
         let tool_id = self
             .tools
             .iter()
+            .filter(|_| !nested)
             .filter(|t| t.name == "Agent" && !self.subagents.iter().any(|s| s.tool_id.as_deref() == Some(t.id.as_str())))
             .find(|t| flat(input_str(&t.input, "description")) == flat(&description))
             .or_else(|| {
-                self.tools.iter().find(|t| {
+                self.tools.iter().filter(|_| !nested).find(|t| {
                     t.name == "Agent"
                         && !self.subagents.iter().any(|s| s.tool_id.as_deref() == Some(t.id.as_str()))
                 })
@@ -3313,7 +3432,7 @@ impl InteractiveUi {
             parent_id,
             agent_type,
             description,
-            started: Instant::now(),
+            started: self.now(),
             tool_uses: 0,
             tool_id,
             phase,
@@ -3326,6 +3445,7 @@ impl InteractiveUi {
             header_printed: false,
             header_seq: 0,
             header_width: 0,
+            nested,
         });
     }
 
@@ -3337,6 +3457,7 @@ impl InteractiveUi {
             S::Running => Phase::Running,
             S::Waiting => Phase::Waiting,
         };
+        let now = self.now();
         let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) else {
             self.pending_states.insert(id.to_string(), phase);
             return;
@@ -3346,7 +3467,7 @@ impl InteractiveUi {
         }
         // Time counts from when it got a slot, not from when it queued.
         if matches!(view.phase, Phase::Queued(_)) && !matches!(phase, Phase::Queued(_)) {
-            view.started = Instant::now();
+            view.started = now;
         }
         view.phase = phase;
     }
@@ -3363,13 +3484,14 @@ impl InteractiveUi {
             return;
         }
         let cwd = self.cwd();
+        let now = self.now();
         let Some(view) = self.subagents.iter_mut().find(|s| s.id == id) else { return };
         view.seen_chars += text.chars().count();
-        view.tool_returned = (kind == "tool_result").then(Instant::now);
+        view.tool_returned = (kind == "tool_result").then_some(now);
         // An agent that reports activity holds a slot.
         if matches!(view.phase, crate::panel::Phase::Queued(_)) {
             view.phase = crate::panel::Phase::Running;
-            view.started = Instant::now();
+            view.started = now;
         }
         match kind {
             "thinking" => {
@@ -3407,14 +3529,14 @@ impl InteractiveUi {
         if let Some(index) = self.subagents.iter().position(|s| s.id == id && !s.header_printed && s.done_at.is_none()) {
             let header = self.subagent_header(&self.subagents[index], theme::MUTED);
             self.print_block(std::slice::from_ref(&header));
+            let seq = self.seq();
             let view = &mut self.subagents[index];
             view.header_printed = true;
-            view.header_seq = crate::input::scrollback_seq();
+            view.header_seq = seq;
             view.header_width = theme::visible_width(&header);
         }
         self.prompt_active = true;
-        crate::input::clear_bottom_line();
-        crate::input::prompt_ready();
+        self.hand_screen_to_dialog();
     }
 
     fn subagent_header(&self, view: &SubagentView, bullet: &str) -> String {
@@ -3443,22 +3565,31 @@ impl InteractiveUi {
         // Its Task row is still the last thing above its dialogs: replace it
         // with the finished block instead of printing the header twice.
         let view = &self.subagents[index];
-        if view.header_printed && !self.prompt_active && view.header_seq == crate::input::scrollback_seq() {
-            let rows = 1 + view.header_width.div_ceil(theme::terminal_width().max(1)).max(1);
-            if crate::input::retract_rows(rows) {
+        if view.header_printed && !self.prompt_active && view.header_seq == self.seq() {
+            let rows = 1 + self.rows_for(view.header_width);
+            if self.retract(rows) {
                 self.subagents[index].header_printed = false;
             }
         }
         let block = self.subagent_block(&self.subagents[index], status, summary, duration_ms, tool_calls);
+        let now = self.now();
         let view = &mut self.subagents[index];
         // The panel shows ✓/✗ for a moment before the row collapses.
-        view.done_at = Some(Instant::now());
+        view.done_at = Some(now);
         view.phase = crate::panel::Phase::Done { ok: status == "done" };
         view.final_secs = duration_ms / 1000;
         let uses = tool_calls.max(view.tool_uses);
+        if status == "stopped" {
+            view.activity = "Stopped".to_string();
+        }
+        let elsewhere = view.nested && !view.header_printed;
         if let Some(tool_id) = view.tool_id.clone() {
             self.tools.retain(|t| t.id != tool_id);
             self.finished_agent_tools.insert(tool_id);
+        }
+        if elsewhere {
+            // Its parent's session shows the finished block.
+            return;
         }
         self.print_block(&block);
         if status == "interrupted" && block.len() == 2 {
@@ -3469,8 +3600,11 @@ impl InteractiveUi {
     /// Remember an interrupted subagent block's counts, so the turn's
     /// interrupt line can merge into its last row.
     fn note_interrupted_block(&self, duration_ms: u64, tool_calls: usize) {
+        if !self.on_terminal() {
+            return;
+        }
         let counts = format!("({} · {})", plural(tool_calls, "tool use", "tool uses"), short_elapsed(duration_ms / 1000));
-        *INTERRUPTED_AGENT_ROW.lock().unwrap() = Some((crate::input::scrollback_seq(), counts));
+        *INTERRUPTED_AGENT_ROW.lock().unwrap() = Some((self.seq(), counts));
     }
 
     fn subagent_block(&self, view: &SubagentView, status: &str, summary: &str, duration_ms: u64, tool_calls: usize) -> Vec<String> {
@@ -3496,7 +3630,7 @@ impl InteractiveUi {
             );
             self.print_block(&[row]);
         }
-        self.retry = Some((reason.to_string(), attempt, Instant::now() + Duration::from_millis(delay_ms)));
+        self.retry = Some((reason.to_string(), attempt, self.now() + Duration::from_millis(delay_ms)));
     }
 
     /// A harness follow-up that keeps the turn going (auto-review findings,
@@ -3630,9 +3764,9 @@ impl InteractiveUi {
     fn flush_unfinished(&mut self, outcome: Option<&str>) {
         let subagents = std::mem::take(&mut self.subagents);
         // Agents that already finished printed their block.
-        for view in subagents.iter().filter(|v| v.done_at.is_none()) {
+        for view in subagents.iter().filter(|v| v.done_at.is_none() && !v.nested) {
             // Each running agent becomes a finished block, like one that ended.
-            let elapsed = view.started.elapsed().as_millis() as u64;
+            let elapsed = self.since(view.started).as_millis() as u64;
             let block = self.subagent_block(view, "interrupted", "", elapsed, view.tool_uses);
             if let Some(tool_id) = &view.tool_id {
                 self.tools.retain(|t| &t.id != tool_id);
@@ -3680,7 +3814,7 @@ impl InteractiveUi {
             }
         }
         if hangs {
-            INTERRUPT_HANGS.store(true, Ordering::SeqCst);
+            self.set_hangs(true);
         }
     }
 
@@ -3688,15 +3822,15 @@ impl InteractiveUi {
 
     fn status_line(&self, width: usize) -> String {
         let color = self.color;
-        let elapsed_ms = self.turn_started.elapsed().as_millis() as u64;
+        let elapsed_ms = self.since(self.turn_started).as_millis() as u64;
         let frames = theme::glyph::SPINNER;
         let glyph = frames[(elapsed_ms / 120) as usize % frames.len()];
-        let verb = self.active_form.clone().unwrap_or_else(|| self.verb.clone());
+        let verb = self.verb_override.clone().or_else(|| self.active_form.clone()).unwrap_or_else(|| self.verb.clone());
         let verb = format!("{}…", verb.trim_end_matches('…').trim_end_matches("..."));
         // Waiting out an outage: the reason and a countdown replace the verb.
         let verb = match &self.retry {
             Some((reason, _, at)) => {
-                let left = at.saturating_duration_since(Instant::now());
+                let left = at.saturating_duration_since(self.now());
                 let secs = if left.is_zero() { None } else { Some(left.as_millis().div_ceil(1000) as u64) };
                 retry_countdown(reason, secs)
             }
@@ -3722,7 +3856,7 @@ impl InteractiveUi {
             // token count that looks frozen.
             hints.push((2, "waiting for model".to_string()));
         }
-        hints.push((1, "esc to interrupt".to_string()));
+        hints.push((1, self.stop_hint.to_string()));
         let paren_w = |hints: &[(u8, String)]| {
             theme::str_width(&hints.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" · ")) + 3
         };
@@ -3780,12 +3914,12 @@ impl InteractiveUi {
         self.retry.is_none()
             && self.tools.is_empty()
             && self.subagents.iter().all(|s| s.done_at.is_some())
-            && self.last_activity.elapsed() >= MODEL_SILENCE
+            && self.since(self.last_activity) >= MODEL_SILENCE
     }
 
     fn running_tool_rows(&self, width: usize) -> Vec<String> {
         let color = self.color;
-        let blink = (self.turn_started.elapsed().as_millis() / 500) % 2 == 0;
+        let blink = (self.since(self.turn_started).as_millis() / 500) % 2 == 0;
         let bullet = if blink { theme::MUTED } else { theme::SUBTLE };
         let mut rows = Vec::new();
         for tool in &self.tools {
@@ -3804,8 +3938,8 @@ impl InteractiveUi {
             rows.push(self.header_for(tool, bullet));
             if !tool.tail.is_empty() {
                 rows.extend(self.tail_rows(tool, width));
-            } else if tool.started.elapsed().as_secs() >= 2 {
-                let secs = tool.started.elapsed().as_secs();
+            } else if self.since(tool.started).as_secs() >= 2 {
+                let secs = self.since(tool.started).as_secs();
                 rows.extend(under(
                     vec![theme::paint_hex(theme::MUTED, &format!("Running… ({})", short_elapsed(secs)), color)],
                     color,
@@ -3824,7 +3958,7 @@ impl InteractiveUi {
             .iter()
             .map(|line| theme::paint_hex(theme::MUTED, &theme::truncate_visible(line, room), self.color))
             .collect();
-        let secs = tool.started.elapsed().as_secs();
+        let secs = self.since(tool.started).as_secs();
         if secs >= 2 {
             lines.push(theme::paint_hex(theme::SUBTLE, &format!("Running… ({})", short_elapsed(secs)), self.color));
         }
@@ -3842,27 +3976,32 @@ impl InteractiveUi {
                 description: flat(&view.description),
                 phase: view.phase.clone(),
                 activity: match view.tool_returned {
-                    Some(at) if at.elapsed() >= MODEL_SILENCE => "Waiting for model".to_string(),
+                    Some(at) if self.since(at) >= MODEL_SILENCE => "Waiting for model".to_string(),
                     _ => view.activity.clone(),
                 },
-                elapsed_secs: if view.done_at.is_some() { view.final_secs } else { view.started.elapsed().as_secs() },
+                elapsed_secs: if view.done_at.is_some() { view.final_secs } else { self.since(view.started).as_secs() },
                 tokens: view.tokens.unwrap_or(view.seen_chars / 4),
             })
             .collect()
     }
 
     /// Panel rows (blank separator first) and the target of each row.
-    fn panel_rows(&mut self, width: usize, budget: usize) -> crate::panel::Layout {
-        // Finished agents linger briefly with ✓, then collapse into the
-        // summary count.
+    /// Finished agents linger briefly with ✓, then collapse into the
+    /// summary count.
+    fn prune_finished(&mut self) {
         let before = self.subagents.len();
-        self.subagents.retain(|s| s.done_at.map(|t| t.elapsed() < DONE_LINGER).unwrap_or(true));
+        let now = self.now();
+        self.subagents.retain(|s| s.done_at.map(|t| now.saturating_duration_since(t) < DONE_LINGER).unwrap_or(true));
         self.finished_agents += before - self.subagents.len();
+    }
+
+    fn panel_rows(&mut self, width: usize, budget: usize) -> crate::panel::Layout {
+        self.prune_finished();
         if self.subagents.is_empty() {
             return crate::panel::Layout::default();
         }
         let (focused, selected) = crate::panel::focus_state();
-        let frame = (self.turn_started.elapsed().as_millis() / 120) as usize;
+        let frame = (self.since(self.turn_started).as_millis() / 120) as usize;
         let mut layout = crate::panel::layout(
             &self.panel_agents(),
             self.finished_agents,
@@ -3910,6 +4049,9 @@ impl InteractiveUi {
     }
 
     fn refresh_live(&mut self) {
+        // Session views (the viewer) list the same agents as this panel.
+        self.prune_finished();
+        crate::panel::publish_agents(Some((self.panel_agents(), self.finished_agents)));
         if self.prompt_active || crate::input::dialog_active() {
             return;
         }
@@ -3919,29 +4061,8 @@ impl InteractiveUi {
         let height = crate::input::terminal_height();
         let color = self.color;
         let steer = crate::input::steer_snapshot();
-        self.queued_steers = steer.as_ref().map(|(_, _, q)| *q).unwrap_or(0);
         self.composing = steer.as_ref().map(|(b, _, _)| !b.is_empty()).unwrap_or(false);
-        let mut rows: Vec<String> = Vec::new();
-        if let Some(md) = self.md.as_ref() {
-            let preview = md.preview(&self.text_buf);
-            let max = (height / 3).max(3);
-            let skip = preview.len().saturating_sub(max);
-            if !preview.is_empty() && md.bullet_pending {
-                rows.push(String::new());
-            } else if !preview.is_empty() && md.pending_blank {
-                rows.push(String::new());
-            }
-            rows.extend(preview.into_iter().skip(skip));
-        }
-        rows.extend(self.running_tool_rows(width));
-        rows.push(String::new());
-        rows.push(self.status_line(width));
-        rows.extend(self.thinking_preview(width));
-        // Queued steering messages wait here, dim, until they are applied.
-        for queued in crate::input::queued_steers() {
-            let text = format!("↳ queued: {}", flat(&queued));
-            rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
-        }
+        let mut rows = self.live_rows(width, height, &crate::input::queued_steers());
         // `/commands` typed mid-turn run when it ends.
         for queued in crate::input::queued_commands() {
             let text = format!("↳ after turn: {}", flat(&queued));
@@ -3981,6 +4102,37 @@ impl InteractiveUi {
         }
     }
 
+    /// The live region above the composer, the same in every view: the
+    /// partial line of prose being streamed, running tools (with a Bash
+    /// command's last lines), the status line, the thinking preview, and the
+    /// messages queued for the agent.
+    fn live_rows(&mut self, width: usize, height: usize, queued: &[String]) -> Vec<String> {
+        let color = self.color;
+        self.queued_steers = queued.len();
+        let mut rows: Vec<String> = Vec::new();
+        if let Some(md) = self.md.as_ref() {
+            let preview = md.preview(&self.text_buf);
+            let max = (height / 3).max(3);
+            let skip = preview.len().saturating_sub(max);
+            if !preview.is_empty() && md.bullet_pending {
+                rows.push(String::new());
+            } else if !preview.is_empty() && md.pending_blank {
+                rows.push(String::new());
+            }
+            rows.extend(preview.into_iter().skip(skip));
+        }
+        rows.extend(self.running_tool_rows(width));
+        rows.push(String::new());
+        rows.push(self.status_line(width));
+        rows.extend(self.thinking_preview(width));
+        // Queued steering messages wait here, dim, until they are applied.
+        for queued in queued {
+            let text = format!("↳ queued: {}", flat(queued));
+            rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
+        }
+        rows
+    }
+
     fn handle_event(&mut self, event: AgentEvent) -> bool {
         if matches!(
             event,
@@ -3992,7 +4144,7 @@ impl InteractiveUi {
                 | AgentEvent::PromptActive(_)
                 | AgentEvent::SubagentEnd { .. }
         ) {
-            self.last_activity = Instant::now();
+            self.last_activity = self.now();
         }
         match event {
             AgentEvent::Init { .. } => {}
@@ -4057,7 +4209,9 @@ impl InteractiveUi {
             }
             AgentEvent::Result(result) => {
                 self.retry = None;
-                crate::input::clear_bottom_line();
+                if self.on_terminal() {
+                    crate::input::clear_bottom_line();
+                }
                 self.print_result(&result);
                 return true;
             }
@@ -4069,12 +4223,16 @@ impl InteractiveUi {
         self.end_thinking();
         self.end_text();
         self.flush_unfinished(None);
-        crate::input::clear_bottom_line();
+        if self.on_terminal() {
+            crate::input::clear_bottom_line();
+            crate::panel::publish_agents(None);
+        }
     }
 }
 
 async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
     crate::input::begin_live_region();
+    screen::configure(&opts);
     let mut ui = InteractiveUi::new(opts);
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -4227,7 +4385,24 @@ fn wrap_draft(text: &str, cursor: usize, room: usize) -> (Vec<(usize, usize)>, (
 /// `cursor` is false while focus is in the agent panel.
 /// The rules span `rule_width` columns, the idle composer's width, so the
 /// frame does not change size when a turn starts or ends.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn turn_composer(
+    buffer: &str,
+    queued: usize,
+    width: usize,
+    rule_width: usize,
+    color: bool,
+    hint: Option<&str>,
+    cursor: bool,
+    cursor_at: usize,
+) -> Vec<String> {
+    turn_composer_with(TURN_PLACEHOLDER, buffer, queued, width, rule_width, color, hint, cursor, cursor_at)
+}
+
+/// [`turn_composer`] with its own placeholder (a subagent's session view).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn turn_composer_with(
+    placeholder: &str,
     buffer: &str,
     queued: usize,
     width: usize,
@@ -4252,7 +4427,7 @@ pub(crate) fn turn_composer(
     let rule = theme::paint_hex(theme::SUBTLE, &"─".repeat(rule_width.max(width)), color);
     let mut rows = vec![String::new(), rule.clone()];
     if buffer.is_empty() {
-        let mut chars = TURN_PLACEHOLDER.chars();
+        let mut chars = placeholder.chars();
         let first = chars.next().map(String::from).unwrap_or_else(|| " ".into());
         rows.push(format!("{pointer} {}{}", cursor(&first), theme::paint_hex(theme::SUBTLE, chars.as_str(), color)));
     } else {

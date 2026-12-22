@@ -1,0 +1,526 @@
+//! A subagent's session, live, drawn as the main view draws a turn: the
+//! transcript (the main view's renderer, see `render::screen`), the live
+//! region (status line, running tools with a Bash command's tail, thinking
+//! preview, queued messages), a composer that steers the agent, and the
+//! agent panel. One header row names the agent and how to get back.
+//!
+//! Keys follow the main composer: Enter sends (the message reaches the agent
+//! before its next model call), ↑ on an empty draft takes the newest queued
+//! message back, ↓ goes to the agent panel, Ctrl+C clears a draft or, pressed
+//! twice on an empty one, stops the agent. Esc goes back; nothing typed is
+//! lost (drafts are kept per agent).
+
+use crate::input::{Key, LineEditor};
+use crate::panel::{self, Target};
+use crate::render::screen::{AgentScreen, Ending};
+use crate::theme::{self, glyph};
+use crate::tools::SubagentRecord;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a first Ctrl+C stays armed (as in the main composer).
+const ARM: Duration = Duration::from_millis(1500);
+/// Rows the wheel and ↑/↓ scroll the transcript by.
+const WHEEL_ROWS: usize = 3;
+
+/// What the view asks of the viewer after a key.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Stay,
+    /// Back to where the view was opened from.
+    Back,
+    /// Close the viewer (back to the main view).
+    Quit,
+    /// Show another agent's session in this view.
+    Open(String),
+    /// Previous (-1) or next (+1) agent.
+    Switch(isize),
+    /// Every tool call in full (the detailed session document).
+    Detail,
+}
+
+pub(super) struct LiveView {
+    pub(super) id: String,
+    screen: Arc<Mutex<AgentScreen>>,
+    editor: LineEditor,
+    /// Transcript rows scrolled up from the bottom (0 follows the agent).
+    scroll: usize,
+    /// Transcript rows shown in the last frame (the page size).
+    page: usize,
+    /// The agent panel has focus.
+    focus: bool,
+    selected: Option<Target>,
+    /// Selectable panel targets in drawn order, and their screen rows.
+    targets: Vec<Target>,
+    target_rows: Vec<(usize, Target)>,
+    armed: Option<Instant>,
+    stop_requested: bool,
+    opened: Instant,
+}
+
+impl LiveView {
+    pub(super) fn new(record: &SubagentRecord, color: bool, cwd: &std::path::Path) -> Self {
+        let screen = crate::render::screen::for_record(record, color, cwd);
+        let (text, cursor) = crate::agent_control::draft(&record.id);
+        let mut editor = LineEditor::multiline();
+        editor.set(text);
+        editor.cursor = cursor.min(editor.text.len());
+        Self {
+            id: record.id.clone(),
+            screen,
+            editor,
+            scroll: 0,
+            page: 10,
+            focus: false,
+            selected: None,
+            targets: Vec::new(),
+            target_rows: Vec::new(),
+            armed: None,
+            stop_requested: false,
+            opened: Instant::now(),
+        }
+    }
+
+    /// Keep the draft for when this agent is viewed again.
+    pub(super) fn save_draft(&self) {
+        crate::agent_control::set_draft(&self.id, &self.editor.text, self.editor.cursor);
+    }
+
+    fn running(&self) -> bool {
+        self.screen.lock().unwrap_or_else(|p| p.into_inner()).is_running()
+    }
+
+    fn armed(&self) -> bool {
+        self.armed.map(|at| at.elapsed() < ARM).unwrap_or(false)
+    }
+
+    /// True while the view needs redrawing on its own (spinner, live rows).
+    pub(super) fn animating(&self) -> bool {
+        self.running() || self.armed.is_some()
+    }
+
+    // ── Drawing ──
+
+    pub(super) fn frame(&mut self, records: &[SubagentRecord], cols: usize, rows: usize, color: bool) -> Vec<String> {
+        if self.armed.is_some() && !self.armed() {
+            self.armed = None;
+        }
+        // The main view's layout width: one column short of the edge.
+        let width = cols.saturating_sub(1).clamp(20, theme::MAX_CONTENT_WIDTH);
+        let record = records.iter().find(|r| r.id == self.id);
+        let screen = self.screen.clone();
+        let mut screen = screen.lock().unwrap_or_else(|p| p.into_inner());
+        let running = screen.is_running();
+        let mut out = vec![self.header(record, &screen, cols, color)];
+        if rows >= super::SPACED_ROWS {
+            out.push(String::new());
+        }
+        let avail = rows.saturating_sub(out.len());
+
+        let live = screen.live(width, rows);
+        let queued = crate::agent_control::queued(&self.id).len();
+        let (agents, finished) = panel::agent_rows(records);
+        let has_panel = !agents.is_empty();
+        let hint = self.hint(running, queued, has_panel, screen.ending(), width);
+        let placeholder = match screen.ending() {
+            None => "Message this agent while it works",
+            Some(Ending::Stopped) => "This agent was stopped",
+            Some(Ending::Interrupted) => "This agent was interrupted",
+            Some(Ending::Finished { .. }) => "This agent has finished",
+        };
+        let composer = crate::render::turn_composer_with(
+            placeholder,
+            &self.editor.text,
+            queued,
+            width,
+            width,
+            color,
+            Some(&hint),
+            running && !self.focus,
+            self.editor.cursor,
+        );
+        // The agent panel: up to two fifths of the screen, as in the main view.
+        let room = avail.saturating_sub(composer.len() + 2);
+        let mut panel_rows = Vec::new();
+        let mut panel_targets = Vec::new();
+        if has_panel && (room >= 3 || self.focus) {
+            let budget = room.min((rows * 2 / 5).max(3)).max(2);
+            let frame = (self.opened.elapsed().as_millis() / 120) as usize;
+            let selected = if self.focus { self.selected.clone() } else { Some(Target::Agent(self.id.clone())) };
+            let layout = panel::layout(&agents, finished, budget, width, selected.as_ref(), self.focus, frame, color);
+            panel_rows.push(String::new());
+            panel_targets.push(None);
+            panel_rows.extend(layout.rows);
+            panel_targets.extend(layout.targets);
+        }
+        // Live rows give way first, keeping their bottom (the status line).
+        let fixed = composer.len() + panel_rows.len();
+        let live_room = avail.saturating_sub(fixed + 1);
+        let live: Vec<String> = live.iter().skip(live.len().saturating_sub(live_room)).cloned().collect();
+
+        let transcript_h = avail.saturating_sub(live.len() + fixed);
+        self.page = transcript_h.max(1);
+        let transcript = screen.rows(width);
+        let total = transcript.len();
+        self.scroll = self.scroll.min(total.saturating_sub(transcript_h));
+        let end = total - self.scroll;
+        let start = end.saturating_sub(transcript_h);
+        let mut shown: Vec<String> = transcript[start..end].to_vec();
+        drop(screen);
+        if self.scroll > 0 {
+            if let Some(last) = shown.last_mut() {
+                *last = theme::paint_hex(
+                    theme::MUTED,
+                    &format!("  ↓ {} more rows below · pgdn to scroll", self.scroll),
+                    color,
+                );
+            }
+        }
+        out.extend(shown);
+        out.extend(live);
+        out.extend(composer);
+        let panel_top = out.len();
+        out.extend(panel_rows);
+        self.target_rows = panel_targets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.clone().map(|t| (panel_top + i, t)))
+            .collect();
+        self.targets = panel_targets.into_iter().flatten().collect();
+        if self.focus && self.targets.len() <= 1 {
+            self.focus = false;
+        }
+        out.truncate(rows);
+        while out.len() < rows {
+            out.push(String::new());
+        }
+        out.into_iter().map(|row| theme::truncate_visible(&row, cols)).collect()
+    }
+
+    /// `✻ Audit ext/uri for memory bugs · Explore` and how to get back.
+    fn header(&self, record: Option<&SubagentRecord>, screen: &AgentScreen, cols: usize, color: bool) -> String {
+        let (mark, hex) = match screen.ending() {
+            None => {
+                let frames = glyph::SPINNER;
+                (frames[(self.opened.elapsed().as_millis() / 120) as usize % frames.len()], theme::BRAND)
+            }
+            Some(Ending::Finished { ok: true }) => (glyph::CHECK, theme::SUCCESS),
+            Some(_) => (glyph::CROSS, theme::ERROR),
+        };
+        let (description, agent_type) = record
+            .map(|r| (r.description.split_whitespace().collect::<Vec<_>>().join(" "), r.agent_type.clone()))
+            .unwrap_or_default();
+        let status = match screen.ending() {
+            None => String::new(),
+            Some(Ending::Finished { ok: true }) => " · done".to_string(),
+            Some(Ending::Finished { ok: false }) => " · failed".to_string(),
+            Some(Ending::Stopped) => " · stopped".to_string(),
+            Some(Ending::Interrupted) => " · interrupted".to_string(),
+        };
+        let elapsed = short_elapsed(screen.elapsed().as_secs());
+        let facts = format!(" · {agent_type}{status} · {elapsed}");
+        let right = theme::paint_hex(theme::MUTED, "esc to go back", color);
+        let room = cols.saturating_sub(theme::visible_width(&right) + 4).max(8);
+        let facts_w = theme::str_width(&facts);
+        let (description, facts) = if theme::str_width(&description) + facts_w + 2 <= room {
+            (description, facts)
+        } else if facts_w + 12 <= room {
+            (theme::truncate_visible(&description, room - facts_w - 2), facts)
+        } else {
+            (theme::truncate_visible(&description, room.saturating_sub(2)), String::new())
+        };
+        let left = format!(
+            "{} {}{}",
+            theme::paint_hex(hex, mark, color),
+            theme::paint_bold(theme::TEXT, &description, color),
+            theme::paint_hex(theme::MUTED, &facts, color)
+        );
+        // Flush with the transcript's bullets, `esc to go back` on the right.
+        let span = cols.saturating_sub(1);
+        let gap = span.saturating_sub(theme::visible_width(&left) + theme::visible_width(&right));
+        if gap < 2 {
+            return theme::truncate_visible(&left, span);
+        }
+        format!("{left}{}{right}", " ".repeat(gap))
+    }
+
+    /// The composer footer's left side, in the main composer's words.
+    fn hint(&self, running: bool, queued: usize, has_panel: bool, ending: Option<&Ending>, width: usize) -> String {
+        let parts: Vec<&str> = if self.focus {
+            vec!["↑↓ select", "enter to view", "esc to go back"]
+        } else if self.armed() {
+            vec!["Press ctrl+c again to stop this agent"]
+        } else if self.stop_requested && running {
+            vec!["Stopping…"]
+        } else if !self.editor.text.trim().is_empty() && running {
+            vec!["enter to send", "ctrl+c to clear"]
+        } else if ending.is_some() {
+            let mut parts = vec!["esc to go back", "ctrl+o to expand"];
+            if has_panel {
+                parts.push("↓ to view agents");
+            }
+            parts
+        } else {
+            let mut parts = vec!["esc to go back", "ctrl+c to stop"];
+            if queued > 0 {
+                parts.push("↑ to edit queued");
+            }
+            if has_panel {
+                parts.push("↓ to view agents");
+            }
+            parts
+        };
+        // Least important last; how to leave never drops.
+        let mut kept = parts.len();
+        while kept > 1 && theme::str_width(&parts[..kept].join(" · ")) + 4 > width {
+            kept -= 1;
+        }
+        parts[..kept].join(" · ")
+    }
+
+    // ── Keys ──
+
+    pub(super) fn handle(&mut self, key: Key) -> Action {
+        if self.focus {
+            return self.panel_key(key);
+        }
+        let running = self.running();
+        let empty = self.editor.text.is_empty();
+        if key != Key::Ctrl('c') {
+            self.armed = None;
+        }
+        match key {
+            Key::Esc => return Action::Back,
+            Key::Ctrl('c') => {
+                if !empty {
+                    self.editor.clear();
+                } else if !running {
+                    return Action::Quit;
+                } else if self.armed() {
+                    self.armed = None;
+                    self.stop_requested = true;
+                    crate::agent_control::stop(&self.id);
+                } else {
+                    self.armed = Some(Instant::now());
+                }
+            }
+            Key::Ctrl('o') => return Action::Detail,
+            Key::Enter => {
+                let text = self.editor.text.trim().to_string();
+                if running && !text.is_empty() {
+                    self.editor.clear();
+                    crate::agent_control::steer(&self.id, &text);
+                    self.scroll = 0;
+                }
+            }
+            Key::AltEnter | Key::Ctrl('j') if running => self.editor.insert_text("\n"),
+            Key::Up if empty => match crate::agent_control::take_last(&self.id) {
+                Some(last) => self.editor.set(last),
+                None => self.scroll += WHEEL_ROWS,
+            },
+            Key::Down if empty => {
+                if self.scroll > 0 {
+                    self.scroll = self.scroll.saturating_sub(WHEEL_ROWS);
+                } else {
+                    self.focus_panel();
+                }
+            }
+            Key::PageUp => self.scroll += self.page.saturating_sub(1).max(1),
+            Key::PageDown => self.scroll = self.scroll.saturating_sub(self.page.saturating_sub(1).max(1)),
+            Key::Home if empty => self.scroll = usize::MAX,
+            Key::End if empty => self.scroll = 0,
+            Key::Left | Key::BackTab if empty => return Action::Switch(-1),
+            Key::Right | Key::Tab if empty => return Action::Switch(1),
+            Key::Mouse { button, row, press, .. } => return self.mouse(button, row, press),
+            Key::CursorPos { .. } | Key::Unknown | Key::Tab | Key::BackTab => {}
+            key if running => {
+                let _ = self.editor.apply(&key);
+            }
+            _ => {}
+        }
+        Action::Stay
+    }
+
+    fn mouse(&mut self, button: u16, row: usize, press: bool) -> Action {
+        match (button, press) {
+            (64, _) if self.focus => self.step(-1),
+            (65, _) if self.focus => self.step(1),
+            (64, _) => self.scroll += WHEEL_ROWS,
+            (65, _) => self.scroll = self.scroll.saturating_sub(WHEEL_ROWS),
+            (0, true) => {
+                let target = self.target_rows.iter().find(|(r, _)| *r + 1 == row).map(|(_, t)| t.clone());
+                if let Some(target) = target {
+                    self.selected = Some(target.clone());
+                    return self.open(target);
+                }
+            }
+            _ => {}
+        }
+        Action::Stay
+    }
+
+    fn focus_panel(&mut self) {
+        if self.targets.len() <= 1 {
+            return;
+        }
+        self.focus = true;
+        let current = Target::Agent(self.id.clone());
+        self.selected = Some(if self.targets.contains(&current) { current } else { self.targets[1].clone() });
+    }
+
+    /// Move the panel selection; up past the first row returns to the composer.
+    fn step(&mut self, delta: isize) {
+        let len = self.targets.len();
+        if len == 0 {
+            self.focus = false;
+            return;
+        }
+        let current = self.selected.as_ref().and_then(|s| self.targets.iter().position(|t| t == s)).unwrap_or(0);
+        let next = current as isize + delta;
+        if next < 0 {
+            self.focus = false;
+            return;
+        }
+        self.selected = self.targets.get((next as usize).min(len - 1)).cloned();
+    }
+
+    fn open(&mut self, target: Target) -> Action {
+        match target {
+            Target::Main => Action::Quit,
+            Target::Agent(id) if id == self.id => {
+                self.focus = false;
+                Action::Stay
+            }
+            Target::Agent(id) => Action::Open(id),
+        }
+    }
+
+    fn panel_key(&mut self, key: Key) -> Action {
+        match key {
+            Key::Up => self.step(-1),
+            Key::Down => self.step(1),
+            Key::Enter | Key::Right => {
+                if let Some(target) = self.selected.clone() {
+                    return self.open(target);
+                }
+            }
+            Key::Esc | Key::Left => self.focus = false,
+            Key::Mouse { button, row, press, .. } => return self.mouse(button, row, press),
+            Key::CursorPos { .. } | Key::Unknown => {}
+            other => {
+                // Anything else goes back to the composer, with that key.
+                self.focus = false;
+                return self.handle(other);
+            }
+        }
+        Action::Stay
+    }
+}
+
+fn short_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, status: &str) -> SubagentRecord {
+        SubagentRecord {
+            id: id.to_string(),
+            agent_type: "Explore".into(),
+            description: "Audit ext/uri for memory bugs".into(),
+            model: "m".into(),
+            parent_id: "main".into(),
+            status: status.into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            duration_ms: 0,
+            turns: 0,
+            tool_calls: 0,
+            thinking: String::new(),
+            report: String::new(),
+            entries: Vec::new(),
+            prompt: "Look for memory bugs".into(),
+            session_dir: String::new(),
+        }
+    }
+
+    #[test]
+    fn frames_fit_every_width_and_read_like_the_main_view() {
+        let rec = record("test-live-frame", "running");
+        let mut view = LiveView::new(&rec, false, std::path::Path::new("/"));
+        for (cols, rows) in [(100, 30), (60, 20), (40, 12), (24, 6)] {
+            let frame = view.frame(std::slice::from_ref(&rec), cols, rows, false);
+            assert_eq!(frame.len(), rows);
+            for row in &frame {
+                assert!(theme::visible_width(row) <= cols, "{cols}: {row:?}");
+            }
+            if rows >= 12 {
+                let text = frame.join("\n");
+                assert!(text.contains("esc to go back"), "{text}");
+                assert!(text.contains("> Look for memory bugs"), "{text}");
+                assert!(text.contains("essage this agent while it works"), "{text}");
+            }
+        }
+        let header = &view.frame(std::slice::from_ref(&rec), 100, 30, false)[0];
+        assert!(header.contains(" Audit ext/uri for memory bugs · Explore · "), "{header}");
+        assert!(header.trim_end().ends_with("esc to go back"), "{header}");
+    }
+
+    #[test]
+    fn enter_steers_and_ctrl_c_twice_stops() {
+        let rec = record("test-live-keys", "running");
+        let mut view = LiveView::new(&rec, false, std::path::Path::new("/"));
+        for ch in "check zip too".chars() {
+            view.handle(Key::Char(ch));
+        }
+        assert_eq!(view.handle(Key::Enter), Action::Stay);
+        assert_eq!(crate::agent_control::queued(&rec.id), vec!["check zip too"]);
+        let frame = view.frame(std::slice::from_ref(&rec), 100, 30, false).join("\n");
+        assert!(frame.contains("↳ queued: check zip too"), "{frame}");
+        // ↑ takes it back for editing.
+        view.handle(Key::Up);
+        assert_eq!(view.editor.text, "check zip too");
+        assert!(crate::agent_control::queued(&rec.id).is_empty());
+        // Ctrl+C clears the draft, then arms, then stops.
+        view.handle(Key::Ctrl('c'));
+        assert!(view.editor.text.is_empty());
+        view.handle(Key::Ctrl('c'));
+        let frame = view.frame(std::slice::from_ref(&rec), 100, 30, false).join("\n");
+        assert!(frame.contains("Press ctrl+c again to stop this agent"), "{frame}");
+        assert!(!crate::agent_control::is_stopped(&rec.id));
+        view.handle(Key::Ctrl('c'));
+        assert!(crate::agent_control::is_stopped(&rec.id));
+        assert_eq!(view.handle(Key::Esc), Action::Back);
+    }
+
+    #[test]
+    fn drafts_survive_leaving_the_view() {
+        let rec = record("test-live-draft", "running");
+        let mut view = LiveView::new(&rec, false, std::path::Path::new("/"));
+        view.handle(Key::Paste("half a thought".into()));
+        assert_eq!(view.handle(Key::Esc), Action::Back);
+        view.save_draft();
+        let again = LiveView::new(&rec, false, std::path::Path::new("/"));
+        assert_eq!(again.editor.text, "half a thought");
+    }
+
+    #[test]
+    fn empty_draft_arrows_switch_agents_and_finished_agents_ignore_typing() {
+        let rec = record("test-live-done", "done");
+        let mut view = LiveView::new(&rec, false, std::path::Path::new("/"));
+        assert_eq!(view.handle(Key::Right), Action::Switch(1));
+        assert_eq!(view.handle(Key::Left), Action::Switch(-1));
+        view.handle(Key::Char('x'));
+        assert!(view.editor.text.is_empty());
+        let frame = view.frame(std::slice::from_ref(&rec), 80, 24, false).join("\n");
+        assert!(frame.contains("This agent has finished") && frame.contains("ctrl+o to expand"), "{frame}");
+        assert_eq!(view.handle(Key::Ctrl('o')), Action::Detail);
+    }
+}
