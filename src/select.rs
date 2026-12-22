@@ -261,6 +261,15 @@ impl Dialog {
                     return SelectOutcome::Cancelled;
                 }
             };
+            // Ctrl+Z stops Meccha until `fg`; the dialog is drawn again
+            // below whatever the shell printed meanwhile.
+            if key == Key::Ctrl('z') {
+                self.painter.erase();
+                if crate::input::suspend() {
+                    self.painter.write("\x1b[?25l");
+                }
+                continue;
+            }
             if opened.elapsed() < TYPE_AHEAD_GUARD && is_type_ahead(&key) {
                 if !spec.type_to_edit {
                     if let Some(text) = typed_text(&key) {

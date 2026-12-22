@@ -22,6 +22,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/rename <name>", "Rename the current session"),
     ("Session", "/sessions", "List recent sessions in this directory"),
     ("Session", "/resume [id]", "Pick a saved session to resume"),
+    ("Session", "/copy [n|all]", "Copy the last answer or one of its code blocks"),
     ("Session", "/export [path]", "Save this session as Markdown"),
     ("Session", "/theme [name|bg #hex]", "Pick a theme or set a background color"),
     ("Session", "/exit", "Quit Meccha"),
@@ -439,6 +440,8 @@ pub(crate) enum ComposerAction {
     /// Esc twice: the draft in `saved_input` goes to history (so ↑ brings it
     /// back) and the composer comes back empty.
     ClearDraft,
+    /// Ctrl+Z: stop until `fg`, then bring the draft back.
+    Suspend,
 }
 
 pub(crate) struct ComposerState {
@@ -524,51 +527,39 @@ impl Default for ComposerState {
 
 const MENU_ROWS: usize = 8;
 
-/// Large pastes collapse to a chip; this is when.
-pub(crate) fn is_large_paste(text: &str) -> bool {
-    text.lines().count() > 8 || text.chars().count() > 800
-}
+/// Paste chips live in `input.rs`, shared with the composer that stays
+/// live during a turn.
+pub(crate) use crate::input::expand_pastes;
 
-/// `[Pasted text #1 +150 lines]` (Claude Code's wording).
-pub(crate) fn paste_chip(id: usize, text: &str) -> String {
-    let lines = text.trim_end_matches('\n').lines().count();
-    if lines <= 1 {
-        format!("[Pasted text #{id}]")
-    } else {
-        format!("[Pasted text #{id} +{lines} lines]")
-    }
-}
+/// Marker for an escape sequence rustyline cut short inside a paste (it
+/// decodes pasted bytes as keys; `ESC [ 0 m` ends after `0`, leaving `m`).
+const SEQ_MARK: char = '\u{e000}';
 
-/// Replace paste chips with the text they stand for. `pastes[0]` is #1.
-pub(crate) fn expand_pastes(line: &str, pastes: &[String]) -> String {
-    let mut out = line.to_string();
-    for (index, text) in pastes.iter().enumerate().rev() {
-        let chip = paste_chip(index + 1, text);
-        if out.contains(&chip) {
-            out = out.replace(&chip, text.trim_end_matches('\n'));
+/// Turn what rustyline decoded from a bracketed paste back into clean text:
+/// the tail of a cut-short escape sequence is dropped with it, so colored
+/// output pasted from a log never leaves `[0m`-style junk.
+pub(crate) fn clean_paste(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find(SEQ_MARK) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + SEQ_MARK.len_utf8()..];
+        // `[0-9;:]*m` (a color), or parameters then any final byte.
+        let params = rest.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':' || c == '?')).unwrap_or(rest.len());
+        match rest[params..].chars().next() {
+            Some('m') => rest = &rest[params + 1..],
+            Some(c) if params > 0 && ('@'..='~').contains(&c) => rest = &rest[params + c.len_utf8()..],
+            _ => {}
         }
     }
-    out
-}
-
-/// Byte length of a paste chip that ends exactly at `pos`, for deleting it
-/// with one Backspace (chips are ASCII, so bytes and chars agree).
-fn chip_before(line: &str, pos: usize, pastes: &[String]) -> Option<usize> {
-    let before = line.get(..pos)?;
-    pastes
-        .iter()
-        .enumerate()
-        .map(|(index, text)| paste_chip(index + 1, text))
-        .find(|chip| before.ends_with(chip.as_str()))
-        .map(|chip| chip.len())
+    out.push_str(rest);
+    crate::input::strip_terminal_sequences(&out)
 }
 
 pub(crate) struct Shared {
     pub(crate) state: Mutex<ComposerState>,
     pub(crate) commands: Vec<SlashEntry>,
     pub(crate) files: Mutex<Vec<String>>,
-    /// Texts behind `[Pasted text #N …]` chips, for the whole session.
-    pub(crate) pastes: Mutex<Vec<String>>,
     pub(crate) color: bool,
 }
 
@@ -864,6 +855,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("#", "to remember"),
         ("\\⏎ or ctrl+j", "for newline"),
         ("↑↓", "for history"),
+        ("ctrl+z", "to suspend"),
     ];
     let right: &[(&str, &str)] = &[
         ("shift+tab", "to cycle modes"),
@@ -872,6 +864,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("ctrl+l", "to clear screen"),
         ("esc twice", "to clear input"),
         ("ctrl+c twice", "to exit"),
+        ("/copy", "to copy an answer"),
     ];
     let cell = |(key, action): &(&str, &str)| {
         format!(
@@ -1117,7 +1110,6 @@ impl MecchaHelper {
                 state: Mutex::new(ComposerState::default()),
                 commands: all_slash_entries(agent),
                 files: Mutex::new(collect_project_files(&agent.runtime.cwd)),
-                pastes: Mutex::new(Vec::new()),
                 color,
             }),
             color,
@@ -1252,6 +1244,7 @@ enum Key {
     CtrlL,
     CtrlO,
     CtrlR,
+    CtrlZ,
     Backspace,
     PasteStart,
     PasteEnd,
@@ -1265,14 +1258,19 @@ struct KeyHandler {
     shared: Arc<Shared>,
 }
 
-/// The character a key stands for inside a bracketed paste.
-fn paste_char(evt: &Event) -> Option<char> {
+/// The text a key stands for inside a bracketed paste. Escape sequences
+/// in the pasted text come back as they began (`ESC x`, or a marker for
+/// one rustyline cut short), so [`clean_paste`] can remove them whole.
+fn paste_text(evt: &Event) -> Option<String> {
     let KeyEvent(code, mods) = evt.get(0)?.clone();
     match code {
-        KeyCode::Char(c) if mods == Modifiers::NONE || mods == Modifiers::SHIFT => Some(c),
-        KeyCode::Char('J') | KeyCode::Char('M') if mods == Modifiers::CTRL => Some('\n'),
-        KeyCode::Enter => Some('\n'),
-        KeyCode::Tab => Some('\t'),
+        KeyCode::Char(c) if mods == Modifiers::NONE || mods == Modifiers::SHIFT => Some(c.to_string()),
+        KeyCode::Char(c) if mods == Modifiers::ALT => Some(format!("\x1b{c}")),
+        KeyCode::Char('G') if mods == Modifiers::CTRL => Some("\x07".to_string()),
+        KeyCode::Char('J') | KeyCode::Char('M') if mods == Modifiers::CTRL => Some("\n".to_string()),
+        KeyCode::Enter => Some("\n".to_string()),
+        KeyCode::Tab => Some("\t".to_string()),
+        KeyCode::UnknownEscSeq => Some(SEQ_MARK.to_string()),
         _ => None,
     }
 }
@@ -1295,10 +1293,10 @@ impl ConditionalEventHandler for KeyHandler {
             if let Some(paste) = state.paste.as_mut() {
                 if matches!(self.key, Key::PasteEnd) {
                     let text = state.paste.take().unwrap_or_default();
-                    return Some(finish_paste(shared, text));
+                    return Some(finish_paste(text));
                 }
-                if let Some(c) = paste_char(evt) {
-                    paste.push(c);
+                if let Some(text) = paste_text(evt) {
+                    paste.push_str(&text);
                 }
                 return Some(Cmd::Noop);
             }
@@ -1461,7 +1459,7 @@ impl ConditionalEventHandler for KeyHandler {
             Key::Backspace => {
                 // One Backspace removes a whole paste chip. (A counted Kill
                 // would be reset to one char by rustyline's repeat logic.)
-                let len = chip_before(line, pos, &shared.pastes.lock().unwrap())?;
+                let len = crate::input::chip_before(line, pos)?;
                 let start = pos - len;
                 let mut state = shared.state.lock().unwrap();
                 state.saved_input = Some((format!("{}{}", &line[..start], &line[pos..]), start));
@@ -1488,12 +1486,12 @@ impl ConditionalEventHandler for KeyHandler {
                 state.esc_armed = false;
                 Some(Cmd::ReverseSearchHistory)
             }
-            Key::CtrlL | Key::CtrlO => {
+            Key::CtrlL | Key::CtrlO | Key::CtrlZ => {
                 let mut state = shared.state.lock().unwrap();
-                state.action = Some(if matches!(self.key, Key::CtrlL) {
-                    ComposerAction::ClearScreen
-                } else {
-                    ComposerAction::Transcript
+                state.action = Some(match self.key {
+                    Key::CtrlL => ComposerAction::ClearScreen,
+                    Key::CtrlO => ComposerAction::Transcript,
+                    _ => ComposerAction::Suspend,
                 });
                 state.saved_input = Some((line.to_string(), pos));
                 Some(Cmd::Interrupt)
@@ -1570,21 +1568,15 @@ fn write_tty(bytes: &[u8]) {
 }
 
 /// End of a bracketed paste: small pastes are inserted as typed, large ones
-/// become a `[Pasted text #N +M lines]` chip that expands on submit.
-fn finish_paste(shared: &Shared, text: String) -> Cmd {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+/// become a `[Pasted text #N +M lines]` chip that expands on submit, and
+/// files dropped onto the terminal become `@`-mentions.
+fn finish_paste(text: String) -> Cmd {
+    let text = clean_paste(&text);
     if text.is_empty() {
         return Cmd::Noop;
     }
-    if !is_large_paste(&text) {
-        // A copied line usually drags its newline along; don't keep it.
-        let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
-        return Cmd::Insert(1, text);
-    }
-    let mut pastes = shared.pastes.lock().unwrap();
-    pastes.push(text);
-    let id = pastes.len();
-    Cmd::Insert(1, paste_chip(id, &pastes[id - 1]))
+    let cwd = std::env::current_dir().unwrap_or_default();
+    Cmd::Insert(1, crate::input::paste_insert(&text, &cwd))
 }
 
 /// The input after choosing `selected`: (new line, new cursor byte offset).
@@ -1635,6 +1627,7 @@ pub(crate) fn bind_composer_keys(
     bind(KeyEvent::ctrl('L'), Key::CtrlL);
     bind(KeyEvent::ctrl('O'), Key::CtrlO);
     bind(KeyEvent::ctrl('R'), Key::CtrlR);
+    bind(KeyEvent::ctrl('Z'), Key::CtrlZ);
     bind(KeyEvent(KeyCode::Backspace, Modifiers::NONE), Key::Backspace);
     bind(KeyEvent(KeyCode::BracketedPasteStart, Modifiers::NONE), Key::PasteStart);
     bind(KeyEvent(KeyCode::BracketedPasteEnd, Modifiers::NONE), Key::PasteEnd);
@@ -1774,19 +1767,24 @@ mod tests {
 
     #[test]
     fn large_pastes_become_chips_and_expand() {
+        use crate::input::{is_large_paste, paste_chip};
         let big: String = (1..=150).map(|i| format!("line {i}\n")).collect();
         assert!(is_large_paste(&big));
         assert!(!is_large_paste("a\nb\nc"));
         assert!(is_large_paste(&"x".repeat(801)));
         assert_eq!(paste_chip(1, &big), "[Pasted text #1 +150 lines]");
         assert_eq!(paste_chip(2, &"x".repeat(900)), "[Pasted text #2]");
-        let pastes = vec![big.clone(), "x".repeat(900)];
-        let line = "count [Pasted text #1 +150 lines] and [Pasted text #2]";
-        let expanded = expand_pastes(line, &pastes);
-        assert!(expanded.starts_with("count line 1\nline 2"));
-        assert!(expanded.contains("line 150 and xxx"));
-        assert_eq!(chip_before("a [Pasted text #2]", 18, &pastes), Some(16));
-        assert_eq!(chip_before("a [Pasted text #2] ", 19, &pastes), None);
+    }
+
+    #[test]
+    fn pasted_escape_sequences_leave_no_junk() {
+        let m = SEQ_MARK;
+        // `ESC [ 0 m` cut short after `0`; `ESC [ 31 m` consumed whole.
+        assert_eq!(clean_paste(&format!("red {m}RED{m}m done")), "red RED done");
+        assert_eq!(clean_paste(&format!("{m}1;32mok")), "ok");
+        // An OSC title (ESC ] … BEL) and a stray bell.
+        assert_eq!(clean_paste("a \x1b]0;title\x07b\x07"), "a b");
+        assert_eq!(clean_paste("    indented\n\tcode"), "    indented\n\tcode");
     }
 
     #[test]
