@@ -398,6 +398,12 @@ pub fn save_app_config(config: &AppConfigFile) -> Result<()> {
     let text = serde_json::to_string_pretty(config)?;
     std::fs::write(&path, format!("{text}\n"))
         .with_context(|| format!("writing config {}", path.display()))?;
+    // The file may hold a literal API key: keep it private to the user.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 

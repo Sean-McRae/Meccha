@@ -399,7 +399,7 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     // Two columns of indent: a long path fills the box to the rule width.
     let cwd = cwd_line(agent, inner.saturating_sub(2));
     let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
-    let problem_text = problem.as_ref().map(|p| (p.summary(), p.next_step()));
+    let problem_text = problem.as_ref().map(|p| (p.summary(), p.repl_step()));
     let mut lines = banner_lines(
         &agent.model,
         &provider_host(agent),
@@ -1477,8 +1477,8 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
     ];
     out_kv(&rows, color);
     let hint = match (&problem, &models) {
-        (Some(problem), _) => Some(problem.next_step()),
-        (None, Err(err)) => Some(crate::setup::provider_hint(err, source).replace('\n', " ")),
+        (Some(problem), _) => Some(problem.repl_step()),
+        (None, Err(err)) => Some(crate::setup::repl_provider_hint(err)),
         _ => None,
     };
     if let Some(hint) = hint {
@@ -1830,8 +1830,32 @@ pub(crate) fn out_ok_hint(text: &str, hint: &str, color: bool) {
     }
 }
 
+/// `✗ Text`: failures start with a capital, whatever produced them.
 pub(crate) fn out_err(text: &str, color: bool) {
-    write_out(&theme::status_err(text, color));
+    let mut chars = text.chars();
+    let text = match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    write_out(&theme::status_err(&text, color));
+}
+
+/// A slash command that failed: the cause, and a next step when one is known.
+pub(crate) fn out_failure(err: &anyhow::Error, color: bool) {
+    let raw = format!("{err:#}");
+    let text = crate::render::friendly_error(&raw);
+    match crate::render::repl_error_hint(&raw) {
+        Some(hint) => out_err_hint(&text, &hint, color),
+        None => out_err(&text, color),
+    }
+}
+
+/// `✗ What happened` with what to do next on a muted line under it.
+pub(crate) fn out_err_hint(text: &str, hint: &str, color: bool) {
+    out_err(text, color);
+    for part in theme::wrap_plain(hint, out_width().saturating_sub(6)) {
+        write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &part, color)));
+    }
 }
 
 pub(crate) fn out_usage(usage: &str, color: bool) {

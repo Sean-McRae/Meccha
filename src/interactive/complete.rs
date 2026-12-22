@@ -26,7 +26,8 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/theme [name|bg #hex]", "Pick a theme or set a background color"),
     ("Session", "/exit", "Quit Meccha"),
     ("Model & permissions", "/model [id]", "Pick a model, or switch to one by id"),
-    ("Model & permissions", "/provider", "Show the provider endpoint (secrets hidden)"),
+    ("Model & permissions", "/provider", "Connect a provider: API key or local server"),
+    ("Model & permissions", "/config", "Open settings: provider, model, permissions, theme"),
     ("Model & permissions", "/permissions [mode]", "Permission mode, rules, and session grants"),
     ("Model & permissions", "/plan [task]", "Enter plan mode, or plan a task"),
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
@@ -1044,6 +1045,9 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
             text.push_str(&theme::paint_hex(theme::MUTED, " · did you mean ", color));
             text.push_str(&theme::paint_bold(theme::BRAND, &guess, color));
             text.push_str(&theme::paint_hex(theme::MUTED, "? tab to use it", color));
+        } else if width >= 50 {
+            // Nothing close: say where the list is instead of a dead end.
+            text.push_str(&theme::paint_hex(theme::MUTED, " · /help lists every command", color));
         }
         vec![text]
     } else {

@@ -61,6 +61,8 @@ fn paint_label(part: &str, label_color: &str, focused: bool, in_code: &mut bool,
 pub struct ChoiceInput {
     /// Dim text shown while nothing has been typed.
     pub placeholder: String,
+    /// Shown as `•` per character (API keys).
+    pub secret: bool,
 }
 
 impl Choice {
@@ -87,6 +89,16 @@ impl Choice {
     pub fn editable(mut self, placeholder: impl Into<String>) -> Self {
         self.input = Some(ChoiceInput {
             placeholder: placeholder.into(),
+            secret: false,
+        });
+        self
+    }
+
+    /// An editable row whose text is masked (API keys).
+    pub fn secret(mut self, placeholder: impl Into<String>) -> Self {
+        self.input = Some(ChoiceInput {
+            placeholder: placeholder.into(),
+            secret: true,
         });
         self
     }
@@ -662,7 +674,16 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
     }
     if let Some(input) = &choice.input {
         if focused || typed {
-            for piece in input_lines(&editor.text, editor.cursor, focused, &input.placeholder, text_w, color) {
+            let masked;
+            let (text, cursor) = if input.secret {
+                // One bullet per character; the cursor maps to its index.
+                let index = editor.text[..editor.cursor.min(editor.text.len())].chars().count();
+                masked = "•".repeat(editor.text.chars().count());
+                (masked.as_str(), masked.char_indices().nth(index).map(|(i, _)| i).unwrap_or(masked.len()))
+            } else {
+                (editor.text.as_str(), editor.cursor)
+            };
+            for piece in input_lines(text, cursor, focused, &input.placeholder, text_w, color) {
                 lines.push(format!("{indent}{piece}"));
             }
         }
