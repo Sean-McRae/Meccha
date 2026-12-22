@@ -66,6 +66,70 @@ pub fn parse(command: &str) -> Option<Vec<Segment>> {
     Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: false, heredocs: Vec::new() }.run()
 }
 
+/// `segments` with the shell variables they set themselves filled in: a
+/// bare `S=/tmp/work &&` (a literal value) becomes an empty segment, and
+/// `$S` / `${S}` in the words and redirection targets after it are
+/// replaced, so `S=/tmp/w && blender --out $S/a.png` is judged like the
+/// command it runs. Names the environment already has (exported, so they
+/// change what programs see) and ones the shell itself uses keep their
+/// segment as it was; so does a segment with single quotes, where `$S`
+/// may be literal text.
+pub fn bind_variables(segments: &[Segment]) -> Vec<Segment> {
+    const SHELL_NAMES: &[&str] = &[
+        "IFS", "PATH", "CDPATH", "HOME", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "GLOBIGNORE", "PROMPT_COMMAND",
+        "PS1", "PS2", "PS4", "OPTIND", "OPTARG", "HISTFILE", "PWD", "OLDPWD",
+    ];
+    let mut vars: Vec<(String, String)> = Vec::new();
+    segments
+        .iter()
+        .map(|segment| {
+            let mut segment = segment.clone();
+            if !vars.is_empty() && !segment.raw.contains('\'') {
+                let fill = |text: &mut String| {
+                    for (name, value) in vars.iter().rev() {
+                        for pattern in [format!("${{{name}}}"), format!("${name}")] {
+                            let mut from = 0;
+                            while let Some(at) = text[from..].find(&pattern).map(|i| i + from) {
+                                let after = text[at + pattern.len()..].chars().next();
+                                // `$S` must not be the start of `$SX`.
+                                if pattern.ends_with('}') || !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                                    text.replace_range(at..at + pattern.len(), value);
+                                    from = at + value.len();
+                                } else {
+                                    from = at + pattern.len();
+                                }
+                            }
+                        }
+                    }
+                };
+                segment.words.iter_mut().for_each(fill);
+                segment.redirects.iter_mut().for_each(|(_, target)| fill(target));
+                segment.assignments.iter_mut().for_each(fill);
+            }
+            if segment.words.is_empty() && segment.redirects.is_empty() && !segment.assignments.is_empty() && segment.op != "|" && segment.op != "|&" {
+                let literal: Option<Vec<(String, String)>> = segment
+                    .assignments
+                    .iter()
+                    .map(|a| {
+                        let (name, value) = a.split_once('=')?;
+                        let plain = !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && !SHELL_NAMES.contains(&name)
+                            && std::env::var_os(name).is_none()
+                            && !value.contains(['$', '`']);
+                        plain.then(|| (name.to_string(), value.to_string()))
+                    })
+                    .collect();
+                if let Some(literal) = literal {
+                    vars.extend(literal);
+                    segment.assignments.clear();
+                }
+            }
+            segment
+        })
+        .collect()
+}
+
 /// The first segment of `command` and the byte offset where the rest
 /// starts, read even when later parts use constructs [`parse`] refuses
 /// (a here-doc after `cd x &&`). `None` when the command is one segment.

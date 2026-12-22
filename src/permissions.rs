@@ -299,7 +299,8 @@ pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
     // each command's real arguments (any flag order, sudo, `--`), so
     // `rm -rf /tmp/build` is never mistaken for `rm -rf /`.
     if let Some(segments) = crate::shell::parse(command) {
-        if let Some(reason) = segments.iter().find_map(|seg| destroys_root_or_home(&seg.words)) {
+        let bound = crate::shell::bind_variables(&segments);
+        if let Some(reason) = segments.iter().chain(&bound).find_map(|seg| destroys_root_or_home(&seg.words)) {
             return Some(reason);
         }
     }
@@ -576,7 +577,7 @@ impl PermissionEngine {
     /// or covered by a session prefix grant.
     fn bash_segments_allowed(&self, command: &str) -> bool {
         let command = crate::shell::strip_cd_cwd(command, &self.cwd);
-        let Some(segments) = crate::shell::parse(command) else { return false };
+        let Some(segments) = crate::shell::parse(command).map(|s| crate::shell::bind_variables(&s)) else { return false };
         if segments.is_empty() {
             return false;
         }
@@ -1032,7 +1033,7 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
             // The parts that need approval all share one prefix, possibly
             // chained with or piped into read-only ones (`pytest -q 2>&1 |
             // tail -20; pytest --version`): grant that prefix.
-            if let Some(segments) = crate::shell::parse(&stripped) {
+            if let Some(segments) = crate::shell::parse(&stripped).map(|s| crate::shell::bind_variables(&s)) {
                 let dirs = segment_dirs(&segments, cwd);
                 let segments: Vec<_> = segments.iter().zip(&dirs).map(|(s, dir)| without_scratch_writes(s, dir, scratch)).collect();
                 let needs: Vec<bool> = segments
@@ -1204,6 +1205,23 @@ mod tests {
         assert_eq!(e.child(PermissionMode::Default).check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Allow);
         let plan = engine(PermissionMode::Plan).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
         assert!(matches!(plan.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn a_variable_the_command_sets_is_judged_by_its_value() {
+        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        let render = "cd cathedral && S=/tmp/meccha-u/s1 && timeout 600 blender -b --python gen.py -- --out $S/look/a.png > ${S}/look/a.log 2>&1 | grep -E 'WROTE|Error' | head";
+        assert!(matches!(e.check("Bash", &json!({"command": render})), Decision::Ask(_)));
+        e.remember_session("Bash", &json!({"command": render}));
+        assert_eq!(e.session_grants(), vec![SessionGrant::BashPrefix("blender".into())]);
+        let next = "S=/tmp/meccha-u/s1; blender -b --python x.py > $S/b.log";
+        assert_eq!(e.check("Bash", &json!({"command": next})), Decision::Allow);
+        // Only literal values of names the environment does not carry.
+        assert!(matches!(e.check("Bash", &json!({"command": "S=/etc; blender -b > $S/passwd"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "PATH=/tmp/meccha-u/s1 && ls"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "T=$HOME && blender > $T/x"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "S=/tmp/meccha-u/s1; echo x > $SX/y"})), Decision::Ask(_)));
+        assert!(catastrophic_reason("Bash", &json!({"command": "D=/ && rm -rf $D"})).is_some());
     }
 
     #[test]
