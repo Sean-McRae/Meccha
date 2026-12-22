@@ -295,12 +295,15 @@ height.
   Esc or ← returns to the composer and never interrupts; typing anything
   returns to the composer with that key. `↑` on an empty composer still takes
   back the newest queued message.
-- Enter opens the agent's session in the full-screen viewer, live: it opens
-  at the latest step and follows the agent while it runs; ←/→ move between
-  agents; Esc/q return to the turn with the live region intact. `main` opens
-  the transcript. The turn keeps running underneath; its output is deferred
-  and printed when the viewer closes. A permission dialog closes the viewer
-  so it can ask.
+- Enter opens the agent's session view (below), live: it opens at the
+  latest step and follows the agent while it runs; Esc returns to the turn
+  with the live region intact. `main` opens the transcript. The turn keeps
+  running underneath; its output is deferred and printed when the viewer
+  closes. A permission dialog closes the viewer so it can ask.
+- Nested agents report up the tree, so every agent of the turn is in the
+  panel (indented under its parent) and can be opened; a nested agent's
+  finished `● Task(…)` block is printed in its parent's session, not in the
+  main transcript.
 - Mouse: while the panel has focus (and only then, so the terminal keeps
   its own wheel scrolling and text selection the rest of the time), SGR mouse
   reporting is on: a click on a row opens it, the wheel moves the selection.
@@ -310,6 +313,74 @@ height.
 - After the turn, agents still running in the background turn the idle
   footer into `2 agents running · ↓ to view`; ↓ on the empty composer opens
   the `/subagents` browser, which updates live.
+
+## Subagent session view
+
+Opening an agent (panel, `/subagents`, or Enter on a `Task` in the
+transcript) shows its session exactly as the main view shows a turn, on the
+alternate screen:
+
+```
+✻ Audit ext/uri for memory bugs · Explore · 1m 03s          esc to go back
+
+> Audit ext/uri for memory bugs …                 its task, as the user turn
+● Read 3 files (ctrl+o to expand)
+● Bash(make test)
+  ⎿  step 4 of 20
+     Running… (12s)
+
+✻ Reticulating… (1m 03s · ↓ 12k tokens · ctrl+c to stop)
+↳ queued: also check the zip code
+
+──────────────────────────────────────────────────────────────────────
+❯ Message this agent while it works
+──────────────────────────────────────────────────────────────────────
+  esc to go back · ctrl+c to stop · ↓ to view agents
+
+  ● main
+  ✻ ext/uri     Running make test                    1m 03s · ↓ 12k tokens
+```
+
+- One code path: each subagent gets the main view's renderer
+  (`render::screen`), fed with its own event stream, whose finished blocks go
+  to a buffer instead of scrollback. Grammar, colours, spacing, grouped
+  reads, diffs, red failed commands, thinking lines, the status line
+  (`waiting for model`, retries, `Queued #N · waiting for a slot` while it
+  has no slot, `Waiting on its agents` while it lends it), running tools with
+  a Bash command's live tail, and the agent panel are the main view's own.
+  A resize lays the session out again at the new width. Agents that ran
+  before the view existed (earlier turns, resumed sessions) are laid out from
+  their records by the same renderer.
+- Header: status glyph (spinner, `✓`, `✗`), the description in bold, then
+  muted `type · state · elapsed`; `esc to go back` on the right. The
+  description is cut before the facts are dropped.
+- Composer: the main composer's frame and editing keys. Enter steers the
+  agent: the message waits as `↳ queued: text` and reaches it before its
+  next model call (an agent that is queued or lending its slot gets it when
+  it next runs), then echoes as `> text`. ↑ on an empty draft takes the
+  newest queued message back. Drafts are kept per agent, so switching views
+  never loses typing. A message still queued when the agent ends is listed
+  as `· Not delivered (the agent had finished): text`.
+- Stop: Ctrl+C clears a draft; on an empty one it arms
+  (`Press ctrl+c again to stop this agent`, 1.5s) and a second press stops
+  the agent, foreground or background. Its turn is dropped: running tools
+  are cancelled (Bash process groups are stopped) and its own subagents go
+  with it. The session ends with `⎿  Stopped · its parent agent was told`;
+  the parent's tool result says the user stopped it and not to restart it
+  unless asked; its `● Task(…)` block reads `Stopped` and its panel row `✗
+  Stopped`.
+- Footer hints, least important dropped first: `esc to go back · ctrl+c to
+  stop · ↑ to edit queued · ↓ to view agents`; with a draft `enter to send ·
+  ctrl+c to clear`; once ended `esc to go back · ctrl+o to expand` (the
+  composer then reads `This agent has finished` / `was stopped`).
+- Keys: ↑/↓ on an empty draft scroll the transcript, ↓ at the bottom enters
+  the agent panel (`↑↓ select · enter to view · esc to go back`; Enter on
+  `main` returns to the main view, on another agent switches to it).
+  PgUp/PgDn page (a muted `↓ N more rows below · pgdn to scroll` row marks a
+  scrolled view), Home/End jump, ←/→ (Tab/Shift+Tab) on an empty draft move
+  to the previous/next agent, Ctrl+O opens the full session document (every
+  call untruncated), Esc goes back. The mouse wheel scrolls; a click on a
+  panel row opens it.
 
 ## Welcome
 
@@ -571,6 +642,9 @@ Permission and question dialogs are arrow-key menus:
 | ←/→, Home/End, Alt+←/→, Delete, Ctrl+W/U/K | composer, running turn | edit at the cursor |
 | ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
+| Enter | subagent view | steer the agent (queued until its next model call) |
+| Ctrl+C, Ctrl+C | subagent view (empty draft) | stop the agent |
+| Esc | subagent view | back (the draft is kept) |
 | Ctrl+L | composer | clear screen |
 | Ctrl+R | composer | search history |
 | ↑ / ↓ | composer | history |
@@ -590,7 +664,9 @@ content width, with a two-column gutter for the `❯` selection pointer.
   bullet carries status color, with a muted `⎿` line under each (first line
   of the report, or the prompt). Nested subagents indent under their parent.
   ↑/↓ or j/k select, Enter/→ opens, 1–9 open directly, Esc/q closes.
-- Subagent session: description, one muted facts line, the id; then the
+  Opening a subagent shows its session view (above).
+- Subagent session document (Ctrl+O in the session view): description, one
+  muted facts line, the id; then the
   prompt as a user turn, full thinking, prose, every tool call with full
   input and untruncated result, and the final `Report`. ↑/↓/j/k scroll,
   PgUp/PgDn/space/b page, g/G or Home/End jump, ←/→ (Tab/Shift+Tab) move to

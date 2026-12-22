@@ -153,7 +153,7 @@ pub struct TurnResult {
 }
 
 impl TurnResult {
-    fn new(session_id: &str, subtype: &str, is_error: bool) -> Self {
+    pub fn new(session_id: &str, subtype: &str, is_error: bool) -> Self {
         Self {
             record_type: "result".to_string(),
             subtype: subtype.to_string(),
@@ -601,8 +601,14 @@ impl Agent {
         }
     }
 
+    /// Deliver messages the user typed for this agent while it worked: the
+    /// main composer's for the main agent, its session view's for a subagent.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
-        let messages = crate::input::drain_steers();
+        let messages = if self.depth == 0 {
+            crate::input::drain_steers()
+        } else {
+            crate::agent_control::drain_steers(&self.session_id)
+        };
         if messages.is_empty() {
             return false;
         }
@@ -1367,6 +1373,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     _ = session.wait_steer() => {}
                 }
             }
+            // A subagent's session view can steer it while it waits.
+            None if self.depth > 0 => {
+                let id = self.session_id.clone();
+                tokio::select! {
+                    _ = wait => {}
+                    _ = crate::agent_control::wait_steer(&id) => {}
+                }
+            }
             None => wait.await,
         }
         true
@@ -1745,7 +1759,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     }
                 }
             }
-            if self.depth == 0 && self.inject_steered_messages(tx) {
+            if self.inject_steered_messages(tx) {
                 // New human direction means a repeated tool call is intentional.
             }
             if self.inject_agent_reports(tx) {
@@ -1907,7 +1921,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
 
             if tool_uses.is_empty() {
-                if self.depth == 0 && self.inject_steered_messages(tx) {
+                if self.inject_steered_messages(tx) {
                     continue;
                 }
                 // Not done while background agents still run: wait (lending the
@@ -2598,6 +2612,7 @@ fn background_task(
     Box::pin(async move {
         let result = run_subagent_inner(&task_ctx, &task_input, Some(task_id.clone()), Some(started_tx)).await;
         let (status, text) = match result {
+            Ok((text, _)) if crate::agent_control::is_stopped(&task_id) => ("stopped", text),
             Ok((text, false)) => ("done", text),
             Ok((text, true)) => ("error", text),
             Err(err) => ("error", format!("Subagent failed: {err:#}")),
@@ -2785,6 +2800,10 @@ impl Drop for SubagentAbandonGuard {
     fn drop(&mut self) {
         // No-op once finish_subagent has set a final status.
         self.state.abandon_subagent(&self.id);
+        // Likewise its session view (a no-op once it ended).
+        if let Some(screen) = crate::render::screen::get(&self.id) {
+            screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);
+        }
     }
 }
 
@@ -2987,6 +3006,9 @@ async fn run_subagent_inner(
         state: ctx.state.clone(),
         id: child_session_id.clone(),
     };
+    crate::agent_control::begin(&child_session_id);
+    // Its session view: the main view's renderer, fed its own stream.
+    let screen = crate::render::screen::start(&child_session_id, &prompt);
     emit_optional(
         &ctx.event_tx,
         AgentEvent::SubagentStart {
@@ -3031,11 +3053,15 @@ async fn run_subagent_inner(
     let parent_tx_forward = ctx.event_tx.clone();
     let child_id_forward = child_session_id.clone();
     let agent_type_forward = agent_type.clone();
+    let screen_forward = screen.clone();
     let forward = tokio::spawn(async move {
         let mut last_was_text = false;
         let mut last_was_thinking = false;
         let mut tokens = StreamedTokens::default();
         while let Some(event) = child_rx.recv().await {
+            if let Some(screen) = &screen_forward {
+                screen.lock().unwrap_or_else(|p| p.into_inner()).feed(event.clone());
+            }
             if let AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) = &event {
                 if tokens.add(text) {
                     emit_optional(
@@ -3048,6 +3074,14 @@ async fn run_subagent_inner(
                 // Scheduling and token counts of nested subagents go up to
                 // the agent panel unchanged (they carry their own ids).
                 event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. }) => {
+                    emit_optional(&parent_tx_forward, event);
+                }
+                // So do its own subagents' lives, so every agent of the tree
+                // is in the panel and can be opened; their finished blocks
+                // stay in this agent's session.
+                event @ (AgentEvent::SubagentStart { .. }
+                | AgentEvent::SubagentActivity { .. }
+                | AgentEvent::SubagentEnd { .. }) => {
                     emit_optional(&parent_tx_forward, event);
                 }
                 AgentEvent::ThinkingDelta(text) => {
@@ -3196,10 +3230,23 @@ async fn run_subagent_inner(
         }
     });
     let child_tx_opt = Some(child_tx);
-    let turn = child.run_turn(&prompt, &child_tx_opt).await;
+    // The user can stop it from its session view: the turn is dropped,
+    // which cancels its tools (stopping their commands' process groups)
+    // and its own subagents.
+    let stop_id = child_session_id.clone();
+    let turn = tokio::select! {
+        turn = child.run_turn(&prompt, &child_tx_opt) => Some(turn),
+        _ = crate::agent_control::wait_stop(&stop_id) => None,
+    };
     child.event_tx = None;
     drop(child_tx_opt);
     let _ = forward.await;
+    let Some(turn) = turn else {
+        return Ok(finish_stopped(ctx, &child, &child_session_id, &agent_type, &description, &model, screen.as_ref()));
+    };
+    if let Some(screen) = &screen {
+        screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Finished { ok: !turn.is_error });
+    }
     let tool_calls = ctx
         .state
         .subagents
@@ -3290,6 +3337,64 @@ async fn run_subagent_inner(
     } else {
         Ok((format!("{}{}", turn.result, resume_hint), false))
     }
+}
+
+/// A subagent the user stopped from its session view: record it, tell the
+/// UI, and give the parent a result that says so plainly.
+#[allow(clippy::too_many_arguments)]
+fn finish_stopped(
+    ctx: &ToolContext,
+    child: &Agent,
+    id: &str,
+    agent_type: &str,
+    description: &str,
+    model: &str,
+    screen: Option<&Arc<std::sync::Mutex<crate::render::screen::AgentScreen>>>,
+) -> (String, bool) {
+    let elapsed = ctx
+        .state
+        .subagents
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|record| record.id == id)
+        .map(|record| (crate::viewer::lines::record_duration(record), record.tool_calls))
+        .unwrap_or((0, 0));
+    let (duration_ms, tool_calls) = elapsed;
+    if let Some(screen) = screen {
+        screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Stopped);
+    }
+    let meta = SubagentMeta {
+        id: id.to_string(),
+        agent_type: agent_type.to_string(),
+        description: description.to_string(),
+        model: model.to_string(),
+        status: "stopped".to_string(),
+        duration_ms,
+        tool_calls,
+    };
+    save_subagent_state(&child.session_dir, &meta, &child.messages);
+    let report = "Stopped by the user before it finished.".to_string();
+    ctx.state.finish_subagent(id, "stopped", report.clone(), duration_ms, 0);
+    emit_optional(
+        &ctx.event_tx,
+        AgentEvent::SubagentEnd {
+            id: id.to_string(),
+            agent_type: agent_type.to_string(),
+            description: description.to_string(),
+            status: "stopped".to_string(),
+            summary: report,
+            duration_ms,
+            turns: 0,
+            tool_calls,
+        },
+    );
+    (
+        format!(
+            "The user stopped subagent '{agent_type}' ({description}) before it finished; it has no report. Do not start it again unless the user asks; carry on without it, or ask the user how to proceed.\n\n[agent_id: {id}]"
+        ),
+        false,
+    )
 }
 
 /// Estimated tokens a subagent streamed, reported at most every 250 ms.

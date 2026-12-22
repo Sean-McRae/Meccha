@@ -101,6 +101,9 @@ impl Notifier {
     }
 
     fn state(&self, state: SubagentState) {
+        if let Some(id) = &self.id {
+            crate::render::screen::set_phase(id, &state);
+        }
         if let (Some(id), Some(tx)) = (&self.id, &self.tx) {
             let _ = tx.send(AgentEvent::SubagentState { id: id.clone(), state });
         }
