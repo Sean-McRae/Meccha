@@ -502,6 +502,9 @@ pub fn transcript_for_summary(messages: &[Message]) -> String {
                         content.chars().take(1200).collect::<String>()
                     ));
                 }
+                Block::Image { source, .. } => {
+                    out.push_str(&format!("Image shown to the model: {source}\n\n"));
+                }
                 Block::Thinking { .. } => {}
             }
         }

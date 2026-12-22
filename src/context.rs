@@ -1251,6 +1251,12 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
 
     out.push_str("\n\n# Environment\n");
     out.push_str(&format!("- Working directory: {}\n", ctx.cwd.display()));
+    if let Some(scratch) = crate::permissions::scratch_dir() {
+        out.push_str(&format!(
+            "- Scratch directory: {} (this session's, for throwaway files such as probe scripts, test output and previews; writing there never needs approval. Deliverables belong in the working directory.)\n",
+            scratch.display()
+        ));
+    }
     out.push_str(&format!("- Platform: {}\n", std::env::consts::OS));
     out.push_str(&format!("- Model: {}\n", ctx.model));
     out.push_str(&format!("- Date: {}\n", chrono::Local::now().format("%Y-%m-%d")));

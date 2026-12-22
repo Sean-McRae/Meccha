@@ -122,6 +122,48 @@ pub enum Block {
         #[serde(default)]
         is_error: bool,
     },
+    /// An image a tool showed the model (Read of a PNG), right after that
+    /// tool's result. `source` names it when the pixels are not attached.
+    #[serde(rename = "image")]
+    Image {
+        media_type: String,
+        data: String,
+        source: String,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+    },
+}
+
+/// Only the most recent images are sent: each costs as much context as a
+/// long file, and older views are superseded by newer ones. Earlier images
+/// become a line of text naming them, so the model can Read one again.
+pub const MAX_ATTACHED_IMAGES: usize = 3;
+
+/// Whether each `Block::Image` in `messages`, in order, is sent with its
+/// pixels: only the last [`MAX_ATTACHED_IMAGES`], and none when the server
+/// does not take images.
+fn attached_images(messages: &[Message], images: bool) -> Vec<bool> {
+    let total = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter(|b| matches!(b, Block::Image { .. }))
+        .count();
+    (0..total).map(|i| images && i + MAX_ATTACHED_IMAGES >= total).collect()
+}
+
+fn image_placeholder(source: &str, images: bool) -> String {
+    if images {
+        format!("[image {source} is no longer attached; Read it again to look at it]")
+    } else {
+        format!("[image {source} not shown: the model server does not accept images]")
+    }
+}
+
+/// True when the request carries image pixels to the server.
+fn sends_images(messages: &[Message]) -> bool {
+    messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::Image { .. }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,6 +231,9 @@ impl LlmResponse {
 pub enum Delta {
     Text(String),
     Thinking(String),
+    /// Characters of a tool call's arguments streamed so far in this piece
+    /// (a long Write streams for minutes): progress, not content.
+    ToolInput(usize),
 }
 
 pub type DeltaCallback<'a> = &'a (dyn Fn(Delta) + Send + Sync);
@@ -475,6 +520,10 @@ pub struct ProviderClient {
     pub config: ProviderConfig,
     pub retry: RetryPolicy,
     client: Client,
+    /// Set once the server refuses a request with images in it: from then
+    /// on images are sent as text naming them, so a text-only model keeps
+    /// working after a tool showed it a picture.
+    images_refused: AtomicBool,
 }
 
 impl ProviderClient {
@@ -490,7 +539,7 @@ impl ProviderClient {
             .build()
             .context("building HTTP client")?;
         let retry = RetryPolicy::from_config(&config);
-        Ok(Self { config, retry, client })
+        Ok(Self { config, retry, client, images_refused: AtomicBool::new(false) })
     }
 
     pub fn endpoint(&self) -> String {
@@ -592,6 +641,15 @@ impl ProviderClient {
             let Some(perr) = err.downcast_ref::<ProviderError>() else {
                 return Err(err);
             };
+            // A server that does not take images rejects the whole request:
+            // resend it with the images as text, and keep doing so.
+            if matches!(perr, ProviderError::Http { status: 400 | 413 | 415 | 422, .. })
+                && self.images_allowed()
+                && sends_images(&req.messages)
+            {
+                self.images_refused.store(true, Ordering::SeqCst);
+                continue;
+            }
             let class = perr.retry_class();
             // A provider that has never answered in this process and still
             // cannot be connected to is most likely down or misconfigured:
@@ -650,6 +708,10 @@ impl ProviderClient {
         }
     }
 
+    fn images_allowed(&self) -> bool {
+        !self.images_refused.load(Ordering::SeqCst)
+    }
+
     pub async fn complete(&self, req: &ChatRequest) -> Result<LlmResponse> {
         self.stream(req, &|_| {}).await
     }
@@ -702,7 +764,7 @@ impl ProviderClient {
             "model": req.model,
             "max_tokens": req.max_tokens,
             "stream": true,
-            "messages": anthropic_messages(&req.messages, self.config.is_first_party()),
+            "messages": anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed()),
         });
         if !req.system.trim().is_empty() {
             body["system"] = json!(req.system);
@@ -875,6 +937,9 @@ impl ProviderClient {
                             if let Some(Partial::ToolUse { args, .. }) = blocks.get_mut(&index) {
                                 args.push_str(&part);
                             }
+                            if !part.is_empty() {
+                                on_delta(Delta::ToolInput(part.chars().count()));
+                            }
                         }
                         _ => {}
                     }
@@ -1021,7 +1086,7 @@ impl ProviderClient {
         if !req.system.trim().is_empty() {
             converted_messages.push(json!({"role": "system", "content": req.system}));
         }
-        converted_messages.extend(openai_messages(&req.messages));
+        converted_messages.extend(openai_messages(&req.messages, self.images_allowed()));
 
         let mut body = json!({
             "model": req.model,
@@ -1176,10 +1241,14 @@ impl ProviderClient {
                             }
                         }
                         if let Some(args) = function.get("arguments") {
+                            let before = entry.2.len();
                             match args {
                                 Value::String(s) => entry.2.push_str(s),
                                 other if !other.is_null() => entry.2.push_str(&other.to_string()),
                                 _ => {}
+                            }
+                            if entry.2.len() > before {
+                                on_delta(Delta::ToolInput(entry.2[before..].chars().count()));
                             }
                         }
                     }
@@ -1545,7 +1614,8 @@ fn incomplete_arguments(raw: &str) -> Value {
 fn current_tool_loop_start(messages: &[Message]) -> usize {
     messages
         .iter()
-        .rposition(|m| m.role == "user" && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. })))
+        // A tool's image is tool output, not a new request from the user.
+        .rposition(|m| m.role == "user" && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. })))
         .map_or(0, |i| i + 1)
 }
 
@@ -1554,12 +1624,13 @@ fn current_tool_loop_start(messages: &[Message]) -> usize {
 /// thinking of the current tool loop, as open models' chat templates expect:
 /// they paste replayed thinking into the context as plain text, so a long
 /// history of old reasoning crowds the window and invites imitation.
-fn anthropic_messages(messages: &[Message], replay_all_thinking: bool) -> Vec<Value> {
+fn anthropic_messages(messages: &[Message], replay_all_thinking: bool, images: bool) -> Vec<Value> {
     let loop_start = current_tool_loop_start(messages);
+    let mut attach = attached_images(messages, images).into_iter();
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let keep_thinking = replay_all_thinking || index >= loop_start;
-        let mut content = Vec::new();
+        let mut content: Vec<Value> = Vec::new();
         for block in &message.content {
             match block {
                 Block::Text { text } => {
@@ -1587,6 +1658,26 @@ fn anthropic_messages(messages: &[Message], replay_all_thinking: bool) -> Vec<Va
                         "is_error": is_error,
                     }));
                 }
+                Block::Image { media_type, data, source, .. } => {
+                    let part = if attach.next().unwrap_or(false) {
+                        json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+                    } else {
+                        json!({"type": "text", "text": image_placeholder(source, images)})
+                    };
+                    // An image shown by a tool goes inside that tool's
+                    // result, where every Anthropic-style server takes it.
+                    match content.last_mut() {
+                        Some(last) if last["type"] == "tool_result" => {
+                            if let Value::String(text) = last["content"].take() {
+                                last["content"] = json!([{"type": "text", "text": text}]);
+                            }
+                            if let Some(parts) = last["content"].as_array_mut() {
+                                parts.push(part);
+                            }
+                        }
+                        _ => content.push(part),
+                    }
+                }
             }
         }
         if content.is_empty() {
@@ -1597,7 +1688,8 @@ fn anthropic_messages(messages: &[Message], replay_all_thinking: bool) -> Vec<Va
     out
 }
 
-fn openai_messages(messages: &[Message]) -> Vec<Value> {
+fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
+    let mut attach = attached_images(messages, images).into_iter();
     let mut out = Vec::new();
     for message in messages {
         if message.role == "assistant" {
@@ -1636,6 +1728,9 @@ fn openai_messages(messages: &[Message]) -> Vec<Value> {
         } else {
             let mut text_parts = Vec::new();
             let mut tool_results = Vec::new();
+            // Tool messages carry only text: a tool's image follows the
+            // results as a user message.
+            let mut image_parts: Vec<Value> = Vec::new();
             for block in &message.content {
                 match block {
                     Block::Text { text } => {
@@ -1659,10 +1754,24 @@ fn openai_messages(messages: &[Message]) -> Vec<Value> {
                             "content": content,
                         }));
                     }
+                    Block::Image { media_type, data, source, .. } => {
+                        if attach.next().unwrap_or(false) {
+                            image_parts.push(json!({"type": "text", "text": format!("Image {source}:")}));
+                            image_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {"url": format!("data:{media_type};base64,{data}")},
+                            }));
+                        } else {
+                            image_parts.push(json!({"type": "text", "text": image_placeholder(source, images)}));
+                        }
+                    }
                     _ => {}
                 }
             }
             out.extend(tool_results);
+            if !image_parts.is_empty() {
+                out.push(json!({"role": "user", "content": image_parts}));
+            }
             if !text_parts.is_empty() {
                 out.push(json!({"role": "user", "content": text_parts.join("\n\n")}));
             }
@@ -1819,9 +1928,9 @@ mod tests {
             ]),
             Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t1".into(), content: "a".into(), is_error: false }]),
         ];
-        let rendered = serde_json::to_string(&anthropic_messages(&messages, false)).unwrap();
+        let rendered = serde_json::to_string(&anthropic_messages(&messages, false, true)).unwrap();
         assert!(!rendered.contains("old reasoning") && rendered.contains("current reasoning"), "{rendered}");
-        let all = serde_json::to_string(&anthropic_messages(&messages, true)).unwrap();
+        let all = serde_json::to_string(&anthropic_messages(&messages, true, true)).unwrap();
         assert!(all.contains("old reasoning") && all.contains("current reasoning"));
     }
 
@@ -2009,10 +2118,102 @@ mod tests {
                 text: "continue".to_string(),
             },
         ])];
-        let converted = anthropic_messages(&messages, true);
+        let converted = anthropic_messages(&messages, true, true);
         let content = converted[0]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "tool_result");
         assert_eq!(content[1]["type"], "text");
+    }
+
+    fn image(source: &str) -> Block {
+        Block::Image { media_type: "image/png".into(), data: "AAAA".into(), source: source.into(), width: 8, height: 8 }
+    }
+
+    fn read_with_image(id: &str, source: &str) -> Vec<Message> {
+        vec![
+            Message::assistant_blocks(vec![Block::ToolUse { id: id.into(), name: "Read".into(), input: json!({"file_path": source}) }]),
+            Message::user_blocks(vec![
+                Block::ToolResult { tool_use_id: id.into(), content: format!("{source}: PNG image"), is_error: false },
+                image(source),
+            ]),
+        ]
+    }
+
+    #[test]
+    fn a_tools_image_rides_in_its_result_and_only_recent_images_are_sent() {
+        let messages: Vec<Message> =
+            (0..MAX_ATTACHED_IMAGES + 1).flat_map(|i| read_with_image(&format!("t{i}"), &format!("r{i}.png"))).collect();
+        let converted = anthropic_messages(&messages, false, true);
+        let oldest = &converted[1]["content"][0];
+        assert_eq!(oldest["type"], "tool_result");
+        assert_eq!(oldest["content"][0]["text"], "r0.png: PNG image");
+        assert!(oldest["content"][1]["text"].as_str().unwrap().contains("r0.png is no longer attached"), "{oldest}");
+        let newest = &converted[converted.len() - 1]["content"][0];
+        assert_eq!(newest["content"][1]["type"], "image");
+        assert_eq!(newest["content"][1]["source"]["data"], "AAAA");
+        assert_eq!(converted.len(), messages.len());
+
+        let openai = openai_messages(&messages, true);
+        let last = openai.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(openai[openai.len() - 2]["role"], "tool");
+
+        // A server without vision gets text naming the images instead.
+        let text_only = serde_json::to_string(&anthropic_messages(&messages, false, false)).unwrap();
+        assert!(!text_only.contains("AAAA") && text_only.contains("does not accept images"), "{text_only}");
+        assert!(!serde_json::to_string(&openai_messages(&messages, false)).unwrap().contains("image_url"));
+    }
+
+    #[test]
+    fn a_tools_image_does_not_end_the_tool_loop_so_its_thinking_is_still_replayed() {
+        let mut messages = vec![
+            Message::user_text("render a tower"),
+            Message::assistant_blocks(vec![
+                Block::Thinking { thinking: "plan the render".into(), signature: Some("s".into()) },
+                Block::ToolUse { id: "t0".into(), name: "Bash".into(), input: json!({"command": "blender -b"}) },
+            ]),
+            Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t0".into(), content: "done".into(), is_error: false }]),
+        ];
+        messages.extend(read_with_image("t1", "render.png"));
+        let sent = serde_json::to_string(&anthropic_messages(&messages, false, true)).unwrap();
+        assert!(sent.contains("plan the render"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_server_refusing_images_gets_them_as_text_from_then_on() {
+        let server = MockServer::start(vec![
+            status(400, vec![]),
+            Reply::Text("seen".into()),
+            Reply::Text("again".into()),
+        ])
+        .await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = read_with_image("t1", "shot.png");
+        let first = client.complete(&request).await.unwrap();
+        assert_eq!(first.text(), "seen");
+        assert!(client.complete(&request).await.is_ok());
+        let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).collect();
+        assert!(bodies[0].contains("AAAA"));
+        assert!(!bodies[1].contains("AAAA") && bodies[1].contains("does not accept images"));
+        assert!(!bodies[2].contains("AAAA"));
+    }
+
+    #[tokio::test]
+    async fn a_streaming_tool_call_reports_its_progress() {
+        let content = "x".repeat(500);
+        let server = MockServer::start(vec![Reply::Tool { name: "Write".into(), input: json!({"file_path": "a.txt", "content": content}) }]).await;
+        let progress = StdMutex::new(0usize);
+        let response = mock_client(&server.url)
+            .stream(&req(), &|d| {
+                if let Delta::ToolInput(chars) = d {
+                    *progress.lock().unwrap() += chars;
+                }
+            })
+            .await
+            .unwrap();
+        assert!(response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })));
+        assert!(*progress.lock().unwrap() > 500, "{}", progress.lock().unwrap());
     }
 
     #[test]
@@ -2029,7 +2230,7 @@ mod tests {
                 is_error: false,
             }]),
         ];
-        let converted = openai_messages(&messages);
+        let converted = openai_messages(&messages, true);
         assert_eq!(converted[0]["role"], "assistant");
         assert_eq!(converted[0]["tool_calls"][0]["function"]["name"], "Read");
         assert_eq!(converted[1]["role"], "tool");

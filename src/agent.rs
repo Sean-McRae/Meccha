@@ -111,6 +111,9 @@ pub enum AgentEvent {
         id: String,
         state: SubagentState,
     },
+    /// Characters of tool-call arguments the model streamed (a long Write
+    /// takes minutes): counted as output, so the turn shows progress.
+    ToolInputDelta(usize),
     /// The last lines a running foreground command printed (main agent only),
     /// shown live under its header.
     ToolProgress {
@@ -386,6 +389,11 @@ pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
                 Block::Thinking { thinking, .. } => chars += thinking.len(),
                 Block::ToolUse { name, input, .. } => chars += name.len() + input.to_string().len(),
                 Block::ToolResult { content, .. } => chars += content.len(),
+                // Vision models charge by area (about 750 pixels a token);
+                // counted as the equivalent characters.
+                Block::Image { width, height, .. } => {
+                    chars += ((*width as usize * *height as usize) / 750).clamp(100, 8_000) * 4
+                }
             }
         }
     }
@@ -1504,6 +1512,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 };
                 self.finished_results.lock().unwrap().push(block.clone());
                 result_blocks.push(block);
+                result_blocks.extend(outcome.image);
             }
             self.finished_results.lock().unwrap().clear();
             return (self.after_tool_batch(tx, result_blocks).await, false);
@@ -1578,6 +1587,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             };
             self.finished_results.lock().unwrap().push(block.clone());
             result_blocks.push(block);
+            result_blocks.extend(outcome.image);
         }
         self.finished_results.lock().unwrap().clear();
         (self.after_tool_batch(tx, result_blocks).await, false)
@@ -1885,10 +1895,17 @@ Do not retry this call or a variant that changes the same things; use an allowed
             let on_delta = move |delta: Delta| match delta {
                 Delta::Text(text) => {
                     let shown = filter_for_delta.lock().unwrap().push(&text);
+                    // Tool-call markup held back from the screen is still
+                    // output the model is writing.
+                    let held = text.chars().count().saturating_sub(shown.chars().count());
                     if !shown.is_empty() {
                         event_tx(&tx_for_delta, AgentEvent::TextDelta(shown));
                     }
+                    if held > 0 {
+                        event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(held));
+                    }
                 }
+                Delta::ToolInput(chars) => event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(chars)),
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
             let tx_for_retry = tx.clone();
@@ -1955,7 +1972,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             let has_actionable = response.content.iter().any(|block| match block {
                 Block::Text { text } => !text.trim().is_empty(),
                 Block::ToolUse { .. } => true,
-                Block::ToolResult { .. } => true,
+                Block::ToolResult { .. } | Block::Image { .. } => true,
                 Block::Thinking { .. } => false,
             });
             if !has_actionable {
@@ -2727,6 +2744,11 @@ fn background_task(
     })
 }
 
+/// True for the Agent result of starting (or queueing) a background agent.
+pub fn is_background_start(result: &str) -> bool {
+    result.starts_with("Started background agent") || result.starts_with("Queued background agent")
+}
+
 /// Start a subagent as a background task and return its id once it has
 /// started (or its error if it could not start).
 async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
@@ -2767,6 +2789,16 @@ async fn spawn_background_subagent(ctx: &ToolContext, input: &Value) -> Result<S
             .next()
             .unwrap_or_else(|| "the background agent did not start".to_string());
         return Err(anyhow!(text.trim_start_matches("Subagent failed: ").to_string()));
+    }
+    // With every model slot taken (one is the caller's own), it cannot start
+    // until a slot frees: say so, or the caller works on expecting a report
+    // that only comes once it waits or its turn ends.
+    let stats = swarm::pool().stats();
+    if stats.in_use >= stats.capacity {
+        let slots = if stats.capacity == 1 { "one agent".to_string() } else { format!("{} agents", stats.capacity) };
+        return Ok(format!(
+            "Queued background agent {id} ({description}). The model server runs {slots} at a time and every slot is busy (one is yours), so it starts only when a slot frees: at the latest when you call AgentWait, which lends it your slot, or when your turn ends. If you need its result to go on, call AgentWait now; otherwise keep working and expect the report later, as an <agent-report id=\"{id}\"> message. TaskStop cancels it.\n\n[agent_id: {id}]"
+        ));
     }
     Ok(format!(
         "Started background agent {id} ({description}). It works on its own; its report will arrive as an <agent-report id=\"{id}\"> message. Keep working, call AgentWait to block until it finishes, or TaskStop to cancel it.\n\n[agent_id: {id}]"
@@ -3162,8 +3194,13 @@ async fn run_subagent_inner(
             if let Some(screen) = &screen_forward {
                 screen.lock().unwrap_or_else(|p| p.into_inner()).feed(event.clone());
             }
-            if let AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) = &event {
-                if tokens.add(text) {
+            let streamed = match &event {
+                AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) => Some(text.chars().count()),
+                AgentEvent::ToolInputDelta(chars) => Some(*chars),
+                _ => None,
+            };
+            if let Some(chars) = streamed {
+                if tokens.add(chars) {
                     emit_optional(
                         &parent_tx_forward,
                         AgentEvent::SubagentTokens { id: child_id_forward.clone(), tokens: tokens.total },
@@ -3519,9 +3556,9 @@ struct StreamedTokens {
 }
 
 impl StreamedTokens {
-    /// Count a delta; true when it is time to report.
-    fn add(&mut self, text: &str) -> bool {
-        self.total += ((text.chars().count() as u64) / 4).max(1);
+    /// Count a delta of `chars` characters; true when it is time to report.
+    fn add(&mut self, chars: usize) -> bool {
+        self.total += ((chars as u64) / 4).max(1);
         let due = self
             .last_report
             .map(|at| at.elapsed() >= std::time::Duration::from_millis(250))
