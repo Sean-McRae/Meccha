@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fs;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 /// Lines of a running command shown live (and kept when it is interrupted).
@@ -90,6 +90,12 @@ pub fn take_partial_output() -> Option<String> {
 }
 
 /// The last `max` bytes of a file (empty when it can't be read).
+/// How long a new background command is watched before its result is
+/// returned, so a command that dies at startup is reported as failed.
+const BACKGROUND_SETTLE: Duration = Duration::from_millis(1500);
+/// Output of a new background command shown in its start result.
+const BACKGROUND_EARLY_BYTES: usize = 4_000;
+
 fn file_tail(path: &std::path::Path, max: usize) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = fs::File::open(path) else {
@@ -362,11 +368,37 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             started_at: chrono::Utc::now().to_rfc3339(),
             read_offset: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
+        let read_offset = task.read_offset.clone();
+        let status = task.status.clone();
         ctx.state.background.lock().unwrap().insert(id.clone(), task);
-        return ToolOutcome::ok(format!(
+        // A command that fails at startup (port in use, missing module, typo)
+        // exits within moments: wait briefly so the result says so, rather
+        // than reporting it as running while the model goes on to use it.
+        let settle = Instant::now();
+        while settle.elapsed() < BACKGROUND_SETTLE && status.lock().unwrap().as_str() == "running" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let state = status.lock().unwrap().clone();
+        let early = file_tail(&output_path, BACKGROUND_EARLY_BYTES);
+        let seen = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+        read_offset.store(seen, std::sync::atomic::Ordering::SeqCst);
+        let early = String::from_utf8_lossy(&early).trim_end().to_string();
+        if state != "running" {
+            let shown = if early.is_empty() { "(no output)".to_string() } else { early };
+            let text = format!(
+                "The background command already finished ({state}) within {:.1}s of starting.\nOutput:\n{shown}",
+                settle.elapsed().as_secs_f32()
+            );
+            return if state == "exited 0" { ToolOutcome::ok(text) } else { ToolOutcome::err(text) };
+        }
+        let mut text = format!(
             "Command started in the background.\nTask ID: {id}\nOutput: {}\nCheck it with BashOutput(task_id=\"{id}\", wait=60) (only new output each time), or stop it with TaskStop(task_id=\"{id}\").",
             output_path.display()
-        ));
+        );
+        if !early.is_empty() {
+            text.push_str(&format!("\nOutput so far:\n{early}"));
+        }
+        return ToolOutcome::ok(text);
     }
 
     // stdout/stderr go to files, not memory: a long command can print
@@ -561,6 +593,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_background_command_that_dies_at_startup_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let failed = execute_tool(&ctx, "Bash", &json!({"command": "echo 'Address already in use' >&2; exit 1", "run_in_background": true})).await;
+        assert!(failed.is_error, "{}", failed.output);
+        assert!(failed.output.contains("exited 1") && failed.output.contains("Address already in use"), "{}", failed.output);
+        // A long-running one still starts in the background, with its first lines.
+        let server = execute_tool(&ctx, "Bash", &json!({"command": "echo listening on 8123; sleep 5", "run_in_background": true})).await;
+        assert!(!server.is_error, "{}", server.output);
+        assert!(server.output.starts_with("Command started in the background.") && server.output.contains("listening on 8123"), "{}", server.output);
+        // The early lines are not repeated by the next BashOutput.
+        let next = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_2"})).await;
+        assert!(!next.output.split("New output:").nth(1).unwrap_or("").contains("listening"), "{}", next.output);
+        let _ = execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_2"})).await;
+    }
+
+    #[tokio::test]
     async fn background_task_can_be_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
@@ -579,11 +628,12 @@ mod tests {
     async fn bash_output_returns_only_new_output_and_can_wait() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
-        let cmd = "echo fir''st; sleep 1; echo sec''ond";
+        // Starting watches the command for a moment: print after that.
+        let cmd = "sleep 1.7; echo fir''st; sleep 1.5; echo sec''ond";
         let new_output = |out: &str| out.split("New output:").nth(1).unwrap_or("").to_string();
         let started = execute_tool(&ctx, "Bash", &json!({"command": cmd, "run_in_background": true})).await;
         assert!(!started.is_error, "{}", started.output);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         let one = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_1"})).await;
         assert!(new_output(&one.output).contains("first") && !new_output(&one.output).contains("second"), "{}", one.output);
         assert!(one.output.contains("[running"), "{}", one.output);

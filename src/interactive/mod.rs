@@ -8,7 +8,7 @@ use crate::permissions::permission_target;
 use crate::render::{render_events, OutputFormat, RenderOptions};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::theme;
-use crate::tools::{list_background_tasks, rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
+use crate::tools::{rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
 use crate::ui::{PermissionChoice, Prompter};
 use anyhow::{anyhow, Result};
 use rustyline::completion::{Completer, Pair};

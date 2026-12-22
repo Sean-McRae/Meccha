@@ -797,7 +797,10 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         "Skill" => ("Skill".into(), input_str(input, "skill").to_string()),
-        "BashOutput" => ("BashOutput".into(), input_str(input, "bash_id").to_string()),
+        "BashOutput" => (
+            "BashOutput".into(),
+            Some(input_str(input, "task_id")).filter(|id| !id.is_empty()).unwrap_or(input_str(input, "bash_id")).to_string(),
+        ),
         "TaskStop" => ("TaskStop".into(), input_str(input, "task_id").to_string()),
         "TaskCreate" => ("TaskCreate".into(), flat(input_str(input, "subject"))),
         "TaskGet" | "TaskUpdate" => (name.into(), input_str(input, "taskId").to_string()),
@@ -1134,6 +1137,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
     let rows = match ctx.name {
         "Bash" => bash_rows(ctx, out, is_error),
         _ if is_error => error_rows(ctx, out),
+        "BashOutput" => bash_output_rows(ctx, out),
         "Read" => read_rows(ctx, out),
         "Write" if output.starts_with("Overwrote ") => edit_rows(ctx, out),
         "Write" => write_rows(ctx),
@@ -1540,6 +1544,27 @@ fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     // some terminals then drop its trailing (band) cells.
     result.extend(render_diff(&rows, ctx.width.saturating_sub(1), max, color));
     result
+}
+
+/// A background task check: its state (`running · 0m 12s elapsed · 2 KB
+/// output`), then the new output like any command's. The command and log
+/// path the model gets are left out: the header already names the task.
+fn bash_output_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
+    let Some(state) = out
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("Task "))
+        .and_then(|l| Some(l.split_once(" [")?.1.strip_suffix(']')?.to_string()))
+    else {
+        return generic_rows(ctx, out);
+    };
+    let body = out.split_once("\nNew output:\n").map(|(_, b)| b).unwrap_or("");
+    let body = body.split("\n\nStill running.").next().unwrap_or("").trim_end();
+    let mut rows = vec![ctx.muted(&state)];
+    if !body.is_empty() && !body.starts_with("(no new output") {
+        rows.extend(bash_rows(ctx, body, false));
+    }
+    rows
 }
 
 fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
@@ -4472,6 +4497,13 @@ mod tests {
         // A benign non-zero exit (grep found nothing) is not an error.
         let plain = ResultCtx { color: false, ..ctx };
         assert_eq!(bash_rows(&plain, "(no output)\n\nExit code: 1", false), vec!["Exit code 1"]);
+        let check = "Task bg_1 [exited 1 · 0m 02s elapsed · 945 B output]\nCommand: cd /w && python3 server.py\nOutput file: /x/bg_1.log\n\nNew output:\nOSError: [Errno 98] Address already in use";
+        assert_eq!(
+            bash_output_rows(&plain, check),
+            vec!["exited 1 · 0m 02s elapsed · 945 B output", "OSError: [Errno 98] Address already in use"]
+        );
+        let idle = "Task bg_2 [running · 0m 09s elapsed · 0 B output]\nCommand: x\nOutput file: y\n\nNew output:\n(no new output since the last check)\n\nStill running. Check again.";
+        assert_eq!(bash_output_rows(&plain, idle), vec!["running · 0m 09s elapsed · 0 B output"]);
     }
 
     #[test]

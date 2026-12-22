@@ -1242,22 +1242,41 @@ pub(crate) async fn handle_slash(
             }
         }
         "tasks" => {
-            let background = list_background_tasks(&agent.state);
             let tasks = agent.state.tasks.lock().unwrap().clone();
-            let processes: Vec<String> = background
-                .lines()
-                .map(|l| l.trim().trim_start_matches("- ").to_string())
-                .filter(|l| !l.is_empty() && l != "Background tasks:" && l != "No background tasks.")
+            // Oldest first, each as `bg_3 · running · python3 server.py`:
+            // the command as the user would type it here, without `cd <cwd> &&`.
+            let mut background: Vec<(u64, String, String, String)> = agent
+                .state
+                .background
+                .lock()
+                .unwrap()
+                .values()
+                .map(|task| {
+                    let number = task.id.trim_start_matches("bg_").parse().unwrap_or(u64::MAX);
+                    let command = crate::shell::strip_cd_cwd(task.command.trim(), &agent.runtime.cwd);
+                    let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+                    (number, task.id.clone(), task.status.lock().unwrap().clone(), command)
+                })
+                .collect();
+            background.sort();
+            let processes: Vec<(String, String)> = background
+                .into_iter()
+                .map(|(_, id, status, command)| (status.clone(), format!("{id} · {status} · {command}")))
                 .collect();
             if processes.is_empty() && tasks.is_empty() {
                 out_note("No background processes or tasks", color);
             } else {
                 out_heading("Tasks", color);
                 let width = out_width().saturating_sub(8);
-                for process in &processes {
+                for (status, process) in &processes {
+                    let hex = match status.as_str() {
+                        "running" => theme::BRAND,
+                        "exited 0" => theme::SUCCESS,
+                        _ => theme::MUTED,
+                    };
                     write_out(&format!(
                         "    {} {}\n",
-                        theme::paint_hex(theme::WARNING, theme::glyph::BULLET, color),
+                        theme::paint_hex(hex, theme::glyph::BULLET, color),
                         theme::truncate_visible(process, width)
                     ));
                 }

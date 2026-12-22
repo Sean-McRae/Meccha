@@ -603,7 +603,8 @@ fn restore_checkpoint(checkpoint: &Checkpoint) -> anyhow::Result<String> {
 }
 
 pub fn list_background_tasks(state: &AppState) -> String {
-    let tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().cloned().collect();
+    let mut tasks: Vec<BackgroundTask> = state.background.lock().unwrap().values().cloned().collect();
+    tasks.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
     if tasks.is_empty() {
         return "No background tasks.".to_string();
     }
