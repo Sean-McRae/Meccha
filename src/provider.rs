@@ -1537,7 +1537,8 @@ fn incomplete_arguments(raw: &str) -> Value {
 fn current_tool_loop_start(messages: &[Message]) -> usize {
     messages
         .iter()
-        .rposition(|m| m.role == "user" && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. })))
+        // A tool's image is tool output, not a new request from the user.
+        .rposition(|m| m.role == "user" && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. })))
         .map_or(0, |i| i + 1)
 }
 
@@ -2042,6 +2043,21 @@ mod tests {
         let text_only = serde_json::to_string(&anthropic_messages(&messages, false, false)).unwrap();
         assert!(!text_only.contains("AAAA") && text_only.contains("does not accept images"), "{text_only}");
         assert!(!serde_json::to_string(&openai_messages(&messages, false)).unwrap().contains("image_url"));
+    }
+
+    #[test]
+    fn a_tools_image_does_not_end_the_tool_loop_so_its_thinking_is_still_replayed() {
+        let mut messages = vec![
+            Message::user_text("render a tower"),
+            Message::assistant_blocks(vec![
+                Block::Thinking { thinking: "plan the render".into(), signature: Some("s".into()) },
+                Block::ToolUse { id: "t0".into(), name: "Bash".into(), input: json!({"command": "blender -b"}) },
+            ]),
+            Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t0".into(), content: "done".into(), is_error: false }]),
+        ];
+        messages.extend(read_with_image("t1", "render.png"));
+        let sent = serde_json::to_string(&anthropic_messages(&messages, false, true)).unwrap();
+        assert!(sent.contains("plan the render"), "{sent}");
     }
 
     #[tokio::test]
