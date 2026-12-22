@@ -930,7 +930,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capacity_is_respected_and_queue_is_fifo() {
+    async fn capacity_is_respected() {
         let pool = Pool::new(2);
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -957,6 +957,34 @@ mod tests {
             handle.await.unwrap();
         }
         assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(order.lock().unwrap().len(), 10);
+        assert_eq!(pool.stats().in_use, 0);
+    }
+
+    // With one slot each grant waits for the previous holder to finish, so the
+    // recorded order is the grant order. (With more slots, two holders can
+    // release in the same timer tick and the woken waiters may run in either
+    // order, which says nothing about the queue.)
+    #[tokio::test]
+    async fn the_queue_is_fifo() {
+        let pool = Pool::new(1);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for i in 0..10usize {
+            let pool = pool.clone();
+            let order = order.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = pool.acquire(false, &quiet()).await;
+                order.lock().unwrap().push(i);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }));
+            // Enqueue in a known order.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
         assert_eq!(*order.lock().unwrap(), (0..10).collect::<Vec<_>>());
         assert_eq!(pool.stats().in_use, 0);
     }

@@ -23,9 +23,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Canvas width in pixels (terminal columns).
-pub const WIDTH: usize = 30;
+pub const WIDTH: usize = 20;
 /// Canvas height in pixels.
-pub const HEIGHT: usize = 22;
+pub const HEIGHT: usize = 14;
 /// Terminal rows the canvas occupies.
 pub const ROWS: usize = HEIGHT.div_ceil(2);
 
@@ -37,124 +37,91 @@ pub const ROWS: usize = HEIGHT.div_ceil(2);
 
 /// Sitting, facing the viewer.
 const FRONT: &[&str] = &[
-    "...NN..........NN.....",
-    "...NTN........NTN.....",
-    "...NTON......NOTN.....",
-    "...NTOON....NOOTN.....",
-    "..NTTOoNNNNNNoOTTN....",
-    "..NDTTTTTGGTTTTTDN....",
-    "..NMMMMTTTTTTMMMMN....",
-    "..WMEEEMTTTTMEEEMW....",
-    "..WWMEEMTTTTMEEMWW....",
-    "..NWWMMWWTTWWMMWWN....",
-    "...NWWWWWKKWWWWWN.....",
-    "....NNWWWWWWWWNN..NN..",
-    "....NTNWWWWWWNTN.NWWN.",
-    "...NLTNWWWWWWNTDNNWWWN",
-    "..NLTTTNWWWWNTTDDNTWWN",
-    "..NTTTTNWWWWNTTTDNTTTN",
-    ".NLTTTNTTNNTTNTTDNDTTN",
-    ".NTTTTNTTNNTTNTDDNDTN.",
-    ".NDTTDNTTNNTTNDDBBNDN.",
-    ".NDDDNNWWNNWWNNBBBBN..",
-    "..NNNNNNNNNNNNNNNNN...",
+    ".NN......NN.....",
+    ".NON....NON.....",
+    "NTOoNNNNoOTN....",
+    "NTTTTGGTTTTN....",
+    "NMMMTTTTMMMN....",
+    "WMEEMTTMEEMW....",
+    "WWMEMTTMEMWW....",
+    ".NWWWKKWWWN.....",
+    "..NTWWWWTN...NN.",
+    ".NLTWWWWTDN.NWWN",
+    "NLNTTWWTTNDNNTWN",
+    "NDNWWNNWWNDBNTN.",
+    ".NNNNNNNNNNNNN..",
 ];
 
 /// Front, squashed: landing, and settling down to lie.
 const CROUCH: &[&str] = &[
-    "...NN..........NN.....",
-    "...NTN........NTN.....",
-    "...NTON......NOTN.....",
-    "...NTOON....NOOTN.....",
-    "..NTTOoNNNNNNoOTTN....",
-    "..NDTTTTTGGTTTTTDN....",
-    "..NMMMMTTTTTTMMMMN....",
-    "..WMEEEMTTTTMEEEMW....",
-    "..WWMEEMTTTTMEEMWW....",
-    "..NWWMMWWTTWWMMWWN....",
-    "...NWWWWWKKWWWWWN.....",
-    ".NTNNWWWWWWWWWWNNTNNN.",
-    ".NLTTNWWWWWWWWNTTDNWWN",
-    "NLTTTNTTNNNNTTNTDDNWWN",
-    "NTTTNTTTNNNNTTTNDBNTTN",
-    "NDDDNWWWN..NWWWNBBNDN.",
-    ".NNNNNNNN..NNNNNNNNN..",
+    ".NN......NN.....",
+    ".NON....NON.....",
+    "NTOoNNNNoOTN....",
+    "NTTTTGGTTTTN....",
+    "NMMMTTTTMMMN....",
+    "WMEEMTTMEEMW....",
+    "WWMEMTTMEMWW....",
+    ".NWWWKKWWWN..NN.",
+    "NLTTWWWWTTDNNWWN",
+    "NDNWWNNWWNDBNTWN",
+    ".NNNNNNNNNNNNNN.",
 ];
 
 /// Standing in profile, facing right (mirrored to face left).
 const SIDE: &[&str] = &[
-    "...................N...N....",
-    "..................NDN.NON...",
-    "..NN..............NDDNTOON..",
-    ".NWWN.............NDTTOOTN..",
-    ".NWWWN...........NTTTTTTTN..",
-    "NTWWWTN..........NTTTTTGTTN.",
-    "NTTTTTTN........NTTTMMMMTTTN",
-    "NTTTTTTN........NTTMEEEMTTTN",
-    "NDTTTTTTN.......NTTTMMMWWWKN",
-    ".NDTTTTTTN......NWWWWWWWNNN.",
-    ".NDTTTTTTTNNNNNNNWWWWWNN....",
-    "..NDDTTTTDLLLLLLTWWWWN......",
-    "...NDDTTDTTTTTTTTTWWWN......",
-    "....NNDDTTTTTTTTTTTWN.......",
-    "....NDDTTTTTTTTTTTTDDN......",
-    ".....NNDTTTTTTTTTTDDDN......",
-    "......NTDNNNNNNNNTDNN.......",
-    "......NTDN......NTDN........",
-    "......NWWN......NWWN........",
-    "......NNNN......NNNN........",
+    "...........N..N...",
+    "..........NDNNON..",
+    "..........NDTTOTN.",
+    ".NN......NTTTTTGN.",
+    "NWWN.....NTMMMMTTN",
+    "NWWWN....NTMEEEMTN",
+    "NTWWTN...NTTMMWWWK",
+    "NTTTTTNNNNTWWWWNN.",
+    ".NDTTTLLLLTWWWN...",
+    "..NDDTTTTTTTWWN...",
+    "...NNDDTTTTTTDN...",
+    "....NDTNNNNNTDN...",
+    "....NWWN...NWWN...",
+    "....NNNN...NNNN...",
 ];
 
 /// Sitting, seen from behind.
 const BACK: &[&str] = &[
-    "......NN..........NN..",
-    "......NTN........NTN..",
-    "......NTDN......NDTN..",
-    "......NTDDN....NDDTN..",
-    ".....NTTTDNNNNNNDTTTN.",
-    ".....NTLLTTTTTTTTTTDN.",
-    ".....NTLTTTTTTTTTTTDN.",
-    ".....NTTTTTTTTTTTTTDN.",
-    ".....NTTTTTTTTTTTTDDN.",
-    ".....NDTTTTTTTTTTTDDN.",
-    "......NDTTTTTTTTTDDN..",
-    ".......NNDTTTTTTDNN...",
-    ".......NTTNNNNNNTDN...",
-    ".NN...NLTTTTDTTTTDDN..",
-    "NWWN..NTTTTTDTTTTDDN..",
-    "NWWWNNLTTTTTDTTTTTDDN.",
-    "NTWWNNTTTTTTDTTTTTDDN.",
-    "NTTTNTTTTTTTDTTTTTDDBN",
-    "NDTTNDTTTTTTDTTTTTDBBN",
-    ".NDDNDDDDDDDDDDDDDBBN.",
-    "..NNNNNNNNNNNNNNNNNN..",
+    "....NN......NN..",
+    "....NTN....NTN..",
+    "....NTDN..NDTN..",
+    "...NTTDNNNNDTTN.",
+    "...NTLTTTTTTTDN.",
+    "...NTTTTTTTTTDN.",
+    "...NDTTTTTTTDDN.",
+    "....NNDTTTTDNN..",
+    ".NN.NLTTDTTTDN..",
+    "NWWNNTTTDTTTTDN.",
+    "NTWNTTTTDTTTTDBN",
+    "NDTNDTTTDTTTDBBN",
+    ".NNNNNNNNNNNNNN.",
 ];
 
 /// Lying curled up, head up, tail wrapped round the front: the resting fox.
 const CURLED: &[&str] = &[
-    "....NN..........NN............",
-    "....NTN........NTN............",
-    "....NTON......NOTN............",
-    "....NTOON....NOOTN............",
-    "...NTTOoNNNNNNoOTTN.NNNNN.....",
-    "...NDTTTTTGGTTTTTDNNLLLLTNN...",
-    "...NMMMMTTTTTTMMMMNLLTTTTTTN..",
-    "...WMEEEMTTTTMEEEMWTTTTTTTTDN.",
-    "...WWMEEMTTTTMEEMWWNTTTTTTTDDN",
-    "..NNWWMMWWTTWWMMWWNTTTTTTTTDDN",
-    ".NWNNWWWWWKKWWWWWNTTTTTTTTDDBN",
-    "NWWWN.NNWWWWWWNN.NTTTTTTTDDDBN",
-    "NWWWNNNNNNNNNNNNNNNNNNNTTDDDBN",
-    "NTWWNLLLLLLLLLLLLLLLLLLNDDDDBN",
-    ".NTTTTTTTTTTTTTTTTTTTTTTNDDBN.",
-    "..NDDTTTTTTTTTTTTTTTTDDDDNBN..",
-    "...NNDDDDDDDDDDDDDDDDDDNNN....",
-    ".....NNNNNNNNNNNNNNNNNNNNN....",
+    "..NN......NN........",
+    "..NON....NON........",
+    ".NTOoNNNNoOTN.......",
+    ".NTTTTGGTTTTN.......",
+    ".NMMMTTTTMMMNNNNN...",
+    ".WMEEMTTMEEMWLLLTNN.",
+    ".WWMEMTTMEMWWTTTTTDN",
+    "NNNWWWKKWWWNTTTTTDBN",
+    "NWWNNWWWWNNNNNNTDDBN",
+    "NWWNLLLLLLLLLLLNDDBN",
+    "NTTTTTTTTTTTTTTTNBN.",
+    ".NDDDDDDDDDDDDDDNN..",
+    "..NNNNNNNNNNNNNN....",
 ];
 
 /// Drifting sleep "z"s; `z` takes the fade color.
-const Z_SMALL: &[&str] = &["zzz", ".z.", "z..", "zzz"];
-const Z_BIG: &[&str] = &["zzzz", "..z.", ".z..", "zzzz"];
+const Z_SMALL: &[&str] = &[".zz", ".z.", "zz."];
+const Z_BIG: &[&str] = &["zzzz", "..zz", "zz..", "zzzz"];
 
 /// A small edit of one sprite. A space keeps the pixel underneath.
 struct Patch {
@@ -164,32 +131,22 @@ struct Patch {
     rows: &'static [&'static str],
 }
 
-/// Mid-step legs.
+/// Mid-step legs: the hind paw back, the fore paw forward.
 const STRIDE: Patch = Patch {
     body: Body::Side,
     x: 0,
-    y: 16,
-    rows: &[
-        "......NTDNNNNNNNNNTDN.......",
-        ".....NTDN........NTDN.......",
-        "....NWWN..........NWWN......",
-        "....NNNN..........NNNN......",
-    ],
+    y: 12,
+    rows: &["...NWWN.....NWWN..", "...NNNN.....NNNN.."],
 };
 
 /// The back rises one pixel.
-const INHALE: Patch = Patch {
-    body: Body::Curled,
-    x: 18,
-    y: 3,
-    rows: &["  NNNNN     ", "NNLLLLTNN   ", "NLLTTTTTTN  ", "NLTTTTTTTTN ", "WTTTTTTTTDDN"],
-};
+const INHALE: Patch = Patch { body: Body::Curled, x: 13, y: 3, rows: &["NNNN   ", "LLLTNN ", "LTTTTDN"] };
 
 /// The left ear's tip flicks outward.
-const EAR_TWITCH: Patch = Patch { body: Body::Curled, x: 3, y: 0, rows: &["......", ".NNN..", "NTTON."] };
+const EAR_TWITCH: Patch = Patch { body: Body::Curled, x: 1, y: 0, rows: &["....", "NNON"] };
 
 /// The tail tip lifts.
-const TAIL_FLICK: Patch = Patch { body: Body::Curled, x: 0, y: 9, rows: &[".NN.", "NWWN", "NWWWN", "NTWWN", "NTTWN"] };
+const TAIL_FLICK: Patch = Patch { body: Body::Curled, x: 0, y: 6, rows: &["NN", "NWN"] };
 
 const PATCHES: [&Patch; 4] = [&STRIDE, &INHALE, &EAR_TWITCH, &TAIL_FLICK];
 
@@ -553,15 +510,6 @@ pub fn current_motion(color: bool) -> Motion {
     motion(color, std::io::stdout().is_terminal(), off)
 }
 
-/// Fewest terminal rows worth spending [`ROWS`] of on the fox: the box, a
-/// tip, and the composer still leave room for the conversation.
-pub const MIN_TERM_ROWS: usize = ROWS + 12;
-
-/// Whether a terminal this tall has room for the fox (unknown size: yes).
-pub fn tall_enough(term_rows: Option<usize>) -> bool {
-    term_rows.is_none_or(|rows| rows >= MIN_TERM_ROWS)
-}
-
 /// The terminal's height, if known.
 pub fn term_rows() -> Option<usize> {
     term_size().map(|(_, rows)| rows)
@@ -622,7 +570,7 @@ const fn lids(mut k: Key, lids: Lids) -> Key {
 const SIT: (i32, i32) = (1, (HEIGHT - FRONT.len()) as i32);
 const CROUCHED: (i32, i32) = (1, (HEIGHT - CROUCH.len()) as i32);
 const STAND_Y: i32 = (HEIGHT - SIDE.len()) as i32;
-const BACK_AT: (i32, i32) = (3, (HEIGHT - BACK.len()) as i32 - 1);
+const BACK_AT: (i32, i32) = (2, (HEIGHT - BACK.len()) as i32);
 
 /// Drop in, land, look about, turn a circle, curl up.
 const INTRO: &[Key] = &[
@@ -858,17 +806,23 @@ impl Timeline {
 }
 
 /// A "z" `q` of the way (0..1) through its drift: up and to the right from
-/// the gap between the ears and the back, swaying, growing, then fading
-/// out before it reaches the top of the canvas.
+/// beside the ears, over the back, swaying, growing, then fading out at the
+/// top of the canvas.
 fn zzz(q: f32) -> Zzz {
-    let sway = ((q * std::f32::consts::TAU).sin() * 1.2).round() as i32;
+    let sway = ((q * std::f32::consts::TAU).sin() * 0.8).round() as i32;
+    let big = q >= 0.4;
+    // Right of the ears, clear of the (breathing) back below.
+    let x = (Z_LEFT + (q * 3.0).round() as i32 + sway).clamp(Z_LEFT, (WIDTH - Z_BIG[0].len()) as i32);
     Zzz {
-        x: 19 + (q * 5.0).round() as i32 + sway,
-        y: REST_Y - 1 - (q * 3.0).round() as i32,
-        big: q >= 0.35,
+        x,
+        y: if q < 0.2 { 1 } else { 0 },
+        big,
         fade: if q < 0.55 { 0 } else if q < 0.8 { 1 } else { 2 },
     }
 }
+
+/// Leftmost column of a "z": just right of the curled fox's head.
+const Z_LEFT: i32 = 13;
 
 // ── Placement ───────────────────────────────────────────────────────────────
 
@@ -1231,15 +1185,15 @@ mod tests {
     #[test]
     fn sprites_clip_at_every_edge() {
         let full = drawn(&pose_grid(&Pose { body: Body::Front, x: 0, y: 0, ..Pose::default() }));
-        assert!(full > 200);
+        assert!(full > 120);
         // Wholly off the canvas in any direction: nothing drawn, no panic.
         for (x, y) in [(0, -30), (0, 40), (-40, 0), (40, 0), (i32::MIN / 2, i32::MAX / 2)] {
             let grid = pose_grid(&Pose { body: Body::Front, x, y, ..Pose::default() });
             assert_eq!(drawn(&grid), 0, "{x},{y}");
         }
         // Half above the top: only the lower half shows, at the top.
-        let half = pose_grid(&Pose { body: Body::Front, x: 0, y: -10, ..Pose::default() });
-        assert_eq!(half[0], pose_grid(&Pose { body: Body::Front, x: 0, y: 0, ..Pose::default() })[10]);
+        let half = pose_grid(&Pose { body: Body::Front, x: 0, y: -7, ..Pose::default() });
+        assert_eq!(half[0], pose_grid(&Pose { body: Body::Front, x: 0, y: 0, ..Pose::default() })[7]);
         assert!(half[HEIGHT - 1].iter().all(|&c| c == b'.'));
         // Hanging off the right: the left part shows, unshifted.
         let right = pose_grid(&Pose { body: Body::Curled, x: 10, ..Pose::default() });
@@ -1264,14 +1218,14 @@ mod tests {
             }
         }
         // Closed: the upper eye row goes dark, the lower one is a dim slit.
-        assert!(!blink[y + 7].contains(&b'E') && !blink[y + 8].contains(&b'E'));
-        assert_eq!(blink[y + 8].iter().filter(|&&c| c == b'e').count(), 4);
+        assert!(!blink[y + 5].contains(&b'E') && !blink[y + 6].contains(&b'E'));
+        assert_eq!(blink[y + 6].iter().filter(|&&c| c == b'e').count(), 2);
         // Half: only the lower row stays lit.
-        assert!(!half[y + 7].contains(&b'E') && half[y + 8].contains(&b'E'));
+        assert!(!half[y + 5].contains(&b'E') && half[y + 6].contains(&b'E'));
         // Glancing left darkens the right edge of each eye.
-        assert_eq!(rest[y + 7][7], b'E');
-        assert_eq!(left[y + 7][7], b'M');
-        assert_eq!(left[y + 7][5], b'E');
+        assert_eq!(rest[y + 5][4], b'E');
+        assert_eq!(left[y + 5][4], b'M');
+        assert_eq!(left[y + 5][3], b'E');
         // Glow changes colors, not pixels.
         assert_ne!(TRUE.rows(Pose { glow: GLOW_LEVELS - 1, ..Pose::default() }), TRUE.rows(Pose::default()));
     }
@@ -1400,9 +1354,6 @@ mod tests {
         assert!(!fits(14, 12, 2));
         // A menu that once opened 10 rows below needs that room too.
         assert!(!fits(20, 12, 10));
-        assert!(tall_enough(None));
-        assert!(tall_enough(Some(MIN_TERM_ROWS)));
-        assert!(!tall_enough(Some(MIN_TERM_ROWS - 1)));
     }
 
     #[test]
@@ -1414,8 +1365,8 @@ mod tests {
         let bytes = frame_bytes(&rest, &blink, place).unwrap();
         assert!(bytes.starts_with("\x1b7"));
         assert!(bytes.ends_with("\x1b8"));
-        // Eyes are on sprite rows 7-8, canvas rows 11-12: terminal rows 5-6.
-        let eye_row = (REST_Y as usize + 7) / 2;
+        // Eyes are on sprite rows 5-6, canvas rows 6-7: terminal row 3.
+        let eye_row = (REST_Y as usize + 5) / 2;
         assert!(bytes.contains(&format!("\x1b8\x1b[{}A\x1b[3G", 14 - eye_row)), "{bytes:?}");
         assert!(!bytes.contains('\n'));
         assert!(!bytes.contains("\x1b[14A"));
@@ -1460,7 +1411,7 @@ mod preview {
         let painter = Painter { depth: Depth::TrueColor, canvas: None };
         let intro: Vec<Vec<String>> =
             (0..intro_ms()).step_by(110).map(|t| painter.rows(intro_pose(t).unwrap())).collect();
-        for chunk in intro.chunks(4) {
+        for chunk in intro.chunks(6) {
             show(chunk);
         }
         let rest = Pose::default();
@@ -1470,10 +1421,18 @@ mod preview {
             Pose { look: Look::Left, ..rest },
             Pose { inhale: true, ear: true, ..rest },
             Pose { tail: true, ..rest },
-            Pose { lids: Lids::Closed, zs: [Some(zzz(0.2)), Some(zzz(0.7))], ..rest },
+            Pose { inhale: true, ..rest },
+            Pose { ear: true, ..rest },
+            Pose { lids: Lids::Half, ..rest },
+            Pose { look: Look::Right, ..rest },
+            Pose { lids: Lids::Closed, zs: [Some(zzz(0.1)), None], ..rest },
+            Pose { lids: Lids::Closed, zs: [Some(zzz(0.3)), None], inhale: true, ..rest },
+            Pose { lids: Lids::Closed, zs: [Some(zzz(0.5)), None], ..rest },
+            Pose { lids: Lids::Closed, zs: [Some(zzz(0.7)), None], inhale: true, ..rest },
+            Pose { lids: Lids::Closed, zs: [Some(zzz(0.9)), None], ..rest },
         ];
         let frames: Vec<Vec<String>> = idle.iter().map(|&p| painter.rows(p)).collect();
-        for chunk in frames.chunks(4) {
+        for chunk in frames.chunks(6) {
             show(chunk);
         }
     }

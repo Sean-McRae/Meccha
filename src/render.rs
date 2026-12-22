@@ -1890,7 +1890,10 @@ fn parse_inline_into(chars: &[char], base: Style, out: &mut StyledChars) {
                 let inner: String = chars[i + run..end].iter().collect();
                 let inner = if run > 1 { inner.trim().to_string() } else { inner };
                 let style = Style { code: true, ..base };
-                out.extend(inner.chars().map(|ch| (ch, style)));
+                // Without color, code has no attribute to stand on: it keeps
+                // its backticks so it still reads as code.
+                let ticks = theme::monochrome().then_some(('`', style));
+                out.extend(ticks.into_iter().chain(inner.chars().map(|ch| (ch, style))).chain(ticks));
                 i = end + run;
                 continue;
             }
@@ -2108,16 +2111,35 @@ const CODE_KEYWORDS: &[&str] = &[
 ];
 
 /// Light syntax tint for one line of fenced code: comments, strings, numbers,
-/// and common keywords. Stateless per line, so streaming stays cheap.
-fn highlight_code(line: &str, lang: &str, color: bool) -> String {
+/// and common keywords (diff lines by their sign). Stateless per line, so
+/// streaming stays cheap. Tabs become four spaces.
+fn highlight_code(line: &str, lang: &str) -> StyledChars {
     let text = line.replace('\t', "    ");
-    if !color {
-        return text;
-    }
+    let plain = Style::default();
+    let paint = |s: &str, style: Style, out: &mut StyledChars| out.extend(s.chars().map(|ch| (ch, style)));
+    let tint = |fg: &'static str| Style { fg: Some(fg), ..plain };
+    let comment = Style { fg: Some(theme::MUTED), italic: true, ..plain };
+    let mut out: StyledChars = Vec::with_capacity(text.len());
     // Unlabeled or plain-text blocks are usually command output or prose:
     // tinting numbers and quotes there is noise.
     if matches!(lang, "" | "text" | "txt" | "plain" | "plaintext" | "console" | "output" | "log") {
-        return text;
+        paint(&text, plain, &mut out);
+        return out;
+    }
+    if matches!(lang, "diff" | "patch") {
+        let style = if text.starts_with("+++") || text.starts_with("---") {
+            Style { bold: true, ..plain }
+        } else if text.starts_with('+') {
+            tint(theme::SUCCESS)
+        } else if text.starts_with('-') {
+            tint(theme::ERROR)
+        } else if text.starts_with("@@") {
+            tint(theme::MUTED)
+        } else {
+            plain
+        };
+        paint(&text, style, &mut out);
+        return out;
     }
     let hash_comments = matches!(
         lang,
@@ -2126,26 +2148,17 @@ fn highlight_code(line: &str, lang: &str, color: bool) -> String {
     let dash_comments = matches!(lang, "sql" | "lua" | "haskell" | "hs");
     let single_quote_strings = !matches!(lang, "rust" | "rs");
     let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
     let trimmed = text.trim_start();
     if trimmed.starts_with("/*") || trimmed.starts_with("* ") || trimmed == "*" || trimmed.starts_with("*/") {
-        return theme::style_hex(Some(theme::MUTED), None, "3", &text, color);
+        paint(&text, comment, &mut out);
+        return out;
     }
-    let mut plain = String::new();
-    let flush = |plain: &mut String, out: &mut String| {
-        if !plain.is_empty() {
-            out.push_str(plain);
-            plain.clear();
-        }
-    };
+    let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
         let rest_starts = |s: &str| chars[i..].iter().take(s.len()).copied().eq(s.chars());
         if rest_starts("//") || (hash_comments && c == '#') || (dash_comments && rest_starts("--")) {
-            flush(&mut plain, &mut out);
-            let rest: String = chars[i..].iter().collect();
-            out.push_str(&theme::style_hex(Some(theme::MUTED), None, "3", &rest, color));
+            out.extend(chars[i..].iter().map(|ch| (*ch, comment)));
             return out;
         }
         if c == '"' || c == '`' || (c == '\'' && single_quote_strings) {
@@ -2157,9 +2170,7 @@ fn highlight_code(line: &str, lang: &str, color: bool) -> String {
                 j += 1;
             }
             let end = j.min(chars.len().saturating_sub(1));
-            flush(&mut plain, &mut out);
-            let s: String = chars[i..=end].iter().collect();
-            out.push_str(&theme::paint_hex(theme::CODE_STRING, &s, color));
+            out.extend(chars[i..=end].iter().map(|ch| (*ch, tint(theme::CODE_STRING))));
             i = end + 1;
             continue;
         }
@@ -2168,9 +2179,7 @@ fn highlight_code(line: &str, lang: &str, color: bool) -> String {
             while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_') {
                 j += 1;
             }
-            flush(&mut plain, &mut out);
-            let s: String = chars[i..j].iter().collect();
-            out.push_str(&theme::paint_hex(theme::CODE_NUMBER, &s, color));
+            out.extend(chars[i..j].iter().map(|ch| (*ch, tint(theme::CODE_NUMBER))));
             i = j;
             continue;
         }
@@ -2180,20 +2189,50 @@ fn highlight_code(line: &str, lang: &str, color: bool) -> String {
                 j += 1;
             }
             let word: String = chars[i..j].iter().collect();
-            if CODE_KEYWORDS.contains(&word.as_str()) {
-                flush(&mut plain, &mut out);
-                out.push_str(&theme::paint_hex(theme::CODE_KEYWORD, &word, color));
-            } else {
-                plain.push_str(&word);
-            }
+            let style = if CODE_KEYWORDS.contains(&word.as_str()) { tint(theme::CODE_KEYWORD) } else { plain };
+            out.extend(chars[i..j].iter().map(|ch| (*ch, style)));
             i = j;
             continue;
         }
-        plain.push(c);
+        out.push((c, plain));
         i += 1;
     }
-    flush(&mut plain, &mut out);
     out
+}
+
+/// Break one highlighted code line into rows of at most `width` columns.
+/// Nothing is cut: continuation rows hang two columns past the line's own
+/// indentation, so they read as part of the line above, not a new statement.
+fn wrap_code(chars: &[(char, Style)], width: usize) -> Vec<StyledChars> {
+    let width = width.max(8);
+    let lead = chars.iter().take_while(|(c, _)| *c == ' ').count();
+    let hang = (lead + 2).min(width / 2);
+    let mut rows: Vec<StyledChars> = Vec::new();
+    let mut row: StyledChars = Vec::new();
+    let mut w = 0usize;
+    for &(ch, style) in chars {
+        let cw = theme::char_width(ch);
+        if w + cw > width && !row.is_empty() {
+            // Break after the row's last space when it is in the back half,
+            // so words stay whole; otherwise break at the edge.
+            let cut = row.iter().rposition(|(c, _)| *c == ' ').filter(|p| *p >= width / 2 && ch != ' ');
+            let tail: StyledChars = match cut {
+                Some(p) => row.split_off(p + 1),
+                None => Vec::new(),
+            };
+            rows.push(std::mem::take(&mut row));
+            row.extend(std::iter::repeat((' ', Style::default())).take(hang));
+            row.extend(tail);
+            w = row.iter().map(|(c, _)| theme::char_width(*c)).sum();
+            if ch == ' ' {
+                continue;
+            }
+        }
+        row.push((ch, style));
+        w += cw;
+    }
+    rows.push(row);
+    rows
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2273,21 +2312,50 @@ fn render_table(raw_rows: &[String], width: usize, color: bool) -> Vec<String> {
     }
     let overhead = 3 * ncols.saturating_sub(1);
     let avail = width.saturating_sub(overhead);
-    // Shrink the column with the most slack above its longest word first, so
-    // cells wrap between words; only when every column is at its longest
-    // word do words break.
-    while widths.iter().sum::<usize>() > avail {
-        let slack = (0..ncols)
-            .filter(|c| widths[*c] > min_widths[*c])
-            .max_by_key(|c| widths[*c] - min_widths[*c]);
-        let index = match slack {
-            Some(c) => c,
-            None => match (0..ncols).filter(|c| widths[*c] > 3).max_by_key(|c| widths[*c]) {
-                Some(c) => c,
-                None => break,
-            },
-        };
-        widths[index] -= 1;
+    // Shrink columns where it costs the fewest table rows per column given
+    // back (a long header label over short values wraps before a column of
+    // prose), ties going to the bigger step. Columns keep their longest word
+    // and stay readable as a grid while they can; only then do words break
+    // (and below that the table becomes records, see `cramped`).
+    let lines_at = |c: usize, w: usize| -> Vec<usize> {
+        parsed.iter().map(|row| if cell_w(&row[c]) <= w { 1 } else { wrap_styled(&row[c], w).len() }).collect()
+    };
+    let mut lines: Vec<Vec<usize>> = (0..ncols).map(|c| lines_at(c, widths[c])).collect();
+    let soft_min: Vec<usize> =
+        (0..ncols).map(|c| min_widths[c].max(TABLE_MIN_COL.min(cell_max(&parsed, c))).min(widths[c])).collect();
+    loop {
+        let excess = widths.iter().sum::<usize>().saturating_sub(avail);
+        if excess == 0 {
+            break;
+        }
+        let words_fit = (0..ncols).any(|c| widths[c] > soft_min[c]);
+        let floor = |c: usize| if words_fit { soft_min[c] } else { 3 };
+        // (growth, step, column, lines at the new width)
+        let mut best: Option<(usize, usize, usize, Vec<usize>)> = None;
+        for c in (0..ncols).filter(|c| widths[*c] > floor(*c)) {
+            let lowest = floor(c).max(widths[c].saturating_sub(excess));
+            for w in (lowest..widths[c]).rev() {
+                let next = lines_at(c, w);
+                let growth: usize = (0..parsed.len())
+                    .map(|r| {
+                        let others = (0..ncols).filter(|o| *o != c).map(|o| lines[o][r]).max().unwrap_or(1);
+                        others.max(next[r]) - others.max(lines[c][r])
+                    })
+                    .sum();
+                let step = widths[c] - w;
+                let better = match &best {
+                    None => true,
+                    // growth / step < best growth / best step
+                    Some((g, st, _, _)) => growth * st < g * step || (growth * st == g * step && step > *st),
+                };
+                if better {
+                    best = Some((growth, step, c, next));
+                }
+            }
+        }
+        let Some((_, step, index, next)) = best else { break };
+        widths[index] -= step;
+        lines[index] = next;
     }
     // Too narrow to read as a grid: columns squeezed under ~8 columns (or
     // under their content) read better as `header: value` records.
@@ -2388,6 +2456,86 @@ fn list_marker(trimmed: &str) -> Option<(String, &str)> {
     split_numbered_item(trimmed).map(|(num, rest)| (format!("{num}."), rest))
 }
 
+/// A line start that is only block syntax so far (`-`, `1.`, `##`, `>`,
+/// `- [ ]`): what it becomes depends on the next character, so the live
+/// preview waits for it instead of flashing the raw marker.
+fn is_bare_marker(trimmed: &str) -> bool {
+    let t = trimmed.trim_end();
+    t.chars().count() <= 6 && t.chars().all(|c| matches!(c, '-' | '*' | '+' | '#' | '>' | '[' | ']' | 'x' | 'X' | '.' | ')' | ' ' | '=' | '_') || c.is_ascii_digit())
+}
+
+/// A partial line with its open inline spans closed, so streamed text shows
+/// bold, code or a link as it arrives instead of literal markers that vanish
+/// (and shift the line) when the closer comes. Dangling marker characters at
+/// the end are held back until the next character says what they are.
+fn close_inline(partial: &str) -> String {
+    let mut text: Vec<char> = partial.trim_end().chars().collect();
+    while let Some(last) = text.last() {
+        let escaped = text.len() >= 2 && text[text.len() - 2] == '\\';
+        if matches!(last, '*' | '_' | '`' | '~') && !escaped {
+            text.pop();
+        } else if last.is_whitespace() {
+            text.pop();
+        } else {
+            break;
+        }
+    }
+    let mut open: Vec<Vec<char>> = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let c = text[i];
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '`' {
+            let run = text[i..].iter().take_while(|ch| **ch == '`').count();
+            let marker = vec!['`'; run];
+            match find_closing(&text, i + run, &marker) {
+                Some(end) => i = end + run,
+                None => {
+                    if i + run < text.len() {
+                        open.push(marker);
+                    }
+                    i = text.len();
+                }
+            }
+            continue;
+        }
+        if matches!(c, '*' | '_' | '~') {
+            let run = text[i..].iter().take_while(|ch| **ch == c).count().min(2);
+            if c == '~' && run < 2 {
+                i += 1;
+                continue;
+            }
+            let marker = vec![c; run];
+            let after_ok = text.get(i + run).map(|n| !n.is_whitespace()).unwrap_or(false);
+            let before_ok = i > 0 && !text[i - 1].is_whitespace();
+            if open.last() == Some(&marker) && before_ok {
+                open.pop();
+            } else if after_ok && (c != '_' || underscore_opens(&text, i)) && (run == 2 || text.get(i + 1) != Some(&c)) {
+                open.push(marker);
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    let mut out: String = text.iter().collect();
+    // An open link target shows just the label until the target is complete:
+    // `[label](https://exa` reads `label`, then `label (https://example.com)`.
+    if let Some(start) = out.rfind("](") {
+        if !out[start..].contains(')') && out[..start].contains('[') {
+            out.truncate(start + 2);
+            out.push(')');
+        }
+    }
+    for marker in open.iter().rev() {
+        out.extend(marker.iter());
+    }
+    out
+}
+
 /// Streaming markdown renderer for one assistant message. Lines go in, styled
 /// rows (each with its 2-column prefix) come out.
 struct Markdown {
@@ -2465,7 +2613,7 @@ impl Markdown {
                 self.code_lang = None;
                 return Vec::new();
             }
-            let rows = vec![self.code_row(line, &lang)];
+            let rows = self.code_rows(line, &lang);
             return self.prefix_rows(rows);
         }
         let mut out = Vec::new();
@@ -2483,9 +2631,12 @@ impl Markdown {
         out
     }
 
-    fn code_row(&self, line: &str, lang: &str) -> String {
-        let code = highlight_code(line, lang, self.color);
-        format!("  {}", clip(&code, self.body_width().saturating_sub(2)))
+    fn code_rows(&self, line: &str, lang: &str) -> Vec<String> {
+        let code = highlight_code(line, lang);
+        wrap_code(&code, self.body_width().saturating_sub(2))
+            .iter()
+            .map(|row| format!("  {}", render_styled(row, self.color).trim_end()))
+            .collect()
     }
 
     /// Rows for a non-table, non-code, non-blank line (no prefix).
@@ -2600,10 +2751,19 @@ impl Markdown {
         let mut rows = Vec::new();
         if !partial.trim().is_empty() {
             let trimmed = partial.trim_start();
-            if probe.code_lang.is_none() && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-                return rows;
+            if probe.code_lang.is_none() {
+                // A fence or table row means nothing until its line ends:
+                // shown early it would flash as prose, then jump.
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    return rows;
+                }
+                if trimmed.starts_with('|') || is_bare_marker(trimmed) {
+                    return probe.flush_table();
+                }
+                rows.extend(probe.push_line(&close_inline(partial)));
+            } else {
+                rows.extend(probe.push_line(partial));
             }
-            rows.extend(probe.push_line(partial));
         }
         rows.extend(probe.flush_table());
         rows
@@ -4886,7 +5046,63 @@ mod tests {
     }
 
     #[test]
+    fn long_code_lines_wrap_instead_of_clipping() {
+        let mut md = Markdown::new(40, false);
+        md.push_line("```rust");
+        let rows = md.push_line("    let message = \"a string that is much too long for forty columns\";");
+        assert!(rows.iter().all(|r| !r.contains('…')), "{rows:?}");
+        let text: String = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("much too long for forty columns"), "{rows:?}");
+        assert!(rows.iter().all(|r| theme::str_width(r) <= 40), "{rows:?}");
+        // Continuations hang past the line's own indent.
+        assert!(rows[1].starts_with("        "), "{rows:?}");
+    }
+
+    #[test]
+    fn diff_fences_tint_by_sign() {
+        let added = highlight_code("+ let a = 2;", "diff");
+        assert!(added.iter().all(|(_, s)| s.fg == Some(theme::SUCCESS)));
+        let removed = highlight_code("- let a = 1;", "diff");
+        assert!(removed.iter().all(|(_, s)| s.fg == Some(theme::ERROR)));
+    }
+
+    #[test]
+    fn streamed_partial_lines_close_open_spans() {
+        assert_eq!(close_inline("a **bold wor"), "a **bold wor**");
+        assert_eq!(close_inline("see `cargo te"), "see `cargo te`");
+        assert_eq!(close_inline("an *it"), "an *it*");
+        assert_eq!(close_inline("done **x** and *"), "done **x** and");
+        assert_eq!(close_inline("2 * 3 = 6"), "2 * 3 = 6");
+        assert_eq!(close_inline("snake_case_na"), "snake_case_na");
+        assert_eq!(close_inline("[docs](https://exa"), "[docs]()");
+        // The preview shows the styled text, never the bare markers.
+        let md = Markdown::new(60, false);
+        assert_eq!(plain(&md.preview("a **bold wor")), vec!["● a bold wor"]);
+        assert!(md.preview("- ").is_empty());
+        assert!(md.preview("| a | b").is_empty());
+    }
+
+    #[test]
+    fn tables_wrap_header_labels_before_body_prose() {
+        let rows: Vec<String> = [
+            "| Name | Price per million tokens | Notes |",
+            "|---|---|---|",
+            "| a | $3 | a long note that would rather stay on one line |",
+            "| b | $4 | another note that also wants a single line |",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let out = render_table(&rows, 66, false);
+        // The header label wraps; the body rows stay one line each.
+        let body: Vec<&String> = out.iter().skip_while(|r| !r.contains('┼')).skip(1).collect();
+        assert_eq!(body.len(), 2, "{out:#?}");
+        assert!(body[0].contains("a long note that would rather stay on one line"), "{out:#?}");
+    }
+
+    #[test]
     fn interrupted_line_matches_design() {
         assert_eq!(interrupted_line(false), "  ⎿  Interrupted · What should Meccha do instead?\n");
     }
 }
+
