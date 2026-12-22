@@ -2059,7 +2059,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 // still open. The findings go back to the model to address.
                 if self.runtime.auto_verify && self.depth == 0 && !reviewed_this_turn && !self.todos_open() {
                     let edited = self.state.edited_this_turn_snapshot();
-                    if edited.len() >= 2 {
+                    // The review reads a diff: outside version control there
+                    // is none, and the files are usually scratch work or
+                    // generated output rather than code to maintain.
+                    if edited.len() >= 2 && in_git_work_tree(&self.runtime.cwd) {
                         reviewed_this_turn = true;
                         let commands = succeeded_commands(&self.messages[turn_start.min(self.messages.len())..], &self.runtime.cwd);
                         let report = self.run_auto_review(tx, &edited, &commands).await;
@@ -3436,6 +3439,17 @@ async fn run_subagent_inner(
     }
 }
 
+/// Whether `dir` is inside a git work tree.
+fn in_git_work_tree(dir: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(dir)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
 /// A subagent the user stopped from its session view: record it, tell the
 /// UI, and give the parent a result that says so plainly.
 #[allow(clippy::too_many_arguments)]
@@ -3540,6 +3554,16 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 mod tests {
     use super::*;
     use crate::mock_server::{MockServer, Reply};
+
+    #[test]
+    fn the_automatic_review_only_runs_under_version_control() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!super::in_git_work_tree(dir.path()));
+        let ok = std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).status();
+        if ok.map(|s| s.success()).unwrap_or(false) {
+            assert!(super::in_git_work_tree(dir.path()));
+        }
+    }
 
     #[test]
     fn the_reviewer_sees_the_commands_that_worked() {
