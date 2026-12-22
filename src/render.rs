@@ -159,9 +159,16 @@ pub fn friendly_error(message: &str) -> String {
         let retries = regex::Regex::new(r"gave up after (\d+) retr")
             .ok()
             .and_then(|re| re.captures(head).map(|c| c[1].to_string()));
-        return match retries {
-            Some(n) => format!("{inner} · gave up after {n} {}", if n == "1" { "retry" } else { "retries" }),
-            None => inner,
+        // Any other "gave up after …" context (a provider never reached)
+        // follows the cause as it was written.
+        let gave_up = head
+            .to_ascii_lowercase()
+            .find("gave up after ")
+            .map(|at| head[at..].split(':').next().unwrap_or("").trim().to_ascii_lowercase());
+        return match (retries, gave_up) {
+            (Some(n), _) => format!("{inner} · gave up after {n} {}", if n == "1" { "retry" } else { "retries" }),
+            (None, Some(note)) => format!("{inner} · {note}"),
+            (None, None) => inner,
         };
     }
     // "error sending request for url (URL): ROOT" → "Can't reach host (root)"
@@ -615,6 +622,30 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                     OutputFormat::Json => {}
                 }
             }
+            AgentEvent::Compacting => match opts.format {
+                OutputFormat::Text if opts.verbose => {
+                    stderr_write(&format!("{}\n", muted("· Compacting conversation…")));
+                }
+                OutputFormat::StreamJson => emit_stream_json(&serde_json::json!({
+                    "type": "system",
+                    "subtype": "status",
+                    "status": "compacting",
+                    "session_id": session_id,
+                })),
+                _ => {}
+            },
+            AgentEvent::Compacted { summarized } => match opts.format {
+                OutputFormat::Text if opts.verbose => {
+                    stderr_write(&format!("{}\n", muted(&format!("· {}", compacted_text(summarized)))));
+                }
+                OutputFormat::StreamJson => emit_stream_json(&serde_json::json!({
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "compact_metadata": {"trigger": "auto", "summarized_messages": summarized},
+                    "session_id": session_id,
+                })),
+                _ => {}
+            },
             AgentEvent::Notice(message) => match opts.format {
                 OutputFormat::Text => {
                     if opts.verbose {
@@ -684,6 +715,10 @@ mod headless_tests {
     fn network_errors_read_as_root_cause() {
         let raw = "Provider error: network error: error sending request for url (http://127.0.0.1:9/v1/messages): Connection refused (os error 111)";
         assert_eq!(friendly_error(raw), "Can't reach 127.0.0.1:9 (connection refused)");
+        assert_eq!(
+            friendly_error(&format!("gave up after 5m without ever reaching it: {raw}")),
+            "Can't reach 127.0.0.1:9 (connection refused) · gave up after 5m without ever reaching it"
+        );
         let nested = "network error: error sending request for url (http://h:1/v1): client error (Connect): tcp connect error: Connection refused (os error 111)";
         assert_eq!(friendly_error(nested), "Can't reach h:1 (connection refused)");
         assert!(error_hint(raw).unwrap().contains("meccha doctor"));
@@ -817,20 +852,32 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `12s`, `1m 05s`, `1h 02m` for live and summary timers.
-fn short_elapsed(secs: u64) -> String {
+/// `Conversation compacted · 16 earlier messages summarized (ctrl+o for history)`.
+fn compacted_text(summarized: usize) -> String {
+    format!(
+        "Conversation compacted · {} summarized (ctrl+o for history)",
+        plural(summarized, "earlier message", "earlier messages")
+    )
+}
+
+/// `54s`, `4m 12s`, `2h 05m`, `3d 4h`: two units at most, so the times of
+/// runs that last hours or days stay short.
+pub fn short_elapsed(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
         format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
+    } else if secs < 86_400 {
         format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}d {}h", secs / 86_400, (secs % 86_400) / 3600)
     }
 }
 
 /// Remove control characters and escape sequences from tool output so it
 /// cannot move the cursor or recolor the transcript. A carriage return keeps
 /// only what was drawn last, like a terminal would.
-fn sanitize(line: &str) -> String {
+pub fn sanitize(line: &str) -> String {
     let line = line.rsplit('\r').find(|part| !part.is_empty()).unwrap_or("");
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -891,8 +938,12 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
+        "GoalUpdate" => ("Update Goal".into(), String::new()),
         "Skill" => ("Skill".into(), input_str(input, "skill").to_string()),
-        "BashOutput" => ("BashOutput".into(), input_str(input, "bash_id").to_string()),
+        "BashOutput" => (
+            "BashOutput".into(),
+            [input_str(input, "task_id"), input_str(input, "bash_id")].into_iter().find(|s| !s.is_empty()).unwrap_or("").to_string(),
+        ),
         "TaskStop" => ("TaskStop".into(), input_str(input, "task_id").to_string()),
         "TaskCreate" => ("TaskCreate".into(), flat(input_str(input, "subject"))),
         "TaskGet" | "TaskUpdate" => (name.into(), input_str(input, "taskId").to_string()),
@@ -1235,6 +1286,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "Edit" | "MultiEdit" => edit_rows(ctx, out),
         "Grep" | "Glob" => search_rows(ctx, out),
         "TodoWrite" => todo_rows(ctx),
+        "GoalUpdate" => goal_rows(ctx),
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
@@ -1775,7 +1827,6 @@ fn search_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
 }
 
 fn todo_rows(ctx: &ResultCtx) -> Vec<String> {
-    let color = ctx.color;
     let Some(todos) = ctx.input.get("todos").and_then(|v| v.as_array()) else {
         return vec![ctx.muted("Updated todos")];
     };
@@ -1786,25 +1837,133 @@ fn todo_rows(ctx: &ResultCtx) -> Vec<String> {
         .iter()
         .map(|todo| {
             let content = clip(&flat(input_str(todo, "content")), ctx.width.saturating_sub(2));
-            match input_str(todo, "status") {
-                "completed" => format!(
-                    "{} {}",
-                    theme::paint_hex(theme::MUTED, theme::glyph::TODO_DONE, color),
-                    theme::style_hex(Some(theme::MUTED), None, "9", &content, color)
-                ),
-                "in_progress" => format!(
-                    "{} {}",
-                    theme::paint_bold(theme::TEXT, theme::glyph::TODO_ACTIVE, color),
-                    theme::paint_bold(theme::TEXT, &content, color)
-                ),
-                _ => format!(
-                    "{} {}",
-                    theme::paint_hex(theme::TEXT, theme::glyph::TODO_OPEN, color),
-                    theme::paint_hex(theme::TEXT, &content, color)
-                ),
-            }
+            checklist_row(input_str(todo, "status"), &content, ctx.color)
         })
         .collect()
+}
+
+/// One todo (or goal criterion) row: `☒` done (muted, struck through),
+/// `◼` in progress (bold), `☐` open, `✗` blocked.
+pub fn checklist_row(status: &str, text: &str, color: bool) -> String {
+    match status {
+        "completed" | "done" => format!(
+            "{} {}",
+            theme::paint_hex(theme::MUTED, theme::glyph::TODO_DONE, color),
+            theme::style_hex(Some(theme::MUTED), None, "9", text, color)
+        ),
+        "in_progress" => format!(
+            "{} {}",
+            theme::paint_bold(theme::TEXT, theme::glyph::TODO_ACTIVE, color),
+            theme::paint_bold(theme::TEXT, text, color)
+        ),
+        "blocked" => format!(
+            "{} {}",
+            theme::paint_hex(theme::WARNING, theme::glyph::CROSS, color),
+            theme::paint_hex(theme::TEXT, text, color)
+        ),
+        _ => format!(
+            "{} {}",
+            theme::paint_hex(theme::TEXT, theme::glyph::TODO_OPEN, color),
+            theme::paint_hex(theme::TEXT, text, color)
+        ),
+    }
+}
+
+/// A todo update that keeps the same plan (same items, same order) shows
+/// only the items whose status changed and the progress, so a long run's
+/// transcript is not the whole list again at every step. `None` when the
+/// plan itself changed (or there was none before): then the full list shows.
+pub fn todo_progress_rows(previous: Option<&serde_json::Value>, input: &serde_json::Value, width: usize, color: bool) -> Option<Vec<String>> {
+    let before = previous?.as_array()?;
+    let after = input.get("todos")?.as_array()?;
+    let content = |t: &serde_json::Value| flat(input_str(t, "content"));
+    if before.len() != after.len() || after.is_empty() || before.iter().zip(after).any(|(a, b)| content(a) != content(b)) {
+        return None;
+    }
+    let text_width = width.saturating_sub(5 + 2);
+    let mut rows: Vec<String> = before
+        .iter()
+        .zip(after)
+        .filter(|(a, b)| input_str(a, "status") != input_str(b, "status"))
+        .map(|(_, b)| checklist_row(input_str(b, "status"), &clip(&content(b), text_width), color))
+        .collect();
+    let done = after.iter().filter(|t| input_str(t, "status") == "completed").count();
+    let progress = if done == after.len() {
+        format!("All {} todos done", after.len())
+    } else {
+        format!("{done} of {} done", after.len())
+    };
+    if rows.is_empty() {
+        rows.push(theme::paint_hex(theme::MUTED, &format!("No changes · {progress}"), color));
+    } else {
+        rows.push(theme::paint_hex(theme::MUTED, &progress, color));
+    }
+    Some(under(rows, color).into_iter().map(|row| clip(&row, width)).collect())
+}
+
+/// GoalUpdate: the goal when it is set, the criteria as a checklist, and a
+/// status change; otherwise one line naming what was recorded.
+fn goal_rows(ctx: &ResultCtx) -> Vec<String> {
+    let color = ctx.color;
+    let input = ctx.input;
+    let mut rows = Vec::new();
+    let goal = flat(input_str(input, "goal"));
+    if !goal.is_empty() {
+        for part in theme::wrap_plain(&goal, ctx.width.max(20)) {
+            rows.push(theme::paint_hex(theme::TEXT, &part, color));
+        }
+    }
+    if let Some(criteria) = input.get("criteria").and_then(|v| v.as_array()) {
+        let max = if ctx.verbose { criteria.len() } else { 8 };
+        for criterion in criteria.iter().take(max) {
+            let text = clip(&flat(input_str(criterion, "text")), ctx.width.saturating_sub(2));
+            rows.push(checklist_row(input_str(criterion, "status"), &text, color));
+        }
+        if criteria.len() > max {
+            rows.push(ctx.muted(&format!("… +{} more criteria (ctrl+o to expand)", criteria.len() - max)));
+        }
+    }
+    let list_len = |key: &str| input.get(key).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    match input_str(input, "status") {
+        "done" => rows.push(theme::paint_hex(theme::SUCCESS, "Goal met", color)),
+        "blocked" => {
+            let blocker = input
+                .get("blockers")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map(flat)
+                .unwrap_or_default();
+            let text = if blocker.is_empty() { "Blocked".to_string() } else { format!("Blocked: {blocker}") };
+            rows.push(theme::paint_hex(theme::WARNING, &clip(&text, ctx.width), color));
+        }
+        _ => {}
+    }
+    if rows.is_empty() {
+        let mut noted = Vec::new();
+        if let Some(step) = input
+            .get("nextSteps")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+        {
+            noted.push(format!("next: {}", flat(step)));
+        }
+        let facts = list_len("facts");
+        if facts > 0 {
+            noted.push(plural(facts, "fact noted", "facts noted"));
+        }
+        let artifacts = list_len("artifacts");
+        if artifacts > 0 {
+            noted.push(plural(artifacts, "artifact recorded", "artifacts recorded"));
+        }
+        if list_len("blockers") > 0 {
+            noted.push(plural(list_len("blockers"), "blocker", "blockers"));
+        }
+        let text = if noted.is_empty() { "Updated the goal".to_string() } else { noted.join(" · ") };
+        rows.push(ctx.muted(&text));
+    }
+    rows
 }
 
 fn url_host(url: &str) -> &str {
@@ -3166,6 +3325,11 @@ struct InteractiveUi {
     turn_started: Instant,
     verb: String,
     active_form: Option<String>,
+    /// Older history is being summarized (automatic compaction).
+    compacting: bool,
+    /// The todo list as of this turn's last TodoWrite: later updates of the
+    /// same plan print only what changed.
+    last_todos: Option<serde_json::Value>,
     streamed_chars: usize,
     md: Option<Markdown>,
     text_buf: String,
@@ -3224,6 +3388,8 @@ impl InteractiveUi {
             turn_started: Instant::now(),
             verb: pick_verb().to_string(),
             active_form: None,
+            last_todos: None,
+            compacting: false,
             streamed_chars: 0,
             md: None,
             text_buf: String::new(),
@@ -3597,7 +3763,17 @@ impl InteractiveUi {
         }
         let cwd = self.cwd();
         let width = self.width();
-        let rows = tool_result_block_rows(&tool.name, &tool.input, output, is_error, &cwd, width, self.opts.verbose, self.color);
+        let progress = if tool.name == "TodoWrite" && !is_error && !self.opts.verbose {
+            todo_progress_rows(self.last_todos.as_ref(), &tool.input, width, self.color)
+        } else {
+            None
+        };
+        if tool.name == "TodoWrite" && !is_error {
+            self.last_todos = tool.input.get("todos").cloned();
+        }
+        let rows = progress.unwrap_or_else(|| {
+            tool_result_block_rows(&tool.name, &tool.input, output, is_error, &cwd, width, self.opts.verbose, self.color)
+        });
         let bullet = if is_error { theme::ERROR } else { theme::SUCCESS };
         let header = self.header_for(&tool, bullet);
         if self.header_adjacent(&tool) {
@@ -3959,21 +4135,24 @@ impl InteractiveUi {
         let warn = ["warning", "failed", "error", "could not", "skipped", "blocked"]
             .iter()
             .any(|w| lower.contains(w));
-        let width = self.width().saturating_sub(4);
-        let text = clip(&flat(message), width);
-        let row = if warn {
-            format!(
-                "  {} {}",
-                theme::paint_hex(theme::WARNING, theme::glyph::WARN, color),
-                theme::paint_hex(theme::TEXT, &text, color)
-            )
-        } else {
-            format!(
-                "  {}",
-                theme::paint_hex(theme::MUTED, &format!("{} {text}", theme::glyph::DOT), color)
-            )
-        };
-        self.print_block(&[row]);
+        // Wrapped, never cut: a notice's last words are often what to do next.
+        let width = self.width().saturating_sub(4).max(20);
+        let rows: Vec<String> = theme::wrap_plain(&flat(message), width)
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let lead = if i > 0 {
+                    " ".to_string()
+                } else if warn {
+                    theme::paint_hex(theme::WARNING, theme::glyph::WARN, color)
+                } else {
+                    theme::paint_hex(theme::MUTED, theme::glyph::DOT, color)
+                };
+                let hex = if warn { theme::TEXT } else { theme::MUTED };
+                format!("  {lead} {}", theme::paint_hex(hex, &part, color))
+            })
+            .collect();
+        self.print_block(&rows);
     }
 
     fn print_result(&mut self, result: &TurnResult) {
@@ -4098,7 +4277,11 @@ impl InteractiveUi {
         let elapsed_ms = self.since(self.turn_started).as_millis() as u64;
         let frames = theme::glyph::SPINNER;
         let glyph = frames[(elapsed_ms / 120) as usize % frames.len()];
-        let verb = self.verb_override.clone().or_else(|| self.active_form.clone()).unwrap_or_else(|| self.verb.clone());
+        let verb = if self.compacting {
+            "Compacting conversation".to_string()
+        } else {
+            self.verb_override.clone().or_else(|| self.active_form.clone()).unwrap_or_else(|| self.verb.clone())
+        };
         let verb = format!("{}…", verb.trim_end_matches('…').trim_end_matches("..."));
         // Waiting out an outage: the reason and a countdown replace the verb.
         let verb = match &self.retry {
@@ -4112,6 +4295,13 @@ impl InteractiveUi {
         // (priority, hint): the elapsed time always stays and "esc to
         // interrupt" goes last; the rest drop lowest priority first.
         let mut hints: Vec<(u8, String)> = vec![(0, short_elapsed(elapsed_ms / 1000))];
+        // How far along the plan is, while one is open.
+        if let Some(todos) = self.last_todos.as_ref().and_then(|v| v.as_array()) {
+            let done = todos.iter().filter(|t| input_str(t, "status") == "completed").count();
+            if done < todos.len() {
+                hints.push((2, format!("{done}/{} done", todos.len())));
+            }
+        }
         let tokens = self.streamed_chars / 4;
         if tokens > 0 {
             hints.push((3, format!("↓ {} tokens", theme::format_tokens(tokens))));
@@ -4459,6 +4649,18 @@ impl InteractiveUi {
                 self.tool_result(&tool_use_id, &name, &output, is_error)
             }
             AgentEvent::Notice(message) => self.notice(&message),
+            AgentEvent::Compacting => {
+                self.end_thinking();
+                self.end_text();
+                self.compacting = true;
+            }
+            AgentEvent::Compacted { summarized } => {
+                self.compacting = false;
+                if summarized > 0 {
+                    let line = theme::paint_hex(theme::MUTED, &format!("✻ {}", compacted_text(summarized)), self.color);
+                    self.print_block(&[line]);
+                }
+            }
             AgentEvent::Retrying { attempt, delay_ms, reason, discarded_partial, .. } => {
                 self.retrying(attempt, delay_ms, &reason, discarded_partial)
             }
@@ -5149,6 +5351,47 @@ mod tests {
             }
         }
         assert!(!plain(&group_block(&items, 140, false))[1].contains('…'));
+    }
+
+    #[test]
+    fn todo_updates_of_the_same_plan_show_only_what_changed() {
+        let list = |a: &str, b: &str, c: &str| {
+            serde_json::json!({"todos": [
+                {"content": "one", "status": a, "activeForm": "Doing one"},
+                {"content": "two", "status": b, "activeForm": "Doing two"},
+                {"content": "three", "status": c, "activeForm": "Doing three"},
+            ]})
+        };
+        let first = list("in_progress", "pending", "pending");
+        // No earlier list this turn: the whole plan prints.
+        assert!(todo_progress_rows(None, &first, 80, false).is_none());
+        let next = list("completed", "in_progress", "pending");
+        let rows = todo_progress_rows(first.get("todos"), &next, 80, false).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[0].contains("☒ one"));
+        assert!(rows[1].contains("◼ two"));
+        assert!(rows[2].ends_with("1 of 3 done"));
+        let done = list("completed", "completed", "completed");
+        let rows = todo_progress_rows(next.get("todos"), &done, 80, false).unwrap();
+        assert!(rows.last().unwrap().ends_with("All 3 todos done"));
+        // A changed plan prints in full again.
+        let replanned = serde_json::json!({"todos": [{"content": "four", "status": "pending", "activeForm": "x"}]});
+        assert!(todo_progress_rows(done.get("todos"), &replanned, 80, false).is_none());
+    }
+
+    #[test]
+    fn long_elapsed_times_keep_two_units() {
+        assert_eq!(short_elapsed(54), "54s");
+        assert_eq!(short_elapsed(252), "4m 12s");
+        assert_eq!(short_elapsed(7_500), "2h 05m");
+        assert_eq!(short_elapsed(3 * 86_400 + 4 * 3600 + 59), "3d 4h");
+    }
+
+    #[test]
+    fn compaction_reports_count_what_was_summarized() {
+        let report = "Compacted conversation (compaction 2): 16 earlier messages summarized, 4 recent kept verbatim.";
+        assert_eq!(crate::agent::compacted_count(report), Some(16));
+        assert_eq!(crate::agent::compacted_count("Conversation is too short to compact."), None);
     }
 
     #[test]

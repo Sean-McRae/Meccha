@@ -431,6 +431,158 @@ fn last_prompt(messages: &[crate::provider::Message]) -> Option<String> {
 }
 
 /// `11.2k tokens this session (8.1k in · 3.1k out) · pricing not configured`.
+/// The last line a background command printed (its progress), cleaned of
+/// control sequences. Reads only the end of the log.
+fn last_log_line(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .rev()
+        .map(crate::render::sanitize)
+        .map(|l| l.trim().to_string())
+        .find(|l| !l.is_empty())
+}
+
+/// What a background command is for: its description, else the command.
+fn task_label(task: &crate::tools::BackgroundTask) -> String {
+    let text = if task.description.is_empty() { &task.command } else { &task.description };
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `/tasks`: background commands (status, age, last output line) and the
+/// managed task list.
+fn print_tasks(agent: &Agent, color: bool) {
+    let mut background: Vec<crate::tools::BackgroundTask> = agent.state.background.lock().unwrap().values().cloned().collect();
+    background.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
+    let tasks = agent.state.tasks.lock().unwrap().clone();
+    if background.is_empty() && tasks.is_empty() {
+        out_note("No background tasks · Meccha starts one when a command should keep running while it works", color);
+        return;
+    }
+    let width = out_width().saturating_sub(6);
+    if !background.is_empty() {
+        out_heading("Background tasks", color);
+        let id_w = background.iter().map(|t| t.id.len()).max().unwrap_or(4);
+        for task in &background {
+            let status = task.status.lock().unwrap().clone();
+            let (glyph, hex) = match status.as_str() {
+                "running" => (theme::glyph::BULLET, theme::BRAND),
+                "exited 0" => (theme::glyph::CHECK, theme::SUCCESS),
+                "stopped" => (theme::glyph::BULLET, theme::MUTED),
+                _ => (theme::glyph::CROSS, theme::ERROR),
+            };
+            let state = if status == "running" {
+                let secs = chrono::DateTime::parse_from_rfc3339(&task.started_at)
+                    .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
+                    .unwrap_or(0);
+                format!("running · {}", crate::render::short_elapsed(secs))
+            } else {
+                status.clone()
+            };
+            let lead = 2 + id_w + 2;
+            let room = width.saturating_sub(lead + theme::str_width(&state) + 3).max(12);
+            write_out(&format!(
+                "    {} {}  {} {}\n",
+                theme::paint_hex(hex, glyph, color),
+                theme::paint_hex(theme::MUTED, &format!("{:<id_w$}", task.id), color),
+                theme::truncate_visible(&task_label(task), room),
+                theme::paint_hex(theme::MUTED, &format!("· {state}"), color)
+            ));
+            if let Some(line) = last_log_line(&task.output_path) {
+                write_out(&format!(
+                    "    {}{}\n",
+                    " ".repeat(lead),
+                    theme::paint_hex(theme::MUTED, &theme::truncate_visible(&line, width.saturating_sub(lead)), color)
+                ));
+            }
+        }
+    }
+    if !tasks.is_empty() {
+        if !background.is_empty() {
+            write_out("\n");
+        }
+        out_heading("Tasks", color);
+        for task in tasks {
+            let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+            let (mark, hex) = match status {
+                "completed" => (theme::glyph::TODO_DONE, theme::SUCCESS),
+                "in_progress" | "running" => (theme::glyph::TODO_ACTIVE, theme::BRAND),
+                "stopped" => (theme::glyph::CROSS, theme::ERROR),
+                _ => (theme::glyph::TODO_OPEN, theme::MUTED),
+            };
+            let subject = task.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+            let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            write_out(&format!(
+                "    {} {} {}\n",
+                theme::paint_hex(hex, mark, color),
+                theme::truncate_visible(subject, width.saturating_sub(id.len() + 3)),
+                theme::paint_hex(theme::MUTED, &format!("#{id}"), color)
+            ));
+        }
+    }
+    let running: Vec<&crate::tools::BackgroundTask> =
+        background.iter().filter(|t| t.status.lock().unwrap().as_str() == "running").collect();
+    match running.as_slice() {
+        [] => {}
+        [one] => {
+            write_out("\n");
+            out_note(&format!("/tasks stop {} stops it", one.id), color);
+        }
+        _ => {
+            write_out("\n");
+            out_note("/tasks stop <id> stops one", color);
+        }
+    }
+}
+
+/// `/tasks stop [id]`: stop a background command (the only running one when
+/// no id is given) and everything it started.
+async fn stop_background_task(agent: &Agent, id: Option<&str>, color: bool) {
+    let running = crate::interactive::views::running_background(agent);
+    let id = match (id, running.as_slice()) {
+        (Some(id), _) => id.to_string(),
+        (None, [one]) => one.id.clone(),
+        (None, []) => {
+            out_note("No background task is running", color);
+            return;
+        }
+        (None, _) => {
+            out_usage("/tasks stop <id> · /tasks lists them", color);
+            return;
+        }
+    };
+    let task = agent.state.background.lock().unwrap().get(&id).cloned();
+    let Some(task) = task else {
+        out_note(&format!("No background task {id} · /tasks lists them"), color);
+        return;
+    };
+    let status = task.status.lock().unwrap().clone();
+    if status != "running" {
+        out_note(&format!("{id} is not running ({status})"), color);
+        return;
+    }
+    let outcome = crate::tools::execute_tool(&agent.tool_context(), "TaskStop", &json!({"task_id": id})).await;
+    if outcome.is_error {
+        out_err(&outcome.output, color);
+    } else {
+        out_ok(&format!("Stopped {id} · {}", task_label(&task)), color);
+    }
+}
+
+/// `$12.34`, `$0.67`, and four decimals only below a cent (`$0.0042`).
+fn format_cost(usd: f64) -> String {
+    if usd >= 0.01 || usd == 0.0 {
+        format!("${usd:.2}")
+    } else {
+        format!("${usd:.4}")
+    }
+}
+
 fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::ProviderPricing>, resumed: bool) -> String {
     let scope = if resumed { "since resume" } else { "this session" };
     let mut parts = vec![
@@ -442,7 +594,7 @@ fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::Pr
         parts.push(format!("{} cached", theme::format_tokens(cached as usize)));
     }
     let cost = match pricing {
-        Some(pricing) => format!("${:.4}", usage.cost_usd(pricing)),
+        Some(pricing) => format_cost(usage.cost_usd(pricing)),
         None => "pricing not configured".to_string(),
     };
     format!(
@@ -506,7 +658,8 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
                 .split_whitespace()
                 .find_map(|word| word.strip_suffix("-character"))
                 .and_then(|n| n.parse::<usize>().ok());
-            let mut line = format!("Compacted {}", pluralize(before, "message"));
+            let summarized = crate::agent::compacted_count(&message).unwrap_or(before);
+            let mut line = format!("Compacted {}", pluralize(summarized, "earlier message"));
             if let Some(chars) = chars {
                 line.push_str(&format!(" · summary {} chars", theme::format_tokens(chars)));
             }
@@ -992,10 +1145,10 @@ pub(crate) async fn handle_slash(
                 "" | "status" | "show" => print_mission(agent, color),
                 "clear" | "off" | "reset" | "stop" => {
                     if agent.state.mission.lock().unwrap().is_none() {
-                        out_note("No active mission", color);
+                        out_note("No goal set", color);
                     } else {
                         agent.clear_mission()?;
-                        out_ok("Mission cleared · todos and tasks remain", color);
+                        out_ok("Goal cleared · todos and tasks remain", color);
                     }
                 }
                 "help" => {
@@ -1003,7 +1156,7 @@ pub(crate) async fn handle_slash(
                 }
                 _ => {
                     agent.set_mission_goal(trimmed)?;
-                    out_ok("Mission set · Meccha keeps working until its criteria pass an audit", color);
+                    out_ok("Goal set · Meccha keeps working until an audit confirms it is met", color);
                 }
             }
         }
@@ -1236,70 +1389,27 @@ pub(crate) async fn handle_slash(
             if todos.is_empty() {
                 out_note("No todos · Meccha keeps a list when it plans multi-step work", color);
             } else {
-                out_heading("Todos", color);
+                let done = todos
+                    .iter()
+                    .filter(|t| t.get("status").and_then(|v| v.as_str()) == Some("completed"))
+                    .count();
+                out_heading_with("Todos", &format!("{done} of {} done", todos.len()), color);
                 let width = out_width().saturating_sub(8);
                 for todo in todos {
                     let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
                     let text = todo.get("content").and_then(|v| v.as_str()).unwrap_or("");
                     let text = theme::truncate_visible(text, width);
-                    let row = match status {
-                        "completed" => format!(
-                            "{} {}",
-                            theme::paint_hex(theme::SUCCESS, theme::glyph::TODO_DONE, color),
-                            theme::style_hex(Some(theme::MUTED), None, "9", &text, color)
-                        ),
-                        "in_progress" => format!(
-                            "{} {}",
-                            theme::paint_hex(theme::BRAND, theme::glyph::TODO_ACTIVE, color),
-                            theme::paint_bold(theme::TEXT, &text, color)
-                        ),
-                        _ => format!(
-                            "{} {}",
-                            theme::paint_hex(theme::MUTED, theme::glyph::TODO_OPEN, color),
-                            text
-                        ),
-                    };
+                    let row = crate::render::checklist_row(status, &text, color);
                     write_out(&format!("    {row}\n"));
                 }
             }
         }
-        "tasks" => {
-            let background = list_background_tasks(&agent.state);
-            let tasks = agent.state.tasks.lock().unwrap().clone();
-            let processes: Vec<String> = background
-                .lines()
-                .map(|l| l.trim().trim_start_matches("- ").to_string())
-                .filter(|l| !l.is_empty() && l != "Background tasks:" && l != "No background tasks.")
-                .collect();
-            if processes.is_empty() && tasks.is_empty() {
-                out_note("No background processes or tasks", color);
-            } else {
-                out_heading("Tasks", color);
-                let width = out_width().saturating_sub(8);
-                for process in &processes {
-                    write_out(&format!(
-                        "    {} {}\n",
-                        theme::paint_hex(theme::WARNING, theme::glyph::BULLET, color),
-                        theme::truncate_visible(process, width)
-                    ));
-                }
-                for task in tasks {
-                    let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
-                    let (mark, hex) = match status {
-                        "completed" => (theme::glyph::TODO_DONE, theme::SUCCESS),
-                        "in_progress" | "running" => (theme::glyph::TODO_ACTIVE, theme::BRAND),
-                        "stopped" => (theme::glyph::CROSS, theme::ERROR),
-                        _ => (theme::glyph::TODO_OPEN, theme::MUTED),
-                    };
-                    let subject = task.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                    let id = task.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                    write_out(&format!(
-                        "    {} {} {}\n",
-                        theme::paint_hex(hex, mark, color),
-                        theme::truncate_visible(subject, width.saturating_sub(id.len() + 3)),
-                        theme::paint_hex(theme::MUTED, &format!("#{id}"), color)
-                    ));
-                }
+        "tasks" | "bashes" => {
+            let mut words = args.split_whitespace();
+            match words.next() {
+                None | Some("list") => print_tasks(agent, color),
+                Some("stop" | "kill") => stop_background_task(agent, words.next(), color).await,
+                Some(_) => out_usage("/tasks · /tasks stop <id>", color),
             }
         }
         "undo" => {

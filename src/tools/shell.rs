@@ -331,11 +331,15 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 let done = if let Some(child) = guard.as_mut() {
                     match child.try_wait() {
                         Ok(Some(st)) => {
-                            *waiter_status.lock().unwrap() = match (st.code(), signal_of(&st)) {
-                                (Some(code), _) => format!("exited {code}"),
-                                (None, Some(sig)) => format!("killed by {}", signal_name(sig)),
-                                (None, None) => "ended".to_string(),
-                            };
+                            let mut status = waiter_status.lock().unwrap();
+                            // A stop that was asked for stays "stopped", not a failure.
+                            if status.as_str() != "stopped" {
+                                *status = match (st.code(), signal_of(&st)) {
+                                    (Some(code), _) => format!("exited {code}"),
+                                    (None, Some(sig)) => format!("killed by {}", signal_name(sig)),
+                                    (None, None) => "ended".to_string(),
+                                };
+                            }
                             true
                         }
                         Ok(None) => false,
@@ -356,6 +360,11 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let task = BackgroundTask {
             id: id.clone(),
             command: command.to_string(),
+            description: input
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default(),
             output_path: output_path.clone(),
             child: child_slot,
             status,

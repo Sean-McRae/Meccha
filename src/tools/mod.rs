@@ -54,6 +54,8 @@ pub struct Checkpoint {
 pub struct BackgroundTask {
     pub id: String,
     pub command: String,
+    /// The call's `description` (what the command is for), if it had one.
+    pub description: String,
     pub output_path: PathBuf,
     pub child: Arc<Mutex<Option<Child>>>,
     pub status: Arc<Mutex<String>>,
@@ -68,6 +70,7 @@ impl Clone for BackgroundTask {
         Self {
             id: self.id.clone(),
             command: self.command.clone(),
+            description: self.description.clone(),
             output_path: self.output_path.clone(),
             child: self.child.clone(),
             status: self.status.clone(),
