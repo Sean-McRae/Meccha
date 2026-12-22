@@ -19,6 +19,12 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## v0.6.1 (2026-12-22)
+
+- `cargo test`: 377 + 6 passed, 2 ignored; release build warning-free.
+- Blender gauntlet, given goals only (a 4K tower; a gothic cathedral tower with procedural stone and volumetric light): both trials produced real 3840×2160 renders. Image viewing in Read was checked live: the model inspected over 100 of its own renders and crops and diagnosed real defects from them. TaskStop stopping a `timeout`-wrapped render was checked against the process table; its test fails without the fix.
+- The cathedral session (6h 17m) was analysed from its log. Time went to output volume on a ~18 tokens/s server (404k tokens, mostly reasoning), to 9+ full-quality renders while iterating, and to a code review and audit after the work. That analysis led to the effort-versus-value principles and to limiting the automatic review to git repositories.
+
 ## v0.6.0 (2026-12-22)
 
 - `cargo test`: 362 + 6 passed, 2 ignored; release build warning-free.
