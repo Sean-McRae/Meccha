@@ -299,7 +299,8 @@ pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
     // each command's real arguments (any flag order, sudo, `--`), so
     // `rm -rf /tmp/build` is never mistaken for `rm -rf /`.
     if let Some(segments) = crate::shell::parse(command) {
-        if let Some(reason) = segments.iter().find_map(|seg| destroys_root_or_home(&seg.words)) {
+        let bound = crate::shell::bind_variables(&segments);
+        if let Some(reason) = segments.iter().chain(&bound).find_map(|seg| destroys_root_or_home(&seg.words)) {
             return Some(reason);
         }
     }
@@ -387,6 +388,40 @@ pub struct PermissionEngine {
     /// subagents' engines.
     session_allowed: Arc<Mutex<Vec<SessionGrant>>>,
     pub interactive: bool,
+    /// A scratch directory set for this engine; otherwise the session's
+    /// (see [`init_scratch_dir`]). Files written there (probe scripts, test
+    /// renders) never need approval.
+    scratch: Option<PathBuf>,
+}
+
+static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Create the scratch directory of session `session_id` (private to the
+/// user, under the system temp dir; a resumed session gets the same one
+/// back) and return it. Later calls return the first directory.
+pub fn init_scratch_dir(session_id: &str) -> Option<&'static Path> {
+    if let Some(dir) = SCRATCH_DIR.get() {
+        return Some(dir);
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    let parent = std::env::temp_dir().join(format!("meccha-{}", if user.is_empty() { "user".into() } else { user }));
+    let name: String = session_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if name.is_empty() {
+        return None;
+    }
+    let dir = parent.join(name);
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
+    }
+    Some(SCRATCH_DIR.get_or_init(|| dir))
+}
+
+/// The scratch directory, once [`init_scratch_dir`] made it.
+pub fn scratch_dir() -> Option<&'static Path> {
+    SCRATCH_DIR.get().map(PathBuf::as_path)
 }
 
 impl PermissionEngine {
@@ -419,7 +454,25 @@ impl PermissionEngine {
             additional_dirs,
             session_allowed: Arc::new(Mutex::new(Vec::new())),
             interactive,
+            scratch: None,
         }
+    }
+
+    /// Let writes into `dir` through without asking (see [`init_scratch_dir`]).
+    pub fn with_scratch(mut self, dir: Option<&Path>) -> Self {
+        self.scratch = dir.map(crate::config::normalize_path);
+        self
+    }
+
+    fn scratch(&self) -> Option<&Path> {
+        match &self.scratch {
+            Some(dir) => Some(dir),
+            None => scratch_dir(),
+        }
+    }
+
+    fn in_scratch(&self, path: &Path) -> bool {
+        in_dir(path, self.scratch())
     }
 
     pub fn child(&self, mode: PermissionMode) -> Self {
@@ -437,6 +490,7 @@ impl PermissionEngine {
             additional_dirs: self.additional_dirs.clone(),
             session_allowed: self.session_allowed.clone(),
             interactive: false,
+            scratch: self.scratch.clone(),
         }
     }
 
@@ -497,10 +551,16 @@ impl PermissionEngine {
     /// Remember an "allow, don't ask again" answer for the rest of the session.
     /// The scope is exactly what [`session_grant`] describes to the user.
     pub fn remember_session(&self, tool: &str, input: &Value) {
-        let grant = session_grant(tool, input, &self.cwd);
+        let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
+        let each = match grant {
+            SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
+            grant => vec![grant],
+        };
         let mut grants = self.session_allowed.lock().unwrap();
-        if !grants.contains(&grant) {
-            grants.push(grant);
+        for grant in each {
+            if !grants.contains(&grant) {
+                grants.push(grant);
+            }
         }
     }
 
@@ -509,7 +569,7 @@ impl PermissionEngine {
         if grants.is_empty() {
             return false;
         }
-        let grant = session_grant(tool, input, &self.cwd);
+        let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
         grants.contains(&grant)
     }
 
@@ -517,14 +577,25 @@ impl PermissionEngine {
     /// or covered by a session prefix grant.
     fn bash_segments_allowed(&self, command: &str) -> bool {
         let command = crate::shell::strip_cd_cwd(command, &self.cwd);
-        let Some(segments) = crate::shell::parse(command) else { return false };
+        let Some(segments) = crate::shell::parse(command).map(|s| crate::shell::bind_variables(&s)) else { return false };
         if segments.is_empty() {
             return false;
         }
         let allow = self.allow.read().unwrap();
         let grants = self.session_allowed.lock().unwrap();
-        segments.iter().all(|segment| {
-            if crate::shell::segment_read_only(segment) {
+        // Shell writes are edits: into the scratch directory always, and into
+        // the workspace once edits there are allowed.
+        let edits = self.current_mode() == PermissionMode::AcceptEdits || grants.contains(&SessionGrant::WorkspaceEdits);
+        let ruled = |path: &Path| {
+            let edit = serde_json::json!({ "file_path": path.to_string_lossy() });
+            let rules = |list: &RwLock<Vec<Rule>>| list.read().unwrap().iter().any(|r| r.matches("Edit", &edit, &self.cwd) || r.matches("Write", &edit, &self.cwd));
+            rules(&self.deny) || rules(&self.ask)
+        };
+        let writable = |path: &Path| self.in_scratch(path) || (edits && self.within_workspace(path) && !ruled(path));
+        let dirs = segment_dirs(&segments, &self.cwd);
+        segments.iter().zip(&dirs).all(|(segment, dir)| {
+            let segment = &without_writes_where(segment, dir, &writable);
+            if crate::shell::segment_read_only(segment) || makes_dirs_where(segment, dir, &writable) {
                 return true;
             }
             // Rules and prefixes cover the program, not file writes around
@@ -636,6 +707,12 @@ impl PermissionEngine {
                 return Decision::Allow;
             }
         }
+        if is_edit_tool(tool) {
+            let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
+            if raw.is_some_and(|raw| !raw.is_empty() && self.in_scratch(&resolve_user_path(raw, &self.cwd))) {
+                return Decision::Allow;
+            }
+        }
         match mode {
             PermissionMode::AcceptEdits if is_edit_tool(tool) => {
                 let path_raw = input
@@ -682,6 +759,9 @@ pub enum SessionGrant {
     /// Shell commands whose words start with these (`python3 -m pytest`),
     /// alone or chained with read-only commands. Written `Bash(prefix:*)`.
     BashPrefix(String),
+    /// Several programs one command chains (`python3 -m py_compile x &&
+    /// blender -b …`): remembered as one `BashPrefix` each.
+    BashPrefixes(Vec<String>),
     /// Exactly this call (tool + target).
     Exact { tool: String, target: String },
     /// File edits anywhere inside the working directory.
@@ -699,6 +779,8 @@ impl SessionGrant {
     /// `NAME=value` assignments must be exactly the ones the grant names:
     /// `PYTHONPATH=src python3 -m pytest` covers neither bare `python3 -m
     /// pytest` with other variables nor the same command with an extra one.
+    /// A timing or priority wrapper around the command does not change
+    /// what runs: `time blender …` is covered by `blender`.
     fn covers(&self, segment: &crate::shell::Segment) -> bool {
         let SessionGrant::BashPrefix(prefix) = self else { return false };
         let want: Vec<&str> = prefix.split(' ').collect();
@@ -706,7 +788,7 @@ impl SessionGrant {
         if grant_assignments != segment.assignments.len() {
             return false;
         }
-        let words: Vec<&str> = segment.assignments.iter().chain(&segment.words).map(String::as_str).collect();
+        let words: Vec<&str> = segment.assignments.iter().map(String::as_str).chain(unwrapped(&segment.words).iter().map(String::as_str)).collect();
         words.len() >= want.len() && want.iter().zip(&words).all(|(a, b)| a == b)
     }
 
@@ -731,6 +813,9 @@ impl SessionGrant {
     pub fn rule_text(&self) -> String {
         match self {
             SessionGrant::BashPrefix(prefix) => format!("Bash({prefix}:*)"),
+            SessionGrant::BashPrefixes(prefixes) => {
+                prefixes.iter().map(|p| format!("Bash({p}:*)")).collect::<Vec<_>>().join(", ")
+            }
             SessionGrant::Exact { tool, target } => format!("{tool}({target})"),
             SessionGrant::WorkspaceEdits => "Edit(**)".to_string(),
             SessionGrant::Domain(host) => format!("WebFetch(domain:{host})"),
@@ -750,6 +835,13 @@ impl SessionGrant {
     fn scope(&self) -> String {
         match self {
             SessionGrant::BashPrefix(prefix) => format!("`{prefix}` commands"),
+            SessionGrant::BashPrefixes(prefixes) => {
+                let quoted: Vec<String> = prefixes.iter().map(|p| format!("`{p}`")).collect();
+                match quoted.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => format!("{} and {last} commands", rest.join(", ")),
+                    _ => format!("{} commands", quoted.join("")),
+                }
+            }
             SessionGrant::Exact { tool, target } => match tool.as_str() {
                 "Bash" => "this exact command".to_string(),
                 "Read" | "Glob" | "Grep" => format!("reads of {target}"),
@@ -816,12 +908,42 @@ fn is_python(program: &str) -> bool {
         .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
+/// The command a wrapper runs, unchanged except for its timing, priority or
+/// hangup handling: the words after `time`, `timeout 60`, `nice -n 5` or
+/// `nohup` (nested too). Other commands come back as they are.
+pub fn unwrapped(words: &[String]) -> &[String] {
+    let mut rest = words;
+    loop {
+        let Some(program) = rest.first() else { return words };
+        // Options a wrapper takes before the command, and whether each
+        // takes a value as the next word.
+        let (flags_with_value, positional): (&[&str], usize) = match program.as_str() {
+            "time" => (&[], 0),
+            "nohup" => (&[], 0),
+            "nice" => (&["-n", "--adjustment"], 0),
+            "timeout" => (&["-s", "--signal", "-k", "--kill-after"], 1),
+            _ => break,
+        };
+        let mut at = 1;
+        while let Some(word) = rest.get(at).filter(|w| w.starts_with('-') && w.len() > 1) {
+            at += if flags_with_value.contains(&word.as_str()) { 2 } else { 1 };
+        }
+        at += positional;
+        if at >= rest.len() {
+            return words;
+        }
+        rest = &rest[at..];
+    }
+    rest
+}
+
 /// The prefix a "don't ask again" answer grants for one simple command, or
 /// `None` when only the exact command can be granted. Works for any CLI:
 /// the program, then its subcommand when the next word reads like one
 /// (`cargo test`, `make lint`, `kubectl apply`), then the script a runner
 /// subcommand names (`npm run build`). `python -m module` keeps the module.
 pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
+    let words = unwrapped(words);
     let program = words.first()?.as_str();
     let plain = |w: &str| !w.is_empty() && !w.contains(char::is_whitespace) && !w.contains(['"', '\'', '$', '*', '?', '`']);
     if !plain(program) {
@@ -856,10 +978,71 @@ pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
     Some(prefix.join(" "))
 }
 
+fn in_dir(path: &Path, dir: Option<&Path>) -> bool {
+    dir.is_some_and(|dir| crate::config::normalize_path(path).starts_with(dir))
+}
+
+/// The segment as far as approval goes: redirections into the scratch
+/// directory write nothing that needs asking about.
+fn without_scratch_writes(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> crate::shell::Segment {
+    without_writes_where(segment, cwd, &|path| in_dir(path, scratch))
+}
+
+/// The segment as far as approval goes: redirections into files that may
+/// be written (`writable`, judged from the directory the segment runs in)
+/// need no asking about.
+fn without_writes_where(segment: &crate::shell::Segment, dir: &Path, writable: &dyn Fn(&Path) -> bool) -> crate::shell::Segment {
+    let mut segment = segment.clone();
+    segment.redirects.retain(|(op, target)| {
+        let writes = op.contains('>') && !target.chars().all(|c| c.is_ascii_digit() || c == '-');
+        !(writes && !target.contains('$') && writable(&resolve_user_path(target, dir)))
+    });
+    segment
+}
+
+/// The directory each segment runs in: the working directory, then where
+/// a plain `cd DIR &&` before it moved (`cd scratch && cat > probe.py`).
+fn segment_dirs(segments: &[crate::shell::Segment], cwd: &Path) -> Vec<PathBuf> {
+    let mut dir = cwd.to_path_buf();
+    segments
+        .iter()
+        .map(|segment| {
+            let here = dir.clone();
+            if let [cd, target] = segment.words.as_slice() {
+                if cd == "cd" && segment.op == "&&" && !target.contains('$') && !target.starts_with('-') {
+                    dir = crate::config::normalize_path(&resolve_user_path(target, &here));
+                }
+            }
+            here
+        })
+        .collect()
+}
+
+/// `mkdir [-p] dir…` with every directory inside the scratch directory.
+fn makes_scratch_dirs(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> bool {
+    makes_dirs_where(segment, cwd, &|path| in_dir(path, scratch))
+}
+
+/// `mkdir [-p] dir…` with every directory one that may be written.
+fn makes_dirs_where(segment: &crate::shell::Segment, dir: &Path, writable: &dyn Fn(&Path) -> bool) -> bool {
+    let [program, args @ ..] = segment.words.as_slice() else { return false };
+    let (flags, dirs): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
+    program == "mkdir"
+        && segment.assignments.is_empty()
+        && !segment.writes_file()
+        && !dirs.is_empty()
+        && flags.iter().all(|f| matches!(f.as_str(), "-p" | "-v" | "-pv" | "-vp" | "--parents" | "--verbose"))
+        && dirs.iter().all(|d| !d.contains('$') && writable(&resolve_user_path(d, dir)))
+}
+
 /// The scope of a "don't ask again" answer for this call. The permission
 /// dialog shows it verbatim, and [`PermissionEngine::remember_session`]
 /// applies exactly this scope.
 pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
+    session_grant_with(tool, input, cwd, scratch_dir())
+}
+
+fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) -> SessionGrant {
     let str_field = |key: &str| input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool {
         "Bash" => {
@@ -868,10 +1051,23 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
             // The parts that need approval all share one prefix, possibly
             // chained with or piped into read-only ones (`pytest -q 2>&1 |
             // tail -20; pytest --version`): grant that prefix.
-            if let Some(segments) = crate::shell::parse(&stripped) {
+            if let Some(segments) = crate::shell::parse(&stripped).map(|s| crate::shell::bind_variables(&s)) {
+                let dirs = segment_dirs(&segments, cwd);
+                let segments: Vec<_> = segments.iter().zip(&dirs).map(|(s, dir)| without_scratch_writes(s, dir, scratch)).collect();
+                let needs: Vec<bool> = segments
+                    .iter()
+                    .zip(&dirs)
+                    .map(|(s, dir)| !crate::shell::segment_read_only(s) && !makes_scratch_dirs(s, dir, scratch))
+                    .collect();
+                // A program fed by a pipe that needs approval (`pytest |
+                // sort -o out`) is a filter used to write: not granted
+                // alongside another program.
+                let piped_writer = (1..segments.len()).any(|i| matches!(segments[i - 1].op.as_str(), "|" | "|&") && needs[i]);
                 let prefixes: Option<Vec<String>> = segments
                     .iter()
-                    .filter(|s| !crate::shell::segment_read_only(s))
+                    .zip(&needs)
+                    .filter(|(_, needs)| **needs)
+                    .map(|(s, _)| s)
                     .map(|s| {
                         if s.writes_file() || !s.assignments.iter().all(|a| plain_assignment(a)) {
                             return None;
@@ -884,8 +1080,12 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
                 if let Some(mut prefixes) = prefixes {
                     prefixes.sort_unstable();
                     prefixes.dedup();
-                    if let [only] = prefixes.as_slice() {
-                        return SessionGrant::BashPrefix(only.clone());
+                    match prefixes.len() {
+                        1 => return SessionGrant::BashPrefix(prefixes.remove(0)),
+                        // A few programs read as one answer; more is too
+                        // broad to grant at a glance.
+                        2..=3 if !piped_writer => return SessionGrant::BashPrefixes(prefixes),
+                        _ => {}
                     }
                 }
             }
@@ -1021,6 +1221,105 @@ mod tests {
     }
 
     #[test]
+    fn writes_into_the_scratch_directory_never_ask() {
+        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        assert_eq!(e.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/probe.py"})), Decision::Allow);
+        assert!(matches!(e.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/../elsewhere.py"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Write", &json!({"file_path": "src/main.rs"})), Decision::Ask(_)));
+        let heredoc = "cat > /tmp/meccha-u/s1/probe.py <<'EOF'\nimport bpy\nEOF";
+        assert_eq!(e.check("Bash", &json!({"command": heredoc})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "cat > /tmp/other.py <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        // The program run after writing the script still needs approval,
+        // and approving it grants the program, not this exact command.
+        let run = format!("{heredoc}\nblender -b --python /tmp/meccha-u/s1/probe.py 2>&1 | tail -5");
+        assert!(matches!(e.check("Bash", &json!({"command": run})), Decision::Ask(_)));
+        e.remember_session("Bash", &json!({"command": run}));
+        assert_eq!(e.session_grants(), vec![SessionGrant::BashPrefix("blender".into())]);
+        let next = "mkdir -p /tmp/meccha-u/s1/t && cat > /tmp/meccha-u/s1/t/two.py <<'EOF'\nx\nEOF\nblender -b --python /tmp/meccha-u/s1/t/two.py";
+        assert_eq!(e.check("Bash", &json!({"command": next})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "mkdir -p /tmp/meccha-u/s1/t /etc/x"})), Decision::Ask(_)));
+        // Subagents share the scratch directory; plan mode stays read-only.
+        assert_eq!(e.child(PermissionMode::Default).check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Allow);
+        let plan = engine(PermissionMode::Plan).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        assert!(matches!(plan.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn a_variable_the_command_sets_is_judged_by_its_value() {
+        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        let render = "cd cathedral && S=/tmp/meccha-u/s1 && timeout 600 blender -b --python gen.py -- --out $S/look/a.png > ${S}/look/a.log 2>&1 | grep -E 'WROTE|Error' | head";
+        assert!(matches!(e.check("Bash", &json!({"command": render})), Decision::Ask(_)));
+        e.remember_session("Bash", &json!({"command": render}));
+        assert_eq!(e.session_grants(), vec![SessionGrant::BashPrefix("blender".into())]);
+        let next = "S=/tmp/meccha-u/s1; blender -b --python x.py > $S/b.log";
+        assert_eq!(e.check("Bash", &json!({"command": next})), Decision::Allow);
+        // Only literal values of names the environment does not carry.
+        assert!(matches!(e.check("Bash", &json!({"command": "S=/etc; blender -b > $S/passwd"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "PATH=/tmp/meccha-u/s1 && ls"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "T=$HOME && blender > $T/x"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "S=/tmp/meccha-u/s1; echo x > $SX/y"})), Decision::Ask(_)));
+        assert!(catastrophic_reason("Bash", &json!({"command": "D=/ && rm -rf $D"})).is_some());
+    }
+
+    #[test]
+    fn shell_writes_follow_where_the_command_cds_and_the_edit_grant() {
+        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        // `cd scratch && cat > probe.py` writes into scratch.
+        let probe = "cd /tmp/meccha-u/s1 && cat > probe.py <<'EOF'\nimport bpy\nEOF";
+        assert_eq!(e.check("Bash", &json!({"command": probe})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "cd /etc && cat > probe.py <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        // Into the workspace, a shell write is an edit: asked until edits are allowed.
+        let append = "cd cathedral && cat >> gen.py <<'EOF'\nx = 1\nEOF";
+        assert!(matches!(e.check("Bash", &json!({"command": append})), Decision::Ask(_)));
+        e.remember_session("Write", &json!({"file_path": "/work/project/notes.txt"}));
+        assert_eq!(e.session_grants(), vec![SessionGrant::WorkspaceEdits]);
+        assert_eq!(e.check("Bash", &json!({"command": append})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "cat > /etc/x <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "cat > $HOME/x <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        // A file the user's rules guard stays guarded.
+        let settings = PermissionsSettings { deny: vec!["Edit(.env)".into()], ..Default::default() };
+        let guarded = PermissionEngine::new(PathBuf::from("/work/project"), vec![], PermissionMode::AcceptEdits, false, &settings, &[], &[]);
+        assert!(!matches!(guarded.check("Bash", &json!({"command": "echo K=1 > .env"})), Decision::Allow));
+        assert_eq!(guarded.check("Bash", &json!({"command": "echo done > status.txt"})), Decision::Allow);
+    }
+
+    #[test]
+    fn a_chain_of_a_few_programs_grants_each_of_them() {
+        let cwd = Path::new("/work/project");
+        let chain = "python3 -m py_compile build.py && echo OK && timeout 2400 blender -b --python build.py 2>&1 | tail -5";
+        let grant = session_grant("Bash", &json!({"command": chain}), cwd);
+        assert_eq!(grant, SessionGrant::BashPrefixes(vec!["blender".into(), "python3 -m py_compile".into()]));
+        assert_eq!(grant.option_label(), "Yes, and don't ask again for `blender` and `python3 -m py_compile` commands");
+        let e = engine(PermissionMode::Default);
+        e.remember_session("Bash", &json!({"command": chain}));
+        assert_eq!(e.session_grants().len(), 2);
+        assert_eq!(e.check("Bash", &json!({"command": chain})), Decision::Allow);
+        assert_eq!(e.check("Bash", &json!({"command": "blender -b other.blend"})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "blender -b x && make"})), Decision::Ask(_)));
+        // Programs that are never granted by prefix keep it exact.
+        assert!(matches!(session_grant("Bash", &json!({"command": "make && rm -rf build"}), cwd), SessionGrant::Exact { .. }));
+    }
+
+    #[test]
+    fn a_timing_or_priority_wrapper_does_not_hide_the_command() {
+        let cwd = Path::new("/work/project");
+        let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
+        assert_eq!(grant("time blender -b --python build.py 2>&1 | tail -8"), SessionGrant::BashPrefix("blender".into()));
+        assert_eq!(grant("timeout -s KILL 600 make render"), SessionGrant::BashPrefix("make render".into()));
+        assert!(matches!(grant("time"), SessionGrant::Exact { .. }));
+        assert!(matches!(grant("nohup rm -rf build"), SessionGrant::Exact { .. }));
+
+        let e = engine(PermissionMode::Default);
+        e.remember_session("Bash", &json!({"command": "blender -b scene.blend"}));
+        for wrapped in ["time blender -b x.blend", "nice -n 10 blender -b x", "timeout 3600 blender -b x", "nohup time blender -b x"] {
+            assert_eq!(e.check("Bash", &json!({"command": wrapped})), Decision::Allow, "{wrapped}");
+        }
+        for other in ["time python3 x.py", "timeout 60 bash -c blender", "nice blender-tool"] {
+            assert!(matches!(e.check("Bash", &json!({"command": other})), Decision::Ask(_)), "{other}");
+        }
+    }
+
+    #[test]
     fn prefixes_come_from_the_command_shape() {
         let cwd = Path::new("/work/project");
         let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
@@ -1052,7 +1351,6 @@ mod tests {
             "pytest | sort -o out",
             "pytest | sed -n 'w x'",
             "pytest | uniq a b",
-            "make && cargo build",
             "python3 script.py",
             "python3 -c 'import os'",
             "node index.js",
@@ -1069,9 +1367,10 @@ mod tests {
         }
         // Exact grants drop the `cd <cwd> &&`, so the next identical call matches.
         assert_eq!(
-            grant("cd /work/project && make && cargo build"),
-            SessionGrant::Exact { tool: "Bash".into(), target: "make && cargo build".into() }
+            grant("cd /work/project && make && rm -rf build"),
+            SessionGrant::Exact { tool: "Bash".into(), target: "make && rm -rf build".into() }
         );
+        assert_eq!(grant("make && cargo build"), SessionGrant::BashPrefixes(vec!["cargo build".into(), "make".into()]));
 
         let e = engine(PermissionMode::Default);
         e.remember_session("Bash", &json!({"command": "cd /work/project && python3 -m pytest -q 2>&1 | tail -20"}));

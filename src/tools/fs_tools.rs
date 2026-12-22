@@ -49,6 +49,117 @@ pub fn rel_display(cwd: &Path, path: &Path) -> String {
         .unwrap_or_else(|_| resolved.to_string_lossy().replace('\\', "/"))
 }
 
+/// Largest image file shown to the model: base64 must stay under the 5 MB a
+/// request image may take on common APIs.
+const MAX_IMAGE_BYTES: usize = 3_750_000;
+/// Longest image side shown to the model. Vision models downscale anything
+/// larger anyway, and a bigger picture only costs context.
+const MAX_IMAGE_SIDE: u32 = 2_048;
+
+/// The media type and pixel size of a PNG, JPEG, GIF or WebP file, read
+/// from its header.
+pub fn image_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
+    let be32 = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let le16 = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32);
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR") {
+        return Some(("image/png", be32(16)?, be32(20)?));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("image/gif", le16(6)?, le16(8)?));
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        let le24 = |at: usize| bytes.get(at..at + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0]));
+        return match bytes.get(12..16)? {
+            b"VP8 " => Some(("image/webp", le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
+            b"VP8L" => {
+                let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+                Some(("image/webp", (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+            }
+            b"VP8X" => Some(("image/webp", le24(24)? + 1, le24(27)? + 1)),
+            _ => None,
+        };
+    }
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        // Walk the segments to the frame header (SOF0..SOF15 but not DHT,
+        // JPG or DAC), which holds the size.
+        let mut at = 2;
+        while at + 9 < bytes.len() {
+            if bytes[at] != 0xff {
+                return None;
+            }
+            let marker = bytes[at + 1];
+            if marker == 0xff {
+                at += 1;
+                continue;
+            }
+            let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
+            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                let h = u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]) as u32;
+                let w = u16::from_be_bytes([bytes[at + 7], bytes[at + 8]]) as u32;
+                return Some(("image/jpeg", w, h));
+            }
+            at += 2 + len;
+        }
+    }
+    None
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+const IMAGE_ATTACHED: &str = "The image is attached below.";
+
+/// How the transcript sums up a Read of an image: `Viewed image (640x480)`
+/// or `Image too large to view (3840x2160)`. `None` for other reads.
+pub fn image_read_summary(out: &str) -> Option<String> {
+    let first = out.lines().next()?.strip_prefix("Image ")?;
+    let size = first.split(", ").find(|part| part.ends_with(" pixels"))?.trim_end_matches(" pixels");
+    Some(if out.contains(IMAGE_ATTACHED) {
+        format!("Viewed image ({size})")
+    } else {
+        format!("Image too large to view ({size})")
+    })
+}
+
+/// Read of an image file: the picture itself goes to the model when it is
+/// small enough; otherwise the size, and how to get a viewable copy.
+fn read_image(ctx: &ToolContext, path: &Path, bytes: &[u8], (media_type, width, height): (&'static str, u32, u32)) -> ToolOutcome {
+    let shown = rel_display(&ctx.cwd, path);
+    let kind = media_type.trim_start_matches("image/").to_ascii_uppercase();
+    let about = format!("Image {shown}: {kind}, {width}x{height} pixels, {} bytes", bytes.len());
+    if width.max(height) > MAX_IMAGE_SIDE || bytes.len() > MAX_IMAGE_BYTES {
+        return ToolOutcome::ok(format!(
+            "{about}. Too large to view (the limit is {MAX_IMAGE_SIDE} pixels on the longest side and {} MB). To look at it, save a downscaled copy or a crop within those limits (with the program that made it, or any image tool at hand) and Read that.",
+            MAX_IMAGE_BYTES as f64 / 1e6
+        ));
+    }
+    ctx.state.read_files.lock().unwrap().insert(path.to_path_buf());
+    ToolOutcome {
+        output: format!("{about}. {IMAGE_ATTACHED}"),
+        is_error: false,
+        image: Some(crate::provider::Block::Image {
+            media_type: media_type.to_string(),
+            data: base64(bytes),
+            source: shown,
+            width,
+            height,
+        }),
+    }
+}
+
 fn looks_binary(bytes: &[u8]) -> bool {
     let probe = &bytes[..bytes.len().min(8192)];
     probe.contains(&0)
@@ -88,6 +199,9 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(b) => b,
         Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
     };
+    if let Some(info) = image_info(&bytes) {
+        return read_image(ctx, &path, &bytes, info);
+    }
     if looks_binary(&bytes) {
         ctx.state.read_files.lock().unwrap().insert(path.clone());
         return ToolOutcome::ok(format!(
@@ -818,6 +932,55 @@ mod tests {
     use super::*;
     use crate::tools::tests::test_context;
     use serde_json::json;
+
+    /// A valid PNG header (signature + IHDR) for a `w`x`h` image.
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(w.to_be_bytes());
+        bytes.extend(h.to_be_bytes());
+        bytes.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn image_headers_give_type_and_size() {
+        assert_eq!(image_info(&png_header(3840, 2160)), Some(("image/png", 3840, 2160)));
+        assert_eq!(image_info(b"GIF89a\x40\x01\xf0\x00rest"), Some(("image/gif", 320, 240)));
+        // JPEG: SOI, an APP0 segment, then SOF0 with height 600, width 800.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x03, 0x20, 0x03, 0x01,
+        ];
+        assert_eq!(image_info(&jpeg), Some(("image/jpeg", 800, 600)));
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
+        webp.extend([0x7f, 0x07, 0x00, 0x37, 0x04, 0x00]); // 1920 x 1080, minus one
+        assert_eq!(image_info(&webp), Some(("image/webp", 1920, 1080)));
+        assert_eq!(image_info(b"plain text"), None);
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+    }
+
+    #[tokio::test]
+    async fn read_shows_an_image_and_explains_one_too_large_to_show() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("small.png"), png_header(640, 480)).unwrap();
+        std::fs::write(dir.path().join("render.png"), png_header(3840, 2160)).unwrap();
+        let ctx = test_context(dir.path());
+        let small = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "small.png"})).await;
+        assert!(!small.is_error);
+        assert_eq!(image_read_summary(&small.output).as_deref(), Some("Viewed image (640x480)"));
+        match small.image {
+            Some(crate::provider::Block::Image { media_type, source, width, .. }) => {
+                assert_eq!((media_type.as_str(), source.as_str(), width), ("image/png", "small.png", 640));
+            }
+            other => panic!("expected an image, got {other:?}"),
+        }
+        let big = crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "render.png"})).await;
+        assert!(big.image.is_none());
+        assert!(big.output.contains("downscaled copy"), "{}", big.output);
+        assert_eq!(image_read_summary(&big.output).as_deref(), Some("Image too large to view (3840x2160)"));
+        assert_eq!(image_read_summary("     1\tImage of a cat"), None);
+    }
 
     #[tokio::test]
     async fn glob_and_grep_find_files() {

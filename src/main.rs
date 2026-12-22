@@ -269,6 +269,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
             .map(|s| s.id().to_string())
             .or(session_id_hint)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        meccha::permissions::init_scratch_dir(&session_id);
         let start_source = if resume_mode { "resume" } else { "startup" };
         let session_start = hooks
             .run(

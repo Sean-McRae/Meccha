@@ -63,14 +63,78 @@ impl Segment {
 /// Split `command` into segments, or `None` when it uses constructs this
 /// reader does not follow.
 pub fn parse(command: &str) -> Option<Vec<Segment>> {
-    Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: false }.run()
+    Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: false, heredocs: Vec::new() }.run()
+}
+
+/// `segments` with the shell variables they set themselves filled in: a
+/// bare `S=/tmp/work &&` (a literal value) becomes an empty segment, and
+/// `$S` / `${S}` in the words and redirection targets after it are
+/// replaced, so `S=/tmp/w && blender --out $S/a.png` is judged like the
+/// command it runs. Names the environment already has (exported, so they
+/// change what programs see) and ones the shell itself uses keep their
+/// segment as it was; so does a segment with single quotes, where `$S`
+/// may be literal text.
+pub fn bind_variables(segments: &[Segment]) -> Vec<Segment> {
+    const SHELL_NAMES: &[&str] = &[
+        "IFS", "PATH", "CDPATH", "HOME", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "GLOBIGNORE", "PROMPT_COMMAND",
+        "PS1", "PS2", "PS4", "OPTIND", "OPTARG", "HISTFILE", "PWD", "OLDPWD",
+    ];
+    let mut vars: Vec<(String, String)> = Vec::new();
+    segments
+        .iter()
+        .map(|segment| {
+            let mut segment = segment.clone();
+            if !vars.is_empty() && !segment.raw.contains('\'') {
+                let fill = |text: &mut String| {
+                    for (name, value) in vars.iter().rev() {
+                        for pattern in [format!("${{{name}}}"), format!("${name}")] {
+                            let mut from = 0;
+                            while let Some(at) = text[from..].find(&pattern).map(|i| i + from) {
+                                let after = text[at + pattern.len()..].chars().next();
+                                // `$S` must not be the start of `$SX`.
+                                if pattern.ends_with('}') || !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                                    text.replace_range(at..at + pattern.len(), value);
+                                    from = at + value.len();
+                                } else {
+                                    from = at + pattern.len();
+                                }
+                            }
+                        }
+                    }
+                };
+                segment.words.iter_mut().for_each(fill);
+                segment.redirects.iter_mut().for_each(|(_, target)| fill(target));
+                segment.assignments.iter_mut().for_each(fill);
+            }
+            if segment.words.is_empty() && segment.redirects.is_empty() && !segment.assignments.is_empty() && segment.op != "|" && segment.op != "|&" {
+                let literal: Option<Vec<(String, String)>> = segment
+                    .assignments
+                    .iter()
+                    .map(|a| {
+                        let (name, value) = a.split_once('=')?;
+                        let plain = !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && !SHELL_NAMES.contains(&name)
+                            && std::env::var_os(name).is_none()
+                            && !value.contains(['$', '`']);
+                        plain.then(|| (name.to_string(), value.to_string()))
+                    })
+                    .collect();
+                if let Some(literal) = literal {
+                    vars.extend(literal);
+                    segment.assignments.clear();
+                }
+            }
+            segment
+        })
+        .collect()
 }
 
 /// The first segment of `command` and the byte offset where the rest
 /// starts, read even when later parts use constructs [`parse`] refuses
 /// (a here-doc after `cd x &&`). `None` when the command is one segment.
 fn leading_segment(command: &str) -> Option<(Segment, usize)> {
-    let mut parser = Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: true };
+    let mut parser = Parser { src: command, chars: command.char_indices().collect(), pos: 0, first_only: true, heredocs: Vec::new() };
     let mut segments = parser.clone_run()?;
     if segments.len() != 1 || segments[0].op.is_empty() {
         return None;
@@ -85,6 +149,9 @@ struct Parser<'a> {
     pos: usize,
     /// Stop after the first segment's operator.
     first_only: bool,
+    /// Here-docs opened on the current line, whose bodies start after it:
+    /// (delimiter, delimiter quoted, `<<-` strips leading tabs).
+    heredocs: Vec<(String, bool, bool)>,
 }
 
 impl Parser<'_> {
@@ -125,6 +192,9 @@ impl Parser<'_> {
             if let Some(op) = op {
                 let end = self.offset();
                 self.pos += op.chars().count();
+                if op == "\n" {
+                    self.heredoc_bodies()?;
+                }
                 seg.finish(self.src, end, op, &mut segments);
                 if self.first_only && !segments.is_empty() {
                     self.skip_blanks();
@@ -196,7 +266,8 @@ impl Parser<'_> {
                 }
             }
         }
-        if depth > 0 {
+        // A here-doc needs its body and closing line.
+        if depth > 0 || !self.heredocs.is_empty() {
             return None;
         }
         let end = self.src.len();
@@ -239,7 +310,7 @@ impl Parser<'_> {
         op.push(first);
         self.pos += 1;
         match (first, self.peek(0)) {
-            ('<', Some('<')) => return None, // here-doc / here-string
+            ('<', Some('<')) => return self.heredoc(op),
             ('<' | '>', Some('(')) => return None, // process substitution
             ('>', Some('>' | '|')) | ('<', Some('>')) => {
                 op.push(self.peek(0)?);
@@ -257,6 +328,55 @@ impl Parser<'_> {
         }
         let (target, _) = self.word()?;
         Some(Some((op, target)))
+    }
+
+    /// A here-doc operator (`<<EOF`, `<<'EOF'`, `<<-EOF`) after its first
+    /// `<`: the redirection, with the body read after the line ends. Here-
+    /// strings (`<<<`) are not followed.
+    fn heredoc(&mut self, mut op: String) -> Option<Option<(String, String)>> {
+        op.push('<');
+        self.pos += 1;
+        let strip_tabs = self.peek(0) == Some('-');
+        if strip_tabs {
+            op.push('-');
+            self.pos += 1;
+        }
+        if self.peek(0) == Some('<') {
+            return None;
+        }
+        self.skip_blanks();
+        let (delimiter, quoted) = self.word()?;
+        if delimiter.is_empty() {
+            return None;
+        }
+        self.heredocs.push((delimiter.clone(), quoted, strip_tabs));
+        Some(Some((op, delimiter)))
+    }
+
+    /// After a newline: skip the bodies of the line's here-docs, each up to
+    /// its delimiter line. A body the shell expands (unquoted delimiter)
+    /// may run commands through `$( … )` or backquotes, so one with `$` or
+    /// `` ` `` is not followed.
+    fn heredoc_bodies(&mut self) -> Option<()> {
+        for (delimiter, quoted, strip_tabs) in std::mem::take(&mut self.heredocs) {
+            loop {
+                let start = self.offset();
+                if start >= self.src.len() {
+                    return None;
+                }
+                let line_end = self.src[start..].find('\n').map_or(self.src.len(), |i| start + i);
+                let line = &self.src[start..line_end];
+                self.pos += line.chars().count() + usize::from(line_end < self.src.len());
+                let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
+                if line == delimiter {
+                    break;
+                }
+                if !quoted && line.contains(['$', '`']) {
+                    return None;
+                }
+            }
+        }
+        Some(())
     }
 
     /// One word with quotes and escapes resolved, and whether any part of
@@ -886,6 +1006,22 @@ mod tests {
     }
 
     #[test]
+    fn here_doc_bodies_are_data_not_commands() {
+        let cmd = "cat > probe.py <<'EOF'\nimport os; os.system('rm -rf x') | y && z\n$(not run)\nEOF\nblender -b --python probe.py | tail -5";
+        let segments = parse(cmd).unwrap();
+        let words: Vec<String> = segments.iter().map(|s| s.normalized()).collect();
+        assert_eq!(words, vec!["cat", "blender -b --python probe.py", "tail -5"]);
+        assert_eq!(segments[0].redirects, vec![(">".to_string(), "probe.py".to_string()), ("<<".to_string(), "EOF".to_string())]);
+        assert!(segments[0].writes_file());
+        // Unquoted, tab-stripped, two on one line, and a body with no
+        // expansion in it.
+        let two = "cat <<A; cat <<-\"B\"\nplain text\nA\n\t$HOME stays\n\tB\necho done";
+        let words: Vec<String> = parse(two).unwrap().iter().map(|s| s.normalized()).collect();
+        assert_eq!(words, vec!["cat", "cat", "echo done"]);
+        assert!(is_read_only("cat <<'EOF'\nhello\nEOF"));
+    }
+
+    #[test]
     fn refuses_what_it_cannot_follow() {
         for cmd in [
             "cat $(rm x)",
@@ -896,7 +1032,10 @@ mod tests {
             "(ls",
             "ls)",
             "(ls)x",
-            "cat <<EOF\nhi\nEOF",
+            "cat <<EOF\n$(rm x)\nEOF",
+            "cat <<EOF\n`rm x`\nEOF",
+            "cat <<'EOF'\nno end",
+            "cat <<<\"word\"",
             "diff <(ls a) <(ls b)",
             "echo 'unterminated",
             "f() { rm x; }",

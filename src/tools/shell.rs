@@ -28,19 +28,75 @@ fn register_group(pid: Option<u32>) -> Option<i32> {
     Some(pgid)
 }
 
-/// Stop a command and everything it started: SIGTERM now, SIGKILL shortly
-/// after for anything that ignores it.
-pub fn stop_group(pgid: i32) {
+/// `(pid, parent pid, process group)` of every process, from `/proc` or,
+/// where there is none, `ps`.
+fn process_table() -> Vec<(i32, i32, i32)> {
+    if let Ok(entries) = fs::read_dir("/proc") {
+        let table: Vec<(i32, i32, i32)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+                let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+                // `pid (comm) state ppid pgrp …`; comm may hold spaces and parens.
+                let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().skip(1);
+                Some((pid, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+            })
+            .collect();
+        if !table.is_empty() {
+            return table;
+        }
+    }
+    let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid="]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut nums = line.split_whitespace().map(|w| w.parse::<i32>().ok());
+            Some((nums.next()??, nums.next()??, nums.next()??))
+        })
+        .collect()
+}
+
+/// Processes a command's group started that left it: descendants that
+/// moved to a group of their own (`timeout`, `setsid`, job control) and are
+/// not reached by signalling the group. Read before signalling anything,
+/// while the parent links still lead back to the command.
+fn escaped_descendants(pgid: i32, table: &[(i32, i32, i32)]) -> Vec<i32> {
+    let mut tree: Vec<i32> = table.iter().filter(|(_, _, g)| *g == pgid).map(|(pid, _, _)| *pid).collect();
+    let mut at = 0;
+    while at < tree.len() {
+        let parent = tree[at];
+        for (pid, ppid, _) in table {
+            if *ppid == parent && !tree.contains(pid) {
+                tree.push(*pid);
+            }
+        }
+        at += 1;
+    }
+    tree.into_iter().filter(|pid| table.iter().any(|(p, _, g)| p == pid && *g != pgid)).collect()
+}
+
+/// Send `signal` to a command's group and to what escaped it.
+fn signal_tree(pgid: i32, escaped: &[i32], signal: i32) {
     #[cfg(unix)]
     unsafe {
-        libc::killpg(pgid, libc::SIGTERM);
+        libc::killpg(pgid, signal);
+        for pid in escaped {
+            libc::kill(*pid, signal);
+        }
     }
+}
+
+/// Stop a command and everything it started, including processes that
+/// moved to their own group: SIGTERM now, SIGKILL shortly after for
+/// anything that ignores it.
+pub fn stop_group(pgid: i32) {
+    let escaped = escaped_descendants(pgid, &process_table());
+    signal_tree(pgid, &escaped, libc::SIGTERM);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500));
-        #[cfg(unix)]
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
+        signal_tree(pgid, &escaped, libc::SIGKILL);
         COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).retain(|g| *g != pgid);
     });
 }
@@ -50,21 +106,17 @@ pub fn stop_group(pgid: i32) {
 /// exit-signal thread.
 pub fn stop_all_commands() {
     let groups = std::mem::take(&mut *COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()));
-    #[cfg(unix)]
-    unsafe {
-        for g in &groups {
-            libc::killpg(*g, libc::SIGTERM);
-        }
-    }
     if groups.is_empty() {
         return;
     }
+    let table = process_table();
+    let trees: Vec<(i32, Vec<i32>)> = groups.iter().map(|g| (*g, escaped_descendants(*g, &table))).collect();
+    for (g, escaped) in &trees {
+        signal_tree(*g, escaped, libc::SIGTERM);
+    }
     std::thread::sleep(Duration::from_millis(300));
-    #[cfg(unix)]
-    unsafe {
-        for g in &groups {
-            libc::killpg(*g, libc::SIGKILL);
-        }
+    for (g, escaped) in &trees {
+        signal_tree(*g, escaped, libc::SIGKILL);
     }
 }
 
@@ -271,6 +323,7 @@ fn format_process_output(
     ToolOutcome {
         output,
         is_error,
+        image: None,
     }
 }
 
@@ -560,6 +613,23 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2000)).await;
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "grandchild {pid} survived its abandoned command");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_command_takes_along_children_that_left_its_group() {
+        // `timeout` puts what it runs in a process group of its own, out of
+        // reach of a signal to the command's group.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let pidfile = dir.path().join("child.pid");
+        let command = format!("timeout 300 bash -c 'echo $$ > {}; exec sleep 300' | cat", pidfile.display());
+        let input = json!({ "command": command });
+        let call = execute_tool(&ctx, "Bash", &input);
+        let _ = tokio::time::timeout(Duration::from_millis(800), call).await;
+        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "{pid}, run under timeout, survived its abandoned command");
     }
 
     #[tokio::test]

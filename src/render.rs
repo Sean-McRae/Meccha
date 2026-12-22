@@ -617,7 +617,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
                 _ => {}
             },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } => {}
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) => {}
             AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
@@ -958,6 +958,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
+        // Its result shows the mission; raw criteria JSON says nothing here.
         "GoalUpdate" => ("Update Goal".into(), String::new()),
         "Skill" => ("Skill".into(), input_str(input, "skill").to_string()),
         "BashOutput" => (
@@ -1311,7 +1312,10 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
-        "Agent" if output.starts_with("Started background agent") => {
+        "Agent" if output.starts_with("Queued background agent") => {
+            vec![ctx.muted("Queued · starts when a model slot frees up")]
+        }
+        "Agent" if crate::agent::is_background_start(output) => {
             vec![ctx.muted("Running in the background · its report arrives when it finishes")]
         }
         "Agent" => vec![theme::paint_hex(theme::TEXT, "Done", ctx.color)],
@@ -1366,6 +1370,9 @@ fn read_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
             .and_then(|(_, tail)| tail.split(')').next())
             .unwrap_or("");
         return vec![theme::paint_hex(theme::TEXT, &format!("Read binary file ({size})"), color)];
+    }
+    if let Some(summary) = crate::tools::fs_tools::image_read_summary(out) {
+        return vec![theme::paint_hex(theme::TEXT, &summary, color)];
     }
     if out.ends_with("(empty file)") {
         return vec![format!("Read {} lines", bold_num(0, color))];
@@ -4430,7 +4437,6 @@ impl InteractiveUi {
     }
 
     fn running_tool_rows(&self, width: usize) -> Vec<String> {
-        let color = self.color;
         let blink = (self.since(self.turn_started).as_millis() / 500) % 2 == 0;
         let bullet = if blink { theme::MUTED } else { theme::SUBTLE };
         let mut rows = Vec::new();
@@ -4440,25 +4446,34 @@ impl InteractiveUi {
             }
             if tool.header_printed {
                 // The header sits in scrollback right above (it was shown over
-                // a dialog): only its live output continues under it.
-                if self.header_adjacent(tool) && !tool.tail.is_empty() {
-                    rows.extend(self.tail_rows(tool, width));
+                // a dialog): only its live output and elapsed time continue
+                // under it, so a quiet command still shows it is running.
+                if self.header_adjacent(tool) {
+                    rows.extend(self.tool_live_rows(tool, width));
                 }
                 continue;
             }
             rows.push(String::new());
             rows.push(self.header_for(tool, bullet));
-            if !tool.tail.is_empty() {
-                rows.extend(self.tail_rows(tool, width));
-            } else if self.since(tool.started).as_secs() >= 2 {
-                let secs = self.since(tool.started).as_secs();
-                rows.extend(under(
-                    vec![theme::paint_hex(theme::MUTED, &format!("Running… ({})", short_elapsed(secs)), color)],
-                    color,
-                ));
-            }
+            rows.extend(self.tool_live_rows(tool, width));
         }
         rows
+    }
+
+    /// Under a running tool's header: its latest output, or `Running… (5s)`
+    /// alone once it has run a while without printing anything.
+    fn tool_live_rows(&self, tool: &ToolCall, width: usize) -> Vec<String> {
+        if !tool.tail.is_empty() {
+            return self.tail_rows(tool, width);
+        }
+        let secs = self.since(tool.started).as_secs();
+        if secs < 2 {
+            return Vec::new();
+        }
+        under(
+            vec![theme::paint_hex(theme::MUTED, &format!("Running… ({})", short_elapsed(secs)), self.color)],
+            self.color,
+        )
     }
 
     /// A running command's latest lines, dim, under its header, ending with
@@ -4650,6 +4665,7 @@ impl InteractiveUi {
             event,
             AgentEvent::TextDelta(_)
                 | AgentEvent::ThinkingDelta(_)
+                | AgentEvent::ToolInputDelta(_)
                 | AgentEvent::AssistantMessage(_)
                 | AgentEvent::ToolStart { .. }
                 | AgentEvent::ToolResult { .. }
@@ -4675,6 +4691,13 @@ impl InteractiveUi {
             AgentEvent::ThinkingDelta(text) => {
                 self.retry = None;
                 self.feed_thinking(&text)
+            }
+            AgentEvent::ToolInputDelta(chars) => {
+                // The model is writing a tool call (a long file streams for
+                // minutes): its arguments count as output tokens.
+                self.retry = None;
+                self.end_thinking();
+                self.streamed_chars += chars;
             }
             AgentEvent::AssistantMessage(message) => {
                 self.retry = None;
@@ -5080,6 +5103,14 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_background_agent_says_it_waits_for_a_slot() {
+        let rows = |out: &str| super::tool_result_block_rows("Agent", &serde_json::json!({}), out, false, Path::new("/w"), 80, false, false).join("\n");
+        assert!(rows("Queued background agent a1 (research).\n\n[agent_id: a1]").contains("Queued · starts when a model slot frees up"));
+        assert!(rows("Started background agent a1 (research).\n\n[agent_id: a1]").contains("Running in the background"));
+        assert!(crate::agent::is_background_start("Queued background agent a1 (x)"));
+    }
+
+    #[test]
     fn tool_labels_use_friendly_verbs_and_relative_paths() {
         let cwd = Path::new("/work/proj");
         let input = serde_json::json!({"file_path": "/work/proj/src/a.rs"});
@@ -5092,6 +5123,8 @@ mod tests {
         let glob = serde_json::json!({"pattern": "**/*.py", "path": "/work/proj"});
         assert_eq!(tool_label("Glob", &glob, cwd, false), ("Find".into(), "**/*.py".into()));
         assert_eq!(tool_label("Write", &input, cwd, false).0, "Update");
+        let goal = serde_json::json!({"criteria": [{"status": "open", "text": "Render at 4K"}]});
+        assert_eq!(tool_label("GoalUpdate", &goal, cwd, false), ("Update Goal".into(), String::new()));
         let agent = serde_json::json!({"description": "Audit errors"});
         assert_eq!(tool_label("Agent", &agent, cwd, false), ("Task".into(), "Audit errors".into()));
         assert_eq!(tool_label("mcp__gh__issues", &serde_json::json!({}), cwd, false).0, "gh - issues (MCP)");

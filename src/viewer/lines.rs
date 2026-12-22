@@ -282,6 +282,8 @@ impl EventBuilder {
                         call.is_error = *is_error;
                     }
                 }
+                // The tool's result already names the image it showed.
+                Block::Image { .. } => {}
             }
         }
     }
@@ -965,6 +967,9 @@ fn read_rows(out: &str, ctx: &RenderCtx) -> Vec<String> {
     if let Some(rest) = out.strip_prefix("[binary file: ") {
         let size = rest.rsplit_once('(').and_then(|(_, t)| t.split(')').next()).unwrap_or("");
         return vec![theme::paint_hex(theme::TEXT, &format!("Read binary file ({size})"), color)];
+    }
+    if let Some(summary) = crate::tools::fs_tools::image_read_summary(out) {
+        return vec![theme::paint_hex(theme::TEXT, &summary, color)];
     }
     if out.ends_with("(empty file)") {
         return vec![format!("Read {} lines", theme::paint_bold(theme::TEXT, "0", color))];
