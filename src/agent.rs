@@ -1044,9 +1044,16 @@ impl Agent {
                     // model from retrying (the user sees it in the transcript).
                     let target = permission_target(name, &input);
                     let label = if target.is_empty() { name.to_string() } else { format!("{name}({target})") };
+                    // Say what IS allowed, so the model never has to guess
+                    // the rule by trying variants.
+                    let allowed = if name == "Bash" {
+                        " In this session, Bash runs without approval only for read-only commands (for example git status/log/diff/show, ls, cat, head, tail, grep, rg, find, wc), including &&/|/; chains of them without output redirection to files, plus commands matching the session's allow rules."
+                    } else {
+                        ""
+                    };
                     let message = format!(
-                        "Permission denied for {label} ({reason}): this session cannot ask the user for approval. \
-Do not retry this call or a variant of it; continue without it, and mention in your final answer what was skipped."
+                        "Permission denied for {label} ({reason}): this session cannot ask the user for approval.{allowed} \
+Do not retry this call or a variant that changes the same things; use an allowed alternative if one gives what you need, otherwise continue without it and mention in your final answer what was skipped."
                     );
                     return call(Some(ToolOutcome::err(message)), input, pre_context);
                 }
@@ -1859,6 +1866,16 @@ Do not retry this call or a variant of it; continue without it, and mention in y
             }
             empty_response_retries = 0;
 
+            // Arguments follow each tool's schema ("True" → true, "30" → 30),
+            // so a call never silently does something other than intended.
+            let mut response = response;
+            for block in response.content.iter_mut() {
+                if let Block::ToolUse { name, input, .. } = block {
+                    if let Some(def) = request.tools.iter().find(|t| &t.name == name) {
+                        crate::tools::coerce_to_schema(input, &def.input_schema);
+                    }
+                }
+            }
             let tool_uses: Vec<(String, String, Value)> = response
                 .content
                 .iter()

@@ -19,6 +19,12 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## v0.5.1 (2026-12-21)
+
+- `cargo test`: 305 + 5 passed, 2 ignored; release build warning-free.
+- Replication results (v0.4.0 vs fixed build, same tasks): the process-juggling runs reproduced the looping on v0.4.0 only. There were 5 reasoning blocks cut off by the server's budget, one with 82% repeated sentences in its second half; the fixed build had none (at most 8%). v0.4.0's loop detector never fired on these real loops.
+- Live: a stopped headless run's `sleep` child and a background `http.server` are stopped with Meccha; `ps` shows only the program path for `meccha -p "<task>"`, and a `pgrep -f` pattern from the task no longer matches Meccha.
+
 ## v0.5.0 (2026-12-21)
 
 - `cargo test`: 303 + 5 passed, 2 ignored; release build warning-free.

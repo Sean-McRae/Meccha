@@ -113,6 +113,16 @@ extern "C" fn on_exit_signal(signal: libc::c_int) {
 /// SIGHUP, or SIGQUIT, even while a dialog or turn holds the terminal in raw
 /// mode with the cursor hidden. Call once at interactive startup.
 pub fn install_exit_handlers() {
+    install_exit_handlers_for(&[libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT]);
+}
+
+/// Headless runs also stop on Ctrl+C (SIGINT); interactive mode reads Ctrl+C
+/// as a key instead.
+pub fn install_headless_exit_handlers() {
+    install_exit_handlers_for(&[libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGINT]);
+}
+
+fn install_exit_handlers_for(signals: &[libc::c_int]) {
     if STARTUP_TERMIOS.get().is_some() {
         return;
     }
@@ -132,6 +142,7 @@ pub fn install_exit_handlers() {
         loop {
             let n = unsafe { libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
             if n == 1 {
+                crate::tools::shell::stop_all_commands();
                 restore_terminal();
                 if let Some(note) = EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()).clone() {
                     let mut out = std::io::stdout().lock();
@@ -145,7 +156,7 @@ pub fn install_exit_handlers() {
             }
         }
     });
-    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+    for &signal in signals {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_exit_signal as *const () as usize;

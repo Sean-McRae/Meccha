@@ -17,6 +17,73 @@ const LIVE_TAIL_BYTES: usize = 8 * 1024;
 /// result when the user interrupts it.
 static PARTIAL_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 
+/// Process groups of commands Meccha started (each Bash command runs in its
+/// own group, so its children and grandchildren can be stopped together).
+/// Every group still alive is stopped when Meccha exits, however it exits.
+static COMMAND_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn register_group(pid: Option<u32>) -> Option<i32> {
+    let pgid = pid? as i32;
+    COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).push(pgid);
+    Some(pgid)
+}
+
+/// Stop a command and everything it started: SIGTERM now, SIGKILL shortly
+/// after for anything that ignores it.
+pub fn stop_group(pgid: i32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::killpg(pgid, libc::SIGTERM);
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).retain(|g| *g != pgid);
+    });
+}
+
+/// Stop every command Meccha started that is still running (also what they
+/// left running in the background). Called on any exit; safe from the
+/// exit-signal thread.
+pub fn stop_all_commands() {
+    let groups = std::mem::take(&mut *COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()));
+    #[cfg(unix)]
+    unsafe {
+        for g in &groups {
+            libc::killpg(*g, libc::SIGTERM);
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    #[cfg(unix)]
+    unsafe {
+        for g in &groups {
+            libc::killpg(*g, libc::SIGKILL);
+        }
+    }
+}
+
+/// Stops a foreground command's whole group if the call is abandoned
+/// (interrupted turn, timeout). A command that finished keeps its group
+/// registered, so anything it left running is stopped when Meccha exits.
+struct GroupGuard {
+    pgid: Option<i32>,
+    finished: bool,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let (Some(pgid), false) = (self.pgid, self.finished) {
+            stop_group(pgid);
+        }
+    }
+}
+
 /// Take what the interrupted foreground command had printed (its last lines).
 pub fn take_partial_output() -> Option<String> {
     PARTIAL_OUTPUT.lock().unwrap().take()
@@ -99,6 +166,35 @@ fn save_full_output(ctx: &ToolContext, output: &str) -> Option<std::path::PathBu
     Some(path)
 }
 
+/// The signal that ended a process, if one did.
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+/// `SIGTERM (15)`.
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV (crash)",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => "signal",
+    };
+    format!("{name} ({signal})")
+}
+
 /// Why a command ended without an exit code: the signal that killed it, in
 /// words, so the model never has to guess at a bare failure.
 fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<String> {
@@ -106,17 +202,7 @@ fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<
     {
         use std::os::unix::process::ExitStatusExt;
         let signal = status.signal()?;
-        let name = match signal {
-            1 => "SIGHUP",
-            2 => "SIGINT",
-            6 => "SIGABRT",
-            9 => "SIGKILL",
-            11 => "SIGSEGV (crash)",
-            13 => "SIGPIPE",
-            15 => "SIGTERM",
-            _ => "a signal",
-        };
-        let mut note = format!("The command was killed by {name} ({signal}) before it finished.");
+        let mut note = format!("The command was killed by {} before it finished.", signal_name(signal));
         let self_kill = ["pkill", "killall", "pgrep", "kill "].iter().any(|k| command.contains(k)) && command.contains("-f");
         if self_kill || (signal == 15 || signal == 9) && command.contains("kill") {
             note.push_str(
@@ -227,11 +313,13 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(stderr_file))
+            .process_group(0)
             .spawn();
         let child = match child {
             Ok(c) => c,
             Err(err) => return ToolOutcome::err(format!("Failed to start background command: {err}")),
         };
+        register_group(child.id());
         let child_slot = Arc::new(Mutex::new(Some(child)));
         let status = Arc::new(Mutex::new("running".to_string()));
         let waiter_slot = child_slot.clone();
@@ -243,8 +331,11 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 let done = if let Some(child) = guard.as_mut() {
                     match child.try_wait() {
                         Ok(Some(st)) => {
-                            let code = st.code().unwrap_or(-1);
-                            *waiter_status.lock().unwrap() = format!("exited {code}");
+                            *waiter_status.lock().unwrap() = match (st.code(), signal_of(&st)) {
+                                (Some(code), _) => format!("exited {code}"),
+                                (None, Some(sig)) => format!("killed by {}", signal_name(sig)),
+                                (None, None) => "ended".to_string(),
+                            };
                             true
                         }
                         Ok(None) => false,
@@ -301,6 +392,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
+        .process_group(0)
         .kill_on_drop(true);
     let mut child = match command_builder.spawn() {
         Ok(c) => c,
@@ -310,6 +402,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             return ToolOutcome::err(format!("Failed to start bash: {err}"));
         }
     };
+    let mut group = GroupGuard { pgid: register_group(child.id()), finished: false };
     // While it runs, show the command's latest lines live (main agent only),
     // read from the ends of its output files; an interrupt keeps them.
     let live = ctx.event_tx.clone();
@@ -342,9 +435,14 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         *PARTIAL_OUTPUT.lock().unwrap() = None;
     }
     if waited.is_err() {
+        // Timed out: stop the command and everything it started.
+        if let Some(pgid) = group.pgid {
+            stop_group(pgid);
+        }
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
+    group.finished = true;
     let stdout = read_bounded(&stdout_path);
     let stderr = read_bounded(&stderr_path);
     let _ = fs::remove_file(&stdout_path);
@@ -405,6 +503,23 @@ mod tests {
     use crate::tools::execute_tool;
     use crate::tools::tests::test_context;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_abandoned_command_stops_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let marker = format!("meccha-group-test-{}", std::process::id());
+        let pidfile = dir.path().join("child.pid");
+        let command = format!("bash -c 'exec -a {marker} sleep 300' & echo $! > {} ; wait", pidfile.display());
+        let input = json!({ "command": command });
+        let call = execute_tool(&ctx, "Bash", &input);
+        // Abandon the call (as an interrupt does) once the child is running.
+        let _ = tokio::time::timeout(Duration::from_millis(800), call).await;
+        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "grandchild {pid} survived its abandoned command");
+    }
 
     #[tokio::test]
     async fn a_command_that_kills_itself_says_so() {
