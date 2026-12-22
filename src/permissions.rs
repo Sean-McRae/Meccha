@@ -582,9 +582,19 @@ impl PermissionEngine {
         }
         let allow = self.allow.read().unwrap();
         let grants = self.session_allowed.lock().unwrap();
-        segments.iter().all(|segment| {
-            let segment = &without_scratch_writes(segment, &self.cwd, self.scratch());
-            if crate::shell::segment_read_only(segment) || makes_scratch_dirs(segment, &self.cwd, self.scratch()) {
+        // Shell writes are edits: into the scratch directory always, and into
+        // the workspace once edits there are allowed.
+        let edits = self.current_mode() == PermissionMode::AcceptEdits || grants.contains(&SessionGrant::WorkspaceEdits);
+        let ruled = |path: &Path| {
+            let edit = serde_json::json!({ "file_path": path.to_string_lossy() });
+            let rules = |list: &RwLock<Vec<Rule>>| list.read().unwrap().iter().any(|r| r.matches("Edit", &edit, &self.cwd) || r.matches("Write", &edit, &self.cwd));
+            rules(&self.deny) || rules(&self.ask)
+        };
+        let writable = |path: &Path| self.in_scratch(path) || (edits && self.within_workspace(path) && !ruled(path));
+        let dirs = segment_dirs(&segments, &self.cwd);
+        segments.iter().zip(&dirs).all(|(segment, dir)| {
+            let segment = &without_writes_where(segment, dir, &writable);
+            if crate::shell::segment_read_only(segment) || makes_dirs_where(segment, dir, &writable) {
                 return true;
             }
             // Rules and prefixes cover the program, not file writes or
@@ -956,16 +966,46 @@ fn in_dir(path: &Path, dir: Option<&Path>) -> bool {
 /// The segment as far as approval goes: redirections into the scratch
 /// directory write nothing that needs asking about.
 fn without_scratch_writes(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> crate::shell::Segment {
+    without_writes_where(segment, cwd, &|path| in_dir(path, scratch))
+}
+
+/// The segment as far as approval goes: redirections into files that may
+/// be written (`writable`, judged from the directory the segment runs in)
+/// need no asking about.
+fn without_writes_where(segment: &crate::shell::Segment, dir: &Path, writable: &dyn Fn(&Path) -> bool) -> crate::shell::Segment {
     let mut segment = segment.clone();
     segment.redirects.retain(|(op, target)| {
         let writes = op.contains('>') && !target.chars().all(|c| c.is_ascii_digit() || c == '-');
-        !(writes && in_dir(&resolve_user_path(target, cwd), scratch))
+        !(writes && !target.contains('$') && writable(&resolve_user_path(target, dir)))
     });
     segment
 }
 
+/// The directory each segment runs in: the working directory, then where
+/// a plain `cd DIR &&` before it moved (`cd scratch && cat > probe.py`).
+fn segment_dirs(segments: &[crate::shell::Segment], cwd: &Path) -> Vec<PathBuf> {
+    let mut dir = cwd.to_path_buf();
+    segments
+        .iter()
+        .map(|segment| {
+            let here = dir.clone();
+            if let [cd, target] = segment.words.as_slice() {
+                if cd == "cd" && segment.op == "&&" && !target.contains('$') && !target.starts_with('-') {
+                    dir = crate::config::normalize_path(&resolve_user_path(target, &here));
+                }
+            }
+            here
+        })
+        .collect()
+}
+
 /// `mkdir [-p] dir…` with every directory inside the scratch directory.
 fn makes_scratch_dirs(segment: &crate::shell::Segment, cwd: &Path, scratch: Option<&Path>) -> bool {
+    makes_dirs_where(segment, cwd, &|path| in_dir(path, scratch))
+}
+
+/// `mkdir [-p] dir…` with every directory one that may be written.
+fn makes_dirs_where(segment: &crate::shell::Segment, dir: &Path, writable: &dyn Fn(&Path) -> bool) -> bool {
     let [program, args @ ..] = segment.words.as_slice() else { return false };
     let (flags, dirs): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with('-'));
     program == "mkdir"
@@ -973,7 +1013,7 @@ fn makes_scratch_dirs(segment: &crate::shell::Segment, cwd: &Path, scratch: Opti
         && !segment.writes_file()
         && !dirs.is_empty()
         && flags.iter().all(|f| matches!(f.as_str(), "-p" | "-v" | "-pv" | "-vp" | "--parents" | "--verbose"))
-        && dirs.iter().all(|d| in_dir(&resolve_user_path(d, cwd), scratch))
+        && dirs.iter().all(|d| !d.contains('$') && writable(&resolve_user_path(d, dir)))
 }
 
 /// The scope of a "don't ask again" answer for this call. The permission
@@ -993,15 +1033,22 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
             // chained with or piped into read-only ones (`pytest -q 2>&1 |
             // tail -20; pytest --version`): grant that prefix.
             if let Some(segments) = crate::shell::parse(&stripped) {
-                let segments: Vec<_> = segments.iter().map(|s| without_scratch_writes(s, cwd, scratch)).collect();
-                let needs = |s: &crate::shell::Segment| !crate::shell::segment_read_only(s) && !makes_scratch_dirs(s, cwd, scratch);
+                let dirs = segment_dirs(&segments, cwd);
+                let segments: Vec<_> = segments.iter().zip(&dirs).map(|(s, dir)| without_scratch_writes(s, dir, scratch)).collect();
+                let needs: Vec<bool> = segments
+                    .iter()
+                    .zip(&dirs)
+                    .map(|(s, dir)| !crate::shell::segment_read_only(s) && !makes_scratch_dirs(s, dir, scratch))
+                    .collect();
                 // A program fed by a pipe that needs approval (`pytest |
                 // sort -o out`) is a filter used to write: not granted
                 // alongside another program.
-                let piped_writer = segments.windows(2).any(|w| matches!(w[0].op.as_str(), "|" | "|&") && needs(&w[1]));
+                let piped_writer = (1..segments.len()).any(|i| matches!(segments[i - 1].op.as_str(), "|" | "|&") && needs[i]);
                 let prefixes: Option<Vec<String>> = segments
                     .iter()
-                    .filter(|s| needs(s))
+                    .zip(&needs)
+                    .filter(|(_, needs)| **needs)
+                    .map(|(s, _)| s)
                     .map(|s| {
                         if s.writes_file() || !s.assignments.is_empty() {
                             None
@@ -1157,6 +1204,28 @@ mod tests {
         assert_eq!(e.child(PermissionMode::Default).check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Allow);
         let plan = engine(PermissionMode::Plan).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
         assert!(matches!(plan.check("Write", &json!({"file_path": "/tmp/meccha-u/s1/a"})), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn shell_writes_follow_where_the_command_cds_and_the_edit_grant() {
+        let e = engine(PermissionMode::Default).with_scratch(Some(Path::new("/tmp/meccha-u/s1")));
+        // `cd scratch && cat > probe.py` writes into scratch.
+        let probe = "cd /tmp/meccha-u/s1 && cat > probe.py <<'EOF'\nimport bpy\nEOF";
+        assert_eq!(e.check("Bash", &json!({"command": probe})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "cd /etc && cat > probe.py <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        // Into the workspace, a shell write is an edit: asked until edits are allowed.
+        let append = "cd cathedral && cat >> gen.py <<'EOF'\nx = 1\nEOF";
+        assert!(matches!(e.check("Bash", &json!({"command": append})), Decision::Ask(_)));
+        e.remember_session("Write", &json!({"file_path": "/work/project/notes.txt"}));
+        assert_eq!(e.session_grants(), vec![SessionGrant::WorkspaceEdits]);
+        assert_eq!(e.check("Bash", &json!({"command": append})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "cat > /etc/x <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "cat > $HOME/x <<'EOF'\nx\nEOF"})), Decision::Ask(_)));
+        // A file the user's rules guard stays guarded.
+        let settings = PermissionsSettings { deny: vec!["Edit(.env)".into()], ..Default::default() };
+        let guarded = PermissionEngine::new(PathBuf::from("/work/project"), vec![], PermissionMode::AcceptEdits, false, &settings, &[], &[]);
+        assert!(!matches!(guarded.check("Bash", &json!({"command": "echo K=1 > .env"})), Decision::Allow));
+        assert_eq!(guarded.check("Bash", &json!({"command": "echo done > status.txt"})), Decision::Allow);
     }
 
     #[test]
