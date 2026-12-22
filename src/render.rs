@@ -533,7 +533,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
                 _ => {}
             },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } => {}
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) => {}
             AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
@@ -3997,6 +3997,7 @@ impl InteractiveUi {
             event,
             AgentEvent::TextDelta(_)
                 | AgentEvent::ThinkingDelta(_)
+                | AgentEvent::ToolInputDelta(_)
                 | AgentEvent::AssistantMessage(_)
                 | AgentEvent::ToolStart { .. }
                 | AgentEvent::ToolResult { .. }
@@ -4022,6 +4023,13 @@ impl InteractiveUi {
             AgentEvent::ThinkingDelta(text) => {
                 self.retry = None;
                 self.feed_thinking(&text)
+            }
+            AgentEvent::ToolInputDelta(chars) => {
+                // The model is writing a tool call (a long file streams for
+                // minutes): its arguments count as output tokens.
+                self.retry = None;
+                self.end_thinking();
+                self.streamed_chars += chars;
             }
             AgentEvent::AssistantMessage(message) => {
                 self.retry = None;

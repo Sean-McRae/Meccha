@@ -630,10 +630,11 @@ const PROBE_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Tokens in a streamed delta: local servers send about one per delta;
 /// chunkier streams are estimated at four characters per token.
 fn delta_tokens(delta: &Delta) -> u64 {
-    let text = match delta {
-        Delta::Text(t) | Delta::Thinking(t) => t,
+    let chars = match delta {
+        Delta::Text(t) | Delta::Thinking(t) => t.chars().count(),
+        Delta::ToolInput(chars) => *chars,
     };
-    ((text.chars().count() as u64) / 4).max(1)
+    ((chars as u64) / 4).max(1)
 }
 
 /// Fire `k` concurrent short streams and return aggregate output tokens/s.

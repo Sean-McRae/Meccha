@@ -99,6 +99,9 @@ pub enum AgentEvent {
         id: String,
         state: SubagentState,
     },
+    /// Characters of tool-call arguments the model streamed (a long Write
+    /// takes minutes): counted as output, so the turn shows progress.
+    ToolInputDelta(usize),
     /// The last lines a running foreground command printed (main agent only),
     /// shown live under its header.
     ToolProgress {
@@ -1779,10 +1782,17 @@ Do not retry this call or a variant that changes the same things; use an allowed
             let on_delta = move |delta: Delta| match delta {
                 Delta::Text(text) => {
                     let shown = filter_for_delta.lock().unwrap().push(&text);
+                    // Tool-call markup held back from the screen is still
+                    // output the model is writing.
+                    let held = text.chars().count().saturating_sub(shown.chars().count());
                     if !shown.is_empty() {
                         event_tx(&tx_for_delta, AgentEvent::TextDelta(shown));
                     }
+                    if held > 0 {
+                        event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(held));
+                    }
                 }
+                Delta::ToolInput(chars) => event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(chars)),
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
             let tx_for_retry = tx.clone();
@@ -3028,8 +3038,13 @@ async fn run_subagent_inner(
         let mut last_was_thinking = false;
         let mut tokens = StreamedTokens::default();
         while let Some(event) = child_rx.recv().await {
-            if let AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) = &event {
-                if tokens.add(text) {
+            let streamed = match &event {
+                AgentEvent::TextDelta(text) | AgentEvent::ThinkingDelta(text) => Some(text.chars().count()),
+                AgentEvent::ToolInputDelta(chars) => Some(*chars),
+                _ => None,
+            };
+            if let Some(chars) = streamed {
+                if tokens.add(chars) {
                     emit_optional(
                         &parent_tx_forward,
                         AgentEvent::SubagentTokens { id: child_id_forward.clone(), tokens: tokens.total },
@@ -3295,9 +3310,9 @@ struct StreamedTokens {
 }
 
 impl StreamedTokens {
-    /// Count a delta; true when it is time to report.
-    fn add(&mut self, text: &str) -> bool {
-        self.total += ((text.chars().count() as u64) / 4).max(1);
+    /// Count a delta of `chars` characters; true when it is time to report.
+    fn add(&mut self, chars: usize) -> bool {
+        self.total += ((chars as u64) / 4).max(1);
         let due = self
             .last_report
             .map(|at| at.elapsed() >= std::time::Duration::from_millis(250))

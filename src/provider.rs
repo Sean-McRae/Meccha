@@ -231,6 +231,9 @@ impl LlmResponse {
 pub enum Delta {
     Text(String),
     Thinking(String),
+    /// Characters of a tool call's arguments streamed so far in this piece
+    /// (a long Write streams for minutes): progress, not content.
+    ToolInput(usize),
 }
 
 pub type DeltaCallback<'a> = &'a (dyn Fn(Delta) + Send + Sync);
@@ -857,6 +860,9 @@ impl ProviderClient {
                             if let Some(Partial::ToolUse { args, .. }) = blocks.get_mut(&index) {
                                 args.push_str(&part);
                             }
+                            if !part.is_empty() {
+                                on_delta(Delta::ToolInput(part.chars().count()));
+                            }
                         }
                         _ => {}
                     }
@@ -1158,10 +1164,14 @@ impl ProviderClient {
                             }
                         }
                         if let Some(args) = function.get("arguments") {
+                            let before = entry.2.len();
                             match args {
                                 Value::String(s) => entry.2.push_str(s),
                                 other if !other.is_null() => entry.2.push_str(&other.to_string()),
                                 _ => {}
+                            }
+                            if entry.2.len() > before {
+                                on_delta(Delta::ToolInput(entry.2[before..].chars().count()));
                             }
                         }
                     }
@@ -2052,6 +2062,23 @@ mod tests {
         assert!(bodies[0].contains("AAAA"));
         assert!(!bodies[1].contains("AAAA") && bodies[1].contains("does not accept images"));
         assert!(!bodies[2].contains("AAAA"));
+    }
+
+    #[tokio::test]
+    async fn a_streaming_tool_call_reports_its_progress() {
+        let content = "x".repeat(500);
+        let server = MockServer::start(vec![Reply::Tool { name: "Write".into(), input: json!({"file_path": "a.txt", "content": content}) }]).await;
+        let progress = StdMutex::new(0usize);
+        let response = mock_client(&server.url)
+            .stream(&req(), &|d| {
+                if let Delta::ToolInput(chars) = d {
+                    *progress.lock().unwrap() += chars;
+                }
+            })
+            .await
+            .unwrap();
+        assert!(response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })));
+        assert!(*progress.lock().unwrap() > 500, "{}", progress.lock().unwrap());
     }
 
     #[test]
