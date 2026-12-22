@@ -42,7 +42,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Code", "/rewind [n]", "Go back to an earlier prompt (conversation, code, or both)"),
     ("Code", "/checkpoints", "List file changes by prompt"),
     ("Workflow", "/workflow", "Show the optional workflow stations"),
-    ("Workflow", "/goal [goal]", "Set a long-horizon mission and keep working"),
+    ("Workflow", "/goal [goal]", "Set a long-running goal; Meccha works until it is met"),
     ("Workflow", "/spec <task>", "Write a spec with acceptance criteria"),
     ("Workflow", "/research <question>", "Research the web and report with citations"),
     ("Workflow", "/verify [focus]", "Run focused checks and report evidence"),
@@ -54,7 +54,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Agents & tools", "/mcp", "Show MCP server status"),
     ("Agents & tools", "/hooks", "Show configured hooks"),
     ("Agents & tools", "/todos", "Show the current todo list"),
-    ("Agents & tools", "/tasks", "Show background processes and tasks"),
+    ("Agents & tools", "/tasks [stop <id>]", "Show background commands and their output, or stop one"),
     ("Learning", "/learn <lesson>", "Save a lesson for future sessions"),
     ("Learning", "/evolve [name]", "Turn this session into a reusable skill"),
 ];

@@ -54,6 +54,11 @@ pub enum AgentEvent {
         is_error: bool,
     },
     Notice(String),
+    /// The context window filled up: older history is being summarized.
+    Compacting,
+    /// Automatic compaction ended; `summarized` earlier messages were replaced
+    /// by a summary (0 when it did not happen).
+    Compacted { summarized: usize },
     /// A model request failed transiently (connection lost, timeout, 429,
     /// 5xx, a stream cut off) and is retried after `delay_ms`. When
     /// `discarded_partial`, text already streamed for this reply was thrown
@@ -182,6 +187,22 @@ enum MissionGateAction {
     Finish,
     Continue(String),
     FinishWithNote(String),
+}
+
+/// How many earlier messages a compaction summarized, from its report
+/// (`… : 16 earlier messages summarized, …`).
+pub fn compacted_count(report: &str) -> Option<usize> {
+    let (head, _) = report.split_once(" earlier messages summarized")?;
+    head.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The notice when a turn ends with the goal still open: the work is saved
+/// and picks up again with the next message.
+fn stopped_with_open_goal(open: usize) -> String {
+    format!(
+        "Paused with {open} open goal item{} · progress is saved · send a message to continue",
+        if open == 1 { "" } else { "s" }
+    )
 }
 
 pub struct Agent {
@@ -760,13 +781,11 @@ impl Agent {
         // once the history itself is a real share of the window.
         let history = estimate_tokens("", &self.messages);
         if estimated > threshold && self.messages.len() > 2 && history > context_window / 8 {
-            self.emit_tx(
-                tx,
-                AgentEvent::Notice(format!(
-                    "Context is near its limit (~{estimated} / {context_window} tokens). Compacting automatically…"
-                )),
-            );
-            self.compact_internal("auto", tx, true).await?;
+            self.emit_tx(tx, AgentEvent::Compacting);
+            let outcome = self.compact_internal("auto", tx, true).await;
+            let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+            self.emit_tx(tx, AgentEvent::Compacted { summarized });
+            outcome?;
             // Last resort (a huge system prompt or tail): cut long tool
             // outputs so the next request still fits.
             if self.estimate_request_tokens() > threshold {
@@ -2140,7 +2159,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(
-                        "Long-horizon audit returned no report; continuing without blocking.".to_string(),
+                        "Goal audit returned no report · finishing without it".to_string(),
                     ),
                 );
                 None
@@ -2148,7 +2167,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             Err(err) => {
                 self.emit_tx(
                     tx,
-                    AgentEvent::Notice(format!("Long-horizon audit could not run: {err:#}")),
+                    AgentEvent::Notice(format!("Goal audit could not run: {err:#}")),
                 );
                 None
             }
@@ -2189,7 +2208,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(format!(
-                        "Long-horizon mission: {} open item{} remain; continuing (nudge {} of 3)…",
+                        "Goal not met yet · {} open item{} · continuing ({} of 3)",
                         open.len(),
                         if open.len() == 1 { "" } else { "s" },
                         *nudges
@@ -2197,6 +2216,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 );
                 return MissionGateAction::Continue(state.continuation_prompt(&open));
             }
+            self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
             return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&open));
         }
         if *audits >= 2 {
@@ -2208,7 +2228,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         self.emit_tx(
             tx,
             AgentEvent::Notice(format!(
-                "Long-horizon audit: independently verifying the active mission (round {} of 2)…",
+                "Checking the goal is met · independent audit (round {} of 2)",
                 *audits
             )),
         );
@@ -2228,7 +2248,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(
-                        "Long-horizon audit confirmed the mission is complete.".to_string(),
+                        "Goal met · confirmed by an independent audit".to_string(),
                     ),
                 );
                 MissionGateAction::Finish
@@ -2245,6 +2265,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 }
                 let _ = self.persist_harness_state();
                 if *audits >= 2 {
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
+                    );
                     return MissionGateAction::FinishWithNote(format!(
                         "Long-horizon note: the independent audit still reports gaps after {} rounds. Mission state is saved; send another prompt or resume this session to continue.\n\n{}",
                         *audits,
@@ -2254,8 +2278,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(
-                        "Long-horizon audit found gaps; feeding findings back for another pass."
-                            .to_string(),
+                        "The audit found gaps · continuing with its findings".to_string(),
                     ),
                 );
                 MissionGateAction::Continue(harness::audit_feedback_prompt(&report))

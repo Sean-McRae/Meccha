@@ -356,6 +356,11 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let task = BackgroundTask {
             id: id.clone(),
             command: command.to_string(),
+            description: input
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default(),
             output_path: output_path.clone(),
             child: child_slot,
             status,

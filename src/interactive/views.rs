@@ -670,7 +670,14 @@ pub(crate) fn print_resumed(agent: &Agent, color: bool) {
     let count = agent.messages.len();
     write_out("\n");
     // One line: the title gives way to the width.
-    let tail = format!("\" · {count} message{}", if count == 1 { "" } else { "s" });
+    let mut tail = format!("\" · {count} message{}", if count == 1 { "" } else { "s" });
+    // Work picked up after hours or days says how long it rested.
+    if let Some(meta) = agent.session_meta() {
+        let when = relative_time(&meta.updated_at);
+        if when != "just now" {
+            tail.push_str(&format!(" · last active {when}"));
+        }
+    }
     let room = crate::render::block_width().saturating_sub(2 + "Resumed \"".len() + theme::str_width(&tail)).max(12);
     out_note(&format!("Resumed \"{}{tail}", shorten(&title, room - 1)), color);
 }
@@ -861,103 +868,119 @@ pub(crate) fn print_workflow_overview(color: bool) {
     out_note("Every station is optional. Use them in any order, or not at all.", color);
 }
 
-/// The open-work strip printed above the composer, if there is open work.
+/// Background commands still running, oldest first.
+pub(crate) fn running_background(agent: &Agent) -> Vec<crate::tools::BackgroundTask> {
+    let mut tasks: Vec<crate::tools::BackgroundTask> = agent
+        .state
+        .background
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|t| t.status.lock().unwrap().as_str() == "running")
+        .cloned()
+        .collect();
+    tasks.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
+    tasks
+}
+
+/// The open-work strip printed above the composer, if there is open work:
+/// `goal 1 of 3 criteria met · 3 of 5 todos done · next: <todo> · /todos`,
+/// with `1 background task · /tasks` while commands run in the background.
 pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let todos = agent.state.todos.lock().unwrap().clone();
     let mission = agent.state.mission.lock().unwrap().clone();
+    let background = running_background(agent).len();
     // Only surface work that is still open; finished todos and subagents are
     // already in the transcript (and in /todos, /subagents).
     let open_todos = todos
         .iter()
         .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
     let active_mission = mission.as_ref().map(|m| m.status != "done").unwrap_or(false);
-    if !open_todos && !active_mission {
+    if !open_todos && !active_mission && background == 0 {
         return None;
     }
-    let mut parts: Vec<String> = Vec::new();
+    let mut head: Vec<String> = Vec::new();
     if let Some(mission) = mission.as_ref().filter(|_| active_mission) {
         let total = mission.criteria.len();
         let done = mission.done_criteria();
-        parts.push(if total > 0 {
-            format!("goal {done}/{total} · {}", mission.status)
+        let mut part = if total > 0 {
+            format!("goal {done} of {total} met")
         } else {
-            format!("goal · {}", mission.status)
-        });
+            "goal set".to_string()
+        };
+        if mission.status != "active" {
+            part.push_str(&format!(" · {}", mission.status));
+        }
+        head.push(part);
     }
+    let mut next: Option<String> = None;
     if open_todos {
         let status = |t: &serde_json::Value| t.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let done = todos.iter().filter(|t| status(t) == "completed").count();
-        parts.push(format!("{done} of {} todos done", todos.len()));
+        head.push(format!("{done} of {} todos done", todos.len()));
         // Name the open work, so the line reads on its own (after an
         // interrupt it is the only trace of the plan).
-        let next = todos
+        next = todos
             .iter()
             .find(|t| status(t) == "in_progress")
             .or_else(|| todos.iter().find(|t| status(t) == "pending"))
             .and_then(|t| t.get("content").and_then(|v| v.as_str()))
             .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|c| !c.is_empty());
-        let room = crate::render::block_width().saturating_sub(2);
-        let fixed = theme::str_width(&parts.join(" · ")) + " · next:  · /todos".len();
-        if let Some(next) = next.filter(|_| room > fixed + 8) {
-            parts.push(format!("next: {}", theme::truncate_visible(&next, room - fixed)));
-        }
-        parts.push("/todos".to_string());
     }
-    let text = parts.join(" · ");
-    Some(format!("\n{}", theme::status_note(&text, color)))
+    let mut hint: Option<&str> = (open_todos || active_mission).then_some(if open_todos { "/todos" } else { "/goal" });
+    let tasks = (background > 0).then(|| {
+        format!("{background} background task{} · /tasks", if background == 1 { "" } else { "s" })
+    });
+    // The next todo takes the room that is left; on a narrow terminal the
+    // `/todos` hint goes first, then the todo.
+    const MIN_NEXT: usize = 16;
+    let room = crate::render::block_width().saturating_sub(2);
+    let width_of = |hint: Option<&str>| {
+        let parts: Vec<&str> = head.iter().map(String::as_str).chain(hint).chain(tasks.as_deref()).collect();
+        theme::str_width(&parts.join(" · ")) + " · next: ".len()
+    };
+    if next.is_some() && room < width_of(hint) + MIN_NEXT {
+        hint = None;
+    }
+    let fixed = width_of(hint);
+    if let Some(next) = next.filter(|_| room >= fixed + MIN_NEXT) {
+        head.push(format!("next: {}", theme::truncate_visible(&next, room - fixed)));
+    }
+    head.extend(hint.map(str::to_string));
+    head.extend(tasks);
+    Some(format!("\n{}", theme::status_note(&head.join(" · "), color)))
 }
 
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
     let state = agent.harness_state();
     let Some(mission) = &state.mission else {
-        out_note("No active mission · /goal <goal> sets one", color);
+        out_note("No goal set · /goal <goal> sets one", color);
         return;
     };
-    let status_hex = match mission.status.as_str() {
-        "blocked" => theme::ERROR,
-        "done" => theme::SUCCESS,
-        _ => theme::WARNING,
-    };
-    out_heading("Mission", color);
     let total = mission.criteria.len();
     let done = mission.done_criteria();
-    let mut rows: Vec<(&str, String)> = vec![
-        ("goal", mission.goal.trim().to_string()),
-        ("status", theme::paint_hex(status_hex, &mission.status, color)),
-    ];
+    let mut detail = Vec::new();
     if total > 0 {
-        rows.push(("criteria", format!("{done} of {total} done")));
+        detail.push(format!("{done} of {total} met"));
     }
-    if !mission.facts.is_empty() || !mission.artifacts.is_empty() {
-        rows.push((
-            "evidence",
-            format!(
-                "{} fact{} · {} artifact{}",
-                mission.facts.len(),
-                if mission.facts.len() == 1 { "" } else { "s" },
-                mission.artifacts.len(),
-                if mission.artifacts.len() == 1 { "" } else { "s" }
-            ),
-        ));
+    if mission.status != "active" {
+        detail.push(mission.status.clone());
     }
-    out_kv(&rows, color);
+    let facts = mission.facts.len() + mission.artifacts.len();
+    if facts > 0 {
+        detail.push(format!("{facts} finding{} recorded", if facts == 1 { "" } else { "s" }));
+    }
+    out_heading_with("Goal", &detail.join(" · "), color);
     let width = out_width().saturating_sub(8);
+    for part in theme::wrap_plain(mission.goal.trim(), width + 2) {
+        write_out(&format!("    {}\n", theme::paint_hex(theme::TEXT, &part, color)));
+    }
     if !mission.criteria.is_empty() {
         write_out("\n");
         for criterion in mission.criteria.iter().take(12) {
-            let (mark, hex) = match criterion.status.as_str() {
-                "done" => (theme::glyph::CHECK, theme::SUCCESS),
-                "blocked" => (theme::glyph::CROSS, theme::ERROR),
-                "in_progress" => (theme::glyph::TODO_ACTIVE, theme::WARNING),
-                _ => (theme::glyph::TODO_OPEN, theme::MUTED),
-            };
-            let text_hex = if criterion.status == "done" { theme::MUTED } else { theme::TEXT };
-            write_out(&format!(
-                "    {} {}\n",
-                theme::paint_hex(hex, mark, color),
-                theme::paint_hex(text_hex, &theme::truncate_visible(&criterion.text, width), color)
-            ));
+            let text = theme::truncate_visible(&criterion.text, width);
+            write_out(&format!("    {}\n", crate::render::checklist_row(&criterion.status, &text, color)));
         }
         if mission.criteria.len() > 12 {
             write_out(&theme::status_note(&format!("  … +{} more", mission.criteria.len() - 12), color));
@@ -976,9 +999,12 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
                 theme::truncate_visible(item, width)
             ));
         }
+        if items.len() > 5 {
+            write_out(&theme::status_note(&format!("  … +{} more", items.len() - 5), color));
+        }
     }
     write_out("\n");
-    out_note("/goal clear removes the mission", color);
+    out_note("/goal clear removes the goal · todos and tasks stay", color);
 }
 
 pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {

@@ -8,7 +8,7 @@ use crate::permissions::permission_target;
 use crate::render::{render_events, OutputFormat, RenderOptions};
 use crate::sessions::{export_markdown, list_sessions, SessionStore};
 use crate::theme;
-use crate::tools::{list_background_tasks, rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
+use crate::tools::{rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
 use crate::ui::{PermissionChoice, Prompter};
 use anyhow::{anyhow, Result};
 use rustyline::completion::{Completer, Pair};
@@ -330,14 +330,24 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
     let mut failure: Option<anyhow::Error> = None;
+    // The open-work strip last printed. It is printed again after every model
+    // turn, but after a command or a cleared screen only when it changed, so
+    // `/cost`, `/tasks`, `!ls` don't each repeat it.
+    let mut shown_strip: Option<String> = None;
+    let mut strip_due = true;
     loop {
         // A signal (terminal closed, `kill`) exits from another thread; it
         // prints the same resume hint as a normal exit.
         crate::input::set_exit_note(session_saved_line(&agent, false, color));
-        if let Some(strip) = workflow_strip(&agent, color) {
-            fox.before_output();
-            write_out(&strip);
+        let strip = workflow_strip(&agent, color);
+        if strip_due || strip != shown_strip {
+            if let Some(strip) = &strip {
+                fox.before_output();
+                write_out(strip);
+            }
         }
+        shown_strip = strip;
+        strip_due = false;
         let width = composer_width();
         let files = collect_project_files(&agent.runtime.cwd);
         {
@@ -422,6 +432,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 }
                 write_out(&user_echo(&shown, theme::glyph::USER, theme::MUTED, color));
                 if trimmed.starts_with('/') {
+                    let name = trimmed[1..].split_whitespace().next().unwrap_or("");
+                    // A new session or cleared screen shows its open work again.
+                    strip_due = matches!(name, "clear" | "new" | "reset" | "theme" | "resume");
                     match handle_slash(&mut agent, trimmed, color, verbose).await {
                         Ok(true) => break,
                         Ok(false) => {}
@@ -438,6 +451,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 let _ = crate::input::take_leftover();
                 let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
                 turn += 1;
+                strip_due = true;
                 // Messages queued after the model's last step run next, as
                 // their own turn (Claude Code style). After an interrupt they
                 // return to the composer with any unsent draft instead.
@@ -506,6 +520,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool) -> Result<()
                 pending = saved_input;
                 match action {
                     Some(ComposerAction::ClearScreen) => {
+                        strip_due = true;
                         theme::clear_screen(color);
                         print_banner_compact(&agent, color);
                     }
