@@ -19,6 +19,13 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## v0.6.0 (2026-12-22)
+
+- `cargo test`: 362 + 6 passed, 2 ignored; release build warning-free.
+- Real-world gauntlet, driven like a user in the interactive UI, with goals only: a bug fix in a cloned open-source library with a regression test; a full-stack todo app (API, SQLite, frontend, 38 tests, browser E2E); an architecture write-up with subagents; a long-running training job interrupted, rewound and resumed with `meccha -c`. All four were completed correctly. 13 harness bugs were found, fixed with tests, and confirmed by re-runs.
+- Automatic-review retest on the long multi-turn session: 0 thinking blocks cut off by the server's budget in 58, against several on v0.4.0. The review report stayed under its cap and found a real defect.
+- Every UX area was play-tested in tmux at 80, 100 and 140 columns with before/after screenshots: welcome and fox, first run and `/provider`, prose and markdown, long runs and `/tasks`, the scripting surface, keys and clipboard, and the subagent view (steer and stop, checked live against the model).
+
 ## v0.5.1 (2026-12-21)
 
 - `cargo test`: 305 + 5 passed, 2 ignored; release build warning-free.
