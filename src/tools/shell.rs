@@ -265,6 +265,7 @@ fn format_process_output(
     ToolOutcome {
         output,
         is_error,
+        image: None,
     }
 }
 

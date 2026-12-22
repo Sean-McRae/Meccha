@@ -1199,6 +1199,9 @@ fn read_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
             .unwrap_or("");
         return vec![theme::paint_hex(theme::TEXT, &format!("Read binary file ({size})"), color)];
     }
+    if let Some(summary) = crate::tools::fs_tools::image_read_summary(out) {
+        return vec![theme::paint_hex(theme::TEXT, &summary, color)];
+    }
     if out.ends_with("(empty file)") {
         return vec![format!("Read {} lines", bold_num(0, color))];
     }
@@ -3784,7 +3787,6 @@ impl InteractiveUi {
     }
 
     fn running_tool_rows(&self, width: usize) -> Vec<String> {
-        let color = self.color;
         let blink = (self.turn_started.elapsed().as_millis() / 500) % 2 == 0;
         let bullet = if blink { theme::MUTED } else { theme::SUBTLE };
         let mut rows = Vec::new();
@@ -3794,25 +3796,34 @@ impl InteractiveUi {
             }
             if tool.header_printed {
                 // The header sits in scrollback right above (it was shown over
-                // a dialog): only its live output continues under it.
-                if self.header_adjacent(tool) && !tool.tail.is_empty() {
-                    rows.extend(self.tail_rows(tool, width));
+                // a dialog): only its live output and elapsed time continue
+                // under it, so a quiet command still shows it is running.
+                if self.header_adjacent(tool) {
+                    rows.extend(self.live_rows(tool, width));
                 }
                 continue;
             }
             rows.push(String::new());
             rows.push(self.header_for(tool, bullet));
-            if !tool.tail.is_empty() {
-                rows.extend(self.tail_rows(tool, width));
-            } else if tool.started.elapsed().as_secs() >= 2 {
-                let secs = tool.started.elapsed().as_secs();
-                rows.extend(under(
-                    vec![theme::paint_hex(theme::MUTED, &format!("Running… ({})", short_elapsed(secs)), color)],
-                    color,
-                ));
-            }
+            rows.extend(self.live_rows(tool, width));
         }
         rows
+    }
+
+    /// Under a running tool's header: its latest output, or `Running… (5s)`
+    /// alone once it has run a while without printing anything.
+    fn live_rows(&self, tool: &ToolCall, width: usize) -> Vec<String> {
+        if !tool.tail.is_empty() {
+            return self.tail_rows(tool, width);
+        }
+        let secs = tool.started.elapsed().as_secs();
+        if secs < 2 {
+            return Vec::new();
+        }
+        under(
+            vec![theme::paint_hex(theme::MUTED, &format!("Running… ({})", short_elapsed(secs)), self.color)],
+            self.color,
+        )
     }
 
     /// A running command's latest lines, dim, under its header, ending with

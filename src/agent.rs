@@ -317,6 +317,11 @@ pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
                 Block::Thinking { thinking, .. } => chars += thinking.len(),
                 Block::ToolUse { name, input, .. } => chars += name.len() + input.to_string().len(),
                 Block::ToolResult { content, .. } => chars += content.len(),
+                // Vision models charge by area (about 750 pixels a token);
+                // counted as the equivalent characters.
+                Block::Image { width, height, .. } => {
+                    chars += ((*width as usize * *height as usize) / 750).clamp(100, 8_000) * 4
+                }
             }
         }
     }
@@ -1408,6 +1413,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     content: outcome.output,
                     is_error: outcome.is_error,
                 });
+                result_blocks.extend(outcome.image);
             }
             return (self.after_tool_batch(tx, result_blocks).await, false);
         }
@@ -1479,6 +1485,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 content: outcome.output,
                 is_error: outcome.is_error,
             });
+            result_blocks.extend(outcome.image);
         }
         (self.after_tool_batch(tx, result_blocks).await, false)
     }
@@ -1842,7 +1849,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             let has_actionable = response.content.iter().any(|block| match block {
                 Block::Text { text } => !text.trim().is_empty(),
                 Block::ToolUse { .. } => true,
-                Block::ToolResult { .. } => true,
+                Block::ToolResult { .. } | Block::Image { .. } => true,
                 Block::Thinking { .. } => false,
             });
             if !has_actionable {

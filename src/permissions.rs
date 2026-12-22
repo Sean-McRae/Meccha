@@ -693,8 +693,11 @@ pub enum SessionGrant {
 
 impl SessionGrant {
     /// True when a simple command's words fall under this prefix grant.
+    /// A timing or priority wrapper around the command does not change
+    /// what runs: `time blender …` is covered by `blender`.
     fn covers_words(&self, words: &[String]) -> bool {
         let SessionGrant::BashPrefix(prefix) = self else { return false };
+        let words = unwrapped(words);
         let want: Vec<&str> = prefix.split(' ').collect();
         words.len() >= want.len() && want.iter().zip(words).all(|(a, b)| a == b)
     }
@@ -797,12 +800,42 @@ fn is_python(program: &str) -> bool {
         .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
+/// The command a wrapper runs, unchanged except for its timing, priority or
+/// hangup handling: the words after `time`, `timeout 60`, `nice -n 5` or
+/// `nohup` (nested too). Other commands come back as they are.
+pub fn unwrapped(words: &[String]) -> &[String] {
+    let mut rest = words;
+    loop {
+        let Some(program) = rest.first() else { return words };
+        // Options a wrapper takes before the command, and whether each
+        // takes a value as the next word.
+        let (flags_with_value, positional): (&[&str], usize) = match program.as_str() {
+            "time" => (&[], 0),
+            "nohup" => (&[], 0),
+            "nice" => (&["-n", "--adjustment"], 0),
+            "timeout" => (&["-s", "--signal", "-k", "--kill-after"], 1),
+            _ => break,
+        };
+        let mut at = 1;
+        while let Some(word) = rest.get(at).filter(|w| w.starts_with('-') && w.len() > 1) {
+            at += if flags_with_value.contains(&word.as_str()) { 2 } else { 1 };
+        }
+        at += positional;
+        if at >= rest.len() {
+            return words;
+        }
+        rest = &rest[at..];
+    }
+    rest
+}
+
 /// The prefix a "don't ask again" answer grants for one simple command, or
 /// `None` when only the exact command can be granted. Works for any CLI:
 /// the program, then its subcommand when the next word reads like one
 /// (`cargo test`, `make lint`, `kubectl apply`), then the script a runner
 /// subcommand names (`npm run build`). `python -m module` keeps the module.
 pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
+    let words = unwrapped(words);
     let program = words.first()?.as_str();
     let plain = |w: &str| !w.is_empty() && !w.contains(char::is_whitespace) && !w.contains(['"', '\'', '$', '*', '?', '`']);
     if !plain(program) {
@@ -980,6 +1013,25 @@ mod tests {
         assert_eq!(e.session_grants().len(), 2);
         assert!(e.revoke_grant(&SessionGrant::BashPrefix("cargo test".into())));
         assert!(matches!(e.check("Bash", &json!({"command": "cargo test"})), Decision::Ask(_)));
+    }
+
+    #[test]
+    fn a_timing_or_priority_wrapper_does_not_hide_the_command() {
+        let cwd = Path::new("/work/project");
+        let grant = |c: &str| session_grant("Bash", &json!({"command": c}), cwd);
+        assert_eq!(grant("time blender -b --python build.py 2>&1 | tail -8"), SessionGrant::BashPrefix("blender".into()));
+        assert_eq!(grant("timeout -s KILL 600 make render"), SessionGrant::BashPrefix("make render".into()));
+        assert!(matches!(grant("time"), SessionGrant::Exact { .. }));
+        assert!(matches!(grant("nohup rm -rf build"), SessionGrant::Exact { .. }));
+
+        let e = engine(PermissionMode::Default);
+        e.remember_session("Bash", &json!({"command": "blender -b scene.blend"}));
+        for wrapped in ["time blender -b x.blend", "nice -n 10 blender -b x", "timeout 3600 blender -b x", "nohup time blender -b x"] {
+            assert_eq!(e.check("Bash", &json!({"command": wrapped})), Decision::Allow, "{wrapped}");
+        }
+        for other in ["time python3 x.py", "timeout 60 bash -c blender", "nice blender-tool"] {
+            assert!(matches!(e.check("Bash", &json!({"command": other})), Decision::Ask(_)), "{other}");
+        }
     }
 
     #[test]

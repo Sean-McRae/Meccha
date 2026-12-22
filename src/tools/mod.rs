@@ -25,6 +25,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub struct ToolOutcome {
     pub output: String,
     pub is_error: bool,
+    /// A picture for the model to look at, sent after the result.
+    pub image: Option<crate::provider::Block>,
 }
 
 impl ToolOutcome {
@@ -32,6 +34,7 @@ impl ToolOutcome {
         Self {
             output: output.into(),
             is_error: false,
+            image: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl ToolOutcome {
         Self {
             output: output.into(),
             is_error: true,
+            image: None,
         }
     }
 }
@@ -1142,7 +1146,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            "Read a text file from the local filesystem. Returns lines with 1-based line numbers. Use offset and limit for large files. Read a file before editing it. Binary files and secret .env files are refused.",
+            "Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) up to 2048 pixels on the longest side are shown to you, so you can look at a render, plot or screenshot you made; for a larger image you get its size and are told how to view it. Other binary files and secret .env files are refused.",
             json!({
                 "type": "object",
                 "properties": {
