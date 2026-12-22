@@ -179,6 +179,21 @@ fn echo_band() -> Option<String> {
     if light { None } else { Some("2e2e2e".to_string()) }
 }
 
+/// One line of a user turn wrapped to `width`, keeping its leading
+/// indentation on every wrapped row: pasted code and tracebacks keep their
+/// shape. Tabs count as four spaces; very deep indents are capped so text
+/// still has room.
+fn wrap_indented(line: &str, width: usize) -> Vec<String> {
+    let body = line.trim_start();
+    let indent: usize = line[..line.len() - body.len()].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+    let indent = indent.min(width / 2);
+    let pad = " ".repeat(indent);
+    theme::wrap_plain(body, width - indent)
+        .into_iter()
+        .map(|part| if part.is_empty() { part } else { format!("{pad}{part}") })
+        .collect()
+}
+
 /// The user turn as it stays in scrollback: `> prompt`, muted, on a faint band.
 pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool) -> String {
     let width = theme::content_width();
@@ -186,7 +201,7 @@ pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool)
     let mut out = String::new();
     let body_w = width.saturating_sub(4).max(10);
     let mut first = true;
-    for part in text.lines().flat_map(|l| theme::wrap_plain(l, body_w)) {
+    for part in text.lines().flat_map(|l| wrap_indented(l, body_w)) {
         let lead = if first { marker } else { " " };
         first = false;
         let used = 2 + theme::str_width(&part);
@@ -846,6 +861,15 @@ pub(crate) fn _keep(_: AgentEvent, _: Arc<InteractivePrompter>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_text_keeps_its_indentation() {
+        let echo = user_echo("why?\n  File \"a.py\", line 1\n    x = 1\n\tdone", ">", theme::MUTED, false);
+        let rows: Vec<&str> = echo.lines().collect();
+        assert_eq!(rows, vec!["> why?", "    File \"a.py\", line 1", "      x = 1", "      done"]);
+        // Wrapped rows of an indented line stay under its text.
+        assert_eq!(wrap_indented("    aaaa bbbb", 12), vec!["    aaaa", "    bbbb"]);
+    }
 
     #[test]
     fn shell_output_previews_head_and_error_tail() {

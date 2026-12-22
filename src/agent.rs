@@ -19,7 +19,7 @@ use anyhow::{anyhow, Context as _, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -253,6 +253,37 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 const MAX_EMPTY_RESPONSES: usize = 4;
 /// Longest auto-review report handed back to the model.
 const AUTO_REVIEW_REPORT_CHARS: usize = 3_000;
+
+/// How many of a turn's successful shell commands the auto-reviewer is shown.
+const AUTO_REVIEW_COMMANDS: usize = 8;
+
+/// The distinct shell commands in `messages` whose results were not errors,
+/// most recent last, at most [`AUTO_REVIEW_COMMANDS`] of them.
+fn succeeded_commands(messages: &[Message]) -> Vec<String> {
+    let failed: HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, is_error: true, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut commands: Vec<String> = Vec::new();
+    for block in messages.iter().flat_map(|m| &m.content) {
+        let Block::ToolUse { id, name, input } = block else { continue };
+        if name != "Bash" || failed.contains(id.as_str()) {
+            continue;
+        }
+        let Some(command) = input.get("command").and_then(Value::as_str).map(str::trim) else { continue };
+        if command.is_empty() || command.chars().count() > 400 {
+            continue;
+        }
+        commands.retain(|c| c != command);
+        commands.push(command.to_string());
+    }
+    let skip = commands.len().saturating_sub(AUTO_REVIEW_COMMANDS);
+    commands.split_off(skip)
+}
 
 /// A subagent's permission mode: its parent's, unless its definition asks
 /// for a stricter one (read-only Plan, or DontAsk). A definition can narrow
@@ -1584,11 +1615,20 @@ Do not retry this call or a variant that changes the same things; use an allowed
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         files: &[PathBuf],
+        commands: &[String],
     ) -> Option<String> {
         let mut listing = String::new();
         for file in files {
             let rel = crate::tools::fs_tools::rel_display(&self.runtime.cwd, file);
             listing.push_str(&format!("- {rel}\n"));
+        }
+        // The reviewer starts fresh: hand it what this turn already learned
+        // about running things here, so it does not rediscover the setup.
+        if !commands.is_empty() {
+            listing.push_str("\nCommands that ran successfully this turn (they show how to run and test code here; reuse them rather than rediscovering the setup):\n");
+            for command in commands {
+                listing.push_str(&format!("$ {command}\n"));
+            }
         }
         let prompt = format!(
             "Files edited in this turn:\n{listing}\nReview these changes for real defects only: things that make the change wrong for what it was meant to do (incorrect behaviour, crashes, data loss, security holes, regressions). Read the edited files (and related files if needed); use Bash `git diff` if this is a git repository. Report at most the 3 most serious defects you are confident about (Critical or High only), most severe first, each in a few lines: file and line or symbol, a concrete failure scenario, and the smallest fix. Do not report style, naming, refactors, extra features, docs, test ideas, or minor issues: those are not defects. If there are no real defects, reply exactly 'No blocking issues found'."
@@ -1697,6 +1737,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
+        let turn_start = self.messages.len();
         let mut mission_nudges = 0usize;
         let mut mission_open_seen = String::new();
         let mut mission_audits = 0usize;
@@ -1940,7 +1981,8 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     let edited = self.state.edited_this_turn_snapshot();
                     if edited.len() >= 2 {
                         reviewed_this_turn = true;
-                        let report = self.run_auto_review(tx, &edited).await;
+                        let commands = succeeded_commands(&self.messages[turn_start.min(self.messages.len())..]);
+                        let report = self.run_auto_review(tx, &edited, &commands).await;
                         // A clean review needs no reply: the turn is done.
                         let report = report.filter(|r| !r.contains("No blocking issues found"));
                         // The model acts on a short, bounded list: a long
@@ -3323,6 +3365,23 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 mod tests {
     use super::*;
     use crate::mock_server::{MockServer, Reply};
+
+    #[test]
+    fn the_reviewer_sees_the_commands_that_worked() {
+        let call = |id: &str, command: &str| Block::ToolUse {
+            id: id.into(),
+            name: "Bash".into(),
+            input: json!({"command": command}),
+        };
+        let result = |id: &str, is_error: bool| Block::ToolResult { tool_use_id: id.into(), content: String::new(), is_error };
+        let messages = vec![
+            Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")] },
+            Message { role: "user".into(), content: vec![result("a", true), result("b", false)] },
+            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "PYTHONPATH=src python3 -m pytest -q")] },
+            Message { role: "user".into(), content: vec![result("c", false), result("d", false)] },
+        ];
+        assert_eq!(succeeded_commands(&messages), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
+    }
 
     /// A main agent talking to a mock model server.
     fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
