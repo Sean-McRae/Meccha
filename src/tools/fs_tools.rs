@@ -505,6 +505,12 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err(format!("Search path not found: {}", base.display()));
     }
     let glob_pattern = input.get("glob").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    // `!pattern` excludes matching files, as in ripgrep's --glob.
+    let (glob_pattern, glob_excludes) = match glob_pattern.map(|p| (p.strip_prefix('!'), p)) {
+        Some((Some(inner), _)) => (Some(inner.trim()).filter(|p| !p.is_empty()), true),
+        Some((None, p)) => (Some(p), false),
+        None => (None, false),
+    };
     let glob_matcher = match glob_pattern {
         Some(pattern) => match make_glob(pattern) {
             Ok(m) => Some((pattern.to_string(), m)),
@@ -558,7 +564,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| file_name.to_string());
         if let Some((pattern, matcher)) = &glob_matcher {
-            if !glob_matches(matcher, pattern, &rel_to_base, file_name) {
+            if glob_matches(matcher, pattern, &rel_to_base, file_name) == glob_excludes {
                 continue;
             }
         }
@@ -831,6 +837,9 @@ mod tests {
         )
         .await;
         assert!(grep.output.contains("src/main.rs:2"), "{}", grep.output);
+        // A leading `!` excludes, as with ripgrep's --glob.
+        let excluded = crate::tools::execute_tool(&ctx, "Grep", &json!({"pattern": "(?i)hello", "glob": "!*.rs"})).await;
+        assert!(excluded.output.contains("README.md") && !excluded.output.contains("main.rs"), "{}", excluded.output);
         let files = crate::tools::execute_tool(&ctx, "Grep", &json!({"pattern": "HELLO", "-i": true})).await;
         assert!(files.output.contains("README.md"), "{}", files.output);
         let count = crate::tools::execute_tool(

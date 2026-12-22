@@ -154,6 +154,43 @@ pub fn short_names(agents: &[(&str, &str)]) -> Vec<String> {
     names
 }
 
+/// Names already given to agents, by id and description: an agent keeps
+/// its name for its whole life, even as siblings finish and leave the panel
+/// (with one agent left, the words it shared with them would otherwise
+/// become its name: `ui/interactive` turning into `map`).
+static GIVEN_NAMES: Mutex<Vec<((String, String), String)>> = Mutex::new(Vec::new());
+
+/// [`short_names`] for every agent in the panel, reusing each agent's
+/// earlier name and picking new ones only for agents seen for the first time.
+fn stable_names(agents: &[AgentRow]) -> Vec<String> {
+    let fresh = short_names(&agents.iter().map(|a| (a.agent_type.as_str(), a.description.as_str())).collect::<Vec<_>>());
+    let mut given = GIVEN_NAMES.lock().unwrap();
+    let key = |a: &AgentRow| (a.id.clone(), a.description.clone());
+    let mut names: Vec<String> = agents
+        .iter()
+        .map(|a| given.iter().find(|(k, _)| *k == key(a)).map(|(_, n)| n.clone()).unwrap_or_default())
+        .collect();
+    for (index, agent) in agents.iter().enumerate() {
+        if !names[index].is_empty() {
+            continue;
+        }
+        let mut name = fresh[index].clone();
+        let mut k = 2;
+        while names.contains(&name) {
+            name = format!("{}-{k}", theme::truncate_visible(&fresh[index], NAME_MAX - 2));
+            k += 1;
+        }
+        given.push((key(agent), name.clone()));
+        names[index] = name;
+    }
+    // A long session must not grow this without bound.
+    if given.len() > 4096 {
+        let drop = given.len() - 2048;
+        given.drain(..drop);
+    }
+    names
+}
+
 fn file_name(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
     trimmed.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(trimmed)
@@ -312,9 +349,8 @@ pub fn layout(
             order.iter().enumerate().filter(|(p, _)| !chosen.contains(p)).map(|(_, o)| *o).collect();
         (shown, hidden)
     };
-    let names = short_names(
-        &shown.iter().map(|(i, _)| (agents[*i].agent_type.as_str(), agents[*i].description.as_str())).collect::<Vec<_>>(),
-    );
+    let all_names = stable_names(agents);
+    let names: Vec<String> = shown.iter().map(|(i, _)| all_names[*i].clone()).collect();
     let max_depth = shown.iter().map(|(_, d)| *d).max().unwrap_or(0);
     let name_w = names
         .iter()
@@ -780,6 +816,16 @@ pub fn open(target: &Target) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_keeps_its_name_when_its_siblings_leave() {
+        let id = |n: &str| format!("stable-names-test-{n}");
+        let a = AgentRow { id: id("a"), description: "Map agent core subsystem".into(), ..agent("", "", Phase::Running) };
+        let b = AgentRow { id: id("b"), description: "Map UI/interactive subsystem".into(), ..agent("", "", Phase::Running) };
+        let both = stable_names(&[a.clone(), b.clone()]);
+        assert_eq!(both[1], "ui/interactive");
+        assert_eq!(stable_names(&[b]), vec![both[1].clone()]);
+    }
 
     fn agent(id: &str, desc: &str, phase: Phase) -> AgentRow {
         AgentRow {

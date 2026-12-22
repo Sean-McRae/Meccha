@@ -1280,6 +1280,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
     let rows = match ctx.name {
         "Bash" => bash_rows(ctx, out, is_error),
         _ if is_error => error_rows(ctx, out),
+        "BashOutput" => bash_output_rows(ctx, out),
         "Read" => read_rows(ctx, out),
         "Write" if output.starts_with("Overwrote ") => edit_rows(ctx, out),
         "Write" => write_rows(ctx),
@@ -1687,6 +1688,27 @@ fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     // some terminals then drop its trailing (band) cells.
     result.extend(render_diff(&rows, ctx.width.saturating_sub(1), max, color));
     result
+}
+
+/// A background task check: its state (`running · 0m 12s elapsed · 2 KB
+/// output`), then the new output like any command's. The command and log
+/// path the model gets are left out: the header already names the task.
+fn bash_output_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
+    let Some(state) = out
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("Task "))
+        .and_then(|l| Some(l.split_once(" [")?.1.strip_suffix(']')?.to_string()))
+    else {
+        return generic_rows(ctx, out);
+    };
+    let body = out.split_once("\nNew output:\n").map(|(_, b)| b).unwrap_or("");
+    let body = body.split("\n\nStill running.").next().unwrap_or("").trim_end();
+    let mut rows = vec![ctx.muted(&state)];
+    if !body.is_empty() && !body.starts_with("(no new output") {
+        rows.extend(bash_rows(ctx, body, false));
+    }
+    rows
 }
 
 fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
@@ -5046,6 +5068,9 @@ mod tests {
         let agent = serde_json::json!({"description": "Audit errors"});
         assert_eq!(tool_label("Agent", &agent, cwd, false), ("Task".into(), "Audit errors".into()));
         assert_eq!(tool_label("mcp__gh__issues", &serde_json::json!({}), cwd, false).0, "gh - issues (MCP)");
+        // The goal's checklist renders under the header, so it carries no target.
+        let goal = serde_json::json!({"artifacts": ["a.py"], "nextSteps": ["watch"], "criteria": []});
+        assert_eq!(tool_label("GoalUpdate", &goal, cwd, false), ("Update Goal".into(), String::new()));
     }
 
     #[test]
@@ -5122,6 +5147,13 @@ mod tests {
         // A benign non-zero exit (grep found nothing) is not an error.
         let plain = ResultCtx { color: false, ..ctx };
         assert_eq!(bash_rows(&plain, "(no output)\n\nExit code: 1", false), vec!["Exit code 1"]);
+        let check = "Task bg_1 [exited 1 · 0m 02s elapsed · 945 B output]\nCommand: cd /w && python3 server.py\nOutput file: /x/bg_1.log\n\nNew output:\nOSError: [Errno 98] Address already in use";
+        assert_eq!(
+            bash_output_rows(&plain, check),
+            vec!["exited 1 · 0m 02s elapsed · 945 B output", "OSError: [Errno 98] Address already in use"]
+        );
+        let idle = "Task bg_2 [running · 0m 09s elapsed · 0 B output]\nCommand: x\nOutput file: y\n\nNew output:\n(no new output since the last check)\n\nStill running. Check again.";
+        assert_eq!(bash_output_rows(&plain, idle), vec!["running · 0m 09s elapsed · 0 B output"]);
     }
 
     #[test]

@@ -449,8 +449,10 @@ fn last_log_line(path: &Path) -> Option<String> {
 }
 
 /// What a background command is for: its description, else the command.
-fn task_label(task: &crate::tools::BackgroundTask) -> String {
-    let text = if task.description.is_empty() { &task.command } else { &task.description };
+fn task_label(task: &crate::tools::BackgroundTask, cwd: &std::path::Path) -> String {
+    // The command as the user would type it here, without `cd <cwd> &&`.
+    let command = crate::shell::strip_cd_cwd(task.command.trim(), cwd);
+    let text = if task.description.is_empty() { command } else { task.description.as_str() };
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -490,7 +492,7 @@ fn print_tasks(agent: &Agent, color: bool) {
                 "    {} {}  {} {}\n",
                 theme::paint_hex(hex, glyph, color),
                 theme::paint_hex(theme::MUTED, &format!("{:<id_w$}", task.id), color),
-                theme::truncate_visible(&task_label(task), room),
+                theme::truncate_visible(&task_label(task, &agent.runtime.cwd), room),
                 theme::paint_hex(theme::MUTED, &format!("· {state}"), color)
             ));
             if let Some(line) = last_log_line(&task.output_path) {
@@ -570,7 +572,7 @@ async fn stop_background_task(agent: &Agent, id: Option<&str>, color: bool) {
     if outcome.is_error {
         out_err(&outcome.output, color);
     } else {
-        out_ok(&format!("Stopped {id} · {}", task_label(&task)), color);
+        out_ok(&format!("Stopped {id} · {}", task_label(&task, &agent.runtime.cwd)), color);
     }
 }
 
@@ -1535,6 +1537,23 @@ pub(crate) async fn handle_slash(
                 }
             }
             if conversation {
+                // The mission, todos and tasks go back to how they stood when
+                // the prompt was sent (matched newest first, like the log).
+                let same_later = points[index..].iter().filter(|p| p.prompt == point.prompt).count();
+                let snapshot = agent
+                    .prompt_states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (text, _))| *text == point.prompt)
+                    .map(|(i, _)| i)
+                    .rev()
+                    .nth(same_later.saturating_sub(1));
+                if let Some(pos) = snapshot {
+                    let (_, state) = agent.prompt_states[pos].clone();
+                    agent.prompt_states.truncate(pos);
+                    agent.apply_harness_state(state);
+                    let _ = agent.persist_harness_state();
+                }
                 agent.messages.truncate(point.index);
                 if let Some(session) = agent.session.as_mut() {
                     let _ = session.save_snapshot(&agent.messages);

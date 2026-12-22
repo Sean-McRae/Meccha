@@ -19,7 +19,7 @@ use anyhow::{anyhow, Context as _, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -235,6 +235,14 @@ pub struct Agent {
     pub slot: Option<Arc<swarm::AgentSlot>>,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
+    /// The mission, todos and tasks as they stood when each prompt was sent,
+    /// oldest first, keyed by the prompt's text: rewinding the conversation
+    /// to before a prompt restores them too.
+    pub prompt_states: Vec<(String, SessionState)>,
+    /// Results of the current batch's calls that already finished: if the
+    /// turn is interrupted, they are kept instead of being reported as
+    /// interrupted (a todo update that ran stays done).
+    finished_results: std::sync::Mutex<Vec<Block>>,
 }
 
 /// Why a built-in tool's input cannot run: a missing required field, a wrong
@@ -281,6 +289,39 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 const MAX_EMPTY_RESPONSES: usize = 4;
 /// Longest auto-review report handed back to the model.
 const AUTO_REVIEW_REPORT_CHARS: usize = 3_000;
+
+/// How many of a turn's successful shell commands the auto-reviewer is shown.
+const AUTO_REVIEW_COMMANDS: usize = 8;
+
+/// The distinct shell commands in `messages` whose results were not errors,
+/// most recent last, at most [`AUTO_REVIEW_COMMANDS`] of them.
+fn succeeded_commands(messages: &[Message], cwd: &Path) -> Vec<String> {
+    let failed: HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, is_error: true, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut commands: Vec<String> = Vec::new();
+    for block in messages.iter().flat_map(|m| &m.content) {
+        let Block::ToolUse { id, name, input } = block else { continue };
+        if name != "Bash" || failed.contains(id.as_str()) {
+            continue;
+        }
+        let Some(command) = input.get("command").and_then(Value::as_str).map(|c| crate::shell::strip_cd_cwd(c.trim(), cwd).trim()) else {
+            continue;
+        };
+        if command.is_empty() || command.chars().count() > 400 {
+            continue;
+        }
+        commands.retain(|c| c != command);
+        commands.push(command.to_string());
+    }
+    let skip = commands.len().saturating_sub(AUTO_REVIEW_COMMANDS);
+    commands.split_off(skip)
+}
 
 /// A subagent's permission mode: its parent's, unless its definition asks
 /// for a stricter one (read-only Plan, or DontAsk). A definition can narrow
@@ -445,6 +486,8 @@ impl Agent {
             slot: None,
             sent_init: false,
             event_tx: None,
+            prompt_states: Vec::new(),
+            finished_results: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -522,6 +565,11 @@ impl Agent {
 
     pub fn restore_harness_state(&mut self) {
         let state = SessionState::load(&self.session_dir);
+        self.apply_harness_state(state);
+    }
+
+    /// Make `state` the live mission, todos and tasks.
+    pub fn apply_harness_state(&mut self, state: SessionState) {
         *self.state.mission.lock().unwrap() = state.mission;
         *self.state.todos.lock().unwrap() = state.todos;
         *self.state.tasks.lock().unwrap() = state.tasks;
@@ -682,15 +730,19 @@ impl Agent {
                     .collect()
             })
             .unwrap_or_default();
+        let finished = std::mem::take(&mut *self.finished_results.lock().unwrap());
         if pending.is_empty() {
             return;
         }
         let blocks = pending
             .into_iter()
-            .map(|id| Block::ToolResult {
-                tool_use_id: id,
-                content: reason.to_string(),
-                is_error: true,
+            .map(|id| {
+                let done = finished.iter().find(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if *tool_use_id == id));
+                done.cloned().unwrap_or(Block::ToolResult {
+                    tool_use_id: id,
+                    content: reason.to_string(),
+                    is_error: true,
+                })
             })
             .collect();
         let message = Message::user_blocks(blocks);
@@ -1414,6 +1466,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         tool_uses: &[(String, String, Value)],
     ) -> (Vec<Block>, bool) {
         let ctx = self.tool_context();
+        self.finished_results.lock().unwrap().clear();
         // Calls that cannot run in parallel go one at a time: dialog, run,
         // result. Each result lands right under the header its dialog showed.
         let may_parallel = tool_uses.len() > 1
@@ -1443,12 +1496,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     None => execute_tool(&ctx, &call.name, &call.input).await,
                 };
                 let outcome = self.finalize_tool_call(tx, &call, outcome).await;
-                result_blocks.push(Block::ToolResult {
+                let block = Block::ToolResult {
                     tool_use_id: call.id.clone(),
                     content: outcome.output,
                     is_error: outcome.is_error,
-                });
+                };
+                self.finished_results.lock().unwrap().push(block.clone());
+                result_blocks.push(block);
             }
+            self.finished_results.lock().unwrap().clear();
             return (self.after_tool_batch(tx, result_blocks).await, false);
         }
         let mut prepared = Vec::with_capacity(tool_uses.len());
@@ -1514,12 +1570,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 .or_else(|| call.pre_outcome.clone())
                 .unwrap_or_else(|| ToolOutcome::err("Tool did not run."));
             let outcome = self.finalize_tool_call(tx, call, outcome).await;
-            result_blocks.push(Block::ToolResult {
+            let block = Block::ToolResult {
                 tool_use_id: call.id.clone(),
                 content: outcome.output,
                 is_error: outcome.is_error,
-            });
+            };
+            self.finished_results.lock().unwrap().push(block.clone());
+            result_blocks.push(block);
         }
+        self.finished_results.lock().unwrap().clear();
         (self.after_tool_batch(tx, result_blocks).await, false)
     }
 
@@ -1624,11 +1683,20 @@ Do not retry this call or a variant that changes the same things; use an allowed
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         files: &[PathBuf],
+        commands: &[String],
     ) -> Option<String> {
         let mut listing = String::new();
         for file in files {
             let rel = crate::tools::fs_tools::rel_display(&self.runtime.cwd, file);
             listing.push_str(&format!("- {rel}\n"));
+        }
+        // The reviewer starts fresh: hand it what this turn already learned
+        // about running things here, so it does not rediscover the setup.
+        if !commands.is_empty() {
+            listing.push_str("\nCommands that ran successfully this turn (they show how to run and test code here; reuse them rather than rediscovering the setup):\n");
+            for command in commands {
+                listing.push_str(&format!("$ {command}\n"));
+            }
         }
         let prompt = format!(
             "Files edited in this turn:\n{listing}\nReview these changes for real defects only: things that make the change wrong for what it was meant to do (incorrect behaviour, crashes, data loss, security holes, regressions). Read the edited files (and related files if needed); use Bash `git diff` if this is a git repository. Report at most the 3 most serious defects you are confident about (Critical or High only), most severe first, each in a few lines: file and line or symbol, a concrete failure scenario, and the smallest fix. Do not report style, naming, refactors, extra features, docs, test ideas, or minor issues: those are not defects. If there are no real defects, reply exactly 'No blocking issues found'."
@@ -1714,6 +1782,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
         let user_message = Message::user_text(effective_prompt);
+        if self.depth == 0 {
+            self.prompt_states.push((user_message.text().trim().to_string(), self.harness_state()));
+        }
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
@@ -1737,6 +1808,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
+        let turn_start = self.messages.len();
         let mut mission_nudges = 0usize;
         let mut mission_open_seen = String::new();
         let mut mission_audits = 0usize;
@@ -1988,7 +2060,8 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     let edited = self.state.edited_this_turn_snapshot();
                     if edited.len() >= 2 {
                         reviewed_this_turn = true;
-                        let report = self.run_auto_review(tx, &edited).await;
+                        let commands = succeeded_commands(&self.messages[turn_start.min(self.messages.len())..], &self.runtime.cwd);
+                        let report = self.run_auto_review(tx, &edited, &commands).await;
                         // A clean review needs no reply: the turn is done.
                         let report = report.filter(|r| !r.contains("No blocking issues found"));
                         // The model acts on a short, bounded list: a long
@@ -3467,6 +3540,23 @@ mod tests {
     use super::*;
     use crate::mock_server::{MockServer, Reply};
 
+    #[test]
+    fn the_reviewer_sees_the_commands_that_worked() {
+        let call = |id: &str, command: &str| Block::ToolUse {
+            id: id.into(),
+            name: "Bash".into(),
+            input: json!({"command": command}),
+        };
+        let result = |id: &str, is_error: bool| Block::ToolResult { tool_use_id: id.into(), content: String::new(), is_error };
+        let messages = vec![
+            Message { role: "assistant".into(), content: vec![call("a", "python -c 'x'"), call("b", "PYTHONPATH=src python3 -m pytest -q")] },
+            Message { role: "user".into(), content: vec![result("a", true), result("b", false)] },
+            Message { role: "assistant".into(), content: vec![call("c", "git diff"), call("d", "cd /w && PYTHONPATH=src python3 -m pytest -q")] },
+            Message { role: "user".into(), content: vec![result("c", false), result("d", false)] },
+        ];
+        assert_eq!(succeeded_commands(&messages, Path::new("/w")), vec!["git diff", "PYTHONPATH=src python3 -m pytest -q"]);
+    }
+
     /// A main agent talking to a mock model server.
     fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
         let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
@@ -3519,6 +3609,50 @@ mod tests {
             let tokens = body.to_string().len() / 4;
             assert!(tokens < 8_000, "request of ~{tokens} tokens");
         }
+    }
+
+    #[test]
+    fn an_interrupt_keeps_the_results_that_already_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = mock_agent(dir.path(), "http://127.0.0.1:9", 100_000);
+        let call = |id: &str, name: &str| Block::ToolUse { id: id.into(), name: name.into(), input: json!({}) };
+        agent.messages.push(Message { role: "assistant".into(), content: vec![call("t", "TodoWrite"), call("b", "Bash")] });
+        agent.finished_results.lock().unwrap().push(Block::ToolResult {
+            tool_use_id: "t".into(),
+            content: "Updated 5 todos".into(),
+            is_error: false,
+        });
+        agent.abort_interrupted_turn();
+        let results: Vec<(String, bool)> = agent.messages[1]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                Block::ToolResult { content, is_error, .. } => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results[0], ("Updated 5 todos".to_string(), false));
+        assert!(results[1].1 && results[1].0.starts_with("Interrupted"), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn each_prompt_remembers_the_ledger_it_started_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "GoalUpdate".into(), input: json!({"goal": "Train the model"}) },
+            Reply::Text("started".into()),
+            Reply::Text("ok".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        agent.run_turn("train it", &None).await;
+        agent.run_turn("also plot it", &None).await;
+        let states: Vec<(&str, bool)> =
+            agent.prompt_states.iter().map(|(text, state)| (text.as_str(), state.mission.is_some())).collect();
+        // Before "train it" there was no mission; before "also plot it" there was.
+        assert_eq!(states, vec![("train it", false), ("also plot it", true)]);
+        agent.apply_harness_state(agent.prompt_states[0].1.clone());
+        assert!(agent.state.mission.lock().unwrap().is_none());
     }
 
     #[tokio::test]
