@@ -260,6 +260,13 @@ impl AgentScreen {
     }
 
     fn set_phase(&mut self, state: SubagentState) {
+        // Time counts from when it got a slot, as in the agent panel.
+        let was_queued = matches!(self.phase, None | Some(SubagentState::Queued { .. }));
+        if was_queued && !matches!(state, SubagentState::Queued { .. }) && self.events.is_empty() {
+            self.started = Instant::now();
+            self.ui.turn_started = self.started;
+            self.ui.last_activity = self.started;
+        }
         self.ui.verb_override = phase_verb(Some(&state));
         self.phase = Some(state);
     }
