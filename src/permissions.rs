@@ -598,13 +598,16 @@ impl PermissionEngine {
             if crate::shell::segment_read_only(segment) || makes_dirs_where(segment, dir, &writable) {
                 return true;
             }
-            // Rules and prefixes cover the program, not file writes or
-            // environment changes around it.
-            if segment.writes_file() || !segment.assignments.is_empty() {
+            // Rules and prefixes cover the program, not file writes around
+            // it, nor environment changes they do not name.
+            if segment.writes_file() {
                 return false;
             }
+            if !segment.assignments.is_empty() {
+                return grants.iter().any(|grant| grant.covers(segment));
+            }
             allow.iter().any(|rule| rule.matches_bash_text(&segment.raw) || rule.matches_bash_text(&segment.normalized()))
-                || grants.iter().any(|grant| grant.covers_words(&segment.words))
+                || grants.iter().any(|grant| grant.covers(segment))
         })
     }
 
@@ -772,14 +775,21 @@ pub enum SessionGrant {
 }
 
 impl SessionGrant {
-    /// True when a simple command's words fall under this prefix grant.
+    /// True when a simple command falls under this prefix grant. Leading
+    /// `NAME=value` assignments must be exactly the ones the grant names:
+    /// `PYTHONPATH=src python3 -m pytest` covers neither bare `python3 -m
+    /// pytest` with other variables nor the same command with an extra one.
     /// A timing or priority wrapper around the command does not change
     /// what runs: `time blender …` is covered by `blender`.
-    fn covers_words(&self, words: &[String]) -> bool {
+    fn covers(&self, segment: &crate::shell::Segment) -> bool {
         let SessionGrant::BashPrefix(prefix) = self else { return false };
-        let words = unwrapped(words);
         let want: Vec<&str> = prefix.split(' ').collect();
-        words.len() >= want.len() && want.iter().zip(words).all(|(a, b)| a == b)
+        let grant_assignments = want.iter().take_while(|w| crate::shell::is_assignment(w)).count();
+        if grant_assignments != segment.assignments.len() {
+            return false;
+        }
+        let words: Vec<&str> = segment.assignments.iter().map(String::as_str).chain(unwrapped(&segment.words).iter().map(String::as_str)).collect();
+        words.len() >= want.len() && want.iter().zip(&words).all(|(a, b)| a == b)
     }
 
     /// Option text, e.g. ``Yes, and don't ask again for `cargo test` commands``.
@@ -882,6 +892,14 @@ fn subcommand_like(word: &str, cwd: &Path) -> bool {
         && word.len() <= 40
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | ':'))
         && !cwd.join(word).exists()
+}
+
+/// A `NAME=value` assignment whose value is literal text: no expansions,
+/// quotes or spaces, so the grant shows exactly what it sets.
+fn plain_assignment(assignment: &str) -> bool {
+    assignment.split_once('=').is_some_and(|(_, value)| {
+        !value.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '`' | '*' | '?' | '\\'))
+    })
 }
 
 fn is_python(program: &str) -> bool {
@@ -1051,11 +1069,12 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
                     .filter(|(_, needs)| **needs)
                     .map(|(s, _)| s)
                     .map(|s| {
-                        if s.writes_file() || !s.assignments.is_empty() {
-                            None
-                        } else {
-                            command_prefix(&s.words, cwd)
+                        if s.writes_file() || !s.assignments.iter().all(|a| plain_assignment(a)) {
+                            return None;
                         }
+                        // The assignments the user saw are part of the grant.
+                        let program = command_prefix(&s.words, cwd)?;
+                        Some(s.assignments.iter().map(String::as_str).chain([program.as_str()]).collect::<Vec<_>>().join(" "))
                     })
                     .collect();
                 if let Some(mut prefixes) = prefixes {
@@ -1175,6 +1194,24 @@ mod tests {
         ));
         assert!(matches!(e.check("Bash", &json!({"command": "cargo test > out.txt"})), Decision::Ask(_)));
         assert!(matches!(e.check("Bash", &json!({"command": "RUSTFLAGS=x cargo test"})), Decision::Ask(_)));
+        // A grant made with variables set covers that same environment only.
+        assert_eq!(
+            session_grant("Bash", &json!({"command": "PYTHONPATH=src python3 -m pytest -q 2>&1 | tail -3"}), cwd),
+            SessionGrant::BashPrefix("PYTHONPATH=src python3 -m pytest".into())
+        );
+        e.remember_session("Bash", &json!({"command": "PYTHONPATH=src python3 -m pytest tests/a.py -q"}));
+        assert_eq!(e.check("Bash", &json!({"command": "PYTHONPATH=src python3 -m pytest -x | tail -5"})), Decision::Allow);
+        assert!(matches!(e.check("Bash", &json!({"command": "python3 -m pytest"})), Decision::Ask(_)));
+        assert!(matches!(e.check("Bash", &json!({"command": "PYTHONPATH=lib python3 -m pytest"})), Decision::Ask(_)));
+        assert!(matches!(
+            e.check("Bash", &json!({"command": "PYTHONPATH=src LD_PRELOAD=x.so python3 -m pytest"})),
+            Decision::Ask(_)
+        ));
+        assert!(matches!(
+            session_grant("Bash", &json!({"command": "PYTHONPATH=$(pwd)/src python3 -m pytest"}), cwd),
+            SessionGrant::Exact { .. }
+        ));
+        assert!(e.revoke_grant(&SessionGrant::BashPrefix("PYTHONPATH=src python3 -m pytest".into())));
         assert!(matches!(e.check("Bash", &json!({"command": "\"cargo test\" x"})), Decision::Ask(_)));
         e.remember_session("Edit", &json!({"file_path": "src/a.rs"}));
         assert_eq!(e.check("Write", &json!({"file_path": "src/b.rs"})), Decision::Allow);
@@ -1295,6 +1332,7 @@ mod tests {
         assert_eq!(prefix("python3.12 -m mypy src"), "python3.12 -m mypy");
         assert_eq!(prefix("cargo test 2>&1 | tail -5"), "cargo test");
         assert_eq!(prefix("cargo test 2>&1"), "cargo test");
+        assert_eq!(prefix("FOO=1 make -j4"), "FOO=1 make");
         assert_eq!(prefix("npm test | grep -v warn | head -n 40"), "npm test");
         assert_eq!(prefix("npm run build -- --watch"), "npm run build");
         assert_eq!(prefix("uv run pytest -x"), "uv run pytest");
@@ -1320,7 +1358,7 @@ mod tests {
             "sudo make install",
             "rm -rf build",
             "git -C x commit",
-            "FOO=1 make",
+            "FOO=$HOME make",
             "make > log.txt",
             "cat $(which x)",
             "xargs make",

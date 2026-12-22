@@ -220,12 +220,13 @@ pub(crate) fn banner_lines(
         theme::paint_hex(theme::MUTED, &format!("v{VERSION}"), color)
     );
     let model_line = model_host_line(model, host);
-    let mut lines = vec![
-        (title_plain, title),
-        (String::new(), String::new()),
-        (format!("  {model_line}"), format!("  {}", theme::paint_hex(theme::MUTED, &model_line, color))),
-        (format!("  {cwd}"), format!("  {}", theme::paint_hex(theme::MUTED, cwd, color))),
-    ];
+    let mut lines = vec![(title_plain, title), (String::new(), String::new())];
+    // With nothing configured, the built-in default host is not a choice the
+    // user made: naming it beside "No provider configured" only confuses.
+    if !model_line.is_empty() {
+        lines.push((format!("  {model_line}"), format!("  {}", theme::paint_hex(theme::MUTED, &model_line, color))));
+    }
+    lines.push((format!("  {cwd}"), format!("  {}", theme::paint_hex(theme::MUTED, cwd, color))));
     if let Some((summary, next)) = problem {
         let warn = format!("{} {summary}", theme::glyph::WARN);
         lines.push((String::new(), String::new()));
@@ -266,15 +267,44 @@ fn needs_init(cwd: &Path) -> bool {
 const FOX_GAP: usize = 3;
 /// Narrowest text column worth showing next to the fox (the title is 27).
 const FOX_MIN_TEXT: usize = 30;
+/// The fox's corner of the welcome box. The box keeps this size whatever
+/// the fox's own size; the fox sits centered in it.
+const FOX_SLOT_COLS: usize = 30;
+const FOX_SLOT_ROWS: usize = 11;
+/// On a narrow terminal the corner gives up width down to the fox and a
+/// column either side, before the box drops the fox.
+const FOX_SLOT_MIN_COLS: usize = crate::mascot::WIDTH + 2;
+/// Terminal rows the box, a tip and the composer need to still leave room
+/// for the conversation when the box has the fox in it.
+const FOX_MIN_TERM_ROWS: usize = FOX_SLOT_ROWS + 12;
 
-/// Lay the fox's rows to the left of the welcome text: text vertically
-/// centered on the fox (or the fox on top when the text is taller).
-/// Returns the merged lines and the fox's first content row.
-pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)]) -> (Vec<(String, String)>, usize) {
-    let height = fox.len().max(text.len());
+/// Width of the fox's corner in a box at most `max_width` wide, or `None`
+/// when there is no room for the fox beside the text.
+pub(crate) fn fox_slot_cols(max_width: usize) -> Option<usize> {
+    let cols = max_width.saturating_sub(4 + FOX_GAP + FOX_MIN_TEXT).min(FOX_SLOT_COLS);
+    (cols >= FOX_SLOT_MIN_COLS).then_some(cols)
+}
+
+/// Whether a terminal this tall has room for the box with the fox (unknown
+/// size: yes).
+pub(crate) fn fox_tall_enough(term_rows: Option<usize>) -> bool {
+    term_rows.is_none_or(|rows| rows >= FOX_MIN_TERM_ROWS)
+}
+
+/// Lay the fox's rows to the left of the welcome text, in a corner `slot`
+/// columns wide and at least [`FOX_SLOT_ROWS`] tall: the fox centered in
+/// it, the text vertically centered beside it (or the fox centered on the
+/// text when the text is taller). Returns the merged lines and the fox's
+/// first content row and its column within the corner.
+pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)], slot: usize) -> (Vec<(String, String)>, usize, usize) {
+    let width = crate::mascot::WIDTH;
+    let slot = slot.max(width);
+    let height = FOX_SLOT_ROWS.max(fox.len()).max(text.len());
     let text_top = (height - text.len()) / 2;
     let fox_top = (height - fox.len()) / 2;
-    let blank = " ".repeat(crate::mascot::WIDTH);
+    let left = (slot - width) / 2;
+    let blank = " ".repeat(slot);
+    let (lpad, rpad) = (" ".repeat(left), " ".repeat(slot - width - left));
     let gap = " ".repeat(FOX_GAP);
     let lines = (0..height)
         .map(|row| {
@@ -284,13 +314,14 @@ pub(crate) fn fox_beside(fox: &[String], text: &[(String, String)]) -> (Vec<(Str
                 .and_then(|i| text.get(i))
                 .cloned()
                 .unwrap_or_default();
-            (
-                format!("{blank}{gap}{plain}"),
-                format!("{}{gap}{styled}", art.map(String::as_str).unwrap_or(&blank)),
-            )
+            let corner = match art {
+                Some(art) => format!("{lpad}{art}{rpad}"),
+                None => blank.clone(),
+            };
+            (format!("{blank}{gap}{plain}"), format!("{corner}{gap}{styled}"))
         })
         .collect();
-    (lines, fox_top)
+    (lines, fox_top, left)
 }
 
 /// Rows from the fox's top row down to the cursor after the welcome box:
@@ -390,19 +421,22 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
     // As wide as the composer rules at most, so the two line up.
     let max_width = composer_width().max(20);
     let motion = crate::mascot::current_motion(color);
-    let text_width = max_width.saturating_sub(4 + crate::mascot::WIDTH + FOX_GAP);
     // Narrow or short terminals get the text-only box.
-    let with_fox = motion != crate::mascot::Motion::Hidden
-        && text_width >= FOX_MIN_TEXT
-        && crate::mascot::tall_enough(crate::mascot::term_rows());
+    let slot = fox_slot_cols(max_width)
+        .filter(|_| motion != crate::mascot::Motion::Hidden && fox_tall_enough(crate::mascot::term_rows()));
+    let with_fox = slot.is_some();
+    let text_width = max_width.saturating_sub(4 + slot.unwrap_or(0) + FOX_GAP);
     let inner = if with_fox { text_width } else { max_width.saturating_sub(4) };
     // Two columns of indent: a long path fills the box to the rule width.
     let cwd = cwd_line(agent, inner.saturating_sub(2));
     let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
-    let problem_text = problem.as_ref().map(|p| (p.summary(), p.next_step()));
+    let problem_text = problem.as_ref().map(|p| (p.summary(), p.repl_step()));
+    let unconfigured = problem == Some(crate::setup::ProviderProblem::NotConfigured);
+    let (shown_model, shown_host) =
+        if unconfigured { (String::new(), String::new()) } else { (agent.model.clone(), provider_host(agent)) };
     let mut lines = banner_lines(
-        &agent.model,
-        &provider_host(agent),
+        &shown_model,
+        &shown_host,
         &cwd,
         problem_text.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
         inner,
@@ -424,11 +458,12 @@ pub(crate) fn print_banner(agent: &Agent, color: bool) -> WelcomeFox {
                 *plain = theme::truncate_visible(plain, text_width);
             }
         }
-        let (merged, fox_top) = fox_beside(&rows, &lines);
+        let (merged, fox_top, fox_left) = fox_beside(&rows, &lines, slot.unwrap_or(FOX_SLOT_COLS));
         let rows_up = fox_rows_up(merged.len(), fox_top);
         lines = merged;
         if motion == crate::mascot::Motion::Animated {
-            fox.spot = Some(FoxSpot { rows_up, col: 2, shown: rows, painter });
+            // Inside the border and its one column of padding.
+            fox.spot = Some(FoxSpot { rows_up, col: 2 + fox_left, shown: rows, painter });
         }
     }
     write_out(&format!("\n{}", content_box(&lines, theme::BRAND, max_width, color)));
@@ -512,7 +547,7 @@ fn replay_agent_block(call: &crate::viewer::lines::ToolCall, records: &[Subagent
     let (status, report, duration, uses) = match record {
         Some(r) => {
             let status = match r.status.as_str() {
-                "done" | "interrupted" => r.status.clone(),
+                "done" | "interrupted" | "stopped" => r.status.clone(),
                 // Still running when the session was saved: it did not finish.
                 "running" => "interrupted".to_string(),
                 _ => "error".to_string(),
@@ -670,7 +705,14 @@ pub(crate) fn print_resumed(agent: &Agent, color: bool) {
     let count = agent.messages.len();
     write_out("\n");
     // One line: the title gives way to the width.
-    let tail = format!("\" · {count} message{}", if count == 1 { "" } else { "s" });
+    let mut tail = format!("\" · {count} message{}", if count == 1 { "" } else { "s" });
+    // Work picked up after hours or days says how long it rested.
+    if let Some(meta) = agent.session_meta() {
+        let when = relative_time(&meta.updated_at);
+        if when != "just now" {
+            tail.push_str(&format!(" · last active {when}"));
+        }
+    }
     let room = crate::render::block_width().saturating_sub(2 + "Resumed \"".len() + theme::str_width(&tail)).max(12);
     out_note(&format!("Resumed \"{}{tail}", shorten(&title, room - 1)), color);
 }
@@ -861,33 +903,45 @@ pub(crate) fn print_workflow_overview(color: bool) {
     out_note("Every station is optional. Use them in any order, or not at all.", color);
 }
 
-/// The open-work strip printed above the composer, if there is open work.
+/// Background commands still running, oldest first.
+pub(crate) fn running_background(agent: &Agent) -> Vec<crate::tools::BackgroundTask> {
+    let mut tasks: Vec<crate::tools::BackgroundTask> = agent
+        .state
+        .background
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|t| t.status.lock().unwrap().as_str() == "running")
+        .cloned()
+        .collect();
+    tasks.sort_by_key(|t| t.id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
+    tasks
+}
+
+/// The open-work strip printed above the composer, if there is open work:
+/// `goal 1 of 3 criteria met · 3 of 5 todos done · next: <todo> · /todos`,
+/// with `1 background task · /tasks` while commands run in the background.
 pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let todos = agent.state.todos.lock().unwrap().clone();
     let mission = agent.state.mission.lock().unwrap().clone();
+    let background = running_background(agent).len();
     // Only surface work that is still open; finished todos and subagents are
     // already in the transcript (and in /todos, /subagents).
     let open_todos = todos
         .iter()
         .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
     let active_mission = mission.as_ref().map(|m| m.status != "done").unwrap_or(false);
-    if !open_todos && !active_mission {
+    if !open_todos && !active_mission && background == 0 {
         return None;
     }
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(mission) = mission.as_ref().filter(|_| active_mission) {
-        let total = mission.criteria.len();
-        let done = mission.done_criteria();
-        parts.push(if total > 0 {
-            format!("goal {done}/{total} · {}", mission.status)
-        } else {
-            format!("goal · {}", mission.status)
-        });
-    }
-    if open_todos {
+    let goal = mission.as_ref().filter(|_| active_mission).map(|mission| StripGoal {
+        done: mission.done_criteria(),
+        total: mission.criteria.len(),
+        status: (mission.status != "active").then(|| mission.status.clone()),
+    });
+    let todo_counts = open_todos.then(|| {
         let status = |t: &serde_json::Value| t.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let done = todos.iter().filter(|t| status(t) == "completed").count();
-        parts.push(format!("{done} of {} todos done", todos.len()));
         // Name the open work, so the line reads on its own (after an
         // interrupt it is the only trace of the plan).
         let next = todos
@@ -897,67 +951,113 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
             .and_then(|t| t.get("content").and_then(|v| v.as_str()))
             .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|c| !c.is_empty());
-        let room = crate::render::block_width().saturating_sub(2);
-        let fixed = theme::str_width(&parts.join(" · ")) + " · next:  · /todos".len();
-        if let Some(next) = next.filter(|_| room > fixed + 8) {
-            parts.push(format!("next: {}", theme::truncate_visible(&next, room - fixed)));
-        }
-        parts.push("/todos".to_string());
-    }
-    let text = parts.join(" · ");
+        (done, todos.len(), next)
+    });
+    // The room `status_note` leaves after its indent, so the line never wraps.
+    let room = crate::render::block_width().min(theme::content_width().saturating_sub(1)).saturating_sub(2);
+    let text = strip_text(goal.as_ref(), todo_counts.as_ref(), background, room);
     Some(format!("\n{}", theme::status_note(&text, color)))
+}
+
+pub(crate) struct StripGoal {
+    done: usize,
+    total: usize,
+    /// `blocked` (shown when not active).
+    status: Option<String>,
+}
+
+/// The open-work strip's text in `room` columns. The next todo is what the
+/// line is for, so it keeps at least a readable stretch: when the full
+/// wording leaves too little room, the `/todos` hint goes first, then the
+/// counts take their short forms (`goal 1/3 · todos 2/5 · … · 1 in
+/// background · /tasks`); only if even that is too wide does the todo go.
+fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<String>)>, background: usize, room: usize) -> String {
+    const MIN_NEXT: usize = 16;
+    let parts = |short: bool, hint: bool| -> (Vec<String>, Vec<String>) {
+        let mut head = Vec::new();
+        if let Some(goal) = goal {
+            let mut part = match (goal.total, short) {
+                (0, _) => "goal set".to_string(),
+                (total, false) => format!("goal {} of {total} met", goal.done),
+                (total, true) => format!("goal {}/{total}", goal.done),
+            };
+            if let Some(status) = &goal.status {
+                part.push_str(&format!(" · {status}"));
+            }
+            head.push(part);
+        }
+        if let Some((done, total, _)) = todos {
+            head.push(if short { format!("todos {done}/{total}") } else { format!("{done} of {total} todos done") });
+        }
+        let mut tail = Vec::new();
+        if hint && (todos.is_some() || goal.is_some()) {
+            tail.push(if todos.is_some() { "/todos" } else { "/goal" }.to_string());
+        }
+        if background > 0 {
+            let label = match (short, background) {
+                (false, 1) => "1 background task".to_string(),
+                (false, n) => format!("{n} background tasks"),
+                (true, n) => format!("{n} in background"),
+            };
+            tail.push(format!("{label} · /tasks"));
+        }
+        (head, tail)
+    };
+    let join = |head: &[String], next: Option<String>, tail: &[String]| {
+        head.iter().cloned().chain(next).chain(tail.iter().cloned()).collect::<Vec<_>>().join(" · ")
+    };
+    let next = todos.and_then(|(_, _, next)| next.as_deref());
+    if let Some(next) = next {
+        for (short, hint) in [(false, true), (false, false), (true, false)] {
+            let (head, tail) = parts(short, hint);
+            let fixed = theme::str_width(&join(&head, Some("next: ".to_string()), &tail));
+            if room >= fixed + MIN_NEXT {
+                let shown = format!("next: {}", theme::truncate_visible(next, room - fixed));
+                return join(&head, Some(shown), &tail);
+            }
+        }
+    }
+    // No todo to name, or no room for it: the longest wording that fits.
+    for (short, hint) in [(false, true), (false, false), (true, false)] {
+        let (head, tail) = parts(short, hint);
+        let text = join(&head, None, &tail);
+        if theme::str_width(&text) <= room {
+            return text;
+        }
+    }
+    let (head, tail) = parts(true, false);
+    join(&head, None, &tail)
 }
 
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
     let state = agent.harness_state();
     let Some(mission) = &state.mission else {
-        out_note("No active mission · /goal <goal> sets one", color);
+        out_note("No goal set · /goal <goal> sets one", color);
         return;
     };
-    let status_hex = match mission.status.as_str() {
-        "blocked" => theme::ERROR,
-        "done" => theme::SUCCESS,
-        _ => theme::WARNING,
-    };
-    out_heading("Mission", color);
     let total = mission.criteria.len();
     let done = mission.done_criteria();
-    let mut rows: Vec<(&str, String)> = vec![
-        ("goal", mission.goal.trim().to_string()),
-        ("status", theme::paint_hex(status_hex, &mission.status, color)),
-    ];
+    let mut detail = Vec::new();
     if total > 0 {
-        rows.push(("criteria", format!("{done} of {total} done")));
+        detail.push(format!("{done} of {total} met"));
     }
-    if !mission.facts.is_empty() || !mission.artifacts.is_empty() {
-        rows.push((
-            "evidence",
-            format!(
-                "{} fact{} · {} artifact{}",
-                mission.facts.len(),
-                if mission.facts.len() == 1 { "" } else { "s" },
-                mission.artifacts.len(),
-                if mission.artifacts.len() == 1 { "" } else { "s" }
-            ),
-        ));
+    if mission.status != "active" {
+        detail.push(mission.status.clone());
     }
-    out_kv(&rows, color);
+    let facts = mission.facts.len() + mission.artifacts.len();
+    if facts > 0 {
+        detail.push(format!("{facts} finding{} recorded", if facts == 1 { "" } else { "s" }));
+    }
+    out_heading_with("Goal", &detail.join(" · "), color);
     let width = out_width().saturating_sub(8);
+    for part in theme::wrap_plain(mission.goal.trim(), width + 2) {
+        write_out(&format!("    {}\n", theme::paint_hex(theme::TEXT, &part, color)));
+    }
     if !mission.criteria.is_empty() {
         write_out("\n");
         for criterion in mission.criteria.iter().take(12) {
-            let (mark, hex) = match criterion.status.as_str() {
-                "done" => (theme::glyph::CHECK, theme::SUCCESS),
-                "blocked" => (theme::glyph::CROSS, theme::ERROR),
-                "in_progress" => (theme::glyph::TODO_ACTIVE, theme::WARNING),
-                _ => (theme::glyph::TODO_OPEN, theme::MUTED),
-            };
-            let text_hex = if criterion.status == "done" { theme::MUTED } else { theme::TEXT };
-            write_out(&format!(
-                "    {} {}\n",
-                theme::paint_hex(hex, mark, color),
-                theme::paint_hex(text_hex, &theme::truncate_visible(&criterion.text, width), color)
-            ));
+            let text = theme::truncate_visible(&criterion.text, width);
+            write_out(&format!("    {}\n", crate::render::checklist_row(&criterion.status, &text, color)));
         }
         if mission.criteria.len() > 12 {
             write_out(&theme::status_note(&format!("  … +{} more", mission.criteria.len() - 12), color));
@@ -976,9 +1076,12 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
                 theme::truncate_visible(item, width)
             ));
         }
+        if items.len() > 5 {
+            write_out(&theme::status_note(&format!("  … +{} more", items.len() - 5), color));
+        }
     }
     write_out("\n");
-    out_note("/goal clear removes the mission", color);
+    out_note("/goal clear removes the goal · todos and tasks stay", color);
 }
 
 pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {
@@ -1477,8 +1580,8 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
     ];
     out_kv(&rows, color);
     let hint = match (&problem, &models) {
-        (Some(problem), _) => Some(problem.next_step()),
-        (None, Err(err)) => Some(crate::setup::provider_hint(err, source).replace('\n', " ")),
+        (Some(problem), _) => Some(problem.repl_step()),
+        (None, Err(err)) => Some(crate::setup::repl_provider_hint(err)),
         _ => None,
     };
     if let Some(hint) = hint {
@@ -1830,8 +1933,32 @@ pub(crate) fn out_ok_hint(text: &str, hint: &str, color: bool) {
     }
 }
 
+/// `✗ Text`: failures start with a capital, whatever produced them.
 pub(crate) fn out_err(text: &str, color: bool) {
-    write_out(&theme::status_err(text, color));
+    let mut chars = text.chars();
+    let text = match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    write_out(&theme::status_err(&text, color));
+}
+
+/// A slash command that failed: the cause, and a next step when one is known.
+pub(crate) fn out_failure(err: &anyhow::Error, color: bool) {
+    let raw = format!("{err:#}");
+    let text = crate::render::friendly_error(&raw);
+    match crate::render::repl_error_hint(&raw) {
+        Some(hint) => out_err_hint(&text, &hint, color),
+        None => out_err(&text, color),
+    }
+}
+
+/// `✗ What happened` with what to do next on a muted line under it.
+pub(crate) fn out_err_hint(text: &str, hint: &str, color: bool) {
+    out_err(text, color);
+    for part in theme::wrap_plain(hint, out_width().saturating_sub(6)) {
+        write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &part, color)));
+    }
 }
 
 pub(crate) fn out_usage(usage: &str, color: bool) {
@@ -1862,6 +1989,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_strip_keeps_the_next_todo_at_every_width() {
+        let goal = StripGoal { done: 0, total: 2, status: None };
+        let todos = (1, 3, Some("Update the changelog with every user-visible change".to_string()));
+        for room in [77, 97, 137] {
+            let text = strip_text(Some(&goal), Some(&todos), 1, room);
+            assert!(theme::str_width(&text) <= room, "{room}: {text}");
+            assert!(text.contains("next: Update the"), "{room}: {text}");
+            assert!(text.ends_with("/tasks"), "{room}: {text}");
+        }
+        // Wide: the full wording and the /todos hint.
+        let wide = strip_text(Some(&goal), Some(&todos), 1, 137);
+        assert!(wide.starts_with("goal 0 of 2 met · 1 of 3 todos done · next: "), "{wide}");
+        assert!(wide.contains(" · /todos · 1 background task · /tasks"), "{wide}");
+        // 80 columns: short counts make room for the todo.
+        let narrow = strip_text(Some(&goal), Some(&todos), 1, 77);
+        assert!(narrow.starts_with("goal 0/2 · todos 1/3 · next: Update the"), "{narrow}");
+        assert!(narrow.ends_with(" · 1 in background · /tasks"), "{narrow}");
+        // Too narrow for a readable todo: the counts alone.
+        assert_eq!(strip_text(Some(&goal), Some(&todos), 1, 50), "goal 0/2 · todos 1/3 · 1 in background · /tasks");
+        // Nothing to name: the longest wording that fits.
+        assert_eq!(strip_text(None, None, 2, 77), "2 background tasks · /tasks");
+    }
+
+    #[test]
     fn diff_marks_untracked_and_hides_binaries_and_caches() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1885,37 +2036,66 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     #[test]
-    fn welcome_fox_sits_left_of_centered_text_and_is_measured() {
-        let fox: Vec<String> =
-            (0..crate::mascot::ROWS).map(|i| char::from(b'a' + i as u8).to_string().repeat(crate::mascot::WIDTH)).collect();
+    fn welcome_fox_sits_centered_in_its_corner_and_is_measured() {
+        let w = crate::mascot::WIDTH;
+        let fox: Vec<String> = (0..crate::mascot::ROWS).map(|i| char::from(b'a' + i as u8).to_string().repeat(w)).collect();
         let text = vec![
             ("title".to_string(), "title".to_string()),
             (String::new(), String::new()),
             ("  model".to_string(), "  model".to_string()),
             ("  cwd".to_string(), "  cwd".to_string()),
         ];
-        let (lines, fox_top) = fox_beside(&fox, &text);
-        assert_eq!(lines.len(), crate::mascot::ROWS);
-        assert_eq!(fox_top, 0);
-        // Text centered on the fox, after the art and a gap.
-        let pad = " ".repeat(crate::mascot::WIDTH + FOX_GAP);
-        let mid = (crate::mascot::ROWS - text.len()) / 2;
-        assert_eq!(lines[mid].1, format!("{}{}title", fox[mid], " ".repeat(FOX_GAP)));
+        let (lines, fox_top, left) = fox_beside(&fox, &text, FOX_SLOT_COLS);
+        // The box keeps the corner's size, whatever the fox's.
+        assert_eq!(lines.len(), FOX_SLOT_ROWS);
+        assert_eq!(fox_top, (FOX_SLOT_ROWS - crate::mascot::ROWS) / 2);
+        assert_eq!(left, (FOX_SLOT_COLS - w) / 2);
+        // Text centered in the corner's height, after the corner and a gap.
+        let pad = " ".repeat(FOX_SLOT_COLS + FOX_GAP);
+        let mid = (FOX_SLOT_ROWS - text.len()) / 2;
         assert_eq!(lines[mid].0, format!("{pad}title"));
-        assert_eq!(lines[0].0.trim(), "");
+        let row = mid - fox_top;
+        let art = format!("{}{}{}", " ".repeat(left), fox[row], " ".repeat(FOX_SLOT_COLS - w - left));
+        assert_eq!(lines[mid].1, format!("{art}{}title", " ".repeat(FOX_GAP)));
+        assert_eq!(lines[0].1.trim(), "");
         // Count rows from the fox's top row to the cursor in the real box.
         let boxed = content_box(&lines, theme::BRAND, 100, false);
         let start = boxed.find(&fox[0]).unwrap();
         let below = boxed[start..].matches('\n').count();
         assert_eq!(below, fox_rows_up(lines.len(), fox_top));
+        // The fox's column on screen: border, padding, then the corner's.
+        let first = boxed.lines().find(|l| l.contains(&fox[0])).unwrap();
+        assert_eq!(theme::str_width(&first[..first.find(&fox[0]).unwrap()]), 2 + left);
         // Taller text (a provider problem): the fox is centered instead.
         let tall: Vec<(String, String)> = (0..14).map(|i| (format!("t{i}"), format!("t{i}"))).collect();
-        let (lines, fox_top) = fox_beside(&fox, &tall);
+        let (lines, fox_top, _) = fox_beside(&fox, &tall, FOX_SLOT_COLS);
         assert_eq!(lines.len(), 14);
         assert_eq!(fox_top, (14 - crate::mascot::ROWS) / 2);
         let boxed = content_box(&lines, theme::BRAND, 100, false);
         let start = boxed.find(&fox[0]).unwrap();
         assert_eq!(boxed[start..].matches('\n').count(), fox_rows_up(lines.len(), fox_top));
+        // A narrow corner still holds the whole fox.
+        let (lines, _, left) = fox_beside(&fox, &text, FOX_SLOT_MIN_COLS);
+        assert_eq!(left, 1);
+        assert!(lines.iter().all(|(p, _)| p.starts_with(&" ".repeat(FOX_SLOT_MIN_COLS + FOX_GAP)) || p.trim().is_empty()));
+    }
+
+    #[test]
+    fn welcome_fox_corner_follows_terminal_size() {
+        // Wide: the full corner, and the text gets the rest.
+        assert_eq!(fox_slot_cols(159), Some(FOX_SLOT_COLS));
+        assert_eq!(fox_slot_cols(4 + FOX_SLOT_COLS + FOX_GAP + FOX_MIN_TEXT), Some(FOX_SLOT_COLS));
+        // Narrower: the corner gives up width before the text does.
+        assert_eq!(fox_slot_cols(4 + FOX_SLOT_COLS + FOX_GAP + FOX_MIN_TEXT - 1), Some(FOX_SLOT_COLS - 1));
+        let narrowest = 4 + FOX_SLOT_MIN_COLS + FOX_GAP + FOX_MIN_TEXT;
+        assert_eq!(fox_slot_cols(narrowest), Some(FOX_SLOT_MIN_COLS));
+        // Then no fox at all.
+        assert_eq!(fox_slot_cols(narrowest - 1), None);
+        assert_eq!(fox_slot_cols(0), None);
+        assert!(fox_tall_enough(None));
+        assert!(fox_tall_enough(Some(FOX_MIN_TERM_ROWS)));
+        assert!(!fox_tall_enough(Some(FOX_MIN_TERM_ROWS - 1)));
+        assert_eq!(FOX_MIN_TERM_ROWS, 23);
     }
 
     #[test]

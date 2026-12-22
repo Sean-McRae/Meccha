@@ -35,11 +35,11 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 
-    /// Initial prompt (with -p or piped stdin, Meccha answers once and exits)
+    /// First prompt: opens a session and runs it; with -p or piped input, answers once and exits
     #[arg(value_name = "PROMPT")]
     pub prompt: Vec<String>,
 
-    /// Run once without the interactive UI and print the answer to stdout
+    /// Answer once and exit: the reply goes to stdout, piped stdin is added to the prompt
     #[arg(short = 'p', long = "print")]
     pub print: bool,
 
@@ -259,6 +259,7 @@ pub enum CliCommand {
     #[command(after_help = EVOLVE_EXAMPLES)]
     Evolve(EvolveArgs),
     /// Rebuild Meccha from its source tree and reinstall it
+    #[command(after_help = UPDATE_EXAMPLES)]
     Update {
         /// Meccha source directory [default: where this binary was built]
         #[arg(long, value_name = "DIR")]
@@ -377,10 +378,11 @@ pub struct EvolveArgs {
 
 const MAIN_EXAMPLES: &[(&str, &str)] = &[
     ("meccha", "Start an interactive session"),
-    ("meccha \"explain this repo\"", "Start with a first prompt"),
+    ("meccha \"explain this repo\"", "Start a session with a first prompt"),
     ("meccha -c", "Continue the last session here"),
     ("meccha -p \"list the TODOs\"", "Answer once and exit"),
-    ("git diff | meccha -p \"review this\"", "Pipe input into a one-shot run"),
+    ("git diff | meccha -p \"review this\"", "Add piped input to the prompt"),
+    ("meccha -p --output-format json \"…\"", "One JSON result for scripts"),
     ("meccha doctor --full", "Check the provider end to end"),
 ];
 
@@ -396,6 +398,11 @@ Examples:
   meccha config set-provider --protocol openai --base-url http://localhost:11434/v1
   meccha config set-provider --api-key-env ANTHROPIC_API_KEY";
 
+const UPDATE_EXAMPLES: &str = "\
+Examples:
+  meccha update                          Rebuild from the tree this binary came from
+  meccha update --source ~/src/meccha    Rebuild from another checkout";
+
 const EVOLVE_EXAMPLES: &str = "\
 Examples:
   meccha evolve --lesson \"Run cargo fmt before committing\"
@@ -408,6 +415,8 @@ Examples:
 const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp list"];
 const PROVIDER_ARGS: &[&str] = &["model", "protocol", "base_url", "api_key", "small_model", "max_tokens"];
 const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
+/// Subcommands that never look at the working directory.
+const NO_CWD: &[&str] = &["update", "version"];
 
 fn rgb(hex: &str) -> Color {
     let v = u32::from_str_radix(hex, 16).unwrap_or(0xffffff);
@@ -443,6 +452,43 @@ fn examples_block(header: Style) -> String {
     out
 }
 
+/// `--help` only: what scripts need beyond the options.
+const SCRIPTING_NOTES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Output (-p):",
+        &[
+            ("text", "The final answer on stdout; progress and errors on stderr"),
+            ("json", "One result object: result, subtype, is_error, usage, …"),
+            ("stream-json", "One JSON event per line: system, user, assistant, result"),
+        ],
+    ),
+    (
+        "Exit codes:",
+        &[
+            ("0", "Success"),
+            ("1", "The run failed or hit a limit (see subtype), or doctor found a problem"),
+            ("2", "Invalid command-line arguments"),
+            ("130, 143", "Stopped by Ctrl+C (SIGINT) or SIGTERM"),
+        ],
+    ),
+];
+
+fn scripting_block(header: Style) -> String {
+    let w = SCRIPTING_NOTES
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|(k, _)| k.chars().count()))
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (title, rows) in SCRIPTING_NOTES {
+        out.push_str(&format!("\n{header}{title}{header:#}\n"));
+        for (key, what) in rows.iter() {
+            out.push_str(&format!("  {key:<w$}  {what}\n"));
+        }
+    }
+    out
+}
+
 fn style_after_help(text: &str, header: Style) -> String {
     text.replacen("Examples:", &format!("{header}Examples:{header:#}"), 1)
 }
@@ -461,7 +507,8 @@ pub fn command() -> clap::Command {
     let cmd = Cli::command()
         .styles(styles)
         .color(color)
-        .after_help(examples_block(header));
+        .after_help(examples_block(header))
+        .after_long_help(format!("{}{}", examples_block(header), scripting_block(header)));
     let globals: Vec<clap::Arg> = cmd.get_arguments().filter(|a| a.is_global_set()).cloned().collect();
     tidy_subcommands(cmd, header, &globals, "")
 }
@@ -480,13 +527,14 @@ fn tidy_subcommands(
     for name in names {
         let path = if prefix.is_empty() { name.clone() } else { format!("{prefix} {name}") };
         let shows_provider = PROVIDER_SUBCOMMANDS.contains(&path.as_str());
+        let hides_cwd = NO_CWD.contains(&path.as_str());
         let globals = globals.to_vec();
         let header = header;
         let path_for_children = path.clone();
         cmd = cmd.mut_subcommand(&name, move |mut sub| {
             for arg in &globals {
                 let id = arg.get_id().as_str();
-                let keep = ALWAYS_SHOWN.contains(&id)
+                let keep = (ALWAYS_SHOWN.contains(&id) && !(id == "cwd" && hides_cwd))
                     || (shows_provider && PROVIDER_ARGS.contains(&id));
                 if !keep && sub.get_arguments().all(|a| a.get_id() != id) {
                     sub = sub.arg(arg.clone().hide(true));
@@ -552,5 +600,15 @@ mod tests {
         assert!(help.contains("--base-url"));
         assert!(help.contains("Examples:"));
         assert!(!help.contains("--permission-mode"));
+    }
+
+    #[test]
+    fn long_help_documents_output_formats_and_exit_codes() {
+        let long = command().render_long_help().to_string();
+        assert!(long.contains("Exit codes:"));
+        assert!(long.contains("stream-json"));
+        let short = command().render_help().to_string();
+        assert!(!short.contains("Exit codes:"));
+        assert!(short.contains("Examples:"));
     }
 }

@@ -267,6 +267,10 @@ pub enum ProviderError {
     },
     #[error("network error: {0}")]
     Network(String),
+    /// No connection could be made (refused, DNS, no route): the server was
+    /// never reached, as opposed to a connection lost midway.
+    #[error("network error: {0}")]
+    Connect(String),
     #[error("invalid provider response: {0}")]
     Invalid(String),
     #[error("provider stream error: {0}")]
@@ -306,7 +310,7 @@ impl ProviderError {
         match self {
             ProviderError::Http { retryable: true, .. } => RetryClass::Transient,
             ProviderError::Http { .. } => RetryClass::Fatal,
-            ProviderError::Network(_) | ProviderError::Stream(_) => RetryClass::Transient,
+            ProviderError::Network(_) | ProviderError::Connect(_) | ProviderError::Stream(_) => RetryClass::Transient,
             ProviderError::Invalid(_) => RetryClass::Resample,
         }
     }
@@ -335,6 +339,19 @@ impl ProviderError {
                     "Server unreachable (DNS)".to_string()
                 } else {
                     "Connection lost".to_string()
+                }
+            }
+            ProviderError::Connect(text) => {
+                // `Can't reach 127.0.0.1:9 (connection refused)`.
+                let friendly = crate::render::friendly_error(&format!("network error: {text}"));
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
+                    match friendly.split_once(" (") {
+                        Some((head, _)) => format!("{head} (DNS lookup failed)"),
+                        None => format!("{friendly} (DNS lookup failed)"),
+                    }
+                } else {
+                    friendly
                 }
             }
             ProviderError::Stream(_) => "Connection lost".to_string(),
@@ -381,6 +398,10 @@ pub struct RetryPolicy {
     pub max_delay: Duration,
     /// Fresh samples after a looping or malformed response.
     pub max_resamples: u32,
+    /// How long to keep trying a provider this process has never reached
+    /// (every attempt failed to connect). Once it has answered, outages are
+    /// retried for as long as `max_retries` allows.
+    pub unreached_grace: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -390,6 +411,7 @@ impl Default for RetryPolicy {
             base_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(60),
             max_resamples: 2,
+            unreached_grace: Duration::from_secs(300),
         }
     }
 }
@@ -402,8 +424,13 @@ impl RetryPolicy {
         let env = std::env::var("MECCHA_MAX_RETRIES")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok());
+        let grace = std::env::var("MECCHA_CONNECT_GRACE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         Self {
             max_retries: env.or(config.max_retries),
+            unreached_grace: grace.unwrap_or(Self::default().unreached_grace),
             ..Self::default()
         }
     }
@@ -427,6 +454,32 @@ impl RetryPolicy {
         let mixed = (nanos as u64 ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) % 1000;
         let half = step / 2;
         half + half.mul_f64(mixed as f64 / 1000.0)
+    }
+}
+
+/// Base URLs that have answered at least once in this process (any HTTP
+/// response counts): failing to connect to one of them is an outage to wait
+/// out, not a misconfiguration.
+static REACHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn mark_reached(base_url: &str) {
+    let mut reached = REACHED.lock().unwrap();
+    if !reached.iter().any(|u| u == base_url) {
+        reached.push(base_url.to_string());
+    }
+}
+
+fn was_reached(base_url: &str) -> bool {
+    REACHED.lock().unwrap().iter().any(|u| u == base_url)
+}
+
+/// `5m`, `90s`: a whole duration for a give-up message.
+fn whole_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -569,6 +622,8 @@ impl ProviderClient {
         let policy = self.retry;
         let mut retries = 0u32;
         let mut resamples = 0u32;
+        // When connecting first failed, while this provider has never answered.
+        let mut unreached_since: Option<std::time::Instant> = None;
         loop {
             let emitted = AtomicBool::new(false);
             let wrapped = |delta: Delta| {
@@ -596,6 +651,21 @@ impl ProviderClient {
                 continue;
             }
             let class = perr.retry_class();
+            // A provider that has never answered in this process and still
+            // cannot be connected to is most likely down or misconfigured:
+            // keep trying for a bounded grace period, then say so. One that
+            // answered before is in an outage, retried as long as allowed.
+            if matches!(perr, ProviderError::Connect(_)) && !was_reached(&self.config.base_url) {
+                let since = *unreached_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= policy.unreached_grace {
+                    return Err(err.context(format!(
+                        "gave up after {} without ever reaching it",
+                        whole_duration(policy.unreached_grace)
+                    )));
+                }
+            } else {
+                unreached_since = None;
+            }
             let allowed = match class {
                 RetryClass::Fatal => false,
                 RetryClass::Resample => resamples < policy.max_resamples,
@@ -659,7 +729,14 @@ impl ProviderClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| ProviderError::Network(network_error_text(&e)))?;
+            .map_err(|e| {
+                if e.is_connect() {
+                    ProviderError::Connect(network_error_text(&e))
+                } else {
+                    ProviderError::Network(network_error_text(&e))
+                }
+            })?;
+        mark_reached(&self.config.base_url);
         let status = response.status();
         if !status.is_success() {
             let code = status.as_u16();
@@ -1957,7 +2034,49 @@ mod tests {
         revive.await.unwrap();
         assert_eq!(result.unwrap().text(), "alive");
         assert!(retries.len() >= 2, "{}", retries.len());
-        assert!(retries.iter().all(|r| r.reason == "Connection lost"), "{:?}", retries[0]);
+        // Refused from the start: the server was never reached, not lost.
+        let host = addr.to_string();
+        assert!(
+            retries.iter().all(|r| r.reason == format!("Can't reach {host} (connection refused)")),
+            "{:?}",
+            retries[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_never_reached_gives_up_after_the_grace_period() {
+        let _ports = crate::mock_server::PORT_LOCK.write().await;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let mut client = mock_client(&format!("http://{addr}"));
+        client.retry.unreached_grace = Duration::from_millis(150);
+        let (result, retries, _) = run(&client).await;
+        assert!(!retries.is_empty());
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("without ever reaching it"), "{err}");
+        assert!(
+            crate::render::friendly_error(&err).starts_with(&format!("Can't reach {addr} (connection refused) · gave up")),
+            "{}",
+            crate::render::friendly_error(&err)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_answered_before_keeps_retrying_an_outage() {
+        // It answered once (an error status counts), then went away: the
+        // grace period no longer applies.
+        let _ports = crate::mock_server::PORT_LOCK.write().await;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        mark_reached(&format!("http://{addr}"));
+        let mut client = mock_client(&format!("http://{addr}"));
+        client.retry.unreached_grace = Duration::from_millis(1);
+        client.retry.max_retries = Some(6);
+        let (result, retries, _) = run(&client).await;
+        assert_eq!(retries.len(), 6);
+        assert!(format!("{:#}", result.unwrap_err()).contains("gave up after 6 retries"));
     }
 
     #[test]

@@ -22,11 +22,13 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/rename <name>", "Rename the current session"),
     ("Session", "/sessions", "List recent sessions in this directory"),
     ("Session", "/resume [id]", "Pick a saved session to resume"),
+    ("Session", "/copy [n|all]", "Copy the last answer or one of its code blocks"),
     ("Session", "/export [path]", "Save this session as Markdown"),
     ("Session", "/theme [name|bg #hex]", "Pick a theme or set a background color"),
     ("Session", "/exit", "Quit Meccha"),
     ("Model & permissions", "/model [id]", "Pick a model, or switch to one by id"),
-    ("Model & permissions", "/provider", "Show the provider endpoint (secrets hidden)"),
+    ("Model & permissions", "/provider", "Connect a provider: API key or local server"),
+    ("Model & permissions", "/config", "Open settings: provider, model, permissions, theme"),
     ("Model & permissions", "/permissions [mode]", "Permission mode, rules, and session grants"),
     ("Model & permissions", "/plan [task]", "Enter plan mode, or plan a task"),
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
@@ -42,7 +44,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Code", "/rewind [n]", "Go back to an earlier prompt (conversation, code, or both)"),
     ("Code", "/checkpoints", "List file changes by prompt"),
     ("Workflow", "/workflow", "Show the optional workflow stations"),
-    ("Workflow", "/goal [goal]", "Set a long-horizon mission and keep working"),
+    ("Workflow", "/goal [goal]", "Set a long-running goal; Meccha works until it is met"),
     ("Workflow", "/spec <task>", "Write a spec with acceptance criteria"),
     ("Workflow", "/research <question>", "Research the web and report with citations"),
     ("Workflow", "/verify [focus]", "Run focused checks and report evidence"),
@@ -54,7 +56,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Agents & tools", "/mcp", "Show MCP server status"),
     ("Agents & tools", "/hooks", "Show configured hooks"),
     ("Agents & tools", "/todos", "Show the current todo list"),
-    ("Agents & tools", "/tasks", "Show background processes and tasks"),
+    ("Agents & tools", "/tasks [stop <id>]", "Show background commands and their output, or stop one"),
     ("Learning", "/learn <lesson>", "Save a lesson for future sessions"),
     ("Learning", "/evolve [name]", "Turn this session into a reusable skill"),
 ];
@@ -439,6 +441,8 @@ pub(crate) enum ComposerAction {
     /// Esc twice: the draft in `saved_input` goes to history (so ↑ brings it
     /// back) and the composer comes back empty.
     ClearDraft,
+    /// Ctrl+Z: stop until `fg`, then bring the draft back.
+    Suspend,
 }
 
 pub(crate) struct ComposerState {
@@ -480,6 +484,11 @@ pub(crate) struct ComposerState {
     pub(crate) searching: bool,
     /// Text of a bracketed paste being received key by key.
     pub(crate) paste: Option<String>,
+    /// When rustyline last gave up on an escape sequence it does not know,
+    /// and the parameter bytes of it seen since: its parser
+    /// stops early on some (`ESC [ 27 ; 2 ; 13 ~`), and the rest arrives
+    /// in the same burst as ordinary keys.
+    pub(crate) seq_tail: Option<(std::time::Instant, String)>,
     /// Width of the top rule last painted (0 before the first paint).
     pub(crate) rule_drawn: usize,
     /// Most rows the composer has ever drawn below the prompt row (input
@@ -516,6 +525,7 @@ impl Default for ComposerState {
             history_len: 0,
             searching: false,
             paste: None,
+            seq_tail: None,
             rule_drawn: 0,
             drawn_below: 0,
         }
@@ -524,51 +534,39 @@ impl Default for ComposerState {
 
 const MENU_ROWS: usize = 8;
 
-/// Large pastes collapse to a chip; this is when.
-pub(crate) fn is_large_paste(text: &str) -> bool {
-    text.lines().count() > 8 || text.chars().count() > 800
-}
+/// Paste chips live in `input.rs`, shared with the composer that stays
+/// live during a turn.
+pub(crate) use crate::input::expand_pastes;
 
-/// `[Pasted text #1 +150 lines]` (Claude Code's wording).
-pub(crate) fn paste_chip(id: usize, text: &str) -> String {
-    let lines = text.trim_end_matches('\n').lines().count();
-    if lines <= 1 {
-        format!("[Pasted text #{id}]")
-    } else {
-        format!("[Pasted text #{id} +{lines} lines]")
-    }
-}
+/// Marker for an escape sequence rustyline cut short inside a paste (it
+/// decodes pasted bytes as keys; `ESC [ 0 m` ends after `0`, leaving `m`).
+const SEQ_MARK: char = '\u{e000}';
 
-/// Replace paste chips with the text they stand for. `pastes[0]` is #1.
-pub(crate) fn expand_pastes(line: &str, pastes: &[String]) -> String {
-    let mut out = line.to_string();
-    for (index, text) in pastes.iter().enumerate().rev() {
-        let chip = paste_chip(index + 1, text);
-        if out.contains(&chip) {
-            out = out.replace(&chip, text.trim_end_matches('\n'));
+/// Turn what rustyline decoded from a bracketed paste back into clean text:
+/// the tail of a cut-short escape sequence is dropped with it, so colored
+/// output pasted from a log never leaves `[0m`-style junk.
+pub(crate) fn clean_paste(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find(SEQ_MARK) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + SEQ_MARK.len_utf8()..];
+        // `[0-9;:]*m` (a color), or parameters then any final byte.
+        let params = rest.find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':' || c == '?')).unwrap_or(rest.len());
+        match rest[params..].chars().next() {
+            Some('m') => rest = &rest[params + 1..],
+            Some(c) if params > 0 && ('@'..='~').contains(&c) => rest = &rest[params + c.len_utf8()..],
+            _ => {}
         }
     }
-    out
-}
-
-/// Byte length of a paste chip that ends exactly at `pos`, for deleting it
-/// with one Backspace (chips are ASCII, so bytes and chars agree).
-fn chip_before(line: &str, pos: usize, pastes: &[String]) -> Option<usize> {
-    let before = line.get(..pos)?;
-    pastes
-        .iter()
-        .enumerate()
-        .map(|(index, text)| paste_chip(index + 1, text))
-        .find(|chip| before.ends_with(chip.as_str()))
-        .map(|chip| chip.len())
+    out.push_str(rest);
+    crate::input::strip_terminal_sequences(&out)
 }
 
 pub(crate) struct Shared {
     pub(crate) state: Mutex<ComposerState>,
     pub(crate) commands: Vec<SlashEntry>,
     pub(crate) files: Mutex<Vec<String>>,
-    /// Texts behind `[Pasted text #N …]` chips, for the whole session.
-    pub(crate) pastes: Mutex<Vec<String>>,
     pub(crate) color: bool,
 }
 
@@ -864,6 +862,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("#", "to remember"),
         ("\\⏎ or ctrl+j", "for newline"),
         ("↑↓", "for history"),
+        ("ctrl+z", "to suspend"),
     ];
     let right: &[(&str, &str)] = &[
         ("shift+tab", "to cycle modes"),
@@ -872,6 +871,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("ctrl+l", "to clear screen"),
         ("esc twice", "to clear input"),
         ("ctrl+c twice", "to exit"),
+        ("/copy", "to copy an answer"),
     ];
     let cell = |(key, action): &(&str, &str)| {
         format!(
@@ -1044,6 +1044,9 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
             text.push_str(&theme::paint_hex(theme::MUTED, " · did you mean ", color));
             text.push_str(&theme::paint_bold(theme::BRAND, &guess, color));
             text.push_str(&theme::paint_hex(theme::MUTED, "? tab to use it", color));
+        } else if width >= 50 {
+            // Nothing close: say where the list is instead of a dead end.
+            text.push_str(&theme::paint_hex(theme::MUTED, " · /help lists every command", color));
         }
         vec![text]
     } else {
@@ -1117,7 +1120,6 @@ impl MecchaHelper {
                 state: Mutex::new(ComposerState::default()),
                 commands: all_slash_entries(agent),
                 files: Mutex::new(collect_project_files(&agent.runtime.cwd)),
-                pastes: Mutex::new(Vec::new()),
                 color,
             }),
             color,
@@ -1252,6 +1254,7 @@ enum Key {
     CtrlL,
     CtrlO,
     CtrlR,
+    CtrlZ,
     Backspace,
     PasteStart,
     PasteEnd,
@@ -1265,14 +1268,19 @@ struct KeyHandler {
     shared: Arc<Shared>,
 }
 
-/// The character a key stands for inside a bracketed paste.
-fn paste_char(evt: &Event) -> Option<char> {
+/// The text a key stands for inside a bracketed paste. Escape sequences
+/// in the pasted text come back as they began (`ESC x`, or a marker for
+/// one rustyline cut short), so [`clean_paste`] can remove them whole.
+fn paste_text(evt: &Event) -> Option<String> {
     let KeyEvent(code, mods) = evt.get(0)?.clone();
     match code {
-        KeyCode::Char(c) if mods == Modifiers::NONE || mods == Modifiers::SHIFT => Some(c),
-        KeyCode::Char('J') | KeyCode::Char('M') if mods == Modifiers::CTRL => Some('\n'),
-        KeyCode::Enter => Some('\n'),
-        KeyCode::Tab => Some('\t'),
+        KeyCode::Char(c) if mods == Modifiers::NONE || mods == Modifiers::SHIFT => Some(c.to_string()),
+        KeyCode::Char(c) if mods == Modifiers::ALT => Some(format!("\x1b{c}")),
+        KeyCode::Char('G') if mods == Modifiers::CTRL => Some("\x07".to_string()),
+        KeyCode::Char('J') | KeyCode::Char('M') if mods == Modifiers::CTRL => Some("\n".to_string()),
+        KeyCode::Enter => Some("\n".to_string()),
+        KeyCode::Tab => Some("\t".to_string()),
+        KeyCode::UnknownEscSeq => Some(SEQ_MARK.to_string()),
         _ => None,
     }
 }
@@ -1295,10 +1303,10 @@ impl ConditionalEventHandler for KeyHandler {
             if let Some(paste) = state.paste.as_mut() {
                 if matches!(self.key, Key::PasteEnd) {
                     let text = state.paste.take().unwrap_or_default();
-                    return Some(finish_paste(shared, text));
+                    return Some(finish_paste(text));
                 }
-                if let Some(c) = paste_char(evt) {
-                    paste.push(c);
+                if let Some(text) = paste_text(evt) {
+                    paste.push_str(&text);
                 }
                 return Some(Cmd::Noop);
             }
@@ -1336,6 +1344,9 @@ impl ConditionalEventHandler for KeyHandler {
                     }
                 }
             }
+        }
+        if let Some(cmd) = swallow_sequence_tail(shared, evt) {
+            return Some(cmd);
         }
         match self.key {
             Key::Other => None,
@@ -1461,7 +1472,7 @@ impl ConditionalEventHandler for KeyHandler {
             Key::Backspace => {
                 // One Backspace removes a whole paste chip. (A counted Kill
                 // would be reset to one char by rustyline's repeat logic.)
-                let len = chip_before(line, pos, &shared.pastes.lock().unwrap())?;
+                let len = crate::input::chip_before(line, pos)?;
                 let start = pos - len;
                 let mut state = shared.state.lock().unwrap();
                 state.saved_input = Some((format!("{}{}", &line[..start], &line[pos..]), start));
@@ -1488,17 +1499,97 @@ impl ConditionalEventHandler for KeyHandler {
                 state.esc_armed = false;
                 Some(Cmd::ReverseSearchHistory)
             }
-            Key::CtrlL | Key::CtrlO => {
+            Key::CtrlL | Key::CtrlO | Key::CtrlZ => {
                 let mut state = shared.state.lock().unwrap();
-                state.action = Some(if matches!(self.key, Key::CtrlL) {
-                    ComposerAction::ClearScreen
-                } else {
-                    ComposerAction::Transcript
+                state.action = Some(match self.key {
+                    Key::CtrlL => ComposerAction::ClearScreen,
+                    Key::CtrlO => ComposerAction::Transcript,
+                    _ => ComposerAction::Suspend,
                 });
                 state.saved_input = Some((line.to_string(), pos));
                 Some(Cmd::Interrupt)
             }
         }
+    }
+}
+
+/// The last escape sequence rustyline could not parse, after `ESC [`.
+static UNKNOWN_SEQ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// rustyline turns an escape sequence it does not know into a bare
+/// `UnknownEscSeq` key, naming the bytes only in its debug log. Shift+Enter
+/// reported as `CSI 13;2u` is such a sequence, so the composer listens to
+/// that log (and only to it) to tell what was pressed.
+struct UnknownSeqLog;
+
+impl log::Log for UnknownSeqLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.target() == "rustyline" && metadata.level() <= log::Level::Debug
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let text = record.args().to_string();
+        if let Some(seq) = text.strip_prefix("unsupported esc sequence: \\E[") {
+            *UNKNOWN_SEQ.lock().unwrap_or_else(|p| p.into_inner()) = Some(seq.to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Listen for the sequences rustyline gives up on (see [`UnknownSeqLog`]).
+/// Nothing else in Meccha logs through `log`, so this is the only logger.
+fn listen_for_unknown_sequences() {
+    static LOGGER: UnknownSeqLog = UnknownSeqLog;
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
+}
+
+/// Swallow what is left of an escape sequence rustyline could not parse,
+/// so it never lands in the draft as text (`13~`, `9u`). The leftover is
+/// parameter bytes then one final byte, arriving within milliseconds of the
+/// sequence's start; nobody types that fast.
+fn swallow_sequence_tail(shared: &Shared, evt: &Event) -> Option<Cmd> {
+    const BURST: std::time::Duration = std::time::Duration::from_millis(15);
+    let key = evt.get(0)?;
+    let mut state = shared.state.lock().unwrap();
+    if *key == KeyEvent(KeyCode::UnknownEscSeq, Modifiers::NONE) {
+        // A sequence rustyline read whole (`CSI 13;2u`, Shift+Enter under
+        // the kitty keyboard protocol): a newline, as mid-turn.
+        // One it stopped reading early (`CSI 27;2;` of `CSI 27;2;13~`)
+        // continues as ordinary keys: start the tail with what it read.
+        let read = UNKNOWN_SEQ.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
+        if let Some(last) = read.bytes().last().filter(|b| (b'@'..=b'~').contains(b)) {
+            let key = crate::input::coded_csi_key(&read[..read.len() - 1], last);
+            return Some(if key == crate::input::Key::AltEnter { Cmd::Newline } else { Cmd::Noop });
+        }
+        let read = if read.bytes().all(|b| b.is_ascii_digit() || b == b';' || b == b':') { read } else { String::new() };
+        state.seq_tail = Some((std::time::Instant::now(), read));
+        return Some(Cmd::Noop);
+    }
+    let (since, mut params) = state.seq_tail.take()?;
+    if since.elapsed() > BURST {
+        return None;
+    }
+    match key {
+        KeyEvent(KeyCode::Char(c), Modifiers::NONE) if c.is_ascii_digit() || matches!(c, ';' | ':') => {
+            params.push(*c);
+            state.seq_tail = Some((std::time::Instant::now(), params));
+            Some(Cmd::Noop)
+        }
+        KeyEvent(KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT) if !params.is_empty() && ('@'..='~').contains(c) => {
+            // Shift/Ctrl+Enter under the kitty keyboard protocol or
+            // modifyOtherKeys insert a newline, as they do mid-turn.
+            match crate::input::coded_csi_key(&params, *c as u8) {
+                crate::input::Key::AltEnter => Some(Cmd::Newline),
+                _ => Some(Cmd::Noop),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1554,6 +1645,112 @@ pub(crate) fn footer_repaint(row: &str, line: &str, pos: usize, cols: usize, wid
     format!("\x1b7\x1b[{down}B\r\x1b[2K{text}\x1b[0m\x1b8")
 }
 
+// ── Background commands that end while the composer waits ──
+
+/// One quiet line for background commands that ended:
+/// `✓ bg_2 finished · exit 0 · /tasks`, `✗ bg_3 failed · exit 1 · /tasks`.
+/// `ended` holds (id, status) as the Bash tool records it; commands the user
+/// stopped are not announced. None when there is nothing to say.
+pub(crate) fn background_finished_line(ended: &[(String, String)], width: usize, color: bool) -> Option<String> {
+    let mut ok = true;
+    let parts: Vec<String> = ended
+        .iter()
+        .filter(|(_, status)| status != "stopped" && status != "running")
+        .map(|(id, status)| match status.strip_prefix("exited ") {
+            Some("0") => format!("{id} finished · exit 0"),
+            Some(code) => {
+                ok = false;
+                format!("{id} failed · exit {code}")
+            }
+            None => {
+                ok = false;
+                format!("{id} {status}")
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let (hex, glyph) = if ok { (theme::SUCCESS, theme::glyph::CHECK) } else { (theme::ERROR, theme::glyph::CROSS) };
+    let text = theme::truncate_visible(&format!("{} · /tasks", parts.join(" · ")), width.saturating_sub(4).max(10));
+    Some(format!("  {} {}", theme::paint_hex(hex, glyph, color), theme::paint_hex(theme::MUTED, &text, color)))
+}
+
+/// Watches the background commands that were running when the composer
+/// opened. When one ends, its line is written into the blank row above the
+/// composer's top rule, in place: the draft, the cursor and rustyline's
+/// layout stay as they are, and the line stays in scrollback.
+pub(crate) struct BackgroundWatch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    shown: Arc<Mutex<Vec<String>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundWatch {
+    pub(crate) fn start(state: Arc<crate::tools::AppState>, watched: Vec<String>, shared: Arc<Shared>) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let handle = (!watched.is_empty() && std::io::stdout().is_terminal()).then(|| {
+            let (stop, shown) = (stop.clone(), shown.clone());
+            std::thread::spawn(move || {
+                let mut ended: Vec<(String, String)> = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let fresh: Vec<(String, String)> = {
+                        let tasks = state.background.lock().unwrap_or_else(|p| p.into_inner());
+                        watched
+                            .iter()
+                            .filter(|id| !ended.iter().any(|(e, _)| e == *id))
+                            .filter_map(|id| tasks.get(id).map(|t| (id.clone(), t.status.lock().unwrap().clone())))
+                            .filter(|(_, status)| status != "running")
+                            .collect()
+                    };
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    ended.extend(fresh);
+                    if paint_above_composer(&shared, &ended) {
+                        *shown.lock().unwrap() = ended.iter().map(|(id, _)| id.clone()).collect();
+                    }
+                }
+            })
+        });
+        Self { stop, shown, handle }
+    }
+
+    /// Stop watching; returns the ids whose end is already on screen.
+    pub(crate) fn finish(mut self) -> Vec<String> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        std::mem::take(&mut *self.shown.lock().unwrap())
+    }
+}
+
+/// Write the line for `ended` into the spacer row above the top rule.
+/// False when the composer is busy (a paste, a search) or the row is off
+/// screen; the line is printed when the composer next opens instead.
+fn paint_above_composer(shared: &Shared, ended: &[(String, String)]) -> bool {
+    let state = shared.state.lock().unwrap();
+    if !state.reading || state.searching || state.paste.is_some() {
+        return false;
+    }
+    let Some(row) = background_finished_line(ended, state.width, shared.color) else { return true };
+    let cols = real_cols();
+    let line = &state.last_line;
+    let pos = state.last_pos.min(line.len());
+    let pos = if line.is_char_boundary(pos) { pos } else { line.len() };
+    // From the cursor's row up past the prompt rows above it and the rule.
+    let up = layout_end_row(&format!("{RAW_PROMPT}{}", &line[..pos]), cols) + 2;
+    if up >= crate::input::terminal_height() {
+        return false;
+    }
+    let text = theme::paint_canvas(&row, shared.color);
+    write_tty(format!("\x1b7\x1b[{up}A\r\x1b[2K{text}\x1b[0m\x1b8").as_bytes());
+    true
+}
+
 /// One `write()` to the terminal, so it never interleaves with other writers.
 fn write_tty(bytes: &[u8]) {
     let mut done = 0;
@@ -1570,21 +1767,15 @@ fn write_tty(bytes: &[u8]) {
 }
 
 /// End of a bracketed paste: small pastes are inserted as typed, large ones
-/// become a `[Pasted text #N +M lines]` chip that expands on submit.
-fn finish_paste(shared: &Shared, text: String) -> Cmd {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+/// become a `[Pasted text #N +M lines]` chip that expands on submit, and
+/// files dropped onto the terminal become `@`-mentions.
+fn finish_paste(text: String) -> Cmd {
+    let text = clean_paste(&text);
     if text.is_empty() {
         return Cmd::Noop;
     }
-    if !is_large_paste(&text) {
-        // A copied line usually drags its newline along; don't keep it.
-        let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
-        return Cmd::Insert(1, text);
-    }
-    let mut pastes = shared.pastes.lock().unwrap();
-    pastes.push(text);
-    let id = pastes.len();
-    Cmd::Insert(1, paste_chip(id, &pastes[id - 1]))
+    let cwd = std::env::current_dir().unwrap_or_default();
+    Cmd::Insert(1, crate::input::paste_insert(&text, &cwd))
 }
 
 /// The input after choosing `selected`: (new line, new cursor byte offset).
@@ -1624,6 +1815,7 @@ pub(crate) fn bind_composer_keys(
             })),
         );
     };
+    listen_for_unknown_sequences();
     bind(KeyEvent(KeyCode::BackTab, Modifiers::NONE), Key::ShiftTab);
     bind(KeyEvent::ctrl('C'), Key::CtrlC);
     bind(KeyEvent(KeyCode::Esc, Modifiers::NONE), Key::Esc);
@@ -1635,6 +1827,7 @@ pub(crate) fn bind_composer_keys(
     bind(KeyEvent::ctrl('L'), Key::CtrlL);
     bind(KeyEvent::ctrl('O'), Key::CtrlO);
     bind(KeyEvent::ctrl('R'), Key::CtrlR);
+    bind(KeyEvent::ctrl('Z'), Key::CtrlZ);
     bind(KeyEvent(KeyCode::Backspace, Modifiers::NONE), Key::Backspace);
     bind(KeyEvent(KeyCode::BracketedPasteStart, Modifiers::NONE), Key::PasteStart);
     bind(KeyEvent(KeyCode::BracketedPasteEnd, Modifiers::NONE), Key::PasteEnd);
@@ -1651,6 +1844,45 @@ pub(crate) fn bind_composer_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_ends_read_as_one_quiet_line() {
+        let line = |ended: &[(&str, &str)]| {
+            let ended: Vec<(String, String)> = ended.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            background_finished_line(&ended, 80, false)
+        };
+        assert_eq!(line(&[("bg_2", "exited 0")]).unwrap(), "  ✓ bg_2 finished · exit 0 · /tasks");
+        assert_eq!(line(&[("bg_3", "exited 1")]).unwrap(), "  ✗ bg_3 failed · exit 1 · /tasks");
+        assert_eq!(line(&[("bg_4", "killed by SIGKILL")]).unwrap(), "  ✗ bg_4 killed by SIGKILL · /tasks");
+        assert_eq!(
+            line(&[("bg_2", "exited 0"), ("bg_5", "exited 2")]).unwrap(),
+            "  ✗ bg_2 finished · exit 0 · bg_5 failed · exit 2 · /tasks"
+        );
+        // Stopped by the user, or still running: nothing to say.
+        assert_eq!(line(&[("bg_6", "stopped"), ("bg_7", "running")]), None);
+    }
+
+    #[test]
+    fn shift_enter_sequences_rustyline_reads_whole_are_recognized() {
+        use log::Log as _;
+        let record = |text: &str| {
+            UnknownSeqLog.log(
+                &log::Record::builder()
+                    .target("rustyline")
+                    .level(log::Level::Debug)
+                    .args(format_args!("{}", text))
+                    .build(),
+            );
+            UNKNOWN_SEQ.lock().unwrap().take()
+        };
+        let seq = record("unsupported esc sequence: \\E[13;2u").unwrap();
+        assert_eq!(seq, "13;2u");
+        let (params, last) = seq.split_at(seq.len() - 1);
+        assert_eq!(crate::input::coded_csi_key(params, last.as_bytes()[0]), crate::input::Key::AltEnter);
+        assert_eq!(crate::input::coded_csi_key("13", b'u'), crate::input::Key::Enter);
+        assert_eq!(crate::input::coded_csi_key("27;5;13", b'~'), crate::input::Key::AltEnter);
+        assert_eq!(record("key: Char('a')"), None);
+    }
 
     fn entries() -> Vec<SlashEntry> {
         BUILTIN_COMMANDS
@@ -1774,19 +2006,24 @@ mod tests {
 
     #[test]
     fn large_pastes_become_chips_and_expand() {
+        use crate::input::{is_large_paste, paste_chip};
         let big: String = (1..=150).map(|i| format!("line {i}\n")).collect();
         assert!(is_large_paste(&big));
         assert!(!is_large_paste("a\nb\nc"));
         assert!(is_large_paste(&"x".repeat(801)));
         assert_eq!(paste_chip(1, &big), "[Pasted text #1 +150 lines]");
         assert_eq!(paste_chip(2, &"x".repeat(900)), "[Pasted text #2]");
-        let pastes = vec![big.clone(), "x".repeat(900)];
-        let line = "count [Pasted text #1 +150 lines] and [Pasted text #2]";
-        let expanded = expand_pastes(line, &pastes);
-        assert!(expanded.starts_with("count line 1\nline 2"));
-        assert!(expanded.contains("line 150 and xxx"));
-        assert_eq!(chip_before("a [Pasted text #2]", 18, &pastes), Some(16));
-        assert_eq!(chip_before("a [Pasted text #2] ", 19, &pastes), None);
+    }
+
+    #[test]
+    fn pasted_escape_sequences_leave_no_junk() {
+        let m = SEQ_MARK;
+        // `ESC [ 0 m` cut short after `0`; `ESC [ 31 m` consumed whole.
+        assert_eq!(clean_paste(&format!("red {m}RED{m}m done")), "red RED done");
+        assert_eq!(clean_paste(&format!("{m}1;32mok")), "ok");
+        // An OSC title (ESC ] … BEL) and a stray bell.
+        assert_eq!(clean_paste("a \x1b]0;title\x07b\x07"), "a b");
+        assert_eq!(clean_paste("    indented\n\tcode"), "    indented\n\tcode");
     }
 
     #[test]
