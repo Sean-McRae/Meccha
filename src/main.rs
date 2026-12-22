@@ -193,18 +193,15 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
             "--max-budget-usd requires provider.pricing in config.json (input_per_million, output_per_million, cache_read_per_million, cache_creation_per_million). Meccha does not invent prices."
         ));
     }
-    let permissions = Arc::new(
-        PermissionEngine::new(
-            cwd.clone(),
-            add_dirs.clone(),
-            mode,
-            interactive,
-            &loaded.settings.permissions,
-            &allowed_patterns,
-            &disallowed_patterns,
-        )
-        .with_scratch(meccha::permissions::init_scratch_dir()),
-    );
+    let permissions = Arc::new(PermissionEngine::new(
+        cwd.clone(),
+        add_dirs.clone(),
+        mode,
+        interactive,
+        &loaded.settings.permissions,
+        &allowed_patterns,
+        &disallowed_patterns,
+    ));
     let hooks = Arc::new(HookEngine::new(
         loaded.settings.hooks.clone(),
         cwd.clone(),
@@ -275,6 +272,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
             .map(|s| s.id().to_string())
             .or(session_id_hint)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        meccha::permissions::init_scratch_dir(&session_id);
         let start_source = if resume_mode { "resume" } else { "startup" };
         let session_start = hooks
             .run(

@@ -387,22 +387,28 @@ pub struct PermissionEngine {
     /// subagents' engines.
     session_allowed: Arc<Mutex<Vec<SessionGrant>>>,
     pub interactive: bool,
-    /// This session's scratch directory: files written there (probe
-    /// scripts, test renders) never need approval.
+    /// A scratch directory set for this engine; otherwise the session's
+    /// (see [`init_scratch_dir`]). Files written there (probe scripts, test
+    /// renders) never need approval.
     scratch: Option<PathBuf>,
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Create this session's scratch directory (private to the user, under the
-/// system temp dir) and return it. Later calls return the same directory.
-pub fn init_scratch_dir() -> Option<&'static Path> {
+/// Create the scratch directory of session `session_id` (private to the
+/// user, under the system temp dir; a resumed session gets the same one
+/// back) and return it. Later calls return the first directory.
+pub fn init_scratch_dir(session_id: &str) -> Option<&'static Path> {
     if let Some(dir) = SCRATCH_DIR.get() {
         return Some(dir);
     }
     let user = std::env::var("USER").unwrap_or_default();
     let parent = std::env::temp_dir().join(format!("meccha-{}", if user.is_empty() { "user".into() } else { user }));
-    let dir = parent.join(uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+    let name: String = session_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if name.is_empty() {
+        return None;
+    }
+    let dir = parent.join(name);
     std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
@@ -457,8 +463,15 @@ impl PermissionEngine {
         self
     }
 
+    fn scratch(&self) -> Option<&Path> {
+        match &self.scratch {
+            Some(dir) => Some(dir),
+            None => scratch_dir(),
+        }
+    }
+
     fn in_scratch(&self, path: &Path) -> bool {
-        in_dir(path, self.scratch.as_deref())
+        in_dir(path, self.scratch())
     }
 
     pub fn child(&self, mode: PermissionMode) -> Self {
@@ -537,7 +550,7 @@ impl PermissionEngine {
     /// Remember an "allow, don't ask again" answer for the rest of the session.
     /// The scope is exactly what [`session_grant`] describes to the user.
     pub fn remember_session(&self, tool: &str, input: &Value) {
-        let grant = session_grant_with(tool, input, &self.cwd, self.scratch.as_deref());
+        let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
         let mut grants = self.session_allowed.lock().unwrap();
         if !grants.contains(&grant) {
             grants.push(grant);
@@ -549,7 +562,7 @@ impl PermissionEngine {
         if grants.is_empty() {
             return false;
         }
-        let grant = session_grant_with(tool, input, &self.cwd, self.scratch.as_deref());
+        let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
         grants.contains(&grant)
     }
 
@@ -564,8 +577,8 @@ impl PermissionEngine {
         let allow = self.allow.read().unwrap();
         let grants = self.session_allowed.lock().unwrap();
         segments.iter().all(|segment| {
-            let segment = &without_scratch_writes(segment, &self.cwd, self.scratch.as_deref());
-            if crate::shell::segment_read_only(segment) || makes_scratch_dirs(segment, &self.cwd, self.scratch.as_deref()) {
+            let segment = &without_scratch_writes(segment, &self.cwd, self.scratch());
+            if crate::shell::segment_read_only(segment) || makes_scratch_dirs(segment, &self.cwd, self.scratch()) {
                 return true;
             }
             // Rules and prefixes cover the program, not file writes or
