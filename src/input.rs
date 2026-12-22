@@ -48,6 +48,55 @@ impl TermiosGuard {
     }
 }
 
+/// While a command runs between prompts the terminal is in its normal
+/// mode, so keys typed ahead would be echoed into the transcript as raw
+/// text (`^[todo`). This keeps them unseen; they stay buffered and reach
+/// the composer when it opens. Restores the terminal on drop.
+pub struct QuietTypeahead(Option<libc::termios>);
+
+pub fn quiet_typeahead() -> QuietTypeahead {
+    if !std::io::stdin().is_terminal() {
+        return QuietTypeahead(None);
+    }
+    let mut original: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 || original.c_lflag & libc::ECHO == 0 {
+        return QuietTypeahead(None);
+    }
+    let mut quiet = original;
+    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) } != 0 {
+        return QuietTypeahead(None);
+    }
+    QuietTypeahead(Some(original))
+}
+
+impl QuietTypeahead {
+    /// Run `f` (a program the user talks to, such as an editor) with the
+    /// terminal as it was.
+    pub fn echoing<T>(f: impl FnOnce() -> T) -> T {
+        let mut current: libc::termios = unsafe { std::mem::zeroed() };
+        let saved = std::io::stdin().is_terminal() && unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut current) } == 0;
+        if saved {
+            let mut echo = current;
+            echo.c_lflag |= libc::ECHO;
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &echo) };
+        }
+        let out = f();
+        if saved {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current) };
+        }
+        out
+    }
+}
+
+impl Drop for QuietTypeahead {
+    fn drop(&mut self) {
+        if let Some(original) = &self.0 {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, original) };
+        }
+    }
+}
+
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
         unsafe {

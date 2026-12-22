@@ -953,7 +953,8 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
             .filter(|c| !c.is_empty());
         (done, todos.len(), next)
     });
-    let room = crate::render::block_width().saturating_sub(2);
+    // The room `status_note` leaves after its indent, so the line never wraps.
+    let room = crate::render::block_width().min(theme::content_width().saturating_sub(1)).saturating_sub(2);
     let text = strip_text(goal.as_ref(), todo_counts.as_ref(), background, room);
     Some(format!("\n{}", theme::status_note(&text, color)))
 }

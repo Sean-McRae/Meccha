@@ -547,7 +547,10 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                     let name = trimmed[1..].split_whitespace().next().unwrap_or("");
                     // A new session or cleared screen shows its open work again.
                     strip_due = matches!(name, "clear" | "new" | "reset" | "theme" | "resume");
-                    match handle_slash(&mut agent, trimmed, color, verbose).await {
+                    let quiet = crate::input::quiet_typeahead();
+                    let outcome = handle_slash(&mut agent, trimmed, color, verbose).await;
+                    drop(quiet);
+                    match outcome {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(err) => out_failure(&err, color),

@@ -582,6 +582,10 @@ Long-running work in the transcript:
 
 ## Command output
 
+Keys typed while a slash command runs are not echoed into the transcript;
+they wait and land in the composer when it opens (an editor a command
+opens gets the terminal as the user had it).
+
 Every slash command uses the same grammar (`views.rs`): a bold heading,
 key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
 value column; styled values such as `/doctor` checks wrap too) or
