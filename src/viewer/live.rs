@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 const ARM: Duration = Duration::from_millis(1500);
 /// Rows the wheel and ↑/↓ scroll the transcript by.
 const WHEEL_ROWS: usize = 3;
+/// A ↓ this soon after ↑/↓ scrolled is still scrolling (wheel turns arrive
+/// as arrows), so overshooting the bottom does not enter the agent panel.
+const SCROLL_BURST: Duration = Duration::from_millis(1000);
 
 /// What the view asks of the viewer after a key.
 #[derive(Debug, PartialEq, Eq)]
@@ -56,6 +59,12 @@ pub(super) struct LiveView {
     armed: Option<Instant>,
     stop_requested: bool,
     opened: Instant,
+    /// Where dragged-in paths are made relative to.
+    cwd: std::path::PathBuf,
+    /// When ↑/↓ last scrolled the transcript.
+    scrolled_at: Option<Instant>,
+    /// How far the transcript can scroll up (from the last frame).
+    max_scroll: usize,
 }
 
 impl LiveView {
@@ -78,6 +87,9 @@ impl LiveView {
             armed: None,
             stop_requested: false,
             opened: Instant::now(),
+            cwd: cwd.to_path_buf(),
+            scrolled_at: None,
+            max_scroll: 0,
         }
     }
 
@@ -92,6 +104,14 @@ impl LiveView {
 
     fn armed(&self) -> bool {
         self.armed.map(|at| at.elapsed() < ARM).unwrap_or(false)
+    }
+
+    /// Mouse reporting is wanted only while the agent panel has focus (a
+    /// click opens a row, the wheel moves the selection), as in the main
+    /// view. The rest of the time the terminal keeps drag-to-select, and its
+    /// wheel arrives as ↑/↓, which scroll the transcript.
+    pub(super) fn wants_mouse(&self) -> bool {
+        self.focus
     }
 
     /// True while the view needs redrawing on its own (spinner, live rows).
@@ -162,7 +182,8 @@ impl LiveView {
         self.page = transcript_h.max(1);
         let transcript = screen.rows(width);
         let total = transcript.len();
-        self.scroll = self.scroll.min(total.saturating_sub(transcript_h));
+        self.max_scroll = total.saturating_sub(transcript_h);
+        self.scroll = self.scroll.min(self.max_scroll);
         let end = total - self.scroll;
         let start = end.saturating_sub(transcript_h);
         let mut shown: Vec<String> = transcript[start..end].to_vec();
@@ -316,11 +337,19 @@ impl LiveView {
             Key::AltEnter | Key::Ctrl('j') if running => self.editor.insert_text("\n"),
             Key::Up if empty => match crate::agent_control::take_last(&self.id) {
                 Some(last) => self.editor.set(last),
-                None => self.scroll += WHEEL_ROWS,
+                None if self.max_scroll > 0 => {
+                    self.scroll = (self.scroll + WHEEL_ROWS).min(self.max_scroll);
+                    self.scrolled_at = Some(Instant::now());
+                }
+                None => {}
             },
             Key::Down if empty => {
-                if self.scroll > 0 {
+                // Scrolling down (a wheel turn arrives as arrows, or a held
+                // ↓) stops at the bottom; a ↓ after a pause enters the panel.
+                let scrolling = self.scrolled_at.is_some_and(|at| at.elapsed() < SCROLL_BURST);
+                if self.scroll > 0 || scrolling {
                     self.scroll = self.scroll.saturating_sub(WHEEL_ROWS);
+                    self.scrolled_at = Some(Instant::now());
                 } else {
                     self.focus_panel();
                 }
@@ -334,7 +363,9 @@ impl LiveView {
             Key::Mouse { button, row, press, .. } => return self.mouse(button, row, press),
             Key::CursorPos { .. } | Key::Unknown | Key::Tab | Key::BackTab => {}
             key if running => {
-                let _ = self.editor.apply(&key);
+                if !crate::input::composer_edit(&mut self.editor, &key, &self.cwd) {
+                    let _ = self.editor.apply(&key);
+                }
             }
             _ => {}
         }
@@ -471,6 +502,41 @@ mod tests {
         let header = &view.frame(std::slice::from_ref(&rec), 100, 30, false)[0];
         assert!(header.contains(" Audit ext/uri for memory bugs · Explore · "), "{header}");
         assert!(header.trim_end().ends_with("esc to go back"), "{header}");
+    }
+
+    #[test]
+    fn scrolling_down_stops_at_the_bottom_and_leaves_the_mouse_alone() {
+        let rec = record("test-live-wheel", "running");
+        let mut view = LiveView::new(&rec, false, std::path::Path::new("/"));
+        view.targets = vec![Target::Main, Target::Agent(rec.id.clone())];
+        view.max_scroll = 10;
+        assert!(!view.wants_mouse(), "the terminal keeps drag-to-select");
+        view.handle(Key::Up);
+        assert_eq!(view.scroll, 3);
+        for _ in 0..4 {
+            view.handle(Key::Down);
+        }
+        assert_eq!(view.scroll, 0);
+        assert!(!view.focus, "overshooting the bottom stays in the transcript");
+        // A ↓ after a pause enters the panel, which takes the mouse.
+        view.scrolled_at = Some(Instant::now() - Duration::from_secs(2));
+        view.handle(Key::Down);
+        assert!(view.focus && view.wants_mouse());
+    }
+
+    #[test]
+    fn pastes_become_chips_and_mentions_as_in_the_main_composer() {
+        let rec = record("test-live-paste", "running");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "x").unwrap();
+        let mut view = LiveView::new(&rec, false, dir.path());
+        let big: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        view.handle(Key::Paste(big));
+        assert!(view.editor.text.starts_with("[Pasted text #") && view.editor.text.ends_with(" +20 lines]"), "{}", view.editor.text);
+        view.handle(Key::Backspace);
+        assert_eq!(view.editor.text, "");
+        view.handle(Key::Paste(dir.path().join("notes.md").display().to_string()));
+        assert!(view.editor.text.starts_with("@notes.md"), "{}", view.editor.text);
     }
 
     #[test]

@@ -934,57 +934,98 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     if !open_todos && !active_mission && background == 0 {
         return None;
     }
-    let mut head: Vec<String> = Vec::new();
-    if let Some(mission) = mission.as_ref().filter(|_| active_mission) {
-        let total = mission.criteria.len();
-        let done = mission.done_criteria();
-        let mut part = if total > 0 {
-            format!("goal {done} of {total} met")
-        } else {
-            "goal set".to_string()
-        };
-        if mission.status != "active" {
-            part.push_str(&format!(" · {}", mission.status));
-        }
-        head.push(part);
-    }
-    let mut next: Option<String> = None;
-    if open_todos {
+    let goal = mission.as_ref().filter(|_| active_mission).map(|mission| StripGoal {
+        done: mission.done_criteria(),
+        total: mission.criteria.len(),
+        status: (mission.status != "active").then(|| mission.status.clone()),
+    });
+    let todo_counts = open_todos.then(|| {
         let status = |t: &serde_json::Value| t.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let done = todos.iter().filter(|t| status(t) == "completed").count();
-        head.push(format!("{done} of {} todos done", todos.len()));
         // Name the open work, so the line reads on its own (after an
         // interrupt it is the only trace of the plan).
-        next = todos
+        let next = todos
             .iter()
             .find(|t| status(t) == "in_progress")
             .or_else(|| todos.iter().find(|t| status(t) == "pending"))
             .and_then(|t| t.get("content").and_then(|v| v.as_str()))
             .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|c| !c.is_empty());
-    }
-    let mut hint: Option<&str> = (open_todos || active_mission).then_some(if open_todos { "/todos" } else { "/goal" });
-    let tasks = (background > 0).then(|| {
-        format!("{background} background task{} · /tasks", if background == 1 { "" } else { "s" })
+        (done, todos.len(), next)
     });
-    // The next todo takes the room that is left; on a narrow terminal the
-    // `/todos` hint goes first, then the todo.
-    const MIN_NEXT: usize = 16;
     let room = crate::render::block_width().saturating_sub(2);
-    let width_of = |hint: Option<&str>| {
-        let parts: Vec<&str> = head.iter().map(String::as_str).chain(hint).chain(tasks.as_deref()).collect();
-        theme::str_width(&parts.join(" · ")) + " · next: ".len()
+    let text = strip_text(goal.as_ref(), todo_counts.as_ref(), background, room);
+    Some(format!("\n{}", theme::status_note(&text, color)))
+}
+
+pub(crate) struct StripGoal {
+    done: usize,
+    total: usize,
+    /// `blocked` (shown when not active).
+    status: Option<String>,
+}
+
+/// The open-work strip's text in `room` columns. The next todo is what the
+/// line is for, so it keeps at least a readable stretch: when the full
+/// wording leaves too little room, the `/todos` hint goes first, then the
+/// counts take their short forms (`goal 1/3 · todos 2/5 · … · 1 in
+/// background · /tasks`); only if even that is too wide does the todo go.
+fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<String>)>, background: usize, room: usize) -> String {
+    const MIN_NEXT: usize = 16;
+    let parts = |short: bool, hint: bool| -> (Vec<String>, Vec<String>) {
+        let mut head = Vec::new();
+        if let Some(goal) = goal {
+            let mut part = match (goal.total, short) {
+                (0, _) => "goal set".to_string(),
+                (total, false) => format!("goal {} of {total} met", goal.done),
+                (total, true) => format!("goal {}/{total}", goal.done),
+            };
+            if let Some(status) = &goal.status {
+                part.push_str(&format!(" · {status}"));
+            }
+            head.push(part);
+        }
+        if let Some((done, total, _)) = todos {
+            head.push(if short { format!("todos {done}/{total}") } else { format!("{done} of {total} todos done") });
+        }
+        let mut tail = Vec::new();
+        if hint && (todos.is_some() || goal.is_some()) {
+            tail.push(if todos.is_some() { "/todos" } else { "/goal" }.to_string());
+        }
+        if background > 0 {
+            let label = match (short, background) {
+                (false, 1) => "1 background task".to_string(),
+                (false, n) => format!("{n} background tasks"),
+                (true, n) => format!("{n} in background"),
+            };
+            tail.push(format!("{label} · /tasks"));
+        }
+        (head, tail)
     };
-    if next.is_some() && room < width_of(hint) + MIN_NEXT {
-        hint = None;
+    let join = |head: &[String], next: Option<String>, tail: &[String]| {
+        head.iter().cloned().chain(next).chain(tail.iter().cloned()).collect::<Vec<_>>().join(" · ")
+    };
+    let next = todos.and_then(|(_, _, next)| next.as_deref());
+    if let Some(next) = next {
+        for (short, hint) in [(false, true), (false, false), (true, false)] {
+            let (head, tail) = parts(short, hint);
+            let fixed = theme::str_width(&join(&head, Some("next: ".to_string()), &tail));
+            if room >= fixed + MIN_NEXT {
+                let shown = format!("next: {}", theme::truncate_visible(next, room - fixed));
+                return join(&head, Some(shown), &tail);
+            }
+        }
     }
-    let fixed = width_of(hint);
-    if let Some(next) = next.filter(|_| room >= fixed + MIN_NEXT) {
-        head.push(format!("next: {}", theme::truncate_visible(&next, room - fixed)));
+    // No todo to name, or no room for it: the longest wording that fits.
+    for (short, hint) in [(false, true), (false, false), (true, false)] {
+        let (head, tail) = parts(short, hint);
+        let text = join(&head, None, &tail);
+        if theme::str_width(&text) <= room {
+            return text;
+        }
     }
-    head.extend(hint.map(str::to_string));
-    head.extend(tasks);
-    Some(format!("\n{}", theme::status_note(&head.join(" · "), color)))
+    let (head, tail) = parts(true, false);
+    join(&head, None, &tail)
 }
 
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
@@ -1945,6 +1986,30 @@ pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_strip_keeps_the_next_todo_at_every_width() {
+        let goal = StripGoal { done: 0, total: 2, status: None };
+        let todos = (1, 3, Some("Update the changelog with every user-visible change".to_string()));
+        for room in [77, 97, 137] {
+            let text = strip_text(Some(&goal), Some(&todos), 1, room);
+            assert!(theme::str_width(&text) <= room, "{room}: {text}");
+            assert!(text.contains("next: Update the"), "{room}: {text}");
+            assert!(text.ends_with("/tasks"), "{room}: {text}");
+        }
+        // Wide: the full wording and the /todos hint.
+        let wide = strip_text(Some(&goal), Some(&todos), 1, 137);
+        assert!(wide.starts_with("goal 0 of 2 met · 1 of 3 todos done · next: "), "{wide}");
+        assert!(wide.contains(" · /todos · 1 background task · /tasks"), "{wide}");
+        // 80 columns: short counts make room for the todo.
+        let narrow = strip_text(Some(&goal), Some(&todos), 1, 77);
+        assert!(narrow.starts_with("goal 0/2 · todos 1/3 · next: Update the"), "{narrow}");
+        assert!(narrow.ends_with(" · 1 in background · /tasks"), "{narrow}");
+        // Too narrow for a readable todo: the counts alone.
+        assert_eq!(strip_text(Some(&goal), Some(&todos), 1, 50), "goal 0/2 · todos 1/3 · 1 in background · /tasks");
+        // Nothing to name: the longest wording that fits.
+        assert_eq!(strip_text(None, None, 2, 77), "2 background tasks · /tasks");
+    }
 
     #[test]
     fn diff_marks_untracked_and_hides_binaries_and_caches() {

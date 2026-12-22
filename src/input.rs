@@ -435,22 +435,39 @@ fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
             return Key::CursorPos { row: *row, col: *col };
         }
     }
-    let nums: Vec<u32> = params.split(';').map(|n| n.split(':').next().unwrap_or("").parse().unwrap_or(0)).collect();
-    let modifier = nums.get(1).copied().unwrap_or(1).min(255) as u8;
+    let modifier = csi_numbers(&params).get(1).copied().unwrap_or(1).min(255) as u8;
     match final_byte {
         b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => arrow_key(final_byte, modifier),
         b'Z' => Key::BackTab,
-        b'u' if !params.starts_with(['?', '>', '=']) => coded_key(nums[0], modifier),
+        b'u' => coded_csi_key(&params, final_byte),
         b'~' => match first_param {
             "1" | "7" => Key::Home,
             "4" | "8" => Key::End,
             "3" => Key::Delete,
             "5" => Key::PageUp,
             "6" => Key::PageDown,
-            "27" => coded_key(nums.get(2).copied().unwrap_or(0), modifier),
+            "27" => coded_csi_key(&params, final_byte),
             "200" => Key::Paste(read_paste(next)),
             _ => Key::Unknown,
         },
+        _ => Key::Unknown,
+    }
+}
+
+fn csi_numbers(params: &str) -> Vec<u32> {
+    params.split(';').map(|n| n.split(':').next().unwrap_or("").parse().unwrap_or(0)).collect()
+}
+
+/// A key the terminal reported by code point (`CSI code ; mod u`, or
+/// `CSI 27 ; mod ; code ~`), from the sequence's parameter bytes and final
+/// byte. Shared with the idle composer, whose line editor cannot parse
+/// these sequences itself.
+pub(crate) fn coded_csi_key(params: &str, final_byte: u8) -> Key {
+    let nums = csi_numbers(params);
+    let modifier = nums.get(1).copied().unwrap_or(1).min(255) as u8;
+    match final_byte {
+        b'u' if !params.starts_with(['?', '>', '=']) => coded_key(nums[0], modifier),
+        b'~' if nums.first() == Some(&27) => coded_key(nums.get(2).copied().unwrap_or(0), modifier),
         _ => Key::Unknown,
     }
 }
@@ -664,11 +681,10 @@ impl SessionState {
             Key::AltEnter | Key::Ctrl('j') => {
                 self.steer_buffer.lock().unwrap().insert_text("\n");
             }
-            // A large paste becomes a `[Pasted text #N +M lines]` chip, as
-            // in the idle composer; a dragged-in file becomes a mention.
-            Key::Paste(text) => {
-                let insert = paste_insert(&text, &std::env::current_dir().unwrap_or_default());
-                self.steer_buffer.lock().unwrap().insert_text(&insert);
+            // Pastes and chip-aware Backspace, as in every composer.
+            key @ (Key::Paste(_) | Key::Backspace) => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                composer_edit(&mut self.steer_buffer.lock().unwrap(), &key, &cwd);
             }
             // ↑ moves up a line in a multi-line draft; on an empty composer
             // it takes the newest queued message (or queued command) back
@@ -681,20 +697,6 @@ impl SessionState {
                         buffer.set(last);
                     } else if let Some(last) = QUEUED_COMMANDS.lock().unwrap().pop() {
                         buffer.set(last);
-                    }
-                }
-            }
-            // One Backspace removes a whole paste chip.
-            Key::Backspace => {
-                let mut buffer = self.steer_buffer.lock().unwrap();
-                let cursor = buffer.cursor;
-                match chip_before(&buffer.text, cursor) {
-                    Some(len) => {
-                        buffer.text.replace_range(cursor - len..cursor, "");
-                        buffer.cursor = cursor - len;
-                    }
-                    None => {
-                        let _ = buffer.apply(&Key::Backspace);
                     }
                 }
             }
@@ -1001,7 +1003,7 @@ static SUSPENDED: AtomicBool = AtomicBool::new(false);
 /// Meccha's process group owns the terminal, and its parent (the shell)
 /// sits in another group of the same session. Stopping otherwise would
 /// leave nobody to send `fg`.
-fn can_suspend() -> bool {
+pub(crate) fn can_suspend() -> bool {
     if !std::io::stdin().is_terminal() {
         return false;
     }
@@ -1061,7 +1063,12 @@ pub fn suspend() -> bool {
         if let Some(cooked) = cooked {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &cooked);
         }
+        // The whole group stops; the kernel may stop this thread only
+        // after it has run on (writing the frame and raw mode meant for
+        // after `fg`), so the signal is also raised on this thread, which
+        // stops here before the next instruction.
         libc::kill(0, libc::SIGTSTP);
+        libc::raise(libc::SIGTSTP);
         // Running again (`fg`).
         if have_current {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current);
@@ -1166,6 +1173,35 @@ pub fn paste_insert(text: &str, cwd: &std::path::Path) -> String {
         return store_paste(text);
     }
     text.strip_suffix('\n').unwrap_or(&text).to_string()
+}
+
+/// The editing every composer shares beyond plain keys (the mid-turn one
+/// and a subagent's session view; the idle one does the same through its
+/// line editor): a large paste becomes a `[Pasted text #N +M lines]` chip,
+/// a dragged-in file becomes an @-mention, and one Backspace removes a whole
+/// chip. Returns false for any other key.
+pub(crate) fn composer_edit(editor: &mut LineEditor, key: &Key, cwd: &std::path::Path) -> bool {
+    match key {
+        Key::Paste(text) => {
+            let insert = paste_insert(text, cwd);
+            editor.insert_text(&insert);
+            true
+        }
+        Key::Backspace => {
+            let cursor = editor.cursor;
+            match chip_before(&editor.text, cursor) {
+                Some(len) => {
+                    editor.text.replace_range(cursor - len..cursor, "");
+                    editor.cursor = cursor - len;
+                }
+                None => {
+                    let _ = editor.apply(&Key::Backspace);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Split a paste the way a shell would (quotes, backslash escapes), for

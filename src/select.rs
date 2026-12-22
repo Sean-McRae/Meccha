@@ -607,9 +607,11 @@ impl State {
 
 // ── Layout ──────────────────────────────────────────────────────────────────
 
-/// Width of the frame for a terminal `width` columns wide.
+/// Width of the frame for a terminal `width` columns wide: the composer's
+/// width (one column short of the edge), so a dialog lines up with the
+/// rules it replaces and the welcome box above it.
 pub fn frame_width(width: usize) -> usize {
-    width.min(theme::MAX_CONTENT_WIDTH).max(20)
+    width.saturating_sub(1).min(theme::MAX_CONTENT_WIDTH).max(20)
 }
 
 /// Width available to content inside the frame (after `│ ` + two-column
@@ -1085,10 +1087,10 @@ mod tests {
             for line in &lines {
                 assert!(theme::visible_width(line) <= width, "{width}: {line:?}");
             }
-            // The frame is a rectangle.
+            // The frame is a rectangle as wide as the composer's rules.
             if width <= 120 {
-                assert_eq!(theme::visible_width(&lines[0]), frame_width(width));
-                assert_eq!(theme::visible_width(&lines[1]), frame_width(width));
+                assert_eq!(theme::visible_width(&lines[0]), width - 1);
+                assert_eq!(theme::visible_width(&lines[1]), width - 1);
             }
         }
     }

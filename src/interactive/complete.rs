@@ -485,10 +485,10 @@ pub(crate) struct ComposerState {
     /// Text of a bracketed paste being received key by key.
     pub(crate) paste: Option<String>,
     /// When rustyline last gave up on an escape sequence it does not know,
-    /// and whether parameter bytes of it have been seen since: its parser
+    /// and the parameter bytes of it seen since: its parser
     /// stops early on some (`ESC [ 27 ; 2 ; 13 ~`), and the rest arrives
     /// in the same burst as ordinary keys.
-    pub(crate) seq_tail: Option<(std::time::Instant, bool)>,
+    pub(crate) seq_tail: Option<(std::time::Instant, String)>,
     /// Width of the top rule last painted (0 before the first paint).
     pub(crate) rule_drawn: usize,
     /// Most rows the composer has ever drawn below the prompt row (input
@@ -1513,6 +1513,42 @@ impl ConditionalEventHandler for KeyHandler {
     }
 }
 
+/// The last escape sequence rustyline could not parse, after `ESC [`.
+static UNKNOWN_SEQ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// rustyline turns an escape sequence it does not know into a bare
+/// `UnknownEscSeq` key, naming the bytes only in its debug log. Shift+Enter
+/// reported as `CSI 13;2u` is such a sequence, so the composer listens to
+/// that log (and only to it) to tell what was pressed.
+struct UnknownSeqLog;
+
+impl log::Log for UnknownSeqLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.target() == "rustyline" && metadata.level() <= log::Level::Debug
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let text = record.args().to_string();
+        if let Some(seq) = text.strip_prefix("unsupported esc sequence: \\E[") {
+            *UNKNOWN_SEQ.lock().unwrap_or_else(|p| p.into_inner()) = Some(seq.to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Listen for the sequences rustyline gives up on (see [`UnknownSeqLog`]).
+/// Nothing else in Meccha logs through `log`, so this is the only logger.
+fn listen_for_unknown_sequences() {
+    static LOGGER: UnknownSeqLog = UnknownSeqLog;
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
+}
+
 /// Swallow what is left of an escape sequence rustyline could not parse,
 /// so it never lands in the draft as text (`13~`, `9u`). The leftover is
 /// parameter bytes then one final byte, arriving within milliseconds of the
@@ -1522,20 +1558,36 @@ fn swallow_sequence_tail(shared: &Shared, evt: &Event) -> Option<Cmd> {
     let key = evt.get(0)?;
     let mut state = shared.state.lock().unwrap();
     if *key == KeyEvent(KeyCode::UnknownEscSeq, Modifiers::NONE) {
-        state.seq_tail = Some((std::time::Instant::now(), false));
+        // A sequence rustyline read whole (`CSI 13;2u`, Shift+Enter under
+        // the kitty keyboard protocol): a newline, as mid-turn.
+        // One it stopped reading early (`CSI 27;2;` of `CSI 27;2;13~`)
+        // continues as ordinary keys: start the tail with what it read.
+        let read = UNKNOWN_SEQ.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
+        if let Some(last) = read.bytes().last().filter(|b| (b'@'..=b'~').contains(b)) {
+            let key = crate::input::coded_csi_key(&read[..read.len() - 1], last);
+            return Some(if key == crate::input::Key::AltEnter { Cmd::Newline } else { Cmd::Noop });
+        }
+        let read = if read.bytes().all(|b| b.is_ascii_digit() || b == b';' || b == b':') { read } else { String::new() };
+        state.seq_tail = Some((std::time::Instant::now(), read));
         return Some(Cmd::Noop);
     }
-    let (since, seen_params) = state.seq_tail.take()?;
+    let (since, mut params) = state.seq_tail.take()?;
     if since.elapsed() > BURST {
         return None;
     }
     match key {
         KeyEvent(KeyCode::Char(c), Modifiers::NONE) if c.is_ascii_digit() || matches!(c, ';' | ':') => {
-            state.seq_tail = Some((std::time::Instant::now(), true));
+            params.push(*c);
+            state.seq_tail = Some((std::time::Instant::now(), params));
             Some(Cmd::Noop)
         }
-        KeyEvent(KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT) if seen_params && ('@'..='~').contains(c) => {
-            Some(Cmd::Noop)
+        KeyEvent(KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT) if !params.is_empty() && ('@'..='~').contains(c) => {
+            // Shift/Ctrl+Enter under the kitty keyboard protocol or
+            // modifyOtherKeys insert a newline, as they do mid-turn.
+            match crate::input::coded_csi_key(&params, *c as u8) {
+                crate::input::Key::AltEnter => Some(Cmd::Newline),
+                _ => Some(Cmd::Noop),
+            }
         }
         _ => None,
     }
@@ -1591,6 +1643,112 @@ pub(crate) fn footer_repaint(row: &str, line: &str, pos: usize, cols: usize, wid
     let down = end_row.saturating_sub(cursor_row) + 2;
     let text = theme::paint_prompt_canvas(theme::truncate_visible(row, width), color);
     format!("\x1b7\x1b[{down}B\r\x1b[2K{text}\x1b[0m\x1b8")
+}
+
+// ── Background commands that end while the composer waits ──
+
+/// One quiet line for background commands that ended:
+/// `✓ bg_2 finished · exit 0 · /tasks`, `✗ bg_3 failed · exit 1 · /tasks`.
+/// `ended` holds (id, status) as the Bash tool records it; commands the user
+/// stopped are not announced. None when there is nothing to say.
+pub(crate) fn background_finished_line(ended: &[(String, String)], width: usize, color: bool) -> Option<String> {
+    let mut ok = true;
+    let parts: Vec<String> = ended
+        .iter()
+        .filter(|(_, status)| status != "stopped" && status != "running")
+        .map(|(id, status)| match status.strip_prefix("exited ") {
+            Some("0") => format!("{id} finished · exit 0"),
+            Some(code) => {
+                ok = false;
+                format!("{id} failed · exit {code}")
+            }
+            None => {
+                ok = false;
+                format!("{id} {status}")
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let (hex, glyph) = if ok { (theme::SUCCESS, theme::glyph::CHECK) } else { (theme::ERROR, theme::glyph::CROSS) };
+    let text = theme::truncate_visible(&format!("{} · /tasks", parts.join(" · ")), width.saturating_sub(4).max(10));
+    Some(format!("  {} {}", theme::paint_hex(hex, glyph, color), theme::paint_hex(theme::MUTED, &text, color)))
+}
+
+/// Watches the background commands that were running when the composer
+/// opened. When one ends, its line is written into the blank row above the
+/// composer's top rule, in place: the draft, the cursor and rustyline's
+/// layout stay as they are, and the line stays in scrollback.
+pub(crate) struct BackgroundWatch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    shown: Arc<Mutex<Vec<String>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundWatch {
+    pub(crate) fn start(state: Arc<crate::tools::AppState>, watched: Vec<String>, shared: Arc<Shared>) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let handle = (!watched.is_empty() && std::io::stdout().is_terminal()).then(|| {
+            let (stop, shown) = (stop.clone(), shown.clone());
+            std::thread::spawn(move || {
+                let mut ended: Vec<(String, String)> = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let fresh: Vec<(String, String)> = {
+                        let tasks = state.background.lock().unwrap_or_else(|p| p.into_inner());
+                        watched
+                            .iter()
+                            .filter(|id| !ended.iter().any(|(e, _)| e == *id))
+                            .filter_map(|id| tasks.get(id).map(|t| (id.clone(), t.status.lock().unwrap().clone())))
+                            .filter(|(_, status)| status != "running")
+                            .collect()
+                    };
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    ended.extend(fresh);
+                    if paint_above_composer(&shared, &ended) {
+                        *shown.lock().unwrap() = ended.iter().map(|(id, _)| id.clone()).collect();
+                    }
+                }
+            })
+        });
+        Self { stop, shown, handle }
+    }
+
+    /// Stop watching; returns the ids whose end is already on screen.
+    pub(crate) fn finish(mut self) -> Vec<String> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        std::mem::take(&mut *self.shown.lock().unwrap())
+    }
+}
+
+/// Write the line for `ended` into the spacer row above the top rule.
+/// False when the composer is busy (a paste, a search) or the row is off
+/// screen; the line is printed when the composer next opens instead.
+fn paint_above_composer(shared: &Shared, ended: &[(String, String)]) -> bool {
+    let state = shared.state.lock().unwrap();
+    if !state.reading || state.searching || state.paste.is_some() {
+        return false;
+    }
+    let Some(row) = background_finished_line(ended, state.width, shared.color) else { return true };
+    let cols = real_cols();
+    let line = &state.last_line;
+    let pos = state.last_pos.min(line.len());
+    let pos = if line.is_char_boundary(pos) { pos } else { line.len() };
+    // From the cursor's row up past the prompt rows above it and the rule.
+    let up = layout_end_row(&format!("{RAW_PROMPT}{}", &line[..pos]), cols) + 2;
+    if up >= crate::input::terminal_height() {
+        return false;
+    }
+    let text = theme::paint_canvas(&row, shared.color);
+    write_tty(format!("\x1b7\x1b[{up}A\r\x1b[2K{text}\x1b[0m\x1b8").as_bytes());
+    true
 }
 
 /// One `write()` to the terminal, so it never interleaves with other writers.
@@ -1657,6 +1815,7 @@ pub(crate) fn bind_composer_keys(
             })),
         );
     };
+    listen_for_unknown_sequences();
     bind(KeyEvent(KeyCode::BackTab, Modifiers::NONE), Key::ShiftTab);
     bind(KeyEvent::ctrl('C'), Key::CtrlC);
     bind(KeyEvent(KeyCode::Esc, Modifiers::NONE), Key::Esc);
@@ -1685,6 +1844,45 @@ pub(crate) fn bind_composer_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_ends_read_as_one_quiet_line() {
+        let line = |ended: &[(&str, &str)]| {
+            let ended: Vec<(String, String)> = ended.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            background_finished_line(&ended, 80, false)
+        };
+        assert_eq!(line(&[("bg_2", "exited 0")]).unwrap(), "  ✓ bg_2 finished · exit 0 · /tasks");
+        assert_eq!(line(&[("bg_3", "exited 1")]).unwrap(), "  ✗ bg_3 failed · exit 1 · /tasks");
+        assert_eq!(line(&[("bg_4", "killed by SIGKILL")]).unwrap(), "  ✗ bg_4 killed by SIGKILL · /tasks");
+        assert_eq!(
+            line(&[("bg_2", "exited 0"), ("bg_5", "exited 2")]).unwrap(),
+            "  ✗ bg_2 finished · exit 0 · bg_5 failed · exit 2 · /tasks"
+        );
+        // Stopped by the user, or still running: nothing to say.
+        assert_eq!(line(&[("bg_6", "stopped"), ("bg_7", "running")]), None);
+    }
+
+    #[test]
+    fn shift_enter_sequences_rustyline_reads_whole_are_recognized() {
+        use log::Log as _;
+        let record = |text: &str| {
+            UnknownSeqLog.log(
+                &log::Record::builder()
+                    .target("rustyline")
+                    .level(log::Level::Debug)
+                    .args(format_args!("{}", text))
+                    .build(),
+            );
+            UNKNOWN_SEQ.lock().unwrap().take()
+        };
+        let seq = record("unsupported esc sequence: \\E[13;2u").unwrap();
+        assert_eq!(seq, "13;2u");
+        let (params, last) = seq.split_at(seq.len() - 1);
+        assert_eq!(crate::input::coded_csi_key(params, last.as_bytes()[0]), crate::input::Key::AltEnter);
+        assert_eq!(crate::input::coded_csi_key("13", b'u'), crate::input::Key::Enter);
+        assert_eq!(crate::input::coded_csi_key("27;5;13", b'~'), crate::input::Key::AltEnter);
+        assert_eq!(record("key: Char('a')"), None);
+    }
 
     fn entries() -> Vec<SlashEntry> {
         BUILTIN_COMMANDS

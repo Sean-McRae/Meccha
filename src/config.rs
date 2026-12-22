@@ -244,6 +244,25 @@ impl ProviderConfig {
         }
     }
 
+    /// The environment variable that holds this provider's key: the one
+    /// configured, else the protocol's standard one (`ANTHROPIC_API_KEY`,
+    /// `OPENAI_API_KEY`). None when the key is written in the config file.
+    pub fn key_env_name(&self) -> Option<String> {
+        if let Some(env) = self.api_key_env.as_ref().filter(|e| !e.trim().is_empty()) {
+            return Some(env.clone());
+        }
+        if self.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()) {
+            return None;
+        }
+        Some(
+            match self.protocol {
+                Protocol::Anthropic => "ANTHROPIC_API_KEY",
+                Protocol::Openai => "OPENAI_API_KEY",
+            }
+            .to_string(),
+        )
+    }
+
     pub fn resolved_api_key(&self) -> Option<String> {
         if let Some(env_name) = &self.api_key_env {
             if let Ok(value) = env::var(env_name) {

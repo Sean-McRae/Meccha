@@ -260,8 +260,26 @@ fn lower_first(text: &str) -> String {
     }
 }
 
+/// The variable holding the configured provider's key (see
+/// `ProviderConfig::key_env_name`), for hints about a missing or rejected
+/// key. Set once the provider is resolved.
+static KEY_ENV: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_key_env(name: Option<String>) {
+    *KEY_ENV.lock().unwrap_or_else(|p| p.into_inner()) = name;
+}
+
 /// A next step for a known class of failure, or `None`.
-pub fn error_hint(message: &str) -> Option<&'static str> {
+pub fn error_hint(message: &str) -> Option<String> {
+    static_error_hint(message).map(|hint| match KEY_ENV.lock().unwrap_or_else(|p| p.into_inner()).as_deref() {
+        Some(env) if hint == KEY_HINT => hint.replace("the API key", env),
+        _ => hint.to_string(),
+    })
+}
+
+const KEY_HINT: &str = "Check the API key or run `meccha config set-provider`";
+
+fn static_error_hint(message: &str) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
     if m.contains("error sending request")
         || m.contains("could not reach")
@@ -279,7 +297,7 @@ pub fn error_hint(message: &str) -> Option<&'static str> {
         || m.contains("api key")
         || m.contains("api-key")
     {
-        return Some("Set ANTHROPIC_API_KEY or run `meccha config set-provider`");
+        return Some(KEY_HINT);
     }
     if m.contains("http 404") && m.contains("model") {
         return Some("Check the model id with `meccha doctor`");
@@ -328,7 +346,7 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     if let Some(hint) = error_hint(&all).or_else(|| error_hint(&shown)) {
-        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, hint, color)));
+        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, &hint, color)));
     }
     out
 }
@@ -730,7 +748,9 @@ mod headless_tests {
         assert_eq!(friendly_error(raw), "No API key configured");
         let wrong = r#"HTTP 401: {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
         assert_eq!(friendly_error(wrong), "Authentication failed: invalid x-api-key");
-        assert!(error_hint(raw).unwrap().contains("ANTHROPIC_API_KEY"));
+        set_key_env(Some("OPENAI_API_KEY".into()));
+        assert_eq!(error_hint(raw).unwrap(), "Check OPENAI_API_KEY or run `meccha config set-provider`");
+        assert_eq!(repl_error_hint(raw).unwrap(), "Check the API key · /provider to change it");
         assert_eq!(friendly_error("HTTP 500: oops"), "Provider error (HTTP 500): oops");
     }
 

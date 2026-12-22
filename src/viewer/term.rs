@@ -104,6 +104,29 @@ impl Screen {
     }
 }
 
+impl Screen {
+    /// Ctrl+Z: give the shell the main screen (mouse reporting off), stop
+    /// until `fg`, then take the alternate screen back. The caller redraws
+    /// and turns its mouse reporting on again. False when no shell could
+    /// resume Meccha (nothing changes then).
+    pub fn suspend(&self) -> bool {
+        if !crate::input::can_suspend() {
+            return false;
+        }
+        {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b"\x1b[?1006l\x1b[?1000l");
+            let _ = out.write_all(LEAVE.as_bytes());
+            let _ = out.flush();
+        }
+        crate::input::suspend();
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(ENTER.as_bytes());
+        let _ = out.flush();
+        true
+    }
+}
+
 impl Drop for Screen {
     fn drop(&mut self) {
         if let Ok(mut saved) = SAVED.lock() {

@@ -399,10 +399,26 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     // `/cost`, `/tasks`, `!ls` don't each repeat it.
     let mut shown_strip: Option<String> = None;
     let mut strip_due = true;
+    // Background commands running when the composer last opened: one that
+    // ends before the next model turn is announced in one quiet line.
+    let mut watched: Vec<String> = Vec::new();
     loop {
         // A signal (terminal closed, `kill`) exits from another thread; it
         // prints the same resume hint as a normal exit.
         crate::input::set_exit_note(session_saved_line(&agent, false, color));
+        // Ended while a command ran or before the line could be painted.
+        let ended: Vec<(String, String)> = {
+            let tasks = agent.state.background.lock().unwrap();
+            watched
+                .iter()
+                .filter_map(|id| tasks.get(id).map(|t| (id.clone(), t.status.lock().unwrap().clone())))
+                .collect()
+        };
+        if let Some(line) = background_finished_line(&ended, composer_width(), color) {
+            fox.before_output();
+            write_out(&format!("\n{line}\n"));
+        }
+        watched = running_background(&agent).into_iter().map(|t| t.id).collect();
         let strip = workflow_strip(&agent, color);
         if strip_due || strip != shown_strip {
             if let Some(strip) = &strip {
@@ -463,7 +479,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 erase_up(1);
                 Ok(line)
             }
-            None => editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..])),
+            None => {
+                let watch = BackgroundWatch::start(agent.state.clone(), watched.clone(), shared.clone());
+                let result = editor.readline_with_initial(RAW_PROMPT, (&initial[..cursor], &initial[cursor..]));
+                let shown = watch.finish();
+                watched.retain(|id| !shown.contains(id));
+                result
+            }
         };
         fox.after_prompt();
         let chosen_mode = {
@@ -547,6 +569,8 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
                 let _ = crate::input::take_leftover();
+                // The turn reports on its own commands.
+                watched.clear();
                 let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
                 turn += 1;
                 strip_due = true;

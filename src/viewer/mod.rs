@@ -953,8 +953,9 @@ fn view_key(key: &crate::input::Key) -> Key {
     }
 }
 
-/// Mouse reporting: on while a live session view is on top (wheel scrolls,
-/// clicks open panel rows); the alternate screen has no scrollback to lose.
+/// Mouse reporting: on while a live session view's agent panel has focus
+/// (clicks open rows, the wheel moves the selection); off otherwise, so
+/// dragging selects text as everywhere else in the terminal.
 fn set_view_mouse(on: bool) {
     use std::io::Write as _;
     let seq: &[u8] = if on { b"\x1b[?1000h\x1b[?1006h" } else { b"\x1b[?1006l\x1b[?1000l" };
@@ -977,8 +978,9 @@ fn run(mut app: App) {
             dirty = true;
         }
         let live = app.live_on_top().is_some();
-        if live != mouse {
-            mouse = live;
+        let wants_mouse = app.live_on_top().is_some_and(|v| v.wants_mouse());
+        if wants_mouse != mouse {
+            mouse = wants_mouse;
             set_view_mouse(mouse);
         }
         if dirty {
@@ -1007,6 +1009,16 @@ fn run(mut app: App) {
         if cols < MIN_COLS || rows < MIN_ROWS {
             if matches!(key, crate::input::Key::Char('q') | crate::input::Key::Esc | crate::input::Key::Ctrl('c')) {
                 break;
+            }
+            continue;
+        }
+        // Ctrl+Z suspends from any view, as it does in the composer.
+        if key == crate::input::Key::Ctrl('z') {
+            if screen.suspend() {
+                if mouse {
+                    set_view_mouse(true);
+                }
+                dirty = true;
             }
             continue;
         }

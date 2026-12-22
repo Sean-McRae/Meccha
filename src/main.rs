@@ -96,6 +96,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         .collect();
 
     let resolved = resolve_provider(&provider_overrides(cli))?;
+    meccha::render::set_key_env(resolved.config.key_env_name());
     let app: AppConfigFile = load_app_config().unwrap_or_default();
 
     let interactive = runs_interactive(cli);
@@ -851,7 +852,7 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             row(cli_out::Check::Fail, "Provider reachable", Some(list_ms), "");
             if !json_out {
                 print!("{}", cli_out::check_detail(&meccha::render::friendly_error(&raw), true, color));
-                print!("{}", cli_out::check_detail(&meccha::setup::provider_hint(&raw, &prepared.resolved.source), false, color));
+                print!("{}", cli_out::check_detail(&meccha::setup::provider_hint(&raw, &prepared.resolved.source, &prepared.resolved.config), false, color));
             }
         }
     }
