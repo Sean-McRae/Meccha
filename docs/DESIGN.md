@@ -309,26 +309,28 @@ composer rules (a long path fills it to exactly their width):
 `✻ Welcome to Meccha  vX`, then `model · host` and `cwd · branch` (muted,
 middle-ellipsized). The model is always the model, never the protocol (that
 lives in `/status`); the `default` placeholder is left out, leaving the host.
-The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 30×22
-pixel canvas (11 rows), drawn from data: five sprites (front, crouch, side,
+The robot fox (`src/mascot.rs`) is hand-pixelled half-block art on a 20×14
+pixel canvas (7 rows), drawn from data: five sprites (front, crouch, side,
 back, curled up), small patches (stride, breath, ear twitch, tail flick),
 eyelids and glances applied to any sprite's eye pixels, and a keyframe list
-for the intro. It sits on the left of the box with the text vertically
-centered beside it. When animated, its corner starts empty; once the composer
-is up the fox drops in from above the canvas (clipped to it, never over the
-border or text), lands with a squash, blinks, turns a circle like a cat
-(side, back, other side, front, legs striding), and curls up with its tail
-round the front, in about 2.7 s at ~18 fps. Then it idles at 10 fps, writing
-only when something changes: a slow breath (the back rises a pixel), irregular
-blinks, an occasional glance, ear twitch or tail flick, a slow eye/gem glow,
-and now and then a doze with drifting "z"s. Each frame is one `write()` of
-the changed rows (cursor saved and restored). Typing, searching, or pasting
-holds the resting frame (and skips the rest of the intro); it stops for good
-(resting frame) once anything is submitted, on a resize, or when it could
-have scrolled off screen. No fox without color, in monochrome, narrower than
-68 columns, or shorter than 23 rows; the still resting fox when not a TTY or
-with `MECCHA_NO_ANIMATION=1`; 256-color terminals get the nearest colors,
-with a few hand-picked so shades stay apart.
+for the intro. It sits centered in a 30×11 corner on the left of the box (the
+box's size does not depend on the fox's), with the text vertically centered
+beside it; on terminals too narrow for that the corner narrows to the fox plus
+a column either side before the fox is dropped. When animated, its corner
+starts empty; once the composer is up the fox drops in from above the canvas
+(clipped to it, never over the border or text), lands with a squash, blinks,
+turns a circle like a cat (side, back, other side, front, legs striding), and
+curls up with its tail round the front, in about 2.7 s at ~18 fps. Then it
+idles at 10 fps, writing only when something changes: a slow breath (the back
+rises a pixel), irregular blinks, an occasional glance, ear twitch or tail
+flick, a slow eye/gem glow, and now and then a doze with drifting "z"s. Each
+frame is one `write()` of the changed rows (cursor saved and restored).
+Typing, searching, or pasting holds the resting frame (and skips the rest of
+the intro); it stops for good (resting frame) once anything is submitted, on a
+resize, or when it could have scrolled off screen. No fox without color, in
+monochrome, narrower than 60 columns, or shorter than 23 rows; the still
+resting fox when not a TTY or with `MECCHA_NO_ANIMATION=1`; 256-color
+terminals get the nearest colors, with a few hand-picked so shades stay apart.
 When the provider cannot work (built-in defaults with no key, or a hosted
 API without a key) the box ends with `⚠ No provider configured` and the next
 step. One muted tip may follow the box (`/init to set up MECCHA.md · /help for
