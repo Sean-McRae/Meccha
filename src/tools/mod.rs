@@ -1254,7 +1254,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "pattern": {"type": "string", "description": "Regular expression to search for."},
                     "path": {"type": "string", "description": "File or directory to search (default: working directory)."},
-                    "glob": {"type": "string", "description": "Glob filter such as *.rs or src/**/*.ts."},
+                    "glob": {"type": "string", "description": "Glob filter such as *.rs or src/**/*.ts; a leading ! excludes instead (!*_test.go)."},
                     "type": {"type": "string", "description": "File type shortcut."},
                     "output_mode": {"type": "string", "enum": ["files_with_matches", "content", "count"], "default": "files_with_matches"},
                     "-i": {"type": "boolean", "description": "Case-insensitive search."},
