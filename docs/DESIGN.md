@@ -222,8 +222,14 @@ command had printed.
 The mid-turn draft is edited with the same `LineEditor` as dialog inputs
 (`input.rs`), so editing keys behave the same everywhere: ←/→, Home/End
 (Ctrl+A/E, per line), Alt/Ctrl+←/→ (Alt+B/F) by word, Backspace and Delete at
-the cursor, Ctrl+W, Ctrl+U/Ctrl+K to the line start/end; pastes keep their
-newlines. The inverse cursor is drawn on the character it sits on (rows wrap
+the cursor, Ctrl+D deletes forward, Ctrl+W, Ctrl+U/Ctrl+K cut to the line
+start/end and Ctrl+Y puts the last cut back, ↑/↓ move between the lines of a
+multi-line draft; pastes keep their newlines and indentation, and large ones
+collapse to the same `[Pasted text #N +M lines]` chip as the idle composer
+(chips are numbered once per session, so a chip left in an interrupted
+draft still expands from the idle composer; queued messages show the chip
+and the model gets the text). Ctrl+L clears the screen and redraws the live
+region at the top. The inverse cursor is drawn on the character it sits on (rows wrap
 without dropping a byte, and the four visible rows follow the cursor).
 Shift+Tab cycles the permission mode of the running agent; the next
 permission check uses it, and the footer reads the live mode every frame
@@ -478,6 +484,18 @@ cut to the width; an active `/goal` leads the line).
 - Pastes over 8 lines or 800 chars collapse to a muted
   `[Pasted text #N +M lines]` chip (one Backspace deletes it) that expands on
   submit; the echo keeps the chip.
+- Pastes never carry terminal sequences: colors, titles and control
+  characters in pasted text are removed whole (no `[0m` remnants), in every
+  text field. Indentation, tabs and newlines stay.
+- Files dropped onto the terminal (a paste that is only existing paths:
+  absolute, `~/`, quoted or backslash-escaped, `file://` URIs, or Windows
+  `C:\…` paths under WSL) become `@src/main.rs` mentions, relative to the
+  project when inside it, or a quoted path when the name has spaces.
+- `/copy` copies the last answer; when it has code blocks a picker offers
+  the whole answer or one block (`/copy N`, `/copy all` skip it). It sends
+  OSC 52 (works over SSH), loads tmux's buffer inside tmux, and uses
+  `wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip.exe` when present. When only OSC
+  52 went out the confirmation says so, since some terminals ignore it.
 - Ctrl+R keeps the frame: the prompt row reads `❯ search history: query  ›
   match`, the footer `enter to run · tab to edit · esc to cancel`.
 - Key hints everywhere (menus, pickers, dialogs, viewer footers) use one
@@ -639,17 +657,28 @@ Permission and question dialogs are arrow-key menus:
 | Ctrl+D | composer (empty) | exit |
 | Shift+Tab | composer, running turn | cycle permission mode (applies to the running agent's next tool call) |
 | Ctrl+O | composer, running turn | open transcript viewer (live during a turn) |
-| ←/→, Home/End, Alt+←/→, Delete, Ctrl+W/U/K | composer, running turn | edit at the cursor |
+| ←/→, Home/End, Alt+←/→ (Alt+B/F), Ctrl+A/E/B/F, Delete, Ctrl+D | every text field | move and delete at the cursor |
+| Ctrl+W/U/K, Ctrl+Y | every text field | cut word / to line start / to line end; put the cut back |
+| ↑ / ↓ | multi-line draft | move between lines (idle: then history) |
+| Shift+Enter | terminals that report it (kitty protocol, modifyOtherKeys) | newline |
+| Ctrl+Z | composer, running turn, dialogs | suspend; `fg` brings Meccha back with the draft |
 | ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
 | Enter | subagent view | steer the agent (queued until its next model call) |
 | Ctrl+C, Ctrl+C | subagent view (empty draft) | stop the agent |
 | Esc | subagent view | back (the draft is kept) |
-| Ctrl+L | composer | clear screen |
+| ↑ | subagent view, empty draft | take the newest queued message back |
+| ← / →, Tab / Shift+Tab | subagent view, empty draft | previous / next agent |
+| PgUp / PgDn, Home / End | subagent view (Home/End: empty draft) | scroll |
+| Ctrl+L | composer, running turn | clear screen |
 | Ctrl+R | composer | search history |
 | ↑ / ↓ | composer | history |
 | Tab | composer | complete command or @file |
 | ? | empty composer | shortcuts |
+
+Unknown or unsupported escape sequences (F-keys, focus reports, Linux
+console and rxvt encodings, over-long CSI) are consumed whole and never
+reach a draft as text; the pieces of a sequence may arrive up to 75ms apart.
 
 ## Transcript viewer and subagents
 

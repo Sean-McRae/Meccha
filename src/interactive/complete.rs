@@ -483,6 +483,11 @@ pub(crate) struct ComposerState {
     pub(crate) searching: bool,
     /// Text of a bracketed paste being received key by key.
     pub(crate) paste: Option<String>,
+    /// When rustyline last gave up on an escape sequence it does not know,
+    /// and whether parameter bytes of it have been seen since: its parser
+    /// stops early on some (`ESC [ 27 ; 2 ; 13 ~`), and the rest arrives
+    /// in the same burst as ordinary keys.
+    pub(crate) seq_tail: Option<(std::time::Instant, bool)>,
     /// Width of the top rule last painted (0 before the first paint).
     pub(crate) rule_drawn: usize,
     /// Most rows the composer has ever drawn below the prompt row (input
@@ -519,6 +524,7 @@ impl Default for ComposerState {
             history_len: 0,
             searching: false,
             paste: None,
+            seq_tail: None,
             rule_drawn: 0,
             drawn_below: 0,
         }
@@ -1335,6 +1341,9 @@ impl ConditionalEventHandler for KeyHandler {
                 }
             }
         }
+        if let Some(cmd) = swallow_sequence_tail(shared, evt) {
+            return Some(cmd);
+        }
         match self.key {
             Key::Other => None,
             Key::PasteStart => {
@@ -1497,6 +1506,34 @@ impl ConditionalEventHandler for KeyHandler {
                 Some(Cmd::Interrupt)
             }
         }
+    }
+}
+
+/// Swallow what is left of an escape sequence rustyline could not parse,
+/// so it never lands in the draft as text (`13~`, `9u`). The leftover is
+/// parameter bytes then one final byte, arriving within milliseconds of the
+/// sequence's start; nobody types that fast.
+fn swallow_sequence_tail(shared: &Shared, evt: &Event) -> Option<Cmd> {
+    const BURST: std::time::Duration = std::time::Duration::from_millis(15);
+    let key = evt.get(0)?;
+    let mut state = shared.state.lock().unwrap();
+    if *key == KeyEvent(KeyCode::UnknownEscSeq, Modifiers::NONE) {
+        state.seq_tail = Some((std::time::Instant::now(), false));
+        return Some(Cmd::Noop);
+    }
+    let (since, seen_params) = state.seq_tail.take()?;
+    if since.elapsed() > BURST {
+        return None;
+    }
+    match key {
+        KeyEvent(KeyCode::Char(c), Modifiers::NONE) if c.is_ascii_digit() || matches!(c, ';' | ':') => {
+            state.seq_tail = Some((std::time::Instant::now(), true));
+            Some(Cmd::Noop)
+        }
+        KeyEvent(KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT) if seen_params && ('@'..='~').contains(c) => {
+            Some(Cmd::Noop)
+        }
+        _ => None,
     }
 }
 

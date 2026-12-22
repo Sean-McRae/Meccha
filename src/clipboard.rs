@@ -102,9 +102,9 @@ fn copy_with_tool(text: &str) -> Option<&'static str> {
         }
     }
     if is_wsl() {
-        // clip.exe reads UTF-16 with a byte-order mark without mangling
-        // anything outside ASCII.
-        let mut utf16: Vec<u8> = vec![0xff, 0xfe];
+        // clip.exe reads UTF-16LE without mangling anything outside ASCII
+        // (with a byte-order mark it would keep the mark as a character).
+        let mut utf16: Vec<u8> = Vec::new();
         for unit in text.encode_utf16() {
             utf16.extend_from_slice(&unit.to_le_bytes());
         }
