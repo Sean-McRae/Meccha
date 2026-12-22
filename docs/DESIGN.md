@@ -135,11 +135,20 @@ terminals, drop backgrounds and color only the sign and text.
 - Prose markdown: headings bold (H1 underlined), lists hang-indent under
   their marker (`•`, `◦`, `▪`; numbers kept; `☐`/`☒` for task lists), quotes
   get a `SUBTLE` `▎` bar in muted italic, links read `text (url)`, inline
-  code is `CODE_INLINE`. Fenced code is indented two columns with a light
-  keyword/string/number/comment tint and no border. Tables have a bold
-  header, a `─┼─` rule, `│` between columns, and wrap cells between words to
-  fit; when columns would shrink under ~8 columns the table becomes one
+  code is `CODE_INLINE` (in monochrome it keeps its backticks). Fenced code
+  is indented two columns with a light keyword/string/number/comment tint
+  (`diff` fences tint `+`/`-` lines `SUCCESS`/`ERROR`) and no border; long
+  lines wrap, never clip, with continuation rows hanging two columns past the
+  line's own indent. Tables have a bold header, a `─┼─` rule, `│` between
+  columns, and wrap cells between words to fit, shrinking whichever column
+  costs the fewest extra rows (a long header label wraps before a column of
+  prose); when columns would shrink under ~8 columns the table becomes one
   `Header: value` record per row.
+- Streaming prose never shows markdown it will take back: the unfinished line
+  renders with its open bold/italic/code spans closed, a link shows its label
+  until the target is complete, and a line that is only a marker so far
+  (`-`, `1.`, `##`, `- [ ]`), a fence or a partial table row waits for the
+  rest of the line.
 - Turn end prints nothing for short turns; turns of 30s or more end with a
   muted `✻ Worked for 54s`. Turn errors lead with the cause and wrap
   (`● Can't reach 127.0.0.1:9 (connection refused)`, `● Authentication
