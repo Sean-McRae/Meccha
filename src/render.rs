@@ -97,6 +97,31 @@ fn plain_stdout_write(text: &str) {
     let _ = out.flush();
 }
 
+/// The stream-json `assistant` event: the message plus, when known, the
+/// model that wrote it, why it stopped, and that call's token usage.
+fn assistant_event_json(
+    message: &crate::provider::Message,
+    meta: Option<&(String, String, crate::provider::Usage)>,
+    session_id: &str,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "type": "message",
+        "role": "assistant",
+        "content": content_blocks_to_json(&message.content),
+    });
+    if let Some((model, stop_reason, usage)) = meta {
+        body["model"] = serde_json::json!(model);
+        body["stop_reason"] = serde_json::json!(stop_reason);
+        body["usage"] = serde_json::json!(usage);
+    }
+    serde_json::json!({
+        "type": "assistant",
+        "message": body,
+        "session_id": session_id,
+        "parent_tool_use_id": null,
+    })
+}
+
 fn emit_stream_json(value: &serde_json::Value) {
     if let Ok(line) = serde_json::to_string(value) {
         plain_stdout_write(&format!("{line}\n"));
@@ -296,6 +321,8 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
     }
     let mut session_id = String::new();
     let mut cwd_path = std::path::PathBuf::new();
+    // Model, stop reason and usage of the model call whose message is next.
+    let mut message_meta: Option<(String, String, crate::provider::Usage)> = None;
     let color = opts.color;
     let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
     let verbose_text = opts.format == OutputFormat::Text && opts.verbose;
@@ -364,17 +391,13 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                     }));
                 }
             }
+            AgentEvent::AssistantMeta { model, stop_reason, usage } => {
+                message_meta = Some((model, stop_reason, usage));
+            }
             AgentEvent::AssistantMessage(message) => {
+                let meta = message_meta.take();
                 if opts.format == OutputFormat::StreamJson {
-                    emit_stream_json(&serde_json::json!({
-                        "type": "assistant",
-                        "message": {
-                            "role": "assistant",
-                            "content": content_blocks_to_json(&message.content),
-                        },
-                        "session_id": session_id,
-                        "parent_tool_use_id": null,
-                    }));
+                    emit_stream_json(&assistant_event_json(&message, meta.as_ref(), &session_id));
                 }
             }
             AgentEvent::UserMessage(message) => {
@@ -638,6 +661,24 @@ mod headless_tests {
         assert_eq!(friendly_error(wrong), "Authentication failed: invalid x-api-key");
         assert!(error_hint(raw).unwrap().contains("ANTHROPIC_API_KEY"));
         assert_eq!(friendly_error("HTTP 500: oops"), "Provider error (HTTP 500): oops");
+    }
+
+    #[test]
+    fn stream_json_assistant_events_carry_stop_reason_and_usage() {
+        let message = crate::provider::Message::assistant_text("hi");
+        let usage = crate::provider::Usage { input_tokens: 12, output_tokens: 5, ..Default::default() };
+        let meta = ("m".to_string(), "end_turn".to_string(), usage);
+        let event = assistant_event_json(&message, Some(&meta), "s1");
+        assert_eq!(event["type"], "assistant");
+        assert_eq!(event["session_id"], "s1");
+        assert_eq!(event["message"]["role"], "assistant");
+        assert_eq!(event["message"]["model"], "m");
+        assert_eq!(event["message"]["stop_reason"], "end_turn");
+        assert_eq!(event["message"]["usage"]["input_tokens"], 12);
+        assert_eq!(event["message"]["usage"]["output_tokens"], 5);
+        assert_eq!(event["message"]["content"][0]["text"], "hi");
+        let bare = assistant_event_json(&message, None, "s1");
+        assert!(bare["message"].get("stop_reason").is_none());
     }
 
     #[test]
@@ -3995,7 +4036,7 @@ impl InteractiveUi {
             self.last_activity = Instant::now();
         }
         match event {
-            AgentEvent::Init { .. } => {}
+            AgentEvent::Init { .. } | AgentEvent::AssistantMeta { .. } => {}
             AgentEvent::UserMessage(message) => self.followup(&message),
             AgentEvent::PromptActive(active) => {
                 if active {

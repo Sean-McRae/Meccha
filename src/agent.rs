@@ -40,6 +40,13 @@ pub enum AgentEvent {
     },
     TextDelta(String),
     ThinkingDelta(String),
+    /// The model call behind the next `AssistantMessage`: which model
+    /// answered, why it stopped, and the tokens it used.
+    AssistantMeta {
+        model: String,
+        stop_reason: String,
+        usage: Usage,
+    },
     AssistantMessage(Message),
     UserMessage(Message),
     ToolStart {
@@ -1889,6 +1896,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
             let assistant_message = Message::assistant_blocks(response.content.clone());
             self.messages.push(assistant_message.clone());
             self.persist_message(&assistant_message);
+            self.emit_tx(
+                tx,
+                AgentEvent::AssistantMeta {
+                    model: response.model.clone(),
+                    stop_reason: response.stop_reason.clone(),
+                    usage: response.usage.clone(),
+                },
+            );
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
 
             if tool_uses.is_empty() {
@@ -2077,7 +2092,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         }
         if subtype == "error_max_turns" {
             final_text = format!(
-                "Stopped after {max_turns} model calls: the configured --max-turns limit. Mission and task state is saved; send another prompt to continue, or remove the limit.{}",
+                "Stopped after {max_turns} model calls: the --max-turns limit. Work so far is kept; continue the session (another prompt, or `meccha -c`) to pick up from here, or raise the limit.{}",
                 if final_text.is_empty() { String::new() } else { format!("\n\nLast assistant text:\n{final_text}") }
             );
         }
