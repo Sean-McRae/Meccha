@@ -586,6 +586,17 @@ impl ProviderClient {
         self.config.endpoint()
     }
 
+    /// The same client (shared connection pool, same retry policy), for a
+    /// runtime that differs only in its working directory.
+    pub fn duplicate(&self) -> ProviderClient {
+        Self {
+            config: self.config.clone(),
+            retry: self.retry.clone(),
+            client: self.client.clone(),
+            images_refused: AtomicBool::new(self.images_refused.load(std::sync::atomic::Ordering::Relaxed)),
+        }
+    }
+
     fn headers(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(

@@ -194,7 +194,10 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
         | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "AgentWait" | "Wait" | "GoalUpdate" | "Skill" | "ToolSearch" | "EnterPlanMode"
         | "ExitPlanMode" | "AskUserQuestion" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
         // Memory writes only Meccha's own registers under .meccha/memory/.
-        | "MemorySearch" | "Memory" => true,
+        | "MemorySearch" | "Memory"
+        // The organization's own board; every call its workers make is
+        // checked on its own.
+        | "Board" => true,
         "Agent" => {
             let agent = input
                 .get("subagent_type")

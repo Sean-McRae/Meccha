@@ -1609,6 +1609,152 @@ A new digest prints one muted line under the welcome:
 - Socket protocol: see `src/daemon/server.rs` (ping, status, submit, steer,
   stop, resume, records, subscribe, shutdown).
 
+## Organization and discovery
+
+A big mission can run as an organization: a steward (the root agent) plans
+cycles over a shared board, workers with fresh contexts do the tasks, and
+Meccha's own checks gate every merge. Nothing of it exists until a charter
+asks for it: ordinary turns and ordinary missions get no `Board` tool, no
+prompt bytes and no extra calls (`agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text`).
+
+### When it starts
+
+- The charter's `mode` is `organized` or `discovery` (GoalUpdate `charter.mode`,
+  `/mission edit mode …`, or `/org start [mode]`), or the charter's estimate is
+  at least `org.autoOrganizeMinutes` (default 480, one working day). The
+  notice reads `Running this mission as an organization (organized) · /org to
+  see the board`, once.
+- The charter also gains `oracles` (check commands that gate merges and a
+  `success` verdict) and, for discovery, `metric` (a command whose last number
+  is the score) and `metricGoal` (`max` or `min`). Every change is a new
+  charter version as before.
+
+### Where it lives
+
+`<repo>/.meccha/org/<id>/`, the main checkout's (worktrees resolve to it
+through `git rev-parse --git-common-dir`). The session directory was the
+alternative; the project wins because the board outlives sessions and the
+daemon's fresh-session restarts, every worktree shares it, and `.meccha/` is
+already excluded from git. Inside: `board.jsonl`, `claims/`, `ledger.jsonl`,
+`inbox/`, `handoffs/`, `journal/cycle-NNNN.md`, `worktrees/`,
+`brainstorms/`, `graveyard.jsonl`.
+
+### The cycle
+
+1. The steward reads the board, the ledger and the last journal (all in the
+   turn context, a few lines; details on demand with `Board view`).
+2. It posts tasks (`Board post`: title, detail, deps by id, title or `#n`,
+   scope globs, specialist, `writes`, kind `work`, `steward` or `hypothesis`).
+3. `Board run` claims ready tasks and runs them on the slot pool, at most
+   `org.workersPerPlanner` (default 4, 1–8) at once per planner. A task of
+   kind `steward` is a sub-steward that owns its subtree and posts and runs
+   its own children.
+4. Each worker ends with `Board handoff` (did, concerns, deviations,
+   findings, proof). The handoff file is the full account; the run result is
+   one sentence per task and the file path, read only on demand. A worker
+   that forgets gets a handoff written by Meccha from its report, marked so.
+5. `Board cycle` decides: `success`, `continue` or `pivot`. A `success` re-runs
+   the oracles in the main checkout and asks the audit's gap check (the same
+   `AuditInputs::gaps` the final audit uses); any gap turns it into `continue`
+   and says why. Over budget, or after `/mission tighten`, the verdict becomes
+   `wrap-up`.
+6. The journal is written from the board and ledger (Meccha's record) with
+   the steward's account below it, marked agent-claimed.
+7. The next cycle starts as a shift: the whole history is summarized and the
+   steward continues from ground truth with a fresh context.
+
+### Board
+
+Tasks are events in `board.jsonl` (post, update, requeue) folded on load,
+each append synced under a process lock with `O_APPEND`. A claim is
+`claims/T<n>.json` made with `create_new`, so exactly one claimant wins across
+processes; it holds a lease (`org.leaseSecs`, default 900 s) renewed every
+third of it while the worker runs. An expired claim is renamed away and the
+task re-queued with its attempts counted. A task is ready when it is open and
+every dependency is done.
+
+### Ledger
+
+Typed entries (`fact`, `hypothesis`, `rejected`, `decision`, `question`) as
+evidence beliefs. Workers propose (`Board propose`, a file in `inbox/`); only
+the steward promotes or dismisses, so the ledger has one writer. Promotion
+resolves the proof against what this agent tree observed (a fact without
+observed evidence is refused) and mirrors the entry where Meccha keeps such
+things: facts into the mission's facts, questions and hypotheses into the
+question register, rejected ideas into dead ends, decisions into the decision
+register.
+
+### Specialists and maintenance
+
+A specialist is an agent definition (`.meccha/agents/*.md`) with optional
+`scope:` globs and `role:`. Each spawn has a fresh context and its own memory
+(`.meccha/agent-memory/<name>.md`, kept in the project even when the worker
+runs in a worktree), and its preferred model. A write outside the scope
+(the specialist's or the task's) is refused before it happens:
+`Refused: README.md is outside alpha-writer's file scope (alpha.txt)…`. Bash
+writes are caught at the merge gate, which refuses a branch that changed a
+file outside the scope.
+
+Maintenance roles (memory-librarian, deduplicator, test-gardener; read-only,
+proposing through the ledger) run only in slots that would otherwise sit
+idle: never while anything waits in the pool queue, never instead of a ready
+task, one per round, each at most once a cycle (`org.maintenance`, default on).
+
+### Writes
+
+A writing task runs in its own git worktree on `meccha/org/<org>/<task>`,
+registered with the daemon's janitor. When it finishes, Meccha commits it,
+checks its scope, rebases it onto the mission branch (a conflict sends the
+task back to its worker with the files named; the worker resolves it in its
+own worktree), runs every oracle in the worktree, then merges it
+fast-forward. A failed oracle refuses the merge and keeps the worktree for a
+retry. Two writers never share a worktree; outside git, writers take turns
+in the one checkout.
+
+### Discovery mode
+
+- A line opens with a prediction, a budget, a kill condition, its cheapest
+  experiment and a prior (0–1); `niche` tags are the proposer's. A line stays
+  unverified until its experiment's evidence is observed. `Board record`
+  stores the result and the posterior; the move from prior to posterior is
+  the surprise.
+- `Board kill` buries the line. The graveyard (all organizations of the
+  project) refuses a new line whose MinHash signature over word shingles is
+  at least `org.similarity` (default 0.5) similar to a dead one, naming it and
+  its reason.
+- The archive keeps the best verified line of each niche on the metric.
+- The control arm: `org.controlShare` (default 15%) of runs are plain
+  resampling attempts at the goal, blind to the lines. Meccha measures both
+  arms on the charter's metric; when the loop's best does not beat the
+  control's after `org.minArmSamples` runs each, the control's share grows by
+  15 points (up to 85%), and falls back as the loop leads again.
+- `Board brainstorm`: `org.brainstormSize` (default 3) blind generators (the
+  collective's isolation: they see the charter, never the lines, ledger or
+  each other), pooled and de-duplicated, graveyard matches dropped, then
+  ranked by a pairwise tournament judged against the charter (at most
+  `org.tournamentPairs` pairs, sides alternated).
+- `Board investigate`: one read-only investigator per competing hypothesis,
+  each reporting evidence for and against and the cheapest deciding test.
+
+### Throughput
+
+The slot pool is the governor. A planner lends its slot while `Board run`,
+`brainstorm` or `investigate` waits, and a worker lends its slot while its
+batch only waits on commands or the network, so slow servers keep 1–2 agents
+generating (the swarm's probe sets the capacity) and tool waits never count
+against generation.
+
+### `/org`
+
+The organization heading with mode, cycle and id; rows for the board counts,
+the ledger, the branch merges go into and the directory; `Cycle` with the
+last verdict; `Board` (newest twelve with status glyphs: `✓` done, `●`
+running, `○` open, `✗` failed); `Specialists`; and in discovery mode `Lines`,
+`Graveyard`, `Archive` and `Control arm`. `/org journal` prints the last
+journal; `/org start [mode]` turns the running mission into one. Workers
+appear in the agent panel and `/subagents` like any subagent, and the digest
+gains the board, cycle, lines and control-arm lines.
+
 ## Exiting
 
 Every way out of the REPL (Ctrl+C twice, Ctrl+D, `/exit`, a queued `/exit`,

@@ -1254,6 +1254,7 @@ pub(crate) async fn handle_slash(
             run_one_interactive_turn(agent, &prompt, verbose, color).await;
         }
         "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
+        "org" => org::org_command(agent, args, color)?,
         "answer" => answer_command(agent, args, verbose, color).await?,
         "quick" | "btw" => {
             if args.trim().is_empty() {

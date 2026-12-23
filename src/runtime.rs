@@ -92,6 +92,44 @@ impl Runtime {
         })
     }
 
+    /// A copy of this runtime working in `cwd` (an organization worker's
+    /// worktree) with `extra_agents` added to the agent definitions.
+    pub fn with_cwd(&self, cwd: PathBuf, extra_agents: Vec<AgentDef>) -> Runtime {
+        let mut agents = self.agents.clone();
+        for def in extra_agents {
+            agents.entry(def.name.clone()).or_insert(def);
+        }
+        Runtime {
+            provider: self.provider.duplicate(),
+            provider_source: self.provider_source.clone(),
+            server_version: self.server_version.clone(),
+            model: self.model.clone(),
+            small_model: self.small_model.clone(),
+            fallback_model: self.fallback_model.clone(),
+            max_tokens: self.max_tokens,
+            context_window: self.context_window,
+            cwd,
+            config_dir: self.config_dir.clone(),
+            loaded: self.loaded.clone(),
+            system_prompt: self.system_prompt.clone(),
+            permissions: self.permissions.clone(),
+            hooks: self.hooks.clone(),
+            mcp: self.mcp.clone(),
+            agents,
+            auto_verify: self.auto_verify,
+            verbose: self.verbose,
+            interactive: self.interactive,
+            unattended: self.unattended,
+            max_turns: self.max_turns,
+            max_total_tokens: self.max_total_tokens,
+            max_budget_usd: self.max_budget_usd,
+            app_config: self.app_config.clone(),
+            session_start_context: self.session_start_context.clone(),
+            add_dirs: self.add_dirs.clone(),
+            initial_permission_mode: self.initial_permission_mode,
+        }
+    }
+
     pub fn skill(&self, name: &str) -> Option<&Skill> {
         self.loaded.skills.get(name)
     }

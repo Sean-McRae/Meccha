@@ -458,7 +458,7 @@ impl Mission {
         self.revisions += 1;
     }
 
-    fn take_id(&mut self, prefix: &str) -> String {
+    pub fn take_id(&mut self, prefix: &str) -> String {
         self.next_id += 1;
         format!("{prefix}{}", self.next_id)
     }

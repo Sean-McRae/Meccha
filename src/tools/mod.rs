@@ -169,6 +169,9 @@ pub struct AppState {
     pub memory: crate::memory::SessionMemory,
     /// Daemon bookkeeping (waits, budget pace); empty outside the daemon.
     pub daemon: crate::daemon::AgentHooks,
+    /// Organization bookkeeping (assignments, file scopes, cycle shifts);
+    /// empty outside an organized mission.
+    pub org: crate::org::OrgHooks,
 }
 
 impl Default for AppState {
@@ -191,6 +194,7 @@ impl Default for AppState {
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
             daemon: crate::daemon::AgentHooks::default(),
+            org: crate::org::OrgHooks::default(),
         }
     }
 }
@@ -729,6 +733,15 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
 
 async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutcome {
     let value = value.clone();
+    // A specialist's or task's file scope (organizations only; a map lookup
+    // otherwise).
+    if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        if let Some(raw) = value.get("file_path").or_else(|| value.get("notebook_path")).and_then(|v| v.as_str()) {
+            if let Some(refused) = crate::org::check_write(&ctx.state, &ctx.session_id, &resolve(ctx, raw)) {
+                return ToolOutcome::err(refused);
+            }
+        }
+    }
     match name {
         "Read" => fs_tools::read_file(ctx, &value),
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
@@ -767,6 +780,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Skill" => handle_skill(ctx, &value),
         "AskUserQuestion" => handle_ask_user(ctx, &value),
         "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
+        "Board" => crate::org::board_tool(ctx, &value).await,
         "EnterPlanMode" => {
             ctx.permissions.set_mode(PermissionMode::Plan);
             ToolOutcome::ok(
@@ -1068,7 +1082,7 @@ pub fn capture_state(ctx: &ToolContext) -> SessionState {
     }
 }
 
-fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
+pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
     capture_state(ctx).save(&ctx.session_dir)
 }
 
@@ -1119,6 +1133,14 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let announcement = ctx.state.mission.lock().unwrap().as_mut().and_then(crate::mission::take_announcement);
     if let (Some(line), Some(tx)) = (announcement, &ctx.event_tx) {
         let _ = tx.send(AgentEvent::Notice(line));
+    }
+    // A charter that asks for an organization starts one (root only).
+    if ctx.depth == 0 {
+        let settings = &ctx.runtime.loaded.settings.org;
+        let notice = ctx.state.mission.lock().unwrap().as_mut().and_then(|m| crate::org::ensure(m, &ctx.cwd, settings));
+        if let (Some(line), Some(tx)) = (notice, &ctx.event_tx) {
+            let _ = tx.send(AgentEvent::Notice(line));
+        }
     }
     match result {
         Ok(report) => match persist_state(ctx) {
@@ -1403,6 +1425,8 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     defs.extend(crate::memory::tool::tool_defs());
     // Offered only to unattended runs (see `Agent::tool_definitions`).
     defs.push(crate::daemon::wake::tool_def());
+    // Offered only while an organization runs (see `Agent::tool_definitions`).
+    defs.push(crate::org::tool_def());
     defs
 }
 
@@ -1699,7 +1723,11 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "nonGoals": {"type": "array", "items": {"type": "string"}, "description": "What this mission will not do."},
                             "budgetMinutes": {"type": "integer", "description": "Wall-clock budget, proportional to the request (generous, not tight)."},
                             "budgetTokens": {"type": "integer"},
-                            "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."}
+                            "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."},
+                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Big work only: run as an organization (discovery: open-ended research)."},
+                            "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
+                            "metric": {"type": "string", "description": "Command printing the score."},
+                            "metricGoal": {"type": "string", "enum": ["max", "min"]}
                         }
                     },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},

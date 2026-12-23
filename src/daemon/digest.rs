@@ -59,6 +59,12 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
         }
         if let Some(dir) = &m.session_dir {
             claimed_vs_observed(dir, &mut out);
+            // An organized mission: its board, cycle, lines and control arm.
+            if let Some(mission) = crate::harness::SessionState::load(dir).mission {
+                for line in crate::org::digest_lines(&mission) {
+                    out.push_str(&format!("- {line}\n"));
+                }
+            }
             let held = super::held::pending(dir);
             for h in &held {
                 out.push_str(&format!("- Held for you: {}({}) · {}\n", h.tool, h.target, h.reason));

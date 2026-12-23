@@ -46,6 +46,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/workflow", "Show the optional workflow stations"),
     ("Workflow", "/mission [goal]", "Run or steer a mission: status, edit, pause, tighten, stop, decisions, held"),
     ("Workflow", "/goal [goal]", "Alias of /mission"),
+    ("Workflow", "/org [start|journal]", "The organization running a big mission: board, specialists, cycle, lines"),
     ("Workflow", "/answer [Q1 answer]", "Answer the questions a mission is waiting on"),
     ("Workflow", "/quick <request>", "A side request; a running mission resumes after it (alias /btw)"),
     ("Workflow", "/digest", "Show the daemon's latest digest: what its missions did"),

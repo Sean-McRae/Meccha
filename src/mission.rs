@@ -179,6 +179,22 @@ pub struct Charter {
     /// The agent promoted the request to a mission itself.
     #[serde(default)]
     pub promoted: bool,
+    /// `organized` (steward cycles over a board of specialists) or
+    /// `discovery` (open-ended lines with kill conditions and a control
+    /// arm); empty for an ordinary mission. See `crate::org`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+    /// Check commands (oracles) that gate every merge into the mission
+    /// branch and a steward's `success` verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oracles: Vec<String>,
+    /// A command whose output's last number is the charter's metric
+    /// (discovery mode compares the loop with the control arm on it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub metric: String,
+    /// `max` (default) or `min`: which way the metric improves.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub metric_goal: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<CharterVersion>,
 }
@@ -335,6 +351,38 @@ pub struct LineOfWork {
     pub status: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    // Discovery mode (`crate::org::discovery`); empty otherwise.
+    /// Niche tags the proposer gives (the archive keeps one elite per niche).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub niche: Vec<String>,
+    /// The cheapest experiment that could verify or kill the idea.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub experiment: String,
+    /// Confidence (0–1) the prediction holds, written before the experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<f64>,
+    /// Confidence after the experiment, and what it showed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posterior: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
+    /// The cheapest experiment ran and its result has observed evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// The metric as measured by Meccha for this line's best attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub opened_at: String,
+}
+
+impl LineOfWork {
+    /// |posterior − prior|: how much the experiment moved the belief.
+    pub fn surprise(&self) -> Option<f64> {
+        Some((self.posterior? - self.prior?).abs())
+    }
 }
 
 /// `90s`, `10m`, `2h`, `1d`, or plain seconds.
@@ -385,6 +433,10 @@ pub struct Extras {
     /// Charter version the last shift saw.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub charter_seen: u64,
+    /// The organization running this mission (`crate::org`), once its
+    /// charter asked for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<crate::org::OrgState>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -456,6 +508,23 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         if let Some(flag) = object.get("unattended").and_then(Value::as_bool) {
             mission.ext.unattended = flag;
         }
+        if let Some(mode) = text("mode") {
+            next.mode = crate::org::parse_mode(&mode)?;
+        }
+        if let Some(items) = object.get("oracles") {
+            let items = items.as_array().ok_or_else(|| anyhow!("charter.oracles must be an array of check commands"))?;
+            next.oracles = items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        }
+        if let Some(metric) = text("metric") {
+            next.metric = metric;
+        }
+        if let Some(goal) = text("metricGoal").or_else(|| text("metric_goal")) {
+            next.metric_goal = match goal.to_ascii_lowercase().as_str() {
+                "" | "max" | "maximize" | "higher" => "max".to_string(),
+                "min" | "minimize" | "lower" => "min".to_string(),
+                other => bail!("charter.metricGoal '{other}' (use max or min)"),
+            };
+        }
         if created && before == Charter::default() {
             next.promoted = true;
         }
@@ -467,6 +536,9 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         mission.ext.charter = Some(next);
     }
     if let Some(lines) = input.get("lines").filter(|v| !v.is_null()) {
+        if mission.ext.charter.as_ref().is_some_and(|c| c.mode == "discovery") {
+            bail!("in discovery mode lines of work open and close through the Board tool (action open_line, record, kill), so each one has a prediction, budget and kill condition and dead ones reach the graveyard");
+        }
         let array = lines.as_array().ok_or_else(|| anyhow!("'lines' must be an array of {{\"name\", \"kill\", \"status\", …}}"))?;
         for (index, item) in array.iter().enumerate() {
             let field = |k: &str| item.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
@@ -533,6 +605,15 @@ fn charter_change(before: &Charter, after: &Charter) -> String {
     }
     if before.stop_rule != after.stop_rule {
         parts.push(format!("stop rule: {}", if after.stop_rule.is_empty() { "none" } else { &after.stop_rule }));
+    }
+    if before.mode != after.mode {
+        parts.push(format!("mode {}", if after.mode.is_empty() { "ordinary" } else { &after.mode }));
+    }
+    if before.oracles != after.oracles {
+        parts.push(format!("oracles: {}", if after.oracles.is_empty() { "none".into() } else { after.oracles.join("; ") }));
+    }
+    if before.metric != after.metric || before.metric_goal != after.metric_goal {
+        parts.push(format!("metric: {} ({})", if after.metric.is_empty() { "none" } else { &after.metric }, if after.metric_goal.is_empty() { "max" } else { &after.metric_goal }));
     }
     if parts.is_empty() {
         "charter written".to_string()
@@ -632,7 +713,26 @@ pub fn edit_charter(mission: &mut Mission, field: &str, value: &str) -> Result<S
             mission.ext.unattended = on;
             format!("unattended {}", if on { "on" } else { "off" })
         }
-        other => bail!("unknown charter field '{other}' (goal, budget, tokens, stop, nongoal, nongoals, estimate, unattended)"),
+        "mode" => {
+            charter.mode = if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("ordinary") { String::new() } else { crate::org::parse_mode(value)? };
+            format!("mode {}", if charter.mode.is_empty() { "ordinary" } else { &charter.mode })
+        }
+        "oracle" => {
+            if value.is_empty() {
+                bail!("name the check command");
+            }
+            charter.oracles.push(value.to_string());
+            format!("oracle added: {value}")
+        }
+        "oracles" => {
+            charter.oracles = if value.eq_ignore_ascii_case("none") { Vec::new() } else { value.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect() };
+            format!("oracles: {}", if charter.oracles.is_empty() { "none".to_string() } else { charter.oracles.join("; ") })
+        }
+        "metric" => {
+            charter.metric = if value.eq_ignore_ascii_case("none") { String::new() } else { value.to_string() };
+            format!("metric: {}", if charter.metric.is_empty() { "none" } else { value })
+        }
+        other => bail!("unknown charter field '{other}' (goal, budget, tokens, stop, nongoal, nongoals, estimate, unattended, mode, oracle, oracles, metric)"),
     };
     bump_charter(&mut charter, "user", &change);
     mission.ext.record("charter", "user", &format!("charter v{}: {change}", charter.version));
@@ -775,6 +875,9 @@ pub fn prompt_lines(mission: &Mission) -> String {
             out.push_str(&line);
             out.push('\n');
         }
+    }
+    if let Some(org) = ext.org.as_ref().filter(|_| mission.is_live()) {
+        out.push_str(&crate::org::prompt_lines(mission, org));
     }
     if mission.is_live() {
         out.push_str("Mission conduct:\n");
