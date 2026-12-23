@@ -356,6 +356,27 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
 /// flushed in order.
 ///
 /// Headless text mode writes only the final answer to stdout. With
+/// One model call's prompt-cache use, when the server reports any:
+/// `prompt cache: 38.0k of 41.2k input tokens reused (92%) · 1.2k written`.
+pub fn cache_line(usage: &crate::provider::Usage) -> Option<String> {
+    let read = usage.cache_read_input_tokens;
+    let written = usage.cache_creation_input_tokens;
+    if read == 0 && written == 0 {
+        return None;
+    }
+    let prompt = usage.input_tokens + read + written;
+    let mut line = format!(
+        "prompt cache: {} of {} input tokens reused ({}%)",
+        theme::format_tokens(read as usize),
+        theme::format_tokens(prompt as usize),
+        (read * 100).checked_div(prompt).unwrap_or(0)
+    );
+    if written > 0 {
+        line.push_str(&format!(" · {} written", theme::format_tokens(written as usize)));
+    }
+    Some(line)
+}
+
 /// `--verbose`, tool and subagent activity goes to stderr (colored when stderr
 /// is a terminal), so pipes stay clean.
 /// `Connection lost · retrying in 30s (attempt 7)`; `secs` None means the
@@ -453,6 +474,11 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
             AgentEvent::AssistantMeta { model, stop_reason, usage } => {
+                if verbose_text {
+                    if let Some(line) = cache_line(&usage) {
+                        stderr_write(&format!("{}\n", muted(&format!("· {line}"))));
+                    }
+                }
                 message_meta = Some((model, stop_reason, usage));
             }
             AgentEvent::AssistantMessage(message) => {
@@ -697,10 +723,14 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                                 plain_stdout_write(&format!("{text}\n"));
                             }
                             if opts.verbose {
+                                let cached = match result.usage.cache_read_input_tokens {
+                                    0 => String::new(),
+                                    n => format!(" · {} read from the prompt cache", theme::format_tokens(n as usize)),
+                                };
                                 stderr_write(&format!(
                                     "{}\n",
                                     muted(&format!(
-                                        "{} turn{} · {} · {} in / {} out tokens",
+                                        "{} turn{} · {} · {} in / {} out tokens{cached}",
                                         result.num_turns,
                                         if result.num_turns == 1 { "" } else { "s" },
                                         theme::format_duration(result.duration_ms),
@@ -5193,6 +5223,18 @@ mod tests {
         // The tail (where the verdict is) stays visible; the head collapses.
         assert_eq!(rows[1], "… +5 lines (ctrl+o to expand)");
         assert_eq!(rows.last().unwrap(), "boom");
+    }
+
+    #[test]
+    fn cache_use_is_reported_only_when_the_server_reports_it() {
+        let usage = |input, read, written| crate::provider::Usage {
+            input_tokens: input,
+            output_tokens: 10,
+            cache_read_input_tokens: read,
+            cache_creation_input_tokens: written,
+        };
+        assert_eq!(cache_line(&usage(500, 0, 0)), None);
+        assert_eq!(cache_line(&usage(400, 9_200, 400)).unwrap(), "prompt cache: 9.2k of 10k input tokens reused (92%) · 400 written");
     }
 
     #[test]
