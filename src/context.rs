@@ -137,6 +137,9 @@ pub struct Settings {
     /// Durable-memory limits (`"memory": {"indexMaxLines": 120, ...}`).
     #[serde(default)]
     pub memory: crate::memory::MemorySettings,
+    /// Missions and the absent human (`"missions": {"questionDeadlineSecs": 300, ...}`).
+    #[serde(default)]
+    pub missions: crate::mission::MissionSettings,
 }
 
 impl Settings {
@@ -166,6 +169,7 @@ impl Settings {
             self.env.insert(key, value);
         }
         self.memory.merge(other.memory);
+        self.missions.merge(other.missions);
     }
 }
 
@@ -1184,6 +1188,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 # Match effort to the task
 - Simple questions and small changes: answer or do them directly and stop. No plan, todos, mission, or subagents.
 - Size the work by what the result needs, not by how ambitious the request sounds. "Make it impressive" asks for a better result, not for more process: one well-made artifact (an image, a script, a page, a fix) is a direct task even when it must be excellent.
+- Before big work, size the job. If it will take hours or more, promote it to a mission yourself: one GoalUpdate with the goal, acceptance criteria and a charter (your estimate, non-goals, a budget proportional to the request), then keep going without asking for approval. A mission that turns out small just finishes.
 - Complex or long work (many files, a big codebase, an audit, a migration, deep research): plan with TodoWrite, record the goal and criteria with GoalUpdate, hand independent parts to subagents (they run in parallel; use as many as the work needs), checkpoint findings in the ledger and notes as you go, and keep working autonomously until it is done. Size is never a reason to stop early or return a partial result; take hours or days if the task needs them. Context is compacted automatically; the ledger, todos, and notes survive compaction, crashes, and restarts.
 - Commands that may run more than a few minutes (builds, full test suites, data jobs): use Bash run_in_background, then check with BashOutput and its wait parameter. Oversized tool outputs are saved to a file with a preview; Read or Grep that file for the rest.
 

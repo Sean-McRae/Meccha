@@ -16,13 +16,16 @@
 //!   acting, so the human can overrule one later;
 //! - **held actions**: irreversible or external actions the collective may
 //!   not take, queued for the human;
-//! - **lines of work** with their own kill criteria, **waits** on conditions
-//!   the harness can check, and the **best result so far**.
+//! - **lines of work** with their own kill criteria and the **best result
+//!   so far**.
 //!
 //! None of it adds prompt text, model calls or checks without a live
-//! mission. Integration points for the daemon (`src/daemon/*`): [`steer`],
-//! [`control`], [`answer`] (keyed by session id), [`WaitCondition::satisfied`],
-//! and `crate::notify::notify`.
+//! mission. It builds on the daemon's APIs (`src/daemon/*`): held actions
+//! are stored with `daemon::held` (mirrored here for the turn context),
+//! notifications go through `daemon::notify`, option worktrees are
+//! registered with `daemon::janitor`, and checkable waits are the daemon's
+//! `Wait` tool. The daemon steers a running agent through [`steer`],
+//! [`control`] and [`answer`] (keyed by session id).
 
 use crate::harness::Mission;
 use anyhow::{anyhow, bail, Result};
@@ -50,6 +53,18 @@ fn parse_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 /// `1h 5m`, `12m`, `40s`.
+static WAITING_FOR_ANSWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set while the main agent waits for a question's deadline or the user
+/// (the status line says so instead of `waiting for model`).
+pub fn set_waiting_for_answer(on: bool) {
+    WAITING_FOR_ANSWER.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn waiting_for_answer() -> bool {
+    WAITING_FOR_ANSWER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn short_duration(secs: i64) -> String {
     let secs = secs.max(0);
     if secs >= 86_400 {
@@ -58,7 +73,7 @@ pub fn short_duration(secs: i64) -> String {
         let m = (secs % 3600) / 60;
         if m == 0 { format!("{}h", secs / 3600) } else { format!("{}h {m}m", secs / 3600) }
     } else if secs >= 60 {
-        format!("{}m", secs / 60)
+        format!("{}m", (secs + 30) / 60)
     } else {
         format!("{secs}s")
     }
@@ -290,7 +305,8 @@ pub struct DecisionRecord {
     pub register: String,
 }
 
-/// An irreversible or external action waiting for the human.
+/// An irreversible or external action waiting for the human (a mirror of
+/// the `daemon::held` record with the same id).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HeldAction {
     pub id: String,
@@ -321,82 +337,6 @@ pub struct LineOfWork {
     pub reason: String,
 }
 
-/// A condition the harness can check.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum WaitCondition {
-    /// Until this time (RFC 3339).
-    Time(String),
-    /// Until this file exists.
-    File(String),
-    /// Until this process exits.
-    Process(u32),
-    /// Until this background command (`bg_3`) exits.
-    Task(String),
-    /// Until the human answers this question (`Q2`).
-    Answer(String),
-}
-
-impl WaitCondition {
-    /// Parse `time:+10m`, `time:2026-12-24T09:00:00Z`, `file:out/done`,
-    /// `process:4242`, `task:bg_3`, `answer:Q2`.
-    pub fn parse(raw: &str, cwd: &Path) -> Result<Self> {
-        let raw = raw.trim();
-        let (kind, value) = raw.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim())).unwrap_or_default();
-        if value.is_empty() {
-            bail!("{WAIT_HOW}");
-        }
-        Ok(match kind.as_str() {
-            "time" => {
-                let at = if let Some(rel) = value.strip_prefix('+') {
-                    let secs = parse_span(rel).ok_or_else(|| anyhow!("unreadable time span '{rel}' (use +90s, +10m, +2h, +1d)"))?;
-                    chrono::Utc::now() + chrono::Duration::seconds(secs as i64)
-                } else {
-                    parse_time(value).ok_or_else(|| anyhow!("unreadable time '{value}' (RFC 3339, or +10m)"))?
-                };
-                WaitCondition::Time(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-            }
-            "file" => WaitCondition::File(crate::evidence::resolve_path(cwd, value).display().to_string()),
-            "process" | "pid" => WaitCondition::Process(value.parse().map_err(|_| anyhow!("'{value}' is not a process id"))?),
-            "task" | "bg" => WaitCondition::Task(value.to_string()),
-            "answer" | "question" => WaitCondition::Answer(value.to_ascii_uppercase()),
-            _ => bail!("{WAIT_HOW}"),
-        })
-    }
-
-    pub fn label(&self) -> String {
-        match self {
-            WaitCondition::Time(at) => format!("until {}", clock(at)),
-            WaitCondition::File(path) => format!("until {path} exists"),
-            WaitCondition::Process(pid) => format!("until process {pid} exits"),
-            WaitCondition::Task(id) => format!("until {id} exits"),
-            WaitCondition::Answer(id) => format!("until {id} is answered"),
-        }
-    }
-
-    /// Is the condition met now? `task_done` says whether a background
-    /// command has exited; `answered` whether a question was answered.
-    pub fn satisfied(&self, task_done: &dyn Fn(&str) -> bool, answered: &dyn Fn(&str) -> bool) -> bool {
-        match self {
-            WaitCondition::Time(at) => parse_time(at).is_none_or(|t| t <= chrono::Utc::now()),
-            WaitCondition::File(path) => Path::new(path).exists(),
-            WaitCondition::Process(pid) => !process_alive(*pid),
-            WaitCondition::Task(id) => task_done(id),
-            WaitCondition::Answer(id) => answered(id),
-        }
-    }
-}
-
-fn process_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 /// `90s`, `10m`, `2h`, `1d`, or plain seconds.
 pub fn parse_span(raw: &str) -> Option<u64> {
     let raw = raw.trim();
@@ -409,16 +349,6 @@ pub fn parse_span(raw: &str) -> Option<u64> {
         "d" => n * 86_400,
         _ => return None,
     })
-}
-
-pub const WAIT_HOW: &str = "A wait must name a condition Meccha can check: {\"until\": \"time:+10m\"} (or an RFC 3339 time), \"file:<path>\" (until it exists), \"process:<pid>\" (until it exits), \"task:<background id>\" (until that command exits), or \"answer:<question id>\". Work on something else meanwhile; a wait without a condition is never valid during a mission.";
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Wait {
-    pub until: WaitCondition,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub why: String,
-    pub since: String,
 }
 
 /// Everything this module keeps in the mission ledger (flattened into
@@ -437,8 +367,6 @@ pub struct Extras {
     pub held: Vec<HeldAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<LineOfWork>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub waits: Vec<Wait>,
     /// The best result so far (open-ended goals).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub best: String,
@@ -497,12 +425,12 @@ impl Extras {
 
 // ───────────────────────────── charter and GoalUpdate fields ─────────────────────────────
 
-pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best", "wait"];
+pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best"];
 
 /// Apply the GoalUpdate fields this module owns (`charter`, `lines`, `best`,
 /// `wait`) to `mission`. `created`: this update started the mission.
-pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool, cwd: &Path) -> Result<Vec<String>> {
-    let mut notes = Vec::new();
+pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) -> Result<Vec<String>> {
+    let notes = Vec::new();
     if let Some(charter) = input.get("charter").filter(|v| !v.is_null()) {
         let object = charter.as_object().ok_or_else(|| anyhow!("'charter' must be an object: {{\"estimate\": \"~3h\", \"nonGoals\": [...], \"budgetMinutes\": 240, \"stopRule\": \"…\"}}"))?;
         let mut next = mission.ext.charter.clone().unwrap_or_default();
@@ -579,32 +507,6 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool, cw
     }
     if let Some(best) = input.get("best").and_then(Value::as_str).map(str::trim).filter(|b| !b.is_empty()) {
         mission.ext.best = best.to_string();
-    }
-    if let Some(wait) = input.get("wait").filter(|v| !v.is_null()) {
-        let items: Vec<&Value> = match wait {
-            Value::Array(items) => items.iter().collect(),
-            other => vec![other],
-        };
-        let mut waits = Vec::new();
-        for item in items {
-            let (until, why) = match item {
-                Value::String(s) => (s.as_str(), ""),
-                Value::Object(_) => (
-                    item.get("until").or_else(|| item.get("condition")).and_then(Value::as_str).unwrap_or(""),
-                    item.get("why").and_then(Value::as_str).unwrap_or(""),
-                ),
-                _ => ("", ""),
-            };
-            let condition = WaitCondition::parse(until, cwd)?;
-            waits.push(Wait { until: condition, why: why.trim().to_string(), since: now_iso() });
-        }
-        if waits.is_empty() {
-            bail!("{WAIT_HOW}");
-        }
-        for wait in &waits {
-            notes.push(format!("waiting {} — Meccha checks it; keep working on anything else", wait.until.label()));
-        }
-        mission.ext.waits = waits;
     }
     Ok(notes)
 }
@@ -761,11 +663,11 @@ pub fn pace_line(mission: &Mission) -> Option<String> {
     if let Some(minutes) = charter.budget_minutes {
         let elapsed = parse_time(&mission.created_at).map(|t| (chrono::Utc::now() - t).num_seconds()).unwrap_or(0);
         let pct = (elapsed as f64 / (minutes as f64 * 60.0) * 100.0).round() as i64;
-        parts.push(format!("{pct}% of the time budget used ({} of {})", short_duration(elapsed), short_duration(minutes as i64 * 60)));
+        parts.push(format!("{} of {} ({pct}%)", short_duration(elapsed), short_duration(minutes as i64 * 60)));
     }
     if let Some(tokens) = charter.budget_tokens {
         let pct = (mission.ext.tokens_used as f64 / tokens.max(1) as f64 * 100.0).round() as i64;
-        parts.push(format!("{pct}% of the token budget ({} of {})", crate::theme::format_tokens(mission.ext.tokens_used as usize), crate::theme::format_tokens(tokens as usize)));
+        parts.push(format!("{} of {} tokens ({pct}%)", crate::theme::format_tokens(mission.ext.tokens_used as usize), crate::theme::format_tokens(tokens as usize)));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -874,15 +776,11 @@ pub fn prompt_lines(mission: &Mission) -> String {
             out.push('\n');
         }
     }
-    if !ext.waits.is_empty() {
-        let labels: Vec<String> = ext.waits.iter().map(|w| w.until.label()).collect();
-        out.push_str(&format!("Waiting (checked by Meccha): {}\n", labels.join("; ")));
-    }
     if mission.is_live() {
         out.push_str("Mission conduct:\n");
         out.push_str("- A <steer> message during the mission either changes it (follow it from now on; it is in this ledger for every agent) or is a separate quick request (do that briefly first, then resume). Decide from the message; a <quick_request> is always the latter.\n");
         out.push_str("- Questions to the user never block: AskUserQuestion returns at once and its default applies at the deadline. Keep working; the answer arrives as a message.\n");
-        out.push_str("- Never idle while the goal is unmet. A wait must name a condition Meccha can check (GoalUpdate wait). When everything left waits on the human: prepare every option of each pending question (in its prepared worktree when listed), strengthen verification, work open questions and dead ends, then maintenance.\n");
+        out.push_str("- Never idle while the goal is unmet: ending your turn with open work, or waiting on something nothing can check, is not done. When everything left waits on the human: prepare every option of each pending question (in its prepared worktree when listed), strengthen verification, work open questions and dead ends, then maintenance.\n");
     }
     out
 }
@@ -895,9 +793,6 @@ pub fn open_lines(mission: &Mission) -> Vec<String> {
     }
     for h in mission.ext.pending_held() {
         out.push(format!("held for the human: {} {}", h.id, clip(&h.summary, 120)));
-    }
-    for w in &mission.ext.waits {
-        out.push(format!("waiting {}", w.until.label()));
     }
     out
 }
@@ -1271,23 +1166,19 @@ pub fn record_decision(mission: &mut Mission, mut record: DecisionRecord) -> Str
 
 // ───────────────────────────── held actions ─────────────────────────────
 
-/// Queue an action for the human. Returns the tool result.
-pub fn hold(mission: &mut Mission, tool: &str, input: &Value, reason: &str) -> String {
-    let summary = match tool {
-        "Bash" => format!("`{}`", input.get("command").and_then(Value::as_str).unwrap_or("").trim()),
-        other => format!("{other} {}", clip(&input.to_string(), 120)),
-    };
-    // The same action held twice is one entry.
+/// Mirror an action queued with `daemon::held::hold` (id `id`) in the
+/// ledger, so every agent sees it is held. Returns the tool result.
+pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: &str) -> String {
+    let summary = held_summary(tool, input);
     if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && h.input == *input) {
         return format!(
-            "Held for the human: {} is already queued as {} ({}). It did not run. Do not retry it or work around it; continue with everything else.",
+            "Held for the user: {} is already queued as {} ({}). It did not run. Do not retry it or work around it; continue with everything else.",
             existing.summary, existing.id, existing.reason
         );
     }
-    let id = Extras::next_id("H", mission.ext.held.len());
     mission.ext.record("held", "harness", &format!("{id} {summary}: {reason}"));
     mission.ext.held.push(HeldAction {
-        id: id.clone(),
+        id: id.to_string(),
         tool: tool.to_string(),
         input: input.clone(),
         summary: summary.clone(),
@@ -1298,8 +1189,25 @@ pub fn hold(mission: &mut Mission, tool: &str, input: &Value, reason: &str) -> S
     });
     mission.touch();
     format!(
-        "Held for the human: {summary} {reason}, which no one may do in the user's absence. It did not run; it is queued as {id} for the user to approve or deny (/mission held). Do not retry it or work around it; continue with everything else."
+        "Held for the user: {summary} {reason}. During a mission no one takes irreversible or external actions in the user's absence, so it did not run; it is queued as {id} for the user to approve or deny (/mission held), and they were notified. Do not retry it or work around it; continue with everything else and prepare so it can be applied the moment it is approved."
     )
+}
+
+pub fn held_summary(tool: &str, input: &Value) -> String {
+    match tool {
+        "Bash" => format!("`{}`", clip(input.get("command").and_then(Value::as_str).unwrap_or(""), 200)),
+        other => format!("{other} {}", clip(&input.to_string(), 120)),
+    }
+}
+
+/// The user approved or denied held action `id`: update the mirror.
+pub fn resolve_held(mission: &mut Mission, id: &str, approved: bool, result: &str) {
+    if let Some(h) = mission.ext.held.iter_mut().find(|h| h.id == id) {
+        h.status = if approved { "approved" } else { "denied" }.into();
+        h.result = clip(result, 600);
+    }
+    mission.ext.record(if approved { "approved" } else { "denied" }, "user", &format!("held action {id}"));
+    mission.touch();
 }
 
 // ───────────────────────────── option worktrees ─────────────────────────────
@@ -1667,7 +1575,7 @@ mod tests {
     #[test]
     fn the_charter_is_versioned_and_announced_once_when_promoted() {
         let mut m = mission();
-        let notes = apply_goal_fields(&mut m, &json!({"charter": {"estimate": "3h", "nonGoals": ["no UI"], "budgetMinutes": 240}}), true, Path::new("/")).unwrap();
+        let notes = apply_goal_fields(&mut m, &json!({"charter": {"estimate": "3h", "nonGoals": ["no UI"], "budgetMinutes": 240}}), true).unwrap();
         assert!(notes.is_empty());
         let c = m.ext.charter.clone().unwrap();
         assert_eq!((c.version, c.promoted, c.budget_minutes), (1, true, Some(240)));
@@ -1684,20 +1592,11 @@ mod tests {
     }
 
     #[test]
-    fn waits_need_a_checkable_condition_and_lines_need_kill_reasons() {
+    fn lines_of_work_need_kill_reasons() {
         let mut m = mission();
-        let err = apply_goal_fields(&mut m, &json!({"wait": {"until": "the user replies"}}), false, Path::new("/")).unwrap_err();
-        assert!(err.to_string().contains("condition Meccha can check"), "{err}");
-        let err = apply_goal_fields(&mut m, &json!({"wait": {}}), false, Path::new("/")).unwrap_err();
-        assert!(err.to_string().contains("condition Meccha can check"), "{err}");
-        apply_goal_fields(&mut m, &json!({"wait": {"until": "time:+10m", "why": "render"}}), false, Path::new("/")).unwrap();
-        assert!(matches!(m.ext.waits[0].until, WaitCondition::Time(_)));
-        assert!(!m.ext.waits[0].until.satisfied(&|_| false, &|_| false));
-        assert!(WaitCondition::Time("2000-01-01T00:00:00Z".into()).satisfied(&|_| false, &|_| false));
-        assert!(WaitCondition::Task("bg_1".into()).satisfied(&|id| id == "bg_1", &|_| false));
-        let err = apply_goal_fields(&mut m, &json!({"lines": [{"name": "vectorize", "status": "killed"}]}), false, Path::new("/")).unwrap_err();
+        let err = apply_goal_fields(&mut m, &json!({"lines": [{"name": "vectorize", "status": "killed"}]}), false).unwrap_err();
         assert!(err.to_string().contains("without a reason"));
-        apply_goal_fields(&mut m, &json!({"lines": [{"name": "vectorize", "kill": "no 10% gain after 2 tries"}]}), false, Path::new("/")).unwrap();
+        apply_goal_fields(&mut m, &json!({"lines": [{"name": "vectorize", "kill": "no 10% gain after 2 tries"}]}), false).unwrap();
         assert!(prompt_lines(&m).contains("vectorize · kill if: no 10% gain"));
     }
 

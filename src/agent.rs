@@ -803,15 +803,14 @@ impl Agent {
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
-        let messages = if self.depth == 0 {
-            let mut messages = crate::input::drain_steers();
-            // A daemon mission is steered by its session id.
-            messages.extend(crate::agent_control::drain_steers(&self.session_id));
-            messages
+        let mut messages = if self.depth == 0 {
+            crate::input::drain_steers()
         } else {
             // Paste chips typed in its session view expand on delivery.
             crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)).collect()
         };
+        // Steers from the daemon's attach path (or tests), by session id.
+        messages.extend(crate::mission::drain_steers(&self.steer_keys()));
         if messages.is_empty() {
             return false;
         }
@@ -821,13 +820,51 @@ impl Agent {
                 continue;
             }
             crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, trimmed, true);
-            let message = Message::user_text(format!("<steer>\n{trimmed}\n</steer>"));
+            // During a mission a steer goes in the decision log, so every
+            // agent (subagents included, through the turn context) sees it;
+            // a forced quick request runs first and changes nothing.
+            let quick = crate::mission::quick_request(trimmed).map(str::to_string);
+            let in_mission = {
+                let mut guard = self.state.mission.lock().unwrap();
+                match guard.as_mut().filter(|m| m.is_live()) {
+                    Some(mission) => {
+                        match &quick {
+                            Some(request) => mission.ext.record("quick", "user", request),
+                            None => mission.ext.record("steer", "user", trimmed),
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if in_mission && self.depth == 0 {
+                let _ = self.persist_harness_state();
+            }
+            let body = match (&quick, in_mission) {
+                (Some(request), true) => format!(
+                    "<quick_request>\n{request}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
+                ),
+                (Some(request), false) => format!("<steer>\n{request}\n</steer>"),
+                (None, _) => format!("<steer>\n{trimmed}\n</steer>"),
+            };
+            let message = Message::user_text(body);
             self.messages.push(message.clone());
             self.persist_message(&message);
-            self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {trimmed}")));
+            self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {}", quick.as_deref().unwrap_or(trimmed))));
             self.emit_tx(tx, AgentEvent::UserMessage(message));
         }
         true
+    }
+
+    /// Keys of the live-control queues this agent reads (`mission::steer`,
+    /// `control`, `answer`): its session id, and the terminal's for the
+    /// interactive main agent.
+    fn steer_keys(&self) -> Vec<&str> {
+        let mut keys = vec![self.session_id.as_str()];
+        if self.depth == 0 && self.interactive {
+            keys.push(crate::mission::MAIN);
+        }
+        keys
     }
 
     /// Deliver finished background agents' reports as user-side messages.
@@ -940,6 +977,10 @@ impl Agent {
 
     fn record_usage(&self, usage: &Usage, response_model: &str, model_usage: &mut BTreeMap<String, Value>) {
         self.state.add_usage(usage);
+        // A mission's token budget counts every agent working on it.
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
+            mission.ext.tokens_used += usage.total();
+        }
         let entry = model_usage
             .entry(response_model.to_string())
             .or_insert_with(|| {
@@ -1317,6 +1358,19 @@ impl Agent {
             }
             _ => {}
         }
+        if !matches!(decision, Decision::Deny(_)) {
+            if let Some(text) = self.hold_if_beyond_authority(name, &input, &decision) {
+                return PreparedCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    input,
+                    pre_outcome: Some(ToolOutcome::err(text)),
+                    context: pre_context,
+                    announced: false,
+                    stops_turn: false,
+                };
+            }
+        }
         match decision {
             Decision::Allow => PreparedCall {
                 id: id.to_string(),
@@ -1444,6 +1498,66 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 prepared
             }
         }
+    }
+
+    /// The root agent's session directory (subagents live under
+    /// `<root>/subagents/<id>`, nested for their own children).
+    fn root_session_dir(&self) -> PathBuf {
+        let mut dir = self.session_dir.clone();
+        while dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "subagents") {
+            dir = dir.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or(dir);
+        }
+        dir
+    }
+
+    /// The authority line: during a live mission, an irreversible or
+    /// external action (`permissions::external_effect`) is never taken
+    /// without the user. When no one is attending, or only bypass mode
+    /// would let it run, it is queued for the user (`daemon::held`) and the
+    /// agent continues elsewhere. With the user present, the permission
+    /// dialog (or the user's own allow rule) decides, as always.
+    fn hold_if_beyond_authority(&self, name: &str, input: &Value, decision: &Decision) -> Option<String> {
+        let unattended = {
+            let guard = self.state.mission.lock().unwrap();
+            let mission = guard.as_ref().filter(|m| m.is_live())?;
+            self.runtime.unattended || mission.ext.unattended
+        };
+        let bypassed = matches!(decision, Decision::Allow) && self.permissions.current_mode() == PermissionMode::BypassPermissions;
+        if !unattended && !bypassed {
+            return None;
+        }
+        let permissions = self.permissions.clone();
+        let reason = crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p))?;
+        let root = self.root_session_dir();
+        let already = self
+            .state
+            .mission
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.ext.held.iter().find(|h| h.status == "pending" && h.tool == name && h.input == *input).map(|h| h.id.clone()));
+        let id = match already {
+            Some(id) => id,
+            None => {
+                let mission_id = self.state.daemon.mission_id.lock().unwrap().clone();
+                let before: Vec<String> = crate::daemon::held::pending(&root).into_iter().map(|h| h.id).collect();
+                let _ = crate::daemon::held::hold(&root, &self.session_id, mission_id.as_deref(), name, input, &reason);
+                crate::daemon::held::pending(&root).into_iter().map(|h| h.id).find(|id| !before.contains(id)).unwrap_or_else(|| "held".to_string())
+            }
+        };
+        let text = {
+            let mut guard = self.state.mission.lock().unwrap();
+            let mission = guard.as_mut()?;
+            let text = crate::mission::hold(mission, &id, name, input, &reason);
+            crate::mission::publish_view(Some(mission));
+            text
+        };
+        // The root saves the ledger after every batch; a subagent's hold is
+        // in the shared state already.
+        if self.depth == 0 {
+            let _ = self.persist_harness_state();
+        }
+        Some(text)
     }
 
     async fn finalize_tool_call(
@@ -1594,8 +1708,12 @@ Do not retry this call or a variant that changes the same things; use an allowed
         {
             let mut guard = self.state.mission.lock().unwrap();
             if let Some(mission) = guard.as_mut().filter(|m| m.is_live()) {
-                let changed = if outcome.is_error { None } else { edited_file(&prepared.name, &prepared.input, cwd, mission) };
-                mission.measured.record(&observation, changed);
+                // A call held for the user never ran: nothing to measure.
+                let held = outcome.is_error && mission.ext.held.iter().any(|h| h.status == "pending" && h.tool == prepared.name && h.input == prepared.input);
+                if !held {
+                    let changed = if outcome.is_error { None } else { edited_file(&prepared.name, &prepared.input, cwd, mission) };
+                    mission.measured.record(&observation, changed);
+                }
             }
         }
         // One taint for the session, shared with the memory layer.
@@ -2061,6 +2179,13 @@ Do not retry this call or a variant that changes the same things; use an allowed
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
         crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, prompt, false);
+        // A message to a live mission steers it: in the decision log for
+        // every agent. (Harness-written prompts start with a tag.)
+        if self.depth == 0 && !prompt.trim_start().starts_with('<') {
+            if let Some(mission) = self.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
+                mission.ext.record("message", "user", prompt);
+            }
+        }
 
         // Hold a swarm slot for the whole turn (lent while waiting on our own
         // subagents); background agents never outlive the turn that started them.
@@ -2133,6 +2258,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
             // next model call (a no-op while it is held).
             if let Some(slot) = &self.slot {
                 slot.acquire(true).await;
+            }
+            // The human's mission controls and answers, and questions whose
+            // deadline passed (decided by the collective), before the next
+            // model call.
+            if self.depth == 0 {
+                if let Some(text) = self.apply_mission_input(tx).await {
+                    final_text = text;
+                    break;
+                }
             }
             // A criterion newly met is a milestone: start a fresh shift from
             // ground truth (when open work remains and the history is big
@@ -2539,6 +2673,338 @@ Do not retry this call or a variant that changes the same things; use an allowed
         result
     }
 
+    /// Apply what the human sent the running mission (controls, answers)
+    /// and resolve questions whose deadline passed. `Some(text)` ends the
+    /// turn (paused or stopped). Without a mission nothing happens.
+    async fn apply_mission_input(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Option<String> {
+        let keys: Vec<String> = self.steer_keys().into_iter().map(str::to_string).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let has_mission = self.state.mission.lock().unwrap().is_some();
+        let controls = crate::mission::drain_controls(&keys);
+        let answers = crate::mission::drain_answers(&keys);
+        if !has_mission {
+            return None;
+        }
+        for control in controls {
+            match control {
+                crate::mission::Control::OpenQuestions => self.ask_pending_questions(tx),
+                other => {
+                    if let Some(end) = self.apply_control(tx, other) {
+                        return Some(end);
+                    }
+                }
+            }
+        }
+        for (id, answer) in answers {
+            match self.deliver_answer(&id, &answer) {
+                Ok(text) => self.push_harness_message(tx, text),
+                Err(err) => self.emit_tx(tx, AgentEvent::Notice(format!("Answer not applied: {err:#}"))),
+            }
+        }
+        self.resolve_due_questions(tx).await;
+        crate::mission::publish_view(self.state.mission.lock().unwrap().as_ref());
+        None
+    }
+
+    fn push_harness_message(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, text: String) {
+        let message = Message::user_text(text);
+        self.messages.push(message.clone());
+        self.persist_message(&message);
+        self.emit_tx(tx, AgentEvent::UserMessage(message));
+    }
+
+    /// `/mission pause|resume|stop|tighten`. Returns the turn's closing text
+    /// when it ends the turn.
+    pub fn apply_control(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, control: crate::mission::Control) -> Option<String> {
+        use crate::mission::Control;
+        let (notice, end) = {
+            let mut guard = self.state.mission.lock().unwrap();
+            let mission = guard.as_mut()?;
+            match control {
+                Control::Pause => {
+                    if !mission.is_live() {
+                        return None;
+                    }
+                    mission.status = "paused".into();
+                    mission.ext.record("control", "user", "paused");
+                    mission.touch();
+                    ("Mission paused · /mission resume to continue".to_string(), Some("Mission paused by the user. State is saved; /mission resume continues it.".to_string()))
+                }
+                Control::Resume => {
+                    if !matches!(mission.status.as_str(), "paused" | "blocked" | "stopped") {
+                        return None;
+                    }
+                    mission.status = "active".into();
+                    mission.ext.tighten = false;
+                    mission.ext.record("control", "user", "resumed");
+                    mission.touch();
+                    ("Mission resumed".to_string(), None)
+                }
+                Control::Tighten => {
+                    mission.ext.tighten = true;
+                    mission.ext.record("control", "user", "tighten: wrap up in-flight work and finish with the final report");
+                    mission.touch();
+                    ("Tightening · Meccha finishes what is in flight, then reports".to_string(), None)
+                }
+                Control::Stop => {
+                    if !mission.is_live() && mission.status != "paused" {
+                        return None;
+                    }
+                    mission.ext.record("control", "user", "stopped");
+                    let report = harness::final_report(mission, "stopped by the user", None, &harness::AuditInputs::default());
+                    mission.status = "stopped".into();
+                    mission.outcome = report.clone();
+                    mission.touch();
+                    ("Mission stopped · final report below".to_string(), Some(report))
+                }
+                Control::OpenQuestions => return None,
+            }
+        };
+        let _ = self.persist_harness_state();
+        self.emit_tx(tx, AgentEvent::Notice(notice));
+        end
+    }
+
+    /// `/answer` with no arguments mid-turn: the question dialog, now.
+    fn ask_pending_questions(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) {
+        if !self.interactive {
+            return;
+        }
+        let pending: Vec<crate::mission::PendingQuestion> = self
+            .state
+            .mission
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.ext.pending_questions().into_iter().cloned().collect())
+            .unwrap_or_default();
+        if pending.is_empty() {
+            self.emit_tx(tx, AgentEvent::Notice("No questions are waiting for you".to_string()));
+            return;
+        }
+        let refs: Vec<&crate::mission::PendingQuestion> = pending.iter().collect();
+        self.emit_tx(tx, AgentEvent::PromptActive(true));
+        let result = self.prompter.ask_question(&crate::mission::dialog_input(&refs));
+        self.emit_tx(tx, AgentEvent::PromptActive(false));
+        if let Ok(text) = result {
+            for (q, answer) in pending.iter().zip(crate::mission::dialog_answers(&text)) {
+                match self.deliver_answer(&q.id, &answer) {
+                    Ok(text) => self.push_harness_message(tx, text),
+                    Err(err) => self.emit_tx(tx, AgentEvent::Notice(format!("Answer not applied: {err:#}"))),
+                }
+            }
+        }
+    }
+
+    /// Record the human's answer to a question; when it overrules a
+    /// decision made in their absence, roll back to that decision's
+    /// checkpoint first. Returns the message for the agent.
+    pub fn deliver_answer(&mut self, id: &str, answer: &str) -> Result<String> {
+        let (text, overrules) = {
+            let mut guard = self.state.mission.lock().unwrap();
+            let mission = guard.as_mut().ok_or_else(|| anyhow!("no mission"))?;
+            crate::mission::record_answer(mission, id, answer)?
+        };
+        let text = match overrules {
+            Some(decision) => {
+                let answer = self
+                    .state
+                    .mission
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|m| m.ext.questions.iter().find(|q| q.id.eq_ignore_ascii_case(id)).map(|q| q.answer.clone()))
+                    .unwrap_or_else(|| answer.to_string());
+                self.overrule(&decision, &answer)?
+            }
+            None => text,
+        };
+        let _ = self.persist_harness_state();
+        crate::mission::publish_view(self.state.mission.lock().unwrap().as_ref());
+        Ok(text)
+    }
+
+    /// The human overrules decision `id` with `answer`: the workspace goes
+    /// back to the checkpoint taken right before acting on it, and the agent
+    /// is told to redo the work from there with the human's answer.
+    pub fn overrule(&mut self, id: &str, answer: &str) -> Result<String> {
+        let record = {
+            let guard = self.state.mission.lock().unwrap();
+            let mission = guard.as_ref().ok_or_else(|| anyhow!("no mission"))?;
+            mission.ext.decisions.iter().find(|d| d.id.eq_ignore_ascii_case(id)).cloned().ok_or_else(|| anyhow!("no decision {id}"))?
+        };
+        if !record.overruled.is_empty() {
+            return Err(anyhow!("{} was already overruled", record.id));
+        }
+        let rollback = if record.checkpoint.is_empty() {
+            format!("No checkpoint was taken for it ({}), so nothing was rolled back: undo what followed from \"{}\" yourself.", if record.checkpoint_note.is_empty() { "none" } else { &record.checkpoint_note }, record.decision)
+        } else {
+            let restored = crate::snapshot::restore(&self.session_dir, &self.runtime.cwd, &record.checkpoint)?;
+            format!(
+                "The workspace was rolled back to checkpoint {} (taken right before acting on it): {}. Everything done since that point is undone.",
+                &record.checkpoint[..record.checkpoint.len().min(10)],
+                restored.summary()
+            )
+        };
+        {
+            let mut guard = self.state.mission.lock().unwrap();
+            if let Some(mission) = guard.as_mut() {
+                if let Some(d) = mission.ext.decisions.iter_mut().find(|d| d.id == record.id) {
+                    d.overruled = answer.to_string();
+                    d.seen = true;
+                }
+                if let Some(q) = mission.ext.questions.iter_mut().find(|q| q.id == record.question_id) {
+                    q.status = "answered".into();
+                    q.answer = answer.to_string();
+                    q.answered_by = "user".into();
+                }
+                mission.ext.record("overrule", "user", &format!("{} overruled: \"{}\" instead of \"{}\"", record.id, answer, record.decision));
+                // Evidence cited after the checkpoint may describe files
+                // that changed back.
+                let mut probe = crate::evidence::FsProbe { cwd: self.runtime.cwd.clone() };
+                crate::evidence::recheck_all(&mut mission.beliefs_mut(), &mut probe);
+                mission.touch();
+            }
+        }
+        let _ = self.persist_harness_state();
+        Ok(format!(
+            "<decision-overruled id=\"{}\" question=\"{}\">\nThe user overruled {} ({}): the answer is \"{}\", not \"{}\".\n{rollback}\nRedo the work from there using the user's answer.\n</decision-overruled>",
+            record.id, record.question_id, record.id, record.question, answer, record.decision
+        ))
+    }
+
+    /// Questions whose deadline passed: independent advisers decide each
+    /// (the collective), a checkpoint is taken right before acting, and the
+    /// decision is logged in the ledger and the decision register.
+    async fn resolve_due_questions(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+        let due = match self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live()) {
+            Some(mission) => crate::mission::due_questions(mission),
+            None => return false,
+        };
+        if due.is_empty() {
+            return false;
+        }
+        for q in due {
+            let mut record = self.decide_collectively(tx, &q).await;
+            match crate::snapshot::take(&self.session_dir, &self.runtime.cwd, &format!("{}-{}", q.id, &self.session_id)) {
+                Ok(commit) => record.checkpoint = commit,
+                Err(err) => record.checkpoint_note = format!("{err:#}"),
+            }
+            let mut context = format!("{}\n\nOptions: {}\n", record.question, record.options.join(" · "));
+            for (i, vote) in record.votes.iter().enumerate() {
+                context.push_str(&format!("\nAdviser {} ({}): {} — {}", i + 1, vote.model, if vote.choice.is_empty() { "(no valid choice)" } else { &vote.choice }, vote.why));
+            }
+            let consequences = format!(
+                "Made while the user was away, in-project and reversible. {} Overrule with /mission decisions.",
+                if record.checkpoint.is_empty() { "No checkpoint.".to_string() } else { format!("Rollback checkpoint {}.", &record.checkpoint[..record.checkpoint.len().min(10)]) }
+            );
+            let decision_text = format!("{} ({})", record.decision, record.judge);
+            if let Ok(reg) = crate::memory::registers::decide(
+                &crate::memory::project_root(&self.runtime.cwd),
+                crate::memory::registers::NewDecision {
+                    title: &format!("{} {}", q.id, q.header),
+                    context: &context,
+                    decision: &decision_text,
+                    consequences: &consequences,
+                    supersedes: None,
+                    status: "accepted",
+                    by: "collective",
+                    trust: crate::evidence::Trust::Trusted,
+                },
+            ) {
+                record.register = reg.rel;
+            }
+            if !q.worktrees.is_empty() {
+                crate::mission::remove_unchosen_worktrees(&self.runtime.cwd, &q.worktrees, &record.decision);
+            }
+            let decision = record.decision.clone();
+            let text = {
+                let mut guard = self.state.mission.lock().unwrap();
+                match guard.as_mut() {
+                    Some(mission) => crate::mission::record_decision(mission, record),
+                    None => continue,
+                }
+            };
+            let _ = self.persist_harness_state();
+            self.emit_tx(
+                tx,
+                AgentEvent::Notice(format!("Decided {} without you · {decision} · /mission decisions to review or overrule", q.id)),
+            );
+            self.push_harness_message(tx, text);
+        }
+        true
+    }
+
+    /// 3–5 short independent read-only runs (each sees the real state, the
+    /// question and its options, never another's answer; the configured
+    /// models in turn; one after another when the pool has one or two
+    /// slots), then a fresh judge.
+    async fn decide_collectively(&self, tx: &Option<UnboundedSender<AgentEvent>>, q: &crate::mission::PendingQuestion) -> crate::mission::DecisionRecord {
+        let settings = self.runtime.loaded.settings.missions.clone();
+        let n = settings.collective();
+        let models: Vec<String> = if settings.collective_models.is_empty() { vec![self.model.clone()] } else { settings.collective_models.clone() };
+        self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} by its deadline · {n} independent advisers decide it", q.id)));
+        let inputs: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({
+                    "description": format!("Adviser {} of {n} on {}", i + 1, q.id),
+                    "prompt": crate::mission::adviser_prompt(q, i + 1, n),
+                    "subagent_type": "Explore",
+                    "model": models[i % models.len()],
+                    "max_turns": 12,
+                })
+            })
+            .collect();
+        let replies: Vec<Result<String>> = if swarm::pool().stats().capacity <= 2 {
+            let mut out = Vec::new();
+            for input in &inputs {
+                out.push(Box::pin(run_subagent_from_agent(self, input)).await);
+            }
+            out
+        } else {
+            let ctx = self.tool_context();
+            let runs = join_all(inputs.iter().map(|input| Box::pin(run_subagent_inner(&ctx, input, None, None))));
+            let results = match &self.slot {
+                Some(slot) => slot.lend(runs).await,
+                None => runs.await,
+            };
+            results.into_iter().map(|r| r.map(|(text, _)| text)).collect()
+        };
+        let votes: Vec<crate::mission::Vote> = replies
+            .into_iter()
+            .zip(&inputs)
+            .map(|(reply, input)| {
+                let model = input["model"].as_str().unwrap_or("").to_string();
+                match reply {
+                    Ok(text) => crate::mission::parse_vote(q, &model, &text),
+                    Err(err) => crate::mission::Vote { model, choice: String::new(), why: format!("could not run: {err:#}") },
+                }
+            })
+            .collect();
+        let judge_input = json!({
+            "description": format!("Judge on {}", q.id),
+            "prompt": crate::mission::judge_prompt(q, &votes),
+            "subagent_type": "Explore",
+            "max_turns": 6,
+        });
+        let judge = Box::pin(run_subagent_from_agent(self, &judge_input)).await.ok().map(|text| crate::mission::parse_vote(q, &self.model, &text));
+        let (decision, note) = crate::mission::tally(q, &votes, judge.as_ref());
+        let judge_why = judge.as_ref().map(|j| j.why.clone()).filter(|w| !w.is_empty());
+        crate::mission::DecisionRecord {
+            question_id: q.id.clone(),
+            question: format!("{} ({}): {}", q.id, q.header, q.question),
+            options: q.labels(),
+            votes,
+            judge: match judge_why {
+                Some(why) => format!("{note}; judge: {}", crate::tools::truncate_text(&why, 300)),
+                None => note,
+            },
+            decision,
+            method: "collective".into(),
+            ..Default::default()
+        }
+    }
+
     /// (criteria met with observed evidence, criteria still open) of a live
     /// mission; (0, 0) without one.
     fn criteria_met(&self) -> (usize, usize) {
@@ -2709,18 +3175,39 @@ Do not retry this call or a variant that changes the same things; use an allowed
         audits: &mut usize,
         mission_done_at_start: bool,
     ) -> MissionGateAction {
-        let state = self.harness_state();
+        let mut state = self.harness_state();
         let Some(mission) = state.mission.as_ref() else {
             return MissionGateAction::Finish;
         };
-        if mission.goal.trim().is_empty() || mission.status == "blocked" || mission.status == "impossible" {
+        if mission.goal.trim().is_empty() || matches!(mission.status.as_str(), "impossible" | "paused" | "stopped") {
             return MissionGateAction::Finish;
         }
         if mission_done_at_start && mission.status == "done" {
             return MissionGateAction::Finish;
         }
         let open = state.open_work_lines();
-        if mission.status == "active" && !open.is_empty() {
+        // Tightened by the user, or the charter's budget used up: no more
+        // continuations; finish with the final report.
+        if mission.is_live() && (mission.ext.tighten || crate::mission::over_budget(mission)) && !open.is_empty() {
+            let why = if mission.ext.tighten { "tightened by the user: wrapped up with open work" } else { "the charter's budget is used up: wrapped up with open work" };
+            let report = harness::final_report(mission, why, None, &harness::AuditInputs::default());
+            self.settle_mission("stopped", Some(report.clone()));
+            self.emit_tx(tx, AgentEvent::Notice(format!("Mission finished · {why}")));
+            return MissionGateAction::FinishWithNote(report);
+        }
+        // Everything left waits on the human: never idle. Prepare each
+        // pending question's options in their own worktrees, then keep
+        // working in the never-idle order.
+        let human_blocked = mission.is_live() && crate::mission::blocked_on_human(mission);
+        if mission.status == "blocked" && !human_blocked {
+            return MissionGateAction::Finish;
+        }
+        if human_blocked {
+            self.prepare_pending_options();
+            state = self.harness_state();
+        }
+        let mission = state.mission.as_ref().expect("checked above");
+        if (mission.status == "active" && !open.is_empty()) || human_blocked {
             // Progress since the last nudge (the open work changed) earns a
             // fresh budget: long missions are not cut off after three
             // stops, only stalls are.
@@ -2741,6 +3228,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     )),
                 );
                 return MissionGateAction::Continue(state.continuation_prompt(&open));
+            }
+            // Out of continuations, but a question's deadline will pass: a
+            // condition the harness checks. Wait for it (or the human),
+            // without holding a model slot, then carry on.
+            if let Some(secs) = crate::mission::next_deadline_secs(mission) {
+                let cap = self.runtime.loaded.settings.missions.max_inline_wait() as i64;
+                if secs <= cap {
+                    self.emit_tx(tx, AgentEvent::Notice(format!("Waiting for an answer · decided in {} if none comes · /answer to reply", crate::mission::short_duration(secs.max(0)))));
+                    self.wait_for_deadline(secs.max(0) as u64).await;
+                    *nudges = 0;
+                    return MissionGateAction::Continue(state.continuation_prompt(&open));
+                }
             }
             self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
             return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&open));
@@ -2806,6 +3305,59 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 MissionGateAction::FinishWithNote(summary)
             }
             AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, *audits, &current, &inputs),
+        }
+    }
+
+    /// Create the option worktrees of every pending question that has none.
+    fn prepare_pending_options(&self) {
+        let todo: Vec<(String, Vec<String>)> = self
+            .state
+            .mission
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.ext.pending_questions().iter().filter(|q| q.worktrees.is_empty()).map(|q| (q.id.clone(), q.labels())).collect())
+            .unwrap_or_default();
+        if todo.is_empty() {
+            return;
+        }
+        let mission_id = self.state.daemon.mission_id.lock().unwrap().clone();
+        let state_dir = crate::daemon::state_dir();
+        for (id, labels) in todo {
+            let made = crate::mission::prepare_option_worktrees(&self.runtime.cwd, &id, &labels);
+            if made.is_empty() {
+                continue;
+            }
+            for (_, path) in &made {
+                crate::daemon::janitor::register_worktree(&state_dir, &self.runtime.cwd, Path::new(path), mission_id.as_deref());
+            }
+            if let Some(q) = self.state.mission.lock().unwrap().as_mut().and_then(|m| m.ext.questions.iter_mut().find(|q| q.id == id)) {
+                q.worktrees = made;
+            }
+        }
+        let _ = self.persist_harness_state();
+    }
+
+    /// Sleep until `secs` pass or the human sends something (a steer, an
+    /// answer, a control), holding no model slot meanwhile.
+    async fn wait_for_deadline(&self, secs: u64) {
+        if let Some(slot) = &self.slot {
+            slot.release();
+        }
+        let until = Instant::now() + std::time::Duration::from_secs(secs);
+        let keys = self.steer_keys();
+        let watched = self.depth == 0 && self.interactive;
+        if watched {
+            crate::mission::set_waiting_for_answer(true);
+        }
+        while Instant::now() < until {
+            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if watched {
+            crate::mission::set_waiting_for_answer(false);
         }
     }
 
@@ -4067,6 +4619,9 @@ impl StreamedTokens {
 fn _keep(_: &ProviderClient, _: &ToolDef) {}
 
 #[cfg(test)]
+mod mission_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mock_server::{MockServer, Reply};
@@ -4467,7 +5022,7 @@ mod tests {
         script.push(Reply::Text("Paused here.".into()));
         let server = MockServer::start(script).await;
         // The summarizer claims more than the ledger shows.
-        *server.summary.lock().unwrap() = Reply::Text("## Current state\n- All 12 steps ran and were verified.\n- Created migrate/step13.sql.".into());
+        *server.summary.lock().unwrap() = Reply::Text("## Current state\n- C1 All 12 steps ran and were verified.\n- Created the last step (observed: migrate/step13.sql).".into());
         let mut agent = mock_agent(dir.path(), &server.url, 8_000);
         agent.run_turn("Run the 12-step migration.", &None).await;
         assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 1);
@@ -4477,8 +5032,8 @@ mod tests {
         let handoff = summary.find(crate::compaction::SUMMARY_HEADING).unwrap();
         assert!(ground < check && check < handoff, "{summary}");
         assert!(summary.contains("C1 [pending] All 12 steps ran"), "{summary}");
-        assert!(summary.contains("is [pending] in the ledger"), "{summary}");
-        assert!(summary.contains("`migrate/step13.sql` was written, but it does not exist"), "{summary}");
+        assert!(summary.contains("cites C1 (\"All 12 steps ran\"), but the ledger shows it [pending]"), "{summary}");
+        assert!(summary.contains("cites `migrate/step13.sql` as observed, but it does not exist"), "{summary}");
         let mission = agent.state.mission.lock().unwrap().clone().unwrap();
         assert!(mission.measured.shifts >= 1);
         assert!(mission.last_handoff.contains("All 12 steps ran"));

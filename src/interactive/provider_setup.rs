@@ -493,6 +493,7 @@ pub(crate) async fn config_menu(agent: &mut Agent, color: bool) -> Result<()> {
         ("Permissions", mode_name(agent.permissions.current_mode()).to_string(), "/permissions"),
         ("Theme", theme::active_theme_name(), "/theme"),
         ("Memory", "MECCHA.md and lessons".to_string(), "/memory"),
+        ("Questions", mission_settings_line(agent), "/mission config"),
     ];
     let file = theme::fit_path(&theme::short_path(&config_file()), out_width().saturating_sub(24).max(20));
     let picked: Vec<(String, String)> = rows

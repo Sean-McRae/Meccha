@@ -17,7 +17,6 @@ pub mod interactive;
 pub mod mcp;
 pub mod memory;
 pub mod mission;
-pub mod notify;
 #[cfg(test)]
 pub mod mock_server;
 pub mod textcalls;

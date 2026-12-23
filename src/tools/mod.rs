@@ -1116,6 +1116,11 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         result
     };
+    // The agent promoted the request to a mission itself: one line, once.
+    let announcement = ctx.state.mission.lock().unwrap().as_mut().and_then(crate::mission::take_announcement);
+    if let (Some(line), Some(tx)) = (announcement, &ctx.event_tx) {
+        let _ = tx.send(AgentEvent::Notice(line));
+    }
     match result {
         Ok(report) => match persist_state(ctx) {
             Ok(()) => ToolOutcome::ok(report),
@@ -1310,7 +1315,24 @@ fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let live = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+    if live {
+        return ask_during_mission(ctx, input);
+    }
     if !ctx.interactive {
+        if ctx.runtime.unattended && ctx.depth == 0 {
+            // Nobody will answer: each question's default applies now.
+            return match crate::mission::parse_questions(input) {
+                Ok(questions) => {
+                    let lines: Vec<String> = questions.iter().map(|q| format!("- {}: \"{}\"", q.header, q.default)).collect();
+                    ToolOutcome::ok(format!(
+                        "No one can answer now (unattended run), so each question's default applies:\n{}\nContinue with these and list them as assumptions in your final answer.",
+                        lines.join("\n")
+                    ))
+                }
+                Err(err) => ToolOutcome::err(format!("{err:#}")),
+            };
+        }
         return ToolOutcome::err(
             "AskUserQuestion is unavailable in non-interactive mode. Make a reasonable assumption, state it, and continue.",
         );
@@ -1329,6 +1351,50 @@ fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let _ = tx.send(AgentEvent::PromptActive(false));
     }
     outcome
+}
+
+/// AskUserQuestion during a mission: recorded with a deadline, never
+/// waited on (see `mission::ask`).
+fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let questions = match crate::mission::parse_questions(input) {
+        Ok(questions) => questions,
+        Err(err) => return ToolOutcome::err(format!("{err:#}")),
+    };
+    let settings = &ctx.runtime.loaded.settings.missions;
+    let (text, shown) = {
+        let mut guard = ctx.state.mission.lock().unwrap();
+        let Some(mission) = guard.as_mut() else {
+            return ToolOutcome::err("The mission ended; make a reasonable assumption and continue.");
+        };
+        let unattended = ctx.runtime.unattended || mission.ext.unattended;
+        let before = mission.ext.questions.len();
+        let text = crate::mission::ask(mission, questions, settings.deadline_secs(unattended), unattended);
+        let shown: Vec<String> = mission.ext.questions[before..]
+            .iter()
+            .filter(|q| q.is_pending())
+            .map(|q| {
+                let when = if q.status == "awaiting_human" {
+                    "needs you".to_string()
+                } else {
+                    let left = q.remaining_secs();
+                    if left > 0 { format!("default {} in {}", q.default, crate::mission::short_duration(left)) } else { format!("deciding now · default {}", q.default) }
+                };
+                format!("{} {}: {} · {when}", q.id, q.header, q.question)
+            })
+            .collect();
+        crate::mission::publish_view(Some(mission));
+        (text, shown)
+    };
+    let _ = persist_state(ctx);
+    if !shown.is_empty() {
+        crate::daemon::notify::notify(crate::daemon::notify::Kind::Question, "Meccha has a question", &shown.join("\n"));
+        if let Some(tx) = &ctx.event_tx {
+            for line in &shown {
+                let _ = tx.send(AgentEvent::Notice(format!("Question pending · {line} · /answer to reply")));
+            }
+        }
+    }
+    ToolOutcome::ok(text)
 }
 
 /// Built-in tool schemas. Descriptions are intentionally explicit because they
@@ -1595,7 +1661,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "GoalUpdate",
-            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done.",
+            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done. When you size a request as hours of work or more, promote it to a mission yourself in one call (goal, criteria, charter with your estimate, non-goals and a budget proportional to the request) and keep working without asking; a mission that turns out small just finishes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1625,7 +1691,20 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "retract": {"type": "array", "items": {"type": "object"}, "description": "Mark facts wrong: [{\"id\": \"F3\", \"reason\": \"…\", \"proof\": [...]}]. Needs observed evidence; facts derived from it become suspect."},
                     "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Append created or modified files/artifacts (deduplicated)."},
                     "nextSteps": {"type": "array", "items": {"type": "string"}, "description": "Replace the ordered next actions. Keep this current so work never stops short."},
-                    "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."}
+                    "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."},
+                    "charter": {
+                        "type": "object",
+                        "description": "Scope and effort, versioned: set when you promote a request to a mission, change only when the scope really changes.",
+                        "properties": {
+                            "estimate": {"type": "string", "description": "Your size estimate, e.g. \"~3h\" or \"~2d\"."},
+                            "nonGoals": {"type": "array", "items": {"type": "string"}, "description": "What this mission will not do."},
+                            "budgetMinutes": {"type": "integer", "description": "Wall-clock budget, proportional to the request (generous, not tight)."},
+                            "budgetTokens": {"type": "integer"},
+                            "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."}
+                        }
+                    },
+                    "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},
+                    "best": {"type": "string", "description": "The best result so far (open-ended goals): what it is and where, with its measured value."}
                 }
             }),
         ),
@@ -1664,7 +1743,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "AskUserQuestion",
-            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation. Only available in interactive sessions.",
+            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each a default (the option to use if unanswered) and its impact; benign ones are never asked, only logged. During a mission this never blocks: it returns at once, the question waits for the user until its deadline, then independent advisers decide reversible ones (critical irreversible ones stay with the user); keep working on what it does not block.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1682,10 +1761,18 @@ fn core_tool_defs() -> Vec<ToolDef> {
                                     "type": "array",
                                     "items": {
                                         "type": "object",
-                                        "properties": {"label": {"type": "string"}, "description": {"type": "string"}},
+                                        "properties": {
+                                            "label": {"type": "string"},
+                                            "description": {"type": "string"},
+                                            "reversible": {"type": "boolean", "description": "Is choosing this easy to undo?"}
+                                        },
                                         "required": ["label", "description"]
                                     }
-                                }
+                                },
+                                "default": {"type": "string", "description": "Label of the option to use if no one answers (default: the first)."},
+                                "impact": {"type": "string", "enum": ["critical", "divergent", "benign"], "description": "critical: the task fails without the right answer; divergent: outcomes differ by answer; benign: you can infer it (logged as an assumption, never asked)."},
+                                "reversible": {"type": "boolean", "description": "Can a wrong answer be undone later? (default true)"},
+                                "blocks": {"type": "array", "items": {"type": "string"}, "description": "Criterion ids (C2) that cannot progress until it is answered."}
                             },
                             "required": ["question", "header", "options"]
                         }

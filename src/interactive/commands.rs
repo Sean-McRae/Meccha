@@ -1253,39 +1253,13 @@ pub(crate) async fn handle_slash(
             );
             run_one_interactive_turn(agent, &prompt, verbose, color).await;
         }
-        "goal" | "mission" => {
-            let trimmed = args.trim();
-            match trimmed.to_ascii_lowercase().as_str() {
-                "" | "status" | "show" => print_mission(agent, color),
-                "clear" | "off" | "reset" | "stop" => {
-                    if agent.state.mission.lock().unwrap().is_none() {
-                        out_note("No goal set", color);
-                    } else {
-                        agent.clear_mission()?;
-                        out_ok("Goal cleared · todos and tasks remain", color);
-                    }
-                }
-                "help" => {
-                    out_usage("/goal <goal> · /goal status · /goal seal <command> · /goal unseal · /goal clear", color);
-                }
-                "seal" => out_usage("/goal seal <command> · a check Meccha runs itself at the audit, hidden from agents", color),
-                "unseal" => {
-                    agent.clear_sealed_checks()?;
-                    out_ok("Sealed checks removed", color);
-                }
-                lower if lower.starts_with("seal ") => {
-                    let command = trimmed[5..].trim();
-                    let count = agent.add_sealed_check(command)?;
-                    out_ok_hint(
-                        &format!("Sealed check added · {count} in this session"),
-                        "Meccha runs it at the audit · agents cannot read or change it",
-                        color,
-                    );
-                }
-                _ => {
-                    agent.set_mission_goal(trimmed)?;
-                    out_ok("Goal set · Meccha keeps working until an audit confirms it is met", color);
-                }
+        "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
+        "answer" => answer_command(agent, args, verbose, color).await?,
+        "quick" | "btw" => {
+            if args.trim().is_empty() {
+                out_usage("/quick <request> · a side request; a running mission resumes after it", color);
+            } else {
+                run_one_interactive_turn(agent, args.trim(), verbose, color).await;
             }
         }
         "compact" => compact_with_spinner(agent, color).await,

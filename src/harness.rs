@@ -959,7 +959,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         current.blockers = blockers;
     }
 
-    notes.extend(crate::mission::apply_goal_fields(current, input, created, grounding.cwd)?);
+    notes.extend(crate::mission::apply_goal_fields(current, input, created)?);
 
     if current.status == "done" {
         if current.criteria.is_empty() {

@@ -41,12 +41,14 @@ mod provider_setup;
 mod complete;
 mod prompter;
 mod views;
+mod missions;
 pub use prompter::InteractivePrompter;
 use commands::*;
 use provider_setup::*;
 use complete::*;
 #[allow(unused_imports)]
 use views::*;
+use missions::*;
 
 /// Run one model turn with the live renderer. Returns true when the user
 /// interrupted it.
