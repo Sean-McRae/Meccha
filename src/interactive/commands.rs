@@ -252,7 +252,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         .filter(|(_, m)| is_user_prompt(m))
         .map(|(index, m)| RewindPoint {
             index,
-            prompt: m.text().trim().to_string(),
+            prompt: m.prompt_text().trim().to_string(),
             time: None,
             changes: 0,
             files: Vec::new(),
@@ -588,9 +588,11 @@ fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::Pr
         format!("{} in", theme::format_tokens(usage.input_tokens as usize)),
         format!("{} out", theme::format_tokens(usage.output_tokens as usize)),
     ];
-    let cached = usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
-    if cached > 0 {
-        parts.push(format!("{} cached", theme::format_tokens(cached as usize)));
+    if usage.cache_read_input_tokens > 0 {
+        parts.push(format!("{} cache read", theme::format_tokens(usage.cache_read_input_tokens as usize)));
+    }
+    if usage.cache_creation_input_tokens > 0 {
+        parts.push(format!("{} cache write", theme::format_tokens(usage.cache_creation_input_tokens as usize)));
     }
     let cost = match pricing {
         Some(pricing) => format_cost(usage.cost_usd(pricing)),

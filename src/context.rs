@@ -1161,23 +1161,6 @@ pub struct PromptContext<'a> {
     pub memory_extra: Option<&'a str>,
 }
 
-fn git_summary(cwd: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["status", "--short", "--branch"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.chars().take(2000).collect())
-    }
-}
-
 pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
     let default_behavior = r#"You are Meccha, a local-first autonomous agent working inside the user's terminal and computer. You handle any kind of work, not only software: research, analysis, writing, design, math, science, security, operations, games, media, and desktop tasks. Use the tools, programs, files, network, and machine capabilities that the task needs. Do not force a coding workflow onto non-coding work.
 
@@ -1259,13 +1242,14 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
     }
     out.push_str(&format!("- Platform: {}\n", std::env::consts::OS));
     out.push_str(&format!("- Model: {}\n", ctx.model));
-    out.push_str(&format!("- Date: {}\n", chrono::Local::now().format("%Y-%m-%d")));
     out.push_str("- Harness: Meccha\n");
-    if let Some(git) = git_summary(ctx.cwd) {
-        out.push_str("\n## Git status\n```\n");
-        out.push_str(&git);
-        out.push_str("\n```\n");
-    }
+    // Nothing here may change between turns or sessions (no date, git
+    // status or ledger): this prompt is the start of every request, and
+    // servers reuse their cache only for an identical prefix. The date and
+    // live state arrive in the <turn_context> block at the end of each
+    // request; the workspace (git, manifests, commands) in the one-time
+    // <environment> snapshot attached to the first prompt.
+    out.push_str("- The current date and the live mission/task state are given in a <turn_context> block at the end of the latest message; a one-time <environment> snapshot (git status, project manifests, likely build and test commands) is attached to the first prompt.\n");
 
     if ctx.auto_verify {
         out.push_str("\n# Automatic review\nIn a git repository, when you finish a turn that changed two or more files, Meccha runs a read-only code-reviewer subagent on the changes and adds its findings to your context. Fix the real findings; skip mistaken ones.\n");
@@ -1435,6 +1419,40 @@ mod tests {
         assert!(prompt.contains("# Intent verification"));
         assert!(prompt.contains("# Autonomy, computer use, and research"));
         assert!(prompt.contains(".meccha/memory/INDEX.md"));
+    }
+
+    #[test]
+    fn the_system_prompt_has_no_per_turn_or_per_day_values() {
+        let dir = tempdir().unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).status().ok();
+        std::fs::write(dir.path().join("MECCHA.md"), "Use tabs.\n").unwrap();
+        let loaded = load_context(&LoadOptions {
+            cwd: dir.path().to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![],
+            mcp_configs: vec![],
+            bare: false,
+        });
+        let build = || {
+            build_system_prompt(&PromptContext {
+                loaded: &loaded,
+                cwd: dir.path(),
+                model: "m",
+                base_system_prompt: None,
+                append_system_prompt: None,
+                auto_verify: false,
+                memory_extra: None,
+            })
+        };
+        let first = build();
+        std::fs::write(dir.path().join("new-file.txt"), "changes git status").unwrap();
+        assert_eq!(first, build(), "the prompt changed between builds");
+        assert!(first.contains("Use tabs."));
+        assert!(!first.contains(&chrono::Local::now().format("%Y-%m-%d").to_string()));
+        assert!(!first.contains("## Git status"));
     }
 
     #[test]

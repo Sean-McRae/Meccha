@@ -1,0 +1,429 @@
+//! One-time environment snapshot: a fast, deterministic probe of the
+//! workspace at session start (working directory, git branch and changes,
+//! project manifests and the build/test commands they imply, toolchain
+//! versions, top-level entries). It is attached once to the first prompt of
+//! a session, never to the system prompt, so the cached prefix stays the
+//! same from session to session. It saves the exploration turns a model
+//! otherwise spends on `ls`, `git status` and "how are tests run here".
+//!
+//! Every probe shares one time budget ([`PROBE_BUDGET`]); a probe that has
+//! not answered by then (a huge repository, a slow toolchain shim) is left
+//! out rather than waited for.
+
+use std::io::Read as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const ENV_OPEN: &str = "<environment>";
+pub const ENV_CLOSE: &str = "</environment>";
+
+/// The most the whole snapshot may take. Probes run in parallel under it.
+pub const PROBE_BUDGET: Duration = Duration::from_millis(300);
+
+/// Changed paths named in the git line; the rest are counted.
+const MAX_CHANGED_PATHS: usize = 8;
+/// Top-level entries listed; the rest are counted.
+const MAX_TOP_LEVEL: usize = 40;
+
+/// Off with `MECCHA_ENV_SNAPSHOT=0` (or `off`/`false`).
+pub fn enabled() -> bool {
+    !matches!(
+        std::env::var("MECCHA_ENV_SNAPSHOT").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Ok("0") | Ok("off") | Ok("false") | Ok("no")
+    )
+}
+
+/// The snapshot block for `cwd`, stamped with the local time.
+pub fn snapshot(cwd: &Path) -> String {
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M %:z").to_string();
+    snapshot_at(cwd, PROBE_BUDGET, &stamp)
+}
+
+/// Run `program args` in `cwd` and return its stdout if it succeeds before
+/// `deadline`; a probe still running at the deadline is killed.
+fn run(cwd: &Path, program: &str, args: &[&str], deadline: Instant) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        // A status probe must never take git's index lock from the user.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read concurrently so a large output cannot fill the pipe and stall.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().ok()?;
+                return status.success().then(|| String::from_utf8_lossy(&out).into_owned());
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// What a manifest scan found: ecosystems, likely commands, and the
+/// toolchain version probes worth running for them.
+#[derive(Debug, Default, PartialEq)]
+pub struct Project {
+    pub kinds: Vec<String>,
+    pub commands: Vec<String>,
+    pub toolchains: Vec<(&'static str, &'static [&'static str])>,
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+/// Targets a Makefile defines, in file order (no pattern or special rules).
+fn make_targets(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.starts_with(['\t', ' ', '#', '.']) {
+            continue;
+        }
+        let Some((name, rest)) = line.split_once(':') else { continue };
+        if rest.starts_with('=') {
+            continue; // `X := value` is a variable
+        }
+        let name = name.trim();
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/'))
+        {
+            push_unique(&mut out, name.to_string());
+        }
+    }
+    out
+}
+
+/// Scan `cwd`'s manifests (file reads only, no commands).
+pub fn detect_project(cwd: &Path) -> Project {
+    let mut p = Project::default();
+    let has = |name: &str| cwd.join(name).exists();
+    let read = |name: &str| std::fs::read_to_string(cwd.join(name)).unwrap_or_default();
+
+    if has("Cargo.toml") {
+        let workspace = read("Cargo.toml").lines().any(|l| l.trim() == "[workspace]");
+        p.kinds.push(if workspace { "Rust (Cargo.toml, workspace)".into() } else { "Rust (Cargo.toml)".into() });
+        p.commands.push("cargo build".into());
+        p.commands.push(if workspace { "cargo test --workspace".into() } else { "cargo test".into() });
+        p.toolchains.push(("cargo", &["--version"]));
+    }
+    if has("package.json") {
+        let manager = if has("pnpm-lock.yaml") {
+            "pnpm"
+        } else if has("yarn.lock") {
+            "yarn"
+        } else if has("bun.lockb") || has("bun.lock") {
+            "bun"
+        } else {
+            "npm"
+        };
+        p.kinds.push(format!("Node (package.json, {manager})"));
+        let scripts: Vec<String> = serde_json::from_str::<serde_json::Value>(&read("package.json"))
+            .ok()
+            .and_then(|v| v.get("scripts").and_then(|s| s.as_object()).map(|s| s.keys().cloned().collect()))
+            .unwrap_or_default();
+        for name in ["test", "build", "lint", "typecheck", "check", "dev", "start"] {
+            if scripts.iter().any(|s| s == name) {
+                let command = match (manager, name) {
+                    ("npm", "test") | ("npm", "start") => format!("npm {name}"),
+                    ("npm", _) | ("pnpm", _) | ("bun", _) => format!("{manager} run {name}"),
+                    _ => format!("{manager} {name}"),
+                };
+                p.commands.push(command);
+            }
+        }
+        p.toolchains.push(("node", &["--version"]));
+    }
+    let python = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini", "tox.ini"];
+    if let Some(manifest) = python.iter().find(|name| has(name)) {
+        let runner = if has("uv.lock") {
+            "uv run "
+        } else if has("poetry.lock") {
+            "poetry run "
+        } else {
+            ""
+        };
+        p.kinds.push(format!("Python ({manifest})"));
+        let mentions_pytest = has("pytest.ini")
+            || has("conftest.py")
+            || ["pyproject.toml", "setup.cfg", "tox.ini", "requirements.txt", "requirements-dev.txt"]
+                .iter()
+                .any(|name| read(name).contains("pytest"));
+        p.commands.push(if mentions_pytest {
+            format!("{runner}pytest")
+        } else {
+            format!("{runner}python -m unittest")
+        });
+        p.toolchains.push(("python3", &["--version"]));
+    }
+    if has("go.mod") {
+        p.kinds.push("Go (go.mod)".into());
+        p.commands.push("go build ./...".into());
+        p.commands.push("go test ./...".into());
+        p.toolchains.push(("go", &["version"]));
+    }
+    for (file, kind, commands) in [
+        ("pom.xml", "Java (pom.xml)", &["mvn test"][..]),
+        ("build.gradle", "JVM (build.gradle)", &["./gradlew test"][..]),
+        ("build.gradle.kts", "JVM (build.gradle.kts)", &["./gradlew test"][..]),
+        ("mix.exs", "Elixir (mix.exs)", &["mix test"][..]),
+        ("Gemfile", "Ruby (Gemfile)", &["bundle exec rake"][..]),
+        ("composer.json", "PHP (composer.json)", &["composer test"][..]),
+        ("deno.json", "Deno (deno.json)", &["deno test"][..]),
+        ("CMakeLists.txt", "C/C++ (CMakeLists.txt)", &["cmake -B build && cmake --build build", "ctest --test-dir build"][..]),
+        ("meson.build", "C/C++ (meson.build)", &["meson setup build && meson test -C build"][..]),
+        ("justfile", "just (justfile)", &["just --list"][..]),
+    ] {
+        if has(file) {
+            p.kinds.push(kind.to_string());
+            for command in commands {
+                push_unique(&mut p.commands, command.to_string());
+            }
+        }
+    }
+    if let Some(makefile) = ["GNUmakefile", "Makefile", "makefile"].iter().find(|name| has(name)) {
+        p.kinds.push(format!("Make ({makefile})"));
+        let targets = make_targets(&read(makefile));
+        let common = ["test", "check", "build", "lint", "all"];
+        for target in common.iter().filter(|t| targets.iter().any(|x| x == *t)) {
+            push_unique(&mut p.commands, format!("make {target}"));
+        }
+        if targets.iter().all(|t| !common.contains(&t.as_str())) && !targets.is_empty() {
+            let shown: Vec<&str> = targets.iter().take(6).map(String::as_str).collect();
+            push_unique(&mut p.commands, format!("make ({})", shown.join(", ")));
+        }
+    }
+    p
+}
+
+/// `branch main (ahead 1 of origin/main) · 2 modified, 1 untracked (a, b, c)`
+/// from `git status --porcelain=v1 --branch`.
+pub fn summarize_git_status(text: &str) -> String {
+    let mut lines = text.lines();
+    let head = lines.next().unwrap_or("").trim_start_matches("## ").trim();
+    let branch = if let Some(rest) = head.strip_prefix("No commits yet on ") {
+        format!("branch {rest} (no commits yet)")
+    } else if head.starts_with("HEAD (no branch)") {
+        "detached HEAD".to_string()
+    } else {
+        let (name, tracking) = match head.split_once("...") {
+            Some((name, rest)) => (name, Some(rest)),
+            None => (head, None),
+        };
+        let mut out = format!("branch {name}");
+        if let Some(rest) = tracking {
+            let (upstream, state) = match rest.split_once(' ') {
+                Some((upstream, state)) => (upstream, state.trim_matches(['[', ']']).trim()),
+                None => (rest, ""),
+            };
+            if !state.is_empty() {
+                out.push_str(&format!(" ({state} of {upstream})"));
+            }
+        }
+        out
+    };
+    let (mut staged, mut modified, mut untracked, mut conflicted) = (0, 0, 0, 0);
+    let mut paths: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.len() < 4 {
+            continue;
+        }
+        let (x, y) = (line.as_bytes()[0], line.as_bytes()[1]);
+        let path = line[3..].rsplit(" -> ").next().unwrap_or("");
+        match (x, y) {
+            (b'?', b'?') => untracked += 1,
+            (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => conflicted += 1,
+            _ => {
+                if x != b' ' {
+                    staged += 1;
+                }
+                if y != b' ' {
+                    modified += 1;
+                }
+            }
+        }
+        paths.push(path);
+    }
+    let mut counts = Vec::new();
+    for (n, label) in [(conflicted, "conflicted"), (staged, "staged"), (modified, "modified"), (untracked, "untracked")] {
+        if n > 0 {
+            counts.push(format!("{n} {label}"));
+        }
+    }
+    if counts.is_empty() {
+        return format!("{branch} · clean");
+    }
+    let mut named: Vec<String> = paths.iter().take(MAX_CHANGED_PATHS).map(|p| p.to_string()).collect();
+    if paths.len() > MAX_CHANGED_PATHS {
+        named.push(format!("… +{}", paths.len() - MAX_CHANGED_PATHS));
+    }
+    format!("{branch} · {} ({})", counts.join(", "), named.join(", "))
+}
+
+fn top_level(cwd: &Path) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(cwd)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                return None;
+            }
+            let dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            Some(if dir { format!("{name}/") } else { name })
+        })
+        .collect();
+    if names.is_empty() {
+        return Some("(nothing yet)".to_string());
+    }
+    names.sort();
+    let total = names.len();
+    names.truncate(MAX_TOP_LEVEL);
+    let mut out = names.join(", ");
+    if total > MAX_TOP_LEVEL {
+        out.push_str(&format!(", … +{} more", total - MAX_TOP_LEVEL));
+    }
+    Some(out)
+}
+
+/// The snapshot block, with every probe bounded by `budget`.
+pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
+    let deadline = Instant::now() + budget;
+    let project = detect_project(cwd);
+    let (status, last_commit, versions) = std::thread::scope(|scope| {
+        let status = scope.spawn(|| run(cwd, "git", &["status", "--porcelain=v1", "--branch"], deadline));
+        let last = scope.spawn(|| run(cwd, "git", &["log", "-1", "--format=%h %s"], deadline));
+        let probes: Vec<_> = project
+            .toolchains
+            .iter()
+            .map(|(program, args)| scope.spawn(move || run(cwd, program, args, deadline)))
+            .collect();
+        let versions: Vec<String> = probes
+            .into_iter()
+            .filter_map(|p| p.join().ok().flatten())
+            .filter_map(|out| out.lines().next().map(|l| l.trim().to_string()))
+            .filter(|l| !l.is_empty())
+            .collect();
+        (status.join().ok().flatten(), last.join().ok().flatten(), versions)
+    });
+
+    let mut out = format!(
+        "{ENV_OPEN}\nSnapshot of the workspace when this session started ({stamp}). It is not refreshed: re-check anything that may have changed since.\n"
+    );
+    out.push_str(&format!("Working directory: {}\n", cwd.display()));
+    if let Some(status) = status {
+        let mut line = summarize_git_status(&status);
+        if let Some(commit) = last_commit.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            let commit: String = commit.chars().take(90).collect();
+            line.push_str(&format!(" · last commit {commit}"));
+        }
+        out.push_str(&format!("Git: {line}\n"));
+    }
+    if !project.kinds.is_empty() {
+        out.push_str(&format!("Project: {}\n", project.kinds.join(", ")));
+    }
+    if !project.commands.is_empty() {
+        out.push_str(&format!("Likely build/test commands: {}\n", project.commands.join(" · ")));
+    }
+    if !versions.is_empty() {
+        out.push_str(&format!("Toolchains: {}\n", versions.join(" · ")));
+    }
+    if let Some(entries) = top_level(cwd) {
+        out.push_str(&format!("Top level: {entries}\n"));
+    }
+    out.push_str(ENV_CLOSE);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_status_is_summarized_with_counts_and_paths() {
+        let text = "## main...origin/main [ahead 2]\nM  src/a.rs\n M src/b.rs\nMM src/c.rs\n?? notes.txt\nR  old.rs -> new.rs\n";
+        assert_eq!(
+            summarize_git_status(text),
+            "branch main (ahead 2 of origin/main) · 3 staged, 2 modified, 1 untracked (src/a.rs, src/b.rs, src/c.rs, notes.txt, new.rs)"
+        );
+        assert_eq!(summarize_git_status("## dev\n"), "branch dev · clean");
+        assert_eq!(summarize_git_status("## No commits yet on main\n?? a\n"), "branch main (no commits yet) · 1 untracked (a)");
+        let many: String = (0..12).map(|i| format!("?? f{i}\n")).collect();
+        assert!(summarize_git_status(&format!("## x\n{many}")).ends_with("f7, … +4)"));
+    }
+
+    #[test]
+    fn manifests_give_project_kinds_and_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::write(root.join("package.json"), r#"{"scripts": {"build": "tsc", "test": "vitest", "deploy": "x"}}"#).unwrap();
+        std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+        std::fs::write(root.join("Makefile"), "CC := gcc\n.PHONY: test\nall: build\ntest:\n\tcargo test\n").unwrap();
+        let p = detect_project(root);
+        assert_eq!(
+            p.kinds,
+            vec!["Rust (Cargo.toml, workspace)", "Node (package.json, pnpm)", "Python (pyproject.toml)", "Make (Makefile)"]
+        );
+        assert_eq!(
+            p.commands,
+            vec!["cargo build", "cargo test --workspace", "pnpm run test", "pnpm run build", "pytest", "make test", "make all"]
+        );
+        assert_eq!(make_targets("x = 1\nfoo:\n%.o: %.c\nbar: foo\n"), vec!["foo", "bar"]);
+        let npm = tempfile::tempdir().unwrap();
+        std::fs::write(npm.path().join("package.json"), r#"{"scripts": {"test": "jest", "lint": "eslint"}}"#).unwrap();
+        assert_eq!(detect_project(npm.path()).commands, vec!["npm test", "npm run lint"]);
+        assert_eq!(detect_project(tempfile::tempdir().unwrap().path()), Project::default());
+    }
+
+    #[test]
+    fn the_snapshot_is_deterministic_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("go.mod"), "module x\n").unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").args(args).current_dir(root).output().map(|o| o.status.success()).unwrap_or(false)
+        };
+        let has_git = git(&["init", "-q", "-b", "trunk"]);
+        let started = Instant::now();
+        let first = snapshot_at(root, PROBE_BUDGET, "T");
+        let elapsed = started.elapsed();
+        // The budget plus thread and process overhead, generous for slow CI.
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+        assert!(first.starts_with(ENV_OPEN) && first.ends_with(ENV_CLOSE), "{first}");
+        assert!(first.contains(&format!("Working directory: {}", root.display())), "{first}");
+        assert!(first.contains("Project: Go (go.mod)"), "{first}");
+        assert!(first.contains("Likely build/test commands: go build ./... · go test ./..."), "{first}");
+        assert!(first.contains("Top level: go.mod, src/"), "{first}");
+        if has_git {
+            assert!(first.contains("Git: branch trunk (no commits yet) · 1 untracked (go.mod)"), "{first}");
+        }
+        // Toolchain probes may or may not finish in time on a loaded
+        // machine; everything else is the same on every run.
+        let strip = |s: &str| s.lines().filter(|l| !l.starts_with("Toolchains:")).collect::<Vec<_>>().join("\n");
+        assert_eq!(strip(&first), strip(&snapshot_at(root, PROBE_BUDGET, "T")));
+        // A zero budget skips every probe instead of waiting.
+        let rushed = snapshot_at(root, Duration::ZERO, "T");
+        assert!(!rushed.contains("Git:") && rushed.contains("Project: Go"), "{rushed}");
+    }
+}

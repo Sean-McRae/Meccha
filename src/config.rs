@@ -191,6 +191,12 @@ pub struct ProviderConfig {
     /// Nucleus sampling; unset follows the same rule as `temperature`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
+    /// Explicit prompt-cache breakpoints (Anthropic `cache_control` on the
+    /// tools, the system prompt and the newest message). Unset: on for
+    /// api.anthropic.com, off for other servers, which reuse the longest
+    /// common prefix on their own and may reject fields they do not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<bool>,
 }
 
 /// Sampling sent to servers whose own default may be greedy: the range open
@@ -215,6 +221,7 @@ impl Default for ProviderConfig {
             max_retries: None,
             temperature: None,
             top_p: None,
+            prompt_cache: None,
         }
     }
 }
@@ -233,6 +240,11 @@ impl ProviderConfig {
             .unwrap_or("")
             .to_ascii_lowercase();
         ["api.anthropic.com", "api.openai.com"].contains(&host.as_str())
+    }
+
+    /// Whether Anthropic-protocol requests carry `cache_control` breakpoints.
+    pub fn prompt_cache(&self) -> bool {
+        self.prompt_cache.unwrap_or_else(|| self.protocol == Protocol::Anthropic && self.is_first_party())
     }
 
     /// (temperature, top_p) to send when a request doesn't set its own.
