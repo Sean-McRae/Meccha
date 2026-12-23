@@ -1,6 +1,6 @@
 //! Filesystem tools: Read, Write, Edit, MultiEdit, NotebookEdit, Glob, Grep.
 
-use super::{checkpoint_file, truncate_text, ToolContext, ToolOutcome};
+use super::{checkpoint_file, thousands, truncate_text, ToolContext, ToolOutcome};
 use crate::config::resolve_user_path;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
@@ -28,6 +28,110 @@ fn path_arg(ctx: &ToolContext, input: &Value, key: &str) -> Result<PathBuf, Tool
         return Err(ToolOutcome::err(format!("Argument '{key}' must not be empty.")));
     }
     Ok(resolve_user_path(raw, &ctx.cwd))
+}
+
+/// Longest line Read shows in full; longer lines are cut with a note.
+pub const MAX_READ_LINE_CHARS: usize = 2_000;
+/// Longest matching line Grep shows in full.
+pub const MAX_GREP_LINE_CHARS: usize = 500;
+/// Most entries Grep collects before it stops searching.
+const GREP_SCAN_CAP: usize = 10_000;
+/// Most paths Glob collects before it stops walking, and shows per call.
+const GLOB_SCAN_CAP: usize = 20_000;
+const GLOB_PAGE: usize = 500;
+
+/// Characters of output a search or read may return: what the agent keeps
+/// inline for this context window (so its output is never spilled to a
+/// file and previewed instead), within `cap`, leaving room for the footer.
+fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
+    crate::compaction::inline_output_limit(ctx.runtime.context_window).min(cap).saturating_sub(400).max(1_000)
+}
+
+/// `line`, cut to `max` characters with a note saying how long it was.
+fn clip_line(line: &str, max: usize) -> (std::borrow::Cow<'_, str>, bool) {
+    let count = line.chars().count();
+    if count <= max {
+        return (std::borrow::Cow::Borrowed(line), false);
+    }
+    let head: String = line.chars().take(max).collect();
+    (std::borrow::Cow::Owned(format!("{head}… [line cut: {} of {} chars shown]", thousands(max), thousands(count))), true)
+}
+
+/// Why a path does not exist, and where the file may be instead: names in
+/// the same directory that differ only in case or extension, or a missing
+/// parent directory.
+fn not_found(ctx: &ToolContext, path: &Path, what: &str) -> ToolOutcome {
+    let shown = rel_display(&ctx.cwd, path);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some(parent) = path.parent() else {
+        return ToolOutcome::err(format!("{what} not found: {shown}."));
+    };
+    if !parent.is_dir() {
+        let mut missing = parent;
+        while let Some(up) = missing.parent() {
+            if up.is_dir() {
+                break;
+            }
+            missing = up;
+        }
+        return ToolOutcome::err(format!(
+            "{what} not found: {shown} (directory {} does not exist). Check the path, or find the file with Glob(pattern=\"**/{name}\").",
+            rel_display(&ctx.cwd, missing)
+        ));
+    }
+    let stem = |n: &str| n.split('.').next().unwrap_or(n).to_ascii_lowercase();
+    let mut similar: Vec<String> = fs::read_dir(parent)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.eq_ignore_ascii_case(name) || (!stem(name).is_empty() && stem(n) == stem(name)))
+                .collect()
+        })
+        .unwrap_or_default();
+    similar.sort();
+    similar.truncate(5);
+    if similar.is_empty() {
+        ToolOutcome::err(format!(
+            "{what} not found: {shown}. Check the path, or find the file with Glob(pattern=\"**/{name}\")."
+        ))
+    } else {
+        let names: Vec<String> = similar.iter().map(|n| rel_display(&ctx.cwd, &parent.join(n))).collect();
+        ToolOutcome::err(format!("{what} not found: {shown}. Similar names in that directory: {}.", names.join(", ")))
+    }
+}
+
+/// Where an `old_string` that matched nothing nearly matches: the same
+/// text with different whitespace or indentation, or the line its first
+/// line is on. Lets the model fix the call without re-reading the file.
+fn near_miss(content: &str, old_string: &str) -> Option<String> {
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let wanted = squash(old_string);
+    if wanted.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let span = old_string.lines().count().max(1);
+    for start in 0..lines.len() {
+        let end = (start + span).min(lines.len());
+        if squash(&lines[start..end].join("\n")) == wanted {
+            return Some(format!(
+                "The same text with different whitespace or indentation is at lines {}–{}; copy it exactly from there.",
+                start + 1,
+                end
+            ));
+        }
+    }
+    let first = old_string.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let at: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.trim() == first).map(|(i, _)| i + 1).take(3).collect();
+    match at.as_slice() {
+        [] => None,
+        [line] => Some(format!("Its first line is at line {line}, but the lines after it differ; Read from offset={line} to copy the current text.")),
+        lines => Some(format!(
+            "Its first line appears at lines {}, but the text after it differs; Read around them to copy the current text.",
+            lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 pub fn blocked_secret_file(path: &Path) -> bool {
@@ -177,11 +281,12 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         ));
     }
     if !path.exists() {
-        return ToolOutcome::err(format!("File not found: {}", path.display()));
+        return not_found(ctx, &path, "File");
     }
     if path.is_dir() {
         return ToolOutcome::err(format!(
-            "'{}' is a directory. Use Glob, Grep, or Bash ls to inspect directories.",
+            "'{}' is a directory, not a file. List it with Glob(pattern=\"*\", path=\"{}\") or Bash `ls`, then Read a file in it.",
+            path.display(),
             path.display()
         ));
     }
@@ -191,8 +296,10 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     if metadata.len() > 32 * 1024 * 1024 {
         return ToolOutcome::err(format!(
-            "File is too large to read ({} bytes). Use offset/limit with a smaller file or search it with Grep.",
-            metadata.len()
+            "{} is too large to Read ({}; the limit is 32 MB). Search it with Grep(pattern=..., path=\"{}\", output_mode=\"content\"), or view part of it with Bash: `sed -n '1000,1200p' FILE`, `head -n 200 FILE` or `tail -n 200 FILE`.",
+            rel_display(&ctx.cwd, &path),
+            super::human_bytes(metadata.len()),
+            path.display()
         ));
     }
     let bytes = match fs::read(&path) {
@@ -226,28 +333,59 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .and_then(|v| v.as_u64())
         .map(|v| v.clamp(1, 20_000) as usize)
         .unwrap_or(2000);
-    if offset > lines.len() {
+    let total = lines.len();
+    if offset > total {
         return ToolOutcome::err(format!(
-            "offset {offset} is beyond the end of {} ({} lines).",
+            "offset {offset} is past the end of {} ({} lines). Use an offset from 1 to {total}; offset={} shows the last 100 lines.",
             rel_display(&ctx.cwd, &path),
-            lines.len()
+            thousands(total),
+            total.saturating_sub(99).max(1)
         ));
     }
+    // Whole lines up to the output budget, so the footer's offset is exact
+    // (never a cut in the middle of the text).
+    let budget = output_budget(ctx, 60_000);
     let start = offset - 1;
-    let end = (start + limit).min(lines.len());
+    let wanted_end = (start + limit).min(total);
     let mut out = String::new();
-    for (i, line) in lines[start..end].iter().enumerate() {
-        out.push_str(&format!("{:>6}\t{}\n", start + i + 1, line));
+    let mut end = start;
+    let mut cut_lines = 0usize;
+    for (i, line) in lines[start..wanted_end].iter().enumerate() {
+        let (line, cut) = clip_line(line, MAX_READ_LINE_CHARS);
+        let row = format!("{:>6}\t{}\n", start + i + 1, line);
+        if end > start && out.len() + row.len() > budget {
+            break;
+        }
+        out.push_str(&row);
+        end = start + i + 1;
+        cut_lines += cut as usize;
     }
-    if end < lines.len() {
-        out.push_str(&format!(
-            "\n[... {} more lines; call Read with offset={} to continue ...]\n",
-            lines.len() - end,
+    let mut notes = Vec::new();
+    if end < total {
+        let why = if end < wanted_end { ", the most one call returns" } else { "" };
+        notes.push(format!(
+            "[showing lines {}–{} of {}{why}; use offset={} to continue]",
+            thousands(start + 1),
+            thousands(end),
+            thousands(total),
             end + 1
         ));
     }
+    if cut_lines > 0 {
+        notes.push(format!(
+            "[{cut_lines} line{} longer than {} characters cut; see one in full with Grep(pattern=..., path=\"{}\", output_mode=\"content\") or Bash `sed -n 'Np' FILE | fold -w 2000`]",
+            if cut_lines == 1 { "" } else { "s" },
+            thousands(MAX_READ_LINE_CHARS),
+            path.display()
+        ));
+    }
+    let mut out = out.trim_end().to_string();
+    if !notes.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&notes.join("\n"));
+    }
     ctx.state.read_files.lock().unwrap().insert(path.clone());
-    ToolOutcome::ok(truncate_text(out.trim_end(), 60_000))
+    ToolOutcome::ok(out)
 }
 
 pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -272,11 +410,16 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             return ToolOutcome::err(format!("Cannot create directory {}: {err}", parent.display()));
         }
     }
+    // Overwrites report a unified diff (like Edit) so the change is visible.
+    let previous = if path.exists() { Some(fs::read_to_string(&path).unwrap_or_default()) } else { None };
+    let (content, memory_notes) = match memory_guard(ctx, &path, previous.as_deref(), content, false) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
+    let content = content.as_str();
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    // Overwrites report a unified diff (like Edit) so the change is visible.
-    let previous = if path.exists() { Some(fs::read_to_string(&path).unwrap_or_default()) } else { None };
     if let Err(err) = fs::write(&path, content) {
         return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
     }
@@ -284,16 +427,40 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ctx.state.mark_edited(&path);
     let shown = rel_display(&ctx.cwd, &path);
     match previous {
-        None => ToolOutcome::ok(format!("Created {shown} ({} bytes).", content.len())),
+        None => ToolOutcome::ok(with_notes(format!("Created {shown} ({} bytes).", content.len()), &memory_notes)),
         Some(old) => {
             let diff = TextDiff::from_lines(old.as_str(), content);
             let unified = diff.unified_diff().header("before", "after").to_string();
-            ToolOutcome::ok(format!(
-                "Overwrote {shown} ({} bytes).\n{}",
-                content.len(),
-                truncate_text(unified.trim_end(), 6000)
+            ToolOutcome::ok(with_notes(
+                format!("Overwrote {shown} ({} bytes).\n{}", content.len(), truncate_text(unified.trim_end(), 6000)),
+                &memory_notes,
             ))
         }
+    }
+}
+
+/// Memory files pass through the memory guard: harness-written files are
+/// refused, INDEX.md is capped, whole-file rewrites may not drop most of a
+/// file, subagents only propose, and notes get stamped frontmatter.
+/// Returns the content to write and notes for the result.
+fn memory_guard(ctx: &ToolContext, path: &Path, old: Option<&str>, new: &str, itemized: bool) -> Result<(String, Vec<String>), ToolOutcome> {
+    let writer = crate::memory::notes::Writer {
+        config_dir: &ctx.config_dir,
+        depth: ctx.depth,
+        trust: ctx.state.memory.trust(),
+        limits: ctx.runtime.loaded.settings.memory.limits(),
+    };
+    match crate::memory::notes::guard_write(&writer, path, old, new, itemized) {
+        crate::memory::notes::Verdict::Allow { content, notes } => Ok((content, notes)),
+        crate::memory::notes::Verdict::Refuse(message) => Err(ToolOutcome::err(message)),
+    }
+}
+
+fn with_notes(text: String, notes: &[String]) -> String {
+    if notes.is_empty() {
+        text
+    } else {
+        format!("{text}\n{}", notes.join("\n"))
     }
 }
 
@@ -335,7 +502,7 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         None => return ToolOutcome::err("Edit requires 'new_string' as a string."),
     };
     if !path.is_file() {
-        return ToolOutcome::err(format!("File not found: {}", path.display()));
+        return not_found(ctx, &path, "File");
     }
     // No "read it first" rule: an exact, unique match of old_string already
     // proves the model knows the current text at that spot, however it saw
@@ -347,10 +514,9 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let count = old_content.matches(old_string).count();
     if count == 0 {
-        return ToolOutcome::err(format!(
-            "old_string was not found in {}. Read the file again and copy the exact text (including whitespace).",
-            rel_display(&ctx.cwd, &path)
-        ));
+        let hint = near_miss(&old_content, old_string)
+            .unwrap_or_else(|| "Read the file again and copy the exact text (including whitespace).".to_string());
+        return ToolOutcome::err(format!("old_string was not found in {}. {hint}", rel_display(&ctx.cwd, &path)));
     }
     let replace_all = input.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
     if count > 1 && !replace_all {
@@ -370,6 +536,10 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             old_content.lines().count()
         ));
     }
+    let (new_content, memory_notes) = match memory_guard(ctx, &path, Some(&old_content), &new_content, true) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
@@ -384,7 +554,7 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     } else {
         format!("Updated {}.", rel_display(&ctx.cwd, &path))
     };
-    ToolOutcome::ok(format!("{summary}\n{}", truncate_text(unified.trim_end(), 6000)))
+    ToolOutcome::ok(with_notes(format!("{summary}\n{}", truncate_text(unified.trim_end(), 6000)), &memory_notes))
 }
 
 pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -399,7 +569,7 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err("MultiEdit requires at least one edit.");
     }
     if !path.is_file() {
-        return ToolOutcome::err(format!("File not found: {}", path.display()));
+        return not_found(ctx, &path, "File");
     }
     // No "read it first" rule: an exact, unique match of old_string already
     // proves the model knows the current text at that spot, however it saw
@@ -424,8 +594,9 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let replace_all = edit.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
         let count = content.matches(old_string).count();
         if count == 0 {
+            let hint = near_miss(&content, old_string).unwrap_or_else(|| "Check the exact text.".to_string());
             return ToolOutcome::err(format!(
-                "Edit {number}: old_string was not found in {} (earlier edits in this call are applied in order; check the exact text). No changes were written.",
+                "Edit {number}: old_string was not found in {} (earlier edits in this call are applied first). {hint} No changes were written.",
                 rel_display(&ctx.cwd, &path)
             ));
         }
@@ -447,6 +618,10 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             old_content.lines().count()
         ));
     }
+    let (content, memory_notes) = match memory_guard(ctx, &path, Some(&old_content), &content, true) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
@@ -461,7 +636,7 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         edits.len(),
         rel_display(&ctx.cwd, &path)
     );
-    ToolOutcome::ok(format!("{summary}\n{}", truncate_text(unified.trim_end(), 8000)))
+    ToolOutcome::ok(with_notes(format!("{summary}\n{}", truncate_text(unified.trim_end(), 8000)), &memory_notes))
 }
 
 fn make_glob(pattern: &str) -> Result<GlobMatcher, ToolOutcome> {
@@ -503,7 +678,7 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ => ctx.cwd.clone(),
     };
     if !base.exists() {
-        return ToolOutcome::err(format!("Search path not found: {}", base.display()));
+        return not_found(ctx, &base, "Search path");
     }
     let matcher = match make_glob(pattern) {
         Ok(m) => m,
@@ -542,18 +717,54 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if glob_matches(&matcher, pattern, &rel, name) {
                 results.push(rel_display(&ctx.cwd, path));
             }
-            if results.len() >= 500 {
+            if results.len() >= GLOB_SCAN_CAP {
                 break;
             }
         }
     }
     if results.is_empty() {
-        return ToolOutcome::ok(format!("No files matched '{pattern}'."));
+        let hint = if pattern.contains('/') || pattern.starts_with("**") {
+            ""
+        } else {
+            " A pattern without a directory matches file names at any depth; use src/**/*.rs to search one tree."
+        };
+        return ToolOutcome::ok(format!("No files matched '{pattern}' under {}.{hint}", rel_display(&ctx.cwd, &base)));
     }
     results.sort();
-    let mut out = results.join("\n");
-    if results.len() >= 500 {
-        out.push_str("\n[... limited to 500 results ...]");
+    let capped = results.len() >= GLOB_SCAN_CAP;
+    let total = results.len();
+    let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if offset >= total {
+        return ToolOutcome::ok(format!(
+            "No paths at offset {offset}: {} files match. Use an offset below {total}.",
+            thousands(total)
+        ));
+    }
+    let budget = output_budget(ctx, 40_000);
+    let mut out = String::new();
+    let mut end = offset;
+    for path in results[offset..].iter().take(GLOB_PAGE) {
+        if end > offset && out.len() + path.len() + 1 > budget {
+            break;
+        }
+        out.push_str(path);
+        out.push('\n');
+        end += 1;
+    }
+    let mut out = out.trim_end().to_string();
+    if end < total || capped {
+        out.push_str(&format!(
+            "\n\n[showing paths {}–{} of {}{} (sorted); ",
+            thousands(offset + 1),
+            thousands(end),
+            thousands(total),
+            if capped { "+, the search stopped there" } else { "" }
+        ));
+        if end < total {
+            out.push_str(&format!("use offset={end} for the next page, or narrow the pattern or path]"));
+        } else {
+            out.push_str("narrow the pattern or path to see the rest]");
+        }
     }
     ToolOutcome::ok(out)
 }
@@ -609,14 +820,18 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .build()
     {
         Ok(re) => re,
-        Err(err) => return ToolOutcome::err(format!("Invalid regular expression: {err}")),
+        Err(err) => {
+            return ToolOutcome::err(format!(
+                "Invalid regular expression: {err}. Escape special characters with a backslash (\\( \\[ \\. \\{{) to match them literally."
+            ))
+        }
     };
     let base = match input.get("path").and_then(|v| v.as_str()) {
         Some(raw) if !raw.trim().is_empty() => resolve_user_path(raw, &ctx.cwd),
         _ => ctx.cwd.clone(),
     };
     if !base.exists() {
-        return ToolOutcome::err(format!("Search path not found: {}", base.display()));
+        return not_found(ctx, &base, "Search path");
     }
     let glob_pattern = input.get("glob").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     // `!pattern` excludes matching files, as in ripgrep's --glob.
@@ -635,7 +850,11 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let type_extensions: Option<&[&str]> = match input.get("type").and_then(|v| v.as_str()) {
         Some(t) if !t.trim().is_empty() => match extensions_for_type(t) {
             Some(exts) => Some(exts),
-            None => return ToolOutcome::err(format!("Unknown file type '{t}'.")),
+            None => {
+                return ToolOutcome::err(format!(
+                    "Unknown file type '{t}'. Use one of rust, ts, js, py, go, java, c, cpp, json, md, yaml, toml, html, css, sh, sql, php, ruby, swift, kotlin, or a glob such as \"*.ext\"."
+                ))
+            }
         },
         _ => None,
     };
@@ -668,7 +887,7 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut total_count: usize = 0;
     let mut matched_files: usize = 0;
     'files: for path in files {
-        if entries.len() >= 10_000 {
+        if entries.len() >= GREP_SCAN_CAP {
             break;
         }
         let display = rel_display(&ctx.cwd, &path);
@@ -721,26 +940,28 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     for m in regex.find_iter(&text) {
                         let line_no = text[..m.start()].bytes().filter(|b| *b == b'\n').count() + 1;
                         let matched = m.as_str().replace('\n', "\\n");
+                        let (matched, _) = clip_line(&matched, MAX_GREP_LINE_CHARS);
                         let line = if show_numbers {
                             format!("{display}:{line_no}: {matched}")
                         } else {
                             format!("{display}: {matched}")
                         };
                         entries.push(line);
-                        if entries.len() >= 10_000 {
+                        if entries.len() >= GREP_SCAN_CAP {
                             break 'files;
                         }
                     }
                 } else {
                     for (i, line) in text.lines().enumerate() {
                         if regex.is_match(line) {
+                            let (line, _) = clip_line(line, MAX_GREP_LINE_CHARS);
                             let line = if show_numbers {
                                 format!("{display}:{}: {line}", i + 1)
                             } else {
                                 format!("{display}: {line}")
                             };
                             entries.push(line);
-                            if entries.len() >= 10_000 {
+                            if entries.len() >= GREP_SCAN_CAP {
                                 break 'files;
                             }
                         }
@@ -761,28 +982,54 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .map(|v| v.max(1) as usize)
         .unwrap_or(200);
     let total_entries = entries.len();
+    let capped = total_entries >= GREP_SCAN_CAP;
     if total_entries == 0 {
-        return ToolOutcome::ok("No matches found.".to_string());
+        return ToolOutcome::ok(format!("No matches found under {}.", rel_display(&ctx.cwd, &base)));
     }
     if offset >= total_entries {
         return ToolOutcome::ok(format!(
-            "No entries at this offset ({} matching entries exist in total).",
-            total_entries
+            "No entries at offset {offset}: {} matching entries exist. Use an offset below {total_entries}.",
+            thousands(total_entries)
         ));
     }
-    let end = (offset + head_limit).min(total_entries);
-    let mut out = entries[offset..end].join("\n");
+    let unit = match mode {
+        "content" => "matching lines",
+        _ => "files",
+    };
+    let budget = output_budget(ctx, 40_000);
+    let wanted_end = (offset + head_limit).min(total_entries);
+    let mut out = String::new();
+    let mut end = offset;
+    for entry in &entries[offset..wanted_end] {
+        if end > offset && out.len() + entry.len() + 1 > budget {
+            break;
+        }
+        out.push_str(entry);
+        out.push('\n');
+        end += 1;
+    }
+    let mut out = out.trim_end().to_string();
     if mode == "count" {
-        out.push_str(&format!("\n\nTotal matches: {total_count} across {matched_files} files"));
-    }
-    if end < total_entries {
         out.push_str(&format!(
-            "\n[... {} more entries; use offset={} or a narrower search ...]",
-            total_entries - end,
-            end
+            "\n\nTotal matches: {total_count}{} across {matched_files} files",
+            if capped { "+" } else { "" }
         ));
     }
-    ToolOutcome::ok(truncate_text(&out, 40_000))
+    if end < total_entries || capped {
+        out.push_str(&format!(
+            "\n\n[showing {unit} {}–{} of {}{}; ",
+            thousands(offset + 1),
+            thousands(end),
+            thousands(total_entries),
+            if capped { "+, the search stopped there" } else { "" }
+        ));
+        if end < total_entries {
+            out.push_str(&format!("use offset={end} for the next page, or narrow it with path, glob or type]"));
+        } else {
+            out.push_str("narrow it with path, glob or type to see the rest]");
+        }
+    }
+    ToolOutcome::ok(out)
 }
 
 fn source_lines(source: &str) -> Vec<String> {
@@ -980,6 +1227,120 @@ mod tests {
         assert!(big.output.contains("downscaled copy"), "{}", big.output);
         assert_eq!(image_read_summary(&big.output).as_deref(), Some("Image too large to view (3840x2160)"));
         assert_eq!(image_read_summary("     1\tImage of a cat"), None);
+    }
+
+    #[tokio::test]
+    async fn cut_off_reads_and_searches_say_what_was_shown_and_how_to_get_more() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let file = dir.path().join("big.txt");
+        std::fs::write(&file, (1..=2310).map(|i| format!("row {i}\n")).collect::<String>()).unwrap();
+        let path = file.display().to_string();
+        let read = execute_tool(&ctx, "Read", &json!({"file_path": path, "limit": 400})).await;
+        assert!(read.output.ends_with("[showing lines 1–400 of 2,310; use offset=401 to continue]"), "{}", read.output);
+        let next = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 401, "limit": 400})).await;
+        assert!(next.output.starts_with("   401\trow 401\n"), "{}", &next.output[..40]);
+        let tail = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 2300})).await;
+        assert!(!tail.output.contains("[showing"), "the end needs no footer");
+        // Over the output budget: whole lines only, and the exact offset to go on.
+        let wide = dir.path().join("wide.txt");
+        std::fs::write(&wide, (1..=2000).map(|i| format!("{i:04} {}\n", "w".repeat(100))).collect::<String>()).unwrap();
+        let budgeted = execute_tool(&ctx, "Read", &json!({"file_path": wide.display().to_string()})).await;
+        let footer = budgeted.output.lines().last().unwrap();
+        assert!(footer.starts_with("[showing lines 1–") && footer.contains("of 2,000, the most one call returns; use offset="), "{footer}");
+        let shown = budgeted.output.lines().filter(|l| l.contains('\t')).count();
+        assert!(footer.ends_with(&format!("use offset={} to continue]", shown + 1)), "{footer}");
+        assert!(budgeted.output.len() < crate::compaction::inline_output_limit(ctx.runtime.context_window));
+        // A very long line is cut and the note says how to see it.
+        let long = dir.path().join("long.txt");
+        std::fs::write(&long, format!("short\n{}\n", "z".repeat(5_000))).unwrap();
+        let cut = execute_tool(&ctx, "Read", &json!({"file_path": long.display().to_string()})).await;
+        assert!(cut.output.contains("… [line cut: 2,000 of 5,000 chars shown]"), "{}", cut.output);
+        assert!(cut.output.contains("1 line longer than 2,000 characters cut; see one in full with Grep"), "{}", cut.output);
+        // Past the end: the valid range.
+        let past = execute_tool(&ctx, "Read", &json!({"file_path": path, "offset": 5000})).await;
+        assert!(past.is_error && past.output.contains("Use an offset from 1 to 2310; offset=2211 shows the last 100 lines"), "{}", past.output);
+
+        // Grep pages with offset and names the next one.
+        let grep = execute_tool(&ctx, "Grep", &json!({"pattern": "row", "output_mode": "content", "head_limit": 50})).await;
+        assert!(grep.output.ends_with("[showing matching lines 1–50 of 2,310; use offset=50 for the next page, or narrow it with path, glob or type]"), "{}", grep.output);
+        let page = execute_tool(&ctx, "Grep", &json!({"pattern": "^row", "output_mode": "content", "head_limit": 50, "offset": 50})).await;
+        assert!(page.output.starts_with("big.txt:51: row 51"), "{}", &page.output[..60]);
+
+        // Glob pages the same way.
+        for i in 0..620 {
+            std::fs::write(dir.path().join(format!("f{i:03}.log")), "").unwrap();
+        }
+        let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log"})).await;
+        assert!(glob.output.ends_with("[showing paths 1–500 of 620 (sorted); use offset=500 for the next page, or narrow the pattern or path]"), "{}", &glob.output[glob.output.len() - 200..]);
+        let rest = execute_tool(&ctx, "Glob", &json!({"pattern": "*.log", "offset": 500})).await;
+        assert!(rest.output.starts_with("f500.log") && rest.output.ends_with("f619.log"), "{}", rest.output);
+    }
+
+    #[tokio::test]
+    async fn tool_errors_name_the_fix() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/Main.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
+        let typo = execute_tool(&ctx, "Read", &json!({"file_path": "src/main.rs"})).await;
+        assert!(typo.is_error && typo.output.contains("Similar names in that directory: src/Main.rs"), "{}", typo.output);
+        let gone = execute_tool(&ctx, "Read", &json!({"file_path": "lib/deep/x.rs"})).await;
+        assert!(gone.output.contains("(directory lib does not exist)") && gone.output.contains("Glob(pattern=\"**/x.rs\")"), "{}", gone.output);
+        let dir_read = execute_tool(&ctx, "Read", &json!({"file_path": "src"})).await;
+        assert!(dir_read.output.contains("Glob(pattern=\"*\""), "{}", dir_read.output);
+        // An Edit whose text differs only in indentation says where it is.
+        let edit = execute_tool(
+            &ctx,
+            "Edit",
+            &json!({"file_path": "src/Main.rs", "old_string": "fn main() {\n    let x = 1;", "new_string": "y"}),
+        )
+        .await;
+        assert!(edit.output.contains("different whitespace or indentation is at lines 1–2"), "{}", edit.output);
+        let regex = execute_tool(&ctx, "Grep", &json!({"pattern": "fn main("})).await;
+        assert!(regex.is_error && regex.output.contains("Escape special characters"), "{}", regex.output);
+        let kind = execute_tool(&ctx, "Grep", &json!({"pattern": "x", "type": "rustlang"})).await;
+        assert!(kind.output.contains("Use one of rust"), "{}", kind.output);
+    }
+
+    #[tokio::test]
+    async fn memory_writes_are_stamped_capped_guarded_and_reads_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "pub fn x() {}\n").unwrap();
+        let ctx = test_context(dir.path());
+        let run = |name: &'static str, input: Value| {
+            let ctx = ctx.clone();
+            async move { crate::tools::execute_tool(&ctx, name, &input).await }
+        };
+        let note = ".meccha/memory/notes/lib.md";
+        let out = run("Write", json!({"file_path": note, "content": "---\nsources: [lib.rs]\n---\n# Lib\nx() is the entry point\n"})).await;
+        assert!(!out.is_error && out.output.contains("stamped the frontmatter"), "{}", out.output);
+        let text = std::fs::read_to_string(dir.path().join(note)).unwrap();
+        assert!(text.contains("updated: ") && text.contains("sources: [lib.rs@") && text.contains("trust: trusted"), "{text}");
+        // An Edit keeps the stamp; web content in context makes it untrusted.
+        ctx.state.memory.taint();
+        let edit = run("Edit", json!({"file_path": note, "old_string": "entry point", "new_string": "public entry point"})).await;
+        assert!(!edit.is_error, "{}", edit.output);
+        assert!(std::fs::read_to_string(dir.path().join(note)).unwrap().contains("trust: untrusted"));
+        // INDEX.md over the cap is refused.
+        let index = ".meccha/memory/INDEX.md";
+        let big = "- an index line that is long enough\n".repeat(200);
+        let refused = run("Write", json!({"file_path": index, "content": big})).await;
+        assert!(refused.is_error && refused.output.contains("cap is 120 lines"), "{}", refused.output);
+        assert!(!dir.path().join(index).exists());
+        // Episode files are harness-only.
+        let ep = run("Write", json!({"file_path": ".meccha/memory/episodes/2026-12/x.jsonl", "content": "{}"})).await;
+        assert!(ep.is_error);
+        // Reading a note records a use for activation ranking.
+        let read = run("Read", json!({"file_path": note})).await;
+        assert!(!read.is_error);
+        let usage = crate::memory::usage::load(&dir.path().join(".meccha/memory"));
+        assert_eq!(usage.get("notes/lib.md").map(|r| r.len()), Some(1));
+        // Edits were logged as episodes.
+        let events = crate::memory::episodes::read_all(&dir.path().join(".meccha/memory"));
+        assert!(events.iter().any(|e| e.kind == "edit" && e.text.contains("notes/lib.md")), "{events:?}");
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! Bash tool with timeout, truncation, saved overflow, and background tasks.
 
-use super::{truncate_text, BackgroundTask, ToolContext, ToolOutcome};
+use super::{human_bytes, line_preview, thousands, BackgroundTask, ToolContext, ToolOutcome};
 use serde_json::Value;
 use std::fs;
 use std::process::Stdio;
@@ -219,9 +219,15 @@ fn benign_exit_one(command: &str) -> bool {
 fn save_full_output(ctx: &ToolContext, output: &str) -> Option<std::path::PathBuf> {
     let dir = ctx.session_dir.join("tool-output");
     fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{}.txt", uuid::Uuid::new_v4().simple()));
+    let path = dir.join(format!("bash-{}.txt", uuid::Uuid::new_v4().simple()));
     fs::write(&path, output).ok()?;
     Some(path)
+}
+
+/// Most characters of command output returned inline: what the agent keeps
+/// inline for this context window, at most 30,000.
+fn inline_budget(ctx: &ToolContext) -> usize {
+    crate::compaction::inline_output_limit(ctx.runtime.context_window).min(30_000).saturating_sub(600).max(2_000)
 }
 
 /// The signal that ended a process, if one did.
@@ -278,12 +284,20 @@ fn termination_note(status: &std::process::ExitStatus, command: &str) -> Option<
     }
 }
 
+/// A stream too large to read back whole, kept on disk for paging.
+pub(crate) struct KeptStream {
+    pub name: &'static str,
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+}
+
 fn format_process_output(
     ctx: &ToolContext,
     command: &str,
     stdout: &str,
     stderr: &str,
     exit_code: Option<i32>,
+    kept: &[KeptStream],
 ) -> ToolOutcome {
     let mut parts = Vec::new();
     let stdout = stdout.trim_end();
@@ -297,29 +311,56 @@ fn format_process_output(
     if parts.is_empty() {
         parts.push("(no output)".to_string());
     }
-    if let Some(code) = exit_code {
-        parts.push(format!("Exit code: {code}"));
-    }
     let joined = parts.join("\n\n");
+    let exit_line = exit_code.map(|code| format!("Exit code: {code}"));
     let is_error = match exit_code {
         Some(0) => false,
         Some(1) if benign_exit_one(command) => false,
         Some(_) | None => true,
     };
-    let combined_for_save = format!("$ {command}\n\n{joined}\n");
-    let output = if joined.chars().count() > 30_000 {
-        if let Some(path) = save_full_output(ctx, &combined_for_save) {
-            format!(
-                "{}\n\n[full output saved to {}]",
-                truncate_text(&joined, 24_000),
-                path.display()
-            )
+    let budget = inline_budget(ctx);
+    let mut output = if joined.chars().count() > budget || !kept.is_empty() {
+        let preview = line_preview(&joined, budget);
+        let mut text = preview.text.clone();
+        if !kept.is_empty() {
+            // Too big to hold: the raw streams stay on disk.
+            for stream in kept {
+                text.push_str(&format!(
+                    "\n\n[{} was {}, too large to read back whole; the middle is not shown. The full {} is saved to {}: Grep it, Read it with offset/limit, or `tail -n 200` it]",
+                    stream.name,
+                    human_bytes(stream.bytes),
+                    stream.name,
+                    stream.path.display()
+                ));
+            }
+        } else if let Some(path) = save_full_output(ctx, &joined) {
+            text.push_str(&format!(
+                "\n\n[output cut: showing lines 1–{} and {}–{} of {} ({} chars). The full output is saved to {}: Read(file_path=\"{}\", offset={}) shows the omitted lines, or Grep it]",
+                thousands(preview.head_lines),
+                thousands(preview.tail_from + 1),
+                thousands(preview.total_lines),
+                thousands(preview.total_lines),
+                thousands(joined.chars().count()),
+                path.display(),
+                path.display(),
+                preview.head_lines + 1
+            ));
         } else {
-            truncate_text(&joined, 30_000)
+            text.push_str(&format!(
+                "\n\n[output cut: showing lines 1–{} and {}–{} of {}; re-run the command with its output narrowed (| grep PATTERN, | head -n N, | tail -n N) to see the rest]",
+                thousands(preview.head_lines),
+                thousands(preview.tail_from + 1),
+                thousands(preview.total_lines),
+                thousands(preview.total_lines)
+            ));
         }
+        text
     } else {
         joined
     };
+    if let Some(line) = exit_line {
+        output.push_str(&format!("\n\n{line}"));
+    }
     ToolOutcome {
         output,
         is_error,
@@ -376,7 +417,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             .spawn();
         let child = match child {
             Ok(c) => c,
-            Err(err) => return ToolOutcome::err(format!("Failed to start background command: {err}")),
+            Err(err) => return ToolOutcome::err(format!("Failed to start background command: {err}. Bash must be installed and on PATH.")),
         };
         register_group(child.id());
         let child_slot = Arc::new(Mutex::new(Some(child)));
@@ -493,7 +534,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(err) => {
             let _ = fs::remove_file(&stdout_path);
             let _ = fs::remove_file(&stderr_path);
-            return ToolOutcome::err(format!("Failed to start bash: {err}"));
+            return ToolOutcome::err(format!("Failed to start bash: {err}. Bash must be installed and on PATH."));
         }
     };
     let mut group = GroupGuard { pgid: register_group(child.id()), finished: false };
@@ -537,13 +578,22 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let _ = child.wait().await;
     }
     group.finished = true;
-    let stdout = read_bounded(&stdout_path);
-    let stderr = read_bounded(&stderr_path);
-    let _ = fs::remove_file(&stdout_path);
-    let _ = fs::remove_file(&stderr_path);
+    let (stdout, stdout_cut) = read_bounded(&stdout_path);
+    let (stderr, stderr_cut) = read_bounded(&stderr_path);
+    // Streams too large to read back whole stay on disk to be paged; the
+    // rest are removed.
+    let mut kept = Vec::new();
+    for (name, path, cut) in [("stdout", &stdout_path, stdout_cut), ("stderr", &stderr_path, stderr_cut)] {
+        if cut {
+            let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            kept.push(KeptStream { name, path: path.clone(), bytes });
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
     match waited {
         Ok(Ok(status)) => {
-            let mut out = format_process_output(ctx, command, &stdout, &stderr, status.code());
+            let mut out = format_process_output(ctx, command, &stdout, &stderr, status.code(), &kept);
             if let Some(note) = termination_note(&status, command) {
                 out.output = format!("{}\n\n{note}", out.output);
                 out.is_error = true;
@@ -552,7 +602,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         Ok(Err(err)) => ToolOutcome::err(format!("Command failed to run: {err}")),
         Err(_) => {
-            let mut out = format_process_output(ctx, command, &stdout, &stderr, None);
+            let mut out = format_process_output(ctx, command, &stdout, &stderr, None, &kept);
             out.output = format!(
                 "Command timed out after {} seconds and was terminated. For long builds, test suites or jobs, re-run it with run_in_background=true and check it with BashOutput (wait=...).\n\n{}",
                 timeout_ms / 1000,
@@ -570,14 +620,16 @@ const MAX_TIMEOUT_MS: u64 = 3_600_000;
 /// beyond it the head and tail (the full text is never held in memory).
 const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
 
-fn read_bounded(path: &std::path::Path) -> String {
+/// The file's text, whole up to [`MAX_CAPTURE_BYTES`], beyond that its
+/// head and tail with a marker; `true` when it was cut.
+fn read_bounded(path: &std::path::Path) -> (String, bool) {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let Ok(mut file) = fs::File::open(path) else { return String::new() };
+    let Ok(mut file) = fs::File::open(path) else { return (String::new(), false) };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut buf = Vec::new();
     if len <= MAX_CAPTURE_BYTES {
         let _ = file.read_to_end(&mut buf);
-        return String::from_utf8_lossy(&buf).into_owned();
+        return (String::from_utf8_lossy(&buf).into_owned(), false);
     }
     let half = MAX_CAPTURE_BYTES / 2;
     let _ = (&mut file).take(half).read_to_end(&mut buf);
@@ -588,7 +640,7 @@ fn read_bounded(path: &std::path::Path) -> String {
         let _ = file.read_to_end(&mut buf);
     }
     text.push_str(&String::from_utf8_lossy(&buf));
-    text
+    (text, true)
 }
 
 #[cfg(test)]
@@ -726,6 +778,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_errors_list_the_ids_that_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let none = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_9"})).await;
+        assert!(none.is_error && none.output.contains("start one with Bash(run_in_background=true)"), "{}", none.output);
+        execute_tool(&ctx, "Bash", &json!({"command": "sleep 30", "run_in_background": true})).await;
+        let wrong = execute_tool(&ctx, "BashOutput", &json!({"task_id": "bg_9"})).await;
+        assert!(wrong.output.contains("Background commands: bg_1 (running)."), "{}", wrong.output);
+        let missing = execute_tool(&ctx, "BashOutput", &json!({})).await;
+        assert!(missing.output.contains("bg_1 (running)"), "{}", missing.output);
+        execute_tool(&ctx, "TaskStop", &json!({"task_id": "bg_1"})).await;
+    }
+
+    #[tokio::test]
     async fn huge_foreground_output_is_bounded_and_saved() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
@@ -733,8 +799,24 @@ mod tests {
         let out = execute_tool(&ctx, "Bash", &json!({"command": "seq 1 1000000"})).await;
         assert!(!out.is_error, "{}", &out.output[..200]);
         assert!(out.output.len() < 40_000, "{}", out.output.len());
-        assert!(out.output.contains("bytes omitted") || out.output.contains("chars omitted"));
-        assert!(out.output.trim_end().contains("1000000"));
+        assert!(out.output.contains("[… lines "), "{}", out.output);
+        assert!(out.output.contains("\n1000000\n"), "the tail is kept");
+        // stdout was too large to read back whole: the raw file is kept and named.
+        let footer = out.output.lines().find(|l| l.starts_with("[stdout was ")).expect("footer");
+        assert!(footer.contains("too large to read back whole") && footer.contains("Grep it, Read it with offset/limit"), "{footer}");
+        let kept = footer.split("saved to ").nth(1).unwrap().split(':').next().unwrap();
+        assert_eq!(std::fs::metadata(kept).unwrap().len(), 6_888_896);
+        assert!(out.output.trim_end().ends_with("Exit code: 0"));
+        // Large but readable output: a line-exact footer with the next offset.
+        let mid = execute_tool(&ctx, "Bash", &json!({"command": "seq 1 20000"})).await;
+        let footer = mid.output.lines().find(|l| l.starts_with("[output cut: showing lines 1–")).expect("footer");
+        let head: usize = footer["[output cut: showing lines 1–".len()..].split(' ').next().unwrap().replace(',', "").parse().unwrap();
+        assert!(footer.contains(&format!("offset={})", head + 1)) && footer.contains("of 20,001"), "{footer}");
+        let saved = footer.split("saved to ").nth(1).unwrap().split(':').next().unwrap();
+        let text = std::fs::read_to_string(saved).unwrap();
+        // Line `head + 1` of the saved copy is the first one not shown.
+        let first_hidden = text.lines().nth(head).unwrap();
+        assert!(!mid.output.lines().any(|l| l == first_hidden), "{first_hidden}");
         let timed = execute_tool(&ctx, "Bash", &json!({"command": "echo partial; sleep 5", "timeout": 1000})).await;
         assert!(timed.is_error);
         assert!(timed.output.contains("timed out") && timed.output.contains("partial"), "{}", timed.output);
