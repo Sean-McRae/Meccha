@@ -19,6 +19,17 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — Phase 0
+
+Speed for every turn (design: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`, contract: DESIGN.md "Phase 0 — speed").
+
+- Cache-stable prompt: `the_request_prefix_stays_byte_identical_while_live_state_changes` runs two turns against the mock server while todos and tasks change between every request, and checks that the system prompt and tool definitions are the same bytes on all five requests, that each request's messages (minus the turn context) start the next one unchanged, that the changed state reached the model only in `<turn_context>`, and that today's date is in the turn context and not the system prompt. `the_system_prompt_has_no_per_turn_or_per_day_values` builds the real system prompt twice around a git-status change and compares bytes.
+- Cache breakpoints and accounting: `cache_breakpoints_mark_the_stable_prefix_when_enabled` (mock server: none by default for non-Anthropic hosts; with `prompt_cache` on, exactly three on the last tool, the system prompt and the prompt block before the turn context), `cached_prompt_tokens_are_reported_once_whatever_the_protocol` (OpenAI `cached_tokens`, llama.cpp `timings.cache_n`, Anthropic fields), `the_turn_context_rides_on_the_newest_message_only` (history untouched; folded into the newest tool result for template servers; not treated as a new prompt for thinking replay), `cache_use_is_reported_only_when_the_server_reports_it`.
+- Environment snapshot: `the_environment_snapshot_is_attached_once_to_the_first_prompt` (first prompt only, never the system prompt, typed text unchanged), `the_snapshot_is_deterministic_and_bounded` (identical across runs, under the budget, a zero budget skips every probe), `manifests_give_project_kinds_and_commands`, `git_status_is_summarized_with_counts_and_paths`.
+- Observation masking: `old_observations_become_stubs_that_say_how_to_get_them_back` (stub names tool and key arguments and keeps a saved-output path; subagent reports, small results and the recent tail are kept; idempotent) and `old_tool_outputs_are_cleared_before_anything_is_summarized` (mock server, 40k window, twelve large Reads: no summary request, every result still present, oldest ones stubbed). The existing many-compactions tests still pass.
+- Truncation footers and errors: `cut_off_reads_and_searches_say_what_was_shown_and_how_to_get_more` (Read `showing lines 1–400 of 2,310; use offset=401`, budget-limited reads end on whole lines with the exact next offset, long lines cut with a note, Grep and Glob pages), `huge_foreground_output_is_bounded_and_saved` (line-exact footer whose offset is the first hidden line of the saved copy; streams over 2 MB kept on disk and named), `tool_errors_name_the_fix`, `background_errors_list_the_ids_that_exist`.
+- `cargo test`: 393 lib + 6 bin passed, 2 ignored, twice; `cargo build --release` warning-free. No live provider runs.
+
 ## v0.6.2 (2026-12-23)
 
 - The mission/task ledger is saved durably: the new file is flushed before it replaces the old one, the rename is flushed, and the previous good copy is kept as `state.json.bak`.
