@@ -385,7 +385,8 @@ impl MeasuredRecord {
 pub struct Mission {
     #[serde(default)]
     pub goal: String,
-    /// active, blocked, done, or impossible (set only by the audit).
+    /// active, blocked, done, impossible (set only by the audit), or
+    /// paused / stopped (set only by the user).
     #[serde(default = "default_mission_status")]
     pub status: String,
     #[serde(default)]
@@ -422,6 +423,10 @@ pub struct Mission {
     /// The handoff written at the last shift (agent-claimed), for the next one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_handoff: String,
+    /// Charter, decision log, questions, decisions, held actions, lines of
+    /// work and waits (see `mission`).
+    #[serde(flatten, default)]
+    pub ext: crate::mission::Extras,
 }
 
 impl Mission {
@@ -444,6 +449,7 @@ impl Mission {
             sealed_checks: 0,
             outcome: String::new(),
             last_handoff: String::new(),
+            ext: Default::default(),
         }
     }
 
@@ -673,7 +679,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         "blockers",
         "retract",
     ];
-    if !has_any_field(input, &fields) {
+    if !has_any_field(input, &fields) && !has_any_field(input, crate::mission::GOAL_FIELDS) {
         return Err(anyhow!(
             "GoalUpdate needs at least one field: goal, status, criteria, facts, artifacts, nextSteps, blockers, or retract"
         ));
@@ -692,15 +698,20 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
 
     // Work on a copy: a refused update leaves the ledger as it was.
     let mut working = mission.clone();
+    let mut created = false;
     if let Some(goal) = goal_input.as_deref() {
         match working.as_mut() {
+            // Paused and stopped are the user's: only the user resumes.
             Some(existing) if existing.goal == goal => {
-                if !existing.is_live() {
+                if !existing.is_live() && !matches!(existing.status.as_str(), "paused" | "stopped") {
                     existing.status = "active".to_string();
                     existing.outcome.clear();
                 }
             }
-            _ => working = Some(Mission::new(goal)),
+            _ => {
+                working = Some(Mission::new(goal));
+                created = true;
+            }
         }
     }
     let Some(current) = working.as_mut() else {
@@ -720,6 +731,12 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         if !matches!(status, "active" | "blocked" | "done") {
             return Err(anyhow!(
                 "Invalid mission status '{status}' (use active, blocked, or done)"
+            ));
+        }
+        if matches!(current.status.as_str(), "paused" | "stopped") {
+            return Err(anyhow!(
+                "The user {} this mission; only the user changes that (/mission resume). Record findings without a status.",
+                current.status
             ));
         }
         current.status = status.to_string();
@@ -942,6 +959,8 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         current.blockers = blockers;
     }
 
+    notes.extend(crate::mission::apply_goal_fields(current, input, created, grounding.cwd)?);
+
     if current.status == "done" {
         if current.criteria.is_empty() {
             return Err(anyhow!(
@@ -1136,6 +1155,9 @@ impl SessionState {
                     lines.push(format!("blocker: {blocker}"));
                 }
             }
+            if mission.is_live() {
+                lines.extend(crate::mission::open_lines(mission));
+            }
         }
         for todo in &self.todos {
             let status = todo.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
@@ -1238,6 +1260,7 @@ impl SessionState {
                         out.push_str(&format!("- {}\n", truncate_chars(artifact, 240)));
                     }
                 }
+                out.push_str(&crate::mission::prompt_lines(mission));
                 out.push_str("Mission rules:\n");
                 out.push_str("- Keep working autonomously while the mission is active and work remains. Do not stop at a plan, a partial finding, or a promise to continue later when you can take the next step now.\n");
                 out.push_str("- A criterion counts as met only with observed evidence: cite the tool call, command, file or fetched quote in its `proof` (GoalUpdate refuses done without it). Give criteria a `check` command where one exists; Meccha runs it to verify and again at the audit.\n");
@@ -1297,6 +1320,10 @@ impl SessionState {
         }
         if let Some(mission) = &self.mission {
             body.push_str(&format!("Measured by Meccha (not your claims): {}\n", mission.measured.summary_line(mission)));
+            if crate::mission::blocked_on_human(mission) {
+                body.push_str(&crate::mission::never_idle_note(mission));
+                body.push('\n');
+            }
         }
         body.push_str("Continue autonomously with the next concrete step. Use tools to investigate and verify in the real environment instead of only describing what to do. Record verified progress with GoalUpdate, citing the observed evidence. If the mission is actually complete, mark criteria done with that evidence and set status done. If it is truly blocked or needs a user decision or authorization, record blockers and set status blocked, then explain exactly what you need.\n</mission_continuation>");
         body
@@ -1789,6 +1816,7 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
         }
         None => out.push_str("the audit named nothing further.\n"),
     }
+    out.push_str(&crate::mission::report_lines(mission));
     out
 }
 

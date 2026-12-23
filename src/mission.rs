@@ -1,0 +1,1730 @@
+//! Missions, steering and the absent human.
+//!
+//! A mission is the persisted ledger in `harness::Mission`; this module adds
+//! what lets it run without the human at the keyboard:
+//!
+//! - the **charter** (estimate, non-goals, budget, stop rule), versioned,
+//!   written by the agent when it promotes a request to a mission itself or
+//!   by the user (`/mission edit`);
+//! - the **decision log**: every steer, quick request, charter change,
+//!   assumption, decision and held action, shown to every agent through the
+//!   turn context;
+//! - **questions with deadlines**: AskUserQuestion during a mission never
+//!   blocks; the question waits for the human until its deadline, then a
+//!   collective of independent advisers decides reversible ones;
+//! - **decision records** with the rollback checkpoint taken right before
+//!   acting, so the human can overrule one later;
+//! - **held actions**: irreversible or external actions the collective may
+//!   not take, queued for the human;
+//! - **lines of work** with their own kill criteria, **waits** on conditions
+//!   the harness can check, and the **best result so far**.
+//!
+//! None of it adds prompt text, model calls or checks without a live
+//! mission. Integration points for the daemon (`src/daemon/*`): [`steer`],
+//! [`control`], [`answer`] (keyed by session id), [`WaitCondition::satisfied`],
+//! and `crate::notify::notify`.
+
+use crate::harness::Mission;
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+fn parse_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(text).ok().map(|t| t.with_timezone(&chrono::Utc))
+}
+
+/// `1h 5m`, `12m`, `40s`.
+pub fn short_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs >= 86_400 {
+        format!("{}d {}h", secs / 86_400, (secs % 86_400) / 3600)
+    } else if secs >= 3600 {
+        let m = (secs % 3600) / 60;
+        if m == 0 { format!("{}h", secs / 3600) } else { format!("{}h {m}m", secs / 3600) }
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Local wall-clock time of an RFC 3339 stamp (`14:05`).
+pub fn clock(stamp: &str) -> String {
+    parse_time(stamp)
+        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| stamp.to_string())
+}
+
+// ───────────────────────────── settings ─────────────────────────────
+
+/// `"missions": {…}` in settings.json.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionSettings {
+    /// Seconds a question waits for the human when someone is at the
+    /// terminal (default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_deadline_secs: Option<u64>,
+    /// Seconds when no one is (headless, daemon, a mission marked
+    /// unattended). Default 0: decide at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended_deadline_secs: Option<u64>,
+    /// Independent advisers per collective decision, 3–5 (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collective_size: Option<usize>,
+    /// Models the advisers use in turn (default: the session's model).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collective_models: Vec<String>,
+    /// Longest the agent waits in-process on a checkable condition before
+    /// ending its turn (default 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_wait_secs: Option<u64>,
+}
+
+impl MissionSettings {
+    pub fn merge(&mut self, other: MissionSettings) {
+        if other.question_deadline_secs.is_some() {
+            self.question_deadline_secs = other.question_deadline_secs;
+        }
+        if other.unattended_deadline_secs.is_some() {
+            self.unattended_deadline_secs = other.unattended_deadline_secs;
+        }
+        if other.collective_size.is_some() {
+            self.collective_size = other.collective_size;
+        }
+        if !other.collective_models.is_empty() {
+            self.collective_models = other.collective_models;
+        }
+        if other.max_inline_wait_secs.is_some() {
+            self.max_inline_wait_secs = other.max_inline_wait_secs;
+        }
+    }
+    pub fn deadline_secs(&self, unattended: bool) -> u64 {
+        if unattended {
+            self.unattended_deadline_secs.unwrap_or(0)
+        } else {
+            self.question_deadline_secs.unwrap_or(300)
+        }
+    }
+    pub fn collective(&self) -> usize {
+        self.collective_size.unwrap_or(3).clamp(3, 5)
+    }
+    pub fn max_inline_wait(&self) -> u64 {
+        self.max_inline_wait_secs.unwrap_or(3600)
+    }
+}
+
+// ───────────────────────────── ledger types ─────────────────────────────
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharterVersion {
+    pub version: u64,
+    pub at: String,
+    /// `agent` or `user`.
+    pub by: String,
+    pub change: String,
+}
+
+/// The mission's charter. The goal and acceptance criteria live in the
+/// ledger itself; the charter adds scope and effort.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Charter {
+    #[serde(default)]
+    pub version: u64,
+    /// The agent's size estimate when it sized the job (`~3h`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub estimate: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_goals: Vec<String>,
+    /// Wall-clock budget in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_minutes: Option<u64>,
+    /// Token budget (all agents of the mission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    /// When to stop for an open-ended goal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stop_rule: String,
+    /// The agent promoted the request to a mission itself.
+    #[serde(default)]
+    pub promoted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<CharterVersion>,
+}
+
+/// One entry of the decision log.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub at: String,
+    /// steer, quick, message, charter, assumption, question, decision,
+    /// answer, overrule, held, approved, denied, control.
+    pub kind: String,
+    /// user, agent, collective, harness.
+    pub by: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Whether choosing this option is easy to undo (the asker's view).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversible: Option<bool>,
+}
+
+/// A question to the human with a deadline.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QOption>,
+    #[serde(default)]
+    pub multi: bool,
+    /// The option used when no one answers.
+    pub default: String,
+    /// critical, divergent or benign.
+    pub impact: String,
+    pub reversible: bool,
+    /// Criterion ids this question blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
+    pub asked_at: String,
+    pub deadline_at: String,
+    /// pending, answered, decided, assumed, awaiting_human.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    /// user, collective, default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answered_by: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decision: String,
+    /// Prepared worktrees, one per option: (label, path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<(String, String)>,
+    /// The answer has reached the agent.
+    #[serde(default)]
+    pub delivered: bool,
+}
+
+impl PendingQuestion {
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "awaiting_human")
+    }
+    pub fn labels(&self) -> Vec<String> {
+        self.options.iter().map(|o| o.label.clone()).collect()
+    }
+    /// The option `raw` names: its label (any case), its number, or None.
+    pub fn option_named(&self, raw: &str) -> Option<String> {
+        let raw = raw.trim().trim_matches(['"', '\'', '`', '*', '.']).trim();
+        if let Ok(n) = raw.parse::<usize>() {
+            return self.options.get(n.wrapping_sub(1)).map(|o| o.label.clone());
+        }
+        self.options.iter().find(|o| o.label.trim().eq_ignore_ascii_case(raw)).map(|o| o.label.clone())
+    }
+    fn reversibility(&self, label: &str) -> u8 {
+        match self.options.iter().find(|o| o.label == label).and_then(|o| o.reversible) {
+            Some(true) => 2,
+            None => 1,
+            Some(false) => 0,
+        }
+    }
+    pub fn remaining_secs(&self) -> i64 {
+        parse_time(&self.deadline_at).map(|d| (d - chrono::Utc::now()).num_seconds()).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Vote {
+    pub model: String,
+    pub choice: String,
+    pub why: String,
+}
+
+/// A decision made while the human was away.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub id: String,
+    pub question_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub votes: Vec<Vote>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub judge: String,
+    pub decision: String,
+    /// collective, default, assumed.
+    pub method: String,
+    /// Shadow-git commit of the workspace right before acting on it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkpoint_note: String,
+    pub at: String,
+    /// The human has seen it (`/mission decisions`).
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub overruled: String,
+    /// The memory register record (`decisions/NNNN-…md`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub register: String,
+}
+
+/// An irreversible or external action waiting for the human.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeldAction {
+    pub id: String,
+    pub tool: String,
+    pub input: Value,
+    pub summary: String,
+    pub reason: String,
+    pub at: String,
+    /// pending, approved, denied.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
+}
+
+/// A line of work with its own kill criterion.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LineOfWork {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prediction: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub budget: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kill: String,
+    /// active, killed, done.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// A condition the harness can check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// Until this time (RFC 3339).
+    Time(String),
+    /// Until this file exists.
+    File(String),
+    /// Until this process exits.
+    Process(u32),
+    /// Until this background command (`bg_3`) exits.
+    Task(String),
+    /// Until the human answers this question (`Q2`).
+    Answer(String),
+}
+
+impl WaitCondition {
+    /// Parse `time:+10m`, `time:2026-12-24T09:00:00Z`, `file:out/done`,
+    /// `process:4242`, `task:bg_3`, `answer:Q2`.
+    pub fn parse(raw: &str, cwd: &Path) -> Result<Self> {
+        let raw = raw.trim();
+        let (kind, value) = raw.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim())).unwrap_or_default();
+        if value.is_empty() {
+            bail!("{WAIT_HOW}");
+        }
+        Ok(match kind.as_str() {
+            "time" => {
+                let at = if let Some(rel) = value.strip_prefix('+') {
+                    let secs = parse_span(rel).ok_or_else(|| anyhow!("unreadable time span '{rel}' (use +90s, +10m, +2h, +1d)"))?;
+                    chrono::Utc::now() + chrono::Duration::seconds(secs as i64)
+                } else {
+                    parse_time(value).ok_or_else(|| anyhow!("unreadable time '{value}' (RFC 3339, or +10m)"))?
+                };
+                WaitCondition::Time(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            }
+            "file" => WaitCondition::File(crate::evidence::resolve_path(cwd, value).display().to_string()),
+            "process" | "pid" => WaitCondition::Process(value.parse().map_err(|_| anyhow!("'{value}' is not a process id"))?),
+            "task" | "bg" => WaitCondition::Task(value.to_string()),
+            "answer" | "question" => WaitCondition::Answer(value.to_ascii_uppercase()),
+            _ => bail!("{WAIT_HOW}"),
+        })
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            WaitCondition::Time(at) => format!("until {}", clock(at)),
+            WaitCondition::File(path) => format!("until {path} exists"),
+            WaitCondition::Process(pid) => format!("until process {pid} exits"),
+            WaitCondition::Task(id) => format!("until {id} exits"),
+            WaitCondition::Answer(id) => format!("until {id} is answered"),
+        }
+    }
+
+    /// Is the condition met now? `task_done` says whether a background
+    /// command has exited; `answered` whether a question was answered.
+    pub fn satisfied(&self, task_done: &dyn Fn(&str) -> bool, answered: &dyn Fn(&str) -> bool) -> bool {
+        match self {
+            WaitCondition::Time(at) => parse_time(at).is_none_or(|t| t <= chrono::Utc::now()),
+            WaitCondition::File(path) => Path::new(path).exists(),
+            WaitCondition::Process(pid) => !process_alive(*pid),
+            WaitCondition::Task(id) => task_done(id),
+            WaitCondition::Answer(id) => answered(id),
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// `90s`, `10m`, `2h`, `1d`, or plain seconds.
+pub fn parse_span(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let (num, unit) = raw.split_at(raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len()));
+    let n: u64 = num.parse().ok()?;
+    Some(match unit.trim() {
+        "" | "s" => n,
+        "m" | "min" => n * 60,
+        "h" => n * 3600,
+        "d" => n * 86_400,
+        _ => return None,
+    })
+}
+
+pub const WAIT_HOW: &str = "A wait must name a condition Meccha can check: {\"until\": \"time:+10m\"} (or an RFC 3339 time), \"file:<path>\" (until it exists), \"process:<pid>\" (until it exits), \"task:<background id>\" (until that command exits), or \"answer:<question id>\". Work on something else meanwhile; a wait without a condition is never valid during a mission.";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Wait {
+    pub until: WaitCondition,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    pub since: String,
+}
+
+/// Everything this module keeps in the mission ledger (flattened into
+/// `harness::Mission`, so old ledgers load unchanged).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Extras {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charter: Option<Charter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<LogEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<PendingQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<DecisionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<LineOfWork>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<Wait>,
+    /// The best result so far (open-ended goals).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub best: String,
+    /// The user asked to wrap up (`/mission tighten`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tighten: bool,
+    /// Nobody answers questions: deadlines are the unattended ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
+    /// The one-line promotion notice was shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub announced: bool,
+    /// Tokens spent by every agent while the mission was live.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens_used: u64,
+    /// Charter version the last shift saw.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub charter_seen: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+const MAX_LOG: usize = 300;
+
+impl Extras {
+    pub fn is_empty(&self) -> bool {
+        *self == Extras::default()
+    }
+
+    pub fn record(&mut self, kind: &str, by: &str, text: &str) {
+        self.log.push(LogEntry { at: now_iso(), kind: kind.to_string(), by: by.to_string(), text: text.trim().to_string() });
+        if self.log.len() > MAX_LOG {
+            let skip = self.log.len() - MAX_LOG;
+            self.log.drain(..skip);
+        }
+    }
+
+    pub fn pending_questions(&self) -> Vec<&PendingQuestion> {
+        self.questions.iter().filter(|q| q.is_pending()).collect()
+    }
+
+    pub fn pending_held(&self) -> Vec<&HeldAction> {
+        self.held.iter().filter(|h| h.status == "pending").collect()
+    }
+
+    pub fn unseen_decisions(&self) -> Vec<&DecisionRecord> {
+        self.decisions.iter().filter(|d| !d.seen && d.overruled.is_empty()).collect()
+    }
+
+    fn next_id(prefix: &str, count: usize) -> String {
+        format!("{prefix}{}", count + 1)
+    }
+}
+
+// ───────────────────────────── charter and GoalUpdate fields ─────────────────────────────
+
+pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best", "wait"];
+
+/// Apply the GoalUpdate fields this module owns (`charter`, `lines`, `best`,
+/// `wait`) to `mission`. `created`: this update started the mission.
+pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool, cwd: &Path) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    if let Some(charter) = input.get("charter").filter(|v| !v.is_null()) {
+        let object = charter.as_object().ok_or_else(|| anyhow!("'charter' must be an object: {{\"estimate\": \"~3h\", \"nonGoals\": [...], \"budgetMinutes\": 240, \"stopRule\": \"…\"}}"))?;
+        let mut next = mission.ext.charter.clone().unwrap_or_default();
+        let before = next.clone();
+        let text = |k: &str| object.get(k).and_then(Value::as_str).map(str::trim).map(str::to_string);
+        if let Some(estimate) = text("estimate") {
+            next.estimate = estimate;
+        }
+        if let Some(items) = object.get("nonGoals").or_else(|| object.get("non_goals")) {
+            let items = items.as_array().ok_or_else(|| anyhow!("charter.nonGoals must be an array of strings"))?;
+            next.non_goals = items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        }
+        let number = |k: &str| object.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
+        if let Some(minutes) = number("budgetMinutes").or_else(|| number("budget_minutes")) {
+            next.budget_minutes = Some(minutes).filter(|m| *m > 0);
+        }
+        if let Some(tokens) = number("budgetTokens").or_else(|| number("budget_tokens")) {
+            next.budget_tokens = Some(tokens).filter(|t| *t > 0);
+        }
+        if let Some(rule) = text("stopRule").or_else(|| text("stop_rule")) {
+            next.stop_rule = rule;
+        }
+        if let Some(flag) = object.get("unattended").and_then(Value::as_bool) {
+            mission.ext.unattended = flag;
+        }
+        if created && before == Charter::default() {
+            next.promoted = true;
+        }
+        if next != before || next.version == 0 {
+            let change = charter_change(&before, &next);
+            bump_charter(&mut next, "agent", &change);
+            mission.ext.record("charter", "agent", &format!("charter v{}: {change}", next.version));
+        }
+        mission.ext.charter = Some(next);
+    }
+    if let Some(lines) = input.get("lines").filter(|v| !v.is_null()) {
+        let array = lines.as_array().ok_or_else(|| anyhow!("'lines' must be an array of {{\"name\", \"kill\", \"status\", …}}"))?;
+        for (index, item) in array.iter().enumerate() {
+            let field = |k: &str| item.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+            let name = field("name");
+            if name.is_empty() {
+                bail!("lines[{index}] needs a 'name'");
+            }
+            let status = match field("status").as_str() {
+                "" => "active".to_string(),
+                s @ ("active" | "killed" | "done") => s.to_string(),
+                other => bail!("lines[{index}] has invalid status '{other}' (use active, killed or done)"),
+            };
+            let reason = field("reason");
+            if status == "killed" && reason.is_empty() {
+                bail!("lines[{index}] (\"{name}\") is killed without a reason: say which kill criterion it met and what showed it");
+            }
+            let existing = mission.ext.lines.iter_mut().find(|l| l.name.eq_ignore_ascii_case(&name));
+            let line = match existing {
+                Some(line) => line,
+                None => {
+                    mission.ext.lines.push(LineOfWork { name: name.clone(), status: "active".into(), ..Default::default() });
+                    mission.ext.lines.last_mut().unwrap()
+                }
+            };
+            for (key, slot) in [("prediction", &mut line.prediction), ("budget", &mut line.budget), ("kill", &mut line.kill)] {
+                let value = field(key);
+                if !value.is_empty() {
+                    *slot = value;
+                }
+            }
+            if line.status != status {
+                let text = if reason.is_empty() { format!("line \"{name}\" {status}") } else { format!("line \"{name}\" {status}: {reason}") };
+                line.status = status;
+                line.reason = reason;
+                mission.ext.record("line", "agent", &text);
+            }
+        }
+    }
+    if let Some(best) = input.get("best").and_then(Value::as_str).map(str::trim).filter(|b| !b.is_empty()) {
+        mission.ext.best = best.to_string();
+    }
+    if let Some(wait) = input.get("wait").filter(|v| !v.is_null()) {
+        let items: Vec<&Value> = match wait {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let mut waits = Vec::new();
+        for item in items {
+            let (until, why) = match item {
+                Value::String(s) => (s.as_str(), ""),
+                Value::Object(_) => (
+                    item.get("until").or_else(|| item.get("condition")).and_then(Value::as_str).unwrap_or(""),
+                    item.get("why").and_then(Value::as_str).unwrap_or(""),
+                ),
+                _ => ("", ""),
+            };
+            let condition = WaitCondition::parse(until, cwd)?;
+            waits.push(Wait { until: condition, why: why.trim().to_string(), since: now_iso() });
+        }
+        if waits.is_empty() {
+            bail!("{WAIT_HOW}");
+        }
+        for wait in &waits {
+            notes.push(format!("waiting {} — Meccha checks it; keep working on anything else", wait.until.label()));
+        }
+        mission.ext.waits = waits;
+    }
+    Ok(notes)
+}
+
+fn charter_change(before: &Charter, after: &Charter) -> String {
+    let mut parts = Vec::new();
+    if before.estimate != after.estimate && !after.estimate.is_empty() {
+        parts.push(format!("estimate {}", after.estimate));
+    }
+    if before.non_goals != after.non_goals {
+        parts.push(format!("non-goals: {}", if after.non_goals.is_empty() { "none".into() } else { after.non_goals.join("; ") }));
+    }
+    if before.budget_minutes != after.budget_minutes {
+        parts.push(match after.budget_minutes {
+            Some(m) => format!("budget {}", short_duration(m as i64 * 60)),
+            None => "no time budget".to_string(),
+        });
+    }
+    if before.budget_tokens != after.budget_tokens {
+        parts.push(match after.budget_tokens {
+            Some(t) => format!("token budget {t}"),
+            None => "no token budget".to_string(),
+        });
+    }
+    if before.stop_rule != after.stop_rule {
+        parts.push(format!("stop rule: {}", if after.stop_rule.is_empty() { "none" } else { &after.stop_rule }));
+    }
+    if parts.is_empty() {
+        "charter written".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn bump_charter(charter: &mut Charter, by: &str, change: &str) {
+    charter.version += 1;
+    charter.history.push(CharterVersion { version: charter.version, at: now_iso(), by: by.to_string(), change: change.to_string() });
+    if charter.history.len() > 50 {
+        charter.history.remove(0);
+    }
+}
+
+/// The one-line promotion notice, once, when the agent promoted a request
+/// to a mission itself: `Running this as a mission (est. ~3h) · /mission
+/// tighten to keep it small`.
+pub fn take_announcement(mission: &mut Mission) -> Option<String> {
+    let charter = mission.ext.charter.as_ref()?;
+    if mission.ext.announced || !charter.promoted || !mission.is_live() {
+        return None;
+    }
+    mission.ext.announced = true;
+    let estimate = charter.estimate.trim();
+    let est = if estimate.is_empty() {
+        String::new()
+    } else {
+        format!(" (est. {})", if estimate.starts_with('~') { estimate.to_string() } else { format!("~{estimate}") })
+    };
+    Some(format!("Running this as a mission{est} · /mission tighten to keep it small"))
+}
+
+/// A user edit of the charter (`/mission edit <field> <value>`): `goal`,
+/// `budget` (`3h`, `90m`, `none`), `tokens`, `stop`, `nongoal` (adds one),
+/// `nongoals` (`none` clears), `estimate`, `unattended` (`on`/`off`).
+/// Returns the change, recorded as a new charter version.
+pub fn edit_charter(mission: &mut Mission, field: &str, value: &str) -> Result<String> {
+    let value = value.trim();
+    let mut charter = mission.ext.charter.clone().unwrap_or_default();
+    let change = match field.to_ascii_lowercase().as_str() {
+        "goal" => {
+            if value.is_empty() {
+                bail!("the goal must not be empty");
+            }
+            mission.goal = value.to_string();
+            format!("goal: {value}")
+        }
+        "budget" | "time" => {
+            if value.eq_ignore_ascii_case("none") {
+                charter.budget_minutes = None;
+                "no time budget".to_string()
+            } else {
+                let secs = parse_span(value).filter(|s| *s > 0).ok_or_else(|| anyhow!("unreadable budget '{value}' (use 90m, 3h, 2d or none)"))?;
+                charter.budget_minutes = Some(secs.div_ceil(60));
+                format!("budget {}", short_duration(secs as i64))
+            }
+        }
+        "tokens" => {
+            if value.eq_ignore_ascii_case("none") {
+                charter.budget_tokens = None;
+                "no token budget".to_string()
+            } else {
+                let tokens: u64 = value.trim_end_matches(['k', 'K']).parse().map_err(|_| anyhow!("unreadable token budget '{value}' (e.g. 2000000 or 500k)"))?;
+                let tokens = if value.ends_with(['k', 'K']) { tokens * 1000 } else { tokens };
+                charter.budget_tokens = Some(tokens);
+                format!("token budget {tokens}")
+            }
+        }
+        "stop" | "stoprule" | "stop-rule" => {
+            charter.stop_rule = if value.eq_ignore_ascii_case("none") { String::new() } else { value.to_string() };
+            format!("stop rule: {}", if charter.stop_rule.is_empty() { "none" } else { value })
+        }
+        "nongoal" | "non-goal" => {
+            if value.is_empty() {
+                bail!("name the non-goal");
+            }
+            charter.non_goals.push(value.to_string());
+            format!("non-goal added: {value}")
+        }
+        "nongoals" | "non-goals" => {
+            if value.eq_ignore_ascii_case("none") || value.is_empty() {
+                charter.non_goals.clear();
+                "non-goals cleared".to_string()
+            } else {
+                charter.non_goals = value.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                format!("non-goals: {}", charter.non_goals.join("; "))
+            }
+        }
+        "estimate" => {
+            charter.estimate = value.to_string();
+            format!("estimate {value}")
+        }
+        "unattended" => {
+            let on = matches!(value.to_ascii_lowercase().as_str(), "on" | "yes" | "true" | "1" | "");
+            mission.ext.unattended = on;
+            format!("unattended {}", if on { "on" } else { "off" })
+        }
+        other => bail!("unknown charter field '{other}' (goal, budget, tokens, stop, nongoal, nongoals, estimate, unattended)"),
+    };
+    bump_charter(&mut charter, "user", &change);
+    mission.ext.record("charter", "user", &format!("charter v{}: {change}", charter.version));
+    mission.ext.charter = Some(charter);
+    mission.touch();
+    Ok(change)
+}
+
+/// Charter versions newer than the last shift saw (for the shift's ground
+/// truth); marks them seen.
+pub fn charter_changes_since_shift(mission: &mut Mission) -> Vec<String> {
+    let Some(charter) = mission.ext.charter.as_ref() else { return Vec::new() };
+    let seen = mission.ext.charter_seen;
+    let out = charter
+        .history
+        .iter()
+        .filter(|v| v.version > seen)
+        .map(|v| format!("v{} by the {} at {}: {}", v.version, v.by, clock(&v.at), v.change))
+        .collect();
+    mission.ext.charter_seen = charter.version;
+    out
+}
+
+/// Time and token pace against the charter's budget, or None without one.
+pub fn pace_line(mission: &Mission) -> Option<String> {
+    let charter = mission.ext.charter.as_ref()?;
+    let mut parts = Vec::new();
+    if let Some(minutes) = charter.budget_minutes {
+        let elapsed = parse_time(&mission.created_at).map(|t| (chrono::Utc::now() - t).num_seconds()).unwrap_or(0);
+        let pct = (elapsed as f64 / (minutes as f64 * 60.0) * 100.0).round() as i64;
+        parts.push(format!("{pct}% of the time budget used ({} of {})", short_duration(elapsed), short_duration(minutes as i64 * 60)));
+    }
+    if let Some(tokens) = charter.budget_tokens {
+        let pct = (mission.ext.tokens_used as f64 / tokens.max(1) as f64 * 100.0).round() as i64;
+        parts.push(format!("{pct}% of the token budget ({} of {})", crate::theme::format_tokens(mission.ext.tokens_used as usize), crate::theme::format_tokens(tokens as usize)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The charter's budget is used up (time or tokens).
+pub fn over_budget(mission: &Mission) -> bool {
+    let Some(charter) = mission.ext.charter.as_ref() else { return false };
+    let time = charter.budget_minutes.is_some_and(|m| {
+        parse_time(&mission.created_at).is_some_and(|t| (chrono::Utc::now() - t).num_seconds() >= m as i64 * 60)
+    });
+    let tokens = charter.budget_tokens.is_some_and(|t| mission.ext.tokens_used >= t);
+    time || tokens
+}
+
+// ───────────────────────────── prompt text ─────────────────────────────
+
+/// The mission's extra ledger lines for the turn context (empty when it
+/// has none of these). Rules apply only while the mission is live.
+pub fn prompt_lines(mission: &Mission) -> String {
+    let ext = &mission.ext;
+    let mut out = String::new();
+    if let Some(charter) = &ext.charter {
+        let mut head = format!("Charter v{}", charter.version);
+        if !charter.estimate.is_empty() {
+            head.push_str(&format!(" · estimate {}", charter.estimate));
+        }
+        if let Some(pace) = pace_line(mission) {
+            head.push_str(&format!(" · {pace}"));
+        }
+        out.push_str(&head);
+        out.push('\n');
+        if !charter.non_goals.is_empty() {
+            out.push_str(&format!("Non-goals (do not work on these): {}\n", charter.non_goals.join("; ")));
+        }
+        if !charter.stop_rule.is_empty() {
+            out.push_str(&format!("Stop rule: {}\n", charter.stop_rule));
+        } else if charter.budget_minutes.is_none() && charter.budget_tokens.is_none() && mission.criteria.is_empty() {
+            out.push_str("No budget or stop rule: an open-ended goal runs until the user stops it. Keep the best result so far current (GoalUpdate best).\n");
+        }
+    }
+    match mission.status.as_str() {
+        "paused" => out.push_str("The user PAUSED this mission: do not continue mission work unless the user asks; answer what they ask.\n"),
+        "stopped" => out.push_str("The user STOPPED this mission: it is finished; do not continue it.\n"),
+        _ => {}
+    }
+    if mission.is_live() && (ext.tighten || over_budget(mission)) {
+        out.push_str(if ext.tighten {
+            "The user asked to TIGHTEN: finish what is in flight, start nothing new, record the evidence you have, then end your turn; Meccha writes the final report.\n"
+        } else {
+            "The charter's budget is used up: finish what is in flight, start nothing new, record the evidence you have and the best result so far, then end your turn; Meccha writes the final report. (The user can raise it with /mission edit budget.)\n"
+        });
+    }
+    if !ext.best.is_empty() {
+        out.push_str(&format!("Best result so far: {}\n", clip(&ext.best, 300)));
+    }
+    let steers: Vec<&LogEntry> = ext.log.iter().filter(|e| matches!(e.kind.as_str(), "steer" | "message")).collect();
+    if !steers.is_empty() {
+        out.push_str("Steering from the user (verbatim, oldest first; it applies to every agent of this mission):\n");
+        for entry in steers.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
+            out.push_str(&format!("- [{}] {}\n", clock(&entry.at), clip(&entry.text, 400)));
+        }
+    }
+    let pending = ext.pending_questions();
+    if !pending.is_empty() {
+        out.push_str("Questions waiting for the human (keep working on everything they do not block):\n");
+        for q in pending {
+            let when = if q.status == "awaiting_human" {
+                "no deadline: critical and irreversible, stays with the human".to_string()
+            } else {
+                format!("default \"{}\" applies at {}", q.default, clock(&q.deadline_at))
+            };
+            let blocks = if q.blocks.is_empty() { String::new() } else { format!(" · blocks {}", q.blocks.join(", ")) };
+            out.push_str(&format!("- {} {}: {} ({when}{blocks})\n", q.id, q.header, clip(&q.question, 200)));
+            for (label, path) in &q.worktrees {
+                out.push_str(&format!("  - option \"{label}\" prepared in {path}\n"));
+            }
+        }
+    }
+    let decided: Vec<&DecisionRecord> = ext.decisions.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+    if !decided.is_empty() {
+        out.push_str("Decisions made without the human (assumed, not confirmed; the human may overrule them):\n");
+        for d in decided {
+            let state = if d.overruled.is_empty() { String::new() } else { format!(" · OVERRULED by the human: \"{}\"", d.overruled) };
+            out.push_str(&format!("- {} on {}: {} ({}){state}\n", d.id, d.question_id, d.decision, d.method));
+        }
+    }
+    let held = ext.pending_held();
+    if !held.is_empty() {
+        out.push_str("Held for the human (irreversible or external; do not retry or work around them, continue elsewhere):\n");
+        for h in held {
+            out.push_str(&format!("- {} {} — {}\n", h.id, clip(&h.summary, 160), h.reason));
+        }
+    }
+    let lines: Vec<&LineOfWork> = ext.lines.iter().filter(|l| l.status == "active").collect();
+    if !lines.is_empty() {
+        out.push_str("Lines of work (drop one when its kill criterion is met: GoalUpdate lines status killed with the reason):\n");
+        for l in lines {
+            let mut line = format!("- {}", l.name);
+            if !l.kill.is_empty() {
+                line.push_str(&format!(" · kill if: {}", l.kill));
+            }
+            if !l.budget.is_empty() {
+                line.push_str(&format!(" · budget {}", l.budget));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    if !ext.waits.is_empty() {
+        let labels: Vec<String> = ext.waits.iter().map(|w| w.until.label()).collect();
+        out.push_str(&format!("Waiting (checked by Meccha): {}\n", labels.join("; ")));
+    }
+    if mission.is_live() {
+        out.push_str("Mission conduct:\n");
+        out.push_str("- A <steer> message during the mission either changes it (follow it from now on; it is in this ledger for every agent) or is a separate quick request (do that briefly first, then resume). Decide from the message; a <quick_request> is always the latter.\n");
+        out.push_str("- Questions to the user never block: AskUserQuestion returns at once and its default applies at the deadline. Keep working; the answer arrives as a message.\n");
+        out.push_str("- Never idle while the goal is unmet. A wait must name a condition Meccha can check (GoalUpdate wait). When everything left waits on the human: prepare every option of each pending question (in its prepared worktree when listed), strengthen verification, work open questions and dead ends, then maintenance.\n");
+    }
+    out
+}
+
+/// Lines for the open-work list (and the continuation's signature).
+pub fn open_lines(mission: &Mission) -> Vec<String> {
+    let mut out = Vec::new();
+    for q in mission.ext.pending_questions() {
+        out.push(format!("question {} pending: {}", q.id, clip(&q.question, 160)));
+    }
+    for h in mission.ext.pending_held() {
+        out.push(format!("held for the human: {} {}", h.id, clip(&h.summary, 120)));
+    }
+    for w in &mission.ext.waits {
+        out.push(format!("waiting {}", w.until.label()));
+    }
+    out
+}
+
+/// True when everything left is blocked on the human: the mission is
+/// blocked, or questions/held actions are pending and every open criterion
+/// is blocked by a pending question.
+pub fn blocked_on_human(mission: &Mission) -> bool {
+    let ext = &mission.ext;
+    let pending = ext.pending_questions();
+    if pending.is_empty() && ext.pending_held().is_empty() {
+        return mission.status == "blocked";
+    }
+    if mission.status == "blocked" {
+        return true;
+    }
+    let blocked: Vec<&String> = pending.iter().flat_map(|q| &q.blocks).collect();
+    let open = mission.open_criteria();
+    !open.is_empty() && open.iter().all(|c| blocked.iter().any(|b| b.eq_ignore_ascii_case(&c.id)))
+}
+
+/// The never-idle order, for a continuation when everything left waits on
+/// the human.
+pub fn never_idle_note(mission: &Mission) -> String {
+    let mut out = String::from("Everything left waits on the human. Do not stop: work in this order.\n");
+    out.push_str("1. Prepare every option of each pending question so the answer applies at once");
+    let prepared: Vec<String> = mission
+        .ext
+        .pending_questions()
+        .iter()
+        .flat_map(|q| q.worktrees.iter().map(move |(label, path)| format!("{} \"{label}\" → {path}", q.id)))
+        .collect();
+    if prepared.is_empty() {
+        out.push_str(" (on separate branches or files, never by guessing the answer into the main work).\n");
+    } else {
+        out.push_str(&format!(", each in its own worktree: {}.\n", prepared.join("; ")));
+    }
+    out.push_str("2. Strengthen verification of what is done: add or run checks, cite evidence.\n");
+    out.push_str("3. Work the open questions and dead-ends registers (MemorySearch, Memory).\n");
+    out.push_str("4. Maintenance: tidy, document, and keep the ledger current.\n");
+    out.push_str("Irreversible or external actions stay held for the human; never retry them.");
+    out
+}
+
+// ───────────────────────────── questions ─────────────────────────────
+
+/// Read AskUserQuestion's input into questions, validated. Refuses compound
+/// questions (more than one question mark) and defaults that are not one of
+/// the options.
+pub fn parse_questions(input: &Value) -> Result<Vec<PendingQuestion>> {
+    let items = input.get("questions").and_then(Value::as_array).ok_or_else(|| anyhow!("AskUserQuestion requires 'questions'."))?;
+    if items.is_empty() {
+        bail!("AskUserQuestion requires at least one question.");
+    }
+    let mut out = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let field = |k: &str| item.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+        let question = field("question");
+        if question.is_empty() {
+            bail!("questions[{index}] needs 'question'");
+        }
+        let marks = question.matches(['?', '？']).count();
+        if marks > 1 {
+            bail!("questions[{index}] asks more than one thing (\"{}\"). Ask one decision per question: split it into separate questions, each with its own options and default.", clip(&question, 120));
+        }
+        let options: Vec<QOption> = item
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| {
+                        let label = o.get("label").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+                        (!label.is_empty()).then(|| QOption {
+                            label,
+                            description: o.get("description").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                            reversible: o.get("reversible").and_then(Value::as_bool),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if options.len() < 2 {
+            bail!("questions[{index}] needs at least two options to choose from");
+        }
+        let impact = match field("impact").to_ascii_lowercase().as_str() {
+            "" | "divergent" => "divergent".to_string(),
+            s @ ("critical" | "benign") => s.to_string(),
+            other => bail!("questions[{index}] has impact '{other}' (use critical, divergent or benign)"),
+        };
+        let reversible = item.get("reversible").and_then(Value::as_bool).unwrap_or(true);
+        let mut q = PendingQuestion {
+            header: {
+                let h = field("header");
+                if h.is_empty() { "Question".to_string() } else { h }
+            },
+            question,
+            options,
+            multi: item.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+            impact,
+            reversible,
+            blocks: item
+                .get("blocks")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default(),
+            status: "pending".into(),
+            ..Default::default()
+        };
+        let default = field("default");
+        q.default = if default.is_empty() {
+            q.options[0].label.clone()
+        } else {
+            q.option_named(&default).ok_or_else(|| {
+                anyhow!("questions[{index}] default \"{default}\" is not one of its options ({})", q.labels().join(", "))
+            })?
+        };
+        out.push(q);
+    }
+    Ok(out)
+}
+
+/// Add questions to the mission: benign ones are assumed at once (their
+/// default is logged, never asked); the rest wait until `deadline_secs`
+/// from now (critical irreversible ones wait for the human with no
+/// deadline). Returns the tool result.
+pub fn ask(mission: &mut Mission, mut questions: Vec<PendingQuestion>, deadline_secs: u64, unattended: bool) -> String {
+    let now = chrono::Utc::now();
+    let deadline = (now + chrono::Duration::seconds(deadline_secs as i64)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut lines = Vec::new();
+    for q in questions.iter_mut() {
+        q.id = Extras::next_id("Q", mission.ext.questions.len());
+        q.asked_at = now_iso();
+        q.deadline_at = deadline.clone();
+        if q.impact == "benign" {
+            q.status = "assumed".into();
+            q.answer = q.default.clone();
+            q.answered_by = "default".into();
+            q.delivered = true;
+            mission.ext.record("assumption", "agent", &format!("{} {}: assumed \"{}\" (benign, not asked)", q.id, q.question, q.default));
+            lines.push(format!("{} (benign): not asked. Assumed \"{}\" and logged it; continue with it.", q.id, q.default));
+        } else if q.impact == "critical" && !q.reversible {
+            q.status = "awaiting_human".into();
+            mission.ext.record("question", "agent", &format!("{} {} (critical, irreversible: waits for the human)", q.id, q.question));
+            lines.push(format!(
+                "{} (critical, irreversible): waits for the human with no deadline; no one decides it in their absence. Work on everything it does not block.",
+                q.id
+            ));
+        } else {
+            mission.ext.record("question", "agent", &format!("{} {}", q.id, q.question));
+            let when = if deadline_secs == 0 {
+                if unattended { "now (no one is attending this mission)".to_string() } else { "now".to_string() }
+            } else {
+                format!("at {} (in {})", clock(&deadline), short_duration(deadline_secs as i64))
+            };
+            lines.push(format!(
+                "{} pending: if the human has not answered {when}, independent advisers decide it (default \"{}\" if they cannot), with a rollback checkpoint.",
+                q.id, q.default
+            ));
+        }
+        mission.ext.questions.push(q.clone());
+    }
+    mission.touch();
+    let mut out = String::from("Question(s) recorded; this call does not wait for an answer.\n");
+    for line in lines {
+        out.push_str(&format!("- {line}\n"));
+    }
+    out.push_str("Keep working on everything these do not block. The answer or decision arrives as a message; do not ask again.");
+    out
+}
+
+/// Questions whose deadline has passed and that are still pending.
+pub fn due_questions(mission: &Mission) -> Vec<PendingQuestion> {
+    mission
+        .ext
+        .questions
+        .iter()
+        .filter(|q| q.status == "pending" && q.remaining_secs() <= 0)
+        .cloned()
+        .collect()
+}
+
+/// The earliest deadline of a pending question, in seconds from now.
+pub fn next_deadline_secs(mission: &Mission) -> Option<i64> {
+    mission.ext.questions.iter().filter(|q| q.status == "pending").map(|q| q.remaining_secs()).min()
+}
+
+/// Record the human's answer. Returns the message for the agent, and the
+/// decision it overrules (when the question was already decided
+/// differently).
+pub fn record_answer(mission: &mut Mission, id: &str, answer: &str) -> Result<(String, Option<String>)> {
+    let q = mission
+        .ext
+        .questions
+        .iter_mut()
+        .find(|q| q.id.eq_ignore_ascii_case(id))
+        .ok_or_else(|| anyhow!("no question {id}"))?;
+    let answer = q.option_named(answer).unwrap_or_else(|| answer.trim().to_string());
+    if answer.is_empty() {
+        bail!("the answer is empty");
+    }
+    let overrules = (q.status == "decided" && !q.answer.eq_ignore_ascii_case(&answer)).then(|| q.decision.clone()).filter(|d| !d.is_empty());
+    let header = q.header.clone();
+    let question = q.question.clone();
+    q.status = "answered".into();
+    q.answer = answer.clone();
+    q.answered_by = "user".into();
+    q.delivered = true;
+    let qid = q.id.clone();
+    mission.ext.record("answer", "user", &format!("{qid} {question}: {answer}"));
+    if overrules.is_none() {
+        if let Some(d) = mission.ext.decisions.iter_mut().find(|d| d.question_id == qid) {
+            d.seen = true;
+        }
+    }
+    mission.touch();
+    let text = format!(
+        "<question-answer id=\"{qid}\" by=\"user\">\n{header} — {question}\nAnswer: {answer}\n</question-answer>"
+    );
+    Ok((text, overrules))
+}
+
+// ───────────────────────────── collective decision ─────────────────────────────
+
+/// The prompt for one independent adviser. It names the question and the
+/// options only: never another adviser's answer.
+pub fn adviser_prompt(q: &PendingQuestion, n: usize, total: usize) -> String {
+    let mut out = format!(
+        "You are adviser {n} of {total}, deciding one question for an autonomous mission while the user is away. Advisers work independently and never see each other's answers.\n\nRead the real state as far as it helps (files, git, the mission ledger in your turn context), briefly. Change nothing.\n\nQuestion ({}): {}\nOptions:\n",
+        q.header, q.question
+    );
+    for (i, o) in q.options.iter().enumerate() {
+        let rev = match o.reversible {
+            Some(true) => " (easy to undo)",
+            Some(false) => " (hard to undo)",
+            None => "",
+        };
+        if o.description.is_empty() {
+            out.push_str(&format!("{}. {}{rev}\n", i + 1, o.label));
+        } else {
+            out.push_str(&format!("{}. {} — {}{rev}\n", i + 1, o.label, o.description));
+        }
+    }
+    out.push_str(&format!("The asker's default: {}\n\n", q.default));
+    out.push_str("Reply in exactly this form, nothing after it:\nCHOICE: <the exact option label>\nWHY: <one or two sentences grounded in what you observed>");
+    out
+}
+
+/// The judge's prompt: the question, the options and every adviser's
+/// answer, anonymous.
+pub fn judge_prompt(q: &PendingQuestion, votes: &[Vote]) -> String {
+    let mut out = adviser_prompt(q, 1, 1).replace(
+        "You are adviser 1 of 1, deciding one question for an autonomous mission while the user is away. Advisers work independently and never see each other's answers.",
+        "You are the judge for one question of an autonomous mission while the user is away. Independent advisers answered it; decide.",
+    );
+    let at = out.find("Reply in exactly").unwrap_or(out.len());
+    let mut answers = String::from("Advisers' answers (anonymous):\n");
+    for (i, v) in votes.iter().enumerate() {
+        answers.push_str(&format!("{}. {} — {}\n", i + 1, if v.choice.is_empty() { "(no valid choice)" } else { &v.choice }, clip(&v.why, 400)));
+    }
+    answers.push_str("Pick the option the evidence supports best. If the answers split and the evidence does not clearly favour one, pick the option easiest to undo.\n\n");
+    out.insert_str(at, &answers);
+    out
+}
+
+/// Read `CHOICE:` / `WHY:` from an adviser's or judge's reply.
+pub fn parse_vote(q: &PendingQuestion, model: &str, reply: &str) -> Vote {
+    let mut choice = String::new();
+    let mut why = String::new();
+    for line in reply.lines() {
+        let trimmed = line.trim().trim_start_matches(['*', '-', ' ']);
+        let lower = trimmed.to_ascii_lowercase();
+        if choice.is_empty() && lower.starts_with("choice") {
+            let value = trimmed.split_once(':').map(|(_, v)| v).unwrap_or("");
+            choice = q.option_named(value).unwrap_or_default();
+        } else if why.is_empty() && lower.starts_with("why") {
+            why = trimmed.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+        }
+    }
+    if choice.is_empty() {
+        // A reply that names exactly one option label counts.
+        let named: Vec<String> = q.options.iter().filter(|o| reply.contains(&o.label)).map(|o| o.label.clone()).collect();
+        if named.len() == 1 {
+            choice = named[0].clone();
+        }
+    }
+    if why.is_empty() {
+        why = clip(reply, 300);
+    }
+    Vote { model: model.to_string(), choice, why: clip(&why, 500) }
+}
+
+/// The collective's decision: the judge's pick when the advisers agree by a
+/// strict majority (or the majority's pick when the judge named none); on a
+/// split, the most reversible of the options advisers chose (the asker's
+/// default breaks ties, then the judge). With no valid vote, the default.
+pub fn tally(q: &PendingQuestion, votes: &[Vote], judge: Option<&Vote>) -> (String, String) {
+    let valid: Vec<&Vote> = votes.iter().filter(|v| !v.choice.is_empty()).collect();
+    if valid.is_empty() {
+        return (q.default.clone(), "no adviser gave a valid choice: the default applies".to_string());
+    }
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for v in &valid {
+        match counts.iter_mut().find(|(c, _)| *c == v.choice) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((v.choice.clone(), 1)),
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let (top, top_n) = counts[0].clone();
+    let judge_pick = judge.map(|j| j.choice.clone()).filter(|c| !c.is_empty());
+    if top_n * 2 > valid.len() {
+        return match judge_pick {
+            Some(pick) => {
+                let note = format!("{top_n} of {} advisers chose {top}; the judge chose {pick}", valid.len());
+                (pick, note)
+            }
+            None => (top.clone(), format!("{top_n} of {} advisers chose it", valid.len())),
+        };
+    }
+    let voted: Vec<String> = counts.iter().map(|(c, _)| c.clone()).collect();
+    let mut best = voted.clone();
+    best.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(q.reversibility(c)),
+            u8::from(*c != q.default),
+            u8::from(Some(c) != judge_pick.as_ref()),
+        )
+    });
+    let pick = best[0].clone();
+    let spread: Vec<String> = counts.iter().map(|(c, n)| format!("{c} {n}")).collect();
+    (pick, format!("the advisers split ({}): the option easiest to undo wins", spread.join(", ")))
+}
+
+/// Apply a decision to its question and log it. Returns the message for the
+/// agent.
+pub fn record_decision(mission: &mut Mission, mut record: DecisionRecord) -> String {
+    record.id = Extras::next_id("D", mission.ext.decisions.len());
+    record.at = now_iso();
+    if let Some(q) = mission.ext.questions.iter_mut().find(|q| q.id == record.question_id) {
+        q.status = "decided".into();
+        q.answer = record.decision.clone();
+        q.answered_by = record.method.clone();
+        q.decision = record.id.clone();
+        q.delivered = true;
+    }
+    let checkpoint = if record.checkpoint.is_empty() {
+        format!("no rollback checkpoint ({})", if record.checkpoint_note.is_empty() { "none taken" } else { &record.checkpoint_note })
+    } else {
+        format!("checkpoint {} taken right before acting", &record.checkpoint[..record.checkpoint.len().min(10)])
+    };
+    mission.ext.record(
+        "decision",
+        &record.method,
+        &format!("{} on {}: {} — {} · {checkpoint}", record.id, record.question_id, record.decision, record.judge),
+    );
+    let text = format!(
+        "<question-decided id=\"{}\" decision=\"{}\" by=\"{}\">\n{}\nDecision: {} — {}.\nRecorded as {} (assumed, not confirmed by the user); {checkpoint}, so the user can overrule it later. Proceed with \"{}\".\n</question-decided>",
+        record.question_id,
+        record.id,
+        record.method,
+        record.question,
+        record.decision,
+        record.judge,
+        record.id,
+        record.decision
+    );
+    mission.ext.decisions.push(record);
+    mission.touch();
+    text
+}
+
+// ───────────────────────────── held actions ─────────────────────────────
+
+/// Queue an action for the human. Returns the tool result.
+pub fn hold(mission: &mut Mission, tool: &str, input: &Value, reason: &str) -> String {
+    let summary = match tool {
+        "Bash" => format!("`{}`", input.get("command").and_then(Value::as_str).unwrap_or("").trim()),
+        other => format!("{other} {}", clip(&input.to_string(), 120)),
+    };
+    // The same action held twice is one entry.
+    if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && h.input == *input) {
+        return format!(
+            "Held for the human: {} is already queued as {} ({}). It did not run. Do not retry it or work around it; continue with everything else.",
+            existing.summary, existing.id, existing.reason
+        );
+    }
+    let id = Extras::next_id("H", mission.ext.held.len());
+    mission.ext.record("held", "harness", &format!("{id} {summary}: {reason}"));
+    mission.ext.held.push(HeldAction {
+        id: id.clone(),
+        tool: tool.to_string(),
+        input: input.clone(),
+        summary: summary.clone(),
+        reason: reason.to_string(),
+        at: now_iso(),
+        status: "pending".into(),
+        result: String::new(),
+    });
+    mission.touch();
+    format!(
+        "Held for the human: {summary} {reason}, which no one may do in the user's absence. It did not run; it is queued as {id} for the user to approve or deny (/mission held). Do not retry it or work around it; continue with everything else."
+    )
+}
+
+// ───────────────────────────── option worktrees ─────────────────────────────
+
+fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Prepare one git worktree per option of a pending question, at
+/// `<repo>/.meccha/options/<question>-<n>` on branch
+/// `meccha/options/<question>-<n>` (from HEAD), so whichever answer comes
+/// applies at once. Existing ones are kept. Empty outside git.
+pub fn prepare_option_worktrees(cwd: &Path, question: &str, options: &[String]) -> Vec<(String, String)> {
+    let Some(root) = git(cwd, &["rev-parse", "--show-toplevel"]) else { return Vec::new() };
+    let root = PathBuf::from(root);
+    if git(&root, &["rev-parse", "--verify", "-q", "HEAD"]).is_none() {
+        return Vec::new();
+    }
+    let safe: String = question.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let mut out = Vec::new();
+    for (n, label) in options.iter().enumerate() {
+        let name = format!("{safe}-{}", n + 1);
+        let path = root.join(".meccha").join("options").join(&name);
+        let branch = format!("meccha/options/{name}");
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let path_text = path.display().to_string();
+            let made = git(&root, &["worktree", "add", "-q", "-b", &branch, &path_text, "HEAD"])
+                .or_else(|| git(&root, &["worktree", "add", "-q", &path_text, &branch]));
+            if made.is_none() {
+                continue;
+            }
+        }
+        out.push((label.clone(), path.display().to_string()));
+    }
+    crate::context::exclude_private_dir_from_git(&root);
+    out
+}
+
+/// Remove the prepared worktrees of options that were not chosen (only when
+/// clean: a worktree with uncommitted work is kept). Returns what was kept.
+pub fn remove_unchosen_worktrees(cwd: &Path, worktrees: &[(String, String)], chosen: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    for (label, path) in worktrees {
+        if label == chosen {
+            continue;
+        }
+        if git(cwd, &["worktree", "remove", path]).is_none() && Path::new(path).exists() {
+            kept.push(path.clone());
+        } else if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+            let _ = git(cwd, &["branch", "-D", &format!("meccha/options/{name}")]);
+        }
+    }
+    kept
+}
+
+// ───────────────────────────── live controls (steer, control, answer) ─────────────────────────────
+
+/// Key for the interactive main agent (the composer of this terminal).
+pub const MAIN: &str = "main";
+
+/// Prefix that forces a typed message to be a quick side request.
+pub const QUICK_PREFIXES: &[&str] = &["/quick ", "/btw "];
+
+/// Commands that change a running mission at once (typed mid-turn).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Control {
+    Pause,
+    Resume,
+    Stop,
+    Tighten,
+    /// `/answer` with no arguments: open the question dialog.
+    OpenQuestions,
+}
+
+#[derive(Default)]
+struct Queues {
+    steers: HashMap<String, VecDeque<String>>,
+    controls: HashMap<String, VecDeque<Control>>,
+    answers: HashMap<String, VecDeque<(String, String)>>,
+}
+
+static QUEUES: Mutex<Option<Queues>> = Mutex::new(None);
+
+fn with_queues<T>(f: impl FnOnce(&mut Queues) -> T) -> T {
+    let mut guard = QUEUES.lock().unwrap();
+    f(guard.get_or_insert_with(Queues::default))
+}
+
+/// Steer the agent `key` (a session id, or [`MAIN`]). The daemon's attach
+/// path uses this too.
+pub fn steer(key: &str, text: &str) {
+    with_queues(|q| q.steers.entry(key.to_string()).or_default().push_back(text.to_string()));
+}
+
+/// Change a running mission (`/mission pause|resume|stop|tighten`).
+pub fn control(key: &str, control: Control) {
+    with_queues(|q| q.controls.entry(key.to_string()).or_default().push_back(control));
+}
+
+/// Deliver the human's answer to question `id`.
+pub fn answer(key: &str, id: &str, text: &str) {
+    with_queues(|q| q.answers.entry(key.to_string()).or_default().push_back((id.to_string(), text.to_string())));
+}
+
+pub fn drain_steers(keys: &[&str]) -> Vec<String> {
+    with_queues(|q| keys.iter().flat_map(|k| q.steers.remove(*k).unwrap_or_default()).collect())
+}
+
+pub fn drain_controls(keys: &[&str]) -> Vec<Control> {
+    with_queues(|q| keys.iter().flat_map(|k| q.controls.remove(*k).unwrap_or_default()).collect())
+}
+
+pub fn drain_answers(keys: &[&str]) -> Vec<(String, String)> {
+    with_queues(|q| keys.iter().flat_map(|k| q.answers.remove(*k).unwrap_or_default()).collect())
+}
+
+/// Anything waiting for agent `keys`?
+pub fn has_input(keys: &[&str]) -> bool {
+    with_queues(|q| {
+        keys.iter().any(|k| {
+            q.steers.get(*k).is_some_and(|v| !v.is_empty())
+                || q.controls.get(*k).is_some_and(|v| !v.is_empty())
+                || q.answers.get(*k).is_some_and(|v| !v.is_empty())
+        })
+    })
+}
+
+/// A message typed mid-turn: is it a mission command to apply at once?
+/// `/mission pause|resume|stop|tighten` (or `/goal …`), `/answer [Q1 x]`.
+pub fn live_command(message: &str) -> Option<Result<(), String>> {
+    let trimmed = message.trim();
+    let mut words = trimmed.split_whitespace();
+    let head = words.next()?;
+    match head {
+        "/mission" | "/goal" => {
+            let control = match words.next()?.to_ascii_lowercase().as_str() {
+                "pause" => Control::Pause,
+                "resume" => Control::Resume,
+                "stop" => Control::Stop,
+                "tighten" => Control::Tighten,
+                _ => return None,
+            };
+            control_main(control);
+            Some(Ok(()))
+        }
+        "/answer" => {
+            let rest: Vec<&str> = words.collect();
+            match rest.as_slice() {
+                [] => {
+                    control_main(Control::OpenQuestions);
+                    Some(Ok(()))
+                }
+                [id, answer @ ..] if !answer.is_empty() => {
+                    answer_main(id, &answer.join(" "));
+                    Some(Ok(()))
+                }
+                _ => Some(Err("/answer Q1 <option or text> · /answer opens the questions".to_string())),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn control_main(c: Control) {
+    control(MAIN, c);
+}
+
+fn answer_main(id: &str, text: &str) {
+    answer(MAIN, id, text);
+}
+
+/// Strip a quick-request prefix: `Some(request)` when the message forces a
+/// quick side request.
+pub fn quick_request(message: &str) -> Option<&str> {
+    let trimmed = message.trim_start();
+    QUICK_PREFIXES.iter().find_map(|p| trimmed.strip_prefix(p).map(str::trim)).filter(|r| !r.is_empty())
+}
+
+// ───────────────────────────── the pending-questions view ─────────────────────────────
+
+static VIEW: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Publish the pending questions for the live region (one short line each).
+pub fn publish_view(mission: Option<&Mission>) {
+    let rows = mission.map(view_rows).unwrap_or_default();
+    *VIEW.lock().unwrap() = rows;
+}
+
+/// `? Q1 Database: Which store? · default Postgres in 4m · /answer`.
+pub fn view_rows(mission: &Mission) -> Vec<String> {
+    let mut rows = Vec::new();
+    for q in mission.ext.pending_questions() {
+        let when = if q.status == "awaiting_human" {
+            "needs you".to_string()
+        } else {
+            let left = q.remaining_secs();
+            if left > 0 { format!("default {} in {}", q.default, short_duration(left)) } else { format!("deciding · default {}", q.default) }
+        };
+        rows.push(format!("? {} {}: {} · {when} · /answer to reply", q.id, q.header, clip(&q.question, 80)));
+    }
+    let held = mission.ext.pending_held().len();
+    if held > 0 {
+        rows.push(format!("⏸ {held} action{} held for you · /mission held", if held == 1 { "" } else { "s" }));
+    }
+    rows
+}
+
+/// The rows the live region shows under the status line.
+pub fn view() -> Vec<String> {
+    VIEW.lock().unwrap().clone()
+}
+
+/// The questions as AskUserQuestion input, for the interactive dialog.
+pub fn dialog_input(questions: &[&PendingQuestion]) -> Value {
+    Value::Array(
+        questions
+            .iter()
+            .map(|q| {
+                let header = clip(&format!("{} {}", q.id, q.header), 24);
+                json!({
+                    "header": header,
+                    "question": format!("{} (default: {})", q.question, q.default),
+                    "multiSelect": q.multi,
+                    "options": q.options.iter().map(|o| json!({"label": o.label, "description": o.description})).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Answers from the dialog's result text, in question order.
+pub fn dialog_answers(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| l.strip_prefix("Answer: ").map(|a| a.trim().to_string())).collect()
+}
+
+/// Lines for the final report: decisions made in the user's absence,
+/// assumptions, held actions, best result so far.
+pub fn report_lines(mission: &Mission) -> String {
+    let ext = &mission.ext;
+    let mut out = String::new();
+    let decided: Vec<&DecisionRecord> = ext.decisions.iter().collect();
+    if !decided.is_empty() {
+        out.push_str("Decided without the user (assumed, not confirmed):\n");
+        for d in decided {
+            let cp = if d.checkpoint.is_empty() { "no checkpoint".to_string() } else { format!("revert to checkpoint {}", &d.checkpoint[..d.checkpoint.len().min(10)]) };
+            let state = if d.overruled.is_empty() { String::new() } else { format!(" · overruled: {}", d.overruled) };
+            out.push_str(&format!("- {} {}: {} ({}; {cp}){state}\n", d.id, clip(&d.question, 120), d.decision, d.method));
+        }
+    }
+    let assumed: Vec<&PendingQuestion> = ext.questions.iter().filter(|q| q.status == "assumed").collect();
+    if !assumed.is_empty() {
+        out.push_str("Assumptions (benign, not asked):\n");
+        for q in assumed {
+            out.push_str(&format!("- {} {}: {}\n", q.id, clip(&q.question, 120), q.answer));
+        }
+    }
+    let waiting: Vec<&PendingQuestion> = ext.questions.iter().filter(|q| q.is_pending()).collect();
+    if !waiting.is_empty() {
+        out.push_str("Still waiting for the user:\n");
+        for q in waiting {
+            out.push_str(&format!("- {} {}\n", q.id, clip(&q.question, 140)));
+        }
+    }
+    let held = ext.pending_held();
+    if !held.is_empty() {
+        out.push_str("Held for the user (not run):\n");
+        for h in held {
+            out.push_str(&format!("- {} {} — {}\n", h.id, clip(&h.summary, 140), h.reason));
+        }
+    }
+    if !ext.best.is_empty() {
+        out.push_str(&format!("Best result so far: {}\n", clip(&ext.best, 400)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mission() -> Mission {
+        Mission::new("Ship the parser")
+    }
+
+    fn question(default: &str) -> PendingQuestion {
+        parse_questions(&json!({"questions": [{
+            "question": "Which store should the cache use?",
+            "header": "Store",
+            "options": [
+                {"label": "Postgres", "description": "existing db", "reversible": false},
+                {"label": "SQLite", "description": "file", "reversible": true},
+                {"label": "Memory", "description": "none"}
+            ],
+            "default": default,
+            "impact": "divergent",
+            "reversible": true
+        }]}))
+        .unwrap()
+        .remove(0)
+    }
+
+    #[test]
+    fn compound_questions_and_foreign_defaults_are_refused() {
+        let compound = json!({"questions": [{"question": "Which db? And which port?", "header": "Db", "options": [{"label": "a"}, {"label": "b"}]}]});
+        assert!(parse_questions(&compound).unwrap_err().to_string().contains("split it"));
+        let wrong = json!({"questions": [{"question": "Which db?", "header": "Db", "options": [{"label": "a"}, {"label": "b"}], "default": "c"}]});
+        assert!(parse_questions(&wrong).unwrap_err().to_string().contains("not one of its options"));
+        let q = question("");
+        assert_eq!(q.default, "Postgres", "the first option is the default when none is given");
+        assert_eq!(question("2").default, "SQLite");
+    }
+
+    #[test]
+    fn benign_questions_are_assumed_and_critical_irreversible_ones_wait_for_the_human() {
+        let mut m = mission();
+        let qs = parse_questions(&json!({"questions": [
+            {"question": "Tabs or spaces?", "header": "Indent", "options": [{"label": "spaces"}, {"label": "tabs"}], "impact": "benign"},
+            {"question": "Drop the prod table?", "header": "Prod", "options": [{"label": "keep"}, {"label": "drop"}], "impact": "critical", "reversible": false, "default": "keep"},
+            {"question": "Which store?", "header": "Store", "options": [{"label": "a"}, {"label": "b"}]}
+        ]}))
+        .unwrap();
+        let text = ask(&mut m, qs, 300, false);
+        assert!(text.contains("Q1 (benign): not asked"), "{text}");
+        assert!(text.contains("Q2 (critical, irreversible)"), "{text}");
+        assert!(text.contains("Q3 pending"), "{text}");
+        assert_eq!(m.ext.questions[0].status, "assumed");
+        assert_eq!(m.ext.questions[1].status, "awaiting_human");
+        assert!(due_questions(&m).is_empty(), "nothing is due before the deadline");
+        m.ext.questions[2].deadline_at = "2000-01-01T00:00:00Z".into();
+        assert_eq!(due_questions(&m).len(), 1);
+        assert!(view_rows(&m).iter().any(|r| r.starts_with("? Q2 Prod")), "{:?}", view_rows(&m));
+    }
+
+    #[test]
+    fn the_collective_follows_a_majority_and_picks_the_easiest_undo_on_a_split() {
+        let q = question("Postgres");
+        let v = |c: &str| Vote { model: "m".into(), choice: c.into(), why: "because".into() };
+        let (pick, note) = tally(&q, &[v("Postgres"), v("Postgres"), v("SQLite")], Some(&v("Postgres")));
+        assert_eq!(pick, "Postgres", "{note}");
+        // A split: Postgres is hard to undo, SQLite easy.
+        let (pick, note) = tally(&q, &[v("Postgres"), v("SQLite"), v("Memory")], Some(&v("Postgres")));
+        assert_eq!(pick, "SQLite", "{note}");
+        assert!(note.contains("split"), "{note}");
+        // Nothing valid: the default.
+        assert_eq!(tally(&q, &[v("")], None).0, "Postgres");
+        // Votes are read from free-form replies.
+        let vote = parse_vote(&q, "m", "Looked at Cargo.toml.\nCHOICE: sqlite\nWHY: no server needed");
+        assert_eq!((vote.choice.as_str(), vote.why.as_str()), ("SQLite", "no server needed"));
+        assert_eq!(parse_vote(&q, "m", "**CHOICE:** 3").choice, "Memory");
+    }
+
+    #[test]
+    fn advisers_never_see_each_other_and_the_judge_sees_all() {
+        let q = question("Postgres");
+        let a = adviser_prompt(&q, 2, 3);
+        assert!(a.contains("adviser 2 of 3") && a.contains("CHOICE:") && a.contains("SQLite — file (easy to undo)"), "{a}");
+        let votes = vec![Vote { model: "m".into(), choice: "SQLite".into(), why: "reason-alpha".into() }];
+        let j = judge_prompt(&q, &votes);
+        assert!(j.contains("reason-alpha") && j.contains("judge") && !j.contains("adviser 1 of 1"), "{j}");
+        assert!(j.find("reason-alpha").unwrap() < j.find("Reply in exactly").unwrap());
+    }
+
+    #[test]
+    fn the_charter_is_versioned_and_announced_once_when_promoted() {
+        let mut m = mission();
+        let notes = apply_goal_fields(&mut m, &json!({"charter": {"estimate": "3h", "nonGoals": ["no UI"], "budgetMinutes": 240}}), true, Path::new("/")).unwrap();
+        assert!(notes.is_empty());
+        let c = m.ext.charter.clone().unwrap();
+        assert_eq!((c.version, c.promoted, c.budget_minutes), (1, true, Some(240)));
+        assert_eq!(take_announcement(&mut m).unwrap(), "Running this as a mission (est. ~3h) · /mission tighten to keep it small");
+        assert!(take_announcement(&mut m).is_none(), "announced once");
+        let change = edit_charter(&mut m, "budget", "90m").unwrap();
+        assert_eq!(change, "budget 1h 30m");
+        assert_eq!(m.ext.charter.as_ref().unwrap().version, 2);
+        assert!(m.ext.log.iter().any(|e| e.kind == "charter" && e.by == "user" && e.text.contains("v2")));
+        let changes = charter_changes_since_shift(&mut m);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert!(charter_changes_since_shift(&mut m).is_empty());
+        assert!(prompt_lines(&m).contains("Charter v2 · estimate 3h"), "{}", prompt_lines(&m));
+    }
+
+    #[test]
+    fn waits_need_a_checkable_condition_and_lines_need_kill_reasons() {
+        let mut m = mission();
+        let err = apply_goal_fields(&mut m, &json!({"wait": {"until": "the user replies"}}), false, Path::new("/")).unwrap_err();
+        assert!(err.to_string().contains("condition Meccha can check"), "{err}");
+        let err = apply_goal_fields(&mut m, &json!({"wait": {}}), false, Path::new("/")).unwrap_err();
+        assert!(err.to_string().contains("condition Meccha can check"), "{err}");
+        apply_goal_fields(&mut m, &json!({"wait": {"until": "time:+10m", "why": "render"}}), false, Path::new("/")).unwrap();
+        assert!(matches!(m.ext.waits[0].until, WaitCondition::Time(_)));
+        assert!(!m.ext.waits[0].until.satisfied(&|_| false, &|_| false));
+        assert!(WaitCondition::Time("2000-01-01T00:00:00Z".into()).satisfied(&|_| false, &|_| false));
+        assert!(WaitCondition::Task("bg_1".into()).satisfied(&|id| id == "bg_1", &|_| false));
+        let err = apply_goal_fields(&mut m, &json!({"lines": [{"name": "vectorize", "status": "killed"}]}), false, Path::new("/")).unwrap_err();
+        assert!(err.to_string().contains("without a reason"));
+        apply_goal_fields(&mut m, &json!({"lines": [{"name": "vectorize", "kill": "no 10% gain after 2 tries"}]}), false, Path::new("/")).unwrap();
+        assert!(prompt_lines(&m).contains("vectorize · kill if: no 10% gain"));
+    }
+
+    #[test]
+    fn mid_turn_commands_and_quick_requests_are_recognized() {
+        assert_eq!(quick_request("/btw what time is it"), Some("what time is it"));
+        assert_eq!(quick_request("what time is it"), None);
+        assert!(live_command("/mission status").is_none());
+        assert!(live_command("/goal tighten").is_some());
+        assert_eq!(drain_controls(&[MAIN]), vec![Control::Tighten]);
+        assert!(live_command("/answer Q1 Postgres").is_some());
+        assert_eq!(drain_answers(&[MAIN]), vec![("Q1".to_string(), "Postgres".to_string())]);
+    }
+
+    #[test]
+    fn an_answer_after_a_decision_overrules_it() {
+        let mut m = mission();
+        ask(&mut m, vec![question("Postgres")], 0, true);
+        let text = record_decision(
+            &mut m,
+            DecisionRecord { question_id: "Q1".into(), question: "Which store?".into(), decision: "SQLite".into(), method: "collective".into(), checkpoint: "abc123def456".into(), ..Default::default() },
+        );
+        assert!(text.contains("Recorded as D1") && text.contains("checkpoint abc123def4"), "{text}");
+        let (message, overrules) = record_answer(&mut m, "q1", "1").unwrap();
+        assert_eq!(overrules.as_deref(), Some("D1"));
+        assert!(message.contains("Answer: Postgres"), "{message}");
+        let (_, again) = record_answer(&mut m, "Q1", "Postgres").unwrap();
+        assert!(again.is_none(), "an answer to an answered question overrules nothing");
+    }
+}
