@@ -518,6 +518,50 @@ mod tests {
     }
 
     #[test]
+    fn old_observations_become_stubs_that_say_how_to_get_them_back() {
+        let call = |id: &str, name: &str, input: serde_json::Value| {
+            Message::assistant_blocks(vec![Block::ToolUse { id: id.into(), name: name.into(), input }])
+        };
+        let result = |id: &str, content: String, is_error: bool| {
+            Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content, is_error }])
+        };
+        let big = "out\n".repeat(400);
+        let mut messages = vec![
+            Message::user_text("go"),
+            call("r", "Read", json!({"file_path": "/w/src/main.rs", "offset": 1})),
+            result("r", big.clone(), false),
+            call("b", "Bash", json!({"command": "cargo   test\n --lib", "timeout": 600000})),
+            result("b", format!("{big}\n[full output saved to /s/tool-output/abc.txt]"), true),
+            call("a", "Agent", json!({"description": "audit", "prompt": "look"})),
+            result("a", big.clone(), false),
+            call("t", "TodoWrite", json!({"todos": []})),
+            result("t", "Updated 1 todos".into(), false),
+            call("g", "Grep", json!({"pattern": "fn main"})),
+            result("g", big.clone(), false),
+        ];
+        let (masked, freed) = mask_old_observations(&mut messages, 9);
+        assert_eq!(masked, 2);
+        assert!(freed > 2 * (big.len() - 300), "{freed}");
+        let text = |i: usize| match &messages[i].content[0] {
+            Block::ToolResult { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            text(2),
+            "[Output cleared to save context: Read(file_path=\"/w/src/main.rs\", offset=1) returned 1,600 chars over 400 lines. Read the file again to see its current text.]"
+        );
+        assert!(text(4).starts_with("[Output cleared to save context: Bash(command=\"cargo test --lib\") failed with"), "{}", text(4));
+        assert!(text(4).ends_with("Full output: /s/tool-output/abc.txt]"), "{}", text(4));
+        assert_eq!(text(6), big, "a subagent's report cannot be re-run cheaply");
+        assert_eq!(text(8), "Updated 1 todos");
+        assert_eq!(text(10), big, "the recent tail is kept");
+        // Running it again changes nothing.
+        let before = serde_json::to_string(&messages).unwrap();
+        assert_eq!(mask_old_observations(&mut messages, 9), (0, 0));
+        assert_eq!(serde_json::to_string(&messages).unwrap(), before);
+    }
+
+    #[test]
     fn trimming_cuts_only_long_tool_results() {
         let mut messages = tool_round(1, 10_000);
         messages.extend(tool_round(2, 100));

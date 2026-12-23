@@ -3798,6 +3798,118 @@ mod tests {
         assert!(agent.state.mission.lock().unwrap().is_none());
     }
 
+    /// The request's last message without its trailing turn context.
+    fn without_turn_context(body: &Value) -> Vec<Value> {
+        let mut messages = body["messages"].as_array().unwrap().clone();
+        if let Some(blocks) = messages.last_mut().and_then(|m| m["content"].as_array_mut()) {
+            blocks.retain(|b| !b["text"].as_str().unwrap_or("").starts_with(crate::provider::TURN_CONTEXT_OPEN));
+        }
+        messages
+    }
+
+    fn turn_context_of(body: &Value) -> String {
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let text = last["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap_or("").to_string();
+        assert!(text.starts_with(crate::provider::TURN_CONTEXT_OPEN), "{text}");
+        text
+    }
+
+    #[tokio::test]
+    async fn the_request_prefix_stays_byte_identical_while_live_state_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let todo = |c: &str| Reply::Tool {
+            name: "TodoWrite".into(),
+            input: json!({"todos": [{"content": c, "status": "in_progress", "activeForm": c}]}),
+        };
+        let server = MockServer::start(vec![
+            todo("first step"),
+            todo("second step"),
+            Reply::Text("planned".into()),
+            Reply::Tool { name: "TaskCreate".into(), input: json!({"subject": "follow-up task", "description": "later"}) },
+            Reply::Text("ok".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+        agent.run_turn("plan it", &None).await;
+        agent.run_turn("and add a task", &None).await;
+        let bodies = server.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5);
+        for (i, pair) in bodies.windows(2).enumerate() {
+            // System prompt and tool definitions: the same bytes every time.
+            assert_eq!(pair[0]["system"].to_string(), pair[1]["system"].to_string(), "request {i}");
+            assert_eq!(pair[0]["tools"].to_string(), pair[1]["tools"].to_string(), "request {i}");
+            // Everything the previous request sent (minus its turn context)
+            // starts the next one unchanged: history is append-only.
+            let before = without_turn_context(&pair[0]);
+            let after = pair[1]["messages"].as_array().unwrap();
+            assert!(after.len() > before.len());
+            assert_eq!(serde_json::to_string(&before).unwrap(), serde_json::to_string(&after[..before.len()]).unwrap(), "request {i}");
+        }
+        // The live state changed and reached the model in the turn context.
+        assert!(turn_context_of(&bodies[1]).contains("first step"));
+        assert!(turn_context_of(&bodies[2]).contains("second step") && !turn_context_of(&bodies[2]).contains("first step"));
+        assert!(turn_context_of(&bodies[4]).contains("follow-up task"), "{}", bodies[4]);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(!bodies[0]["system"].to_string().contains(&today));
+        assert!(turn_context_of(&bodies[0]).contains(&today));
+        // The stored history holds no turn context.
+        assert!(agent.messages.iter().all(|m| !m.text().contains(crate::provider::TURN_CONTEXT_OPEN)));
+    }
+
+    #[tokio::test]
+    async fn the_environment_snapshot_is_attached_once_to_the_first_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let server = MockServer::start(vec![Reply::Text("one".into()), Reply::Text("two".into())]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+        agent.run_turn("first", &None).await;
+        agent.run_turn("second", &None).await;
+        let first = &agent.messages[0];
+        assert_eq!(first.prompt_text(), "first");
+        let snapshot = first.text();
+        assert!(snapshot.contains(crate::envsnap::ENV_OPEN) && snapshot.contains("cargo test"), "{snapshot}");
+        let prompts: Vec<&Message> = agent.messages.iter().filter(|m| m.role == "user").collect();
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[1].text().contains(crate::envsnap::ENV_OPEN));
+        // Not in the system prompt; it reaches the model inside the first message.
+        let bodies = server.bodies.lock().unwrap().clone();
+        assert!(!bodies[0]["system"].to_string().contains(crate::envsnap::ENV_OPEN));
+        assert!(bodies[0]["messages"][0].to_string().contains("cargo test"));
+    }
+
+    fn read_call(step: usize, path: &Path) -> Reply {
+        Reply::Tool { name: "Read".into(), input: json!({"file_path": path.display().to_string(), "offset": step + 1}) }
+    }
+
+    #[tokio::test]
+    async fn old_tool_outputs_are_cleared_before_anything_is_summarized() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.txt");
+        std::fs::write(&file, (0..400).map(|i| format!("line {i} {}\n", "x".repeat(60))).collect::<String>()).unwrap();
+        let mut script: Vec<Reply> = (0..12).map(|i| read_call(i, &file)).collect();
+        script.push(Reply::Text("read it all".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 40_000);
+        let result = agent.run_turn("Read big.txt twelve times.", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert_eq!(server.summaries.load(std::sync::atomic::Ordering::SeqCst), 0, "masking was enough");
+        let results: Vec<&str> = agent
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 12, "nothing was dropped");
+        let masked: Vec<&&str> = results.iter().filter(|r| r.starts_with(crate::compaction::MASKED_PREFIX)).collect();
+        assert!(!masked.is_empty(), "no output was cleared");
+        assert!(masked[0].contains("Read(file_path=") && masked[0].contains("Read the file again"), "{}", masked[0]);
+        // The newest results stay whole.
+        assert!(results.last().unwrap().contains("line 399"));
+    }
+
     #[tokio::test]
     async fn a_failing_summary_falls_back_instead_of_killing_the_run() {
         let dir = tempfile::tempdir().unwrap();

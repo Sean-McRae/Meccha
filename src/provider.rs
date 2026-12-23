@@ -2353,4 +2353,74 @@ mod tests {
         assert_eq!(o.text(), "yo");
         assert_eq!(o.usage.output_tokens, 2);
     }
+
+    #[test]
+    fn cached_prompt_tokens_are_reported_once_whatever_the_protocol() {
+        // OpenAI's prompt_tokens includes the cached part; stored Anthropic-style.
+        let mut usage = Usage::default();
+        merge_openai_usage(&mut usage, &json!({"prompt_tokens": 1000, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 900}}));
+        assert_eq!((usage.input_tokens, usage.cache_read_input_tokens, usage.total()), (100, 900, 1005));
+        // llama.cpp reports reuse in its timings instead.
+        let mut llama = Usage::default();
+        let chunk = json!({"usage": {"prompt_tokens": 1000, "completion_tokens": 5}, "timings": {"prompt_n": 40, "cache_n": 960}});
+        merge_openai_usage(&mut llama, &chunk["usage"]);
+        merge_llama_timings(&mut llama, &chunk);
+        assert_eq!((llama.input_tokens, llama.cache_read_input_tokens), (40, 960));
+        let mut anthropic = Usage::default();
+        merge_anthropic_usage(&mut anthropic, &json!({"input_tokens": 12, "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 40}));
+        assert_eq!((anthropic.input_tokens, anthropic.cache_read_input_tokens, anthropic.cache_creation_input_tokens), (12, 3000, 40));
+    }
+
+    #[test]
+    fn the_turn_context_rides_on_the_newest_message_only() {
+        let history = vec![
+            Message::user_text("task"),
+            Message::assistant_blocks(vec![Block::ToolUse { id: "t".into(), name: "Bash".into(), input: json!({}) }]),
+            Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t".into(), content: "ok".into(), is_error: false }]),
+        ];
+        let sent = with_turn_context(&history, "<turn_context>\nstate\n</turn_context>");
+        assert_eq!(serde_json::to_string(&sent[..2]).unwrap(), serde_json::to_string(&history[..2]).unwrap());
+        assert_eq!(sent[2].content.len(), 2);
+        assert!(matches!(&sent[2].content[1], Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN)));
+        assert_eq!(history[2].content.len(), 1, "the history is never changed");
+        // The person's prompt is the first block; harness blocks after it are not.
+        let prompt = Message::user_blocks(vec![
+            Block::Text { text: "fix it".into() },
+            Block::Text { text: "<environment>\nx\n</environment>".into() },
+        ]);
+        assert_eq!(prompt.prompt_text(), "fix it");
+        assert_eq!(Message::user_text("<steer>\nnow\n</steer>").prompt_text(), "<steer>\nnow\n</steer>");
+    }
+
+    #[tokio::test]
+    async fn cache_breakpoints_mark_the_stable_prefix_when_enabled() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        let messages = with_turn_context(
+            &[Message::user_text("first"), Message::assistant_text("a"), Message::user_text("second")],
+            "<turn_context>\nDate\n</turn_context>",
+        );
+        let tools = vec![
+            ToolDef::new("Read", "read", json!({"type": "object"})),
+            ToolDef::new("Bash", "run", json!({"type": "object"})),
+        ];
+        let request = ChatRequest::new("mock", "You are Meccha.", messages, tools, 100);
+        // Off by default for servers other than Anthropic's own.
+        let plain = mock_client(&server.url);
+        assert!(!plain.config.prompt_cache());
+        plain.complete(&request).await.unwrap();
+        let mut cached = mock_client(&server.url);
+        cached.config.prompt_cache = Some(true);
+        cached.complete(&request).await.unwrap();
+        let bodies = server.bodies.lock().unwrap().clone();
+        assert!(!bodies[0].to_string().contains("cache_control"), "{}", bodies[0]);
+        let body = &bodies[1];
+        assert_eq!(body["system"], json!([{"type": "text", "text": "You are Meccha.", "cache_control": {"type": "ephemeral"}}]));
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"], json!({"type": "ephemeral"}));
+        let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
+        assert_eq!(last[0]["cache_control"], json!({"type": "ephemeral"}), "on the prompt, before the turn context");
+        assert!(last[1].get("cache_control").is_none());
+        assert_eq!(body.to_string().matches("cache_control").count(), 3);
+        assert!(ProviderConfig { base_url: "https://api.anthropic.com".into(), ..ProviderConfig::default() }.prompt_cache());
+    }
 }

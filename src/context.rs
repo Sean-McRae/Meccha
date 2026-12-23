@@ -1422,6 +1422,40 @@ mod tests {
     }
 
     #[test]
+    fn the_system_prompt_has_no_per_turn_or_per_day_values() {
+        let dir = tempdir().unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).status().ok();
+        std::fs::write(dir.path().join("MECCHA.md"), "Use tabs.\n").unwrap();
+        let loaded = load_context(&LoadOptions {
+            cwd: dir.path().to_path_buf(),
+            add_dirs: vec![],
+            sources: SettingSources::default(),
+            settings_override: None,
+            agents_json: None,
+            plugin_dirs: vec![],
+            mcp_configs: vec![],
+            bare: false,
+        });
+        let build = || {
+            build_system_prompt(&PromptContext {
+                loaded: &loaded,
+                cwd: dir.path(),
+                model: "m",
+                base_system_prompt: None,
+                append_system_prompt: None,
+                auto_verify: false,
+                memory_extra: None,
+            })
+        };
+        let first = build();
+        std::fs::write(dir.path().join("new-file.txt"), "changes git status").unwrap();
+        assert_eq!(first, build(), "the prompt changed between builds");
+        assert!(first.contains("Use tabs."));
+        assert!(!first.contains(&chrono::Local::now().format("%Y-%m-%d").to_string()));
+        assert!(!first.contains("## Git status"));
+    }
+
+    #[test]
     fn loads_agent_capabilities_and_builtin_security_auditor() {
         let dir = tempdir().unwrap();
         let root = dir.path();
