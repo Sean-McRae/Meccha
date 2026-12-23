@@ -34,7 +34,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),
     ("Context & memory", "/compact", "Summarize history to free context"),
-    ("Context & memory", "/memory", "Open memory files or forget lessons"),
+    ("Context & memory", "/memory [index|open|search|consolidate|inbox]", "Memory files, index, registers, and search"),
     ("Context & memory", "/cost", "Show token usage for this session"),
     ("Code", "/diff [path]", "Show the working-tree diff"),
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
