@@ -187,7 +187,31 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
     }
 }
 
-const USAGE: &str = "/mission [status] · <goal> · edit [field value] · pause · resume · tighten · stop · decisions · overrule <D1> <answer> · held · approve|deny <id> · unattended on|off · config · seal <command> · unseal · clear";
+/// `/mission` subcommands (name and arguments, description): the usage line
+/// and the composer's argument menu both come from here.
+pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
+    ("status", "Show the mission, its lines, and what it waits on"),
+    ("edit [field value]", "Change the charter: goal, budget, done-when, mode"),
+    ("pause", "Pause the running mission"),
+    ("resume", "Continue a paused mission"),
+    ("tighten", "Finish what is in flight, then write the final report"),
+    ("stop", "Stop the mission and print its report"),
+    ("decisions", "Decisions the mission made on its own"),
+    ("overrule <D1> <answer>", "Overrule a decision and redo the work after it"),
+    ("held", "Actions held for your approval"),
+    ("approve <id>", "Approve a held action"),
+    ("deny <id>", "Deny a held action"),
+    ("unattended on|off", "Let the mission run without asking"),
+    ("config", "Show the mission settings"),
+    ("seal <command>", "Add a check Meccha runs at the audit, hidden from agents"),
+    ("unseal", "Remove the sealed checks"),
+    ("clear", "Remove the mission (todos and tasks remain)"),
+];
+
+fn usage() -> String {
+    let subs: Vec<&str> = SUBCOMMANDS.iter().map(|(name, _)| *name).collect();
+    format!("/mission <goal> · {}", subs.join(" · "))
+}
 
 /// `/mission …` (and `/goal …`).
 pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool, color: bool) -> Result<()> {
@@ -199,7 +223,7 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
     };
     match head.to_ascii_lowercase().as_str() {
         "" | "status" | "show" => print_mission(agent, color),
-        "help" => out_usage(USAGE, color),
+        "help" => out_usage(&usage(), color),
         "clear" | "off" | "reset" => {
             if !has_mission {
                 needs_mission(color);

@@ -227,6 +227,19 @@ fn short_memory_paths(text: &str, cwd: &Path, config_dir: &Path) -> String {
     out
 }
 
+/// `/memory` subcommands (name and arguments, description): the usage line
+/// and the composer's argument menu both come from here.
+pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("index", "What loads into a new session"),
+    ("open", "Questions, dead ends, decisions, and claims"),
+    ("search <words>", "Search notes and registers"),
+    ("consolidate", "Merge learnings from this session"),
+    ("inbox", "Memory proposals from subagents"),
+];
+
+/// `/tasks` subcommands.
+pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a background command")];
+
 /// `/memory [index|open|search <words>|consolidate|inbox]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
@@ -288,7 +301,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_memory_text(&text, color);
             }
         }
-        _ => out_usage("/memory [index|open|search <words>|consolidate|inbox]", color),
+        _ => out_usage(&subcommand_usage("/memory", MEMORY_SUBCOMMANDS), color),
     }
 }
 
@@ -1533,7 +1546,7 @@ pub(crate) async fn handle_slash(
             match words.next() {
                 None | Some("list") => print_tasks(agent, color),
                 Some("stop" | "kill") => stop_background_task(agent, words.next(), color).await,
-                Some(_) => out_usage("/tasks · /tasks stop <id>", color),
+                Some(_) => out_usage(&subcommand_usage("/tasks", TASKS_SUBCOMMANDS), color),
             }
         }
         "undo" => {

@@ -26,6 +26,14 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// `/org` subcommands (name and arguments, description): the usage line and
+/// the composer's argument menu both come from here.
+pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
+    ("status", "Show the board, specialists, and cycle"),
+    ("start [organized|discovery]", "Turn the running mission into an organization"),
+    ("journal", "Read the steward's latest cycle journal"),
+];
+
 pub(crate) fn org_command(agent: &mut Agent, args: &str, color: bool) -> Result<()> {
     let args = args.trim();
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
@@ -85,7 +93,7 @@ pub(crate) fn org_command(agent: &mut Agent, args: &str, color: bool) -> Result<
                 None => out_note("No cycle has ended yet · the journal is written when the steward ends a cycle", color),
             }
         }
-        _ => out_usage("/org [start [organized|discovery] | journal]", color),
+        _ => out_usage(&super::complete::subcommand_usage("/org", SUBCOMMANDS), color),
     }
     Ok(())
 }

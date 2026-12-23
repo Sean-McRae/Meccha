@@ -653,6 +653,8 @@ struct SessionState {
     /// The live composer's draft, edited with the same [`LineEditor`] as
     /// dialog inputs.
     steer_buffer: Mutex<LineEditor>,
+    /// The command menu under the draft (`/` lists commands).
+    menu: Mutex<crate::interactive::complete::MenuNav>,
     steers: Mutex<VecDeque<String>>,
     steers_notify: Notify,
 }
@@ -681,7 +683,7 @@ impl SessionState {
             self.cond.notify_all();
             return;
         }
-        if self.steer_enabled.load(Ordering::SeqCst) && self.panel_key(&key) {
+        if self.steer_enabled.load(Ordering::SeqCst) && (self.panel_key(&key) || self.menu_key(&key)) {
             return;
         }
         match key {
@@ -769,6 +771,45 @@ impl SessionState {
 }
 
 impl SessionState {
+    /// Keys for the command menu under the draft, as in the idle composer:
+    /// ↑/↓ select, Tab completes, Esc closes the menu (not the turn), and
+    /// Enter completes or picks the command (then sends it as usual). An
+    /// unknown `/command` stays in the composer, and Tab takes the
+    /// suggested one. Returns true when the key was used.
+    fn menu_key(&self, key: &Key) -> bool {
+        use crate::interactive::complete::{apply_completion, menu_enter, turn_menu, turn_unknown_command};
+        if !matches!(key, Key::Up | Key::Down | Key::Tab | Key::Enter | Key::Esc) {
+            return false;
+        }
+        let mut buffer = self.steer_buffer.lock().unwrap();
+        let mut nav = self.menu.lock().unwrap();
+        let Some((menu, selected)) = turn_menu(&buffer.text, &mut nav) else {
+            return match (key, turn_unknown_command(&buffer.text)) {
+                (Key::Tab, Some(Some(guess))) => {
+                    buffer.set(format!("{guess} "));
+                    true
+                }
+                (Key::Enter, Some(_)) => true,
+                _ => false,
+            };
+        };
+        let completed = apply_completion(&buffer.text, buffer.cursor, &menu, selected).0;
+        match key {
+            Key::Up | Key::Down => nav.step(&menu, *key == Key::Up),
+            Key::Esc => nav.dismiss(&menu),
+            Key::Enter => match menu_enter(&buffer.text, &menu, selected) {
+                // The usual Enter sends the line.
+                Some(text) => {
+                    buffer.set(text);
+                    return false;
+                }
+                None => buffer.set(completed),
+            },
+            _ => buffer.set(completed),
+        }
+        true
+    }
+
     /// Keys for the agent panel. ↓ on an empty composer moves focus into
     /// the panel; there ↑/↓ select, Enter (or a click) opens the agent's
     /// session in the viewer, Esc returns to the composer. Typing returns
@@ -886,6 +927,7 @@ impl InputSession {
                 interrupts: Notify::new(),
                 steer_enabled: AtomicBool::new(steer_enabled),
                 steer_buffer: Mutex::new(LineEditor::multiline()),
+                menu: Mutex::new(Default::default()),
                 steers: Mutex::new(VecDeque::new()),
                 steers_notify: Notify::new(),
             },
@@ -2083,6 +2125,50 @@ mod live_tests {
         assert_eq!(queued_command_count(), 0);
     }
 
+    #[test]
+    fn slash_opens_the_command_menu_mid_turn() {
+        use crate::interactive::complete::{self as composer, SlashEntry};
+        let entries: Vec<SlashEntry> = composer::BUILTIN_COMMANDS
+            .iter()
+            .map(|(g, n, d)| SlashEntry {
+                name: n.to_string(),
+                description: d.to_string(),
+                group: g.to_string(),
+                subcommands: composer::builtin_subcommands(n.split_whitespace().next().unwrap()),
+            })
+            .collect();
+        composer::publish_commands(&entries);
+        let session = InputSession::new(true);
+        let chars = |text: &str| text.chars().map(Key::Char).collect::<Vec<_>>();
+        type_keys(&session, &chars("/re"));
+        // ↓ moves the selection (not history), Tab completes it.
+        type_keys(&session, &[Key::Down, Key::Tab]);
+        assert_eq!(draft(&session).0, "/resume ");
+        // Esc closes the menu, not the turn; the next Esc stops the turn.
+        type_keys(&session, &[Key::Ctrl('u')]);
+        type_keys(&session, &chars("/mission pa"));
+        type_keys(&session, &[Key::Esc]);
+        assert!(!session.is_interrupted());
+        type_keys(&session, &[Key::Tab]);
+        assert_eq!(draft(&session).0, "/mission pa", "a dismissed menu completes nothing");
+        type_keys(&session, &[Key::Backspace, Key::Tab]);
+        assert_eq!(draft(&session).0, "/mission pause ");
+        // Enter on a command that needs an argument completes it.
+        type_keys(&session, &[Key::Ctrl('u')]);
+        type_keys(&session, &chars("/ren"));
+        type_keys(&session, &[Key::Enter]);
+        assert_eq!(draft(&session).0, "/rename ");
+        // An unknown command stays put; Tab takes the suggestion.
+        type_keys(&session, &[Key::Ctrl('u')]);
+        type_keys(&session, &chars("/hepl"));
+        type_keys(&session, &[Key::Enter]);
+        assert_eq!(draft(&session).0, "/hepl");
+        type_keys(&session, &[Key::Tab]);
+        assert_eq!(draft(&session).0, "/help ");
+        type_keys(&session, &[Key::Ctrl('u'), Key::Esc]);
+        assert!(session.is_interrupted());
+    }
+
     pub(super) fn type_keys(session: &InputSession, keys: &[Key]) {
         for key in keys {
             session.state.handle_key(KeyInput::Key(key.clone()));
@@ -2311,6 +2397,23 @@ pub fn steer_snapshot() -> Option<(String, usize, usize)> {
     };
     let queued = session.state.steers.lock().unwrap().len();
     Some((text, cursor, queued))
+}
+
+/// What replaces the live composer's footer while a `/command` is being
+/// typed: the command menu, or the line saying nothing matches.
+pub fn steer_menu_rows(width: usize, color: bool) -> Option<Vec<String>> {
+    let session = active_session()?;
+    let state = &session.state;
+    if !state.steer_enabled.load(Ordering::SeqCst) || state.prompt_active.load(Ordering::SeqCst) {
+        return None;
+    }
+    use crate::interactive::complete as composer;
+    let text = state.steer_buffer.lock().unwrap().text.clone();
+    if let Some((menu, selected)) = composer::turn_menu(&text, &mut state.menu.lock().unwrap()) {
+        return Some(composer::render_menu(&menu, selected, width, color));
+    }
+    let guess = composer::turn_unknown_command(&text)?;
+    Some(vec![composer::no_command_row(guess.as_deref(), width, color)])
 }
 
 /// Steering messages queued but not yet applied, oldest first.

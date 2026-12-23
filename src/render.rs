@@ -4669,7 +4669,8 @@ impl InteractiveUi {
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
         // the screen, up to two fifths of it.
-        let composer_rows = if steer.is_some() { 5 } else { 0 };
+        let menu = if steer.is_some() && !crate::panel::focused() { crate::input::steer_menu_rows(width, color) } else { None };
+        let composer_rows = if steer.is_some() { 5 + menu.as_ref().map_or(0, |rows| rows.len().saturating_sub(1)) } else { 0 };
         let room = height.saturating_sub(2 + rows.len() + composer_rows + 1);
         let budget = room.min((height * 2 / 5).max(4)).max(2);
         let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
@@ -4684,7 +4685,14 @@ impl InteractiveUi {
             };
             // Same width as the idle composer (`composer_width`).
             let rule_width = crate::input::screen_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH);
-            rows.extend(turn_composer(&buffer, queued, width, rule_width, color, hint, !focused, cursor_at));
+            let mut composer = turn_composer(&buffer, queued, width, rule_width, color, hint, !focused, cursor_at);
+            // `/` opens the command menu in place of the footer, as in the
+            // idle composer.
+            if let Some(menu) = menu {
+                composer.pop();
+                composer.extend(menu);
+            }
+            rows.extend(composer);
         }
         let first = rows.len();
         let mut targets = Vec::new();
