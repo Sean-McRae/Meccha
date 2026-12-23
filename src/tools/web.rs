@@ -334,8 +334,18 @@ pub async fn web_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(e) => return ToolOutcome::err(e),
     };
     let package = registry::detect(query, &deps);
-    let (chain, registry_block) = tokio::join!(run_chain(&client, &cfg, &full_query), lookup_package(&client, package, &deps));
-    let merged = rank::merge_rank(&chain.lists, query, &cfg);
+    let (mut chain, registry_block) = tokio::join!(run_chain(&client, &cfg, &full_query), lookup_package(&client, package, &deps));
+    let mut merged = rank::merge_rank(&chain.lists, query, &cfg);
+    // Results that miss the query's distinctive terms (a version, a quoted
+    // phrase): search once more with those terms quoted, and merge.
+    if let Some(tight) = research::tightened_query(&full_query, &merged).filter(|_| !chain.used.is_empty()) {
+        let second = run_chain(&client, &cfg, &tight).await;
+        if !second.lists.is_empty() {
+            chain.lists.extend(second.lists);
+            merged = rank::merge_rank(&chain.lists, query, &cfg);
+        }
+        chain.used.push(format!("re-searched as {tight}: {}", if second.used.is_empty() { "no results".to_string() } else { second.used.join(", ") }));
+    }
     let results = rank::apply_domain_filters(merged, &allowed, &blocked);
     if results.is_empty() && registry_block.is_none() {
         let tried = if chain.problems.is_empty() { String::new() } else { format!(" ({})", chain.problems.join("; ")) };
@@ -367,7 +377,7 @@ pub async fn web_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             fetched_at: now.to_rfc3339(),
             ttl_secs: ttl,
             dep_versions,
-            backends: chain.used.iter().map(|u| u.split(' ').next().unwrap_or("").to_string()).collect(),
+            backends: chain.used.iter().filter(|u| !u.starts_with("re-searched")).map(|u| u.split(' ').next().unwrap_or("").to_string()).collect(),
             results: results.into_iter().take(SEARCH_LIMIT * 2).collect(),
             registry: registry_block,
         };
@@ -406,6 +416,15 @@ fn status_hint(status: u16) -> &'static str {
         429 => "The site is rate limiting. Use another source, or fetch this site again later.",
         500..=599 => "The server failed. Retry later or use another source.",
         _ => "Try another source for the same information.",
+    }
+}
+
+/// The error for an HTTP failure; a 404/410 names a similar link a page
+/// fetched earlier in this session contains, when there is one.
+pub fn not_found_message(code: u16, url: &str, close: Option<String>) -> String {
+    match close.filter(|_| code == 404 || code == 410) {
+        Some(close) => format!("WebFetch got HTTP {code} for {url}. A page fetched earlier this session links to {close}; that is probably the page meant."),
+        None => format!("WebFetch got HTTP {code} for {url}. {}", status_hint(code)),
     }
 }
 
@@ -482,8 +501,13 @@ async fn fetch_page(
     }
     let response = match request.send().await {
         Ok(r) => r,
-        Err(err) if err.is_timeout() => return Fetched::Error(format!("WebFetch timed out fetching {target}. The site may be slow or down; retry once or use another source.")),
-        Err(err) => return Fetched::Error(format!("WebFetch could not fetch {target}: {err}")),
+        Err(err) => {
+            citations::record_failure(&ctx.session_id, target, None, "WebFetch");
+            if err.is_timeout() {
+                return Fetched::Error(format!("WebFetch timed out fetching {target}. The site may be slow or down; retry once or use another source."));
+            }
+            return Fetched::Error(format!("WebFetch could not fetch {target}: {err}"));
+        }
     };
     let status = response.status();
     let final_url = response.url().to_string();
@@ -507,7 +531,10 @@ async fn fetch_page(
         ));
     }
     if !status.is_success() {
-        return Fetched::Error(format!("WebFetch got HTTP {} for {final_url}. {}", status.as_u16(), status_hint(status.as_u16())));
+        let code = status.as_u16();
+        citations::record_failure(&ctx.session_id, target, Some(code), "WebFetch");
+        let cache_root = cache::cache_root(&ctx.cwd, &ctx.session_dir);
+        return Fetched::Error(not_found_message(code, &final_url, citations::FetchView::for_session(&ctx.session_id, &cache_root).close_link(&final_url)));
     }
     let content_type = header_value(&response, reqwest::header::CONTENT_TYPE).unwrap_or_default();
     let etag = header_value(&response, reqwest::header::ETAG);
@@ -716,6 +743,18 @@ pub async fn web_fetch(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_404_names_the_close_link_a_fetched_page_has() {
+        let mut view = citations::FetchView::default();
+        view.add_doc("https://blog.example.org/feed.xml", "Bash (curl)", "<link href=\"https://blog.example.org/2026/11/12/Release-1.100.0/\"/><link href=\"/2026/10/01/Release-1.99.0/\"/>");
+        let wrong = "https://blog.example.org/2026-11-12/Release-1.100.0/";
+        let message = not_found_message(404, wrong, view.close_link(wrong));
+        assert_eq!(message, format!("WebFetch got HTTP 404 for {wrong}. A page fetched earlier this session links to https://blog.example.org/2026/11/12/Release-1.100.0/; that is probably the page meant."));
+        let other = "https://blog.example.org/about/team";
+        assert!(not_found_message(404, other, view.close_link(other)).ends_with("WebSearch for the page instead of guessing URLs."));
+        assert!(!not_found_message(500, wrong, view.close_link(wrong)).contains("links to"), "only for missing pages");
+    }
 
     #[test]
     fn github_blob_urls_become_raw() {

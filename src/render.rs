@@ -969,6 +969,29 @@ fn input_str<'a>(input: &'a serde_json::Value, key: &str) -> &'a str {
     input.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
 
+/// The citation check under an answer: one muted summary line, and when
+/// something is flagged a warning glyph and one wrapped row per claim.
+fn citation_footer_rows(message: &str, width: usize, color: bool) -> Vec<String> {
+    let flagged = message.contains("\nFlagged");
+    let width = width.saturating_sub(6).max(20);
+    let mut rows = Vec::new();
+    for (n, line) in message.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let item = line.trim_start().strip_prefix("- ");
+        for (i, part) in theme::wrap_plain(item.unwrap_or(line).trim(), width).into_iter().enumerate() {
+            let lead = match (n, i, item.is_some()) {
+                (0, 0, _) if flagged => theme::paint_hex(theme::WARNING, theme::glyph::WARN, color),
+                (0, 0, _) => theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
+                (_, 0, true) => "  -".to_string(),
+                (_, _, true) => "   ".to_string(),
+                _ => " ".to_string(),
+            };
+            let hex = if item.is_some() { theme::TEXT } else { theme::MUTED };
+            rows.push(format!("  {lead} {}", theme::paint_hex(hex, &part, color)));
+        }
+    }
+    rows
+}
+
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -4222,6 +4245,11 @@ impl InteractiveUi {
         }
         self.end_thinking();
         self.end_text();
+        if message.starts_with("Citation check:") {
+            let rows = citation_footer_rows(message, self.width(), self.color);
+            self.print_block(&rows);
+            return;
+        }
         let lower = message.to_ascii_lowercase();
         let warn = ["warning", "failed", "error", "could not", "skipped", "blocked"]
             .iter()
@@ -5120,6 +5148,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_citation_footer_lists_each_flagged_claim_on_its_own_row() {
+        let clean = citation_footer_rows("Citation check: 2 sources cited; 1 of 1 quote found in pages fetched this session. Nothing flagged.", 120, false);
+        assert_eq!(clean.len(), 1);
+        assert!(clean[0].starts_with("  · Citation check: 2 sources"), "{clean:?}");
+        let flagged = citation_footer_rows(
+            "Citation check: 1 source cited; 0 of 1 quote found in pages fetched this session.\nFlagged (verify or drop these claims):\n- https://b.example/x: never fetched successfully (HTTP 404 via Bash (curl))",
+            120,
+            false,
+        );
+        assert_eq!(flagged.len(), 3, "{flagged:?}");
+        assert!(flagged[0].starts_with("  ⚠ Citation check"), "{flagged:?}");
+        assert!(flagged[2].starts_with("    - https://b.example/x: never fetched"), "{flagged:?}");
+    }
 
     fn plain(rows: &[String]) -> Vec<String> {
         rows.iter().map(|r| r.trim_end().to_string()).collect()

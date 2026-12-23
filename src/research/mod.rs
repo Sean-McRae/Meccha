@@ -16,6 +16,7 @@ pub mod html;
 pub mod pdf;
 pub mod rank;
 pub mod registry;
+pub mod shell_fetch;
 
 use serde_json::Value;
 
@@ -240,6 +241,64 @@ pub fn query_similarity(a: &str, b: &str) -> f64 {
     }
 }
 
+/// Terms of a query that results must contain to be on topic: quoted
+/// phrases, words with digits (versions, years, ids, error codes) and
+/// `site:` hosts.
+pub fn distinctive_terms(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = String::new();
+    for (i, part) in query.split('"').enumerate() {
+        if i % 2 == 1 && !part.trim().is_empty() {
+            out.push(format!("\"{}\"", part.trim().to_lowercase()));
+        } else {
+            rest.push_str(part);
+            rest.push(' ');
+        }
+    }
+    for term in query_terms(&rest) {
+        let keep = term.starts_with("site:") || (term.chars().any(|c| c.is_ascii_digit()) && term.chars().count() >= 2);
+        if keep && !out.contains(&term) {
+            out.push(term);
+        }
+    }
+    out
+}
+
+/// When no top result contains some distinctive term of the query (see
+/// [`distinctive_terms`]), the query with those terms quoted, so engines
+/// that loosely matched (Bing returning a project's home page for a version
+/// question) must match them; `None` when the results cover every term or
+/// quoting would not change the query. Searched once and merged.
+pub fn tightened_query(query: &str, results: &[rank::Ranked]) -> Option<String> {
+    let terms = distinctive_terms(query);
+    if terms.is_empty() {
+        return None;
+    }
+    let texts: Vec<String> =
+        results.iter().take(8).map(|r| format!("{} {} {}", r.title, r.snippet, r.url).to_lowercase()).collect();
+    let covered = |term: &str| {
+        if let Some(site) = term.strip_prefix("site:") {
+            return results.iter().take(8).any(|r| host_of(&r.url).trim_start_matches("www.").ends_with(site.trim_start_matches("www.")));
+        }
+        let needle = term.trim_matches('"');
+        texts.iter().any(|t| t.contains(needle))
+    };
+    let missing: Vec<&String> = terms.iter().filter(|t| !t.starts_with('"') && !t.starts_with("site:") && !covered(t)).collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let mut tightened = query.to_string();
+    for term in missing {
+        // Quote the term where the query spells it (any case).
+        let lower = tightened.to_ascii_lowercase();
+        if let Some(at) = lower.find(term.as_str()) {
+            let end = at + term.len();
+            tightened = format!("{}\"{}\"{}", &tightened[..at], &tightened[at..end], &tightened[end..]);
+        }
+    }
+    (tightened != query).then_some(tightened)
+}
+
 /// Whether a query asks for the newest state of something.
 pub fn is_volatile_query(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
@@ -318,6 +377,27 @@ pub fn age_label(rfc3339: &str, now: chrono::DateTime<chrono::Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hit(title: &str, url: &str, snippet: &str) -> rank::Ranked {
+        rank::Ranked { title: title.into(), url: url.into(), snippet: snippet.into(), date: None, backends: vec!["bing".into()], score: 0.1 }
+    }
+
+    #[test]
+    fn loose_results_get_one_tightened_query() {
+        assert_eq!(distinctive_terms("Rust 1.100 \"let chains\" site:blog.rust-lang.org"), vec!["\"let chains\"", "1.100", "site:blog.rust-lang.org"]);
+        assert!(distinctive_terms("latest stable rust release").is_empty());
+        let generic = vec![
+            hit("Rust Programming Language", "https://www.rust-lang.org/", "A language empowering everyone."),
+            hit("Rust (programming language) - Wikipedia", "https://en.wikipedia.org/wiki/Rust_(programming_language)", "Rust is a general-purpose language."),
+        ];
+        assert_eq!(tightened_query("Rust 1.100 release notes", &generic), Some("Rust \"1.100\" release notes".into()));
+        assert_eq!(tightened_query("latest stable rust release", &generic), None, "nothing distinctive to require");
+        let on_topic = vec![hit("Announcing Rust 1.100.0", "https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/", "")];
+        assert_eq!(tightened_query("Rust 1.100 release notes", &on_topic), None, "covered");
+        // Already quoted or a site: hint alone: quoting cannot tighten it.
+        assert_eq!(tightened_query("\"error E0599\" site:docs.rs", &generic), None);
+        assert_eq!(tightened_query("tokio 1.43 select site:docs.rs", &generic), Some("tokio \"1.43\" select site:docs.rs".into()));
+    }
     use serde_json::json;
 
     #[test]

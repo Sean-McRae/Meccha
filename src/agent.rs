@@ -1589,6 +1589,59 @@ Do not retry this call or a variant that changes the same things; use an allowed
         self.state.observations.lock().unwrap().record(observation);
     }
 
+    /// Check the URLs and quotes a final answer cites against everything
+    /// this agent tree fetched (WebFetch and shell fetches alike). `None`
+    /// when the answer cites nothing worth checking (no work for answers
+    /// without URLs) or must stay machine-readable (an output schema).
+    fn check_answer_citations(&self, answer: &str) -> Option<crate::research::citations::AnswerCheck> {
+        if self.output_schema.is_some() || !answer.contains("http") {
+            return None;
+        }
+        // What the user and the tools showed in this conversation: a URL
+        // from there is not invented, even if never fetched.
+        let mut shown = String::new();
+        for message in self.messages.iter().filter(|m| m.role == "user") {
+            for block in &message.content {
+                match block {
+                    Block::Text { text } => shown.push_str(text),
+                    Block::ToolResult { content, .. } => shown.push_str(content),
+                    _ => {}
+                }
+                shown.push('\n');
+            }
+        }
+        let cache_root = crate::research::cache::cache_root(&self.runtime.cwd, &self.session_dir);
+        crate::research::citations::check_answer(answer, &self.session_id, &cache_root, |url| {
+            shown.contains(url) || shown.contains(url.trim_end_matches('/'))
+        })
+    }
+
+    /// One correction round per turn: flagged citations go back to the
+    /// model as a harness note before the turn ends.
+    fn citation_correction(&self, answer: &str, used: &mut bool) -> Option<Message> {
+        if *used {
+            return None;
+        }
+        let feedback = self.check_answer_citations(answer)?.feedback()?;
+        *used = true;
+        Some(Message::user_text(feedback))
+    }
+
+    /// The `Citation check:` footer under the main agent's final answer
+    /// (subagent reports get theirs from the parent's Agent call).
+    fn add_citation_footer(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &mut String) {
+        if self.depth > 0 {
+            return;
+        }
+        let Some(check) = self.check_answer_citations(final_text) else { return };
+        let footer = check.footer();
+        if footer.is_empty() {
+            return;
+        }
+        self.emit_tx(tx, AgentEvent::Notice(footer.clone()));
+        final_text.push_str(&format!("\n\n{footer}"));
+    }
+
     /// Run one batch of tool calls (see `run_tool_batch`). Before a fan-out
     /// the swarm makes sure it knows how many agents may run at once, and
     /// while the batch waits on this agent's own subagents its slot is lent.
@@ -2065,6 +2118,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let mut subtype = "success".to_string();
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
+        let mut citations_checked = false;
         let turn_start = self.messages.len();
         let mut mission_nudges = 0usize;
         let mut mission_open_seen = String::new();
@@ -2283,6 +2337,12 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 }
                 final_text = response.text();
                 stop_reason = Some(response.stop_reason.clone());
+                if let Some(feedback) = self.citation_correction(&final_text, &mut citations_checked) {
+                    self.messages.push(feedback.clone());
+                    self.persist_message(&feedback);
+                    self.emit_tx(tx, AgentEvent::UserMessage(feedback));
+                    continue;
+                }
                 let stop = self
                     .runtime
                     .hooks
@@ -2479,6 +2539,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
         } else {
             None
         };
+        if subtype == "success" {
+            self.add_citation_footer(tx, &mut final_text);
+        }
         if let Some(note) = mission_note {
             if !final_text.trim().is_empty() {
                 final_text.push_str("\n\n");
@@ -3913,15 +3976,11 @@ async fn run_subagent_inner(
             false,
         ))
     } else {
-        // Research reports are checked against what this session fetched.
+        // Every report that cites URLs is checked against what this agent
+        // tree fetched, by any tool.
         let mut report = turn.result.clone();
-        if crate::research::is_research_agent(&agent_type) {
-            let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
-            let checked = crate::research::citations::check_report(&report, &ctx.session_id, &cache_root);
-            let footer = crate::research::citations::footer(&checked);
-            if !footer.is_empty() {
-                report = format!("{}\n\n{footer}", report.trim_end());
-            }
+        if let Some(check) = child.check_answer_citations(&report) {
+            report = format!("{}\n\n{}", report.trim_end(), check.footer());
         }
         Ok((format!("{}{}", report, resume_hint), false))
     }
@@ -4090,6 +4149,92 @@ mod tests {
             None,
             Vec::new(),
         )
+    }
+
+    /// A tiny site: a feed that links to a release post, the post itself,
+    /// and 404 for everything else. Returns its base URL.
+    fn serve_release_site() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let post_url = format!("{base}/2026/11/12/Rust-1.100.0/");
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, kind, body) = match path.as_str() {
+                    "/feed.xml" => ("200 OK", "application/atom+xml", format!(
+                        "<?xml version=\"1.0\"?><feed><entry><title>Announcing Rust 1.100.0</title><link rel=\"alternate\" href=\"{post_url}\"/><content type=\"html\">&lt;p&gt;Rust 1.100.0 stabilizes &lt;code&gt;let&lt;/code&gt; chains in if and while conditions.&lt;/p&gt;</content></entry></feed>"
+                    )),
+                    "/2026/11/12/Rust-1.100.0/" => ("200 OK", "text/html", "<html><head><title>Announcing Rust 1.100.0</title></head><body><main><h1>Announcing Rust 1.100.0</h1><p>Rust 1.100.0 stabilizes <code>let</code> chains in if and while conditions.</p></main></body></html>".to_string()),
+                    _ => ("404 Not Found", "text/html", "<html><head><title>404 Not Found</title></head><body>Not found</body></html>".to_string()),
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_citation_of_a_guessed_url_is_caught_fed_back_once_and_corrected() {
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("curl not installed; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let site = serve_release_site();
+        let wrong = format!("{site}/2026-11-12/Rust-1.100.0/");
+        let right = format!("{site}/2026/11/12/Rust-1.100.0/");
+        let quote = "Rust 1.100.0 stabilizes let chains in if and while conditions";
+        // The trial: the feed is read with curl, the post's URL is guessed
+        // (404), and the answer cites the guess with the feed's genuine quote.
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Bash".into(), input: json!({"command": format!("curl -s --noproxy '*' {site}/feed.xml")}) },
+            Reply::Tool { name: "Bash".into(), input: json!({"command": format!("curl -si --noproxy '*' {wrong}")}) },
+            Reply::Text(format!("Rust 1.100.0 is the latest stable release.\n- Let chains: \"{quote}\" — {wrong}\n\nThe blog's post URLs 404 in this environment; the URL above is the canonical one the feed lists.")),
+            Reply::Tool { name: "WebFetch".into(), input: json!({"url": right, "prompt": "what was stabilized"}) },
+            Reply::Text(format!("Rust 1.100.0 is the latest stable release.\n- Let chains: \"{quote}\" — {right}")),
+        ])
+        .await;
+        let _bind = crate::mock_server::PORT_LOCK.read().await;
+        let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+        let session_id = format!("cite-trial-{}", uuid::Uuid::new_v4().simple());
+        let mut agent = Agent::build(
+            runtime.clone(),
+            runtime.permissions.clone(),
+            Arc::new(AppState::default()),
+            None,
+            session_id,
+            dir.path().join(".meccha-test/session"),
+            Vec::new(),
+            Arc::new(crate::ui::DenyPrompter),
+            false,
+            0,
+            usize::MAX,
+            "You are a test agent.".to_string(),
+            "test".to_string(),
+            None,
+            Vec::new(),
+        );
+        let result = agent.run_turn("What is the latest stable Rust release? Cite sources with quotes.", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let bodies = server.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5, "one correction round, no more");
+        // The 404 itself already named the link the feed has.
+        let after_404 = bodies[2].to_string();
+        assert!(after_404.contains(&format!("A page fetched earlier this session links to {right}")), "{after_404}");
+        // The wrong citation went back to the model before the turn ended.
+        let fed_back = bodies[3]["messages"].as_array().unwrap().iter().map(|m| m.to_string()).find(|m| m.contains("<citation_check>")).expect("citation feedback");
+        assert!(fed_back.contains("never fetched successfully (HTTP 404 via Bash (curl))"), "{fed_back}");
+        assert!(fed_back.contains(&format!("the quote is in {site}/feed.xml")), "{fed_back}");
+        assert!(fed_back.contains(&format!("a fetched page links to {right}")), "{fed_back}");
+        assert!(!bodies[4].to_string().matches("<citation_check>").nth(1).is_some(), "fed back once");
+        // The corrected answer carries a clean footer.
+        assert!(result.result.contains(&right) && !result.result.contains(&wrong), "{}", result.result);
+        assert!(result.result.trim_end().ends_with("Citation check: 1 source cited; 1 of 1 quote found in pages fetched this session. Nothing flagged."), "{}", result.result);
     }
 
     fn big_output_call(step: usize) -> Reply {
