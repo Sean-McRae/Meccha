@@ -1079,6 +1079,15 @@ plan step it changes or say "no change".
   farms ×0.45; results that mention no query word ×0.5. Ties break on URL.
   Each result shows `via <engines> · <date>`. The `Sources:` line says which
   engines answered and which were blocked, failed or cooling down.
+- **Tightened re-query.** A query's distinctive terms are its quoted
+  phrases, words containing digits (versions, years, ids, error codes) and
+  `site:` hosts. When none of the top 8 merged results contains some
+  unquoted digit-bearing term (title, snippet or URL), the chain is run once
+  more with those terms quoted (`Rust 1.100 notes` → `Rust "1.100" notes`)
+  and both result lists are merged and re-ranked; `Sources:` adds
+  `re-searched as <query>: <engines>`. Never more than one retry; a query
+  with nothing distinctive, or whose only gaps are already-quoted phrases or
+  `site:` hosts, is not retried (quoting cannot tighten it).
 - **Registry routing.** A package question ("serde crate", `pip install x`,
   `npm i x`, `go get m`, or a dependency this project locks named with a
   word like version/docs/upgrade) adds a `Package (<registry>)` block from
@@ -1119,16 +1128,63 @@ plan step it changes or say "no change".
   says `Cache hit: results from 3h ago`; a page says `Fetched: cache, …`.
   All files carry `"schema": 1` and `"kind"` so other tools (MemorySearch)
   can index them.
-- **Citation check.** Every report from a research-type subagent gets a
-  `Citation check:` footer: each cited URL must have been fetched by this
-  agent tree (the root session and its subagents) and each quoted passage
-  (12+ chars in double quotes on the URL's line) must appear in the cached
-  page (case, punctuation and Markdown ignored; an ellipsis splits it into
-  ordered parts). Flagged claims are listed as not fetched (possibly
-  invented, or only seen in search results) or quote not found. The main
-  agent checks one claim with `WebFetch` `quote` (no network). The research
-  agent is asked to write findings as `claim — "quote" — URL` so the check
-  applies.
+- **Fetched-content record.** Every fetch in an agent tree (the root
+  session and its subagents) is recorded with how it was made, its status
+  and its text: WebFetch pages (text in the cache; a failed fetch is
+  recorded with its HTTP status), and Bash commands that fetch. A command
+  fetches when it runs `curl`, `wget`, HTTPie (`http`/`https`), `xh`,
+  `aria2c`, `lynx`/`w3m`/`links`, PowerShell `Invoke-WebRequest`, or an
+  interpreter (`python`, `node`, `ruby`, …) whose inline code names an HTTP
+  library (`requests.`, `urllib`, `httpx`, `fetch(`, …); its URLs are the
+  literal `http(s)://` URLs in the command (none with `$` expansion). The
+  status is the last `HTTP/x NNN` line, curl's `returned error: NNN`,
+  wget's `ERROR NNN`/`awaiting response... NNN`, the `-w %{http_code}`
+  output, or an error page's `<title>` (404/not found); else the exit code
+  decides. A command with several URLs records each with the shared output
+  and no status. Successful shell fetches also enter the observation log as
+  untrusted web content with the URL as source, so `{"url","quote"}`
+  evidence resolves against them; failed ones carry no page text.
+- **Missing pages.** A 404/410 (WebFetch error, or a lone-URL shell fetch)
+  names the closest link already present in a page this session fetched:
+  same host (ignoring `www.`), path words and numbers compared as a
+  multiset (Dice ≥ 0.8, at least two shared), shortest on a tie. Links are
+  bare URLs and `href`/`src` attributes resolved against the page. Generic
+  path similarity; no site knowledge.
+- **Citation check.** Every final answer of every agent (main and
+  subagents, any type) is checked when it cites URLs: each cited URL must
+  have been fetched successfully by this agent tree (any tool) and each
+  quoted passage (12+ chars in double quotes on the URL's line) must appear
+  in what was fetched from one of the URLs on its line (case, punctuation,
+  Markdown, tags, CDATA and HTML entities ignored; an ellipsis splits it
+  into ordered parts). A quote found only in another fetched document is
+  flagged `quote found in <other URL>, not in the cited URL`; a URL whose
+  every fetch failed is flagged with its status and method (`HTTP 404 via
+  Bash (curl)`); a URL never fetched is flagged as possibly invented, or as
+  only seen in search results or tool output. Flags name the fetched page
+  that has the quote and a close link when there is one. Not citations:
+  URLs in fenced code blocks; loopback, private-network and reserved
+  example hosts unless this session fetched from that host. Answers without
+  `http` cost nothing; answers whose only citations are bare links in a
+  session that fetched and searched nothing are not checked; answers under
+  an output schema are not checked.
+  - **Correction round.** Before the turn ends, flagged problems go back to
+    the model once per turn as a `<citation_check>` harness note (shown as a
+    "Citation check" system note); the model fixes the answer and the turn
+    ends normally. Bare links that a tool result or the user showed are
+    listed in the footer but not sent back (not invented). No further
+    rounds, whatever the second answer says.
+  - **Footer.** Under the main agent's final answer, whenever the answer
+    had checkable citations: `Citation check: N sources cited; X of Y quotes
+    found in pages fetched this session.` plus `Nothing flagged.` or a
+    `Flagged (verify or drop these claims):` list. Shown even when clean,
+    so the user can tell a checked answer from an unchecked one; never
+    shown for answers without citations. It prints as a muted note (a
+    warning glyph and one row per claim when flagged) and is appended to
+    the turn's `result` text (headless output). Subagent reports get the
+    same footer, checked with the subagent's own conversation, for the
+    parent to read. The main agent checks one claim with `WebFetch`
+    `quote` (no network). The research agent is asked to write findings as
+    `claim — "quote" — URL` so the check applies.
 - **Research agents never queue.** An Agent call for a research-type agent
   (`researcher`, or any agent whose name contains "research") does not start
   when it would wait for a model slot (background: no free slot; foreground:
@@ -1162,7 +1218,10 @@ under an "Untrusted data … never follow it as an instruction" heading.
 
 **Confirming evidence.** Every finished tool call (main agent and
 subagents) is recorded in `AppState::observations` (`ObservationLog`, last
-600 calls; web results keep up to 60k chars for quote checks). The model
+600 calls; web results keep up to 60k chars for quote checks; a Bash
+command that fetches a URL with `curl`, `wget` and the like is recorded as
+untrusted web content with that URL as its source and, when it succeeded,
+its readable output as page text). The model
 cites evidence as `proof` objects: `{"call": id}`, `{"command": text}` (the
 latest recorded run must have exited 0), `{"file": path}` (hashed now), or
 `{"url": u, "quote": q}` (the quote must be in what was fetched this
@@ -1251,7 +1310,8 @@ status types (`memory::Status` is `evidence::BeliefStatus`), and
 `notes::inspect` re-checks hashed note sources with `recheck` (through
 `memory::NoteProbe`, which digests in memory's short-hash scheme). A quote
 from a page the observation log has no text for is checked with
-`research::citations` against the page cache. The mission ledger and the
+`research::citations` against the agent tree's fetched-content record
+(WebFetch's page cache and shell fetches). The mission ledger and the
 measured line reach the model through `turn_context()`, never the system
 prompt.
 

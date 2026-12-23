@@ -358,6 +358,11 @@ fn format_process_output(
     } else {
         joined
     };
+    // Pages fetched with curl, wget and the like join WebFetch's record.
+    let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
+    if let Some(note) = crate::research::citations::record_shell_command(&ctx.session_id, command, stdout, stderr, exit_code, &cache_root) {
+        output.push_str(&format!("\n\n{note}"));
+    }
     if let Some(line) = exit_line {
         output.push_str(&format!("\n\n{line}"));
     }

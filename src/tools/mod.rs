@@ -1088,8 +1088,7 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let outside = move |path: &Path| !permissions.within_workspace(path);
         let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
         let pages = |url: &str, quote: &str| {
-            crate::research::citations::fetched_page(&ctx.session_id, url, &cache_root)
-                .map(|_| crate::research::citations::verify_one(url, quote, &ctx.session_id, &cache_root).0)
+            crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache_root)
         };
         let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
         let mut mission = ctx.state.mission.lock().unwrap();
@@ -1458,7 +1457,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebFetch",
-            "Fetch a public HTTP(S) URL and return its main content as Markdown (navigation and page chrome removed; PDFs as text). Small pages come back whole. Large pages return an outline plus the sections that best match prompt, with char offsets: pass offset (and limit) to read any part. Pages are cached, so re-reading is cheap. GitHub file pages are read raw. With quote, nothing is fetched: it checks that the URL was fetched in this session and the quoted text appears on the cached page (use it before citing).",
+            "Fetch a public HTTP(S) URL and return its main content as Markdown (navigation and page chrome removed; PDFs as text). Small pages come back whole. Large pages return an outline plus the sections that best match prompt, with char offsets: pass offset (and limit) to read any part. Pages are cached, so re-reading is cheap. GitHub file pages are read raw. Prefer it to curl or wget for reading pages: it returns the readable text instead of raw markup, only the sections relevant to prompt on large pages, PDFs as text, and repeats from the cache. With quote, nothing is fetched: it checks that the URL was fetched in this session and the quoted text appears on the cached page (use it before citing).",
             json!({
                 "type": "object",
                 "properties": {
