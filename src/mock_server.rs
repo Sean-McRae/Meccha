@@ -35,7 +35,12 @@ pub struct MockServer {
     pub summary: Arc<Mutex<Reply>>,
     /// Summary requests received.
     pub summaries: Arc<AtomicUsize>,
+    /// When set, picks the reply for a request from its body (None falls
+    /// through to the script), so concurrent agents can each get their own.
+    pub router: Router,
 }
+
+pub type Router = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Reply> + Send>>>>;
 
 fn is_summary_request(body: &Value) -> bool {
     body.get("tools").is_none()
@@ -124,19 +129,23 @@ impl MockServer {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let summary = Arc::new(Mutex::new(Reply::Text("## Goal\nMock summary of earlier work.".to_string())));
         let summaries = Arc::new(AtomicUsize::new(0));
-        let (h, b, sm, sc) = (hits.clone(), bodies.clone(), summary.clone(), summaries.clone());
+        let router: Router = Arc::new(Mutex::new(None));
+        let (h, b, sm, sc, rt) = (hits.clone(), bodies.clone(), summary.clone(), summaries.clone(), router.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { break };
-                let (h, b, queue, sm, sc) = (h.clone(), b.clone(), queue.clone(), sm.clone(), sc.clone());
+                let (h, b, queue, sm, sc, rt) = (h.clone(), b.clone(), queue.clone(), sm.clone(), sc.clone(), rt.clone());
                 tokio::spawn(async move {
                     let Some(body) = read_request(&mut stream).await else { return };
                     let n = h.fetch_add(1, Ordering::SeqCst) + 1;
                     let summarize = is_summary_request(&body);
+                    let routed = if summarize { None } else { rt.lock().unwrap().as_mut().and_then(|route| route(&body)) };
                     b.lock().unwrap().push(body);
                     let reply = if summarize {
                         sc.fetch_add(1, Ordering::SeqCst);
                         Some(sm.lock().unwrap().clone())
+                    } else if routed.is_some() {
+                        routed
                     } else {
                         let mut q = queue.lock().unwrap();
                         if q.len() > 1 { q.pop_front() } else { q.front().cloned() }
@@ -164,6 +173,6 @@ impl MockServer {
                 });
             }
         });
-        Self { url, hits, bodies, summary, summaries }
+        Self { url, hits, bodies, summary, summaries, router }
     }
 }

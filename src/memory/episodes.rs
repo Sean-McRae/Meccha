@@ -1,0 +1,218 @@
+//! The episode log: `episodes/YYYY-MM/<session>.jsonl`, append-only and
+//! written only by the harness. Each event has an id (`<session8>-<n>`,
+//! cited as `ep:<id>`) and a UTC timestamp. Nothing here is ever edited or
+//! deleted; compaction appends what it is about to summarize.
+
+use super::{append_line, project_root, SessionMemory, Trust};
+use crate::tools::{AppState, ToolContext};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Event {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub ts: String,
+    #[serde(default)]
+    pub session: String,
+    /// `user`, `steer`, `command`, `fail_to_pass`, `edit`, `agent_report`,
+    /// `ledger`, `question`, `dead_end`, `decision`, `claim`, `conflict`,
+    /// `compaction`, `consolidation`, `learning`.
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_from: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_trusted")]
+    pub trust: Trust,
+}
+
+fn is_trusted(trust: &Trust) -> bool {
+    *trust == Trust::Trusted
+}
+
+impl Event {
+    pub fn new(kind: &str, text: impl Into<String>) -> Self {
+        Self {
+            id: String::new(),
+            ts: String::new(),
+            session: String::new(),
+            kind: kind.to_string(),
+            text: text.into(),
+            data: Value::Null,
+            derived_from: Vec::new(),
+            trust: Trust::Trusted,
+        }
+    }
+
+    /// A user message or steer that reacted to the agent's earlier work, or
+    /// a command that went from failing to passing: the only signals
+    /// consolidation learns from.
+    pub fn is_verified_outcome(&self) -> bool {
+        match self.kind.as_str() {
+            "fail_to_pass" | "steer" => true,
+            "user" => self.data.get("followup").and_then(Value::as_bool).unwrap_or(false),
+            _ => false,
+        }
+    }
+}
+
+pub fn episodes_dir(root: &Path) -> PathBuf {
+    root.join("episodes")
+}
+
+fn short_session(session: &str) -> String {
+    let cleaned: String = session.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    if cleaned.is_empty() {
+        "session".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn safe_file_name(session: &str) -> String {
+    let name: String = session
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if name.is_empty() {
+        "session".to_string()
+    } else {
+        name
+    }
+}
+
+/// Events already logged for this session, across months (for resumed
+/// sessions, so ids keep counting up).
+fn existing_count(root: &Path, session: &str) -> u64 {
+    let file = format!("{}.jsonl", safe_file_name(session));
+    let Ok(months) = std::fs::read_dir(episodes_dir(root)) else {
+        return 0;
+    };
+    months
+        .flatten()
+        .map(|month| month.path().join(&file))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+        .sum()
+}
+
+/// Append an event to the store at `root` and return its id.
+pub fn append_at(root: &Path, session: &str, mem: &SessionMemory, mut event: Event) -> Option<String> {
+    let seq = {
+        let mut inner = mem.inner.lock().unwrap();
+        let next = match inner.next_seq {
+            Some(n) => n,
+            None => existing_count(root, session) + 1,
+        };
+        inner.next_seq = Some(next + 1);
+        next
+    };
+    let now = chrono::Utc::now();
+    event.id = format!("{}-{seq}", short_session(session));
+    event.ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    event.session = session.to_string();
+    let path = episodes_dir(root)
+        .join(now.format("%Y-%m").to_string())
+        .join(format!("{}.jsonl", safe_file_name(session)));
+    let line = serde_json::to_string(&event).ok()?;
+    append_line(&path, &line).ok()?;
+    if let Some(project) = root.parent().and_then(Path::parent) {
+        crate::context::exclude_private_dir_from_git(project);
+    }
+    Some(event.id)
+}
+
+/// Append an event for the agent behind `ctx` (project store).
+pub fn append(ctx: &ToolContext, event: Event) -> Option<String> {
+    append_at(&project_root(&ctx.cwd), &ctx.session_id, &ctx.state.memory, event)
+}
+
+/// Record a user prompt (or a steer typed mid-turn). A prompt that follows
+/// the agent's own work is a follow-up: a correction or redirection, and a
+/// verified signal for consolidation. Root agent only.
+pub fn record_user(state: &AppState, cwd: &Path, session: &str, depth: usize, text: &str, steer: bool) {
+    if depth > 0 || text.trim().is_empty() {
+        return;
+    }
+    let followup = state.memory.acted();
+    let mut event = Event::new(if steer { "steer" } else { "user" }, crate::tools::truncate_text(text.trim(), 4_000));
+    if !steer {
+        event.data = serde_json::json!({"followup": followup});
+    }
+    append_at(&project_root(cwd), session, &state.memory, event);
+}
+
+/// Before compaction summarizes `transcript`, keep it in the episode log
+/// so nothing summarized away is lost. Root agent only.
+pub fn record_compaction(state: &AppState, cwd: &Path, session: &str, depth: usize, number: usize, transcript: &str) -> Option<String> {
+    if depth > 0 {
+        return None;
+    }
+    let mut event = Event::new("compaction", crate::tools::truncate_text(transcript, 60_000));
+    event.data = serde_json::json!({"compaction": number});
+    if state.memory.tainted() {
+        event.trust = Trust::Untrusted;
+    }
+    append_at(&project_root(cwd), session, &state.memory, event)
+}
+
+/// Every event in a store, oldest month first, in file order.
+pub fn read_all(root: &Path) -> Vec<Event> {
+    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(episodes_dir(root))
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file() && e.path().extension().map(|x| x == "jsonl").unwrap_or(false))
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            out.extend(text.lines().filter_map(|line| serde_json::from_str::<Event>(line).ok()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_append_only_with_unique_ids_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".meccha/memory");
+        let mem = SessionMemory::default();
+        let a = append_at(&root, "abc-123", &mem, Event::new("command", "one")).unwrap();
+        let b = append_at(&root, "abc-123", &mem, Event::new("command", "two")).unwrap();
+        assert_ne!(a, b);
+        // A resumed session (fresh in-memory state) keeps counting.
+        let fresh = SessionMemory::default();
+        let c = append_at(&root, "abc-123", &fresh, Event::new("user", "three")).unwrap();
+        assert_eq!(c, "abc123-3");
+        let all = read_all(&root);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].text, "one");
+        assert!(!all[0].ts.is_empty());
+    }
+
+    #[test]
+    fn only_followups_steers_and_fixes_count_as_verified() {
+        let state = AppState::default();
+        let dir = tempfile::tempdir().unwrap();
+        record_user(&state, dir.path(), "s1", 0, "build me a thing", false);
+        state.memory.mark_acted();
+        record_user(&state, dir.path(), "s1", 0, "no, use the other API", false);
+        record_user(&state, dir.path(), "s1", 1, "subagent prompt", false);
+        let events = read_all(&project_root(dir.path()));
+        assert_eq!(events.len(), 2, "subagents do not write episodes");
+        assert!(!events[0].is_verified_outcome());
+        assert!(events[1].is_verified_outcome());
+        assert!(Event::new("fail_to_pass", "x").is_verified_outcome());
+        assert!(!Event::new("command", "x").is_verified_outcome());
+    }
+}

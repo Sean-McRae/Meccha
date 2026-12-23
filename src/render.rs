@@ -356,6 +356,27 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
 /// flushed in order.
 ///
 /// Headless text mode writes only the final answer to stdout. With
+/// One model call's prompt-cache use, when the server reports any:
+/// `prompt cache: 38.0k of 41.2k input tokens reused (92%) · 1.2k written`.
+pub fn cache_line(usage: &crate::provider::Usage) -> Option<String> {
+    let read = usage.cache_read_input_tokens;
+    let written = usage.cache_creation_input_tokens;
+    if read == 0 && written == 0 {
+        return None;
+    }
+    let prompt = usage.input_tokens + read + written;
+    let mut line = format!(
+        "prompt cache: {} of {} input tokens reused ({}%)",
+        theme::format_tokens(read as usize),
+        theme::format_tokens(prompt as usize),
+        (read * 100).checked_div(prompt).unwrap_or(0)
+    );
+    if written > 0 {
+        line.push_str(&format!(" · {} written", theme::format_tokens(written as usize)));
+    }
+    Some(line)
+}
+
 /// `--verbose`, tool and subagent activity goes to stderr (colored when stderr
 /// is a terminal), so pipes stay clean.
 /// `Connection lost · retrying in 30s (attempt 7)`; `secs` None means the
@@ -453,6 +474,11 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
             AgentEvent::AssistantMeta { model, stop_reason, usage } => {
+                if verbose_text {
+                    if let Some(line) = cache_line(&usage) {
+                        stderr_write(&format!("{}\n", muted(&format!("· {line}"))));
+                    }
+                }
                 message_meta = Some((model, stop_reason, usage));
             }
             AgentEvent::AssistantMessage(message) => {
@@ -697,10 +723,14 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                                 plain_stdout_write(&format!("{text}\n"));
                             }
                             if opts.verbose {
+                                let cached = match result.usage.cache_read_input_tokens {
+                                    0 => String::new(),
+                                    n => format!(" · {} read from the prompt cache", theme::format_tokens(n as usize)),
+                                };
                                 stderr_write(&format!(
                                     "{}\n",
                                     muted(&format!(
-                                        "{} turn{} · {} · {} in / {} out tokens",
+                                        "{} turn{} · {} · {} in / {} out tokens{cached}",
                                         result.num_turns,
                                         if result.num_turns == 1 { "" } else { "s" },
                                         theme::format_duration(result.duration_ms),
@@ -939,6 +969,29 @@ fn input_str<'a>(input: &'a serde_json::Value, key: &str) -> &'a str {
     input.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
 
+/// The citation check under an answer: one muted summary line, and when
+/// something is flagged a warning glyph and one wrapped row per claim.
+fn citation_footer_rows(message: &str, width: usize, color: bool) -> Vec<String> {
+    let flagged = message.contains("\nFlagged");
+    let width = width.saturating_sub(6).max(20);
+    let mut rows = Vec::new();
+    for (n, line) in message.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let item = line.trim_start().strip_prefix("- ");
+        for (i, part) in theme::wrap_plain(item.unwrap_or(line).trim(), width).into_iter().enumerate() {
+            let lead = match (n, i, item.is_some()) {
+                (0, 0, _) if flagged => theme::paint_hex(theme::WARNING, theme::glyph::WARN, color),
+                (0, 0, _) => theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
+                (_, 0, true) => "  -".to_string(),
+                (_, _, true) => "   ".to_string(),
+                _ => " ".to_string(),
+            };
+            let hex = if item.is_some() { theme::TEXT } else { theme::MUTED };
+            rows.push(format!("  {lead} {}", theme::paint_hex(hex, &part, color)));
+        }
+    }
+    rows
+}
+
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -972,6 +1025,12 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "EnterPlanMode" => ("Plan mode".into(), String::new()),
         "ExitPlanMode" => ("Exit plan mode".into(), String::new()),
         "ToolSearch" => ("ToolSearch".into(), flat(input_str(input, "query"))),
+        "MemorySearch" => ("Recall".into(), format!("\"{}\"", flat(input_str(input, "query")))),
+        "Memory" => ("Memory".into(), {
+            let action = input_str(input, "action").replace('_', " ");
+            let detail = ["text", "title", "key", "tried", "id"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");
+            if detail.is_empty() { action } else { format!("{action} · {}", flat(detail)) }
+        }),
         _ => {
             let verb = match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
                 Some((server, tool)) => format!("{server} - {tool} (MCP)"),
@@ -4186,6 +4245,11 @@ impl InteractiveUi {
         }
         self.end_thinking();
         self.end_text();
+        if message.starts_with("Citation check:") {
+            let rows = citation_footer_rows(message, self.width(), self.color);
+            self.print_block(&rows);
+            return;
+        }
         let lower = message.to_ascii_lowercase();
         let warn = ["warning", "failed", "error", "could not", "skipped", "blocked"]
             .iter()
@@ -4370,6 +4434,8 @@ impl InteractiveUi {
         }
         if let Some((_, attempt, _)) = &self.retry {
             hints.push((2, format!("attempt {attempt}")));
+        } else if crate::mission::waiting_for_answer() {
+            hints.push((2, "waiting for your answer".to_string()));
         } else if self.waiting_for_model() {
             // Nothing has arrived for a while: say so instead of showing a
             // token count that looks frozen.
@@ -4594,6 +4660,11 @@ impl InteractiveUi {
         for queued in crate::input::queued_commands() {
             let text = format!("↳ after turn: {}", flat(&queued));
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
+        }
+        // Questions waiting for the user and actions held for them: they
+        // can answer any time, mid-turn included.
+        for row in crate::mission::view() {
+            rows.push(theme::paint_hex(theme::WARNING, &clip(&row, width.saturating_sub(2)), color));
         }
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
@@ -5085,6 +5156,21 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_citation_footer_lists_each_flagged_claim_on_its_own_row() {
+        let clean = citation_footer_rows("Citation check: 2 sources cited; 1 of 1 quote found in pages fetched this session. Nothing flagged.", 120, false);
+        assert_eq!(clean.len(), 1);
+        assert!(clean[0].starts_with("  · Citation check: 2 sources"), "{clean:?}");
+        let flagged = citation_footer_rows(
+            "Citation check: 1 source cited; 0 of 1 quote found in pages fetched this session.\nFlagged (verify or drop these claims):\n- https://b.example/x: never fetched successfully (HTTP 404 via Bash (curl))",
+            120,
+            false,
+        );
+        assert_eq!(flagged.len(), 3, "{flagged:?}");
+        assert!(flagged[0].starts_with("  ⚠ Citation check"), "{flagged:?}");
+        assert!(flagged[2].starts_with("    - https://b.example/x: never fetched"), "{flagged:?}");
+    }
+
     fn plain(rows: &[String]) -> Vec<String> {
         rows.iter().map(|r| r.trim_end().to_string()).collect()
     }
@@ -5193,6 +5279,18 @@ mod tests {
         // The tail (where the verdict is) stays visible; the head collapses.
         assert_eq!(rows[1], "… +5 lines (ctrl+o to expand)");
         assert_eq!(rows.last().unwrap(), "boom");
+    }
+
+    #[test]
+    fn cache_use_is_reported_only_when_the_server_reports_it() {
+        let usage = |input, read, written| crate::provider::Usage {
+            input_tokens: input,
+            output_tokens: 10,
+            cache_read_input_tokens: read,
+            cache_creation_input_tokens: written,
+        };
+        assert_eq!(cache_line(&usage(500, 0, 0)), None);
+        assert_eq!(cache_line(&usage(400, 9_200, 400)).unwrap(), "prompt cache: 9.2k of 10k input tokens reused (92%) · 400 written");
     }
 
     #[test]

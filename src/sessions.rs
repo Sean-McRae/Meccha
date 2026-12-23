@@ -635,9 +635,12 @@ fn ended_mid_turn(messages: &mut Vec<Message>) -> bool {
     closed > 0 || messages.last().map(|m| m.role == "user").unwrap_or(false)
 }
 
+/// The result given to a call the session log left unanswered.
+pub const DANGLING_RESULT: &str = "This tool call did not finish: the session ended before it returned.";
+
 /// The note that opens the first turn after a session that stopped
 /// mid-turn is resumed.
-pub const RESUMED_NOTE: &str = "<session_resumed>\nThis session was restored after the previous run stopped mid-task (the process exited, the machine restarted, or the turn was cut off). The persisted mission, todos and tasks are in the system prompt. Tool calls that were running did not finish, and background processes from that run may be gone. Check the real state first (files, git status, running processes, background task logs), then carry on with the open work.\n</session_resumed>";
+pub const RESUMED_NOTE: &str = "<session_resumed>\nThis session was restored after the previous run stopped mid-task (the process exited, the machine restarted, or the turn was cut off). The persisted mission, todos and tasks are in the <turn_context> block. Tool calls that were running did not finish, and background processes from that run may be gone. Check the real state first (files, git status, running processes, background task logs), then carry on with the open work.\n</session_resumed>";
 
 /// Close tool calls that never got a result (a session killed mid-tool), so
 /// the history is valid for the next request. Missing results are added at
@@ -681,7 +684,7 @@ pub fn close_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
             .filter(|id| !answered.contains(id))
             .map(|id| Block::ToolResult {
                 tool_use_id: id,
-                content: "This tool call did not finish: the session ended before it returned.".to_string(),
+                content: DANGLING_RESULT.to_string(),
                 is_error: true,
             })
             .collect();
@@ -721,7 +724,7 @@ pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
             continue;
         }
         // Steering (`<steer>`) belongs to the running turn's prompt.
-        let text = message.text();
+        let text = message.prompt_text();
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.starts_with('<') {
             continue;

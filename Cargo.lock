@@ -822,7 +822,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "meccha"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -834,6 +834,7 @@ dependencies = [
  "ignore",
  "libc",
  "log",
+ "miniz_oxide",
  "regex",
  "reqwest",
  "rustyline",

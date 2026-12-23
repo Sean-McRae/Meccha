@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.6.2-a78bfa?style=for-the-badge" alt="Version 0.6.2" />
+  <img src="https://img.shields.io/badge/version-v0.7.0-a78bfa?style=for-the-badge" alt="Version 0.7.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -48,12 +48,12 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 
 ## Highlights
 
-- **One native binary.** No runtime, no daemon, no package manager at run time. `cargo build --release` produces a self-contained executable.
+- **One native binary.** No runtime and no package manager at run time; the background daemon for unattended missions is the same binary and entirely optional. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
 - **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 26 built-in tools, plus MCP tools with deferred `ToolSearch` loading.
 - **Interactive terminal UX.** A calm inline UI in the spirit of Claude Code: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
-- **Autonomous and domain-agnostic.** Meccha translates vague prompts into an explicit goal and acceptance criteria, restates the goal and smallest useful change, settles reversible choices without asking, and keeps working until the goal is met or a real blocker stops it. It uses the computer, installed programs, desktop automation utilities, and the internet through its tools. It supports isolated subagents and parallel swarms, shared mission and task state, an autonomous `/research` workflow with primary-source citations, persistent long-horizon missions with independent audits, compaction, and short-term plus topic-indexed long-term memory.
+- **Autonomous and domain-agnostic.** Meccha translates vague prompts into an explicit goal and acceptance criteria, restates the goal and smallest useful change, settles reversible choices without asking, and keeps working until the goal is met or a real blocker stops it. It uses the computer, installed programs, desktop automation utilities, and the internet through its tools. It supports isolated subagents and parallel swarms, shared mission and task state, an autonomous `/research` workflow with primary-source citations, persistent long-horizon missions that size themselves, never wait forever on you, and are audited against evidence, compaction that rebuilds from ground truth, lossless searchable memory, a daemon for missions that run for days or weeks, and a self-organizing swarm with a discovery mode for open problems. See [Long-horizon missions and memory](#long-horizon-missions-and-memory).
 - **Private by construction.** No accounts, no telemetry, no tracking, and no advertising. Config, sessions, and memory stay on your machine.
 - **Scriptable.** Headless text, JSON, and stream-JSON output; stream-JSON input; clear exit codes; `doctor --full` checks; and full session export.
 
@@ -345,6 +345,8 @@ meccha mcp list [--json]
 meccha skills [--json]
 meccha agents [--json]
 meccha init
+meccha mission "<goal>" [--mission-mode MODE] [--mission-model MODEL] [--cwd DIR] [--json]
+meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|resume ID
 meccha evolve --lesson "…"
 meccha evolve [--from-session ID|latest] [--name NAME] [--apply]
 meccha update [--source DIR]
@@ -458,16 +460,18 @@ This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own
 
 ### Long-horizon missions and memory
 
-Long or open-ended work often fails for two reasons: task state gets buried in a growing transcript, and the agent judges its own completion from plausible text instead of evidence. Meccha addresses both with a small local harness that stays agnostic and optional:
+Long runs fail through their state, not their stamina: false beliefs written into the agent's own notes, drift after finishing and waiting, claims that drift from reality, and old knowledge lost to compaction. Meccha keeps that state outside the conversation, tied to evidence, and rebuilds each fresh start from it. Simple requests stay ordinary fast turns: none of this adds prompt text or calls until a mission is running.
 
-- **Persistent mission ledger.** `/goal <goal>` or the native `GoalUpdate` tool creates a mission record in the session `.files/state.json` with the goal, acceptance criteria and their evidence, verified facts, artifacts, blockers, and next steps. It is injected into the system prompt every turn and survives context compaction, `--resume`, `/resume`, `/fork-session`, and restarts.
-- **Task persistence.** `TodoWrite`, `TaskCreate`, `TaskUpdate`, and `TaskStop` are saved to the same ledger, so session todos and managed tasks come back after resume instead of disappearing.
-- **Evidence-only completion.** A criterion cannot be marked done without evidence. A mission cannot be marked done while criteria remain open, or blocked without a recorded blocker.
-- **Bounded autonomy.** While an active mission has open criteria, next steps, todos, or tasks, Meccha nudges itself to continue instead of stopping at a plan or partial result: up to 3 times in a row without progress, with a fresh budget whenever the open work changed. A genuinely blocked mission stops and asks for the missing user input or authorization.
-- **Independent audit.** When the work looks complete, an isolated read-only `test-runner` audit inspects the real workspace against the mission and criteria. If it reports gaps, those findings go back to the agent for another pass (up to 2 audit rounds); if it confirms completion, the mission is marked done. Audit failure warns instead of pretending the work is verified.
-- **No step limits.** Agents and subagents work until the task is done; `--max-turns` is opt-in. See [Long-running autonomous work](#long-running-autonomous-work) for what keeps a run alive for days.
+- **Missions size themselves.** Before big work the agent estimates the job; hours or more and it promotes the request to a mission with a charter (goal, acceptance criteria, non-goals, budget) and says so in one line. `/mission <goal>` starts one yourself (`/goal` is an alias); `/mission edit|pause|resume|tighten|stop` steer it, and anything you type mid-mission steers it at once. `/quick` runs a side request ahead of the mission.
+- **Done means evidence.** A criterion counts as met only with observed evidence: a recorded tool result, a file hash, a command and its exit code, or a fetched URL with a verbatim quote. Meccha keeps its own measured record beside the agent's claims, can hold sealed checks the agent cannot read (`/goal seal`), and a fresh auditor re-runs the checks: met, not met (with gaps), or impossible (with the reason). When it is genuinely done it stops and says what more effort would buy.
+- **Never blocked on you, never idle.** Questions have a deadline (5 minutes attended, immediate unattended). After it, independent advisers answer without seeing each other, a fresh judge decides, and a split goes to the most reversible option; each decision is logged with a rollback point you can overrule (`/mission decisions`, `overrule`). Only reversible in-project choices are decided this way: pushes, deploys, messages, spending and deletions outside the project wait for you in `/mission held`. While the goal is unmet the agent always works on something: when everything left waits on you, it prepares each option of a pending decision in its own worktree.
+- **Shifts.** Every compaction, milestone and wake-up rebuilds the context from ground truth (charter, ledger evidence, git state, measured record), then checks the previous handoff against it.
+- **Memory that loses nothing.** An append-only episode log, notes stamped with their sources and flagged when stale, registers of questions, dead ends and decisions, a small capped index, and `MemorySearch` (BM25) over all of it, per project and globally for your machine and preferences (`/memory`). Web-derived memory is marked untrusted and never treated as instructions.
+- **Research.** A keyless search chain that detects blocking and ranks first-party sources, package-registry answers, readable page extraction with a cache, and citation checks on every answer against the pages actually fetched.
+- **The daemon.** `meccha mission "<goal>"` runs a mission in the background (`meccha daemon status`), surviving the terminal closing. Waiting agents hold no model slot and wake on a job exit, a file change, a time, or the provider coming back; tool calls are journaled for crash recovery; budgets are paced; a daily `/digest` reports claimed against observed. Opening `meccha` attaches to its missions.
+- **Organization and discovery.** Big missions can run as an organization (`/org`): a steward plans cycles on a board with leases, workers write in their own worktrees behind check-gated merges, and specialists keep their own memory. Discovery mode opens each line of work with a prediction and a kill condition, buries dead lines in a graveyard that blocks re-proposals, and keeps a plain control arm to prove the elaborate loop is earning its budget.
 
-Memory stays local and inspectable: project and user memory files, durable lessons (`.meccha/lessons.jsonl`), reusable skills, and the append-only facts/evidence inside the mission ledger. No embedding service, vector database, account, or external memory daemon is required. The design borrows proven long-horizon patterns: explicit task state outside execution, fresh-context verification, evidence-gated status updates, and recording facts/decisions next to their source instead of trusting a summary.
+Memory stays local and inspectable: plain files under `.meccha/`, no embedding service, vector database, account, or external memory daemon. Design and research: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`.
 
 ![Persistent mission ledger at 80 columns](docs/screenshots/long-horizon-goal.png)
 

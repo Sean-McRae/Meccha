@@ -137,7 +137,7 @@ fn memory_command(agent: &mut Agent, color: bool) {
             .collect();
         out_list(&list, color);
         write_out("\n");
-        out_note("All of it loads in every session · # <lesson> remembers one thing", color);
+        out_note("All of it loads in every session · # <lesson> remembers one thing · /memory index, open, search", color);
         return;
     }
     let question = "Loaded in every session · enter opens a file or removes a lesson";
@@ -176,6 +176,119 @@ fn memory_command(agent: &mut Agent, color: bool) {
                 Err(err) => out_err(&format!("Could not remove the lesson: {err:#}"), color),
             }
         }
+    }
+}
+
+/// Plain text from the memory module, one wrapped line at a time:
+/// `##`/`###` lines as bold headings, `>` quotes muted.
+fn out_memory_text(text: &str, color: bool) {
+    let width = out_width().saturating_sub(6).max(20);
+    let mut blank = true;
+    for line in text.lines() {
+        let label = (line.ends_with(':') && !line.starts_with(['-', ' ', '>'])).then(|| line.trim_end_matches(':'));
+        if let Some(title) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or(label) {
+            if !blank {
+                write_out("\n");
+            }
+            out_heading(title, color);
+            blank = false;
+            continue;
+        }
+        if line.trim().is_empty() {
+            if !blank {
+                write_out("\n");
+            }
+            blank = true;
+            continue;
+        }
+        {
+            let tone = if line.starts_with('>') || line.starts_with(' ') { theme::MUTED } else { theme::TEXT };
+            let (first, rest) = if line.starts_with(' ') {
+                ("       ", "       ")
+            } else if line.starts_with("- ") {
+                ("    ", "      ")
+            } else {
+                ("    ", "    ")
+            };
+            for (i, part) in theme::wrap_plain(line.trim_start(), width).into_iter().enumerate() {
+                let lead = if i == 0 { first } else { rest };
+                write_out(&format!("{lead}{}\n", theme::paint_hex(tone, &part, color)));
+            }
+        }
+        blank = false;
+    }
+}
+
+/// Memory text for the terminal: store paths shown short, like elsewhere.
+fn short_memory_paths(text: &str, cwd: &Path, config_dir: &Path) -> String {
+    let mut out = text.replace(&format!("{}/", cwd.display()), "");
+    let cfg = config_dir.display().to_string();
+    out = out.replace(&cfg, &nice_path(config_dir, cwd));
+    out
+}
+
+/// `/memory [index|open|search <words>|consolidate|inbox]`.
+async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
+    use crate::memory;
+    let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
+    let cwd = agent.runtime.cwd.clone();
+    let config_dir = agent.tool_context().config_dir;
+    let root = memory::project_root(&cwd);
+    match sub.to_ascii_lowercase().as_str() {
+        "" => memory_command(agent, color),
+        "index" | "view" => {
+            let limits = agent.runtime.loaded.settings.memory.limits();
+            let now = chrono::Utc::now();
+            let views = memory::view::layered(&config_dir, &cwd, &limits, now);
+            if views.is_empty() {
+                out_note("No memory index yet · notes under .meccha/memory/ and its INDEX.md show here", color);
+            } else {
+                out_memory_text(&short_memory_paths(&views.join("\n\n"), &cwd, &config_dir), color);
+                write_out("\n");
+                out_note("This is what loads into a new session · /memory open lists every register", color);
+            }
+        }
+        "open" | "registers" => {
+            let text = memory::tool::list(&root);
+            if text.starts_with("No questions") {
+                out_note("No questions, dead ends, decisions or claims yet · the Memory tool records them", color);
+            } else {
+                out_memory_text(&text, color);
+            }
+        }
+        "search" => {
+            if rest.is_empty() {
+                out_usage("/memory search <words>", color);
+                return;
+            }
+            let corpus = memory::search::Corpus::for_project(&cwd, &config_dir);
+            out_memory_text(&memory::search::search(&corpus, rest, None, 10), color);
+        }
+        "consolidate" => {
+            out_note("Consolidating memory…", color);
+            let model = agent.model.clone();
+            match memory::consolidate::run(&agent.tool_context(), &model).await {
+                Ok(report) if report.skipped.is_some() && report.merged.merged == 0 => {
+                    out_note("Nothing new to consolidate · learnings come only from corrections and fixed failures", color);
+                }
+                Ok(report) => {
+                    out_ok(&format!("Memory consolidated · {}", report.summary()), color);
+                    for line in report.learnings.iter().chain(report.merged.conflicts.iter()) {
+                        write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, &shorten(line, out_width().saturating_sub(6)), color)));
+                    }
+                }
+                Err(err) => out_err(&format!("Could not consolidate memory: {err:#}"), color),
+            }
+        }
+        "inbox" | "merge" => {
+            let text = memory::tool::merge(&agent.tool_context());
+            if text.starts_with("The inbox is empty") {
+                out_note("The inbox is empty · subagents' memory proposals land here", color);
+            } else {
+                out_memory_text(&text, color);
+            }
+        }
+        _ => out_usage("/memory [index|open|search <words>|consolidate|inbox]", color),
     }
 }
 
@@ -252,7 +365,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         .filter(|(_, m)| is_user_prompt(m))
         .map(|(index, m)| RewindPoint {
             index,
-            prompt: m.text().trim().to_string(),
+            prompt: m.prompt_text().trim().to_string(),
             time: None,
             changes: 0,
             files: Vec::new(),
@@ -588,9 +701,11 @@ fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::Pr
         format!("{} in", theme::format_tokens(usage.input_tokens as usize)),
         format!("{} out", theme::format_tokens(usage.output_tokens as usize)),
     ];
-    let cached = usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
-    if cached > 0 {
-        parts.push(format!("{} cached", theme::format_tokens(cached as usize)));
+    if usage.cache_read_input_tokens > 0 {
+        parts.push(format!("{} cache read", theme::format_tokens(usage.cache_read_input_tokens as usize)));
+    }
+    if usage.cache_creation_input_tokens > 0 {
+        parts.push(format!("{} cache write", theme::format_tokens(usage.cache_creation_input_tokens as usize)));
     }
     let cost = match pricing {
         Some(pricing) => format_cost(usage.cost_usd(pricing)),
@@ -1138,25 +1253,14 @@ pub(crate) async fn handle_slash(
             );
             run_one_interactive_turn(agent, &prompt, verbose, color).await;
         }
-        "goal" | "mission" => {
-            let trimmed = args.trim();
-            match trimmed.to_ascii_lowercase().as_str() {
-                "" | "status" | "show" => print_mission(agent, color),
-                "clear" | "off" | "reset" | "stop" => {
-                    if agent.state.mission.lock().unwrap().is_none() {
-                        out_note("No goal set", color);
-                    } else {
-                        agent.clear_mission()?;
-                        out_ok("Goal cleared · todos and tasks remain", color);
-                    }
-                }
-                "help" => {
-                    out_usage("/goal <goal> · /goal status · /goal clear", color);
-                }
-                _ => {
-                    agent.set_mission_goal(trimmed)?;
-                    out_ok("Goal set · Meccha keeps working until an audit confirms it is met", color);
-                }
+        "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
+        "org" => org::org_command(agent, args, color)?,
+        "answer" => answer_command(agent, args, verbose, color).await?,
+        "quick" | "btw" => {
+            if args.trim().is_empty() {
+                out_usage("/quick <request> · a side request; a running mission resumes after it", color);
+            } else {
+                run_one_interactive_turn(agent, args.trim(), verbose, color).await;
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
@@ -1244,7 +1348,7 @@ pub(crate) async fn handle_slash(
                 write_out(&theme::status_note(&usage_line(&usage, pricing, was_resumed()), color));
             }
         }
-        "memory" => memory_command(agent, color),
+        "memory" => memory_subcommand(agent, args, color).await,
         "skills" => {
             if agent.runtime.loaded.skills.is_empty() {
                 out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);
@@ -1317,6 +1421,27 @@ pub(crate) async fn handle_slash(
                         None => print_subagent_list(&records, color),
                     }
                 }
+            }
+        }
+        "digest" => {
+            let state_dir = crate::daemon::state_dir();
+            match crate::daemon::digest::latest(&state_dir) {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    crate::daemon::digest::mark_seen(&state_dir, &path);
+                    for line in text.lines() {
+                        let shown = if let Some(h) = line.strip_prefix("## ") {
+                            theme::paint_bold(theme::TEXT, h, color)
+                        } else if let Some(h) = line.strip_prefix("# ") {
+                            theme::paint_bold(theme::TEXT, h, color)
+                        } else {
+                            line.to_string()
+                        };
+                        write_out(&format!("  {shown}\n"));
+                    }
+                    out_note(&format!("Saved at {}", path.display()), color);
+                }
+                None => out_note("No digest yet · the daemon writes one each day its missions changed (meccha daemon start)", color),
             }
         }
         "transcript" => {

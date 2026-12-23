@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context as _, Result};
 
 use meccha::agent::{create_main_agent, estimate_tokens, Agent, AgentEvent, TurnResult};
 use meccha::cli::{
-    Cli, CliCommand, ConfigAction, EvolveArgs, McpAction, SessionsAction, SetProviderArgs,
+    Cli, CliCommand, ConfigAction, DaemonAction, EvolveArgs, McpAction, SessionsAction, SetProviderArgs,
 };
 use meccha::config::{
     config_dir, config_file, load_app_config, resolve_provider, resolve_user_path, save_app_config,
@@ -325,6 +325,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         auto_verify,
         verbose: cli.verbose,
         interactive,
+        unattended: !interactive,
         max_turns,
         max_total_tokens: cli.max_total_tokens,
         max_budget_usd: cli.max_budget_usd,
@@ -1338,6 +1339,158 @@ async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     Ok(0)
 }
 
+// ── Daemon ──────────────────────────────────────────────────────────────
+
+fn hours_text(h: f64) -> String {
+    if h < 1.0 {
+        format!("{:.0}m", h * 60.0)
+    } else {
+        format!("{h:.1}h")
+    }
+}
+
+fn daemon_status_text(status: &Value, color: bool) -> String {
+    let mut out = String::new();
+    let slots = &status["slots"];
+    out.push_str(&cli_out::check_row(
+        cli_out::Check::Ok,
+        "Daemon running",
+        None,
+        &format!(
+            "pid {} · {} of {} slots in use · {} agents in memory",
+            status["pid"], slots["in_use"], slots["capacity"], status["live_agents"]
+        ),
+        color,
+    ));
+    let missions = status["missions"].as_array().cloned().unwrap_or_default();
+    if missions.is_empty() {
+        out.push_str(&cli_out::muted("  No missions · start one with `meccha mission \"<goal>\"`\n", color));
+        return out;
+    }
+    out.push('\n');
+    let rows: Vec<Vec<String>> = missions
+        .iter()
+        .rev()
+        .map(|m| {
+            let mut detail = String::new();
+            if let Some(w) = m["waits"].as_array().and_then(|w| w.first()).and_then(Value::as_str) {
+                detail = format!("wakes {w}");
+            }
+            if let Some(a) = m["attention"].as_str() {
+                detail = a.to_string();
+            }
+            if m["held"].as_u64().unwrap_or(0) > 0 {
+                detail = format!("{} held for you · {detail}", m["held"]);
+            }
+            vec![
+                m["id"].as_str().unwrap_or("").chars().take(8).collect(),
+                m["status"].as_str().unwrap_or("").to_string(),
+                hours_text(m["spend"]["hours"].as_f64().unwrap_or(0.0)),
+                cli_out::first_sentence(m["goal"].as_str().unwrap_or("")),
+                detail,
+            ]
+        })
+        .collect();
+    out.push_str(&cli_out::table(&["ID", "STATUS", "WORKED", "GOAL", "DETAIL"], &rows, &[false, false, true, false, false], color));
+    out
+}
+
+/// A mission id from a unique prefix.
+fn resolve_mission_id(state_dir: &Path, prefix: &str) -> Result<String> {
+    let status = meccha::daemon::client::request(state_dir, &json!({"op": "status"}))?;
+    let ids: Vec<String> = status["missions"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let matches: Vec<&String> = ids.iter().filter(|id| id.starts_with(prefix)).collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Ok(prefix.to_string()), // an agent id, or the daemon says it is unknown
+        _ => Err(anyhow!("'{prefix}' matches {} missions · give more of the id", matches.len())),
+    }
+}
+
+async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
+    use meccha::daemon::client;
+    let state_dir = meccha::daemon::state_dir();
+    let not_running = || anyhow!("the daemon is not running · start it with `meccha daemon start`");
+    match action {
+        DaemonAction::Serve => meccha::daemon::server::serve().await,
+        DaemonAction::Supervise => client::supervise().await,
+        DaemonAction::Start => {
+            let (pid, started) = tokio::task::spawn_blocking(move || client::start(&state_dir)).await??;
+            let line = if started { format!("Daemon started · pid {pid}") } else { format!("Daemon already running · pid {pid}") };
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
+            println!("{}", cli_out::muted("  It keeps running after this terminal closes · meccha daemon status", color));
+            Ok(0)
+        }
+        DaemonAction::Stop => {
+            if tokio::task::spawn_blocking(move || client::stop(&state_dir)).await?? {
+                print!("{}", cli_out::check_row(cli_out::Check::Ok, "Daemon stopped", None, "", color));
+                println!("{}", cli_out::muted("  Running missions resume when it starts again", color));
+            } else {
+                println!("{}", cli_out::muted("  The daemon was not running", color));
+            }
+            Ok(0)
+        }
+        DaemonAction::Status { json } => {
+            let status = match client::request(&state_dir, &json!({"op": "status"})) {
+                Ok(status) => status,
+                Err(_) if json => {
+                    print_json(&json!({"running": false}));
+                    return Ok(1);
+                }
+                Err(_) => {
+                    print!("{}", cli_out::check_row(cli_out::Check::Info, "Daemon not running", None, "", color));
+                    println!("{}", cli_out::muted("  Start it with `meccha daemon start`", color));
+                    return Ok(1);
+                }
+            };
+            if json {
+                print_json(&status);
+            } else {
+                print!("{}", daemon_status_text(&status, color));
+            }
+            Ok(0)
+        }
+        DaemonAction::Steer { id, text } => {
+            let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
+            client::steer(&state_dir, &id, &text.join(" "))?;
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Sent", None, &id.chars().take(8).collect::<String>(), color));
+            Ok(0)
+        }
+        DaemonAction::Cancel { id } => {
+            let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
+            client::stop_agent(&state_dir, &id)?;
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission stopped", None, &id.chars().take(8).collect::<String>(), color));
+            Ok(0)
+        }
+        DaemonAction::Resume { id } => {
+            let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
+            client::request(&state_dir, &json!({"op": "resume", "id": id}))?;
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission resumed", None, &id.chars().take(8).collect::<String>(), color));
+            Ok(0)
+        }
+    }
+}
+
+fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, json_out: bool, color: bool) -> Result<i32> {
+    use meccha::daemon::client;
+    let state_dir = meccha::daemon::state_dir();
+    let (_, started) = client::start(&state_dir)?;
+    let spec = meccha::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true };
+    let mission = client::submit(&state_dir, &spec)?;
+    if json_out {
+        print_json(&mission);
+        return Ok(0);
+    }
+    let id: String = mission["id"].as_str().unwrap_or("").chars().take(8).collect();
+    let detail = if started { "daemon started" } else { "" };
+    print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
+    println!("{}", cli_out::muted("  Runs unattended · watch and steer it in `meccha` · meccha daemon status", color));
+    Ok(0)
+}
+
 fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
     if let Some(name) = &cli.agent {
         let def = agent
@@ -1639,6 +1792,16 @@ async fn run(mut cli: Cli) -> Result<i32> {
             run_init(&resolve_cwd(&cli)?, color)?;
             return Ok(0);
         }
+        Some(CliCommand::Daemon { .. }) | Some(CliCommand::Mission { .. }) => {
+            quiet_broken_pipes();
+            return match command {
+                Some(CliCommand::Daemon { action }) => run_daemon(action, color).await,
+                Some(CliCommand::Mission { goal, mission_model, mission_mode, json }) => {
+                    run_mission(&resolve_cwd(&cli)?, goal.join(" "), mission_model, mission_mode, json, color)
+                }
+                _ => unreachable!(),
+            };
+        }
         Some(CliCommand::Sessions { .. }) | Some(CliCommand::Config { .. }) => {
             quiet_broken_pipes();
             let cwd = resolve_cwd(&cli)?;
@@ -1754,6 +1917,8 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 Ok(0)
             }
             CliCommand::Update { .. }
+            | CliCommand::Daemon { .. }
+            | CliCommand::Mission { .. }
             | CliCommand::Version
             | CliCommand::Init
             | CliCommand::Sessions { .. }

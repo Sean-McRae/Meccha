@@ -1380,7 +1380,8 @@ pub fn status_hex(status: &str) -> &'static str {
     match status {
         "done" => theme::SUCCESS,
         "running" => theme::BRAND,
-        "interrupted" => theme::WARNING,
+        "interrupted" | "needs you" => theme::WARNING,
+        "parked" | "queued" => theme::MUTED,
         _ => theme::ERROR,
     }
 }

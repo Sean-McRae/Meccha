@@ -1,0 +1,316 @@
+//! Missions and the absent human, end to end against the mock model server.
+
+use super::*;
+use crate::mission::MissionSettings;
+use crate::mock_server::{MockServer, Reply};
+
+/// A main agent on a mock server with these mission settings.
+fn agent_with(dir: &Path, url: &str, unattended: bool, missions: MissionSettings) -> Agent {
+    crate::daemon::notify::silence_for_tests();
+    let mut runtime = crate::tools::tests::test_runtime(dir, url, 200_000, usize::MAX);
+    {
+        let rt = Arc::get_mut(&mut runtime).expect("fresh runtime");
+        rt.unattended = unattended;
+        rt.loaded.settings.missions = missions;
+    }
+    let mut agent = Agent::build(
+        runtime.clone(),
+        runtime.permissions.clone(),
+        Arc::new(AppState::default()),
+        None,
+        format!("mission-test-{}", uuid::Uuid::new_v4().simple()),
+        dir.join(".meccha-test/session"),
+        Vec::new(),
+        Arc::new(crate::ui::DenyPrompter),
+        false,
+        0,
+        usize::MAX,
+        "You are a test agent.".to_string(),
+        "test".to_string(),
+        None,
+        Vec::new(),
+    );
+    agent.max_turns = 60;
+    agent
+}
+
+fn tool(name: &str, input: Value) -> Reply {
+    Reply::Tool { name: name.into(), input }
+}
+
+fn text(t: &str) -> Reply {
+    Reply::Text(t.into())
+}
+
+fn results(agent: &Agent) -> Vec<(String, bool)> {
+    agent
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { content, is_error, .. } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notices(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::Notice(n) = event {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn store_question(default: &str, extra: Value) -> Value {
+    let mut q = json!({
+        "question": "Which store should the cache use?",
+        "header": "Store",
+        "options": [
+            {"label": "Postgres", "description": "the existing db", "reversible": false},
+            {"label": "SQLite", "description": "a local file", "reversible": true},
+            {"label": "Memory", "description": "nothing persisted"}
+        ],
+        "default": default,
+        "impact": "divergent",
+    });
+    if let (Some(q), Some(extra)) = (q.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra {
+            q.insert(k.clone(), v.clone());
+        }
+    }
+    json!({"questions": [q]})
+}
+
+fn goal(criteria: &[&str]) -> Reply {
+    let criteria: Vec<Value> = criteria.iter().map(|c| json!({"text": c})).collect();
+    tool("GoalUpdate", json!({"goal": "Add a cache to the service", "criteria": criteria}))
+}
+
+#[tokio::test]
+async fn a_turn_without_a_mission_sends_nothing_extra() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![text("4")]).await;
+    let mut agent = agent_with(dir.path(), &server.url, false, MissionSettings::default());
+    let result = agent.run_turn("what is 2+2?", &None).await;
+    assert_eq!(result.subtype, "success");
+    let bodies = server.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "one model call, nothing else");
+    // The turn context is the date line alone: no ledger, charter, rules,
+    // questions or steering.
+    let context = agent.turn_context();
+    let expected = format!(
+        "{}\nCurrent date: {}. Live harness state, refreshed on every request (not written by the user).\n{}",
+        crate::provider::TURN_CONTEXT_OPEN,
+        chrono::Local::now().format("%Y-%m-%d (%A)"),
+        crate::provider::TURN_CONTEXT_CLOSE
+    );
+    assert_eq!(context, expected);
+    let last = bodies[0]["messages"].as_array().unwrap().last().unwrap().to_string();
+    for absent in ["mission", "Charter", "Steering", "Questions waiting", "Held for"] {
+        assert!(!last.contains(absent), "{absent} in {last}");
+    }
+    assert!(crate::mission::view().iter().all(|r| !r.contains("mission-test")));
+}
+
+#[tokio::test]
+async fn self_promotion_writes_a_charter_and_announces_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"goal": "Port the service to async", "criteria": [{"text": "cargo test passes"}], "charter": {"estimate": "~3h", "nonGoals": ["no new features"], "budgetMinutes": 240}})),
+        tool("GoalUpdate", json!({"charter": {"estimate": "~4h"}})),
+        tool("Bash", json!({"command": "true"})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "cargo test passes", "status": "done", "proof": [{"command": "true"}]}], "status": "done"})),
+        text("Ported."),
+        text("AUDIT: MET\nVerified: all"),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, false, MissionSettings::default());
+    let (tx, mut rx) = unbounded_channel();
+    agent.run_turn("Port the whole service to async.", &Some(tx)).await;
+    let notices = notices(&mut rx);
+    let announced: Vec<&String> = notices.iter().filter(|n| n.starts_with("Running this as a mission")).collect();
+    assert_eq!(announced, vec!["Running this as a mission (est. ~3h) · /mission tighten to keep it small"], "{notices:?}");
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    let charter = mission.ext.charter.clone().unwrap();
+    assert!(charter.promoted);
+    assert_eq!((charter.version, charter.estimate.as_str(), charter.budget_minutes), (2, "~4h", Some(240)));
+    assert_eq!(charter.non_goals, vec!["no new features".to_string()]);
+    assert_eq!(mission.status, "done", "a small mission just finishes");
+    // The charter reached the model through the turn context.
+    let bodies = server.bodies.lock().unwrap();
+    assert!(bodies[1].to_string().contains("Charter v1 · estimate ~3h"), "{}", bodies[1]);
+}
+
+#[tokio::test]
+async fn a_pending_question_returns_at_once_and_its_default_applies_at_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = MissionSettings { question_deadline_secs: Some(1), max_inline_wait_secs: Some(0), ..Default::default() };
+    let server = MockServer::start(vec![
+        goal(&["store chosen"]),
+        tool("AskUserQuestion", store_question("SQLite", json!({}))),
+        // Keeps working while the question waits.
+        tool("Bash", json!({"command": "sleep 1.3"})),
+        // Deadline passed: three advisers and a judge, none with a usable answer.
+        text("hard to say"),
+        text("no idea"),
+        text("could be anything"),
+        text("unclear"),
+        text("Using SQLite as decided."),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, false, settings);
+    let started = Instant::now();
+    agent.run_turn("Add a cache.", &None).await;
+    let results = results(&agent);
+    assert!(results[1].0.contains("does not wait for an answer") && results[1].0.contains("Q1 pending"), "{:?}", results[1]);
+    assert!(started.elapsed().as_secs() < 30);
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    let q = &mission.ext.questions[0];
+    assert_eq!((q.status.as_str(), q.answer.as_str(), q.answered_by.as_str()), ("decided", "SQLite", "collective"));
+    let d = &mission.ext.decisions[0];
+    assert_eq!(d.decision, "SQLite");
+    assert!(d.judge.contains("default applies"), "{}", d.judge);
+    assert_eq!(d.votes.len(), 3);
+    assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
+    assert!(agent.messages.iter().any(|m| m.text().contains("<question-decided id=\"Q1\"")));
+}
+
+#[tokio::test]
+async fn the_collective_decides_independently_and_an_overrule_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![
+        goal(&["store chosen"]),
+        tool("Bash", json!({"command": "echo one > notes.txt"})),
+        tool("AskUserQuestion", store_question("Postgres", json!({}))),
+        // Unattended: decided at once by three advisers, then a judge.
+        text("Read the config.\nCHOICE: Postgres\nWHY: reason-alpha"),
+        text("CHOICE: SQLite\nWHY: reason-beta"),
+        text("CHOICE: 3\nWHY: reason-gamma"),
+        text("CHOICE: Postgres\nWHY: judge-reason"),
+        // Acting on the decision.
+        tool("Bash", json!({"command": "echo two > notes.txt && echo cache > cache.txt"})),
+        text("Done with SQLite."),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, true, MissionSettings::default());
+    agent.run_turn("Add a cache.", &None).await;
+    let bodies = server.bodies.lock().unwrap().clone();
+    let find = |needle: &str| bodies.iter().position(|b| b.to_string().contains(needle)).unwrap_or_else(|| panic!("no request with {needle}"));
+    let (a1, a2, a3) = (find("adviser 1 of 3"), find("adviser 2 of 3"), find("adviser 3 of 3"));
+    let judge = find("You are the judge");
+    // Each adviser saw the question, never another adviser's answer.
+    assert!(!bodies[a2].to_string().contains("reason-alpha"));
+    let third = bodies[a3].to_string();
+    assert!(!third.contains("reason-alpha") && !third.contains("reason-beta"));
+    assert!(bodies[a1].to_string().contains("Which store should the cache use?"));
+    let judged = bodies[judge].to_string();
+    assert!(judged.contains("reason-alpha") && judged.contains("reason-beta") && judged.contains("reason-gamma"));
+    // A three-way split: the option easiest to undo wins over the judge.
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    let d = mission.ext.decisions[0].clone();
+    assert_eq!(d.decision, "SQLite", "{}", d.judge);
+    assert!(d.judge.contains("split"), "{}", d.judge);
+    assert_eq!(d.votes.iter().map(|v| v.choice.as_str()).collect::<Vec<_>>(), vec!["Postgres", "SQLite", "Memory"]);
+    // Logged in the decision register with its checkpoint.
+    let register = std::fs::read_to_string(dir.path().join(".meccha/memory").join(&d.register)).unwrap();
+    assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("checkpoint"), "{register}");
+    assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
+    assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap().trim(), "two");
+    // The user returns and overrules it: back to the checkpoint.
+    let message = agent.overrule("D1", "Postgres").unwrap();
+    assert!(message.contains("rolled back") && message.contains("\"Postgres\""), "{message}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap().trim(), "one");
+    assert!(!dir.path().join("cache.txt").exists());
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    assert_eq!(mission.ext.decisions[0].overruled, "Postgres");
+    assert_eq!(mission.ext.questions[0].answer, "Postgres");
+    assert!(agent.overrule("D1", "Memory").is_err(), "overruled once");
+}
+
+#[tokio::test]
+async fn an_external_action_is_held_for_the_user_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![
+        goal(&["released"]),
+        tool("Bash", json!({"command": "git push origin main && touch pushed.txt"})),
+        tool("Bash", json!({"command": "touch local.txt"})),
+        text("Prepared the release; the push waits for you."),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, true, MissionSettings::default());
+    agent.run_turn("Release it.", &None).await;
+    let results = results(&agent);
+    assert!(results[1].1 && results[1].0.contains("Held for the user"), "{:?}", results[1]);
+    assert!(!dir.path().join("pushed.txt").exists(), "a held action never runs");
+    assert!(dir.path().join("local.txt").exists(), "work continued elsewhere");
+    let held = crate::daemon::held::pending(&agent.session_dir);
+    assert_eq!(held.len(), 1);
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    assert_eq!(mission.ext.held[0].id, held[0].id);
+    assert!(mission.ext.held[0].reason.contains("pushes"));
+}
+
+#[tokio::test]
+async fn a_steer_is_logged_and_reaches_subagents_and_a_quick_request_is_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![
+        tool("Agent", json!({"description": "look around", "prompt": "List the files.", "subagent_type": "Explore"})),
+        text("found two files"),
+        text("Done."),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, false, MissionSettings::default());
+    agent.set_mission_goal("Tidy the repo").unwrap();
+    crate::mission::steer(&agent.session_id, "use tabs, not spaces");
+    crate::mission::steer(&agent.session_id, "/btw what is the date?");
+    agent.run_turn("Go.", &None).await;
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    assert!(mission.ext.log.iter().any(|e| e.kind == "steer" && e.text == "use tabs, not spaces"), "{:?}", mission.ext.log);
+    assert!(mission.ext.log.iter().any(|e| e.kind == "quick" && e.text == "what is the date?"));
+    assert!(agent.messages.iter().any(|m| m.text().contains("<quick_request>\nwhat is the date?")));
+    let bodies = server.bodies.lock().unwrap();
+    let sub = bodies.iter().find(|b| b["system"].to_string().contains("Explore") || b.to_string().contains("List the files.")).unwrap().to_string();
+    assert!(sub.contains("use tabs, not spaces"), "the subagent sees the steering: {sub}");
+}
+
+#[tokio::test]
+async fn tighten_wraps_up_and_finishes_with_the_final_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![
+        goal(&["all endpoints cached", "benchmarks run"]),
+        text("Finished the in-flight endpoint."),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, false, MissionSettings::default());
+    agent.set_mission_goal("Add a cache to the service").unwrap();
+    crate::mission::control(&agent.session_id, crate::mission::Control::Tighten);
+    let result = agent.run_turn("Keep going.", &None).await;
+    assert!(result.result.contains("Mission report · tightened by the user"), "{}", result.result);
+    assert_eq!(server.bodies.lock().unwrap().len(), 2, "no continuation after tighten");
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    assert_eq!(mission.status, "stopped");
+}
+
+#[tokio::test]
+async fn never_idle_the_continuation_still_fires_and_names_the_order_when_blocked_on_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = MissionSettings { max_inline_wait_secs: Some(0), ..Default::default() };
+    let server = MockServer::start(vec![
+        goal(&["store chosen"]),
+        tool("AskUserQuestion", store_question("SQLite", json!({"blocks": ["C1"]}))),
+        text("Waiting for the user to answer."),
+    ])
+    .await;
+    let mut agent = agent_with(dir.path(), &server.url, false, settings);
+    let (tx, mut rx) = unbounded_channel();
+    agent.run_turn("Add a cache.", &Some(tx)).await;
+    let notices = notices(&mut rx);
+    assert!(notices.iter().any(|n| n.starts_with("Goal not met yet")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.starts_with("Question pending · Q1 Store")), "{notices:?}");
+    let continuation = agent.messages.iter().map(|m| m.text()).find(|t| t.contains("<mission_continuation>")).expect("continuation");
+    assert!(continuation.contains("Everything left waits on the human"), "{continuation}");
+    assert!(continuation.contains("question Q1 pending"), "{continuation}");
+}

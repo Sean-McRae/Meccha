@@ -191,8 +191,13 @@ fn is_edit_tool(tool: &str) -> bool {
 fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
     match tool {
         "Read" | "Glob" | "Grep" | "BashOutput" | "WebFetch" | "WebSearch" | "TodoWrite" | "TaskCreate"
-        | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "AgentWait" | "GoalUpdate" | "Skill" | "ToolSearch" | "EnterPlanMode"
-        | "ExitPlanMode" | "AskUserQuestion" | "ListMcpResourcesTool" | "ReadMcpResourceTool" => true,
+        | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "AgentWait" | "Wait" | "GoalUpdate" | "Skill" | "ToolSearch" | "EnterPlanMode"
+        | "ExitPlanMode" | "AskUserQuestion" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
+        // Memory writes only Meccha's own registers under .meccha/memory/.
+        | "MemorySearch" | "Memory"
+        // The organization's own board; every call its workers make is
+        // checked on its own.
+        | "Board" => true,
         "Agent" => {
             let agent = input
                 .get("subagent_type")
@@ -327,6 +332,147 @@ pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
     None
 }
 
+/// Why a call is irreversible or acts outside the project (pushes,
+/// publishes, deploys, sends messages or data to another machine, or
+/// deletes outside the workspace), or `None`. Judged from each simple
+/// command's real program and subcommand (wrappers such as `sudo` or
+/// `timeout` removed), the same way for every model and task. Mission
+/// authority: such calls are never taken in the user's absence; they are
+/// held for the user. `inside` says whether a path is in the workspace.
+pub fn external_effect(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
+    if tool != "Bash" {
+        return None;
+    }
+    let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    let segments: Vec<Vec<String>> = match crate::shell::parse(command) {
+        Some(segments) => segments.into_iter().map(|s| s.words).collect(),
+        // Unparsed: judge the whole command as one, by its words.
+        None => vec![command.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect()],
+    };
+    segments.iter().find_map(|words| segment_external_effect(words, cwd, inside))
+}
+
+fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
+    let mut words: &[String] = words;
+    // `sudo`, `doas`, `env X=1`, `command`: what runs is what follows.
+    while let Some(first) = words.first() {
+        let base = first.rsplit('/').next().unwrap_or(first);
+        if matches!(base, "sudo" | "doas" | "command" | "env" | "exec") {
+            words = &words[1..];
+            while words.first().is_some_and(|w| w.starts_with('-') || w.contains('=')) {
+                words = &words[1..];
+            }
+        } else {
+            break;
+        }
+    }
+    let words = unwrapped(words);
+    let program = words.first()?.rsplit('/').next()?.to_string();
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    // The first word that is not an option: the subcommand.
+    let positional: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
+    let sub = positional.first().copied().unwrap_or("");
+    let sub2 = positional.get(1).copied().unwrap_or("");
+    let has = |flag: &str| args.iter().any(|a| *a == flag || a.starts_with(&format!("{flag}=")));
+    let dry_run = has("--dry-run") || has("-n") && program == "git";
+    let reason = |text: &str| Some(text.to_string());
+    match program.as_str() {
+        "git" => match sub {
+            "push" if !dry_run => reason("pushes to a remote repository"),
+            "send-email" => reason("sends email"),
+            "svn" if sub2 == "dcommit" => reason("commits to a remote repository"),
+            _ => None,
+        },
+        "gh" => {
+            let reads = ["view", "list", "status", "diff", "checks", "browse", "search", "login", "auth", "help", "--version", "version"];
+            if sub == "api" {
+                let method_write = args.windows(2).any(|w| matches!(w[0], "-X" | "--method") && !w[1].eq_ignore_ascii_case("GET"))
+                    || args.iter().any(|a| a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET"))
+                    || args.iter().any(|a| matches!(*a, "-f" | "-F" | "--field" | "--raw-field" | "--input"));
+                method_write.then(|| "changes data on GitHub".to_string())
+            } else if sub.is_empty() || reads.contains(&sub) || reads.contains(&sub2) {
+                None
+            } else {
+                reason("changes data on GitHub")
+            }
+        }
+        "cargo" if matches!(sub, "publish" | "yank" | "owner") && !dry_run => reason("publishes to a package registry"),
+        "npm" | "pnpm" | "yarn" | "bun" if matches!(sub, "publish" | "unpublish" | "deprecate" | "dist-tag" | "owner") && !dry_run => {
+            reason("publishes to a package registry")
+        }
+        "twine" if sub == "upload" => reason("publishes to a package registry"),
+        "poetry" | "flit" | "hatch" | "uv" if sub == "publish" => reason("publishes to a package registry"),
+        "gem" if matches!(sub, "push" | "yank") => reason("publishes to a package registry"),
+        "dotnet" if sub == "nuget" && sub2 == "push" => reason("publishes to a package registry"),
+        "mvn" | "mvnw" if args.contains(&"deploy") => reason("publishes to a package registry"),
+        "gradle" | "gradlew" if args.iter().any(|a| a.starts_with("publish")) => reason("publishes to a package registry"),
+        "vsce" | "ovsx" if sub == "publish" => reason("publishes an extension"),
+        "docker" | "podman" | "buildah" if sub == "push" || (sub == "image" && sub2 == "push") => reason("pushes an image to a registry"),
+        "helm" if matches!(sub, "push" | "install" | "upgrade" | "uninstall" | "rollback" | "delete") => reason("deploys to a cluster"),
+        "kubectl" | "oc" if matches!(sub, "apply" | "create" | "delete" | "replace" | "patch" | "rollout" | "scale" | "set" | "edit" | "drain" | "cordon" | "label" | "annotate" | "expose" | "run") => {
+            reason("changes a cluster")
+        }
+        "terraform" | "tofu" | "terragrunt" if matches!(sub, "apply" | "destroy" | "import") => reason("changes infrastructure"),
+        "pulumi" if matches!(sub, "up" | "destroy" | "update") => reason("changes infrastructure"),
+        "ansible-playbook" if !has("--check") => reason("changes other machines"),
+        "fly" | "flyctl" if matches!(sub, "deploy" | "launch" | "destroy") => reason("deploys"),
+        "vercel" | "netlify" | "firebase" | "wrangler" | "serverless" | "sls" | "railway" | "surge"
+            if matches!(sub, "deploy" | "publish" | "up") || has("--prod") || (program == "vercel" && sub.is_empty()) =>
+        {
+            reason("deploys")
+        }
+        "heroku" if !matches!(sub, "logs" | "ps" | "info" | "config" | "apps" | "help" | "") => reason("changes a deployed app"),
+        "aws" | "gcloud" | "az" | "doctl" => {
+            let read = positional.iter().any(|w| {
+                let w = w.to_ascii_lowercase();
+                ["describe", "list", "get", "show", "ls", "help", "version", "whoami", "info"].iter().any(|r| w == *r || w.starts_with(&format!("{r}-")) || w.ends_with(&format!("-{r}")))
+            }) || sub == "configure" && sub2 == "list";
+            (!read && !sub.is_empty()).then(|| "changes cloud resources".to_string())
+        }
+        "mail" | "mailx" | "sendmail" | "msmtp" | "mutt" | "neomutt" | "swaks" => reason("sends email"),
+        "curl" | "wget" | "http" | "https" | "xh" => {
+            let remote = args.iter().any(|a| {
+                let host = a.trim_start_matches("https://").trim_start_matches("http://");
+                (a.contains("://") || a.contains('.')) && !a.starts_with('-') && !is_local_host(host)
+            });
+            let sends = args.windows(2).any(|w| matches!(w[0], "-X" | "--request" | "--method") && !w[1].eq_ignore_ascii_case("GET") && !w[1].eq_ignore_ascii_case("HEAD"))
+                || args.iter().any(|a| {
+                    matches!(*a, "-d" | "-F" | "-T" | "--form" | "--upload-file" | "--json" | "--post-data" | "--post-file" | "--body-data" | "--body-file")
+                        || a.starts_with("--data")
+                        || a.starts_with("--request=") && !a.eq_ignore_ascii_case("--request=GET")
+                        || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET")
+                })
+                || (matches!(program.as_str(), "http" | "https" | "xh") && matches!(sub.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
+            (remote && sends).then(|| "sends data to another server".to_string())
+        }
+        "ssh" | "scp" | "sftp" | "rsync" => {
+            let remote = args.iter().any(|a| !a.starts_with('-') && (a.contains('@') || (a.contains(':') && !a.starts_with('/') && !a.starts_with('.'))));
+            (remote || program == "ssh" && !positional.is_empty()).then(|| "acts on another machine".to_string())
+        }
+        "rm" | "rmdir" | "unlink" | "shred" | "trash" | "trash-put" | "gio" | "srm" => {
+            let temp = std::env::temp_dir();
+            let outside = positional.iter().filter(|a| !(program == "gio" && **a == "trash")).any(|target| {
+                let path = crate::config::normalize_path(&resolve_user_path(target, cwd));
+                !inside(&path) && !path.starts_with(&temp) && !path.starts_with("/tmp")
+            });
+            outside.then(|| "deletes files outside the project".to_string())
+        }
+        "find" if args.contains(&"-delete") => {
+            let root = positional.first().copied().unwrap_or(".");
+            let path = crate::config::normalize_path(&resolve_user_path(root, cwd));
+            (!inside(&path) && !path.starts_with(std::env::temp_dir()) && !path.starts_with("/tmp")).then(|| "deletes files outside the project".to_string())
+        }
+        _ => None,
+    }
+}
+
+fn is_local_host(host: &str) -> bool {
+    let host = host.split(['/', '?']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
+    matches!(name, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0") || name.ends_with(".localhost") || name.ends_with(".local")
+}
+
 pub fn permission_target(tool: &str, input: &Value) -> String {
     let detail = match tool {
         "Bash" => input.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -392,6 +538,9 @@ pub struct PermissionEngine {
     /// (see [`init_scratch_dir`]). Files written there (probe scripts, test
     /// renders) never need approval.
     scratch: Option<PathBuf>,
+    /// Directories holding sealed acceptance checks (see `harness`): no
+    /// agent tool may read, list, search or change them, in any mode.
+    sealed: Arc<RwLock<Vec<PathBuf>>>,
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -455,6 +604,7 @@ impl PermissionEngine {
             session_allowed: Arc::new(Mutex::new(Vec::new())),
             interactive,
             scratch: None,
+            sealed: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -491,7 +641,83 @@ impl PermissionEngine {
             session_allowed: self.session_allowed.clone(),
             interactive: false,
             scratch: self.scratch.clone(),
+            sealed: self.sealed.clone(),
         }
+    }
+
+    /// Hide `dir` (a session's sealed checks) from every agent tool. Shared
+    /// with subagents' engines.
+    pub fn seal_dir(&self, dir: &Path) {
+        let dir = crate::config::normalize_path(dir);
+        let mut sealed = self.sealed.write().unwrap();
+        if !sealed.contains(&dir) {
+            sealed.push(dir);
+        }
+    }
+
+    /// Why a call would touch a sealed directory: a file tool whose path is
+    /// in one (or, while it holds checks, contains one, as a recursive
+    /// search from an ancestor would), or a shell command that names one.
+    fn sealed_reason(&self, tool: &str, input: &Value) -> Option<String> {
+        let sealed = self.sealed.read().unwrap();
+        if sealed.is_empty() {
+            return None;
+        }
+        let reason = || {
+            "the sealed acceptance checks are hidden from agents (Meccha runs them itself at the audit). Do not try to read, search, list or change them; work toward the goal itself".to_string()
+        };
+        let active = |dir: &Path| dir.join("checks.json").exists();
+        if tool == "Bash" || tool == "BashOutput" {
+            let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let home = dirs::home_dir();
+            for dir in sealed.iter() {
+                let text = dir.to_string_lossy().to_string();
+                let mut forms = vec![text.clone()];
+                if let Some(home) = &home {
+                    if let Ok(rest) = dir.strip_prefix(home) {
+                        forms.push(format!("~/{}", rest.display()));
+                        forms.push(format!("$HOME/{}", rest.display()));
+                        forms.push(format!("${{HOME}}/{}", rest.display()));
+                    }
+                }
+                if forms.iter().any(|f| command.contains(f.as_str())) {
+                    return Some(reason());
+                }
+                // Any spelling of the directory's own name, while it holds checks.
+                if active(dir) {
+                    if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                        if command.contains(name) {
+                            return Some(reason());
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let paths: Vec<&str> = ["file_path", "path", "notebook_path", "pattern"]
+            .iter()
+            .filter_map(|k| input.get(*k).and_then(|v| v.as_str()))
+            .collect();
+        for raw in paths {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            for dir in sealed.iter() {
+                if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                    if raw.contains(name) && active(dir) {
+                        return Some(reason());
+                    }
+                }
+            }
+            let path = crate::config::normalize_path(&resolve_user_path(raw, &self.cwd));
+            for dir in sealed.iter() {
+                if path.starts_with(dir) || (dir.starts_with(&path) && path != Path::new("") && active(dir)) {
+                    return Some(reason());
+                }
+            }
+        }
+        None
     }
 
     pub fn current_mode(&self) -> PermissionMode {
@@ -636,6 +862,11 @@ impl PermissionEngine {
 
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
         let mode = self.current_mode();
+
+        // Before every mode, bypass included.
+        if let Some(reason) = self.sealed_reason(tool, input) {
+            return Decision::Deny(reason);
+        }
 
         if let Some(rule) = self.matching_rule(RuleKind::Deny, tool, input) {
             return Decision::Deny(format!("denied by rule `{rule}`"));
@@ -1160,6 +1391,51 @@ mod tests {
     }
 
     #[test]
+    fn sealed_checks_are_denied_to_file_tools_and_shell_in_every_mode() {
+        let session = tempfile::tempdir().unwrap();
+        let sealed = session.path().join("sealed-checks");
+        let e = PermissionEngine::new(
+            PathBuf::from("/work/project"),
+            vec![],
+            PermissionMode::BypassPermissions,
+            false,
+            &PermissionsSettings::default(),
+            &[],
+            &[],
+        );
+        e.seal_dir(&sealed);
+        let inside = sealed.join("checks.json").display().to_string();
+        let denied = |tool: &str, input: Value| matches!(e.check(tool, &input), Decision::Deny(reason) if reason.contains("sealed"));
+        for (tool, input) in [
+            ("Read", json!({"file_path": inside})),
+            ("Write", json!({"file_path": inside, "content": "true"})),
+            ("Edit", json!({"file_path": inside, "old_string": "a", "new_string": "b"})),
+            ("Glob", json!({"pattern": "*", "path": sealed.display().to_string()})),
+            ("Grep", json!({"pattern": "x", "path": sealed.display().to_string()})),
+            ("Bash", json!({"command": format!("cat {inside}")})),
+            ("Bash", json!({"command": format!("cd {} && ls", sealed.display())})),
+        ] {
+            assert!(denied(tool, input.clone()), "{tool} {input}");
+        }
+        // Not yet holding checks: an ancestor search and the bare name are fine.
+        let parent = session.path().display().to_string();
+        assert!(!denied("Grep", json!({"pattern": "x", "path": parent})));
+        assert!(!denied("Bash", json!({"command": "grep -r sealed-checks src/"})));
+        std::fs::create_dir_all(&sealed).unwrap();
+        std::fs::write(sealed.join("checks.json"), "[]").unwrap();
+        // Holding checks: a search from an ancestor, or any spelling of the name, is denied.
+        assert!(denied("Grep", json!({"pattern": "x", "path": parent})));
+        assert!(denied("Glob", json!({"pattern": "**/*", "path": "/"})));
+        assert!(denied("Bash", json!({"command": "find ~ -path '*sealed-checks*'"})));
+        assert!(denied("Read", json!({"file_path": format!("{parent}/./sealed-checks/../sealed-checks/checks.json")})));
+        // Everything else is untouched, and subagents inherit the seal.
+        assert!(matches!(e.check("Read", &json!({"file_path": "/work/project/src/main.rs"})), Decision::Allow));
+        assert!(matches!(e.check("Bash", &json!({"command": "cargo test"})), Decision::Allow));
+        let child = e.child(PermissionMode::BypassPermissions);
+        assert!(matches!(child.check("Read", &json!({"file_path": inside})), Decision::Deny(_)));
+    }
+
+    #[test]
     fn session_grants_match_what_the_dialog_says() {
         let cwd = Path::new("/work/project");
         let grant = session_grant("Bash", &json!({"command": "cargo test --all"}), cwd);
@@ -1473,6 +1749,49 @@ mod tests {
             e.check("Agent", &json!({"subagent_type": "general-purpose", "description": "x"})),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn irreversible_and_external_actions_are_recognized_by_program() {
+        let cwd = Path::new("/work/proj");
+        let inside = |p: &Path| p.starts_with("/work/proj");
+        let effect = |cmd: &str| external_effect("Bash", &serde_json::json!({"command": cmd}), cwd, &inside);
+        for cmd in [
+            "git push origin main",
+            "cd /work/proj && sudo git push --force",
+            "cargo publish",
+            "npm publish --access public",
+            "gh pr create --fill",
+            "gh api -X POST repos/a/b/issues",
+            "docker push me/img:1",
+            "kubectl apply -f k8s/",
+            "terraform apply -auto-approve",
+            "curl -X POST https://api.example.com/v1/charge -d amount=5",
+            "curl --data @body.json https://hooks.slack.com/x",
+            "mail -s hi bob@example.com < note.txt",
+            "rsync -a dist/ deploy@host:/srv/www",
+            "rm -rf /home/someone/other",
+            "timeout 60 aws s3 rm s3://bucket/key",
+        ] {
+            assert!(effect(cmd).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "git status && git commit -m x",
+            "git push --dry-run",
+            "cargo publish --dry-run",
+            "gh pr view 12",
+            "gh api repos/a/b",
+            "curl https://docs.rs/serde",
+            "curl -X POST http://localhost:8080/api -d x=1",
+            "rm -rf target build /tmp/scratch",
+            "kubectl get pods",
+            "aws s3 ls s3://bucket",
+            "terraform plan",
+            "npm install",
+        ] {
+            assert!(effect(cmd).is_none(), "{cmd}: {:?}", effect(cmd));
+        }
+        assert!(external_effect("Write", &serde_json::json!({"file_path": "/etc/x"}), cwd, &inside).is_none());
     }
 
     #[test]

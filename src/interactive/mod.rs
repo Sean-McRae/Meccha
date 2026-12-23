@@ -41,12 +41,15 @@ mod provider_setup;
 mod complete;
 mod prompter;
 mod views;
+mod missions;
+mod org;
 pub use prompter::InteractivePrompter;
 use commands::*;
 use provider_setup::*;
 use complete::*;
 #[allow(unused_imports)]
 use views::*;
+use missions::*;
 
 /// Run one model turn with the live renderer. Returns true when the user
 /// interrupted it.
@@ -389,6 +392,16 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     let mut fox = print_banner(&agent, color);
     print_config_warnings(&agent, color, &mut fox);
+    // A running daemon's missions and agents join this session's views.
+    if crate::daemon::client::attach(agent.state.clone()) {
+        let log = agent.session.as_ref().map(|s| s.path.clone());
+        crate::panel::set_source(agent.state.clone(), &agent.runtime.cwd, color, log.as_deref(), &[]);
+    }
+    if crate::daemon::digest::unseen(&crate::daemon::state_dir()).is_some() {
+        let text = theme::status_note("The daemon wrote a digest of its missions · /digest to read it", color);
+        write_out(&text);
+        fox.printed(&text);
+    }
     // Counts model turns only, so the placeholder changes after real work
     // and not after `/help` or `!ls`.
     let mut turn = 0usize;

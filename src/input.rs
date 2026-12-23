@@ -719,7 +719,19 @@ impl SessionState {
                 };
                 // Queued text keeps its paste chips (they read better in the
                 // queue); they expand when the message reaches the model.
-                if message.starts_with('/') {
+                if crate::mission::quick_request(&message).is_some() {
+                    // `/quick …` (`/btw …`): a side request, delivered now.
+                    self.steers.lock().unwrap().push_back(message);
+                    self.steers_notify.notify_one();
+                } else if let Some(applied) = crate::mission::live_command(&message) {
+                    // `/mission pause|resume|stop|tighten` and `/answer`
+                    // reach the running mission at once.
+                    // Incomplete ones run after the turn, which prints how
+                    // to use them.
+                    if applied.is_err() {
+                        QUEUED_COMMANDS.lock().unwrap().push(message);
+                    }
+                } else if message.starts_with('/') {
                     // Slash commands run after the turn; never sent to the model.
                     QUEUED_COMMANDS.lock().unwrap().push(message);
                 } else if !message.is_empty() {

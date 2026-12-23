@@ -93,9 +93,49 @@ impl Message {
             .join("\n")
     }
 
+    /// What the person typed: the text without context blocks the harness
+    /// attached after it (a later `Text` block that opens with a tag, such
+    /// as the one-time `<environment>` snapshot).
+    pub fn prompt_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .enumerate()
+            .filter(|(index, text)| *index == 0 || !text.trim_start().starts_with('<'))
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn has_tool_use(&self) -> bool {
         self.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
     }
+}
+
+/// Opens the per-request block of volatile harness state (date, mission
+/// ledger, todos). It rides at the very end of the request and is never
+/// stored in the history, so everything before it stays byte-identical
+/// from one request to the next and the server's prompt cache keeps
+/// matching.
+pub const TURN_CONTEXT_OPEN: &str = "<turn_context>";
+pub const TURN_CONTEXT_CLOSE: &str = "</turn_context>";
+
+/// `messages` with `context` (already wrapped in the turn-context tags)
+/// appended to the newest message, which is always the user's side when a
+/// request is sent. The history itself is left untouched.
+pub fn with_turn_context(messages: &[Message], context: &str) -> Vec<Message> {
+    let mut out = messages.to_vec();
+    if context.trim().is_empty() {
+        return out;
+    }
+    match out.last_mut() {
+        Some(last) if last.role == "user" => last.content.push(Block::Text { text: context.to_string() }),
+        _ => {}
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -546,6 +586,17 @@ impl ProviderClient {
         self.config.endpoint()
     }
 
+    /// The same client (shared connection pool, same retry policy), for a
+    /// runtime that differs only in its working directory.
+    pub fn duplicate(&self) -> ProviderClient {
+        Self {
+            config: self.config.clone(),
+            retry: self.retry.clone(),
+            client: self.client.clone(),
+            images_refused: AtomicBool::new(self.images_refused.load(std::sync::atomic::Ordering::Relaxed)),
+        }
+    }
+
     fn headers(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -635,12 +686,20 @@ impl ProviderClient {
                 Protocol::Openai => self.stream_openai(req, &wrapped).await,
             };
             let err = match result {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    crate::daemon::breaker::record(&self.config.base_url, Ok(()));
+                    return Ok(response);
+                }
                 Err(err) => err,
             };
             let Some(perr) = err.downcast_ref::<ProviderError>() else {
                 return Err(err);
             };
+            crate::daemon::breaker::record(&self.config.base_url, Err(perr));
+            // The daemon parks agents on an outage instead of retrying.
+            if crate::daemon::breaker::gate_open(&self.config.base_url) {
+                return Err(err.context("the provider circuit is open (repeated outages)"));
+            }
             // A server that does not take images rejects the whole request:
             // resend it with the images as text, and keep doing so.
             if matches!(perr, ProviderError::Http { status: 400 | 413 | 415 | 422, .. })
@@ -764,7 +823,11 @@ impl ProviderClient {
             "model": req.model,
             "max_tokens": req.max_tokens,
             "stream": true,
-            "messages": anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed()),
+            "messages": if self.config.prompt_cache() {
+                anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed())
+            } else {
+                anthropic_messages(&fold_turn_context(&req.messages), self.config.is_first_party(), self.images_allowed())
+            },
         });
         if !req.system.trim().is_empty() {
             body["system"] = json!(req.system);
@@ -782,6 +845,9 @@ impl ProviderClient {
                     })
                     .collect(),
             );
+        }
+        if self.config.prompt_cache() {
+            add_cache_breakpoints(&mut body);
         }
         let (temperature, top_p) = self.config.sampling();
         if let Some(temp) = req.temperature.or(temperature) {
@@ -1086,7 +1152,7 @@ impl ProviderClient {
         if !req.system.trim().is_empty() {
             converted_messages.push(json!({"role": "system", "content": req.system}));
         }
-        converted_messages.extend(openai_messages(&req.messages, self.images_allowed()));
+        converted_messages.extend(openai_messages(&fold_turn_context(&req.messages), self.images_allowed()));
 
         let mut body = json!({
             "model": req.model,
@@ -1175,6 +1241,7 @@ impl ProviderClient {
             if let Some(u) = value.get("usage").filter(|u| !u.is_null()) {
                 merge_openai_usage(usage, u);
             }
+            merge_llama_timings(usage, &value);
             let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
                 return Ok(());
             };
@@ -1454,19 +1521,71 @@ fn merge_anthropic_usage(target: &mut Usage, value: &Value) {
     }
 }
 
+/// Prompt-cache breakpoints on an Anthropic request body: the last tool,
+/// the system prompt, and the newest message's last block before the
+/// per-request turn context. The stable prefix (tools, system, history) is
+/// then cached once and read back on every later request. Three of the
+/// four breakpoints a request may carry.
+fn add_cache_breakpoints(body: &mut Value) {
+    let mark = json!({"type": "ephemeral"});
+    if let Some(last) = body.get_mut("tools").and_then(|t| t.as_array_mut()).and_then(|t| t.last_mut()) {
+        last["cache_control"] = mark.clone();
+    }
+    if let Some(system) = body.get("system").and_then(|s| s.as_str()).map(str::to_string) {
+        body["system"] = json!([{"type": "text", "text": system, "cache_control": mark.clone()}]);
+    }
+    let Some(last) = body.get_mut("messages").and_then(|m| m.as_array_mut()).and_then(|m| m.last_mut()) else {
+        return;
+    };
+    let Some(blocks) = last.get_mut("content").and_then(|c| c.as_array_mut()) else {
+        return;
+    };
+    let target = blocks.iter_mut().rev().find(|b| {
+        let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let context = b.get("text").and_then(|t| t.as_str()).map(|t| t.starts_with(TURN_CONTEXT_OPEN)).unwrap_or(false);
+        // Thinking blocks cannot carry a breakpoint.
+        !context && !matches!(kind, "thinking" | "redacted_thinking")
+    });
+    if let Some(block) = target {
+        block["cache_control"] = mark;
+    }
+}
+
+/// OpenAI-style usage, stored the Anthropic way: `input_tokens` excludes
+/// the prompt tokens served from the cache, which are counted separately
+/// (OpenAI's `prompt_tokens` includes them, so summing would count them
+/// twice). Cache hits come from `prompt_tokens_details.cached_tokens`, or
+/// from llama.cpp's `timings.cache_n` where only that is reported.
 fn merge_openai_usage(target: &mut Usage, value: &Value) {
+    let cached = value
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64());
     if let Some(v) = value.get("prompt_tokens").and_then(|v| v.as_u64()) {
-        target.input_tokens = target.input_tokens.max(v);
+        let uncached = v.saturating_sub(cached.unwrap_or(0));
+        target.input_tokens = target.input_tokens.max(uncached);
     }
     if let Some(v) = value.get("completion_tokens").and_then(|v| v.as_u64()) {
         target.output_tokens = target.output_tokens.max(v);
     }
-    if let Some(v) = value
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(|v| v.as_u64())
-    {
+    if let Some(v) = cached {
         target.cache_read_input_tokens = target.cache_read_input_tokens.max(v);
+    }
+}
+
+/// llama.cpp's final-chunk `timings` (`prompt_n` evaluated, `cache_n`
+/// reused from the cache), used when the usage object has no cache detail.
+fn merge_llama_timings(target: &mut Usage, value: &Value) {
+    let Some(timings) = value.get("timings") else { return };
+    let (Some(cache_n), Some(prompt_n)) = (
+        timings.get("cache_n").and_then(|v| v.as_u64()),
+        timings.get("prompt_n").and_then(|v| v.as_u64()),
+    ) else {
+        return;
+    };
+    if target.cache_read_input_tokens == 0 && cache_n > 0 {
+        target.cache_read_input_tokens = cache_n;
+        target.input_tokens = prompt_n;
     }
 }
 
@@ -1580,7 +1699,7 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
         other => other,
     }
     .to_string();
-    let usage = value
+    let mut usage = value
         .get("usage")
         .map(|u| {
             let mut usage = Usage::default();
@@ -1588,6 +1707,7 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
             usage
         })
         .unwrap_or_default();
+    merge_llama_timings(&mut usage, value);
     Ok(LlmResponse {
         content,
         stop_reason,
@@ -1609,13 +1729,45 @@ fn incomplete_arguments(raw: &str) -> Value {
     }
 }
 
+fn is_turn_context(block: &Block) -> bool {
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN))
+}
+
+/// The turn context moved into the newest tool result when the newest
+/// message carries tool results. Servers render messages through chat
+/// templates, and many treat any user text after tool results as a new
+/// user query: they would drop the reasoning of the tool loop in progress,
+/// which the model needs and which the server's cache already holds, so
+/// every request would re-read the loop. Inside the tool result it is not
+/// a new query. (With explicit cache breakpoints it stays a separate block,
+/// so the breakpoint can sit just before it.)
+fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
+    let Some(last) = messages.last() else { return std::borrow::Cow::Borrowed(messages) };
+    let has_results = last.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+    let Some(at) = last.content.iter().position(is_turn_context).filter(|_| has_results) else {
+        return std::borrow::Cow::Borrowed(messages);
+    };
+    let mut out = messages.to_vec();
+    let last = out.last_mut().unwrap();
+    let Block::Text { text: context } = last.content.remove(at) else { unreachable!() };
+    if let Some(Block::ToolResult { content, .. }) = last.content.iter_mut().rev().find(|b| matches!(b, Block::ToolResult { .. })) {
+        content.push_str("\n\n");
+        content.push_str(&context);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Index of the first message of the current tool loop: just after the last
 /// user message that is a real prompt (not only tool results).
 fn current_tool_loop_start(messages: &[Message]) -> usize {
     messages
         .iter()
-        // A tool's image is tool output, not a new request from the user.
-        .rposition(|m| m.role == "user" && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. })))
+        // A tool's image is tool output, not a new request from the user;
+        // nor is the harness's turn context.
+        .rposition(|m| {
+            m.role == "user"
+                && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. }) && !is_turn_context(b))
+        })
         .map_or(0, |i| i + 1)
 }
 
@@ -2020,8 +2172,13 @@ mod tests {
         let addr = probe.local_addr().unwrap();
         drop(probe);
         let client = mock_client(&format!("http://{addr}"));
+        // Revive only after the client has really retried twice, so the test
+        // does not depend on how fast a loaded machine schedules the retries.
+        let attempts = std::sync::Arc::new(tokio::sync::Notify::new());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let revive_signal = attempts.clone();
         let revive = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            revive_signal.notified().await;
             let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 65536];
@@ -2030,7 +2187,16 @@ mod tests {
             let out = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}");
             tokio::io::AsyncWriteExt::write_all(&mut stream, out.as_bytes()).await.unwrap();
         });
-        let (result, retries, _) = run(&client).await;
+        let retries = StdMutex::new(Vec::new());
+        let result = client
+            .stream_with_retry(&req(), &|_| {}, &|r| {
+                retries.lock().unwrap().push(r);
+                if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 2 {
+                    attempts.notify_one();
+                }
+            })
+            .await;
+        let retries = retries.into_inner().unwrap();
         revive.await.unwrap();
         assert_eq!(result.unwrap().text(), "alive");
         assert!(retries.len() >= 2, "{}", retries.len());
@@ -2255,5 +2421,86 @@ mod tests {
         .unwrap();
         assert_eq!(o.text(), "yo");
         assert_eq!(o.usage.output_tokens, 2);
+    }
+
+    #[test]
+    fn cached_prompt_tokens_are_reported_once_whatever_the_protocol() {
+        // OpenAI's prompt_tokens includes the cached part; stored Anthropic-style.
+        let mut usage = Usage::default();
+        merge_openai_usage(&mut usage, &json!({"prompt_tokens": 1000, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 900}}));
+        assert_eq!((usage.input_tokens, usage.cache_read_input_tokens, usage.total()), (100, 900, 1005));
+        // llama.cpp reports reuse in its timings instead.
+        let mut llama = Usage::default();
+        let chunk = json!({"usage": {"prompt_tokens": 1000, "completion_tokens": 5}, "timings": {"prompt_n": 40, "cache_n": 960}});
+        merge_openai_usage(&mut llama, &chunk["usage"]);
+        merge_llama_timings(&mut llama, &chunk);
+        assert_eq!((llama.input_tokens, llama.cache_read_input_tokens), (40, 960));
+        let mut anthropic = Usage::default();
+        merge_anthropic_usage(&mut anthropic, &json!({"input_tokens": 12, "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 40}));
+        assert_eq!((anthropic.input_tokens, anthropic.cache_read_input_tokens, anthropic.cache_creation_input_tokens), (12, 3000, 40));
+    }
+
+    #[test]
+    fn the_turn_context_rides_on_the_newest_message_only() {
+        let history = vec![
+            Message::user_text("task"),
+            Message::assistant_blocks(vec![Block::ToolUse { id: "t".into(), name: "Bash".into(), input: json!({}) }]),
+            Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t".into(), content: "ok".into(), is_error: false }]),
+        ];
+        let sent = with_turn_context(&history, "<turn_context>\nstate\n</turn_context>");
+        assert_eq!(serde_json::to_string(&sent[..2]).unwrap(), serde_json::to_string(&history[..2]).unwrap());
+        assert_eq!(sent[2].content.len(), 2);
+        assert!(matches!(&sent[2].content[1], Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN)));
+        assert_eq!(history[2].content.len(), 1, "the history is never changed");
+        // Servers without breakpoints get it inside the newest tool result,
+        // so templates do not see a new user query and keep the loop's thinking.
+        let folded = fold_turn_context(&sent);
+        assert_eq!(folded[2].content.len(), 1);
+        assert!(matches!(&folded[2].content[0], Block::ToolResult { content, .. } if content == "ok\n\n<turn_context>\nstate\n</turn_context>"));
+        assert_eq!(current_tool_loop_start(&sent), 1, "the turn context is not a new prompt");
+        let openai = openai_messages(&folded, true);
+        assert_eq!(openai.last().unwrap()["role"], "tool");
+        // A plain prompt keeps it as its own block.
+        let prompt_only = with_turn_context(&history[..1], "<turn_context>\nx\n</turn_context>");
+        assert_eq!(fold_turn_context(&prompt_only)[0].content.len(), 2);
+        // The person's prompt is the first block; harness blocks after it are not.
+        let prompt = Message::user_blocks(vec![
+            Block::Text { text: "fix it".into() },
+            Block::Text { text: "<environment>\nx\n</environment>".into() },
+        ]);
+        assert_eq!(prompt.prompt_text(), "fix it");
+        assert_eq!(Message::user_text("<steer>\nnow\n</steer>").prompt_text(), "<steer>\nnow\n</steer>");
+    }
+
+    #[tokio::test]
+    async fn cache_breakpoints_mark_the_stable_prefix_when_enabled() {
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        let messages = with_turn_context(
+            &[Message::user_text("first"), Message::assistant_text("a"), Message::user_text("second")],
+            "<turn_context>\nDate\n</turn_context>",
+        );
+        let tools = vec![
+            ToolDef::new("Read", "read", json!({"type": "object"})),
+            ToolDef::new("Bash", "run", json!({"type": "object"})),
+        ];
+        let request = ChatRequest::new("mock", "You are Meccha.", messages, tools, 100);
+        // Off by default for servers other than Anthropic's own.
+        let plain = mock_client(&server.url);
+        assert!(!plain.config.prompt_cache());
+        plain.complete(&request).await.unwrap();
+        let mut cached = mock_client(&server.url);
+        cached.config.prompt_cache = Some(true);
+        cached.complete(&request).await.unwrap();
+        let bodies = server.bodies.lock().unwrap().clone();
+        assert!(!bodies[0].to_string().contains("cache_control"), "{}", bodies[0]);
+        let body = &bodies[1];
+        assert_eq!(body["system"], json!([{"type": "text", "text": "You are Meccha.", "cache_control": {"type": "ephemeral"}}]));
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"], json!({"type": "ephemeral"}));
+        let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
+        assert_eq!(last[0]["cache_control"], json!({"type": "ephemeral"}), "on the prompt, before the turn context");
+        assert!(last[1].get("cache_control").is_none());
+        assert_eq!(body.to_string().matches("cache_control").count(), 3);
+        assert!(ProviderConfig { base_url: "https://api.anthropic.com".into(), ..ProviderConfig::default() }.prompt_cache());
     }
 }
