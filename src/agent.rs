@@ -246,6 +246,9 @@ pub struct Agent {
     /// turn is interrupted, they are kept instead of being reported as
     /// interrupted (a todo update that ran stays done).
     finished_results: std::sync::Mutex<Vec<Block>>,
+    /// Set when the saved ledger had to be recovered on load; shown once at
+    /// the start of the next turn.
+    state_notice: Option<String>,
 }
 
 /// Why a built-in tool's input cannot run: a missing required field, a wrong
@@ -496,6 +499,7 @@ impl Agent {
             event_tx: None,
             prompt_states: Vec::new(),
             finished_results: std::sync::Mutex::new(Vec::new()),
+            state_notice: None,
         }
     }
 
@@ -572,7 +576,8 @@ impl Agent {
     }
 
     pub fn restore_harness_state(&mut self) {
-        let state = SessionState::load(&self.session_dir);
+        let (state, notice) = SessionState::load_reporting(&self.session_dir);
+        self.state_notice = notice;
         self.apply_harness_state(state);
     }
 
@@ -1746,6 +1751,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let mut fallback_used = false;
 
         self.emit_init_if_needed(tx);
+        if let Some(notice) = self.state_notice.take() {
+            self.emit_tx(tx, AgentEvent::Notice(notice));
+        }
         self.state.clear_edited_this_turn();
 
         let mode = self.permissions.current_mode().to_string();

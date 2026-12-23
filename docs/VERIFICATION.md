@@ -19,6 +19,12 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## v0.6.2 (2026-12-23)
+
+- The mission/task ledger is saved durably: the new file is flushed before it replaces the old one, the rename is flushed, and the previous good copy is kept as `state.json.bak`.
+- A ledger that cannot be read is no longer silently reset to empty: the last good copy is restored, the damaged file is kept as `state.json.damaged`, and a notice says what happened at the start of the next turn.
+- Verified: `a_damaged_ledger_is_recovered_from_the_last_good_copy_not_reset` (truncated file → previous copy restored and reported; no copy → empty ledger, reported); full suite 378 lib + 6 bin passed, 2 ignored; warning-free release build.
+
 ## v0.6.1 (2026-12-22)
 
 - `cargo test`: 377 + 6 passed, 2 ignored; release build warning-free.

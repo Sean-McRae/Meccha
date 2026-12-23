@@ -120,6 +120,10 @@ pub fn state_path(session_dir: &Path) -> PathBuf {
     session_dir.join(STATE_FILE)
 }
 
+fn backup_path(session_dir: &Path) -> PathBuf {
+    session_dir.join(format!("{STATE_FILE}.bak"))
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -375,15 +379,43 @@ pub fn format_goal_update(mission: &Mission) -> String {
 
 impl SessionState {
     pub fn load(session_dir: &Path) -> Self {
+        Self::load_reporting(session_dir).0
+    }
+
+    /// Load the ledger, and say so when it had to recover. A file that does
+    /// not parse (cut short by a crash or a full disk) is never treated as an
+    /// empty ledger: the last good copy is loaded instead, and the damaged
+    /// file is kept beside it for inspection rather than overwritten.
+    pub fn load_reporting(session_dir: &Path) -> (Self, Option<String>) {
         let path = state_path(session_dir);
         let Ok(text) = fs::read_to_string(&path) else {
-            return Self::default();
+            return (Self::default(), None);
         };
-        let mut state: Self = serde_json::from_str(&text).unwrap_or_default();
+        let (mut state, notice) = match serde_json::from_str::<Self>(&text) {
+            Ok(state) => (state, None),
+            Err(err) => {
+                let kept = session_dir.join(format!("{STATE_FILE}.damaged"));
+                let _ = fs::rename(&path, &kept);
+                let backup = fs::read_to_string(backup_path(session_dir))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Self>(&text).ok());
+                let notice = match &backup {
+                    Some(_) => format!(
+                        "The saved mission and tasks could not be read ({err}); restored the previous good copy. The damaged file is at {}.",
+                        kept.display()
+                    ),
+                    None => format!(
+                        "The saved mission and tasks could not be read ({err}) and no good copy exists; starting with an empty ledger. The damaged file is at {}.",
+                        kept.display()
+                    ),
+                };
+                (backup.unwrap_or_default(), Some(notice))
+            }
+        };
         if state.next_task_id == 0 {
             state.next_task_id = 1;
         }
-        state
+        (state, notice)
     }
 
     pub fn save(&self, session_dir: &Path) -> Result<()> {
@@ -392,9 +424,24 @@ impl SessionState {
         let path = state_path(session_dir);
         let temp = session_dir.join(format!("{STATE_FILE}.tmp"));
         let body = serde_json::to_string_pretty(self)?;
-        fs::write(&temp, body).with_context(|| format!("writing {}", temp.display()))?;
+        // Durable replace: the new bytes reach the disk before the rename
+        // publishes them, and the rename itself is flushed, so a crash or
+        // power cut leaves either the old ledger or the new one, never a
+        // truncated file. The previous good copy is kept as a backup.
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
+            file.write_all(body.as_bytes()).with_context(|| format!("writing {}", temp.display()))?;
+            file.sync_all().with_context(|| format!("flushing {}", temp.display()))?;
+        }
+        if fs::read_to_string(&path).is_ok_and(|text| serde_json::from_str::<Self>(&text).is_ok()) {
+            let _ = fs::copy(&path, backup_path(session_dir));
+        }
         fs::rename(&temp, &path)
             .with_context(|| format!("replacing {}", path.display()))?;
+        if let Ok(dir) = fs::File::open(session_dir) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 
@@ -724,6 +771,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mission.as_ref().unwrap().status, "blocked");
+    }
+
+    #[test]
+    fn a_damaged_ledger_is_recovered_from_the_last_good_copy_not_reset() {
+        let dir = tempdir().unwrap();
+        let mut first = SessionState::default();
+        apply_goal_update(&mut first.mission, &json!({"goal": "Ship it"})).unwrap();
+        first.save(dir.path()).unwrap();
+        let mut second = first.clone();
+        apply_goal_update(&mut second.mission, &json!({"nextSteps": ["Write the docs"]})).unwrap();
+        second.save(dir.path()).unwrap();
+        // A crash leaves the live file cut short.
+        fs::write(state_path(dir.path()), "{\"mission\": {\"goal\": \"Sh").unwrap();
+
+        let (loaded, notice) = SessionState::load_reporting(dir.path());
+        assert_eq!(loaded.mission.as_ref().unwrap().goal, "Ship it");
+        let notice = notice.expect("recovery is reported");
+        assert!(notice.contains("previous good copy"), "{notice}");
+        assert!(dir.path().join(format!("{STATE_FILE}.damaged")).exists());
+
+        // Without any good copy it starts empty, and still says so.
+        let other = tempdir().unwrap();
+        fs::write(state_path(other.path()), "not json").unwrap();
+        let (loaded, notice) = SessionState::load_reporting(other.path());
+        assert!(loaded.mission.is_none());
+        assert!(notice.unwrap().contains("no good copy"));
+        // Once saved again, a clean load reports nothing.
+        loaded.save(other.path()).unwrap();
+        assert!(SessionState::load_reporting(other.path()).1.is_none());
     }
 
     #[test]
