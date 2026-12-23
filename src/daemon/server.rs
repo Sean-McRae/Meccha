@@ -78,6 +78,9 @@ pub struct Daemon {
     subscribers: Mutex<Vec<UnboundedSender<String>>>,
     shutdown: tokio::sync::Notify,
     last_janitor: Mutex<String>,
+    /// When each mission's current turn began: its spend is only added once
+    /// the turn ends, so status adds the turn in progress to show live time.
+    turn_started: Mutex<HashMap<String, Instant>>,
     pub started_at: String,
 }
 
@@ -167,6 +170,7 @@ impl Daemon {
             pool,
             missions: Mutex::new(missions),
             live: Mutex::new(HashMap::new()),
+            turn_started: Mutex::new(HashMap::new()),
             day: Mutex::new(day),
             version: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
@@ -447,7 +451,9 @@ impl Daemon {
         };
         let tokens_before = agent.state.total_usage().total();
         let started = Instant::now();
+        self.turn_started.lock().unwrap().insert(id.clone(), started);
         let result = agent.run_turn(&prompt, &Some(tx)).await;
+        self.turn_started.lock().unwrap().remove(&id);
         let _ = forward.await;
         // The whole conversation, for attached views of the mission while
         // it is not running (the same file finished subagents leave).
@@ -768,6 +774,14 @@ impl Daemon {
             .into_iter()
             .map(|m| {
                 let held = m.session_dir.as_deref().map(super::held::pending).unwrap_or_default();
+                let in_turn_ms = self
+                    .turn_started
+                    .lock()
+                    .unwrap()
+                    .get(&m.id)
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                let hours = (m.spend.wall_ms + in_turn_ms) as f64 / 3_600_000.0;
                 json!({
                     "id": m.id,
                     "goal": m.goal,
@@ -778,7 +792,7 @@ impl Daemon {
                     "updated_at": m.updated_at,
                     "waits": m.waits.iter().map(|w| w.condition.describe()).collect::<Vec<_>>(),
                     "attention": m.attention,
-                    "spend": {"tokens": m.spend.tokens, "hours": m.spend.hours(), "usd": m.spend.usd},
+                    "spend": {"tokens": m.spend.tokens, "hours": hours, "usd": m.spend.usd},
                     "restarts": m.restarts,
                     "held": held.len(),
                 })
@@ -1070,6 +1084,39 @@ mod tests {
 
     fn spec(cwd: &Path) -> MissionSpec {
         MissionSpec { goal: "Train the model and report".into(), cwd: cwd.into(), ledger: false, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn status_counts_the_turn_in_progress_as_worked_time() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 2"}) },
+            Reply::Text("done".into()),
+        ])
+        .await;
+        let pool = crate::swarm::Pool::new(1);
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), pool);
+        let record = daemon.submit(spec(work.path())).unwrap();
+        // Mid-turn the mission's own spend is still zero (it is added when the
+        // turn ends), yet status must show the time it has been working.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut live_hours = 0.0;
+        while Instant::now() < deadline && live_hours == 0.0 {
+            daemon.tick().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let status = daemon.status_json();
+            let mission = status["missions"].as_array().unwrap().iter().find(|m| m["id"] == record.id.as_str()).cloned().unwrap();
+            if daemon.mission(&record.id).unwrap().spend.wall_ms == 0 {
+                live_hours = mission["spend"]["hours"].as_f64().unwrap();
+            } else {
+                break;
+            }
+        }
+        assert!(live_hours > 0.0, "status showed no worked time during the turn");
+        until(&daemon, &record.id, Status::Done, 30).await;
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 
     #[tokio::test]
