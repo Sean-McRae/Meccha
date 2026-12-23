@@ -2161,8 +2161,13 @@ mod tests {
         let addr = probe.local_addr().unwrap();
         drop(probe);
         let client = mock_client(&format!("http://{addr}"));
+        // Revive only after the client has really retried twice, so the test
+        // does not depend on how fast a loaded machine schedules the retries.
+        let attempts = std::sync::Arc::new(tokio::sync::Notify::new());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let revive_signal = attempts.clone();
         let revive = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            revive_signal.notified().await;
             let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 65536];
@@ -2171,7 +2176,16 @@ mod tests {
             let out = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}");
             tokio::io::AsyncWriteExt::write_all(&mut stream, out.as_bytes()).await.unwrap();
         });
-        let (result, retries, _) = run(&client).await;
+        let retries = StdMutex::new(Vec::new());
+        let result = client
+            .stream_with_retry(&req(), &|_| {}, &|r| {
+                retries.lock().unwrap().push(r);
+                if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 2 {
+                    attempts.notify_one();
+                }
+            })
+            .await;
+        let retries = retries.into_inner().unwrap();
         revive.await.unwrap();
         assert_eq!(result.unwrap().text(), "alive");
         assert!(retries.len() >= 2, "{}", retries.len());
