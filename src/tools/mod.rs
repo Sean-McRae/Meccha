@@ -517,6 +517,71 @@ pub fn thousands(n: usize) -> String {
     out
 }
 
+/// A head-and-tail view of long text in whole lines, with the omitted
+/// line range named so the rest can be paged in from a saved copy.
+pub struct LinePreview {
+    pub text: String,
+    /// Lines `1..=head_lines` are shown, then `tail_from + 1..=total_lines`.
+    pub head_lines: usize,
+    pub tail_from: usize,
+    pub total_lines: usize,
+}
+
+impl LinePreview {
+    pub fn omitted(&self) -> bool {
+        self.tail_from > self.head_lines
+    }
+}
+
+/// About `max_chars` of `text`: whole lines from the start (three
+/// quarters) and the end (a quarter), each line cut to a quarter of the
+/// budget, with `[… lines A–B omitted …]` between them. Line numbers are
+/// those Read uses for the same text.
+pub fn line_preview(text: &str, max_chars: usize) -> LinePreview {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let line_cap = (max_chars / 4).max(200);
+    let clip = |line: &str| -> String {
+        let count = line.chars().count();
+        if count <= line_cap {
+            line.to_string()
+        } else {
+            let head: String = line.chars().take(line_cap).collect();
+            format!("{head}… [line cut: {} chars]", thousands(count))
+        }
+    };
+    let mut head = String::new();
+    let mut shown = 0;
+    while shown < total {
+        let row = clip(lines[shown]);
+        if shown > 0 && head.len() + row.len() + 1 > max_chars * 3 / 4 {
+            break;
+        }
+        head.push_str(&row);
+        head.push('\n');
+        shown += 1;
+    }
+    let mut tail_rows: Vec<String> = Vec::new();
+    let mut tail_from = total;
+    let mut used = 0;
+    while tail_from > shown {
+        let row = clip(lines[tail_from - 1]);
+        if !tail_rows.is_empty() && used + row.len() + 1 > max_chars / 4 {
+            break;
+        }
+        used += row.len() + 1;
+        tail_rows.push(row);
+        tail_from -= 1;
+    }
+    tail_rows.reverse();
+    let mut out = head;
+    if tail_from > shown {
+        out.push_str(&format!("\n[… lines {}–{} omitted …]\n\n", thousands(shown + 1), thousands(tail_from)));
+    }
+    out.push_str(&tail_rows.join("\n"));
+    LinePreview { text: out.trim_end().to_string(), head_lines: shown, tail_from, total_lines: total }
+}
+
 pub fn truncate_text(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars {
@@ -719,13 +784,15 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 Err(err) => ToolOutcome::err(format!("MCP tool error: {err:#}")),
             }
         }
-        other => ToolOutcome::err(format!("Unknown tool '{other}'.")),
+        other => ToolOutcome::err(format!(
+            "Unknown tool '{other}'. Call one of the tools in your tool list by its exact name; MCP tools that are not loaded yet can be found with ToolSearch."
+        )),
     }
 }
 
 fn handle_todo_write(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(todos) = input.get("todos").and_then(|v| v.as_array()) else {
-        return ToolOutcome::err("TodoWrite requires a 'todos' array.");
+        return ToolOutcome::err("TodoWrite requires a 'todos' array, e.g. {\"todos\": [{\"content\": \"Run the tests\", \"status\": \"pending\", \"activeForm\": \"Running the tests\"}]}.");
     };
     for (index, todo) in todos.iter().enumerate() {
         if todo.get("content").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").is_empty() {
@@ -860,6 +927,34 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ToolOutcome::ok(format!("Loaded tools (available on the next model call):\n\n{out}"))
 }
 
+/// `Known tasks: T1, T2.`, for a not-found error.
+fn known_task_ids(tasks: &[Value]) -> String {
+    let ids: Vec<&str> = tasks.iter().filter_map(|t| t.get("id").and_then(|v| v.as_str())).collect();
+    if ids.is_empty() {
+        "There are no tasks; create one with TaskCreate.".to_string()
+    } else {
+        format!("Known tasks: {}.", ids.join(", "))
+    }
+}
+
+/// `Background commands: bg_1 (running), bg_2 (exited 0).`, for errors.
+fn known_background_ids(state: &AppState) -> String {
+    let mut tasks: Vec<(String, String)> = state
+        .background
+        .lock()
+        .unwrap()
+        .values()
+        .map(|t| (t.id.clone(), t.status.lock().unwrap().clone()))
+        .collect();
+    tasks.sort_by_key(|(id, _)| id.trim_start_matches("bg_").parse::<u64>().unwrap_or(u64::MAX));
+    if tasks.is_empty() {
+        "No background commands are known in this session; start one with Bash(run_in_background=true).".to_string()
+    } else {
+        let list: Vec<String> = tasks.iter().map(|(id, status)| format!("{id} ({status})")).collect();
+        format!("Background commands: {}.", list.join(", "))
+    }
+}
+
 fn handle_task_get(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(id) = input.get("taskId").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("TaskGet requires 'taskId'.");
@@ -867,7 +962,7 @@ fn handle_task_get(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let tasks = ctx.state.tasks.lock().unwrap();
     match tasks.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id)) {
         Some(task) => ToolOutcome::ok(serde_json::to_string_pretty(task).unwrap_or_default()),
-        None => ToolOutcome::err(format!("Task '{id}' not found.")),
+        None => ToolOutcome::err(format!("Task '{id}' not found. {}", known_task_ids(&tasks))),
     }
 }
 
@@ -899,7 +994,7 @@ fn handle_task_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .iter_mut()
         .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
     else {
-        return ToolOutcome::err(format!("Task '{id}' not found."));
+        return ToolOutcome::err(format!("Task '{id}' not found. {}", known_task_ids(&tasks)));
     };
     let object = task.as_object_mut().unwrap();
     for key in ["subject", "description", "activeForm", "owner", "status"] {
@@ -1009,7 +1104,10 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let _ = persist_state(ctx);
         return ToolOutcome::ok(format!("Marked task {id} as stopped."));
     }
-    ToolOutcome::err(format!("No running task or background process with id '{id}'."))
+    ToolOutcome::err(format!(
+        "No running task or background process with id '{id}'. {}",
+        known_background_ids(&ctx.state)
+    ))
 }
 
 /// Most of a background log returned by one BashOutput call.
@@ -1032,7 +1130,7 @@ fn read_log_range(path: &std::path::Path, from: u64, to: u64, cap: u64) -> (Stri
     (String::from_utf8_lossy(&buf).into_owned(), skipped)
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(crate) fn human_bytes(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
@@ -1050,11 +1148,14 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if id.is_empty() {
-        return ToolOutcome::err("BashOutput requires 'task_id'.");
+        return ToolOutcome::err(format!(
+            "BashOutput requires 'task_id': the id Bash returned when it started a command with run_in_background=true. {}",
+            known_background_ids(&ctx.state)
+        ));
     }
     let task = ctx.state.background.lock().unwrap().get(id).cloned();
     let Some(task) = task else {
-        return ToolOutcome::err(format!("No background task with id '{id}'."));
+        return ToolOutcome::err(format!("No background task with id '{id}'. {}", known_background_ids(&ctx.state)));
     };
     let wait_secs = input.get("wait").and_then(|v| v.as_u64()).unwrap_or(0).min(600);
     let size = |path: &std::path::Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -1082,7 +1183,12 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let body = if new_text.trim().is_empty() {
         "(no new output since the last check)".to_string()
     } else if skipped > 0 {
-        format!("[… {} of earlier new output skipped; the full log is in the output file …]\n{new_text}", human_bytes(skipped))
+        format!(
+            "[… {} of new output skipped; showing the last {}. The whole log is {}: Grep it, Read it with offset/limit, or `tail -n 200` it …]\n{new_text}",
+            human_bytes(skipped),
+            human_bytes(total - offset.min(total) - skipped),
+            task.output_path.display()
+        )
     } else {
         new_text
     };
@@ -1256,12 +1362,13 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Glob",
-            "Find files matching a glob pattern. Supports **, *, ?, and {a,b}. Respects .gitignore and skips dependency/build folders. Returns paths sorted lexicographically (up to 500).",
+            "Find files matching a glob pattern. Supports **, *, ?, and {a,b}. Respects .gitignore and skips dependency/build folders. Returns paths sorted lexicographically, up to 500 per call; use offset for the next page.",
             json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "Glob pattern such as src/**/*.rs or *.json."},
-                    "path": {"type": "string", "description": "Directory to search (default: working directory)."}
+                    "path": {"type": "string", "description": "Directory to search (default: working directory)."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Skip this many matching paths (default 0)."}
                 },
                 "required": ["pattern"]
             }),

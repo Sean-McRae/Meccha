@@ -422,17 +422,19 @@ pub fn spill_tool_output(session_dir: &Path, tool: &str, output: &str, limit: us
         .collect();
     let path = dir.join(format!("{slug}-{}.txt", uuid::Uuid::new_v4().simple()));
     std::fs::write(&path, output).ok()?;
-    let lines = output.lines().count();
-    let head_chars = limit * 2 / 3;
-    let tail_chars = limit / 4;
-    let head: String = output.chars().take(head_chars).collect();
-    let tail: String = {
-        let rev: String = output.chars().rev().take(tail_chars).collect();
-        rev.chars().rev().collect()
-    };
+    let shown = crate::tools::line_preview(output, limit.saturating_sub(400).max(1_000));
+    let n = crate::tools::thousands;
     let preview = format!(
-        "{head}\n\n[… output too large for context: {total} chars, {lines} lines. The full output is saved to {} — use Read with offset/limit or Grep on that file for the omitted middle …]\n\n{tail}",
-        path.display()
+        "{}\n\n[output too large for context: showing lines 1–{} and {}–{} of {} ({} chars). The full output is saved to {}: Read(file_path=\"{}\", offset={}) shows the omitted lines, or Grep it]",
+        shown.text,
+        n(shown.head_lines),
+        n(shown.tail_from + 1),
+        n(shown.total_lines),
+        n(shown.total_lines),
+        n(total),
+        path.display(),
+        path.display(),
+        shown.head_lines + 1
     );
     Some((preview, path))
 }
@@ -509,7 +511,11 @@ mod tests {
         let (preview, path) = spill_tool_output(dir.path(), "mcp__db__query", &output, 8_000).unwrap();
         assert!(preview.chars().count() < 9_000);
         assert!(preview.starts_with("line 0\n"));
-        assert!(preview.trim_end().ends_with("line 19999"));
+        assert!(preview.contains("\nline 19999\n\n[output too large for context: showing lines 1–"), "{preview}");
+        // The footer names the omitted range and the exact offset to read next.
+        let head = preview.lines().take_while(|l| l.starts_with("line ")).count();
+        assert!(preview.contains(&format!("[… lines {}–", crate::tools::thousands(head + 1))), "{preview}");
+        assert!(preview.contains(&format!("offset={})", head + 1)), "{preview}");
         assert!(preview.contains(&path.display().to_string()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), output);
         assert!(spill_tool_output(dir.path(), "Bash", "small", 8_000).is_none());

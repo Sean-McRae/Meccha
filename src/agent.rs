@@ -3906,8 +3906,9 @@ mod tests {
         let masked: Vec<&&str> = results.iter().filter(|r| r.starts_with(crate::compaction::MASKED_PREFIX)).collect();
         assert!(!masked.is_empty(), "no output was cleared");
         assert!(masked[0].contains("Read(file_path=") && masked[0].contains("Read the file again"), "{}", masked[0]);
-        // The newest results stay whole.
-        assert!(results.last().unwrap().contains("line 399"));
+        // The newest result stays as the tool returned it.
+        let last = results.last().unwrap();
+        assert!(!last.starts_with(crate::compaction::MASKED_PREFIX) && last.contains("    12\tline 11 "), "{last}");
     }
 
     #[tokio::test]
