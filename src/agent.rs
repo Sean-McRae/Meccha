@@ -3798,20 +3798,29 @@ mod tests {
         assert!(agent.state.mission.lock().unwrap().is_none());
     }
 
-    /// The request's last message without its trailing turn context.
+    /// The request's messages without the trailing turn context: its own
+    /// block after a prompt, or the tail of the newest tool result.
     fn without_turn_context(body: &Value) -> Vec<Value> {
+        let open = crate::provider::TURN_CONTEXT_OPEN;
         let mut messages = body["messages"].as_array().unwrap().clone();
         if let Some(blocks) = messages.last_mut().and_then(|m| m["content"].as_array_mut()) {
-            blocks.retain(|b| !b["text"].as_str().unwrap_or("").starts_with(crate::provider::TURN_CONTEXT_OPEN));
+            blocks.retain(|b| !b["text"].as_str().unwrap_or("").starts_with(open));
+            for block in blocks.iter_mut() {
+                if let Some(content) = block["content"].as_str() {
+                    if let Some(at) = content.find(&format!("\n\n{open}")) {
+                        block["content"] = json!(content[..at].to_string());
+                    }
+                }
+            }
         }
         messages
     }
 
     fn turn_context_of(body: &Value) -> String {
-        let last = body["messages"].as_array().unwrap().last().unwrap();
-        let text = last["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap_or("").to_string();
-        assert!(text.starts_with(crate::provider::TURN_CONTEXT_OPEN), "{text}");
-        text
+        let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+        let open = crate::provider::TURN_CONTEXT_OPEN;
+        let at = last.find(open).unwrap_or_else(|| panic!("no turn context: {last}"));
+        last[at..].to_string()
     }
 
     #[tokio::test]

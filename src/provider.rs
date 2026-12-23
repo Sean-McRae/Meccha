@@ -804,7 +804,11 @@ impl ProviderClient {
             "model": req.model,
             "max_tokens": req.max_tokens,
             "stream": true,
-            "messages": anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed()),
+            "messages": if self.config.prompt_cache() {
+                anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed())
+            } else {
+                anthropic_messages(&fold_turn_context(&req.messages), self.config.is_first_party(), self.images_allowed())
+            },
         });
         if !req.system.trim().is_empty() {
             body["system"] = json!(req.system);
@@ -1129,7 +1133,7 @@ impl ProviderClient {
         if !req.system.trim().is_empty() {
             converted_messages.push(json!({"role": "system", "content": req.system}));
         }
-        converted_messages.extend(openai_messages(&req.messages, self.images_allowed()));
+        converted_messages.extend(openai_messages(&fold_turn_context(&req.messages), self.images_allowed()));
 
         let mut body = json!({
             "model": req.model,
@@ -1706,13 +1710,45 @@ fn incomplete_arguments(raw: &str) -> Value {
     }
 }
 
+fn is_turn_context(block: &Block) -> bool {
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN))
+}
+
+/// The turn context moved into the newest tool result when the newest
+/// message carries tool results. Servers render messages through chat
+/// templates, and many treat any user text after tool results as a new
+/// user query: they would drop the reasoning of the tool loop in progress,
+/// which the model needs and which the server's cache already holds, so
+/// every request would re-read the loop. Inside the tool result it is not
+/// a new query. (With explicit cache breakpoints it stays a separate block,
+/// so the breakpoint can sit just before it.)
+fn fold_turn_context(messages: &[Message]) -> std::borrow::Cow<'_, [Message]> {
+    let Some(last) = messages.last() else { return std::borrow::Cow::Borrowed(messages) };
+    let has_results = last.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+    let Some(at) = last.content.iter().position(is_turn_context).filter(|_| has_results) else {
+        return std::borrow::Cow::Borrowed(messages);
+    };
+    let mut out = messages.to_vec();
+    let last = out.last_mut().unwrap();
+    let Block::Text { text: context } = last.content.remove(at) else { unreachable!() };
+    if let Some(Block::ToolResult { content, .. }) = last.content.iter_mut().rev().find(|b| matches!(b, Block::ToolResult { .. })) {
+        content.push_str("\n\n");
+        content.push_str(&context);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Index of the first message of the current tool loop: just after the last
 /// user message that is a real prompt (not only tool results).
 fn current_tool_loop_start(messages: &[Message]) -> usize {
     messages
         .iter()
-        // A tool's image is tool output, not a new request from the user.
-        .rposition(|m| m.role == "user" && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. })))
+        // A tool's image is tool output, not a new request from the user;
+        // nor is the harness's turn context.
+        .rposition(|m| {
+            m.role == "user"
+                && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. }) && !is_turn_context(b))
+        })
         .map_or(0, |i| i + 1)
 }
 
@@ -2383,6 +2419,17 @@ mod tests {
         assert_eq!(sent[2].content.len(), 2);
         assert!(matches!(&sent[2].content[1], Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN)));
         assert_eq!(history[2].content.len(), 1, "the history is never changed");
+        // Servers without breakpoints get it inside the newest tool result,
+        // so templates do not see a new user query and keep the loop's thinking.
+        let folded = fold_turn_context(&sent);
+        assert_eq!(folded[2].content.len(), 1);
+        assert!(matches!(&folded[2].content[0], Block::ToolResult { content, .. } if content == "ok\n\n<turn_context>\nstate\n</turn_context>"));
+        assert_eq!(current_tool_loop_start(&sent), 1, "the turn context is not a new prompt");
+        let openai = openai_messages(&folded, true);
+        assert_eq!(openai.last().unwrap()["role"], "tool");
+        // A plain prompt keeps it as its own block.
+        let prompt_only = with_turn_context(&history[..1], "<turn_context>\nx\n</turn_context>");
+        assert_eq!(fold_turn_context(&prompt_only)[0].content.len(), 2);
         // The person's prompt is the first block; harness blocks after it are not.
         let prompt = Message::user_blocks(vec![
             Block::Text { text: "fix it".into() },
