@@ -445,6 +445,7 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
         "Read"
             | "Glob"
             | "Grep"
+            | "MemorySearch"
             | "WebFetch"
             | "WebSearch"
             | "ToolSearch"
@@ -700,6 +701,7 @@ impl Agent {
             if trimmed.is_empty() {
                 continue;
             }
+            crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, trimmed, true);
             let message = Message::user_text(format!("<steer>\n{trimmed}\n</steer>"));
             self.messages.push(message.clone());
             self.persist_message(&message);
@@ -933,6 +935,15 @@ impl Agent {
 
         let max_chars = (context_window * 3).min(600_000);
         let transcript = cmp::transcript(&prefix, max_chars);
+        // Keep what is about to be summarized in the episode log first.
+        crate::memory::episodes::record_compaction(
+            &self.state,
+            &self.runtime.cwd,
+            &self.session_id,
+            self.depth,
+            cmp::next_compaction_number(&prefix),
+            &transcript,
+        );
         let state_block = self.harness_state().prompt_block();
         let mut compact_system = cmp::SUMMARIZER_SYSTEM.to_string();
         if !state_block.trim().is_empty() {
@@ -1023,6 +1034,11 @@ impl Agent {
             .await;
         for message in &post.system_messages {
             self.emit_tx(tx, AgentEvent::Notice(message.clone()));
+        }
+        if !fell_back {
+            if let Some(note) = crate::memory::consolidate::at_compaction(&self.tool_context(), &self.model).await {
+                self.emit_tx(tx, AgentEvent::Notice(note));
+            }
         }
         Ok(format!(
             "Compacted conversation (compaction {number}){}: {} earlier messages summarized, {} recent kept verbatim.",
@@ -1807,6 +1823,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
+        crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, prompt, false);
 
         // Hold a swarm slot for the whole turn (lent while waiting on our own
         // subagents); background agents never outlive the turn that started them.
@@ -3674,6 +3691,10 @@ mod tests {
         let summary = agent.messages[0].text();
         assert!(summary.contains(&format!("(compaction {compactions})")), "{summary}");
         assert!(summary.contains("- Run the 40-step migration. Keep going until done."), "{summary}");
+        // Compaction kept what it summarized in the episode log first.
+        let episodes = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path()));
+        assert_eq!(episodes.iter().filter(|e| e.kind == "compaction").count(), compactions, "{episodes:?}");
+        assert!(episodes.iter().any(|e| e.kind == "user" && e.text.contains("40-step migration")));
         // Every request the model saw fit the window.
         for body in server.bodies.lock().unwrap().iter() {
             let tokens = body.to_string().len() / 4;

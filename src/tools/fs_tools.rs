@@ -272,11 +272,16 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             return ToolOutcome::err(format!("Cannot create directory {}: {err}", parent.display()));
         }
     }
+    // Overwrites report a unified diff (like Edit) so the change is visible.
+    let previous = if path.exists() { Some(fs::read_to_string(&path).unwrap_or_default()) } else { None };
+    let (content, memory_notes) = match memory_guard(ctx, &path, previous.as_deref(), content, false) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
+    let content = content.as_str();
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    // Overwrites report a unified diff (like Edit) so the change is visible.
-    let previous = if path.exists() { Some(fs::read_to_string(&path).unwrap_or_default()) } else { None };
     if let Err(err) = fs::write(&path, content) {
         return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
     }
@@ -284,16 +289,40 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     ctx.state.mark_edited(&path);
     let shown = rel_display(&ctx.cwd, &path);
     match previous {
-        None => ToolOutcome::ok(format!("Created {shown} ({} bytes).", content.len())),
+        None => ToolOutcome::ok(with_notes(format!("Created {shown} ({} bytes).", content.len()), &memory_notes)),
         Some(old) => {
             let diff = TextDiff::from_lines(old.as_str(), content);
             let unified = diff.unified_diff().header("before", "after").to_string();
-            ToolOutcome::ok(format!(
-                "Overwrote {shown} ({} bytes).\n{}",
-                content.len(),
-                truncate_text(unified.trim_end(), 6000)
+            ToolOutcome::ok(with_notes(
+                format!("Overwrote {shown} ({} bytes).\n{}", content.len(), truncate_text(unified.trim_end(), 6000)),
+                &memory_notes,
             ))
         }
+    }
+}
+
+/// Memory files pass through the memory guard: harness-written files are
+/// refused, INDEX.md is capped, whole-file rewrites may not drop most of a
+/// file, subagents only propose, and notes get stamped frontmatter.
+/// Returns the content to write and notes for the result.
+fn memory_guard(ctx: &ToolContext, path: &Path, old: Option<&str>, new: &str, itemized: bool) -> Result<(String, Vec<String>), ToolOutcome> {
+    let writer = crate::memory::notes::Writer {
+        config_dir: &ctx.config_dir,
+        depth: ctx.depth,
+        trust: ctx.state.memory.trust(),
+        limits: ctx.runtime.loaded.settings.memory.limits(),
+    };
+    match crate::memory::notes::guard_write(&writer, path, old, new, itemized) {
+        crate::memory::notes::Verdict::Allow { content, notes } => Ok((content, notes)),
+        crate::memory::notes::Verdict::Refuse(message) => Err(ToolOutcome::err(message)),
+    }
+}
+
+fn with_notes(text: String, notes: &[String]) -> String {
+    if notes.is_empty() {
+        text
+    } else {
+        format!("{text}\n{}", notes.join("\n"))
     }
 }
 
@@ -370,6 +399,10 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             old_content.lines().count()
         ));
     }
+    let (new_content, memory_notes) = match memory_guard(ctx, &path, Some(&old_content), &new_content, true) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
@@ -384,7 +417,7 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     } else {
         format!("Updated {}.", rel_display(&ctx.cwd, &path))
     };
-    ToolOutcome::ok(format!("{summary}\n{}", truncate_text(unified.trim_end(), 6000)))
+    ToolOutcome::ok(with_notes(format!("{summary}\n{}", truncate_text(unified.trim_end(), 6000)), &memory_notes))
 }
 
 pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -447,6 +480,10 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             old_content.lines().count()
         ));
     }
+    let (content, memory_notes) = match memory_guard(ctx, &path, Some(&old_content), &content, true) {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
@@ -461,7 +498,7 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         edits.len(),
         rel_display(&ctx.cwd, &path)
     );
-    ToolOutcome::ok(format!("{summary}\n{}", truncate_text(unified.trim_end(), 8000)))
+    ToolOutcome::ok(with_notes(format!("{summary}\n{}", truncate_text(unified.trim_end(), 8000)), &memory_notes))
 }
 
 fn make_glob(pattern: &str) -> Result<GlobMatcher, ToolOutcome> {
@@ -980,6 +1017,44 @@ mod tests {
         assert!(big.output.contains("downscaled copy"), "{}", big.output);
         assert_eq!(image_read_summary(&big.output).as_deref(), Some("Image too large to view (3840x2160)"));
         assert_eq!(image_read_summary("     1\tImage of a cat"), None);
+    }
+
+    #[tokio::test]
+    async fn memory_writes_are_stamped_capped_guarded_and_reads_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "pub fn x() {}\n").unwrap();
+        let ctx = test_context(dir.path());
+        let run = |name: &'static str, input: Value| {
+            let ctx = ctx.clone();
+            async move { crate::tools::execute_tool(&ctx, name, &input).await }
+        };
+        let note = ".meccha/memory/notes/lib.md";
+        let out = run("Write", json!({"file_path": note, "content": "---\nsources: [lib.rs]\n---\n# Lib\nx() is the entry point\n"})).await;
+        assert!(!out.is_error && out.output.contains("stamped the frontmatter"), "{}", out.output);
+        let text = std::fs::read_to_string(dir.path().join(note)).unwrap();
+        assert!(text.contains("updated: ") && text.contains("sources: [lib.rs@") && text.contains("trust: trusted"), "{text}");
+        // An Edit keeps the stamp; web content in context makes it untrusted.
+        ctx.state.memory.taint();
+        let edit = run("Edit", json!({"file_path": note, "old_string": "entry point", "new_string": "public entry point"})).await;
+        assert!(!edit.is_error, "{}", edit.output);
+        assert!(std::fs::read_to_string(dir.path().join(note)).unwrap().contains("trust: untrusted"));
+        // INDEX.md over the cap is refused.
+        let index = ".meccha/memory/INDEX.md";
+        let big = "- an index line that is long enough\n".repeat(200);
+        let refused = run("Write", json!({"file_path": index, "content": big})).await;
+        assert!(refused.is_error && refused.output.contains("cap is 120 lines"), "{}", refused.output);
+        assert!(!dir.path().join(index).exists());
+        // Episode files are harness-only.
+        let ep = run("Write", json!({"file_path": ".meccha/memory/episodes/2026-12/x.jsonl", "content": "{}"})).await;
+        assert!(ep.is_error);
+        // Reading a note records a use for activation ranking.
+        let read = run("Read", json!({"file_path": note})).await;
+        assert!(!read.is_error);
+        let usage = crate::memory::usage::load(&dir.path().join(".meccha/memory"));
+        assert_eq!(usage.get("notes/lib.md").map(|r| r.len()), Some(1));
+        // Edits were logged as episodes.
+        let events = crate::memory::episodes::read_all(&dir.path().join(".meccha/memory"));
+        assert!(events.iter().any(|e| e.kind == "edit" && e.text.contains("notes/lib.md")), "{events:?}");
     }
 
     #[tokio::test]

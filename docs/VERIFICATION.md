@@ -19,6 +19,11 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — Layer 3 memory
+
+- New `src/memory/`: episode log, stamped notes with `(stale?)`/`(suspect)` flags, registers (questions, dead ends, claims, conflicts, decisions), subagent inbox with CONFLICT entries, capped INDEX.md, activation-ranked loaded view, BM25 `MemorySearch`, `Memory` tool, gated consolidation, global/project/local layers, untrusted tagging; `/memory index|open|search|consolidate|inbox`.
+- Unit tests cover each piece: BM25 ranking and tokenizer, snippets, lazy re-indexing, cap refusal, shrink guard, activation, staleness and suspicion propagation, registers and evidence gates, inbox conflicts, layer order, consolidation gating (no model call without verified outcomes; uncited learnings dropped; cap of 3), tool-level stamping/taint/usage, and compaction appending to the episode log in the mock-server long run.
+
 ## v0.6.2 (2026-12-23)
 
 - The mission/task ledger is saved durably: the new file is flushed before it replaces the old one, the rename is flushed, and the previous good copy is kept as `state.json.bak`.
