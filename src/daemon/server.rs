@@ -1,0 +1,1020 @@
+//! The daemon process (`meccha daemon serve`, started by the watchdog): runs
+//! missions, parks them on wake-up conditions, wakes them, supervises
+//! crashes, enforces the provider circuit breaker and budgets, runs the
+//! janitor and digest, and serves the control socket.
+//!
+//! Control protocol: newline-delimited JSON over the Unix socket
+//! `daemon.sock`. One request per line, one response line each (except
+//! `subscribe`, which streams):
+//!
+//! - `{"op":"ping"}` → `{"ok":true,"pid":…,"version":…}`
+//! - `{"op":"status"}` → `{"ok":true,"missions":[…],"slots":…,"breakers":[…],"today":…}`
+//! - `{"op":"submit","goal":…,"cwd":…,"model"?:…,"permission_mode"?:…,"ledger"?:bool}` → `{"ok":true,"mission":{…}}`
+//! - `{"op":"steer","id":…,"text":…}` (mission id or any agent id) → `{"ok":true}`
+//! - `{"op":"stop","id":…}` / `{"op":"resume","id":…}` → `{"ok":true}`
+//! - `{"op":"subscribe"}` → `{"type":"records","records":[SubagentRecord…]}` whenever
+//!   anything changes, and `{"type":"notify",…}` for each notification
+//! - `{"op":"shutdown"}` → `{"ok":true}`, then the daemon exits 0
+
+use super::budget::{self, DayLedger, Spend, Verdict};
+use super::mission::{self, MissionRecord, MissionSpec, Status};
+use super::supervisor::{self, Restart};
+use super::wake::{self, Condition, Then, Wait};
+use super::DaemonConfig;
+use crate::agent::{create_main_agent, Agent, AgentEvent};
+use crate::runtime::Runtime;
+use crate::sessions::SessionStore;
+use crate::tools::{AppState, SubagentEntry, SubagentRecord};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+pub type RuntimeFuture = Pin<Box<dyn Future<Output = Result<Arc<Runtime>>> + Send>>;
+/// Builds the runtime a mission's agent runs on (provider, context, tools,
+/// permissions) for its working directory and pinned model.
+pub type RuntimeFactory = Arc<dyn Fn(PathBuf, MissionRecord) -> RuntimeFuture + Send + Sync>;
+
+/// Why an agent is being (re)started.
+#[derive(Clone, Debug)]
+pub enum Activation {
+    Start,
+    Wake(Vec<String>),
+    Restart { cold: bool },
+}
+
+#[derive(Debug)]
+enum Outcome {
+    Park(Vec<Wait>, mission::ParkSnapshot),
+    ProviderDown(String),
+    Done(String),
+    NeedsHuman(String),
+    Crash(String),
+}
+
+struct Live {
+    abort: tokio::task::AbortHandle,
+    state: Mutex<Option<Arc<AppState>>>,
+    session_id: Mutex<Option<String>>,
+    root: Arc<Mutex<SubagentRecord>>,
+}
+
+pub struct Daemon {
+    pub state_dir: PathBuf,
+    pub config: DaemonConfig,
+    factory: RuntimeFactory,
+    pool: Arc<crate::swarm::Pool>,
+    missions: Mutex<BTreeMap<String, MissionRecord>>,
+    live: Mutex<HashMap<String, Arc<Live>>>,
+    day: Mutex<DayLedger>,
+    version: AtomicU64,
+    subscribers: Mutex<Vec<UnboundedSender<String>>>,
+    shutdown: tokio::sync::Notify,
+    last_janitor: Mutex<String>,
+    pub started_at: String,
+}
+
+fn root_record(record: &MissionRecord) -> SubagentRecord {
+    SubagentRecord {
+        id: record.id.clone(),
+        agent_type: "mission".to_string(),
+        description: record.goal.lines().next().unwrap_or("").to_string(),
+        model: record.model.clone(),
+        parent_id: String::new(),
+        status: match record.status {
+            Status::Running | Status::Queued => "running",
+            Status::Parked => "parked",
+            Status::Done => "completed",
+            Status::Stopped => "stopped",
+            Status::NeedsHuman => "needs you",
+        }
+        .to_string(),
+        started_at: record.created_at.clone(),
+        duration_ms: record.spend.wall_ms,
+        turns: 0,
+        tool_calls: 0,
+        thinking: String::new(),
+        report: record.last_result.clone(),
+        entries: Vec::new(),
+        prompt: record.goal.clone(),
+        session_dir: record.session_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+    }
+}
+
+/// Keep a mission root's record current from its event stream (the same
+/// events a local turn renders), so attached sessions show it like any
+/// other agent.
+fn apply_event(record: &mut SubagentRecord, event: &AgentEvent) {
+    match event {
+        AgentEvent::TextDelta(text) => match record.entries.last_mut() {
+            Some(last) if last.kind == "text" => last.text.push_str(text),
+            _ => record.entries.push(SubagentEntry::new("text", None, text.clone(), false)),
+        },
+        AgentEvent::ToolStart { name, input, .. } => {
+            let mut entry = SubagentEntry::new("tool", Some(name.clone()), crate::render::activity_target(name, input), false);
+            entry.input = Some(input.clone());
+            record.entries.push(entry);
+            record.tool_calls += 1;
+        }
+        AgentEvent::ToolResult { name, output, is_error, .. } => {
+            let text: String = output.chars().take(20_000).collect();
+            record.entries.push(SubagentEntry::new("tool_result", Some(name.clone()), text, *is_error));
+        }
+        AgentEvent::Notice(text) => record.entries.push(SubagentEntry::new("notice", None, text.clone(), false)),
+        AgentEvent::AssistantMeta { model, .. } => {
+            record.model = model.clone();
+            record.turns += 1;
+        }
+        _ => {}
+    }
+    const MAX_ENTRIES: usize = 400;
+    if record.entries.len() > MAX_ENTRIES {
+        let drop = record.entries.len() - MAX_ENTRIES;
+        record.entries.drain(..drop);
+    }
+}
+
+fn agent_spend(agent: &Agent, tokens_before: u64, wall: Duration) -> Spend {
+    let usage = agent.state.total_usage();
+    let usd = agent
+        .runtime
+        .provider
+        .config
+        .pricing
+        .as_ref()
+        .filter(|p| p.configured())
+        .map(|p| usage.cost_usd(p))
+        .unwrap_or(0.0);
+    Spend { tokens: usage.total().saturating_sub(tokens_before), wall_ms: wall.as_millis() as u64, usd }
+}
+
+impl Daemon {
+    pub fn new(state_dir: PathBuf, config: DaemonConfig, factory: RuntimeFactory, pool: Arc<crate::swarm::Pool>) -> Arc<Self> {
+        let missions: BTreeMap<String, MissionRecord> =
+            mission::load_all(&state_dir).into_iter().map(|m| (m.id.clone(), m)).collect();
+        let day = DayLedger::load(&state_dir, chrono::Local::now());
+        Arc::new(Self {
+            state_dir,
+            config,
+            factory,
+            pool,
+            missions: Mutex::new(missions),
+            live: Mutex::new(HashMap::new()),
+            day: Mutex::new(day),
+            version: AtomicU64::new(1),
+            subscribers: Mutex::new(Vec::new()),
+            shutdown: tokio::sync::Notify::new(),
+            last_janitor: Mutex::new(String::new()),
+            started_at: super::now_iso(),
+        })
+    }
+
+    fn bump(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn mission(&self, id: &str) -> Option<MissionRecord> {
+        self.missions.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn missions(&self) -> Vec<MissionRecord> {
+        self.missions.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Agents held in memory right now (parked missions hold none).
+    pub fn live_agents(&self) -> usize {
+        self.live.lock().unwrap().len()
+    }
+
+    fn update(&self, id: &str, f: impl FnOnce(&mut MissionRecord)) -> Option<MissionRecord> {
+        let mut guard = self.missions.lock().unwrap();
+        let record = guard.get_mut(id)?;
+        f(record);
+        let _ = mission::save(&self.state_dir, record);
+        let copy = record.clone();
+        drop(guard);
+        self.bump();
+        Some(copy)
+    }
+
+    /// Submit a mission (API for `meccha mission` and `/mission`). It starts
+    /// at once unless a budget says otherwise.
+    pub fn submit(self: &Arc<Self>, spec: MissionSpec) -> Result<MissionRecord> {
+        if spec.goal.trim().is_empty() {
+            return Err(anyhow!("a mission needs a goal"));
+        }
+        if !spec.cwd.is_dir() {
+            return Err(anyhow!("{} is not a directory", spec.cwd.display()));
+        }
+        let mut record = MissionRecord::new(&spec);
+        record.event("submitted", record.goal.clone());
+        mission::save(&self.state_dir, &record)?;
+        self.missions.lock().unwrap().insert(record.id.clone(), record.clone());
+        self.bump();
+        self.activate(&record.id, Activation::Start);
+        Ok(record)
+    }
+
+    /// After the daemon itself restarted: missions that were running when
+    /// it died crashed with it; missions stopped by a clean shutdown resume.
+    pub fn recover_after_restart(self: &Arc<Self>) {
+        let ids: Vec<(String, Status)> = self.missions().into_iter().map(|m| (m.id, m.status)).collect();
+        for (id, status) in ids {
+            match status {
+                Status::Running => self.handle_crash(&id, "the daemon stopped while it was running".to_string()),
+                Status::Queued => {
+                    let resumed = self.mission(&id).map(|m| m.session_id.is_some()).unwrap_or(false);
+                    self.activate(&id, if resumed { Activation::Restart { cold: false } } else { Activation::Start });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Start (or restart, or wake) a mission's agent unless one is live.
+    pub fn activate(self: &Arc<Self>, id: &str, activation: Activation) {
+        if self.live.lock().unwrap().contains_key(id) {
+            return;
+        }
+        let Some(record) = self.mission(id) else { return };
+        if record.status.is_finished() {
+            return;
+        }
+        // Over a budget: sleep until it resets instead of starting.
+        if let Some(parked) = self.budget_gate(&record) {
+            self.update(id, |r| *r = parked);
+            return;
+        }
+        let root = Arc::new(Mutex::new({
+            let mut r = root_record(&record);
+            r.status = "running".into();
+            r
+        }));
+        let me = self.clone();
+        let id_owned = id.to_string();
+        let inner_root = root.clone();
+        let inner = tokio::spawn({
+            let me = me.clone();
+            let id = id_owned.clone();
+            let activation = activation.clone();
+            async move { me.run_activation(id, activation, inner_root).await }
+        });
+        let live = Arc::new(Live {
+            abort: inner.abort_handle(),
+            state: Mutex::new(None),
+            session_id: Mutex::new(None),
+            root,
+        });
+        self.live.lock().unwrap().insert(id.to_string(), live);
+        self.update(id, |r| {
+            r.waits.clear();
+            r.attention = None;
+            r.set_status(Status::Running, match &activation {
+                Activation::Start => "",
+                Activation::Wake(_) => "woken",
+                Activation::Restart { cold: false } => "restarted from its journal",
+                Activation::Restart { cold: true } => "restarted from its brief",
+            });
+            if let Activation::Wake(fired) = &activation {
+                r.event("wake", fired.join("; "));
+            }
+        });
+        tokio::spawn(async move {
+            let outcome = match inner.await {
+                Ok(outcome) => Some(outcome),
+                Err(err) if err.is_panic() => Some(Outcome::Crash("the agent panicked".to_string())),
+                Err(_) => None, // stopped
+            };
+            me.live.lock().unwrap().remove(&id_owned);
+            match outcome {
+                Some(outcome) => me.finish(&id_owned, outcome),
+                None => {
+                    me.bump();
+                }
+            }
+        });
+    }
+
+    fn budget_gate(&self, record: &MissionRecord) -> Option<MissionRecord> {
+        let now = chrono::Local::now();
+        let day = {
+            let mut day = self.day.lock().unwrap();
+            day.roll(now);
+            day.clone()
+        };
+        let agent_today = day.mission(&record.id);
+        match budget::verdict(&self.config.budget, &record.spend, &agent_today, &day, now) {
+            Verdict::Within => None,
+            Verdict::ParkUntil { at, scope, detail } => {
+                let mut r = record.clone();
+                let already = r.waits.iter().any(|w| matches!(w.condition, Condition::BudgetReset { .. }));
+                if !already {
+                    r.waits.push(Wait {
+                        id: "budget".into(),
+                        condition: Condition::BudgetReset { at: at.with_timezone(&chrono::Utc).to_rfc3339(), scope: scope.to_string() },
+                        reason: detail.clone(),
+                        then: Then::Park,
+                        registered_at: super::now_iso(),
+                        last_checked: 0,
+                    });
+                    super::notify::notify(
+                        super::notify::Kind::Escalation,
+                        "Meccha mission paused for budget",
+                        &format!("{}: the {scope} budget is used ({detail}); it sleeps until {}", r.goal, at.format("%H:%M")),
+                    );
+                }
+                r.set_status(Status::Parked, &format!("{scope} budget used ({detail})"));
+                Some(r)
+            }
+            Verdict::Exhausted { detail } => {
+                let mut r = record.clone();
+                if r.status != Status::NeedsHuman {
+                    super::notify::notify(
+                        super::notify::Kind::Escalation,
+                        "Meccha mission budget used up",
+                        &format!("{}: {detail}. Raise daemon.budget.mission and resume it.", r.goal),
+                    );
+                }
+                r.attention = Some(format!("the mission budget is used up ({detail}); raise `daemon.budget.mission` and resume it"));
+                r.set_status(Status::NeedsHuman, "mission budget used up");
+                Some(r)
+            }
+        }
+    }
+
+    async fn build_agent(&self, record: &MissionRecord, runtime: Arc<Runtime>, fresh: bool) -> Result<(Agent, Vec<String>)> {
+        let prompter: Arc<dyn crate::ui::Prompter> = Arc::new(crate::ui::DenyPrompter);
+        if fresh {
+            let title = record.goal.lines().next().unwrap_or("mission").chars().take(80).collect::<String>();
+            let store = SessionStore::create(&record.cwd, &runtime.model, None, Some(title), None)?;
+            let mut agent = create_main_agent(runtime, Some(store), Vec::new(), prompter, None, None, Vec::new(), true)?;
+            *agent.state.daemon.mission_id.lock().unwrap() = Some(record.id.clone());
+            if record.ledger {
+                agent.set_mission_goal(&record.goal)?;
+            }
+            return Ok((agent, Vec::new()));
+        }
+        let sid = record.session_id.clone().ok_or_else(|| anyhow!("mission has no session"))?;
+        let (mut store, messages) = SessionStore::open(&record.cwd, &sid)?;
+        // The journal gives the precise note; the generic one is not needed.
+        store.resumed_mid_turn = false;
+        let mut agent = create_main_agent(runtime, Some(store), messages, prompter, None, None, Vec::new(), true)?;
+        *agent.state.daemon.mission_id.lock().unwrap() = Some(record.id.clone());
+        super::jobs::restore_background(&agent.state, &agent.session_dir);
+        let mut messages = std::mem::take(&mut agent.messages);
+        let recovered = super::journal::recover(&agent.tool_context(), &mut messages).await;
+        agent.messages = messages;
+        if !recovered.is_empty() {
+            if let Some(session) = agent.session.as_mut() {
+                let _ = session.save_snapshot(&agent.messages);
+            }
+        }
+        Ok((agent, recovered))
+    }
+
+    async fn run_activation(self: Arc<Self>, id: String, activation: Activation, root: Arc<Mutex<SubagentRecord>>) -> Outcome {
+        let Some(record) = self.mission(&id) else { return Outcome::NeedsHuman("the mission record is gone".into()) };
+        let runtime = match (self.factory)(record.cwd.clone(), record.clone()).await {
+            Ok(r) => r,
+            Err(err) => return Outcome::Crash(format!("could not set up the agent: {err:#}")),
+        };
+        let fresh = record.session_id.is_none() || record.cold_restart;
+        let (mut agent, recovered) = match self.build_agent(&record, runtime.clone(), fresh).await {
+            Ok(built) => built,
+            Err(err) => return Outcome::Crash(format!("could not load the mission's session: {err:#}")),
+        };
+        agent.slot = Some(crate::swarm::AgentSlot::new(self.pool.clone(), crate::swarm::Notifier::default()));
+        // The model is pinned between shifts; a wake-up is a shift, so the
+        // configured model is picked up then (and the swap recorded).
+        let pinned = record.model.clone();
+        let mut swap: Option<(String, String)> = None;
+        if !pinned.is_empty() {
+            match &activation {
+                Activation::Wake(_) if pinned != runtime.model => swap = Some((pinned.clone(), runtime.model.clone())),
+                _ => agent.model = pinned.clone(),
+            }
+        }
+        let model_now = agent.model.clone();
+        let session_id = agent.session_id.clone();
+        if let Some(live) = self.live.lock().unwrap().get(&id) {
+            *live.state.lock().unwrap() = Some(agent.state.clone());
+            *live.session_id.lock().unwrap() = Some(session_id.clone());
+        }
+        let steers = self
+            .update(&id, |r| {
+                r.session_id = Some(session_id.clone());
+                r.session_dir = Some(agent.session_dir.clone());
+                r.model = model_now.clone();
+                r.cold_restart = false;
+                if let Some((from, to)) = &swap {
+                    r.event("model", format!("{from} → {to} at a wake-up"));
+                }
+                if fresh && !matches!(activation, Activation::Start) {
+                    r.event("restart", "fresh session from the brief");
+                }
+            })
+            .map(|r| r.pending_steers.clone())
+            .unwrap_or_default();
+        self.update(&id, |r| r.pending_steers.clear());
+        *agent.state.daemon.pace.lock().unwrap() = self.pace(&id);
+        let prompt = match &activation {
+            Activation::Start if fresh => mission::start_prompt(&record.goal),
+            Activation::Start => mission::restart_prompt(&record.goal, false, &recovered),
+            Activation::Restart { cold } if fresh || *cold => mission::restart_prompt(&record.goal, true, &recovered),
+            Activation::Restart { .. } => mission::restart_prompt(&record.goal, false, &recovered),
+            Activation::Wake(fired) => {
+                let delta = mission::wake_delta(fired, record.parked.as_ref(), &record.cwd, Some(&agent.session_dir), &model_now, &steers);
+                super::shift_on_wake(&mut agent, delta)
+            }
+        };
+        let (tx, mut rx) = unbounded_channel::<AgentEvent>();
+        let forward = {
+            let me = self.clone();
+            let root = root.clone();
+            tokio::spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    apply_event(&mut root.lock().unwrap(), &event);
+                    me.bump();
+                }
+            })
+        };
+        let tokens_before = agent.state.total_usage().total();
+        let started = Instant::now();
+        let result = agent.run_turn(&prompt, &Some(tx)).await;
+        let _ = forward.await;
+        let spend = agent_spend(&agent, tokens_before, started.elapsed());
+        {
+            let mut day = self.day.lock().unwrap();
+            day.roll(chrono::Local::now());
+            day.add(&id, &spend);
+            day.save(&self.state_dir);
+        }
+        self.update(&id, |r| {
+            r.spend.add(&spend);
+            r.last_result = result.result.chars().take(4000).collect();
+        });
+        let waits = agent.state.daemon.take_waits();
+        if !waits.is_empty() {
+            let snap = mission::snapshot(&record.cwd, Some(&agent.session_dir), &agent.model);
+            return Outcome::Park(waits, snap);
+        }
+        let base_url = agent.runtime.provider.config.base_url.clone();
+        if result.is_error && super::breaker::gate_open(&base_url) {
+            return Outcome::ProviderDown(base_url);
+        }
+        match result.subtype.as_str() {
+            "success" => {
+                let done = !record.ledger || agent.harness_state().mission.map(|m| m.status == "done").unwrap_or(false);
+                if done {
+                    Outcome::Done(result.result)
+                } else {
+                    Outcome::NeedsHuman("its turn ended with the goal still open and nothing to wait on".to_string())
+                }
+            }
+            "error_during_execution" => Outcome::Crash(result.result),
+            _ => Outcome::NeedsHuman(result.result.lines().next().unwrap_or("stopped").to_string()),
+        }
+    }
+
+    fn pace(&self, id: &str) -> Option<String> {
+        let record = self.mission(id)?;
+        let day = self.day.lock().unwrap().clone();
+        budget::pace_text(&self.config.budget, &record.spend, record.created(), &day.mission(id), &day, chrono::Local::now())
+    }
+
+    fn handle_crash(self: &Arc<Self>, id: &str, error: String) {
+        let now = super::now_secs();
+        let window = self.config.crash_window_secs;
+        let Some(record) = self.update(id, |r| {
+            r.crashes.push(now);
+            supervisor::prune(&mut r.crashes, now, window);
+            r.event("crash", error.clone());
+        }) else {
+            return;
+        };
+        match supervisor::decide(&record.crashes, now, window) {
+            Restart::Warm => {
+                self.update(id, |r| {
+                    r.restarts += 1;
+                    r.status = Status::Queued;
+                });
+                self.activate(id, Activation::Restart { cold: false });
+            }
+            Restart::Cold => {
+                self.update(id, |r| {
+                    r.restarts += 1;
+                    r.cold_restart = true;
+                    r.status = Status::Queued;
+                });
+                self.activate(id, Activation::Restart { cold: true });
+            }
+            Restart::Escalate => {
+                let why = format!(
+                    "it crashed {} times within {}; last error: {}",
+                    record.crashes.len(),
+                    crate::theme::format_duration(window * 1000),
+                    error.lines().next().unwrap_or("")
+                );
+                super::notify::notify(super::notify::Kind::Escalation, "Meccha mission needs you", &format!("{}: {why}", record.goal));
+                self.update(id, |r| {
+                    r.attention = Some(why.clone());
+                    r.set_status(Status::NeedsHuman, "crashed too often");
+                });
+            }
+        }
+    }
+
+    fn finish(self: &Arc<Self>, id: &str, outcome: Outcome) {
+        match outcome {
+            Outcome::Park(waits, snap) => {
+                let what: Vec<String> = waits.iter().map(|w| w.condition.describe()).collect();
+                self.update(id, |r| {
+                    r.waits = waits;
+                    r.parked = Some(snap);
+                    r.set_status(Status::Parked, &what.join("; "));
+                });
+            }
+            Outcome::ProviderDown(base_url) => {
+                self.update(id, |r| {
+                    r.waits = vec![Wait {
+                        id: "provider".into(),
+                        condition: Condition::Provider { base_url: base_url.clone() },
+                        reason: "the provider is down".into(),
+                        then: Then::Park,
+                        registered_at: super::now_iso(),
+                        last_checked: 0,
+                    }];
+                    r.parked = Some(mission::snapshot(&r.cwd, r.session_dir.as_deref(), &r.model));
+                    r.set_status(Status::Parked, "the model provider is down; waiting for it to answer again");
+                });
+            }
+            Outcome::Done(text) => {
+                if let Some(r) = self.update(id, |r| {
+                    r.last_result = text.chars().take(4000).collect();
+                    r.set_status(Status::Done, "");
+                }) {
+                    super::notify::notify(super::notify::Kind::MissionDone, "Meccha mission done", &r.goal);
+                }
+            }
+            Outcome::NeedsHuman(why) => {
+                if let Some(r) = self.update(id, |r| {
+                    r.attention = Some(why.clone());
+                    r.set_status(Status::NeedsHuman, &why);
+                }) {
+                    super::notify::notify(super::notify::Kind::Escalation, "Meccha mission needs you", &format!("{}: {why}", r.goal));
+                }
+            }
+            Outcome::Crash(error) => self.handle_crash(id, error),
+        }
+    }
+
+    /// One pass over parked missions: wake those whose condition holds.
+    pub async fn tick(self: &Arc<Self>) {
+        let parked: Vec<MissionRecord> = self
+            .missions()
+            .into_iter()
+            .filter(|m| matches!(m.status, Status::Parked | Status::Queued))
+            .filter(|m| !self.live.lock().unwrap().contains_key(&m.id))
+            .collect();
+        for record in parked {
+            if record.status == Status::Queued {
+                let resumed = record.session_id.is_some();
+                self.activate(&record.id, if resumed { Activation::Restart { cold: record.cold_restart } } else { Activation::Start });
+                continue;
+            }
+            for wait in &record.waits {
+                if let Condition::Provider { base_url } = &wait.condition {
+                    super::breaker::probe_if_due(base_url).await;
+                }
+            }
+            let now = chrono::Utc::now();
+            let session_dir = record.session_dir.clone().unwrap_or_else(|| self.state_dir.clone());
+            let cwd = record.cwd.clone();
+            let mut waits = record.waits.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let env = wake::CheckEnv { session_dir: &session_dir, cwd: &cwd, now };
+                let mut fired = Vec::new();
+                for wait in waits.iter_mut() {
+                    if wake::due(wait, now.timestamp()) {
+                        if let Some(what) = wake::check(wait, &env) {
+                            fired.push(what);
+                        }
+                    }
+                }
+                (fired, waits)
+            })
+            .await;
+            let Ok((fired, waits)) = checked else { continue };
+            if fired.is_empty() {
+                // Keep command baselines and poll times.
+                let id = record.id.clone();
+                let mut guard = self.missions.lock().unwrap();
+                if let Some(r) = guard.get_mut(&id) {
+                    r.waits = waits;
+                }
+                continue;
+            }
+            self.activate(&record.id, Activation::Wake(fired));
+        }
+        self.housekeeping();
+    }
+
+    fn housekeeping(&self) {
+        let now = chrono::Local::now();
+        {
+            let mut day = self.day.lock().unwrap();
+            if day.roll(now) {
+                day.save(&self.state_dir);
+            }
+        }
+        use chrono::Timelike as _;
+        let today = budget::today(now);
+        if now.hour() != self.config.janitor_hour || *self.last_janitor.lock().unwrap() == today {
+            return;
+        }
+        *self.last_janitor.lock().unwrap() = today;
+        let missions = self.missions();
+        let report = super::janitor::run(&self.state_dir, &missions, self.config.disk_warn_mib);
+        if let Some(warning) = &report.disk_warning {
+            super::notify::notify(super::notify::Kind::Warning, "Meccha: low disk space", warning);
+        }
+        if !report.is_empty() {
+            log::info!("janitor: {report:?}");
+        }
+        super::digest::write(&self.state_dir, &missions, now);
+    }
+
+    /// Records for attached sessions: each mission's root plus its agents.
+    pub fn records(&self) -> Vec<SubagentRecord> {
+        let live = self.live.lock().unwrap();
+        let mut out = Vec::new();
+        for record in self.missions() {
+            if record.status.is_finished() && !live.contains_key(&record.id) {
+                // Finished missions stay listed for a day.
+                let recent = chrono::DateTime::parse_from_rfc3339(&record.updated_at)
+                    .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() < 24)
+                    .unwrap_or(false);
+                if !recent {
+                    continue;
+                }
+            }
+            match live.get(&record.id) {
+                Some(l) => {
+                    let mut root = l.root.lock().unwrap().clone();
+                    root.duration_ms = record.spend.wall_ms;
+                    out.push(root);
+                    let session = l.session_id.lock().unwrap().clone().unwrap_or_default();
+                    if let Some(state) = l.state.lock().unwrap().as_ref() {
+                        for mut sub in state.subagents.lock().unwrap().iter().cloned() {
+                            if sub.parent_id == session {
+                                sub.parent_id = record.id.clone();
+                            }
+                            out.push(sub);
+                        }
+                    }
+                }
+                None => {
+                    let mut root = root_record(&record);
+                    if let Some(why) = &record.attention {
+                        root.entries.push(SubagentEntry::new("notice", None, format!("Needs you: {why}"), false));
+                    }
+                    for wait in &record.waits {
+                        root.entries.push(SubagentEntry::new("notice", None, format!("Asleep · wakes {}", wait.condition.describe()), false));
+                    }
+                    out.push(root);
+                }
+            }
+        }
+        out
+    }
+
+    /// Steer a mission (by mission id) or one of its agents (by agent id).
+    pub fn steer(self: &Arc<Self>, id: &str, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(anyhow!("nothing to send"));
+        }
+        if let Some(record) = self.mission(id) {
+            let live = self.live.lock().unwrap().get(id).cloned();
+            if let Some(live) = live {
+                if let Some(session) = live.session_id.lock().unwrap().clone() {
+                    crate::agent_control::steer(&session, text);
+                    self.update(id, |r| r.event("steer", text.to_string()));
+                    return Ok(());
+                }
+            }
+            if record.status == Status::Stopped {
+                return Err(anyhow!("that mission was stopped; resume it first"));
+            }
+            self.update(id, |r| {
+                r.pending_steers.push(text.to_string());
+                r.event("steer", text.to_string());
+                if r.status == Status::NeedsHuman || r.status == Status::Done {
+                    r.status = Status::Parked;
+                }
+            });
+            self.activate(id, Activation::Wake(vec!["The human sent a message".to_string()]));
+            return Ok(());
+        }
+        // A subagent inside one of the missions.
+        crate::agent_control::steer(id, text);
+        Ok(())
+    }
+
+    pub fn stop(self: &Arc<Self>, id: &str) -> Result<()> {
+        if self.mission(id).is_some() {
+            if let Some(live) = self.live.lock().unwrap().remove(id) {
+                live.abort.abort();
+            }
+            self.update(id, |r| {
+                r.waits.clear();
+                r.set_status(Status::Stopped, "stopped by the human");
+            });
+            return Ok(());
+        }
+        crate::agent_control::stop(id);
+        Ok(())
+    }
+
+    /// Resume a mission that needs the human, or a stopped one.
+    pub fn resume(self: &Arc<Self>, id: &str) -> Result<()> {
+        let record = self.mission(id).ok_or_else(|| anyhow!("no mission '{id}'"))?;
+        if record.status == Status::Running {
+            return Ok(());
+        }
+        self.update(id, |r| {
+            r.crashes.clear();
+            r.status = Status::Parked;
+        });
+        self.activate(id, Activation::Wake(vec!["The human resumed the mission".to_string()]));
+        Ok(())
+    }
+
+    pub fn status_json(&self) -> Value {
+        let missions: Vec<Value> = self
+            .missions()
+            .into_iter()
+            .map(|m| {
+                let held = m.session_dir.as_deref().map(super::held::pending).unwrap_or_default();
+                json!({
+                    "id": m.id,
+                    "goal": m.goal,
+                    "status": m.status.label(),
+                    "cwd": m.cwd,
+                    "session_id": m.session_id,
+                    "model": m.model,
+                    "updated_at": m.updated_at,
+                    "waits": m.waits.iter().map(|w| w.condition.describe()).collect::<Vec<_>>(),
+                    "attention": m.attention,
+                    "spend": {"tokens": m.spend.tokens, "hours": m.spend.hours(), "usd": m.spend.usd},
+                    "restarts": m.restarts,
+                    "held": held.len(),
+                })
+            })
+            .collect();
+        let stats = self.pool.stats();
+        let day = self.day.lock().unwrap().clone();
+        json!({
+            "ok": true,
+            "pid": std::process::id(),
+            "version": crate::config::VERSION,
+            "started_at": self.started_at,
+            "missions": missions,
+            "slots": {"capacity": stats.capacity, "in_use": stats.in_use, "queued": stats.queued},
+            "live_agents": self.live_agents(),
+            "today": {"tokens": day.total.tokens, "hours": day.total.hours(), "usd": day.total.usd},
+        })
+    }
+
+    fn broadcast(&self, line: String) {
+        self.subscribers.lock().unwrap().retain(|tx| tx.send(line.clone()).is_ok());
+    }
+
+    async fn handle(self: &Arc<Self>, request: Value) -> Value {
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
+        match op {
+            "ping" => json!({"ok": true, "pid": std::process::id(), "version": crate::config::VERSION}),
+            "status" => self.status_json(),
+            "submit" => match serde_json::from_value::<MissionSpec>(request.clone()) {
+                Ok(spec) => match self.submit(spec) {
+                    Ok(record) => json!({"ok": true, "mission": record}),
+                    Err(e) => err(e),
+                },
+                Err(e) => json!({"ok": false, "error": format!("bad submit request: {e}")}),
+            },
+            "steer" => {
+                let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+                self.steer(&id, text).map(|_| json!({"ok": true})).unwrap_or_else(err)
+            }
+            "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
+            "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
+            "records" => json!({"ok": true, "records": self.records()}),
+            "shutdown" => {
+                self.shutdown.notify_waiters();
+                self.shutdown.notify_one();
+                json!({"ok": true})
+            }
+            other => json!({"ok": false, "error": format!("unknown op '{other}'")}),
+        }
+    }
+
+    async fn serve_connection(self: Arc<Self>, stream: tokio::net::UnixStream) {
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
+                let _ = write.write_all(b"{\"ok\":false,\"error\":\"not JSON\"}\n").await;
+                continue;
+            };
+            if request.get("op").and_then(Value::as_str) == Some("subscribe") {
+                let (tx, mut rx) = unbounded_channel::<String>();
+                let first = json!({"type": "records", "records": self.records()}).to_string();
+                let _ = tx.send(first);
+                self.subscribers.lock().unwrap().push(tx);
+                while let Some(line) = rx.recv().await {
+                    if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                return;
+            }
+            let response = self.handle(request).await;
+            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Push record snapshots to subscribers when anything changed.
+    async fn broadcaster(self: Arc<Self>) {
+        let mut seen = 0u64;
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let now = self.version.load(Ordering::SeqCst);
+            if now != seen && !self.subscribers.lock().unwrap().is_empty() {
+                seen = now;
+                self.broadcast(json!({"type": "records", "records": self.records()}).to_string());
+            }
+        }
+    }
+
+    /// Run the socket, the scheduler and the broadcaster until `shutdown`.
+    pub async fn run(self: &Arc<Self>, socket: &Path, tick: Duration) -> Result<()> {
+        let _ = std::fs::remove_file(socket);
+        let listener = tokio::net::UnixListener::bind(socket)?;
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+        }
+        let me = self.clone();
+        super::notify::set_listener(Box::new(move |n| {
+            me.broadcast(json!({"type": "notify", "kind": n.kind, "title": n.title, "body": n.body, "bell": n.bell}).to_string());
+        }));
+        tokio::spawn(self.clone().broadcaster());
+        let scheduler = {
+            let me = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    me.tick().await;
+                    tokio::time::sleep(tick).await;
+                }
+            })
+        };
+        self.recover_after_restart();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        tokio::spawn(self.clone().serve_connection(stream));
+                    }
+                }
+                _ = self.shutdown.notified() => break,
+            }
+        }
+        scheduler.abort();
+        // Missions mid-turn resume (warm, not counted as a crash) next time.
+        let running: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
+        for id in running {
+            if let Some(live) = self.live.lock().unwrap().remove(&id) {
+                live.abort.abort();
+            }
+            self.update(&id, |r| {
+                r.status = Status::Queued;
+                r.event("shutdown", "the daemon stopped mid-turn; it resumes when the daemon starts");
+            });
+        }
+        let _ = std::fs::remove_file(socket);
+        Ok(())
+    }
+}
+
+/// The runtime a daemon mission runs on: like an interactive session's,
+/// but unattended (nobody can approve, questions are not answered), with
+/// bounded model retries so the circuit breaker, not a retry loop, handles
+/// outages.
+pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonConfig) -> Result<Arc<Runtime>> {
+    use crate::context::{build_system_prompt, load_context, LoadOptions, PromptContext, SettingSources};
+    let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
+    let app = crate::config::load_app_config().unwrap_or_default();
+    let mut loaded = load_context(&LoadOptions {
+        cwd: cwd.to_path_buf(),
+        add_dirs: Vec::new(),
+        sources: SettingSources::default(),
+        settings_override: None,
+        agents_json: None,
+        plugin_dirs: Vec::new(),
+        mcp_configs: Vec::new(),
+        bare: false,
+    });
+    let mcp = Arc::new(crate::mcp::McpManager::connect_all(&loaded.mcp_servers, cwd).await);
+    loaded.warnings.extend(mcp.warnings.clone());
+    // The configured model; the record's pin is applied by the caller.
+    let model = loaded.settings.model.clone().unwrap_or_else(|| resolved.config.model.clone());
+    let auto_verify = loaded.settings.auto_verify.or(app.auto_verify).unwrap_or(true);
+    let mode = record.permission_mode.unwrap_or(config.permission_mode);
+    let system_prompt = build_system_prompt(&PromptContext {
+        loaded: &loaded,
+        cwd,
+        model: &model,
+        base_system_prompt: None,
+        append_system_prompt: None,
+        auto_verify,
+        memory_extra: None,
+    });
+    let permissions = Arc::new(crate::permissions::PermissionEngine::new(
+        cwd.to_path_buf(),
+        Vec::new(),
+        mode,
+        false,
+        &loaded.settings.permissions,
+        &[],
+        &[],
+    ));
+    let hooks = Arc::new(crate::hooks::HookEngine::new(loaded.settings.hooks.clone(), cwd.to_path_buf(), false));
+    let mut provider = crate::provider::ProviderClient::new(resolved.config.clone())?;
+    provider.retry.max_retries = Some(config.provider_retries);
+    super::breaker::enforce(&resolved.config.base_url, config.breaker_threshold, config.breaker_cooldown_secs);
+    let agents = loaded.agents.clone();
+    Ok(Arc::new(Runtime {
+        provider,
+        provider_source: resolved.source.clone(),
+        server_version: None,
+        model,
+        small_model: resolved.config.small_model.clone(),
+        fallback_model: app.fallback_model.clone(),
+        max_tokens: resolved.config.max_tokens.max(1),
+        context_window: resolved.config.context_window,
+        cwd: cwd.to_path_buf(),
+        config_dir: crate::config::config_dir(),
+        loaded,
+        system_prompt,
+        permissions,
+        hooks,
+        mcp,
+        agents,
+        auto_verify,
+        verbose: false,
+        interactive: false,
+        unattended: true,
+        max_turns: app.max_turns.map(|n| n.max(1)).unwrap_or(usize::MAX),
+        max_total_tokens: None,
+        max_budget_usd: None,
+        app_config: app,
+        session_start_context: None,
+        add_dirs: Vec::new(),
+        initial_permission_mode: mode,
+    }))
+}
+
+/// `meccha daemon serve`: the daemon process itself.
+pub async fn serve() -> Result<i32> {
+    let state_dir = super::state_dir();
+    std::fs::create_dir_all(&state_dir)?;
+    let app = crate::config::load_app_config().unwrap_or_default();
+    let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
+    crate::swarm::prepare(&resolved.config, &resolved.config.model);
+    let config = DaemonConfig::from_app(&app, &resolved.config);
+    crate::swarm::set_limit(crate::swarm::Limit::Fixed(config.max_agents));
+    super::breaker::enforce(&resolved.config.base_url, config.breaker_threshold, config.breaker_cooldown_secs);
+    super::notify::configure(config.notify.clone(), Some(state_dir.join("notifications.jsonl")));
+    let _ = std::fs::write(state_dir.join("serve.pid"), std::process::id().to_string());
+    let factory_config = config.clone();
+    let factory: RuntimeFactory = Arc::new(move |cwd: PathBuf, record: MissionRecord| {
+        let config = factory_config.clone();
+        Box::pin(async move { build_runtime(&cwd, &record, &config).await }) as RuntimeFuture
+    });
+    let daemon = Daemon::new(state_dir.clone(), config, factory, crate::swarm::pool().clone());
+    log::info!("daemon serving at {}", super::socket_path(&state_dir).display());
+    daemon.run(&super::socket_path(&state_dir), Duration::from_secs(1)).await?;
+    let _ = std::fs::remove_file(state_dir.join("serve.pid"));
+    Ok(0)
+}

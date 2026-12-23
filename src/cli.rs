@@ -265,8 +265,68 @@ pub enum CliCommand {
         #[arg(long, value_name = "DIR")]
         source: Option<PathBuf>,
     },
+    /// Run missions in the background, without a terminal
+    #[command(after_help = DAEMON_EXAMPLES)]
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Start a mission in the background daemon (starting the daemon if needed)
+    #[command(after_help = MISSION_EXAMPLES)]
+    Mission {
+        /// What the mission should achieve
+        #[arg(value_name = "GOAL", required = true, num_args = 1..)]
+        goal: Vec<String>,
+        /// Model to pin for this mission [default: the configured one]
+        #[arg(long = "mission-model", value_name = "MODEL")]
+        mission_model: Option<String>,
+        /// Permission mode for the mission [default: acceptEdits]
+        #[arg(long = "mission-mode", value_name = "MODE", value_parser = parse_permission_mode)]
+        mission_mode: Option<PermissionMode>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show version and platform
     Version,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonAction {
+    /// Start the daemon in the background
+    Start,
+    /// Stop the daemon (missions resume when it starts again)
+    Stop,
+    /// Show the daemon, its missions and what they wait on
+    Status {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Steer a mission (or one of its agents) with a message
+    Steer {
+        /// Mission id (or prefix) or agent id
+        id: String,
+        /// The message
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+    /// Stop one mission
+    Cancel {
+        /// Mission id (or prefix)
+        id: String,
+    },
+    /// Resume a mission that needs you
+    Resume {
+        /// Mission id (or prefix)
+        id: String,
+    },
+    /// Watchdog process (started by `daemon start`)
+    #[command(hide = true)]
+    Supervise,
+    /// The daemon process itself (started by the watchdog)
+    #[command(hide = true)]
+    Serve,
 }
 
 #[derive(Subcommand, Debug)]
@@ -398,6 +458,19 @@ Examples:
   meccha config set-provider --protocol openai --base-url http://localhost:11434/v1
   meccha config set-provider --api-key-env ANTHROPIC_API_KEY";
 
+const DAEMON_EXAMPLES: &str = "\
+Examples:
+  meccha daemon start                     Start it; it keeps running after the terminal closes
+  meccha daemon status                    Missions, what they wait on, what they spent
+  meccha daemon steer 3f2a \"also cover Windows\"
+  meccha daemon stop                      Stop it; running missions resume on the next start";
+
+const MISSION_EXAMPLES: &str = "\
+Examples:
+  meccha mission \"make the test suite pass on Python 3.13\"
+  meccha mission --mission-model big-model \"port the renderer to wgpu\"
+  meccha daemon status                    See it run; open `meccha` to watch and steer it";
+
 const UPDATE_EXAMPLES: &str = "\
 Examples:
   meccha update                          Rebuild from the tree this binary came from
@@ -416,7 +489,7 @@ const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp 
 const PROVIDER_ARGS: &[&str] = &["model", "protocol", "base_url", "api_key", "small_model", "max_tokens"];
 const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
 /// Subcommands that never look at the working directory.
-const NO_CWD: &[&str] = &["update", "version"];
+const NO_CWD: &[&str] = &["update", "version", "daemon"];
 
 fn rgb(hex: &str) -> Color {
     let v = u32::from_str_radix(hex, 16).unwrap_or(0xffffff);

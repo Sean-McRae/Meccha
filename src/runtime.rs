@@ -30,6 +30,10 @@ pub struct Runtime {
     pub auto_verify: bool,
     pub verbose: bool,
     pub interactive: bool,
+    /// Nobody is watching: a headless run or a daemon mission. Questions are
+    /// not answered and approvals cannot be given (the missions layer reads
+    /// this for question deadlines; the `Wait` tool is offered only here).
+    pub unattended: bool,
     pub max_turns: usize,
     pub max_total_tokens: Option<u64>,
     pub max_budget_usd: Option<f64>,
@@ -77,6 +81,7 @@ impl Runtime {
             auto_verify: self.auto_verify,
             verbose: self.verbose,
             interactive: self.interactive,
+            unattended: self.unattended,
             max_turns: self.max_turns,
             max_total_tokens: self.max_total_tokens,
             max_budget_usd: self.max_budget_usd,

@@ -1,0 +1,334 @@
+//! Everything outside the daemon process: `meccha daemon start|stop|status`,
+//! the watchdog that keeps the daemon alive, `meccha mission <goal>`, and
+//! attaching an interactive session to a running daemon.
+//!
+//! Process model (no systemd): `start` spawns `meccha daemon supervise` in a
+//! new session (setsid: no controlling terminal, so closing the terminal
+//! does not stop it), with output to `daemon.log`. The supervisor (the
+//! watchdog) takes an exclusive lock on `daemon.lock`, writes `daemon.pid`,
+//! and runs `meccha daemon serve` as its child, restarting it with backoff
+//! when it dies (at most 5 restarts in 10 minutes, then it gives up and
+//! says so in a notification). `stop` asks the daemon over the socket to
+//! shut down; the watchdog sees a clean exit and exits too.
+
+use super::mission::MissionSpec;
+use anyhow::{anyhow, Context as _, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// One request, one response, over the control socket.
+pub fn request(state_dir: &Path, body: &Value) -> Result<Value> {
+    let socket = super::socket_path(state_dir);
+    let mut stream = UnixStream::connect(&socket).with_context(|| format!("connecting to {}", socket.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(format!("{body}\n").as_bytes())?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    let value: Value = serde_json::from_str(line.trim()).context("reading the daemon's answer")?;
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(anyhow!("{}", value.get("error").and_then(Value::as_str).unwrap_or("the daemon refused the request")));
+    }
+    Ok(value)
+}
+
+/// The daemon answers on its socket.
+pub fn running(state_dir: &Path) -> bool {
+    request(state_dir, &json!({"op": "ping"})).is_ok()
+}
+
+/// Submit a mission to the running daemon (API for `/mission`). Returns
+/// the mission record as JSON.
+pub fn submit(state_dir: &Path, spec: &MissionSpec) -> Result<Value> {
+    let mut body = serde_json::to_value(spec)?;
+    body["op"] = json!("submit");
+    let answer = request(state_dir, &body)?;
+    Ok(answer["mission"].clone())
+}
+
+pub fn steer(state_dir: &Path, id: &str, text: &str) -> Result<()> {
+    request(state_dir, &json!({"op": "steer", "id": id, "text": text})).map(|_| ())
+}
+
+pub fn stop_agent(state_dir: &Path, id: &str) -> Result<()> {
+    request(state_dir, &json!({"op": "stop", "id": id})).map(|_| ())
+}
+
+// ── Process management ─────────────────────────────────────────────────────
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct PidFile {
+    pub pid: i32,
+    #[serde(default)]
+    pub start_time: Option<u64>,
+    pub started_at: String,
+}
+
+pub fn read_pidfile(state_dir: &Path) -> Option<PidFile> {
+    serde_json::from_str(&std::fs::read_to_string(super::pid_path(state_dir)).ok()?).ok()
+}
+
+/// Start the daemon (detached) unless it is running. Returns its pid.
+pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
+    std::fs::create_dir_all(state_dir)?;
+    if running(state_dir) {
+        let pid = read_pidfile(state_dir).map(|p| p.pid).unwrap_or(0);
+        return Ok((pid, false));
+    }
+    let exe = std::env::current_exe().context("finding the meccha binary")?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(super::log_path(state_dir))?;
+    let err = log.try_clone()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["daemon", "supervise"])
+        .current_dir(state_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err);
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: setsid is async-signal-safe; it detaches the child from
+        // this terminal so closing it sends no SIGHUP.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().context("starting the daemon")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if running(state_dir) {
+            // The supervisor stays running: reap it in the background if it
+            // ever exits while we are still here.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            let pid = read_pidfile(state_dir).map(|p| p.pid).unwrap_or(0);
+            return Ok((pid, true));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(anyhow!("the daemon exited at startup ({status}); see {}", super::log_path(state_dir).display()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!("the daemon did not answer within 15s; see {}", super::log_path(state_dir).display()))
+}
+
+/// Stop the daemon: ask it over the socket; if it does not answer, signal
+/// the recorded watchdog, but only if that PID is still the recorded one.
+pub fn stop(state_dir: &Path) -> Result<bool> {
+    let pidfile = read_pidfile(state_dir);
+    if request(state_dir, &json!({"op": "shutdown"})).is_err() {
+        match &pidfile {
+            Some(p) if super::same_process(p.pid, p.start_time) => {
+                // SAFETY: SIGTERM to the watchdog we recorded.
+                unsafe { libc::kill(p.pid, libc::SIGTERM) };
+            }
+            _ => return Ok(false),
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        let alive = pidfile.as_ref().map(|p| super::same_process(p.pid, p.start_time)).unwrap_or(false);
+        if !alive && !running(state_dir) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!("the daemon did not stop within 20s"))
+}
+
+fn flock(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd as _;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    // SAFETY: flock on a file we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(anyhow!("another daemon holds {}", path.display()));
+    }
+    Ok(file)
+}
+
+/// Restarts allowed within [`RESTART_WINDOW`] before the watchdog gives up.
+const MAX_RESTARTS: usize = 5;
+const RESTART_WINDOW: Duration = Duration::from_secs(600);
+
+/// `meccha daemon supervise`: the watchdog. Holds the lock, runs `serve`,
+/// restarts it when it dies.
+pub async fn supervise() -> Result<i32> {
+    let state_dir = super::state_dir();
+    std::fs::create_dir_all(&state_dir)?;
+    let _lock = flock(&super::lock_path(&state_dir))?;
+    let me = std::process::id() as i32;
+    let pidfile = PidFile { pid: me, start_time: super::process_start_time(me), started_at: super::now_iso() };
+    super::write_durable(&super::pid_path(&state_dir), serde_json::to_string(&pidfile)?.as_bytes())?;
+    let exe = std::env::current_exe()?;
+    let mut restarts: Vec<std::time::Instant> = Vec::new();
+    let mut backoff = Duration::from_secs(1);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let code = loop {
+        let mut child = tokio::process::Command::new(&exe)
+            .args(["daemon", "serve"])
+            .current_dir(&state_dir)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .context("starting the daemon")?;
+        let started = std::time::Instant::now();
+        let status = tokio::select! {
+            status = child.wait() => status?,
+            _ = term.recv() => {
+                if let Some(pid) = child.id() {
+                    // SAFETY: SIGTERM to our own child.
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+                break 0;
+            }
+        };
+        if status.success() {
+            break 0;
+        }
+        eprintln!("[{}] daemon exited ({status}); restarting", super::now_iso());
+        if started.elapsed() > RESTART_WINDOW {
+            backoff = Duration::from_secs(1);
+        }
+        restarts.retain(|t| t.elapsed() < RESTART_WINDOW);
+        restarts.push(std::time::Instant::now());
+        if restarts.len() > MAX_RESTARTS {
+            super::notify::notify(
+                super::notify::Kind::Escalation,
+                "Meccha daemon stopped",
+                &format!("It crashed {} times in 10 minutes; see {}", restarts.len(), super::log_path(&state_dir).display()),
+            );
+            break 1;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    };
+    let _ = std::fs::remove_file(super::pid_path(&state_dir));
+    Ok(code)
+}
+
+// ── Attach ─────────────────────────────────────────────────────────────────
+
+/// Ids of agents that live in the daemon (shown in this session's views).
+static REMOTE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn is_remote(id: &str) -> bool {
+    REMOTE.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|r| r == id)
+}
+
+/// Attach an interactive session to a running daemon: its missions and
+/// their agents appear in this session's agent views (the panel's
+/// background row, `/subagents`, the live session view) exactly like local
+/// agents, and what the user types in an agent's view (or a stop) is sent to
+/// the daemon. Returns false when no daemon is running.
+pub fn attach(state: std::sync::Arc<crate::tools::AppState>) -> bool {
+    let state_dir = super::state_dir();
+    if !super::socket_path(&state_dir).exists() || !running(&state_dir) {
+        return false;
+    }
+    tokio::spawn(attach_loop(state_dir, state));
+    true
+}
+
+fn merge(state: &crate::tools::AppState, records: Vec<crate::tools::SubagentRecord>) {
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    let mut local = state.subagents.lock().unwrap();
+    let old: Vec<String> = std::mem::replace(&mut *REMOTE.lock().unwrap_or_else(|p| p.into_inner()), ids.clone());
+    local.retain(|r| !old.contains(&r.id) || ids.contains(&r.id));
+    for record in records {
+        match local.iter_mut().find(|r| r.id == record.id) {
+            Some(existing) => *existing = record,
+            None => local.push(record),
+        }
+    }
+}
+
+async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::AppState>) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let Ok(mut stream) = tokio::net::UnixStream::connect(super::socket_path(&state_dir)).await else { return };
+    if stream.write_all(b"{\"op\":\"subscribe\"}\n").await.is_err() {
+        return;
+    }
+    // Forward what the user types into a daemon agent's view, and stops.
+    let forward_dir = state_dir.clone();
+    let forwarder = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let ids: Vec<String> = REMOTE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            for id in ids {
+                for text in crate::agent_control::drain_steers(&id) {
+                    let dir = forward_dir.clone();
+                    let id = id.clone();
+                    let _ = tokio::task::spawn_blocking(move || steer(&dir, &id, &text)).await;
+                }
+                if crate::agent_control::is_stopped(&id) {
+                    crate::agent_control::begin(&id);
+                    let dir = forward_dir.clone();
+                    let id = id.clone();
+                    let _ = tokio::task::spawn_blocking(move || stop_agent(&dir, &id)).await;
+                }
+            }
+        }
+    });
+    let mut lines = tokio::io::BufReader::new(stream).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+        match value.get("type").and_then(Value::as_str) {
+            Some("records") => {
+                if let Ok(records) = serde_json::from_value(value["records"].clone()) {
+                    merge(&state, records);
+                }
+            }
+            Some("notify") => {
+                if value["bell"].as_bool().unwrap_or(true) {
+                    super::notify::ring_bell();
+                }
+            }
+            _ => {}
+        }
+    }
+    forwarder.abort();
+    // The daemon went away: its agents leave the views.
+    merge(&state, Vec::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_records_are_merged_and_dropped_with_the_daemon() {
+        let state = crate::tools::AppState::default();
+        let record = |id: &str| crate::tools::SubagentRecord {
+            id: id.into(),
+            agent_type: "mission".into(),
+            description: "d".into(),
+            model: "m".into(),
+            parent_id: String::new(),
+            status: "running".into(),
+            started_at: String::new(),
+            duration_ms: 0,
+            turns: 0,
+            tool_calls: 0,
+            thinking: String::new(),
+            report: String::new(),
+            entries: Vec::new(),
+            prompt: String::new(),
+            session_dir: String::new(),
+        };
+        state.subagents.lock().unwrap().push(record("local-1"));
+        merge(&state, vec![record("attach-test-m1"), record("attach-test-s1")]);
+        assert_eq!(state.subagents.lock().unwrap().len(), 3);
+        assert!(is_remote("attach-test-m1"));
+        merge(&state, vec![record("attach-test-m1")]);
+        assert_eq!(state.subagents.lock().unwrap().len(), 2);
+        merge(&state, Vec::new());
+        let left: Vec<String> = state.subagents.lock().unwrap().iter().map(|r| r.id.clone()).collect();
+        assert_eq!(left, vec!["local-1".to_string()]);
+    }
+}

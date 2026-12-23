@@ -675,12 +675,20 @@ impl ProviderClient {
                 Protocol::Openai => self.stream_openai(req, &wrapped).await,
             };
             let err = match result {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    crate::daemon::breaker::record(&self.config.base_url, Ok(()));
+                    return Ok(response);
+                }
                 Err(err) => err,
             };
             let Some(perr) = err.downcast_ref::<ProviderError>() else {
                 return Err(err);
             };
+            crate::daemon::breaker::record(&self.config.base_url, Err(perr));
+            // The daemon parks agents on an outage instead of retrying.
+            if crate::daemon::breaker::gate_open(&self.config.base_url) {
+                return Err(err.context("the provider circuit is open (repeated outages)"));
+            }
             // A server that does not take images rejects the whole request:
             // resend it with the images as text, and keep doing so.
             if matches!(perr, ProviderError::Http { status: 400 | 413 | 415 | 422, .. })

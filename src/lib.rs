@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod compaction;
 pub mod config;
 pub mod context;
+pub mod daemon;
 pub mod envsnap;
 pub mod evolve;
 pub mod evidence;
