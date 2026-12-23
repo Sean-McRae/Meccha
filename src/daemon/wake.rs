@@ -1,0 +1,687 @@
+//! Wake-up conditions and the `Wait` tool. A wait must name a condition the
+//! harness can check by itself (a time or schedule, a file, a process, a
+//! managed job, a polled command such as a CI status query, an inbox file,
+//! the provider coming back, a budget window resetting). A root agent in the
+//! daemon that waits is parked: its slot is released, it is dropped from
+//! memory, and it is rebuilt from its session and ledger when the condition
+//! holds. Elsewhere (subagents, headless runs) the wait blocks in place with
+//! the agent's slot lent out.
+
+use crate::tools::{ToolContext, ToolOutcome};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Until {
+    /// The command exits 0.
+    #[default]
+    Success,
+    /// The command's output differs from the first check.
+    Change,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileStamp {
+    pub exists: bool,
+    pub len: u64,
+    pub modified_ms: i128,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Condition {
+    /// A point in time (RFC 3339, UTC).
+    Time { at: String },
+    /// A 5-field cron schedule (minute hour day-of-month month day-of-week,
+    /// local time); `next` is the next matching minute.
+    Cron { schedule: String, next: String },
+    /// The file or directory changes (appears, disappears, size or mtime).
+    File { path: String, baseline: FileStamp },
+    /// The process exits (identified by PID and start time).
+    Process { pid: i32, start_time: Option<u64> },
+    /// A managed background job of this session ends.
+    Job { job: String },
+    /// A command polled with backoff: CI status, a deploy, a queue.
+    Command {
+        command: String,
+        #[serde(default)]
+        until: Until,
+        every_secs: u64,
+        #[serde(default)]
+        baseline: Option<String>,
+    },
+    /// Something is written to the inbox file (default: the mission inbox).
+    Inbox { path: String },
+    /// The model provider answers again (the circuit breaker closes).
+    Provider { base_url: String },
+    /// A budget window resets.
+    BudgetReset { at: String, scope: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Then {
+    /// End the turn now and sleep until the condition holds.
+    #[default]
+    Park,
+    /// Keep working; sleep on it only if the turn ends first.
+    Continue,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Wait {
+    pub id: String,
+    pub condition: Condition,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub then: Then,
+    pub registered_at: String,
+    /// Unix seconds of the last poll of a command condition.
+    #[serde(default)]
+    pub last_checked: i64,
+}
+
+pub const NO_CONDITION: &str = "A wait must name a condition the harness can check, or nothing can ever wake it. Give `condition` one of: {\"type\":\"job\",\"job\":\"bg_1\"}, {\"type\":\"process\",\"pid\":1234}, {\"type\":\"file\",\"path\":\"out/model.bin\"}, {\"type\":\"time\",\"after_secs\":1800} or {\"type\":\"time\",\"at\":\"2026-12-24T09:00:00Z\"}, {\"type\":\"cron\",\"schedule\":\"0 9 * * 1-5\"}, {\"type\":\"command\",\"command\":\"gh run view 123 --json status -q .status | grep -q completed\"}, {\"type\":\"inbox\"}, {\"type\":\"provider\"}. If there is nothing to wait for, do not wait: keep working on something else that moves the goal forward.";
+
+impl Condition {
+    /// One phrase: what will wake the agent.
+    pub fn describe(&self) -> String {
+        match self {
+            Condition::Time { at } => match DateTime::parse_from_rfc3339(at) {
+                Ok(t) => format!("at {}", t.with_timezone(&Local).format("%Y-%m-%d %H:%M")),
+                Err(_) => format!("at {at}"),
+            },
+            Condition::Cron { schedule, next } => format!("on schedule `{schedule}` (next {})", local_short(next)),
+            Condition::File { path, .. } => format!("when {path} changes"),
+            Condition::Process { pid, .. } => format!("when process {pid} exits"),
+            Condition::Job { job } => format!("when job {job} ends"),
+            Condition::Command { command, until, .. } => match until {
+                Until::Success => format!("when `{}` succeeds", short(command, 60)),
+                Until::Change => format!("when the output of `{}` changes", short(command, 60)),
+            },
+            Condition::Inbox { .. } => "when a message arrives in the inbox".to_string(),
+            Condition::Provider { .. } => "when the model provider answers again".to_string(),
+            Condition::BudgetReset { at, scope } => format!("when the {scope} budget resets ({})", local_short(at)),
+        }
+    }
+}
+
+fn local_short(rfc: &str) -> String {
+    DateTime::parse_from_rfc3339(rfc)
+        .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| rfc.to_string())
+}
+
+fn short(text: &str, max: usize) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= max {
+        one
+    } else {
+        format!("{}…", one.chars().take(max - 1).collect::<String>())
+    }
+}
+
+pub fn file_stamp(path: &Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => FileStamp {
+            exists: true,
+            len: meta.len(),
+            modified_ms: meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i128)
+                .unwrap_or(0),
+        },
+        Err(_) => FileStamp { exists: false, len: 0, modified_ms: 0 },
+    }
+}
+
+/// Where a session's inbox lives: drop a file's worth of text there (or
+/// steer the mission) to wake it.
+pub fn inbox_path(session_dir: &Path) -> PathBuf {
+    session_dir.join("inbox.md")
+}
+
+/// Build a condition from tool input, checking that it can be evaluated.
+pub fn parse_condition(raw: &Value, cwd: &Path, session_dir: &Path, base_url: &str, now: DateTime<Utc>) -> Result<Condition, String> {
+    let kind = raw.get("type").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let num = |key: &str| raw.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
+    let text = |key: &str| raw.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    match kind {
+        "time" | "after" | "at" => {
+            let secs = num("after_secs")
+                .or_else(|| num("seconds"))
+                .or_else(|| num("minutes").map(|m| m * 60.0))
+                .or_else(|| num("hours").map(|h| h * 3600.0));
+            if let Some(secs) = secs {
+                if !(1.0..=366.0 * 86400.0).contains(&secs) {
+                    return Err("`after_secs` must be between 1 second and a year.".into());
+                }
+                let at = now + chrono::Duration::milliseconds((secs * 1000.0) as i64);
+                return Ok(Condition::Time { at: at.to_rfc3339() });
+            }
+            let Some(at) = text("at") else {
+                return Err("A time wait needs `after_secs` (or `minutes`/`hours`) or `at` (RFC 3339 or local HH:MM).".into());
+            };
+            let parsed = parse_time(&at, now).ok_or_else(|| format!("Cannot read the time '{at}': use RFC 3339 (2026-12-24T09:00:00Z) or local HH:MM."))?;
+            Ok(Condition::Time { at: parsed.to_rfc3339() })
+        }
+        "cron" | "schedule" => {
+            let schedule = text("schedule").or_else(|| text("cron")).ok_or("A cron wait needs `schedule`, e.g. \"*/30 * * * *\".")?;
+            let next = cron_next(&schedule, now.with_timezone(&Local)).ok_or_else(|| {
+                format!("'{schedule}' is not a 5-field cron schedule (minute hour day-of-month month day-of-week) with a match in the next year.")
+            })?;
+            Ok(Condition::Cron { schedule, next: next.with_timezone(&Utc).to_rfc3339() })
+        }
+        "file" => {
+            let path = text("path").ok_or("A file wait needs `path`.")?;
+            let full = crate::config::resolve_user_path(&path, cwd);
+            Ok(Condition::File { path: full.display().to_string(), baseline: file_stamp(&full) })
+        }
+        "process" | "pid" => {
+            let pid = num("pid").map(|p| p as i32).ok_or("A process wait needs `pid`.")?;
+            if !super::pid_alive(pid) {
+                return Err(format!("Process {pid} is not running, so it has already exited: there is nothing to wait for."));
+            }
+            Ok(Condition::Process { pid, start_time: super::process_start_time(pid) })
+        }
+        "job" => {
+            let job = text("job").or_else(|| text("task_id")).ok_or("A job wait needs `job`, the Task ID that Bash(run_in_background=true) returned.")?;
+            if super::jobs::load(session_dir, &job).is_none() {
+                return Err(format!("No managed job '{job}' in this session. Start it with Bash(run_in_background=true) first and use the Task ID it returns."));
+            }
+            Ok(Condition::Job { job })
+        }
+        "command" | "ci" | "poll" => {
+            let command = text("command").ok_or("A command wait needs `command`: a shell command that exits 0 when the thing is ready (or whose output changes).")?;
+            let until = match text("until").as_deref() {
+                None | Some("success") => Until::Success,
+                Some("change") => Until::Change,
+                Some(other) => return Err(format!("`until` is 'success' or 'change', not '{other}'.")),
+            };
+            let every = num("every_secs").map(|s| s as u64).unwrap_or(60).clamp(10, 3600);
+            Ok(Condition::Command { command, until, every_secs: every, baseline: None })
+        }
+        "inbox" => {
+            let path = text("path")
+                .map(|p| crate::config::resolve_user_path(&p, cwd))
+                .unwrap_or_else(|| inbox_path(session_dir));
+            Ok(Condition::Inbox { path: path.display().to_string() })
+        }
+        "provider" | "provider_up" => Ok(Condition::Provider { base_url: base_url.to_string() }),
+        "" => Err(NO_CONDITION.to_string()),
+        other => Err(format!("Unknown condition type '{other}'. {NO_CONDITION}")),
+    }
+}
+
+fn parse_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let Ok(t) = DateTime::parse_from_rfc3339(text) {
+        return Some(t.with_timezone(&Utc));
+    }
+    let (h, m) = text.split_once(':')?;
+    let (h, m): (u32, u32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+    let local = now.with_timezone(&Local);
+    let mut candidate = Local
+        .with_ymd_and_hms(local.year(), local.month(), local.day(), h, m, 0)
+        .single()?;
+    if candidate <= local {
+        candidate += chrono::Duration::days(1);
+    }
+    Some(candidate.with_timezone(&Utc))
+}
+
+// ── Cron ────────────────────────────────────────────────────────────────────
+
+fn cron_field(spec: &str, min: u32, max: u32) -> Option<Vec<bool>> {
+    let mut allowed = vec![false; (max + 1) as usize];
+    for part in spec.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((r, s)) => (r, s.parse::<u32>().ok().filter(|s| *s > 0)?),
+            None => (part, 1),
+        };
+        let (lo, hi) = if range == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (a.parse().ok()?, b.parse().ok()?)
+        } else {
+            let v: u32 = range.parse().ok()?;
+            (v, if step > 1 { max } else { v })
+        };
+        if lo < min || hi > max || lo > hi {
+            return None;
+        }
+        let mut v = lo;
+        while v <= hi {
+            allowed[v as usize] = true;
+            v += step;
+        }
+    }
+    Some(allowed)
+}
+
+/// The first minute strictly after `after` that matches the 5-field
+/// schedule (day-of-week 0–7, Sunday is 0 or 7; when both day fields are
+/// restricted, either matching is enough, as in cron).
+pub fn cron_next(schedule: &str, after: DateTime<Local>) -> Option<DateTime<Local>> {
+    let fields: Vec<&str> = schedule.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let minutes = cron_field(fields[0], 0, 59)?;
+    let hours = cron_field(fields[1], 0, 23)?;
+    let dom = cron_field(fields[2], 1, 31)?;
+    let months = cron_field(fields[3], 1, 12)?;
+    let mut dow = cron_field(fields[4], 0, 7)?;
+    if dow[7] {
+        dow[0] = true;
+    }
+    let dom_any = fields[2] == "*";
+    let dow_any = fields[4] == "*";
+    let day_ok = |t: &DateTime<Local>| {
+        let d = dom[t.day() as usize];
+        let w = dow[t.weekday().num_days_from_sunday() as usize];
+        match (dom_any, dow_any) {
+            (true, true) => true,
+            (false, true) => d,
+            (true, false) => w,
+            (false, false) => d || w,
+        }
+    };
+    let start = after.with_second(0)?.with_nanosecond(0)? + chrono::Duration::minutes(1);
+    let mut t = start;
+    let limit = after + chrono::Duration::days(366);
+    while t <= limit {
+        if !months[t.month() as usize] || !day_ok(&t) {
+            let next_day = Local
+                .with_ymd_and_hms(t.year(), t.month(), t.day(), 0, 0, 0)
+                .earliest()?
+                + chrono::Duration::days(1);
+            t = next_day;
+            continue;
+        }
+        if !hours[t.hour() as usize] {
+            t = t.with_minute(0)? + chrono::Duration::hours(1);
+            continue;
+        }
+        if minutes[t.minute() as usize] {
+            return Some(t);
+        }
+        t += chrono::Duration::minutes(1);
+    }
+    None
+}
+
+// ── Checking ────────────────────────────────────────────────────────────────
+
+/// What a check can see besides the condition itself.
+pub struct CheckEnv<'a> {
+    pub session_dir: &'a Path,
+    pub cwd: &'a Path,
+    pub now: DateTime<Utc>,
+}
+
+/// A command check runs the command (bounded): only when it is due.
+pub fn due(wait: &Wait, now: i64) -> bool {
+    match &wait.condition {
+        Condition::Command { every_secs, .. } => now - wait.last_checked >= *every_secs as i64,
+        _ => true,
+    }
+}
+
+/// Has the condition happened? `Some(what happened)` when it has. Command
+/// conditions update their baseline; cron conditions are one-shot (the
+/// agent registers the next one when it wants it).
+pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
+    let now = env.now;
+    wait.last_checked = now.timestamp();
+    match &mut wait.condition {
+        Condition::Time { at } | Condition::Cron { next: at, .. } | Condition::BudgetReset { at, .. } => {
+            let due = DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Utc) <= now).unwrap_or(true);
+            due.then(|| format!("The time came ({})", local_short(at)))
+        }
+        Condition::File { path, baseline } => {
+            let stamp = file_stamp(Path::new(path));
+            if &stamp == baseline {
+                return None;
+            }
+            Some(match (baseline.exists, stamp.exists) {
+                (false, true) => format!("{path} appeared ({} bytes)", stamp.len),
+                (true, false) => format!("{path} was removed"),
+                _ => format!("{path} changed ({} → {} bytes)", baseline.len, stamp.len),
+            })
+        }
+        Condition::Process { pid, start_time } => {
+            (!super::same_process(*pid, *start_time)).then(|| format!("Process {pid} exited"))
+        }
+        Condition::Job { job } => {
+            let record = super::jobs::load(env.session_dir, job)?;
+            match super::jobs::state(&record) {
+                super::jobs::JobState::Running => None,
+                state => Some(format!(
+                    "Job {job} {} · log {}\nLast lines:\n{}",
+                    state.label(),
+                    record.log.display(),
+                    log_tail(&record.log, 20)
+                )),
+            }
+        }
+        Condition::Command { command, until, baseline, .. } => {
+            let (code, output) = run_check_command(command, env.cwd);
+            match until {
+                Until::Success => (code == Some(0)).then(|| format!("`{}` succeeded:\n{}", short(command, 60), short_block(&output))),
+                Until::Change => match baseline {
+                    None => {
+                        *baseline = Some(output);
+                        None
+                    }
+                    Some(before) if *before != output => {
+                        Some(format!("The output of `{}` changed:\n{}", short(command, 60), short_block(&output)))
+                    }
+                    Some(_) => None,
+                },
+            }
+        }
+        Condition::Inbox { path } => {
+            let text = std::fs::read_to_string(&*path).ok().filter(|t| !t.trim().is_empty())?;
+            Some(format!("A message arrived in the inbox:\n{}", short_block(&text)))
+        }
+        Condition::Provider { base_url } => {
+            (super::breaker::state(base_url) == super::breaker::State::Closed).then(|| "The model provider answers again".to_string())
+        }
+    }
+}
+
+fn short_block(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(20)..];
+    let mut out = tail.join("\n");
+    if out.len() > 2000 {
+        let mut cut = out.len() - 2000;
+        while !out.is_char_boundary(cut) {
+            cut += 1;
+        }
+        out = format!("…{}", &out[cut..]);
+    }
+    out
+}
+
+pub fn log_tail(path: &Path, lines: usize) -> String {
+    let text = String::from_utf8_lossy(&tail_bytes(path, 16 * 1024)).into_owned();
+    let all: Vec<&str> = text.lines().collect();
+    let shown = &all[all.len().saturating_sub(lines)..];
+    if shown.is_empty() {
+        "(no output)".to_string()
+    } else {
+        shown.join("\n")
+    }
+}
+
+fn tail_bytes(path: &Path, max: u64) -> Vec<u8> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(len.saturating_sub(max)));
+    let mut buf = Vec::new();
+    let _ = file.read_to_end(&mut buf);
+    buf
+}
+
+/// Run a check command with a time limit; its own process group, stopped
+/// when it overruns.
+pub fn run_check_command(command: &str, cwd: &Path) -> (Option<i32>, String) {
+    use std::os::unix::process::CommandExt as _;
+    let out_path = std::env::temp_dir().join(format!("meccha-check-{}.out", uuid::Uuid::new_v4().simple()));
+    let Ok(out) = std::fs::File::create(&out_path) else { return (None, String::new()) };
+    let err = out.try_clone().ok();
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg("-lc").arg(command).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(out).process_group(0);
+    if let Some(err) = err {
+        cmd.stderr(err);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        let _ = std::fs::remove_file(&out_path);
+        return (None, String::new());
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => {
+                crate::tools::shell::stop_group(child.id() as i32);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = String::from_utf8_lossy(&tail_bytes(&out_path, 8 * 1024)).trim().to_string();
+    let _ = std::fs::remove_file(&out_path);
+    (code, output)
+}
+
+// ── The Wait tool ───────────────────────────────────────────────────────────
+
+pub fn tool_def() -> crate::provider::ToolDef {
+    crate::provider::ToolDef {
+        name: "Wait".to_string(),
+        description: "Sleep until a condition the harness can check holds, spending no tokens and releasing your model slot meanwhile. A wait must name a checkable condition: a managed background job ending (`job`, the Task ID from Bash run_in_background), a process exiting (`process`), a file changing (`file`), a time (`time` with after_secs or at) or cron schedule (`cron`), a polled command such as a CI status query that exits 0 when ready (`command`), a message in the inbox (`inbox`), or the model provider coming back (`provider`). With then=\"park\" (default) your turn ends after this step and you are resumed with a summary of what changed while you slept. With then=\"continue\" keep working on something else; you sleep on it only if you run out of other work first. Never wait without a condition: if nothing can wake you, keep working instead.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "condition": {
+                    "type": "object",
+                    "description": "What wakes you. {\"type\": \"job\", \"job\": \"bg_1\"} | {\"type\": \"process\", \"pid\": 123} | {\"type\": \"file\", \"path\": \"out/result.json\"} | {\"type\": \"time\", \"after_secs\": 1800} | {\"type\": \"time\", \"at\": \"09:00\"} | {\"type\": \"cron\", \"schedule\": \"0 */2 * * *\"} | {\"type\": \"command\", \"command\": \"…\", \"until\": \"success\"|\"change\", \"every_secs\": 120} | {\"type\": \"inbox\"} | {\"type\": \"provider\"}",
+                    "properties": {
+                        "type": {"type": "string", "enum": ["job", "process", "file", "time", "cron", "command", "inbox", "provider"]}
+                    },
+                    "required": ["type"]
+                },
+                "reason": {"type": "string", "description": "What you are waiting for and what you will do next"},
+                "then": {"type": "string", "enum": ["park", "continue"], "description": "park (default): end the turn and sleep now; continue: keep working on something else meanwhile"}
+            },
+            "required": ["condition", "reason"]
+        }),
+    }
+}
+
+/// `Wait`: register (daemon root agent) or block until the condition holds.
+pub async fn wait_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let raw = match input.get("condition") {
+        Some(Value::Object(_)) => input["condition"].clone(),
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!({"type": text})),
+        _ if input.get("type").is_some() => input.clone(),
+        _ => return ToolOutcome::err(NO_CONDITION),
+    };
+    let base_url = ctx.runtime.provider.config.base_url.clone();
+    let condition = match parse_condition(&raw, &ctx.cwd, &ctx.session_dir, &base_url, Utc::now()) {
+        Ok(c) => c,
+        Err(problem) => return ToolOutcome::err(problem),
+    };
+    if let Condition::Command { command, .. } = &condition {
+        // Polled unattended for hours: only commands this session may run
+        // without asking.
+        if !matches!(ctx.permissions.check("Bash", &json!({"command": command})), crate::permissions::Decision::Allow) {
+            return ToolOutcome::err(format!(
+                "The check command `{}` would need approval each time it runs, and nobody can give it while you sleep. Use a read-only query (for example `gh run view <id> --json status`), or wait on a job, file or time instead.",
+                short(command, 80)
+            ));
+        }
+    }
+    let then = match input.get("then").and_then(Value::as_str) {
+        Some("continue") => Then::Continue,
+        _ => Then::Park,
+    };
+    let reason = input.get("reason").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let wait = Wait {
+        id: format!("w{}", uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>()),
+        condition,
+        reason,
+        then: then.clone(),
+        registered_at: super::now_iso(),
+        last_checked: 0,
+    };
+    let what = wait.condition.describe();
+    if ctx.depth == 0 && ctx.state.daemon.in_daemon() {
+        ctx.state.daemon.waits.lock().unwrap().push(wait);
+        return match then {
+            Then::Park => {
+                ctx.state.daemon.park_now.store(true, std::sync::atomic::Ordering::SeqCst);
+                ToolOutcome::ok(format!(
+                    "Wait registered: you will be woken {what}. Your turn ends after this step; your model slot is released and nothing is spent while you sleep. When you wake you get a summary of what changed meanwhile."
+                ))
+            }
+            Then::Continue => ToolOutcome::ok(format!(
+                "Wait registered: you will be woken {what}. Keep working on other parts of the goal; if you finish them first, you sleep until then."
+            )),
+        };
+    }
+    // Not a parked daemon agent: block here (the caller lends the slot).
+    let started = std::time::Instant::now();
+    let mut wait = wait;
+    loop {
+        let now = Utc::now();
+        if due(&wait, now.timestamp()) {
+            let session_dir = ctx.session_dir.clone();
+            let cwd = ctx.cwd.clone();
+            let mut probe = wait.clone();
+            let fired = tokio::task::spawn_blocking(move || {
+                let env = CheckEnv { session_dir: &session_dir, cwd: &cwd, now };
+                let fired = check(&mut probe, &env);
+                (fired, probe)
+            })
+            .await;
+            match fired {
+                Ok((Some(what), _)) => {
+                    return ToolOutcome::ok(format!(
+                        "Condition met after {}: {what}",
+                        crate::theme::format_duration(started.elapsed().as_millis() as u64)
+                    ))
+                }
+                Ok((None, probe)) => wait = probe,
+                Err(_) => return ToolOutcome::err("The wait's check failed to run."),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(dir: &'a Path, now: DateTime<Utc>) -> CheckEnv<'a> {
+        CheckEnv { session_dir: dir, cwd: dir, now }
+    }
+
+    fn wait_on(condition: Condition) -> Wait {
+        Wait { id: "w1".into(), condition, reason: String::new(), then: Then::Park, registered_at: String::new(), last_checked: 0 }
+    }
+
+    #[test]
+    fn a_wait_without_a_condition_is_refused_with_what_to_do_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = parse_condition(&json!({}), dir.path(), dir.path(), "", Utc::now()).unwrap_err();
+        assert!(err.contains("keep working on something else"), "{err}");
+        let err = parse_condition(&json!({"type": "vibes"}), dir.path(), dir.path(), "", Utc::now()).unwrap_err();
+        assert!(err.contains("Unknown condition"), "{err}");
+        // A process that already exited cannot be waited on.
+        assert!(parse_condition(&json!({"type": "process", "pid": 999_999_999}), dir.path(), dir.path(), "", Utc::now()).is_err());
+        // A job must exist.
+        assert!(parse_condition(&json!({"type": "job", "job": "bg_9"}), dir.path(), dir.path(), "", Utc::now()).is_err());
+    }
+
+    #[test]
+    fn time_conditions_fire_once_their_moment_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let cond = parse_condition(&json!({"type": "time", "after_secs": 60}), dir.path(), dir.path(), "", now).unwrap();
+        let mut wait = wait_on(cond);
+        assert!(check(&mut wait, &env(dir.path(), now)).is_none());
+        assert!(check(&mut wait, &env(dir.path(), now + chrono::Duration::seconds(61))).is_some());
+    }
+
+    #[test]
+    fn file_conditions_fire_on_appear_change_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.txt");
+        let cond = parse_condition(&json!({"type": "file", "path": "out.txt"}), dir.path(), dir.path(), "", Utc::now()).unwrap();
+        let mut wait = wait_on(cond);
+        assert!(check(&mut wait, &env(dir.path(), Utc::now())).is_none());
+        std::fs::write(&path, "done").unwrap();
+        let fired = check(&mut wait, &env(dir.path(), Utc::now())).unwrap();
+        assert!(fired.contains("appeared"), "{fired}");
+    }
+
+    #[test]
+    fn process_conditions_fire_when_the_recorded_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let cond = parse_condition(&json!({"type": "process", "pid": pid}), dir.path(), dir.path(), "", Utc::now()).unwrap();
+        let mut wait = wait_on(cond);
+        assert!(check(&mut wait, &env(dir.path(), Utc::now())).is_none());
+        // Only the process this test started is killed.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(check(&mut wait, &env(dir.path(), Utc::now())).unwrap().contains("exited"));
+        // A reused PID (different start time) counts as exited too.
+        let mut reused = wait_on(Condition::Process { pid: std::process::id() as i32, start_time: Some(1) });
+        assert!(check(&mut reused, &env(dir.path(), Utc::now())).is_some());
+    }
+
+    #[test]
+    fn command_conditions_poll_with_success_or_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("ci");
+        let cmd = format!("test -f {}", flag.display());
+        let mut wait = wait_on(Condition::Command { command: cmd, until: Until::Success, every_secs: 10, baseline: None });
+        assert!(check(&mut wait, &env(dir.path(), Utc::now())).is_none());
+        assert!(!due(&wait, Utc::now().timestamp()));
+        std::fs::write(&flag, "").unwrap();
+        assert!(check(&mut wait, &env(dir.path(), Utc::now())).is_some());
+        let status = dir.path().join("status");
+        std::fs::write(&status, "queued").unwrap();
+        let mut change = wait_on(Condition::Command {
+            command: format!("cat {}", status.display()),
+            until: Until::Change,
+            every_secs: 10,
+            baseline: None,
+        });
+        assert!(check(&mut change, &env(dir.path(), Utc::now())).is_none());
+        assert!(check(&mut change, &env(dir.path(), Utc::now())).is_none());
+        std::fs::write(&status, "completed").unwrap();
+        assert!(check(&mut change, &env(dir.path(), Utc::now())).unwrap().contains("completed"));
+    }
+
+    #[test]
+    fn inbox_conditions_fire_on_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let cond = parse_condition(&json!({"type": "inbox"}), dir.path(), dir.path(), "", Utc::now()).unwrap();
+        let mut wait = wait_on(cond);
+        assert!(check(&mut wait, &env(dir.path(), Utc::now())).is_none());
+        std::fs::write(inbox_path(dir.path()), "please also update the docs").unwrap();
+        assert!(check(&mut wait, &env(dir.path(), Utc::now())).unwrap().contains("update the docs"));
+    }
+
+    #[test]
+    fn cron_schedules_find_the_next_matching_minute() {
+        let base = Local.with_ymd_and_hms(2026, 12, 23, 10, 17, 30).unwrap();
+        let next = cron_next("*/15 * * * *", base).unwrap();
+        assert_eq!((next.hour(), next.minute()), (10, 30));
+        let next = cron_next("0 9 * * *", base).unwrap();
+        assert_eq!((next.day(), next.hour(), next.minute()), (24, 9, 0));
+        // 2026-12-23 is a Wednesday; the next weekday-only 08:00 is Thursday.
+        let next = cron_next("0 8 * * 1-5", base).unwrap();
+        assert_eq!(next.weekday(), chrono::Weekday::Thu);
+        // Saturday only.
+        let next = cron_next("30 6 * * 6", base).unwrap();
+        assert_eq!((next.weekday(), next.hour(), next.minute()), (chrono::Weekday::Sat, 6, 30));
+        assert!(cron_next("61 * * * *", base).is_none());
+        assert!(cron_next("* * *", base).is_none());
+    }
+}
