@@ -834,6 +834,7 @@ dependencies = [
  "ignore",
  "libc",
  "log",
+ "miniz_oxide",
  "regex",
  "reqwest",
  "rustyline",

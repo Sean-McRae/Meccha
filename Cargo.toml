@@ -21,6 +21,8 @@ globset = "=0.4.15"
 ignore = "=0.4.23"
 libc = "=0.2.192"
 log = "=0.4.35"
+# Pure Rust inflate, already in the tree via std backtraces; used for PDF text.
+miniz_oxide = "=0.9.1"
 regex = "=1.11.1"
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }

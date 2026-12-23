@@ -913,12 +913,232 @@ Two places, one list:
   outside git, and nothing when the project already tracks files in
   `.meccha/`.
 
+### Durable memory (`src/memory/`)
+
+Three stores, loaded global → project → local; where they disagree the
+project (and the code) wins:
+
+- global `<config dir>/memory/` (`MECCHA_CONFIG_DIR` honoured): user
+  preferences and machine facts only;
+- project `.meccha/memory/`;
+- local `.meccha/memory.local/` (personal).
+
+Inside a store:
+
+- `episodes/YYYY-MM/<session>.jsonl`: append-only, written only by the
+  harness (root agent): commands with exit codes (successful read-only
+  inspections are skipped), `fail_to_pass` transitions, edits, subagent
+  reports, ledger updates, the user's prompts and steers, register writes,
+  learnings, and, before every compaction, the transcript it summarizes.
+  Ids are `<session8>-<n>`, cited as `ep:<id>`.
+- topic notes (`*.md`, `notes/*.md`): every Write/Edit/MultiEdit is stamped
+  with frontmatter `updated` (harness clock), `sources` (re-hashed as
+  `path@hash`), `derived_from`, `trust`, `status`. A note is `(stale?)` when
+  a source changed or vanished since; notes `derived_from: [note:x]` a
+  doubtful note are `(suspect)`. Trust only degrades: while web or MCP
+  content (WebFetch, WebSearch, MCP tools, `.meccha/research/`, curl/wget)
+  is in the session, memory writes are `untrusted`; untrusted text is shown
+  as quoted data.
+- registers: `questions.jsonl` (open, under_test, supported, refuted,
+  dormant; supported/refuted need evidence), `deadends.jsonl`,
+  `claims.jsonl`, `conflicts.jsonl`, `decisions/NNNN-title.md` (Nygard;
+  superseding rewrites only the old record's `Status:` line). JSONL files
+  are event logs folded on read.
+- `inbox/`: subagents' Memory calls (and their note proposals) land here;
+  the root merges them (`Memory action=merge_inbox`, `/memory inbox`,
+  consolidation). A claim that disagrees with the recorded value becomes an
+  open `CONFLICT` entry, never last-write-wins.
+- `INDEX.md`: the only file the model curates for the prompt. Capped at 120
+  lines / 10,000 bytes (settings `memory.indexMaxLines`/`indexMaxBytes`);
+  a write over the cap that grows the file is refused with "merge or drop".
+- `.usage.json`: read timestamps per note; ACT-R base-level activation
+  ranks the notes the index does not list.
+
+Write guard (all file tools): harness files (episodes, registers, inbox,
+dotfiles) are refused; subagents may not write shared stores; a whole-file
+Write that shrinks a memory file (≥ 400 bytes) by more than 40%
+(`memory.shrinkGuard`) is refused, while Edit/MultiEdit deletions are
+explicit and allowed.
+
+Loaded view (system prompt, once per session, no timestamps): INDEX.md
+with flags appended to lines naming doubtful notes, then `### Open items`
+(open questions, open conflicts, accepted/proposed decision titles, pending
+inbox, doubtful notes, dead-end count; 12 per kind, `memory.viewPinned`),
+then `### Notes not in the index (most used first)` (8,
+`memory.viewNotes`). Falling out of the view never deletes anything.
+
+Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
+built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
+registers, inbox and `.meccha/research/`, cached per file by size and
+mtime; `Memory` holds every register action in one schema.
+
+Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
+default on) and `/memory consolidate`. It merges the inbox, then asks the
+model for at most three learnings only when there are unconsolidated
+verified outcomes (a prompt or steer after the agent acted, or a
+fail→pass); each learning must cite one of them and goes to
+`notes/learnings.md`. Nothing new means no model call.
+
 `/memory` shows everything that loads into every session in one picker:
 files (`MECCHA.md · project instructions · 12 lines`) and lessons
 (`# run tests with nextest · lesson · 2d ago`). Enter on a file opens it in
 `$VISUAL`/`$EDITOR` (without one it says where the file is); Enter on a
 lesson asks `Forget "…"?` and removes it from the file and from the running
 session's prompt. Without a terminal it prints the same list.
+Subcommands: `/memory index` prints the views a new session loads,
+`/memory open` every register (open items first), `/memory search <words>`
+the MemorySearch results, `/memory consolidate` and `/memory inbox` run
+those steps and print one `✓` line with what changed.
+
+## Phase 0 — speed
+
+Every request is built so the server can reuse its prompt cache, and every
+tool result tells the model exactly how to get more.
+
+- **Stable prefix.** Tools, the system prompt and loaded memory are the same
+  bytes on every request of a session (`build_system_prompt` holds no date,
+  git status or ledger; the Agent tool's concurrency note is fixed the
+  first time it is sent). History is append-only; only compaction and
+  observation masking rewrite older messages. Thinking is replayed exactly
+  as received within the current tool loop (Anthropic's own API: always).
+- **Turn context.** Volatile state (today's date, the mission ledger, todos,
+  tasks) goes in a `<turn_context>` block at the very end of each request
+  and is never stored: after a prompt it is its own text block; after tool
+  results it is appended to the newest tool result (chat templates would
+  otherwise read trailing text as a new user query and drop the loop's
+  reasoning). Requests with cache breakpoints keep it a separate block.
+- **Cache breakpoints.** Anthropic-protocol requests carry `cache_control`
+  on the last tool, the system prompt and the newest message's last block
+  before the turn context when `provider.prompt_cache` is on (default: on
+  for api.anthropic.com only; other servers reuse common prefixes on their
+  own and some reject unknown fields).
+- **Cache metrics.** Usage is stored Anthropic-style (`input_tokens`
+  excludes cache reads): OpenAI `prompt_tokens_details.cached_tokens` and
+  llama.cpp `timings.cache_n` are both read. `--verbose` prints a muted
+  `· prompt cache: 38k of 41k input tokens reused (92%)` line per call and
+  adds `· 38k read from the prompt cache` to the closing line; `/cost`
+  shows `cache read` and `cache write` separately.
+- **Environment snapshot.** The first prompt of a session gets one
+  `<environment>` block (cwd, git branch and changes, manifests and likely
+  build/test commands, toolchain versions, top-level entries), probed in
+  parallel within 300 ms; a probe that has not answered is left out.
+  `MECCHA_ENV_SNAPSHOT=0` turns it off. The transcript shows it as an
+  `Environment` note; rewind, titles and compaction use only the typed
+  prompt (`Message::prompt_text`).
+- **Observation masking.** When a request would pass 80% of the window,
+  reproducible tool results (Read, Grep, Glob, Bash, BashOutput, edits,
+  web and MCP calls; never subagent reports, answers or skills) older than
+  the verbatim tail (a fifth of the window) and at least 600 characters
+  long become `[Output cleared to save context: Bash(command="cargo test")
+  returned 12,345 chars over 310 lines. Run the call again (or Read the
+  saved file) to see it. Full output: …]`. If that brings the request
+  under 60% of the window, nothing is summarized (notice: `Context trimmed
+  · cleared N old tool outputs`); otherwise the unmasked history is
+  summarized as before.
+- **Truncation footers.** Cut-off output always ends with what was shown
+  and the exact next call: `[showing lines 1–400 of 2,310; use offset=401
+  to continue]` (Read), `[showing matching lines 1–200 of 3,140; use
+  offset=200 for the next page, or narrow it with path, glob or type]`
+  (Grep), `[showing paths 1–500 of 620 (sorted); use offset=500 …]`
+  (Glob, which now takes `offset`), `[output cut: showing lines 1–290 and
+  19,901–20,001 of 20,001 … Read(file_path="…", offset=291) shows the
+  omitted lines, or Grep it]` (Bash and spilled outputs). Read, Grep and
+  Glob stop at whole lines within the window's inline limit, so their
+  output is never spilled and previewed twice; Read cuts lines over 2,000
+  characters and Grep lines over 500, saying so. Bash output over 2 MB a
+  stream keeps the raw stream file and names it.
+- **Errors name the fix.** A missing file lists similar names in its
+  directory or the first missing directory and a `Glob(pattern="**/name")`
+  to find it; an Edit whose text differs only in whitespace names the
+  lines where it is; bad regexes say how to escape; unknown background ids
+  list the ones that exist.
+
+## Research
+
+WebSearch and WebFetch (`src/tools/web.rs`) do the deterministic work of
+research in Rust so every model, however slow, gets the same help
+(`src/research/`). Research runs inline by default; the prompt names the
+value-of-information triggers (unfamiliar API, crate or version; the same
+error after one failed fix; latest or current; choosing between libraries),
+says to check local sources first, and asks each research step to name the
+plan step it changes or say "no change".
+
+- **Search backends.** A configured SearXNG instance or keyed API (Brave,
+  Tavily, Exa) goes first, then the keyless chain Bing RSS, DuckDuckGo HTML,
+  Mojeek HTML, Marginalia's public API, plus arXiv for paper questions.
+  Backends are queried two at a time until two answer. A CAPTCHA or
+  challenge page, HTTP 202/403/429 is a block (cooldown 60 s doubling per
+  strike, cap 30 min, ±20% jitter); an empty page or network failure is a
+  soft strike (20 s base). Requests to one backend are at least
+  `min_interval_ms` (1.5 s) apart per process. A success resets it.
+- **Results.** Merged by URL identity (scheme, `www.`, trailing slash and
+  tracking parameters ignored), ranked by reciprocal-rank fusion (so several
+  engines agreeing rises) times a source weight: registries, standards,
+  language docs and paper archives ×1.5; project repositories and the
+  project's own site ×1.4; docs-shaped hosts and paths ×1.3; known content
+  farms ×0.45; results that mention no query word ×0.5. Ties break on URL.
+  Each result shows `via <engines> · <date>`. The `Sources:` line says which
+  engines answered and which were blocked, failed or cooling down.
+- **Registry routing.** A package question ("serde crate", `pip install x`,
+  `npm i x`, `go get m`, or a dependency this project locks named with a
+  word like version/docs/upgrade) adds a `Package (<registry>)` block from
+  crates.io, PyPI JSON, the npm registry or the Go module proxy: latest
+  version, release date, docs, repo, and the version this project locks.
+  A crates.io page URL given to WebFetch is answered from the API (the page
+  needs JavaScript).
+- **Deduplication.** A near-identical query (same terms, or Jaccard ≥ 0.8)
+  in the same session within 30 minutes returns the earlier results with a
+  note instead of searching again.
+- **WebFetch.** HTML becomes Markdown of the main content (a forgiving
+  tokenizer, `<main>`/`<article>` or readability-style paragraph scoring,
+  navigation, sidebars, cookie banners and link-heavy chrome removed;
+  `raw=true` keeps everything). Pages up to 16,000 chars come back whole;
+  larger ones return an outline with char offsets plus the BM25-best
+  sections for `prompt` (about 9,000 chars), or the first 12,000 chars
+  without one. `offset`/`limit` read any part. Every partial view ends with
+  a footer saying what was shown and how to get more. GitHub `blob` URLs are
+  read raw; PDFs are read with a small pure-Rust text extractor (FlateDecode
+  streams, `Tj`/`TJ`), or a message says the PDF has no extractable text and
+  where to look instead. Cross-host redirects are returned, not followed.
+  Documentation pages are probed once for `llms.txt` (site root, then the
+  first path segment) and the note lists the index entries that best match
+  the prompt.
+- **Cache.** `.meccha/research/` in a project (a directory with `.git` or
+  `.meccha`), else `<session>/research/`. One pretty-printed JSON file per
+  key, named `<readable-slug>-<fnv1a64>.json`, written atomically; a damaged
+  file is a miss. `pages/` hold `url`, `final_url`, `fetched_at`,
+  `validated_at`, `ttl_secs` (24 h), `etag`, `last_modified`,
+  `content_type`, `title`, `text` (the extracted Markdown), optional
+  `full_text` (raw fetches) and `session` (root session id). Within the TTL
+  a page is served from cache; after it, a conditional GET (`If-None-Match`,
+  `If-Modified-Since`) and a 304 renews it. `searches/` hold `query`, `key`
+  (sorted unique terms), `fetched_at`, `ttl_secs` (24 h; 1 h for
+  latest/current queries), `dep_versions` (`name@version` of locked
+  dependencies the query names: a lockfile change invalidates it),
+  `backends`, ranked `results` and the `registry` block. A search cache hit
+  says `Cache hit: results from 3h ago`; a page says `Fetched: cache, …`.
+  All files carry `"schema": 1` and `"kind"` so other tools (MemorySearch)
+  can index them.
+- **Citation check.** Every report from a research-type subagent gets a
+  `Citation check:` footer: each cited URL must have been fetched by this
+  agent tree (the root session and its subagents) and each quoted passage
+  (12+ chars in double quotes on the URL's line) must appear in the cached
+  page (case, punctuation and Markdown ignored; an ellipsis splits it into
+  ordered parts). Flagged claims are listed as not fetched (possibly
+  invented, or only seen in search results) or quote not found. The main
+  agent checks one claim with `WebFetch` `quote` (no network). The research
+  agent is asked to write findings as `claim — "quote" — URL` so the check
+  applies.
+- **Research agents never queue.** An Agent call for a research-type agent
+  (`researcher`, or any agent whose name contains "research") does not start
+  when it would wait for a model slot (background: no free slot; foreground:
+  others already waiting). The tool result says so and tells the model to
+  research inline.
+- **Config** (`research` in the config file, all optional): `searxng_url`,
+  `brave_api_key_env` / `tavily_api_key_env` / `exa_api_key_env` (or the
+  literal `*_api_key`), `backends` (order), `search_ttl_hours`,
+  `page_ttl_hours`, `min_interval_ms`, `boost_domains`, `penalize_domains`.
+  Meccha only reads it.
 
 ## Ground truth and shifts
 

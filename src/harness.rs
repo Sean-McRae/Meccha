@@ -1164,6 +1164,9 @@ impl SessionState {
                     total,
                     total.saturating_sub(done)
                 ));
+                if mission.is_live() && mission.measured.tool_calls > 0 {
+                    out.push_str(&format!("Measured by Meccha (not your claims): {}\n", mission.measured.summary_line(mission)));
+                }
                 if mission.status == "impossible" && !mission.outcome.is_empty() {
                     out.push_str(&format!("The independent audit judged this goal impossible: {}\n", truncate_chars(&mission.outcome, 600)));
                 }
