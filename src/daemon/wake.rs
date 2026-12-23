@@ -596,6 +596,16 @@ mod tests {
     }
 
     #[test]
+    fn waiting_never_needs_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [crate::config::PermissionMode::Default, crate::config::PermissionMode::AcceptEdits] {
+            let engine = crate::permissions::PermissionEngine::new(dir.path().into(), vec![], mode, false, &Default::default(), &[], &[]);
+            let decision = engine.check("Wait", &json!({"condition": {"type": "inbox"}, "reason": "r"}));
+            assert!(matches!(decision, crate::permissions::Decision::Allow), "{mode:?}");
+        }
+    }
+
+    #[test]
     fn time_conditions_fire_once_their_moment_passes() {
         let dir = tempfile::tempdir().unwrap();
         let now = Utc::now();

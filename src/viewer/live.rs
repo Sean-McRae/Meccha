@@ -142,7 +142,9 @@ impl LiveView {
         let (agents, finished) = panel::agent_rows(records);
         let has_panel = !agents.is_empty();
         let hint = self.hint(running, queued, has_panel, screen.ending(), width);
+        let resting = record.filter(|r| r.status != "running").map(|r| r.status.clone());
         let placeholder = match screen.ending() {
+            None if resting.is_some() => "Message this agent to wake it",
             None => "Message this agent while it works",
             Some(Ending::Stopped) => "This agent was stopped",
             Some(Ending::Interrupted) => "This agent was interrupted",
@@ -220,7 +222,9 @@ impl LiveView {
 
     /// `✻ Audit ext/uri for memory bugs · Explore` and how to get back.
     fn header(&self, record: Option<&SubagentRecord>, screen: &AgentScreen, cols: usize, color: bool) -> String {
+        let resting = record.filter(|r| r.status != "running" && screen.ending().is_none()).map(|r| r.status.clone());
         let (mark, hex) = match screen.ending() {
+            None if resting.is_some() => (glyph::BULLET, theme::MUTED),
             None => {
                 let frames = glyph::SPINNER;
                 (frames[(self.opened.elapsed().as_millis() / 120) as usize % frames.len()], theme::BRAND)
@@ -232,7 +236,7 @@ impl LiveView {
             .map(|r| (r.description.split_whitespace().collect::<Vec<_>>().join(" "), r.agent_type.clone()))
             .unwrap_or_default();
         let status = match screen.ending() {
-            None => String::new(),
+            None => resting.map(|s| format!(" · {s}")).unwrap_or_default(),
             Some(Ending::Finished { ok: true }) => " · done".to_string(),
             Some(Ending::Finished { ok: false }) => " · failed".to_string(),
             Some(Ending::Stopped) => " · stopped".to_string(),
