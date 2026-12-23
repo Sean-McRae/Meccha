@@ -163,6 +163,8 @@ pub struct AppState {
     pub loaded_tools: Mutex<HashSet<String>>,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// Durable-memory bookkeeping: episode ids, command outcomes, taint.
+    pub memory: crate::memory::SessionMemory,
 }
 
 impl Default for AppState {
@@ -182,6 +184,7 @@ impl Default for AppState {
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            memory: crate::memory::SessionMemory::default(),
         }
     }
 }
@@ -713,8 +716,17 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     } else {
         json!({})
     };
+    let outcome = dispatch_tool(ctx, name, &value).await;
+    crate::memory::observe_tool(ctx, name, &value, &outcome);
+    outcome
+}
+
+async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutcome {
+    let value = value.clone();
     match name {
         "Read" => fs_tools::read_file(ctx, &value),
+        "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
+        "Memory" => crate::memory::tool::memory_tool(ctx, &value),
         "Write" => fs_tools::write_file(ctx, &value),
         "Edit" => fs_tools::edit_file(ctx, &value),
         "MultiEdit" => fs_tools::multi_edit_file(ctx, &value),
@@ -1266,6 +1278,12 @@ fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 /// Built-in tool schemas. Descriptions are intentionally explicit because they
 /// are the model's only contract for arguments.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
+    let mut defs = core_tool_defs();
+    defs.extend(crate::memory::tool::tool_defs());
+    defs
+}
+
+fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",

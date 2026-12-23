@@ -13,6 +13,7 @@ pub mod input;
 pub mod mascot;
 pub mod interactive;
 pub mod mcp;
+pub mod memory;
 #[cfg(test)]
 pub mod mock_server;
 pub mod textcalls;

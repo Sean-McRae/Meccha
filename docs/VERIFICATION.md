@@ -30,6 +30,11 @@ Speed for every turn (design: `docs/superpowers/specs/2026-12-23-long-horizon-au
 - Truncation footers and errors: `cut_off_reads_and_searches_say_what_was_shown_and_how_to_get_more` (Read `showing lines 1–400 of 2,310; use offset=401`, budget-limited reads end on whole lines with the exact next offset, long lines cut with a note, Grep and Glob pages), `huge_foreground_output_is_bounded_and_saved` (line-exact footer whose offset is the first hidden line of the saved copy; streams over 2 MB kept on disk and named), `tool_errors_name_the_fix`, `background_errors_list_the_ids_that_exist`.
 - `cargo test`: 393 lib + 6 bin passed, 2 ignored, twice; `cargo build --release` warning-free. No live provider runs.
 
+## Unreleased — Layer 3 memory
+
+- New `src/memory/`: episode log, stamped notes with `(stale?)`/`(suspect)` flags, registers (questions, dead ends, claims, conflicts, decisions), subagent inbox with CONFLICT entries, capped INDEX.md, activation-ranked loaded view, BM25 `MemorySearch`, `Memory` tool, gated consolidation, global/project/local layers, untrusted tagging; `/memory index|open|search|consolidate|inbox`.
+- Unit tests cover each piece: BM25 ranking and tokenizer, snippets, lazy re-indexing, cap refusal, shrink guard, activation, staleness and suspicion propagation, registers and evidence gates, inbox conflicts, layer order, consolidation gating (no model call without verified outcomes; uncited learnings dropped; cap of 3), tool-level stamping/taint/usage, and compaction appending to the episode log in the mock-server long run.
+
 ## v0.6.2 (2026-12-23)
 
 - The mission/task ledger is saved durably: the new file is flushed before it replaces the old one, the rename is flushed, and the previous good copy is kept as `state.json.bak`.

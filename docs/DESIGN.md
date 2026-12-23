@@ -913,12 +913,82 @@ Two places, one list:
   outside git, and nothing when the project already tracks files in
   `.meccha/`.
 
+### Durable memory (`src/memory/`)
+
+Three stores, loaded global → project → local; where they disagree the
+project (and the code) wins:
+
+- global `<config dir>/memory/` (`MECCHA_CONFIG_DIR` honoured): user
+  preferences and machine facts only;
+- project `.meccha/memory/`;
+- local `.meccha/memory.local/` (personal).
+
+Inside a store:
+
+- `episodes/YYYY-MM/<session>.jsonl`: append-only, written only by the
+  harness (root agent): commands with exit codes (successful read-only
+  inspections are skipped), `fail_to_pass` transitions, edits, subagent
+  reports, ledger updates, the user's prompts and steers, register writes,
+  learnings, and, before every compaction, the transcript it summarizes.
+  Ids are `<session8>-<n>`, cited as `ep:<id>`.
+- topic notes (`*.md`, `notes/*.md`): every Write/Edit/MultiEdit is stamped
+  with frontmatter `updated` (harness clock), `sources` (re-hashed as
+  `path@hash`), `derived_from`, `trust`, `status`. A note is `(stale?)` when
+  a source changed or vanished since; notes `derived_from: [note:x]` a
+  doubtful note are `(suspect)`. Trust only degrades: while web or MCP
+  content (WebFetch, WebSearch, MCP tools, `.meccha/research/`, curl/wget)
+  is in the session, memory writes are `untrusted`; untrusted text is shown
+  as quoted data.
+- registers: `questions.jsonl` (open, under_test, supported, refuted,
+  dormant; supported/refuted need evidence), `deadends.jsonl`,
+  `claims.jsonl`, `conflicts.jsonl`, `decisions/NNNN-title.md` (Nygard;
+  superseding rewrites only the old record's `Status:` line). JSONL files
+  are event logs folded on read.
+- `inbox/`: subagents' Memory calls (and their note proposals) land here;
+  the root merges them (`Memory action=merge_inbox`, `/memory inbox`,
+  consolidation). A claim that disagrees with the recorded value becomes an
+  open `CONFLICT` entry, never last-write-wins.
+- `INDEX.md`: the only file the model curates for the prompt. Capped at 120
+  lines / 10,000 bytes (settings `memory.indexMaxLines`/`indexMaxBytes`);
+  a write over the cap that grows the file is refused with "merge or drop".
+- `.usage.json`: read timestamps per note; ACT-R base-level activation
+  ranks the notes the index does not list.
+
+Write guard (all file tools): harness files (episodes, registers, inbox,
+dotfiles) are refused; subagents may not write shared stores; a whole-file
+Write that shrinks a memory file (≥ 400 bytes) by more than 40%
+(`memory.shrinkGuard`) is refused, while Edit/MultiEdit deletions are
+explicit and allowed.
+
+Loaded view (system prompt, once per session, no timestamps): INDEX.md
+with flags appended to lines naming doubtful notes, then `### Open items`
+(open questions, open conflicts, accepted/proposed decision titles, pending
+inbox, doubtful notes, dead-end count; 12 per kind, `memory.viewPinned`),
+then `### Notes not in the index (most used first)` (8,
+`memory.viewNotes`). Falling out of the view never deletes anything.
+
+Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
+built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
+registers, inbox and `.meccha/research/`, cached per file by size and
+mtime; `Memory` holds every register action in one schema.
+
+Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
+default on) and `/memory consolidate`. It merges the inbox, then asks the
+model for at most three learnings only when there are unconsolidated
+verified outcomes (a prompt or steer after the agent acted, or a
+fail→pass); each learning must cite one of them and goes to
+`notes/learnings.md`. Nothing new means no model call.
+
 `/memory` shows everything that loads into every session in one picker:
 files (`MECCHA.md · project instructions · 12 lines`) and lessons
 (`# run tests with nextest · lesson · 2d ago`). Enter on a file opens it in
 `$VISUAL`/`$EDITOR` (without one it says where the file is); Enter on a
 lesson asks `Forget "…"?` and removes it from the file and from the running
 session's prompt. Without a terminal it prints the same list.
+Subcommands: `/memory index` prints the views a new session loads,
+`/memory open` every register (open items first), `/memory search <words>`
+the MemorySearch results, `/memory consolidate` and `/memory inbox` run
+those steps and print one `✓` line with what changed.
 
 ## Phase 0 — speed
 

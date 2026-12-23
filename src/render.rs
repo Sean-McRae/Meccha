@@ -1002,6 +1002,12 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "EnterPlanMode" => ("Plan mode".into(), String::new()),
         "ExitPlanMode" => ("Exit plan mode".into(), String::new()),
         "ToolSearch" => ("ToolSearch".into(), flat(input_str(input, "query"))),
+        "MemorySearch" => ("Recall".into(), format!("\"{}\"", flat(input_str(input, "query")))),
+        "Memory" => ("Memory".into(), {
+            let action = input_str(input, "action").replace('_', " ");
+            let detail = ["text", "title", "key", "tried", "id"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");
+            if detail.is_empty() { action } else { format!("{action} · {}", flat(detail)) }
+        }),
         _ => {
             let verb = match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
                 Some((server, tool)) => format!("{server} - {tool} (MCP)"),
