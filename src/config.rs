@@ -191,6 +191,12 @@ pub struct ProviderConfig {
     /// Nucleus sampling; unset follows the same rule as `temperature`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
+    /// Explicit prompt-cache breakpoints (Anthropic `cache_control` on the
+    /// tools, the system prompt and the newest message). Unset: on for
+    /// api.anthropic.com, off for other servers, which reuse the longest
+    /// common prefix on their own and may reject fields they do not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<bool>,
 }
 
 /// Sampling sent to servers whose own default may be greedy: the range open
@@ -215,6 +221,7 @@ impl Default for ProviderConfig {
             max_retries: None,
             temperature: None,
             top_p: None,
+            prompt_cache: None,
         }
     }
 }
@@ -233,6 +240,11 @@ impl ProviderConfig {
             .unwrap_or("")
             .to_ascii_lowercase();
         ["api.anthropic.com", "api.openai.com"].contains(&host.as_str())
+    }
+
+    /// Whether Anthropic-protocol requests carry `cache_control` breakpoints.
+    pub fn prompt_cache(&self) -> bool {
+        self.prompt_cache.unwrap_or_else(|| self.protocol == Protocol::Anthropic && self.is_first_party())
     }
 
     /// (temperature, top_p) to send when a request doesn't set its own.
@@ -361,6 +373,11 @@ pub struct AppConfigFile {
     /// How many agents may work at once: "auto" (measure the model) or a number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel_agents: Option<serde_json::Value>,
+    /// Optional research settings (SearXNG URL, keyed search APIs, cache
+    /// TTLs); see `crate::research::ResearchConfig`. Kept as raw JSON so
+    /// saving the config never drops keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]
