@@ -378,6 +378,9 @@ pub struct AppConfigFile {
     /// saving the config never drops keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<serde_json::Value>,
+    /// Daemon settings (`crate::daemon::DaemonSettings`), kept as raw JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]

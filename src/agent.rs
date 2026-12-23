@@ -11,7 +11,7 @@ use crate::runtime::Runtime;
 use crate::sessions::{SessionMeta, SessionStore};
 use crate::swarm::{self, AgentReport};
 use crate::tools::{
-    builtin_tool_defs, execute_tool, AppState, SubagentEntry, SubagentRecord, ToolContext,
+    builtin_tool_defs, AppState, SubagentEntry, SubagentRecord, ToolContext,
     ToolOutcome,
 };
 use crate::ui::{PermissionChoice, Prompter};
@@ -597,7 +597,10 @@ impl Agent {
         defs.into_iter()
             .filter(|def| {
                 let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
-                tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
+                // Wait is for unattended runs only: an attended session
+                // never sees it, so its tool list is unchanged.
+                (name != "Wait" || self.runtime.unattended)
+                    && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
             })
             .map(|mut def| {
                 if def.name == "Agent" {
@@ -655,6 +658,10 @@ impl Agent {
         if !block.trim().is_empty() {
             body.push_str("\n\n");
             body.push_str(block.trim());
+        }
+        if let Some(pace) = crate::daemon::turn_context_lines(&self.state) {
+            body.push_str("\n\n");
+            body.push_str(&pace);
         }
         format!("{}\n{body}\n{}", crate::provider::TURN_CONTEXT_OPEN, crate::provider::TURN_CONTEXT_CLOSE)
     }
@@ -797,7 +804,10 @@ impl Agent {
     /// main composer's for the main agent, its session view's for a subagent.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let messages = if self.depth == 0 {
-            crate::input::drain_steers()
+            let mut messages = crate::input::drain_steers();
+            // A daemon mission is steered by its session id.
+            messages.extend(crate::agent_control::drain_steers(&self.session_id));
+            messages
         } else {
             // Paste chips typed in its session view expand on delivery.
             crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)).collect()
@@ -1336,6 +1346,12 @@ impl Agent {
                     announced: false,
                     stops_turn: false,
                 };
+                if !self.interactive && self.state.daemon.in_daemon() {
+                    // Unattended daemon agent: hold it for the human.
+                    let mission = self.state.daemon.mission_id.lock().unwrap().clone();
+                    let text = crate::daemon::held::hold(&self.session_dir, &self.session_id, mission.as_deref(), name, &input, &reason);
+                    return call(Some(ToolOutcome::err(text)), input, pre_context);
+                }
                 if !self.interactive {
                     // Nobody can approve: deny with a message that keeps the
                     // model from retrying (the user sees it in the transcript).
@@ -1658,7 +1674,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         }
         let waits_on_children = tool_uses
             .iter()
-            .any(|(_, name, input)| (name == "Agent" && !in_background(input)) || name == "AgentWait");
+            .any(|(_, name, input)| (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait");
         match &self.slot {
             Some(slot) if waits_on_children => slot.lend(self.run_tool_batch(tx, tool_uses)).await,
             _ => self.run_tool_batch(tx, tool_uses).await,
@@ -1788,7 +1804,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 }
                 let outcome = match &call.pre_outcome {
                     Some(outcome) => outcome.clone(),
-                    None => execute_tool(&ctx, &call.name, &call.input).await,
+                    None => crate::daemon::journal::run_journaled(&ctx, &call.id, &call.name, &call.input).await,
                 };
                 let outcome = self.finalize_tool_call(tx, &call, outcome).await;
                 let block = Block::ToolResult {
@@ -1844,7 +1860,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             let futures = first.iter().map(|index| {
                 let call = &prepared[*index];
                 let ctx = ctx.clone();
-                async move { execute_tool(&ctx, &call.name, &call.input).await }
+                async move { crate::daemon::journal::run_journaled(&ctx, &call.id, &call.name, &call.input).await }
             });
             let results = join_all(futures).await;
             for (index, outcome) in first.iter().zip(results) {
@@ -1852,12 +1868,12 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
             for index in waits {
                 let call = &prepared[index];
-                outcomes[index] = Some(execute_tool(&ctx, &call.name, &call.input).await);
+                outcomes[index] = Some(crate::daemon::journal::run_journaled(&ctx, &call.id, &call.name, &call.input).await);
             }
         } else {
             for index in ready_indices {
                 let call = &prepared[index];
-                outcomes[index] = Some(execute_tool(&ctx, &call.name, &call.input).await);
+                outcomes[index] = Some(crate::daemon::journal::run_journaled(&ctx, &call.id, &call.name, &call.input).await);
             }
         }
         for (index, call) in prepared.iter().enumerate() {
@@ -2266,6 +2282,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             };
             turns += 1;
             self.record_usage(&response.usage, &response.model, &mut model_usage);
+            crate::daemon::journal::record_turn(&self.state, &self.session_dir, &response.model, &response.usage);
             let has_actionable = response.content.iter().any(|block| match block {
                 Block::Text { text } => !text.trim().is_empty(),
                 Block::ToolUse { .. } => true,
@@ -2329,6 +2346,13 @@ Do not retry this call or a variant that changes the same things; use an allowed
             if tool_uses.is_empty() {
                 if self.inject_steered_messages(tx) {
                     continue;
+                }
+                // A daemon agent done for now with waits registered sleeps
+                // on them instead of being told to keep going.
+                if crate::daemon::should_park(&self.state, self.depth, true) {
+                    final_text = response.text();
+                    stop_reason = Some(response.stop_reason.clone());
+                    break;
                 }
                 // Not done while background agents still run: wait (lending the
                 // slot) for the next report, deliver it, and keep going.
@@ -2518,6 +2542,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
             // save it with each batch, not only at the end of the turn.
             if self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
                 let _ = self.persist_harness_state();
+            }
+            // A parking Wait: end the turn so the daemon can release it.
+            if crate::daemon::should_park(&self.state, self.depth, false) {
+                break;
             }
         }
 

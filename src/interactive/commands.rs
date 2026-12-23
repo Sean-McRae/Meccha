@@ -1448,6 +1448,27 @@ pub(crate) async fn handle_slash(
                 }
             }
         }
+        "digest" => {
+            let state_dir = crate::daemon::state_dir();
+            match crate::daemon::digest::latest(&state_dir) {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    crate::daemon::digest::mark_seen(&state_dir, &path);
+                    for line in text.lines() {
+                        let shown = if let Some(h) = line.strip_prefix("## ") {
+                            theme::paint_bold(theme::TEXT, h, color)
+                        } else if let Some(h) = line.strip_prefix("# ") {
+                            theme::paint_bold(theme::TEXT, h, color)
+                        } else {
+                            line.to_string()
+                        };
+                        write_out(&format!("  {shown}\n"));
+                    }
+                    out_note(&format!("Saved at {}", path.display()), color);
+                }
+                None => out_note("No digest yet · the daemon writes one each day its missions changed (meccha daemon start)", color),
+            }
+        }
         "transcript" => {
             let records = agent.state.subagents.lock().unwrap().clone();
             let log = agent.session.as_ref().map(|s| s.path.as_path());

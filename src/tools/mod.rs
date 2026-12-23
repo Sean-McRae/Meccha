@@ -167,6 +167,8 @@ pub struct AppState {
     pub observations: Mutex<crate::evidence::ObservationLog>,
     /// Durable-memory bookkeeping: episode ids, command outcomes, taint.
     pub memory: crate::memory::SessionMemory,
+    /// Daemon bookkeeping (waits, budget pace); empty outside the daemon.
+    pub daemon: crate::daemon::AgentHooks,
 }
 
 impl Default for AppState {
@@ -188,6 +190,7 @@ impl Default for AppState {
             background_agents: crate::swarm::BackgroundAgents::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
+            daemon: crate::daemon::AgentHooks::default(),
         }
     }
 }
@@ -739,6 +742,10 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Bash" => shell::run_bash(ctx, &value).await,
         "WebFetch" => web::web_fetch(ctx, &value).await,
         "WebSearch" => web::web_search(ctx, &value).await,
+        // In the daemon, subagents run under the restart policy.
+        "Agent" if ctx.state.daemon.in_daemon() => {
+            crate::daemon::supervisor::run_subagent_supervised(ctx, &value, crate::daemon::supervisor::DEFAULT_WINDOW_SECS).await
+        }
         "Agent" => {
             // Box the recursive subagent call so the future has a finite size.
             // Boxed as `dyn Future + Send` (see `run_subagent_boxed`).
@@ -759,6 +766,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "BashOutput" => handle_bash_output(ctx, &value).await,
         "Skill" => handle_skill(ctx, &value),
         "AskUserQuestion" => handle_ask_user(ctx, &value),
+        "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
         "EnterPlanMode" => {
             ctx.permissions.set_mode(PermissionMode::Plan);
             ToolOutcome::ok(
@@ -1143,6 +1151,9 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 crate::tools::shell::stop_group(pid as i32);
             }
             let _ = child.start_kill();
+        } else {
+            // A job reattached after a restart: stop it by its record.
+            crate::daemon::jobs::stop(&ctx.session_dir, id);
         }
         *task.status.lock().unwrap() = "stopped".to_string();
         return ToolOutcome::ok(format!("Stopped background task {id}."));
@@ -1324,6 +1335,8 @@ fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let mut defs = core_tool_defs();
     defs.extend(crate::memory::tool::tool_defs());
+    // Offered only to unattended runs (see `Agent::tool_definitions`).
+    defs.push(crate::daemon::wake::tool_def());
     defs
 }
 
@@ -1865,6 +1878,7 @@ pub(crate) mod tests {
             auto_verify: false,
             verbose: false,
             interactive: false,
+            unattended: false,
             max_turns,
             max_total_tokens: None,
             max_budget_usd: None,

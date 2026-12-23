@@ -45,6 +45,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Code", "/checkpoints", "List file changes by prompt"),
     ("Workflow", "/workflow", "Show the optional workflow stations"),
     ("Workflow", "/goal [goal]", "Set a long-running goal; Meccha works until it is met"),
+    ("Workflow", "/digest", "Show the daemon's latest digest: what its missions did"),
     ("Workflow", "/spec <task>", "Write a spec with acceptance criteria"),
     ("Workflow", "/research <question>", "Research the web and report with citations"),
     ("Workflow", "/verify [focus]", "Run focused checks and report evidence"),

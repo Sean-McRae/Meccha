@@ -53,6 +53,9 @@ pub struct AgentScreen {
     events: Vec<(Instant, AgentEvent)>,
     ending: Option<(Instant, Ending)>,
     phase: Option<SubagentState>,
+    /// Open but idle: a daemon mission asleep or waiting for the human.
+    /// No working line; a message wakes it.
+    resting: bool,
     ui: InteractiveUi,
 }
 
@@ -84,6 +87,27 @@ pub fn for_record(record: &SubagentRecord, color: bool, cwd: &std::path::Path) -
     if let Some(screen) = get(&record.id) {
         return screen;
     }
+    let (screen, ended) = laid_out(record, color, cwd);
+    let screen = Arc::new(Mutex::new(screen));
+    // Daemon agents' screens stay registered so their records can update them.
+    if ended || crate::daemon::client::is_remote(&record.id) {
+        screens(|map| map.insert(record.id.clone(), screen.clone()));
+    }
+    screen
+}
+
+/// Daemon agents' screens follow their records, which the daemon pushes
+/// as they change: the screen (also one a view already holds) is laid out
+/// again from the record.
+pub fn sync_remote(record: &SubagentRecord) {
+    let Some(screen) = get(&record.id) else { return };
+    let mut screen = screen.lock().unwrap_or_else(|p| p.into_inner());
+    let (fresh, _) = laid_out_with(record, screen.opts.clone());
+    *screen = fresh;
+}
+
+/// A screen laid out from what a record holds, and whether it has ended.
+fn laid_out(record: &SubagentRecord, color: bool, cwd: &std::path::Path) -> (AgentScreen, bool) {
     let opts = CONFIG.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or(RenderOptions {
         format: super::OutputFormat::Text,
         include_partial: false,
@@ -92,10 +116,16 @@ pub fn for_record(record: &SubagentRecord, color: bool, cwd: &std::path::Path) -
         color,
         cwd: cwd.to_path_buf(),
     });
+    laid_out_with(record, opts)
+}
+
+fn laid_out_with(record: &SubagentRecord, opts: RenderOptions) -> (AgentScreen, bool) {
     let started = Instant::now();
     let mut screen = AgentScreen::new(&record.id, &record.prompt, opts, super::block_width(), started);
     let ending = match record.status.as_str() {
-        "running" => None,
+        // Daemon missions that are asleep or waiting for the human are
+        // still open: a message wakes them.
+        "running" | "parked" | "queued" | "needs you" => None,
         "done" => Some(Ending::Finished { ok: true }),
         "stopped" => Some(Ending::Stopped),
         "interrupted" => Some(Ending::Interrupted),
@@ -113,13 +143,10 @@ pub fn for_record(record: &SubagentRecord, color: bool, cwd: &std::path::Path) -
         }
         screen.ending = Some((started, ending.clone()));
     }
+    screen.resting = ending.is_none() && record.status != "running";
     let width = screen.ui.width();
     screen.ui = screen.build_ui(width);
-    let screen = Arc::new(Mutex::new(screen));
-    if ending.is_some() {
-        screens(|map| map.insert(record.id.clone(), screen.clone()));
-    }
-    screen
+    (screen, ending.is_some())
 }
 
 /// A finished record's session as the events a live run would have sent.
@@ -179,6 +206,7 @@ impl AgentScreen {
             events: Vec::new(),
             ending: None,
             phase: None,
+            resting: false,
             ui: InteractiveUi::with_sink(opts, Sink::Buffer { rows: Vec::new(), seq: 0, width }),
         };
         screen.ui = screen.build_ui(width);
@@ -305,7 +333,7 @@ impl AgentScreen {
     /// The live region under the transcript, as the main view draws it
     /// above its composer. Empty once the session ended.
     pub fn live(&mut self, width: usize, height: usize) -> Vec<String> {
-        if self.ending.is_some() {
+        if self.ending.is_some() || self.resting {
             return Vec::new();
         }
         let queued = crate::agent_control::queued(&self.id);
