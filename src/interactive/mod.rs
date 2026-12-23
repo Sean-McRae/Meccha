@@ -38,7 +38,7 @@ pub(crate) fn write_out(text: &str) {
 
 mod commands;
 mod provider_setup;
-mod complete;
+pub(crate) mod complete;
 mod prompter;
 mod views;
 mod missions;
@@ -463,7 +463,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
             state.show_shortcuts = false;
             state.action = None;
             state.accept_override = None;
-            state.menu_dismissed = None;
+            state.nav.dismissed = None;
             state.saved_input = None;
             state.esc_armed = false;
             state.exit_armed = false;
