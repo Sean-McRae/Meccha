@@ -16,6 +16,7 @@ pub mod mascot;
 pub mod interactive;
 pub mod mcp;
 pub mod memory;
+pub mod mission;
 #[cfg(test)]
 pub mod mock_server;
 pub mod textcalls;
@@ -29,6 +30,7 @@ pub mod schema;
 pub mod select;
 pub mod shell;
 pub mod shift;
+pub mod snapshot;
 pub mod sessions;
 pub mod setup;
 pub mod swarm;

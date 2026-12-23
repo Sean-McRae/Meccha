@@ -883,7 +883,7 @@ pub(crate) fn pick_full(
 pub(crate) fn print_workflow_overview(color: bool) {
     out_heading("Workflow", color);
     let rows = [
-        ("/goal <mission>", "Persist a mission; keep working and audit before finishing"),
+        ("/mission <goal>", "Run a mission: keep working, steer it, audit before finishing (alias /goal)"),
         ("/spec <task>", "Write goal, constraints, and acceptance criteria"),
         ("/plan [task]", "Plan before editing"),
         ("/research <question>", "Gather and cross-check sources, cite them"),
@@ -932,7 +932,10 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
         .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
     let active_mission = mission.as_ref().map(|m| m.is_live()).unwrap_or(false);
     if !open_todos && !active_mission && background == 0 {
-        return None;
+        // Decisions or held actions from a mission that is no longer
+        // running still need the user.
+        let attention = super::missions::mission_attention(agent)?;
+        return Some(format!("\n{}", theme::status_note(&attention, color)));
     }
     let goal = mission.as_ref().filter(|_| active_mission).map(|mission| StripGoal {
         done: mission.done_criteria(),
@@ -956,7 +959,11 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     // The room `status_note` leaves after its indent, so the line never wraps.
     let room = crate::render::block_width().min(theme::content_width().saturating_sub(1)).saturating_sub(2);
     let text = strip_text(goal.as_ref(), todo_counts.as_ref(), background, room);
-    Some(format!("\n{}", theme::status_note(&text, color)))
+    let mut out = format!("\n{}", theme::status_note(&text, color));
+    if let Some(attention) = super::missions::mission_attention(agent) {
+        out.push_str(&theme::status_note(&theme::truncate_visible(&attention, room), color));
+    }
+    Some(out)
 }
 
 pub(crate) struct StripGoal {
@@ -991,7 +998,7 @@ fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<Str
         }
         let mut tail = Vec::new();
         if hint && (todos.is_some() || goal.is_some()) {
-            tail.push(if todos.is_some() { "/todos" } else { "/goal" }.to_string());
+            tail.push(if todos.is_some() { "/todos" } else { "/mission" }.to_string());
         }
         if background > 0 {
             let label = match (short, background) {
@@ -1027,98 +1034,6 @@ fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<Str
     }
     let (head, tail) = parts(true, false);
     join(&head, None, &tail)
-}
-
-pub(crate) fn print_mission(agent: &Agent, color: bool) {
-    let state = agent.harness_state();
-    let Some(mission) = &state.mission else {
-        out_note("No goal set · /goal <goal> sets one", color);
-        return;
-    };
-    let total = mission.criteria.len();
-    let done = mission.done_criteria();
-    let mut detail = Vec::new();
-    if total > 0 {
-        detail.push(format!("{done} of {total} met"));
-    }
-    if mission.status != "active" {
-        detail.push(mission.status.clone());
-    }
-    let facts = mission.facts.len() + mission.artifacts.len();
-    if facts > 0 {
-        detail.push(format!("{facts} finding{} recorded", if facts == 1 { "" } else { "s" }));
-    }
-    out_heading_with("Goal", &detail.join(" · "), color);
-    let width = out_width().saturating_sub(8);
-    for part in theme::wrap_plain(mission.goal.trim(), width + 2) {
-        write_out(&format!("    {}\n", theme::paint_hex(theme::TEXT, &part, color)));
-    }
-    if mission.status == "impossible" && !mission.outcome.is_empty() {
-        for part in theme::wrap_plain(&format!("Judged impossible: {}", mission.outcome.trim()), width + 2) {
-            write_out(&format!("    {}\n", theme::paint_hex(theme::WARNING, &part, color)));
-        }
-    }
-    if !mission.criteria.is_empty() {
-        write_out("\n");
-        for criterion in mission.criteria.iter().take(12) {
-            // Claimed done without current observed evidence reads as open,
-            // with its evidence state beside it.
-            let (status, note) = if criterion.is_met() {
-                ("done", String::new())
-            } else if criterion.status == "done" {
-                ("in_progress", format!("  {}", criterion.state_label().trim_start_matches("done · ")))
-            } else {
-                (criterion.status.as_str(), String::new())
-            };
-            let text = theme::truncate_visible(&criterion.text, width.saturating_sub(theme::str_width(&note)));
-            write_out(&format!(
-                "    {}{}\n",
-                crate::render::checklist_row(status, &text, color),
-                theme::paint_hex(theme::MUTED, &note, color)
-            ));
-        }
-        if mission.criteria.len() > 12 {
-            write_out(&theme::status_note(&format!("  … +{} more", mission.criteria.len() - 12), color));
-        }
-    }
-    // What Meccha measured itself, beside the agent's claims above.
-    let measured = mission.measured.detail_lines(mission);
-    if mission.measured.tool_calls > 0 || !mission.measured.checks.is_empty() || mission.sealed_checks > 0 {
-        write_out("\n");
-        out_heading_with("Measured", "by Meccha, not claimed", color);
-        for line in measured.iter().take(8) {
-            for (index, part) in theme::wrap_plain(line, width).iter().enumerate() {
-                let bullet = if index == 0 { theme::paint_hex(theme::MUTED, theme::glyph::DOT, color) } else { " ".to_string() };
-                write_out(&format!("    {bullet} {part}\n"));
-            }
-        }
-        if mission.sealed_checks > 0 {
-            write_out(&format!(
-                "    {} {}\n",
-                theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
-                format!("{} sealed check{} · run by Meccha at the audit", mission.sealed_checks, if mission.sealed_checks == 1 { "" } else { "s" })
-            ));
-        }
-    }
-    for (label, items) in [("Next", &mission.next_steps), ("Blocked by", &mission.blockers)] {
-        if items.is_empty() {
-            continue;
-        }
-        write_out("\n");
-        out_heading(label, color);
-        for item in items.iter().take(5) {
-            write_out(&format!(
-                "    {} {}\n",
-                theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
-                theme::truncate_visible(item, width)
-            ));
-        }
-        if items.len() > 5 {
-            write_out(&theme::status_note(&format!("  … +{} more", items.len() - 5), color));
-        }
-    }
-    write_out("\n");
-    out_note("/goal seal <command> adds a hidden check · /goal clear removes the goal", color);
 }
 
 pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {

@@ -4434,6 +4434,8 @@ impl InteractiveUi {
         }
         if let Some((_, attempt, _)) = &self.retry {
             hints.push((2, format!("attempt {attempt}")));
+        } else if crate::mission::waiting_for_answer() {
+            hints.push((2, "waiting for your answer".to_string()));
         } else if self.waiting_for_model() {
             // Nothing has arrived for a while: say so instead of showing a
             // token count that looks frozen.
@@ -4658,6 +4660,11 @@ impl InteractiveUi {
         for queued in crate::input::queued_commands() {
             let text = format!("↳ after turn: {}", flat(&queued));
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
+        }
+        // Questions waiting for the user and actions held for them: they
+        // can answer any time, mid-turn included.
+        for row in crate::mission::view() {
+            rows.push(theme::paint_hex(theme::WARNING, &clip(&row, width.saturating_sub(2)), color));
         }
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of

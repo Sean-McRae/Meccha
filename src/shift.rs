@@ -79,6 +79,8 @@ pub struct GroundTruth {
     pub rechecked: Vec<String>,
     pub diff_stat: String,
     pub recent_commits: String,
+    /// Charter versions written since the last shift (pick these up).
+    pub charter: Vec<String>,
 }
 
 impl GroundTruth {
@@ -92,7 +94,9 @@ impl GroundTruth {
 /// count the shift, and gather the ground truth.
 pub fn begin(state: &mut SessionState, cwd: &Path) -> GroundTruth {
     let mut rechecked = Vec::new();
+    let mut charter = Vec::new();
     if let Some(mission) = state.mission.as_mut().filter(|m| m.is_live()) {
+        charter = crate::mission::charter_changes_since_shift(mission);
         let mut probe = FsProbe { cwd: cwd.to_path_buf() };
         let report = evidence::recheck_all(&mut mission.beliefs_mut(), &mut probe);
         for (id, reason) in &report.failed {
@@ -105,6 +109,7 @@ pub fn begin(state: &mut SessionState, cwd: &Path) -> GroundTruth {
     }
     let mut ground = gather(state, cwd);
     ground.rechecked = rechecked;
+    ground.charter = charter;
     ground
 }
 
@@ -239,6 +244,7 @@ pub fn render(ground: &GroundTruth) -> String {
             out.push_str(&format!("- {line}\n"));
         }
     };
+    section(&mut out, "Charter changes since the last shift (they apply from now on)", &ground.charter);
     section(&mut out, "Ledger (evidence states set by the harness)", &ground.ledger);
     section(&mut out, "Re-checked at this shift", &ground.rechecked);
     section(&mut out, "Facts (observed = evidence confirmed; inferred = an agent's conclusion)", &ground.facts);
@@ -256,132 +262,127 @@ pub fn render(ground: &GroundTruth) -> String {
     out
 }
 
-const CLAIM_WORDS: &[&str] = &[
-    "done", "complete", "completed", "finished", "passes", "passing", "passed", "verified", "fixed", "works", "working",
-    "succeeded", "success", "met", "resolved", "implemented", "green", "✓", "✅", "[x]",
-];
-const NEGATIONS: &[&str] = &[
-    "not ", "n't", "no ", "fail", "pending", "remaining", "todo", "to do", "still", "unverified", "unknown", "unclear",
-    "need", "should", "will ", "next", "partial", "except", "but ", "broken", "error", "missing", "open",
-];
-const STOPWORDS: &[&str] = &[
-    "the", "and", "that", "with", "from", "this", "have", "into", "when", "each", "every", "should", "must", "than",
-    "then", "also", "only", "their", "there", "which", "where", "they", "them", "been", "were", "will", "would",
-];
-
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 4 && !STOPWORDS.contains(w))
-        .map(str::to_string)
-        .collect()
+/// Spans of `text` between backticks.
+fn backticked(text: &str) -> Vec<&str> {
+    text.split('`').skip(1).step_by(2).map(str::trim).filter(|s| !s.is_empty()).collect()
 }
 
-fn claims_success(line: &str) -> bool {
-    let lower = format!(" {} ", line.to_lowercase());
-    let claim = CLAIM_WORDS.iter().any(|w| {
-        if w.chars().all(char::is_alphanumeric) {
-            lower.split(|c: char| !c.is_alphanumeric()).any(|t| t == *w)
-        } else {
-            lower.contains(w)
-        }
-    });
-    claim && !NEGATIONS.iter().any(|n| lower.contains(n))
-}
-
-/// Lines of the handoff that state results (not plans): headings about next
-/// steps, open issues or blockers start plan sections, which are skipped.
-fn result_lines(handoff: &str) -> Vec<&str> {
+/// Items of every `(observed: a, b; c)` tag (the format the handoff rules
+/// ask for: tool call ids, `commands` and paths).
+fn observed_items(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut in_plan = false;
-    for line in handoff.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || (trimmed.starts_with("**") && trimmed.ends_with("**")) {
-            let heading = trimmed.to_lowercase();
-            in_plan = ["next", "open", "todo", "plan", "blocker", "remaining", "question", "risk"].iter().any(|w| heading.contains(w));
-            continue;
-        }
-        if !in_plan && !trimmed.is_empty() {
-            out.push(trimmed);
-        }
+    let mut rest = text;
+    while let Some(at) = rest.find("observed:") {
+        let tail = &rest[at + "observed:".len()..];
+        let end = tail.find([')', '）', '\n', ']']).unwrap_or(tail.len());
+        let body = &tail[..end];
+        // Backticked commands may contain commas: take them whole first.
+        let ticks = backticked(body);
+        out.extend(ticks.iter().map(|t| t.to_string()));
+        let plain: String = body.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+        out.extend(plain.split([',', ';']).map(str::trim).filter(|s| !s.is_empty() && !s.contains(' ')).map(str::to_string));
+        rest = &tail[end..];
     }
     out
 }
 
-/// Where the previous handoff disagrees with the ground truth: success it
-/// claims that the ledger or the measured record does not show, and files
-/// it says were written that do not exist.
+/// Word-like tokens (ids, paths), split on whitespace and punctuation that
+/// never occurs inside one.
+fn tokens(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | '[' | ']' | '*' | '|' | '（' | '）' | '，' | '。' | '、' | '：'))
+        .map(|t| t.trim_end_matches(['.', ':']))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Where the previous handoff disagrees with the ground truth, judged from
+/// what it cites rather than from its wording, so it works for a handoff in
+/// any language: criterion ids it names that the ledger does not show met;
+/// facts it names that are now suspect or superseded; commands it cites
+/// (backticked, or in an `observed:` tag) whose latest recorded run
+/// failed; tool calls it cites that failed; files it cites as observed, or
+/// that the mission changed, that do not exist; and how many criteria
+/// still lack observed evidence.
 pub fn mismatches(handoff: &str, state: &SessionState, cwd: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mission = state.mission.as_ref().filter(|m| m.is_live());
-    let lines = result_lines(handoff);
-    for line in &lines {
-        if !claims_success(line) {
-            continue;
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |item: String| {
+        if !out.contains(&item) {
+            out.push(item);
         }
-        let line_words = words(line);
-        let quoted = evidence::quote_untrusted(&clip(line.trim_start_matches(['-', '*', ' ']), 160));
-        if let Some(mission) = mission {
-            for criterion in mission.open_criteria() {
-                let wanted = words(&criterion.text);
-                if wanted.is_empty() {
-                    continue;
-                }
-                let hits = wanted.iter().filter(|w| line_words.contains(w)).count();
-                if hits * 5 >= wanted.len() * 3 {
-                    out.push(format!(
-                        "the handoff says {quoted}, but {} \"{}\" is [{}] in the ledger",
-                        criterion.id,
-                        clip(&criterion.text, 100),
-                        criterion.state_label()
-                    ));
-                }
-            }
-            let lower = line.to_lowercase();
-            let whole = ["goal", "mission", "everything", "all criteria", "all tasks", "task is", "work is"].iter().any(|w| lower.contains(w));
-            let open = mission.open_criteria().len();
-            if whole && open > 0 && !mission.criteria.is_empty() {
-                out.push(format!(
-                    "the handoff says {quoted}, but {open} of {} criteria lack observed evidence",
-                    mission.criteria.len()
+    };
+    if handoff.trim().is_empty() {
+        return Vec::new();
+    }
+    let words = tokens(handoff);
+    let observed = observed_items(handoff);
+    let mission = state.mission.as_ref();
+    if let Some(mission) = mission.filter(|m| m.is_live()) {
+        for criterion in &mission.criteria {
+            if !criterion.id.is_empty() && !criterion.is_met() && words.iter().any(|w| *w == criterion.id) {
+                add(format!(
+                    "the handoff cites {} (\"{}\"), but the ledger shows it [{}]",
+                    criterion.id,
+                    clip(&criterion.text, 100),
+                    criterion.state_label()
                 ));
             }
         }
-        if line_words.iter().any(|w| w.starts_with("test")) {
-            if let Some(mission) = state.mission.as_ref() {
-                for test in mission.measured.tests.iter().filter(|t| t.last_exit != Some(0)) {
-                    out.push(format!(
-                        "the handoff says {quoted}, but the last run of `{}` exited {}",
-                        clip(&test.command, 100),
-                        test.last_exit.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+        for fact in &mission.facts {
+            if !fact.id.is_empty() && fact.status != evidence::BeliefStatus::Current && words.iter().any(|w| *w == fact.id) {
+                let status = if fact.status == evidence::BeliefStatus::Superseded { "superseded" } else { "suspect" };
+                add(format!("the handoff cites {}, but the ledger marks it {status}: {}", fact.id, clip(&fact.text, 100)));
+            }
+        }
+    }
+    if let Some(mission) = mission {
+        let measured = &mission.measured;
+        // The latest run of each command the handoff cites.
+        let cited: Vec<&str> = backticked(handoff).into_iter().chain(observed.iter().map(String::as_str)).collect();
+        for command in &cited {
+            let latest = measured.recent_commands.iter().rev().find(|c| c.command.trim() == command.trim());
+            let test = measured.tests.iter().find(|t| t.command.trim() == command.trim());
+            let exit = latest.map(|c| c.exit_code).or_else(|| test.map(|t| t.last_exit));
+            if let Some(code) = exit.filter(|code| *code != Some(0)) {
+                add(format!(
+                    "the handoff cites `{}`, but its last run exited {}",
+                    clip(command, 100),
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+                ));
+            }
+        }
+        for item in &observed {
+            if let Some(call) = measured.recent_commands.iter().find(|c| !c.call_id.is_empty() && c.call_id == *item) {
+                if call.exit_code != Some(0) {
+                    add(format!(
+                        "the handoff cites {} as observed, but that call (`{}`) exited {}",
+                        item,
+                        clip(&call.command, 80),
+                        call.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
                     ));
                 }
             }
         }
-    }
-    for line in &lines {
-        let lower = line.to_lowercase();
-        let wrote = ["created", "wrote", "written", "added", "edited", "modified", "updated", "saved", "generated"]
-            .iter()
-            .any(|w| lower.contains(w));
-        if !wrote {
-            continue;
-        }
-        for token in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';' | '[' | ']' | '*')) {
-            let token = token.trim_end_matches(['.', ':']);
-            if !looks_like_path(token) {
-                continue;
-            }
-            let path = evidence::resolve_path(cwd, token);
-            if !path.exists() {
-                let item = format!("the handoff says `{token}` was written, but it does not exist");
-                if !out.contains(&item) {
-                    out.push(item);
-                }
+        // Paths the mission changed that are gone now.
+        for word in &words {
+            if looks_like_path(word) && measured.files_changed.iter().any(|f| f.ends_with(word)) && !evidence::resolve_path(cwd, word).exists() {
+                add(format!("the handoff names `{word}`, which the mission changed, but it no longer exists"));
             }
         }
     }
-    out.dedup();
+    for item in &observed {
+        if looks_like_path(item) && !evidence::resolve_path(cwd, item).exists() {
+            add(format!("the handoff cites `{item}` as observed, but it does not exist"));
+        }
+    }
+    if let Some(mission) = mission.filter(|m| m.is_live() && !m.criteria.is_empty()) {
+        let open = mission.open_criteria().len();
+        if open > 0 {
+            add(format!(
+                "{open} of {} criteria still lack observed evidence in the ledger; the handoff counts only where the ground truth confirms it",
+                mission.criteria.len()
+            ));
+        }
+    }
     out.truncate(16);
     out
 }
@@ -446,7 +447,7 @@ pub fn rebuild(state: &mut SessionState, cwd: &Path, handoff: &str, reason: &str
 
 /// Summarizer instructions for a shift's handoff (appended to the
 /// compaction prompt): failed attempts as lessons, claims tagged.
-pub const HANDOFF_RULES: &str = "Shift rules for this handoff: reduce each failed attempt to one line, \"tried X; failed because Y, shown by Z\", and drop the failing text itself. Tag every claim you carry forward as (observed: <tool call id, command or file>) when the transcript shows the result, or (claimed) when it does not. Never write that something passes, works or is done unless a tool result in the transcript shows it.";
+pub const HANDOFF_RULES: &str = "Shift rules for this handoff: reduce each failed attempt to one line, \"tried X; failed because Y, shown by Z\", and drop the failing text itself. Name criteria and facts by their ledger ids (C2, F3). Tag every claim you carry forward as (observed: <tool call id, `command` or file path>) when the transcript shows the result, or (claimed) when it does not. Never write that something passes, works or is done unless a tool result in the transcript shows it.";
 
 #[cfg(test)]
 mod tests {
@@ -515,17 +516,20 @@ mod tests {
     fn mismatches_between_the_handoff_and_ground_truth_are_listed_first() {
         let dir = tempfile::tempdir().unwrap();
         let state = mission_state(dir.path());
-        let handoff = "## Current state\n- The parser benchmark now runs twice as fast (verified).\n- All tests are passing.\n- Created src/fastlex.rs with the new lexer.\n- Wrote parser.rs docs.\n- The project builds.\n## Next steps\n- Make the parser benchmark run twice as fast\n- Create src/later.rs\n";
+        let handoff = "## Current state\n- C2 the parser benchmark now runs twice as fast (observed: `cargo bench`)\n- All tests are passing (observed: toolu_3)\n- Created the new lexer (observed: src/fastlex.rs)\n- Wrote docs (observed: parser.rs)\n- C1 the project builds (observed: `cargo build --release`)\n## Next steps\n- Create src/later.rs\n";
         let found = mismatches(handoff, &state, dir.path());
         let all = found.join("\n");
-        assert!(all.contains("C2 \"Parser benchmark runs twice as fast\" is [in_progress]"), "{all}");
-        assert!(all.contains("last run of `cargo test` exited 1"), "{all}");
-        assert!(all.contains("`src/fastlex.rs` was written, but it does not exist"), "{all}");
-        // True claims, existing files and plans are not mismatches.
-        assert!(!all.contains("parser.rs` was written"), "{all}");
+        assert!(all.contains("cites C2 (\"Parser benchmark runs twice as fast\"), but the ledger shows it [in_progress]"), "{all}");
+        assert!(all.contains("cites `cargo bench`, but its last run exited 101"), "{all}");
+        assert!(all.contains("cites toolu_3 as observed, but that call (`cargo test`) exited 1"), "{all}");
+        assert!(all.contains("cites `src/fastlex.rs` as observed, but it does not exist"), "{all}");
+        assert!(all.contains("1 of 3 criteria still lack observed evidence"), "{all}");
+        // True claims, existing files, plans and the command that passed in the end are not mismatches.
+        assert!(!all.contains("parser.rs` as"), "{all}");
         assert!(!all.contains("later.rs"), "{all}");
         assert!(!all.contains("C1"), "{all}");
-        assert_eq!(found.len(), 3, "{all}");
+        assert!(!all.contains("cargo build --release"), "{all}");
+        assert_eq!(found.len(), 5, "{all}");
 
         let composed = compose(&GroundTruth::default(), handoff, &state, dir.path());
         assert!(composed.find(GROUND_HEADING).unwrap() < composed.find(CHECK_HEADING).unwrap());
@@ -536,9 +540,22 @@ mod tests {
         let g = placed.find(GROUND_HEADING).unwrap();
         assert!(placed.find("## User requests").unwrap() < g && g < placed.find("## Summary").unwrap(), "{placed}");
         assert!(placed.find("handoff text").unwrap() > placed.find(CHECK_HEADING).unwrap());
+    }
 
-        let clean = mismatches("## Current state\n- The project builds.\n", &state, dir.path());
-        assert!(clean.is_empty(), "{clean:?}");
+    #[test]
+    fn the_handoff_check_reads_citations_not_wording_so_any_language_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = mission_state(dir.path());
+        // Japanese and German handoffs: the same structural citations.
+        for handoff in ["- C2 完了しました（observed: `cargo test`）", "- C2 ist erledigt und alle Tests laufen (observed: `cargo test`)"] {
+            let all = mismatches(handoff, &state, dir.path()).join("\n");
+            assert!(all.contains("cites C2"), "{handoff}: {all}");
+            assert!(all.contains("`cargo test`, but its last run exited 1"), "{handoff}: {all}");
+        }
+        // A handoff citing only what holds raises nothing but the open count.
+        let clean = mismatches("- C1 (observed: `cargo build`)", &state, dir.path());
+        assert_eq!(clean.len(), 1, "{clean:?}");
+        assert!(clean[0].contains("criteria still lack observed evidence"));
     }
 
     #[test]
@@ -550,7 +567,7 @@ mod tests {
         let check = text.find(CHECK_HEADING).unwrap();
         let handoff = text.find("## Previous handoff (agent-claimed)").unwrap();
         assert!(ground < check && check < handoff, "{text}");
-        assert!(text.contains("criteria lack observed evidence"), "{text}");
+        assert!(text.contains("criteria still lack observed evidence"), "{text}");
         assert!(text.starts_with("<shift reason=\"wake: timer\">"));
     }
 

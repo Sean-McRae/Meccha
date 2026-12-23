@@ -1296,9 +1296,15 @@ what re-checking changed, facts tagged observed/inferred, untrusted data
 quoted, measured record, latest check results, one lesson per failed
 attempt that never later passed (`tried X; failed because Y, shown by Z`),
 open items, `git diff --stat` since the base commit plus untracked files,
-recent commits. Then `## Handoff check`: where the handoff claims success
-the ledger or the measured record does not show (an open criterion, the
-whole goal, failing tests) or names files written that do not exist. The
+recent commits. Then `## Handoff check`: where what the handoff *cites*
+disagrees with the ground truth. It reads citations, not wording, so it
+works for a handoff in any language: criterion and fact ids it names that
+the ledger does not show met (or marks suspect or superseded), commands
+it cites (backticked or in an `(observed: …)` tag) whose latest recorded
+run failed, tool call ids it cites that failed, paths it cites as
+observed that do not exist, paths the mission changed that are gone, and
+how many criteria still lack observed evidence. The handoff rules ask for
+ledger ids and `(observed: …)` tags for this reason. The
 summary message keeps the user's requests verbatim first, then the ground
 truth and the handoff check, then `## Summary` (the handoff, labeled
 agent-claimed). The summarizer is told to reduce failures to lessons and
@@ -1332,6 +1338,134 @@ prompt.
 - `harness::{MeasuredRecord, CheckRun, run_check_command, load_sealed,
   AuditInputs, final_report}` and `shift::{begin, compose, rebuild,
   mismatches, lessons}`.
+
+## Missions and the absent human
+
+A mission (`/mission`, alias `/goal`) is the ledger in `harness::Mission`
+plus `mission::Extras` (flattened into the same `state.json`): a charter,
+a decision log, questions, decisions, held actions, lines of work and the
+best result so far. Everything reaches the model through `turn_context()`
+(`SessionState::prompt_block` → `mission::prompt_lines`), so subagents,
+which share the `AppState`, see the same charter, steering and decisions.
+With no mission nothing is added: the turn context is the date line alone
+and no extra call is made (`agent::mission_tests::a_turn_without_a_mission_sends_nothing_extra`).
+The self-sizing guidance lives in the stable system prompt and the
+`GoalUpdate` description, the same bytes on every request.
+
+**Self-sizing.** The model sizes the request itself; Rust has no keyword
+heuristics. For work of hours or more it sends one `GoalUpdate` with goal,
+criteria and `charter` {estimate, nonGoals, budgetMinutes, budgetTokens,
+stopRule} and keeps going. The first time a charter is written by the
+update that created the mission, the transcript shows one notice, once:
+`Running this as a mission (est. ~3h) · /mission tighten to keep it small`.
+No approval is asked for.
+
+**Charter.** Versioned: every change (by the agent through `GoalUpdate`,
+by the user through `/mission edit`) bumps `vN` and is logged. Agents see
+it on their next request; a shift's ground truth lists charter versions
+since the last shift. Budget pace (`45m of 4h · 2.1M of 5M tokens`) is
+shown in the ledger and `/mission`. With a budget or a stop rule the
+mission wraps up when it is reached (final report, status `stopped`).
+Without either an open-ended mission runs until stopped and keeps
+`best` (the best result so far), which the final report includes. Lines
+of work (`lines`: name, prediction, budget, kill criterion) are tracked;
+killing one requires a reason.
+
+**/mission.**
+
+| Command | Effect |
+|---|---|
+| `/mission` | Status: goal, charter and pace, criteria with evidence states, measured record, questions waiting, decisions made without you, held actions, lines of work, recent steering, best so far |
+| `/mission <goal>` | Start one |
+| `/mission edit [field value]` | goal, budget, tokens, stop, nongoal, nongoals, unattended; a new charter version |
+| `/mission pause` · `resume` · `stop` · `tighten` | Mid-turn too: applied before the next model call. Tighten finishes in-flight work, starts nothing new, and ends with the final report |
+| `/mission decisions` | Review decisions made without you; overrule one |
+| `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
+| `/mission held` · `approve <id>` · `deny <id>` | Actions held for you; approve runs it now as you |
+| `/mission config` | Question deadlines and the collective |
+| `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
+| `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
+
+The workflow strip under the composer adds one line while the mission
+needs the user: `1 question waiting for you · /answer · 2 decided without
+you · /mission decisions · 1 held for you · /mission held`, which is also
+the notice the user sees when they come back. The live region shows each
+waiting question (`? Q1 Store: … · default SQLite in 4m · /answer to
+reply`) and the held count.
+
+**Steering.** A message typed while a mission runs is a steer: it is
+delivered before the next model call and recorded verbatim in the
+decision log (`steer`), which every agent's turn context shows. The model
+decides whether a message changes the mission or is a separate quick
+request (answer it briefly, then resume); `/quick` or `/btw` forces a
+quick request, delivered as `<quick_request>` and logged `quick`.
+
+**Questions.** `AskUserQuestion` during a live mission never waits. One
+decision per question (a compound question is refused: split it), 2+
+options, each with an optional `reversible`, plus `default` (first option
+if omitted), `impact` (critical, divergent, benign), `reversible` and
+`blocks` (criterion ids). Questions are batched; each gets `Q<n>`.
+Benign ones take their default at once (logged as an assumption).
+Critical irreversible ones wait for the human only. Others wait until the
+deadline: 5 minutes attended, 0 (immediate) unattended (`meccha -p`,
+the daemon, or a charter with `unattended`). The tool returns at once, the
+UI shows the question, `daemon::notify` notifies, and the answer arrives
+later as a `<question-answer>` message.
+
+**The collective.** When a question's deadline passes, 3 (configurable
+3–5) independent read-only `Explore` subagents advise. Each sees the real
+workspace, the question and its options, never another adviser's answer;
+they rotate through `missions.collectiveModels` (default: the session
+model) and run one after another when the swarm pool has 1–2 slots. A
+fresh judge sees all answers and picks. A strict majority wins (the judge
+breaks ties within it); on a split the most reversible voted option wins,
+then the default; with no valid votes the default applies. Right before
+the decision is delivered, `snapshot::take` checkpoints the workspace in a
+shadow git repo (`<session>/snapshots.git`, its own index, `.git` and
+`.meccha` excluded; the project's repo is never touched). The record
+(question, options, each adviser's model, choice and reasoning, judge
+note, decision, checkpoint) is in the ledger and in the decision register
+(`.meccha/memory/decisions/`, by `collective`). An answer from the user
+after the decision overrules it: the workspace is restored to the
+checkpoint, files created since are removed, evidence is re-checked, and
+the agent is told to redo the work with the user's answer.
+
+**The authority line.** The collective decides only reversible matters
+inside the project. Irreversible or external actions are classified by
+program, not wording (`permissions::external_effect`): `git push`,
+`git send-email`, `gh` writes, package publishing, container pushes,
+`kubectl`/`helm`/`terraform`/`pulumi`/cloud CLIs that mutate, deploy
+CLIs, mail tools, `curl`/`wget` sending data to a non-local host,
+`ssh`/`scp`/`rsync` to a remote, and deletions outside the workspace.
+`sudo`, `env`, `command` and pipelines are looked through. During a live
+mission, when no one attends (or bypass mode would let it run), such a
+call is not run: it goes to the held queue (`daemon::held`), the agent is
+told it is queued, and keeps working. With the user present the normal
+permission dialog decides. Permission prompts are never decided by the
+collective; the daemon holds unattended permission asks itself.
+
+**Never idle.** The `keep going` continuation stays. When everything left
+waits on the human, the continuation names the order: prepare each
+pending option in its own worktree (`<repo>/.meccha/options/<Q>-<n>`,
+branch `meccha/options/<Q>-<n>`, registered with `daemon::janitor`;
+unchosen ones are removed when decided), strengthen verification, work
+the registers, then maintenance. Waits name a checkable condition: the
+daemon's `Wait` tool unattended; in the REPL, once continuations are
+spent, the agent waits without a model slot until the earliest question
+deadline or any input from the user (capped by `maxInlineWaitSecs`),
+then continues. There are no loop detectors.
+
+**Settings** (`settings.json` → `missions`, shown in `/config` →
+Questions and `/mission config`): `questionDeadlineSecs` 300,
+`unattendedDeadlineSecs` 0, `collectiveSize` 3 (3–5),
+`collectiveModels` [] (session model), `maxInlineWaitSecs` 3600.
+
+**API.** `mission::{steer, control, answer}` (live queues keyed by session
+id, or `mission::MAIN` for the REPL), `mission::live_command`,
+`Agent::{apply_control, deliver_answer, overrule}`,
+`snapshot::{take, restore}`, `permissions::external_effect`,
+`mission::{ask, record_answer, tally, record_decision, hold,
+resolve_held, prepare_option_worktrees}`.
 
 ## Daemon
 
