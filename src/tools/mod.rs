@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::process::Child;
@@ -163,6 +163,8 @@ pub struct AppState {
     pub loaded_tools: Mutex<HashSet<String>>,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// What every tool call returned, for confirming evidence (see `evidence`).
+    pub observations: Mutex<crate::evidence::ObservationLog>,
 }
 
 impl Default for AppState {
@@ -182,6 +184,7 @@ impl Default for AppState {
             usage: Mutex::new(Usage::default()),
             loaded_tools: Mutex::new(HashSet::new()),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            observations: Mutex::new(crate::evidence::ObservationLog::default()),
         }
     }
 }
@@ -662,7 +665,7 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         "TaskUpdate" => handle_task_update(ctx, &value),
         "TaskStop" => handle_task_stop(ctx, &value),
         "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
-        "GoalUpdate" => handle_goal_update(ctx, &value),
+        "GoalUpdate" => handle_goal_update(ctx, &value).await,
         "BashOutput" => handle_bash_output(ctx, &value).await,
         "Skill" => handle_skill(ctx, &value),
         "AskUserQuestion" => handle_ask_user(ctx, &value),
@@ -941,10 +944,44 @@ fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
     capture_state(ctx).save(&ctx.session_dir)
 }
 
-fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+/// Apply a GoalUpdate. Before a criterion is marked done, the harness runs
+/// its `check` command itself when the permission mode lets it run without
+/// asking; the result decides the criterion either way.
+async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let wanted = {
+        let mission = ctx.state.mission.lock().unwrap();
+        harness::checks_to_run(&mission, input)
+    };
+    let mut runs = Vec::new();
+    let mut ran_for = Vec::new();
+    for (index, (text, command)) in wanted.iter().enumerate() {
+        let probe = json!({"command": command});
+        if matches!(ctx.permissions.check("Bash", &probe), crate::permissions::Decision::Allow) {
+            let id = format!("check:{}:{index}", uuid::Uuid::new_v4().simple());
+            runs.push(harness::run_check_command(&ctx.cwd, command, harness::check_timeout_secs(), &id).await);
+            ran_for.push(text.clone());
+        }
+    }
     let result = {
+        let log = ctx.state.observations.lock().unwrap();
+        let permissions = ctx.permissions.clone();
+        let outside = move |path: &Path| !permissions.within_workspace(path);
+        let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside };
         let mut mission = ctx.state.mission.lock().unwrap();
-        harness::apply_goal_update(&mut mission, input)
+        let result = harness::apply_goal_update(&mut mission, input, &grounding);
+        if let Some(mission) = mission.as_mut() {
+            if mission.base_commit.is_empty() {
+                mission.base_commit = crate::shift::head_commit(&ctx.cwd).unwrap_or_else(|| "none".to_string());
+                if ctx.depth == 0 {
+                    mission.sealed_checks = harness::load_sealed(&ctx.session_dir).len();
+                }
+            }
+            for (run, text) in runs.iter().zip(&ran_for) {
+                let id = mission.criteria.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.id.clone()).unwrap_or_default();
+                mission.measured.record_check(harness::CheckRun::from_observation(&format!("{id} {text}").trim().to_string(), run, false));
+            }
+        }
+        result
     };
     match result {
         Ok(report) => match persist_state(ctx) {
@@ -953,7 +990,10 @@ fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 "Mission updated in memory but could not be saved: {err:#}"
             )),
         },
-        Err(err) => ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+        Err(err) => {
+            let _ = persist_state(ctx);
+            ToolOutcome::err(format!("GoalUpdate failed: {err:#}"))
+        }
     }
 }
 
@@ -1394,7 +1434,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "GoalUpdate",
-            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark criteria done only with real evidence. Set status active, blocked, or done.",
+            "Create or update the persistent long-horizon mission ledger. Use for open-ended, long, or multi-step missions. Record the goal, acceptance criteria with evidence, verified facts, artifacts, next steps, and blockers. State survives compaction, resume, and restarts; Meccha uses it to continue autonomously and to audit completion. Start a mission with `goal`; mark a criterion done only with observed evidence in its `proof` (tool call id, command, file, or fetched quote), which Meccha confirms. Set status active, blocked, or done.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1402,18 +1442,26 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                     "status": {"type": "string", "enum": ["active", "blocked", "done"], "description": "Mission status. done requires every criterion to be done with evidence; blocked requires at least one blocker."},
                     "criteria": {
                         "type": "array",
-                        "description": "Replace the acceptance criteria list. Mark items done only with evidence verified from the environment.",
+                        "description": "Replace the acceptance criteria list (send every criterion; ones you leave out are recorded as removed). A criterion is done only with observed evidence in `proof`; a description of what you did is not evidence, and done without proof is refused.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "text": {"type": "string", "description": "Concrete, verifiable criterion."},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked"]},
-                                "evidence": {"type": "string", "description": "Required when status is done: exact command/result, file path, or observation that proves it."}
+                                "proof": {
+                                    "type": "array",
+                                    "description": "Observed evidence, confirmed by Meccha: {\"call\": \"<tool call id>\"}, {\"command\": \"<exact command that exited 0 this session>\"}, {\"file\": \"<path>\"} (its current content), or {\"url\": \"…\", \"quote\": \"<verbatim text from the fetched page>\"}. Required when status is done.",
+                                    "items": {"type": "object"}
+                                },
+                                "check": {"type": "string", "description": "Optional command whose exit 0 shows the criterion holds. Meccha runs it to verify the criterion and again at the audit."},
+                                "evidence": {"type": "string", "description": "Optional note on how it was verified (shown beside the proof)."},
+                                "derivedFrom": {"type": "array", "items": {"type": "string"}, "description": "Ids of facts this conclusion rests on (F3); if one turns out wrong, this becomes suspect."}
                             },
                             "required": ["text"]
                         }
                     },
-                    "facts": {"type": "array", "items": {"type": "string"}, "description": "Append new durable facts or verified findings (deduplicated)."},
+                    "facts": {"type": "array", "description": "Append durable findings (deduplicated): a string (recorded as inferred), or {\"text\": \"…\", \"proof\": [...], \"derivedFrom\": [\"F1\"]} (observed when the proof is confirmed)."},
+                    "retract": {"type": "array", "items": {"type": "object"}, "description": "Mark facts wrong: [{\"id\": \"F3\", \"reason\": \"…\", \"proof\": [...]}]. Needs observed evidence; facts derived from it become suspect."},
                     "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Append created or modified files/artifacts (deduplicated)."},
                     "nextSteps": {"type": "array", "items": {"type": "string"}, "description": "Replace the ordered next actions. Keep this current so work never stops short."},
                     "blockers": {"type": "array", "items": {"type": "string"}, "description": "Replace known blockers or missing user inputs."}
@@ -1785,20 +1833,27 @@ pub(crate) mod tests {
         assert_eq!(saved.tasks.len(), 1);
         assert_eq!(saved.todos.len(), 1);
         assert_eq!(saved.next_task_id, 2);
-        let update = execute_tool(
-            &ctx,
-            "GoalUpdate",
-            &json!({
-                "criteria": [{"text": "Map endpoints", "status": "done", "evidence": "GET /health returned 200"}],
-                "facts": ["Service exposes /health"],
-                "nextSteps": [],
-                "status": "done"
-            }),
-        )
-        .await;
+        let done = json!({
+            "criteria": [{"text": "Map endpoints", "status": "done", "evidence": "GET /health returned 200", "check": "test -s endpoints.txt"}],
+            "facts": ["Service exposes /health"],
+            "nextSteps": [],
+            "status": "done"
+        });
+        // Meccha runs the criterion's check itself: it fails, so nothing is recorded.
+        let refused = execute_tool(&ctx, "GoalUpdate", &done).await;
+        assert!(refused.is_error && refused.output.contains("exited 1"), "{}", refused.output);
+        let saved = harness::SessionState::load(&ctx.session_dir);
+        assert_eq!(saved.mission.as_ref().unwrap().status, "active");
+        assert!(saved.mission.as_ref().unwrap().facts.is_empty());
+        assert_eq!(saved.mission.as_ref().unwrap().measured.checks[0].passed, false);
+        std::fs::write(dir.path().join("endpoints.txt"), "/health\n").unwrap();
+        let update = execute_tool(&ctx, "GoalUpdate", &done).await;
         assert!(!update.is_error, "{}", update.output);
         let saved = harness::SessionState::load(&ctx.session_dir);
-        assert_eq!(saved.mission.as_ref().unwrap().status, "done");
+        let mission = saved.mission.as_ref().unwrap();
+        assert_eq!(mission.status, "done");
+        assert!(mission.criteria[0].is_met());
+        assert!(mission.measured.checks[0].passed);
     }
 
     #[tokio::test]
