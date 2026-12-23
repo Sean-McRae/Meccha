@@ -1413,19 +1413,24 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "WebFetch",
-            "Fetch a public HTTP(S) URL and return readable text (HTML is stripped, size limited). Use for documentation and web pages. Prompt describes what to look for; the returned page text is for you to analyze.",
+            "Fetch a public HTTP(S) URL and return its main content as Markdown (navigation and page chrome removed; PDFs as text). Small pages come back whole. Large pages return an outline plus the sections that best match prompt, with char offsets: pass offset (and limit) to read any part. Pages are cached, so re-reading is cheap. GitHub file pages are read raw. With quote, nothing is fetched: it checks that the URL was fetched in this session and the quoted text appears on the cached page (use it before citing).",
             json!({
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "HTTP or HTTPS URL."},
-                    "prompt": {"type": "string", "description": "What information to look for on the page."}
+                    "prompt": {"type": "string", "description": "What to look for; on large pages it selects the most relevant sections."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Char position to read from (from the outline, a section range, or a previous footer)."},
+                    "limit": {"type": "integer", "minimum": 200, "description": "Chars to read from offset (default 12000, max 40000)."},
+                    "raw": {"type": "boolean", "description": "Whole page text without main-content extraction."},
+                    "refresh": {"type": "boolean", "description": "Revalidate the cached copy with the server now."},
+                    "quote": {"type": "string", "description": "Verify a citation instead of fetching: the exact text you quote from this URL."}
                 },
-                "required": ["url", "prompt"]
+                "required": ["url"]
             }),
         ),
         ToolDef::new(
             "WebSearch",
-            "Search the public web and return titles, URLs, and snippets. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both).",
+            "Search the public web: results from several keyless engines, merged and ranked (official docs, registries, project repos and papers first), with title, URL, snippet, engine and date. Package questions also get the registry's facts (latest version, docs, repo, the version this project locks). Recent identical searches are answered from the research cache. Use short, broad queries first, then narrow. Follow up with WebFetch to read a result. Use allowed_domains or blocked_domains to scope results (not both).",
             json!({
                 "type": "object",
                 "properties": {

@@ -21,6 +21,7 @@ pub mod panel;
 pub mod permissions;
 pub mod provider;
 pub mod render;
+pub mod research;
 pub mod runtime;
 pub mod schema;
 pub mod select;
