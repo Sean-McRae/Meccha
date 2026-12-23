@@ -48,8 +48,37 @@ pub fn state_dir() -> PathBuf {
     crate::config::config_dir().join("daemon")
 }
 
+/// The control socket: `daemon.sock` in the state directory, or, when that
+/// path is too long for a Unix socket (about 108 bytes), a short path in a
+/// private per-user directory named after the state directory, so every
+/// client of the same state directory finds the same socket.
 pub fn socket_path(state: &Path) -> PathBuf {
-    state.join("daemon.sock")
+    let preferred = state.join("daemon.sock");
+    if preferred.as_os_str().len() < 100 {
+        return preferred;
+    }
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir() && d.as_os_str().len() < 60)
+        .unwrap_or_else(|| {
+            // SAFETY: getuid has no failure mode.
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/tmp/meccha-{uid}"))
+        });
+    if !base.exists() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base);
+    }
+    // Only a directory this user owns (another user could have made it).
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: getuid has no failure mode.
+        let uid = unsafe { libc::getuid() };
+        if std::fs::metadata(&base).map(|m| m.uid() != uid).unwrap_or(true) {
+            return preferred;
+        }
+    }
+    base.join(format!("meccha-{}.sock", journal::args_hash(&serde_json::json!(state.display().to_string()))))
 }
 
 pub fn pid_path(state: &Path) -> PathBuf {
@@ -310,15 +339,22 @@ pub fn turn_context_lines(state: &crate::tools::AppState) -> Option<String> {
     state.daemon.pace.lock().unwrap().clone().filter(|p| !p.trim().is_empty())
 }
 
-/// Integration point for Layer 2 shifts. Every daemon wake-up is a shift: the
-/// working context is rebuilt from ground truth. When `src/shift.rs` lands,
-/// call its entry point here (it receives the rebuilt agent and the
-/// wake-up delta and may rewrite the opening prompt). Until then the daemon's
-/// own delta prompt is used as is.
-pub fn shift_on_wake(_agent: &mut crate::agent::Agent, delta_prompt: String) -> String {
-    // INTEGRATION POINT (src/shift.rs): e.g.
-    // `crate::shift::begin_shift(agent, crate::shift::Reason::Wake, &delta_prompt)`.
-    delta_prompt
+/// Every daemon wake-up is a shift (Layer 2): the context the agent wakes
+/// into is rebuilt from ground truth with `shift::rebuild` (ledger with
+/// evidence states re-checked, git state, measured record, open items, then
+/// the last handoff labeled agent-claimed), after the daemon's own
+/// "what changed while you slept" delta. Missions without a ledger get the
+/// delta alone.
+pub fn shift_on_wake(agent: &mut crate::agent::Agent, delta_prompt: String) -> String {
+    let mut state = agent.harness_state();
+    if state.mission.is_none() {
+        return delta_prompt;
+    }
+    let handoff = state.mission.as_ref().map(|m| m.last_handoff.clone()).unwrap_or_default();
+    let ground = crate::shift::rebuild(&mut state, &agent.runtime.cwd, &handoff, "daemon wake-up");
+    agent.apply_harness_state(state);
+    let _ = agent.persist_harness_state();
+    format!("{delta_prompt}\n\n{ground}")
 }
 
 /// The raw daemon settings value from config.json, for display.

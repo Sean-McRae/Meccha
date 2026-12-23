@@ -241,9 +241,22 @@ fn merge(state: &crate::tools::AppState, records: Vec<crate::tools::SubagentReco
     let old: Vec<String> = std::mem::replace(&mut *REMOTE.lock().unwrap_or_else(|p| p.into_inner()), ids.clone());
     local.retain(|r| !old.contains(&r.id) || ids.contains(&r.id));
     for record in records {
-        match local.iter_mut().find(|r| r.id == record.id) {
-            Some(existing) => *existing = record,
-            None => local.push(record),
+        let changed = match local.iter_mut().find(|r| r.id == record.id) {
+            Some(existing) => {
+                let changed = existing.status != record.status
+                    || existing.entries.len() != record.entries.len()
+                    || existing.entries.last().map(|e| e.text.len()) != record.entries.last().map(|e| e.text.len());
+                *existing = record.clone();
+                changed
+            }
+            None => {
+                local.push(record.clone());
+                true
+            }
+        };
+        if changed {
+            // Only screens someone opened; the rest are laid out when opened.
+            crate::render::screen::sync_remote(&record);
         }
     }
 }

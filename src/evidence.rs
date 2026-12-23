@@ -585,12 +585,26 @@ pub fn observe(
             let command = crate::shell::strip_cd_cwd(&text("command"), cwd).trim().to_string();
             let background = input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
             observation.exit_code = if background { None } else { parse_exit_code(output, is_error) };
+            // A page fetched with curl, wget and the like is web content,
+            // recorded like WebFetch's (a failed fetch has no page text).
+            let fetches = if background { Vec::new() } else { crate::research::shell_fetch::analyze(&command, output, "", observation.exit_code) };
+            if !fetches.is_empty() {
+                observation.untrusted = true;
+                if let [only] = fetches.as_slice() {
+                    observation.source = only.url.clone();
+                    if only.ok {
+                        observation.content = Some(clip(&crate::research::shell_fetch::readable_text(output), WEB_CONTENT_CAP));
+                    }
+                }
+            }
             observation.command = Some(command);
         }
         "WebFetch" => {
             observation.untrusted = true;
             observation.source = text("url");
-            observation.content = Some(clip(output, WEB_CONTENT_CAP));
+            if !is_error {
+                observation.content = Some(clip(output, WEB_CONTENT_CAP));
+            }
         }
         "WebSearch" => {
             observation.untrusted = true;
@@ -1057,6 +1071,25 @@ mod tests {
 
     fn bash(log: &mut ObservationLog, id: &str, command: &str, output: &str, is_error: bool) {
         log.record(observe(id, "Bash", &json!({"command": command}), output, is_error, Path::new("/w"), &never_outside));
+    }
+
+    #[test]
+    fn pages_fetched_with_curl_are_web_evidence_like_webfetch() {
+        let mut log = ObservationLog::default();
+        bash(&mut log, "c1", "curl -s https://blog.example.org/feed.xml", "stdout:\n<feed><content>&lt;p&gt;Let chains are stable now.&lt;/p&gt;</content></feed>\n\nExit code: 0", false);
+        bash(&mut log, "c2", "curl -si https://blog.example.org/2026-11-12/post/", "stdout:\nHTTP/2 404\n\nnot here\n\nExit code: 0", false);
+        let feed = log.get("c1").unwrap();
+        assert!(feed.untrusted && feed.source == "https://blog.example.org/feed.xml");
+        assert_eq!(log.page_has_quote("https://blog.example.org/feed.xml", "Let chains are stable now"), Some(true));
+        // A 404 is untrusted output but no page.
+        assert!(log.get("c2").unwrap().untrusted);
+        assert_eq!(log.page_has_quote("https://blog.example.org/2026-11-12/post", "not here"), None);
+        let refs = vec![EvidenceRef::Url { url: "https://blog.example.org/feed.xml".into(), quote: "let chains are stable".into() }];
+        let resolved = resolve(&refs, &log, &[], Path::new("/w"), &never_outside, &|_, _| None);
+        assert_eq!(resolved.evidence.len(), 1, "{:?}", resolved.problems);
+        assert!(resolved.untrusted);
+        bash(&mut log, "c3", "ls -la", "stdout:\nfile\n\nExit code: 0", false);
+        assert!(!log.get("c3").unwrap().untrusted);
     }
 
     #[test]

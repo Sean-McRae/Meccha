@@ -91,7 +91,7 @@ fn root_record(record: &MissionRecord) -> SubagentRecord {
         status: match record.status {
             Status::Running | Status::Queued => "running",
             Status::Parked => "parked",
-            Status::Done => "completed",
+            Status::Done => "done",
             Status::Stopped => "stopped",
             Status::NeedsHuman => "needs you",
         }
@@ -449,6 +449,11 @@ impl Daemon {
         let started = Instant::now();
         let result = agent.run_turn(&prompt, &Some(tx)).await;
         let _ = forward.await;
+        // The whole conversation, for attached views of the mission while
+        // it is not running (the same file finished subagents leave).
+        if let Ok(text) = serde_json::to_string(&agent.messages) {
+            let _ = super::write_durable(&agent.session_dir.join("messages.json"), text.as_bytes());
+        }
         let spend = agent_spend(&agent, tokens_before, started.elapsed());
         {
             let mut day = self.day.lock().unwrap();
@@ -1017,4 +1022,174 @@ pub async fn serve() -> Result<i32> {
     daemon.run(&super::socket_path(&state_dir), Duration::from_secs(1)).await?;
     let _ = std::fs::remove_file(state_dir.join("serve.pid"));
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock_server::{MockServer, Reply};
+    use crate::provider::{Block, Message};
+
+    fn test_config() -> DaemonConfig {
+        let mut config = DaemonConfig::resolve(&Default::default(), &crate::config::ProviderConfig::default());
+        config.budget = budget::Budgets {
+            agent: Default::default(),
+            mission: Default::default(),
+            day: Default::default(),
+            mission_days: 7,
+        };
+        config
+    }
+
+    fn factory(url: String) -> RuntimeFactory {
+        Arc::new(move |cwd: PathBuf, _record: MissionRecord| {
+            let url = url.clone();
+            Box::pin(async move {
+                let runtime = crate::tools::tests::test_runtime(&cwd, &url, 100_000, usize::MAX);
+                let mut runtime = Arc::try_unwrap(runtime).ok().expect("fresh runtime");
+                runtime.unattended = true;
+                runtime.provider.retry.max_retries = Some(1);
+                super::super::breaker::enforce(&url, 2, 1);
+                Ok(Arc::new(runtime))
+            }) as RuntimeFuture
+        })
+    }
+
+    async fn until(daemon: &Arc<Daemon>, id: &str, status: Status, secs: u64) -> MissionRecord {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let record = daemon.mission(id).unwrap();
+            if record.status == status && !daemon.live.lock().unwrap().contains_key(id) {
+                return record;
+            }
+            assert!(Instant::now() < deadline, "mission stuck in {:?}: {:?}", record.status, record.events);
+            daemon.tick().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn spec(cwd: &Path) -> MissionSpec {
+        MissionSpec { goal: "Train the model and report".into(), cwd: cwd.into(), ledger: false, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_mission_sleeps_on_a_job_without_a_slot_and_wakes_when_it_exits() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 3; echo trained", "run_in_background": true}) },
+            Reply::Tool { name: "Wait".into(), input: json!({"condition": {"type": "job", "job": "bg_1"}, "reason": "training"}) },
+            Reply::Text("finished: trained".into()),
+        ])
+        .await;
+        let pool = crate::swarm::Pool::new(1);
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), pool.clone());
+        let record = daemon.submit(spec(work.path())).unwrap();
+        let parked = until(&daemon, &record.id, Status::Parked, 30).await;
+        assert!(matches!(parked.waits[0].condition, Condition::Job { .. }), "{:?}", parked.waits);
+        // Asleep: no agent in memory and no slot held.
+        assert_eq!(daemon.live_agents(), 0);
+        assert_eq!(pool.stats().in_use, 0);
+        let hits_parked = server.hits.load(Ordering::SeqCst);
+        let done = until(&daemon, &record.id, Status::Done, 30).await;
+        assert!(done.last_result.contains("finished"), "{}", done.last_result);
+        assert_eq!(server.hits.load(Ordering::SeqCst), hits_parked + 1, "no model calls while asleep");
+        let bodies = server.bodies.lock().unwrap().clone();
+        let woke = bodies.last().unwrap().to_string();
+        assert!(woke.contains("wakeup") && woke.contains("Job bg_1 exited 0"), "{woke}");
+        // The Wait tool was offered; every tool call was journaled.
+        assert!(bodies[0]["tools"].to_string().contains("\"Wait\""));
+        let journal = super::super::journal::read(done.session_dir.as_ref().unwrap());
+        assert!(super::super::journal::open_intents(&journal).is_empty());
+        assert!(journal.iter().any(|r| matches!(r, super::super::journal::Record::Turn { .. })));
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn a_provider_outage_parks_the_mission_and_it_resumes_when_the_provider_answers() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let outage = Reply::Status { code: 503, headers: vec![], body: "{}".into() };
+        let server = MockServer::start(vec![outage.clone(), outage, Reply::Text("probe".into()), Reply::Text("back at work, done".into())]).await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let record = daemon.submit(spec(work.path())).unwrap();
+        let parked = until(&daemon, &record.id, Status::Parked, 30).await;
+        assert!(matches!(parked.waits[0].condition, Condition::Provider { .. }), "{:?}", parked.waits);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2, "it stopped retrying once the circuit opened");
+        let done = until(&daemon, &record.id, Status::Done, 30).await;
+        assert!(done.last_result.contains("back at work"), "{}", done.last_result);
+        assert_eq!(super::super::breaker::state(&server.url), super::super::breaker::State::Closed);
+        assert!(done.crashes.is_empty(), "an outage is not a crash");
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn a_crash_mid_tool_call_is_recovered_from_the_journal() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let notes = work.path().join("notes.txt");
+        std::fs::write(&notes, "hello-from-file").unwrap();
+        // A session that died while two calls ran: a Read and a Bash.
+        let session_id = format!("crash-{}", uuid::Uuid::new_v4().simple());
+        let mut store = SessionStore::create(work.path(), "test", Some(session_id.clone()), None, None).unwrap();
+        store.append_message(&Message::user_text("Clean up the build")).unwrap();
+        store
+            .append_message(&Message::assistant_blocks(vec![
+                Block::ToolUse { id: "toolu_read".into(), name: "Read".into(), input: json!({"file_path": notes.display().to_string()}) },
+                Block::ToolUse { id: "toolu_bash".into(), name: "Bash".into(), input: json!({"command": "rm -rf build && make"}) },
+                Block::ToolUse { id: "toolu_never".into(), name: "Write".into(), input: json!({"file_path": "x", "content": "y"}) },
+            ]))
+            .unwrap();
+        let session_dir = store.files_dir();
+        for (id, tool) in [("toolu_read", "Read"), ("toolu_bash", "Bash")] {
+            super::super::append_jsonl_synced(
+                &super::super::journal::journal_path(&session_dir),
+                &super::super::journal::Record::Intent { call_id: id.into(), tool: tool.into(), args_hash: String::new(), ts: String::new() },
+            )
+            .unwrap();
+        }
+        let mut record = MissionRecord::new(&spec(work.path()));
+        record.status = Status::Running;
+        record.session_id = Some(session_id);
+        record.session_dir = Some(session_dir);
+        mission::save(state.path(), &record).unwrap();
+        let server = MockServer::start(vec![Reply::Text("state verified, done".into())]).await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        // The daemon starts after the crash.
+        daemon.recover_after_restart();
+        let done = until(&daemon, &record.id, Status::Done, 30).await;
+        assert_eq!((done.crashes.len(), done.restarts), (1, 1));
+        let sent = server.bodies.lock().unwrap()[0]["messages"].to_string();
+        assert!(sent.contains("hello-from-file"), "the read-only call re-ran: {sent}");
+        assert!(sent.contains("effects are unknown"), "the command is reported as unknown: {sent}");
+        assert!(sent.contains("never started"), "the call with no intent never ran: {sent}");
+        assert!(sent.contains("restarted you after a crash"), "{sent}");
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn steering_a_sleeping_mission_wakes_it_with_the_message() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "Wait".into(), input: json!({"condition": {"type": "time", "after_secs": 3600}, "reason": "nightly"}) },
+            Reply::Text("done after the steer".into()),
+        ])
+        .await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let record = daemon.submit(spec(work.path())).unwrap();
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        // A conditionless wait would have been refused; this one names a time.
+        daemon.steer(&record.id, "also update the changelog").unwrap();
+        let done = until(&daemon, &record.id, Status::Done, 30).await;
+        assert!(done.last_result.contains("after the steer"));
+        let woke = server.bodies.lock().unwrap().last().unwrap().to_string();
+        assert!(woke.contains("also update the changelog"), "{woke}");
+        assert!(daemon.records().iter().any(|r| r.id == record.id && r.agent_type == "mission"));
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
 }

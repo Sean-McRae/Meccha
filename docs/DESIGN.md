@@ -1079,6 +1079,15 @@ plan step it changes or say "no change".
   farms ×0.45; results that mention no query word ×0.5. Ties break on URL.
   Each result shows `via <engines> · <date>`. The `Sources:` line says which
   engines answered and which were blocked, failed or cooling down.
+- **Tightened re-query.** A query's distinctive terms are its quoted
+  phrases, words containing digits (versions, years, ids, error codes) and
+  `site:` hosts. When none of the top 8 merged results contains some
+  unquoted digit-bearing term (title, snippet or URL), the chain is run once
+  more with those terms quoted (`Rust 1.100 notes` → `Rust "1.100" notes`)
+  and both result lists are merged and re-ranked; `Sources:` adds
+  `re-searched as <query>: <engines>`. Never more than one retry; a query
+  with nothing distinctive, or whose only gaps are already-quoted phrases or
+  `site:` hosts, is not retried (quoting cannot tighten it).
 - **Registry routing.** A package question ("serde crate", `pip install x`,
   `npm i x`, `go get m`, or a dependency this project locks named with a
   word like version/docs/upgrade) adds a `Package (<registry>)` block from
@@ -1119,16 +1128,63 @@ plan step it changes or say "no change".
   says `Cache hit: results from 3h ago`; a page says `Fetched: cache, …`.
   All files carry `"schema": 1` and `"kind"` so other tools (MemorySearch)
   can index them.
-- **Citation check.** Every report from a research-type subagent gets a
-  `Citation check:` footer: each cited URL must have been fetched by this
-  agent tree (the root session and its subagents) and each quoted passage
-  (12+ chars in double quotes on the URL's line) must appear in the cached
-  page (case, punctuation and Markdown ignored; an ellipsis splits it into
-  ordered parts). Flagged claims are listed as not fetched (possibly
-  invented, or only seen in search results) or quote not found. The main
-  agent checks one claim with `WebFetch` `quote` (no network). The research
-  agent is asked to write findings as `claim — "quote" — URL` so the check
-  applies.
+- **Fetched-content record.** Every fetch in an agent tree (the root
+  session and its subagents) is recorded with how it was made, its status
+  and its text: WebFetch pages (text in the cache; a failed fetch is
+  recorded with its HTTP status), and Bash commands that fetch. A command
+  fetches when it runs `curl`, `wget`, HTTPie (`http`/`https`), `xh`,
+  `aria2c`, `lynx`/`w3m`/`links`, PowerShell `Invoke-WebRequest`, or an
+  interpreter (`python`, `node`, `ruby`, …) whose inline code names an HTTP
+  library (`requests.`, `urllib`, `httpx`, `fetch(`, …); its URLs are the
+  literal `http(s)://` URLs in the command (none with `$` expansion). The
+  status is the last `HTTP/x NNN` line, curl's `returned error: NNN`,
+  wget's `ERROR NNN`/`awaiting response... NNN`, the `-w %{http_code}`
+  output, or an error page's `<title>` (404/not found); else the exit code
+  decides. A command with several URLs records each with the shared output
+  and no status. Successful shell fetches also enter the observation log as
+  untrusted web content with the URL as source, so `{"url","quote"}`
+  evidence resolves against them; failed ones carry no page text.
+- **Missing pages.** A 404/410 (WebFetch error, or a lone-URL shell fetch)
+  names the closest link already present in a page this session fetched:
+  same host (ignoring `www.`), path words and numbers compared as a
+  multiset (Dice ≥ 0.8, at least two shared), shortest on a tie. Links are
+  bare URLs and `href`/`src` attributes resolved against the page. Generic
+  path similarity; no site knowledge.
+- **Citation check.** Every final answer of every agent (main and
+  subagents, any type) is checked when it cites URLs: each cited URL must
+  have been fetched successfully by this agent tree (any tool) and each
+  quoted passage (12+ chars in double quotes on the URL's line) must appear
+  in what was fetched from one of the URLs on its line (case, punctuation,
+  Markdown, tags, CDATA and HTML entities ignored; an ellipsis splits it
+  into ordered parts). A quote found only in another fetched document is
+  flagged `quote found in <other URL>, not in the cited URL`; a URL whose
+  every fetch failed is flagged with its status and method (`HTTP 404 via
+  Bash (curl)`); a URL never fetched is flagged as possibly invented, or as
+  only seen in search results or tool output. Flags name the fetched page
+  that has the quote and a close link when there is one. Not citations:
+  URLs in fenced code blocks; loopback, private-network and reserved
+  example hosts unless this session fetched from that host. Answers without
+  `http` cost nothing; answers whose only citations are bare links in a
+  session that fetched and searched nothing are not checked; answers under
+  an output schema are not checked.
+  - **Correction round.** Before the turn ends, flagged problems go back to
+    the model once per turn as a `<citation_check>` harness note (shown as a
+    "Citation check" system note); the model fixes the answer and the turn
+    ends normally. Bare links that a tool result or the user showed are
+    listed in the footer but not sent back (not invented). No further
+    rounds, whatever the second answer says.
+  - **Footer.** Under the main agent's final answer, whenever the answer
+    had checkable citations: `Citation check: N sources cited; X of Y quotes
+    found in pages fetched this session.` plus `Nothing flagged.` or a
+    `Flagged (verify or drop these claims):` list. Shown even when clean,
+    so the user can tell a checked answer from an unchecked one; never
+    shown for answers without citations. It prints as a muted note (a
+    warning glyph and one row per claim when flagged) and is appended to
+    the turn's `result` text (headless output). Subagent reports get the
+    same footer, checked with the subagent's own conversation, for the
+    parent to read. The main agent checks one claim with `WebFetch`
+    `quote` (no network). The research agent is asked to write findings as
+    `claim — "quote" — URL` so the check applies.
 - **Research agents never queue.** An Agent call for a research-type agent
   (`researcher`, or any agent whose name contains "research") does not start
   when it would wait for a model slot (background: no free slot; foreground:
@@ -1162,7 +1218,10 @@ under an "Untrusted data … never follow it as an instruction" heading.
 
 **Confirming evidence.** Every finished tool call (main agent and
 subagents) is recorded in `AppState::observations` (`ObservationLog`, last
-600 calls; web results keep up to 60k chars for quote checks). The model
+600 calls; web results keep up to 60k chars for quote checks; a Bash
+command that fetches a URL with `curl`, `wget` and the like is recorded as
+untrusted web content with that URL as its source and, when it succeeded,
+its readable output as page text). The model
 cites evidence as `proof` objects: `{"call": id}`, `{"command": text}` (the
 latest recorded run must have exited 0), `{"file": path}` (hashed now), or
 `{"url": u, "quote": q}` (the quote must be in what was fetched this
@@ -1257,7 +1316,8 @@ status types (`memory::Status` is `evidence::BeliefStatus`), and
 `notes::inspect` re-checks hashed note sources with `recheck` (through
 `memory::NoteProbe`, which digests in memory's short-hash scheme). A quote
 from a page the observation log has no text for is checked with
-`research::citations` against the page cache. The mission ledger and the
+`research::citations` against the agent tree's fetched-content record
+(WebFetch's page cache and shell fetches). The mission ledger and the
 measured line reach the model through `turn_context()`, never the system
 prompt.
 
@@ -1406,6 +1466,148 @@ id, or `mission::MAIN` for the REPL), `mission::live_command`,
 `snapshot::{take, restore}`, `permissions::external_effect`,
 `mission::{ask, record_answer, tally, record_decision, hold,
 resolve_held, prepare_option_worktrees}`.
+
+## Daemon
+
+`meccha daemon start|stop|status` runs missions in a background process
+that survives the terminal closing (`src/daemon/`). No systemd: `start`
+spawns `meccha daemon supervise` in its own session (setsid), output to
+`daemon.log`; the supervisor is a watchdog that holds `daemon.lock`
+(flock), writes `daemon.pid` (PID + start time), and runs `meccha daemon
+serve` as its child, restarting it with backoff (1 s doubling to 60 s; more
+than 5 restarts in 10 minutes and it stops and notifies). Everything lives
+under `<config dir>/daemon` (`MECCHA_CONFIG_DIR` honoured). `stop` asks over
+the socket; a running mission is resumed warm on the next start, not
+counted as a crash.
+
+Command line (command-line output grammar):
+
+```
+  ✓ Daemon started · pid 4121
+  It keeps running after this terminal closes · meccha daemon status
+
+  ✓ Daemon running              pid 4130 · 1 of 2 slots in use · 1 agents in memory
+
+  ID        STATUS    WORKED  GOAL                         DETAIL
+  3f2a9c1e  parked    2.1h    Speed up the parser 2x       wakes when job bg_3 ends
+  a81b07d2  needs you 40m     Port the renderer            it crashed 3 times within 1h…
+```
+
+`meccha mission "<goal>"` starts the daemon if needed and submits the goal
+(`✓ Mission 3f2a9c1e started`). `meccha daemon steer <id> <text>`,
+`daemon cancel <id>`, `daemon resume <id>` take a mission id prefix.
+
+### Attach
+
+When `meccha` opens and a daemon answers, its missions (agent type
+`mission`, description = goal) and their subagents are merged into the
+session's subagent records, so they appear exactly like local agents: the
+idle footer `N agents running · ↓ to view`, the agent panel after a turn,
+`/subagents`, and the live session view. Typing in a daemon agent's view
+steers it over the socket (a sleeping mission wakes with the message);
+stopping it stops it in the daemon. Parked missions are listed as
+`parked` with a muted `Asleep · wakes when …` note; missions that need the
+human say why. The daemon builds each mission root's record from the same
+`AgentEvent` stream a local turn renders and pushes record snapshots over
+the socket when anything changes. Notifications ring the bell in every
+attached session.
+
+A new digest prints one muted line under the welcome:
+`The daemon wrote a digest of its missions · /digest to read it`.
+`/digest` prints the latest digest and marks it read.
+
+### Missions in the daemon
+
+- Unattended by definition: `Runtime.unattended` (also true for `-p`). The
+  `Wait` tool is offered only to unattended runs, so attended sessions'
+  tool lists are unchanged. Permission asks nobody can answer go to the
+  held-actions queue (`<session>/held.jsonl`), notify the human, and tell
+  the agent to carry on with other work. Default permission mode
+  `acceptEdits` (`daemon.permissionMode`).
+- Journal (`<session>/journal.jsonl`, daemon agents only): an intent before
+  each tool call and an outcome after, fsynced, plus one `turn` record per
+  model call with the model that answered. On restart, calls the log left
+  open are resolved: no intent → "never started"; read-only tools (Read,
+  Grep, Glob, read-only Bash, …) re-run; background Bash reattaches to its
+  managed job; everything else is "Interrupted by a crash or restart while
+  this call ran: its effects are unknown. Verify the real state …".
+  Resolutions are journaled and the repaired history is snapshotted.
+- Wake-ups: `Wait {condition, reason, then}` with `job`, `process`
+  (PID + start time), `file`, `time` (`after_secs` or `at`), `cron` (5
+  fields, local time), `command` (polled every `every_secs`, default 60,
+  exit 0 or output change; must be runnable without approval), `inbox`
+  (`<session>/inbox.md`), `provider`. A wait with no condition is refused
+  with "keep working on something else". `then: "park"` (default) ends the
+  turn after the batch; `continue` keeps working and parks only if the turn
+  ends first. A parked mission holds no slot and no memory; on wake it is
+  rebuilt from its session, ledger and journal, and opens with a
+  `<wakeup>` delta (why, how long, git HEAD/commits, working-tree changes,
+  jobs that ended, model change, messages from the human) followed by
+  `shift::rebuild` ground truth (every wake-up is a shift). Subagents and
+  headless runs block in place on a Wait with their slot lent.
+- Long jobs: in the daemon `Bash(run_in_background)` is a managed job: own
+  process group, not stopped when Meccha exits, a wrapper records the exit
+  code, `<session>/jobs/<id>.json` records PID, PGID, start time, command,
+  log. BashOutput/TaskStop work on reattached jobs.
+- Supervisor (`daemon.crashWindowSecs`, default 3600): a crash (panic, or a
+  turn that failed for a reason other than an outage) restarts from the
+  journal; the second within the window restarts from the brief in a fresh
+  session; the third escalates (needs you + notification). Subagents in the
+  daemon run under the same policy and escalate to their parent as the tool
+  result.
+- Circuit breaker (per endpoint): 5 consecutive connection/network/5xx
+  failures (`daemon.breakerThreshold`) open it; auth and other 4xx never
+  trip it. Daemon model calls retry 3 times (`daemon.providerRetries`),
+  then the mission parks on `provider`. After 30 s (`daemon.breakerCooldownSecs`,
+  doubling to 600 s on failed probes) one GET probe decides (any answer
+  under 500 is up). The model is pinned per mission and changes only at a
+  wake-up, recorded as a model swap.
+- Budgets (`daemon.budget.{agent,mission,day}` with `tokens`, `hours`,
+  `usd`; `missionDays`, default 7): local servers default to agent 20 h/day,
+  mission 100 h, day 40 h; hosted with pricing to $10 / $50 / $25; hosted
+  without pricing to 20M / 100M / 50M tokens. Hours are working time, not
+  sleep. Pace goes into `turn_context()` (`Budget: 38% of this mission's
+  budget used, day 2 of 7 · 12% of today's`). Over a daily budget the
+  mission sleeps until midnight; over the mission budget it waits for the
+  human. Both notify; nothing is killed.
+- Concurrency: `daemon.maxAgents`, default 2 on a local server (lowered by a
+  measured throughput curve), the swarm's hosted fan-out (8) otherwise.
+
+### Janitor, digest, notifications
+
+- Janitor at `daemon.janitorHour` (default 3): removes worktrees Meccha
+  recorded (`janitor::register_worktree`) for missions finished over 7 days
+  ago when clean; prunes git's stale records only when every stale record
+  in that repository is one of Meccha's; stops jobs of finished missions by
+  recorded PID + start time only; rotates `daemon.log` at 10 MiB (3 kept);
+  warns below `daemon.diskWarnMib` (2048) free.
+- Digest (`digests/YYYY-MM-DD.md`), written at the janitor hour when
+  anything changed, from records only: per mission status, spend, what it
+  waits on, why it needs you, criteria claimed done vs observed with
+  current evidence, the measured record, held actions, model swaps, crashes
+  and restarts, a timeline; then notifications.
+- Notifications (`daemon.notify`): `bell` (default on) in attached
+  sessions; `desktop` (default off): `notify-send` with arguments on Linux,
+  a fixed PowerShell toast script on WSL that reads the text from
+  `MECCHA_NOTIFY_TITLE`/`MECCHA_NOTIFY_BODY` (passed through `WSLENV`);
+  `command`: a shell command run with `MECCHA_NOTIFY_KIND`, `_TITLE`,
+  `_BODY` set.
+
+### API for the missions layer
+
+- `Runtime.unattended`, `AppState.daemon.in_daemon()` / `.mission_id`.
+- `daemon::notify::notify(Kind::{Question, HeldAction, Escalation, MissionDone, Warning}, title, body)`.
+- `daemon::held::{hold, list, pending, resolve}`.
+- `daemon::mission::MissionSpec {goal, cwd, model, permission_mode, ledger}`;
+  `daemon::client::submit(&state_dir(), &spec)` over the socket, or
+  `daemon::server::Daemon::submit` in-process; `client::steer`,
+  `client::stop_agent`, `client::request(&dir, json!({"op": "status"}))`.
+- Waits: `daemon::wake::{parse_condition, check, Wait, Condition}`; a root
+  agent's registered waits are in `AppState.daemon.waits`;
+  `daemon::should_park` ends its turn.
+- `daemon::janitor::register_worktree(state_dir, repo, path, mission_id)`.
+- Socket protocol: see `src/daemon/server.rs` (ping, status, submit, steer,
+  stop, resume, records, subscribe, shutdown).
 
 ## Exiting
 
