@@ -396,6 +396,14 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             return ToolOutcome::err(format!("Cannot create background output directory: {err}"));
         }
         let output_path = out_dir.join(format!("{id}.log"));
+        let description = input
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        // In the daemon a background command is a managed job: detached from
+        // Meccha's lifetime, with PID, start time and exit code recorded.
+        let managed = ctx.state.daemon.in_daemon();
         let log_file = match fs::File::create(&output_path) {
             Ok(f) => f,
             Err(err) => return ToolOutcome::err(format!("Cannot create background log: {err}")),
@@ -404,22 +412,30 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             Ok(f) => f,
             Err(err) => return ToolOutcome::err(format!("Cannot clone background log handle: {err}")),
         };
-        let child = Command::new("bash")
-            .arg("-lc")
-            .arg(command)
-            .current_dir(&ctx.cwd)
-            .env("MECCHA", "1")
-            .env("MECCHA_SESSION_ID", &ctx.session_id)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(stderr_file))
-            .process_group(0)
-            .spawn();
+        let child = if managed {
+            drop((log_file, stderr_file));
+            crate::daemon::jobs::spawn_managed(&ctx.session_dir, &ctx.cwd, &ctx.session_id, &id, command, &description, &output_path)
+                .map(|(child, _)| child)
+        } else {
+            Command::new("bash")
+                .arg("-lc")
+                .arg(command)
+                .current_dir(&ctx.cwd)
+                .env("MECCHA", "1")
+                .env("MECCHA_SESSION_ID", &ctx.session_id)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(stderr_file))
+                .process_group(0)
+                .spawn()
+        };
         let child = match child {
             Ok(c) => c,
             Err(err) => return ToolOutcome::err(format!("Failed to start background command: {err}. Bash must be installed and on PATH.")),
         };
-        register_group(child.id());
+        if !managed {
+            register_group(child.id());
+        }
         let child_slot = Arc::new(Mutex::new(Some(child)));
         let status = Arc::new(Mutex::new("running".to_string()));
         let waiter_slot = child_slot.clone();
@@ -460,11 +476,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let task = BackgroundTask {
             id: id.clone(),
             command: command.to_string(),
-            description: input
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_default(),
+            description,
             output_path: output_path.clone(),
             child: child_slot,
             status,
@@ -498,6 +510,9 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             "Command started in the background.\nTask ID: {id}\nOutput: {}\nCheck it with BashOutput(task_id=\"{id}\", wait=60) (only new output each time), or stop it with TaskStop(task_id=\"{id}\").",
             output_path.display()
         );
+        if managed {
+            text.push_str(&format!("\nThis is a managed job: it keeps running across daemon restarts. To sleep until it ends without spending tokens, call Wait with condition {{\"type\": \"job\", \"job\": \"{id}\"}}."));
+        }
         if !early.is_empty() {
             text.push_str(&format!("\nOutput so far:\n{early}"));
         }

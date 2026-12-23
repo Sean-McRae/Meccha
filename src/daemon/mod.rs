@@ -1,0 +1,327 @@
+//! Layer 4: the daemon. A background process (`meccha daemon start`) that
+//! runs missions with nobody at the terminal, survives the terminal closing,
+//! sleeps on checkable conditions without holding a model slot, recovers
+//! from crashes through a per-session journal, and reports through a digest.
+//!
+//! Layout (all under [`state_dir`], `<config dir>/daemon`, so
+//! `MECCHA_CONFIG_DIR` moves it):
+//!
+//! - `daemon.lock` (flock held by the watchdog), `daemon.pid`, `daemon.sock`
+//!   (the control channel), `daemon.log`
+//! - `missions/<id>.json`: one durable record per mission
+//! - `digests/YYYY-MM-DD.md` and `digests/.seen`
+//! - `day.json`: today's spend across missions
+//! - `worktrees.jsonl`: worktrees Meccha created (the only ones the janitor
+//!   may prune)
+//!
+//! Per session (in the session's files directory): `journal.jsonl` (intent and
+//! outcome per tool call, fsynced), `jobs/<id>.json` (managed long jobs),
+//! `held.jsonl` (actions waiting for the human).
+//!
+//! The agent loop knows only a few small entry points: [`journal::run_journaled`]
+//! around each tool call, [`journal::record_turn`] after each model call,
+//! [`AgentHooks`] in `AppState` (waits to park on, budget pace for the turn
+//! context), [`held::hold`] for approvals nobody can give, and the `Wait` tool.
+
+pub mod breaker;
+pub mod budget;
+pub mod client;
+pub mod digest;
+pub mod held;
+pub mod janitor;
+pub mod jobs;
+pub mod journal;
+pub mod mission;
+pub mod notify;
+pub mod server;
+pub mod supervisor;
+pub mod wake;
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Where the daemon keeps its state: `<config dir>/daemon`.
+pub fn state_dir() -> PathBuf {
+    crate::config::config_dir().join("daemon")
+}
+
+pub fn socket_path(state: &Path) -> PathBuf {
+    state.join("daemon.sock")
+}
+
+pub fn pid_path(state: &Path) -> PathBuf {
+    state.join("daemon.pid")
+}
+
+pub fn lock_path(state: &Path) -> PathBuf {
+    state.join("daemon.lock")
+}
+
+pub fn log_path(state: &Path) -> PathBuf {
+    state.join("daemon.log")
+}
+
+pub fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Replace `path` with `bytes` so that a crash or power cut leaves either
+/// the old file or the new one, never a truncated mix: write a temp file,
+/// flush it, keep the previous good copy as `<name>.bak`, rename, flush the
+/// directory.
+pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let temp = dir.join(format!(".{name}.tmp"));
+    {
+        let mut file = std::fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    if path.is_file() {
+        let _ = std::fs::copy(path, dir.join(format!("{name}.bak")));
+    }
+    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    Ok(())
+}
+
+/// Read JSON written by [`write_durable`]; a damaged file falls back to its
+/// `.bak` copy (and is kept as `.damaged`), never to a silent default.
+pub fn read_durable<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+            let dir = path.parent().unwrap_or(Path::new("."));
+            log::warn!("{} is damaged ({err}); using the previous good copy", path.display());
+            let _ = std::fs::copy(path, dir.join(format!("{name}.damaged")));
+            let backup = std::fs::read_to_string(dir.join(format!("{name}.bak"))).ok()?;
+            serde_json::from_str(&backup).ok()
+        }
+    }
+}
+
+/// Append one JSON line and flush it to disk.
+pub fn append_jsonl_synced(path: &Path, value: &impl Serialize) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    file.write_all(line.as_bytes())?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Every parseable line of a JSONL file (a torn last line is skipped).
+pub fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines().filter_map(|line| serde_json::from_str(line.trim()).ok()).collect()
+}
+
+// ── Processes ───────────────────────────────────────────────────────────────
+
+/// When the process started, in clock ticks since boot (`/proc/<pid>/stat`
+/// field 22). Together with the PID it names one process: a PID reused by
+/// another program has a different start time.
+pub fn process_start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // fields[0] is the state (field 3), so field 22 is index 19.
+    fields.get(19)?.parse().ok()
+}
+
+fn process_state(pid: i32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().next()?.chars().next()
+}
+
+/// The process exists and is not a zombie.
+pub fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let exists = unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    exists && process_state(pid) != Some('Z')
+}
+
+/// `pid` is still the very process that was recorded (alive, and started at
+/// `start_time` when one was recorded and `/proc` can tell).
+pub fn same_process(pid: i32, start_time: Option<u64>) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    match (start_time, process_start_time(pid)) {
+        (Some(recorded), Some(now)) => recorded == now,
+        _ => true,
+    }
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────
+
+/// `daemon` settings in config.json (all optional; see [`DaemonConfig::resolve`]
+/// for the defaults).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DaemonSettings {
+    /// Agents generating at once in the daemon.
+    pub max_agents: Option<usize>,
+    /// Supervisor window for counting crashes, in seconds.
+    pub crash_window_secs: Option<u64>,
+    /// Consecutive provider failures that open the circuit.
+    pub breaker_threshold: Option<u32>,
+    /// First wait before a half-open probe, in seconds (doubles, capped).
+    pub breaker_cooldown_secs: Option<u64>,
+    /// Model-call retries before a daemon agent gives the error back.
+    pub provider_retries: Option<u32>,
+    pub budget: Option<budget::BudgetSettings>,
+    /// Local hour (0–23) the janitor and digest run.
+    pub janitor_hour: Option<u32>,
+    /// Free disk below this many MiB is warned about.
+    pub disk_warn_mib: Option<u64>,
+    pub notify: Option<notify::NotifySettings>,
+    /// Permission mode for daemon missions (default `acceptEdits`).
+    pub permission_mode: Option<crate::config::PermissionMode>,
+}
+
+/// Resolved daemon settings.
+#[derive(Clone, Debug)]
+pub struct DaemonConfig {
+    pub max_agents: usize,
+    pub crash_window_secs: u64,
+    pub breaker_threshold: u32,
+    pub breaker_cooldown_secs: u64,
+    pub provider_retries: u32,
+    pub budget: budget::Budgets,
+    pub janitor_hour: u32,
+    pub disk_warn_mib: u64,
+    pub notify: notify::NotifySettings,
+    pub permission_mode: crate::config::PermissionMode,
+    /// The provider is a local server (slow, shared).
+    pub local: bool,
+}
+
+/// Agents generating at once on a local server: one or two share its
+/// throughput (more only split the same tokens per second).
+pub const LOCAL_MAX_AGENTS: usize = 2;
+
+impl DaemonConfig {
+    /// Defaults tuned for a slow shared local server (1–2 generating agents,
+    /// budgets in agent-hours) and wider for hosted providers (the swarm's
+    /// hosted fan-out, dollar budgets when pricing is configured).
+    pub fn resolve(settings: &DaemonSettings, provider: &crate::config::ProviderConfig) -> Self {
+        let local = crate::swarm::is_local_endpoint(&provider.base_url);
+        let priced = provider.pricing.as_ref().map(|p| p.configured()).unwrap_or(false);
+        let default_agents = if local {
+            // A measured throughput curve can only lower it.
+            crate::swarm::snapshot().measured.map(|m| m.k.clamp(1, LOCAL_MAX_AGENTS)).unwrap_or(LOCAL_MAX_AGENTS)
+        } else {
+            crate::swarm::REMOTE_DEFAULT
+        };
+        Self {
+            max_agents: settings.max_agents.unwrap_or(default_agents).clamp(1, crate::swarm::MAX_SLOTS),
+            crash_window_secs: settings.crash_window_secs.unwrap_or(supervisor::DEFAULT_WINDOW_SECS),
+            breaker_threshold: settings.breaker_threshold.unwrap_or(breaker::DEFAULT_THRESHOLD).max(1),
+            breaker_cooldown_secs: settings.breaker_cooldown_secs.unwrap_or(breaker::DEFAULT_COOLDOWN_SECS).max(1),
+            provider_retries: settings.provider_retries.unwrap_or(3),
+            budget: budget::Budgets::defaults(local, priced, settings.budget.as_ref()),
+            janitor_hour: settings.janitor_hour.unwrap_or(3).min(23),
+            disk_warn_mib: settings.disk_warn_mib.unwrap_or(2048),
+            notify: settings.notify.clone().unwrap_or_default(),
+            permission_mode: settings.permission_mode.unwrap_or(crate::config::PermissionMode::AcceptEdits),
+            local,
+        }
+    }
+
+    pub fn from_app(app: &crate::config::AppConfigFile, provider: &crate::config::ProviderConfig) -> Self {
+        let settings: DaemonSettings = app
+            .daemon
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        Self::resolve(&settings, provider)
+    }
+}
+
+// ── What a daemon agent carries in its AppState ────────────────────────────
+
+/// Daemon state attached to an agent's `AppState`. Empty (and free) outside
+/// the daemon: nothing here adds prompt text unless the daemon set it.
+#[derive(Default)]
+pub struct AgentHooks {
+    /// The daemon mission this agent belongs to (`None` outside the daemon).
+    pub mission_id: Mutex<Option<String>>,
+    /// Waits the agent registered this turn; the daemon parks on them.
+    pub waits: Mutex<Vec<wake::Wait>>,
+    /// The root agent asked to sleep now (a `Wait` with the default
+    /// `then: "park"`): its turn ends after the current batch.
+    pub park_now: std::sync::atomic::AtomicBool,
+    /// Budget pace for the turn context ("38% of this mission's budget used,
+    /// day 2 of 7"), refreshed by the daemon before each turn.
+    pub pace: Mutex<Option<String>>,
+}
+
+impl AgentHooks {
+    pub fn in_daemon(&self) -> bool {
+        self.mission_id.lock().unwrap().is_some()
+    }
+
+    pub fn take_waits(&self) -> Vec<wake::Wait> {
+        self.park_now.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::mem::take(&mut *self.waits.lock().unwrap())
+    }
+
+    pub fn has_waits(&self) -> bool {
+        !self.waits.lock().unwrap().is_empty()
+    }
+}
+
+/// Should the root agent's turn end now so the daemon can park it? True
+/// after a parking `Wait`, and when the agent is done for now with waits
+/// still registered (instead of being told to keep going).
+pub fn should_park(state: &crate::tools::AppState, depth: usize, finishing: bool) -> bool {
+    if depth != 0 || !state.daemon.in_daemon() {
+        return false;
+    }
+    state.daemon.park_now.load(std::sync::atomic::Ordering::SeqCst) || (finishing && state.daemon.has_waits())
+}
+
+/// Lines for the turn context (budget pace). Empty outside the daemon.
+pub fn turn_context_lines(state: &crate::tools::AppState) -> Option<String> {
+    state.daemon.pace.lock().unwrap().clone().filter(|p| !p.trim().is_empty())
+}
+
+/// Integration point for Layer 2 shifts. Every daemon wake-up is a shift: the
+/// working context is rebuilt from ground truth. When `src/shift.rs` lands,
+/// call its entry point here (it receives the rebuilt agent and the
+/// wake-up delta and may rewrite the opening prompt). Until then the daemon's
+/// own delta prompt is used as is.
+pub fn shift_on_wake(_agent: &mut crate::agent::Agent, delta_prompt: String) -> String {
+    // INTEGRATION POINT (src/shift.rs): e.g.
+    // `crate::shift::begin_shift(agent, crate::shift::Reason::Wake, &delta_prompt)`.
+    delta_prompt
+}
+
+/// The raw daemon settings value from config.json, for display.
+pub fn settings_value(app: &crate::config::AppConfigFile) -> Value {
+    app.daemon.clone().unwrap_or(Value::Null)
+}
