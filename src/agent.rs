@@ -4683,7 +4683,9 @@ mod tests {
             Reply::Text("ok".into()),
         ])
         .await;
-        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        // A small window (inline limit 4.8k chars) that still leaves room for
+        // the system prompt and tools without compacting.
+        let mut agent = mock_agent(dir.path(), &server.url, 12_000);
         let result = agent.run_turn("count", &None).await;
         assert_eq!(result.subtype, "success", "{}", result.result);
         let tool_result = agent
