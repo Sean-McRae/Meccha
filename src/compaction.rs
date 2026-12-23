@@ -17,7 +17,7 @@ pub const SUMMARY_OPEN: &str = "<conversation_summary>";
 pub const SUMMARY_CLOSE: &str = "</conversation_summary>";
 const REQUESTS_HEADING: &str = "## User requests (verbatim, oldest first)";
 const FILES_HEADING: &str = "## Files edited this session";
-const SUMMARY_HEADING: &str = "## Summary";
+pub const SUMMARY_HEADING: &str = "## Summary";
 
 /// Requests kept verbatim: the first few (the original task) and the latest.
 const KEEP_FIRST_REQUESTS: usize = 4;

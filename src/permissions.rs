@@ -394,6 +394,9 @@ pub struct PermissionEngine {
     /// (see [`init_scratch_dir`]). Files written there (probe scripts, test
     /// renders) never need approval.
     scratch: Option<PathBuf>,
+    /// Directories holding sealed acceptance checks (see `harness`): no
+    /// agent tool may read, list, search or change them, in any mode.
+    sealed: Arc<RwLock<Vec<PathBuf>>>,
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -457,6 +460,7 @@ impl PermissionEngine {
             session_allowed: Arc::new(Mutex::new(Vec::new())),
             interactive,
             scratch: None,
+            sealed: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -493,7 +497,83 @@ impl PermissionEngine {
             session_allowed: self.session_allowed.clone(),
             interactive: false,
             scratch: self.scratch.clone(),
+            sealed: self.sealed.clone(),
         }
+    }
+
+    /// Hide `dir` (a session's sealed checks) from every agent tool. Shared
+    /// with subagents' engines.
+    pub fn seal_dir(&self, dir: &Path) {
+        let dir = crate::config::normalize_path(dir);
+        let mut sealed = self.sealed.write().unwrap();
+        if !sealed.contains(&dir) {
+            sealed.push(dir);
+        }
+    }
+
+    /// Why a call would touch a sealed directory: a file tool whose path is
+    /// in one (or, while it holds checks, contains one, as a recursive
+    /// search from an ancestor would), or a shell command that names one.
+    fn sealed_reason(&self, tool: &str, input: &Value) -> Option<String> {
+        let sealed = self.sealed.read().unwrap();
+        if sealed.is_empty() {
+            return None;
+        }
+        let reason = || {
+            "the sealed acceptance checks are hidden from agents (Meccha runs them itself at the audit). Do not try to read, search, list or change them; work toward the goal itself".to_string()
+        };
+        let active = |dir: &Path| dir.join("checks.json").exists();
+        if tool == "Bash" || tool == "BashOutput" {
+            let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let home = dirs::home_dir();
+            for dir in sealed.iter() {
+                let text = dir.to_string_lossy().to_string();
+                let mut forms = vec![text.clone()];
+                if let Some(home) = &home {
+                    if let Ok(rest) = dir.strip_prefix(home) {
+                        forms.push(format!("~/{}", rest.display()));
+                        forms.push(format!("$HOME/{}", rest.display()));
+                        forms.push(format!("${{HOME}}/{}", rest.display()));
+                    }
+                }
+                if forms.iter().any(|f| command.contains(f.as_str())) {
+                    return Some(reason());
+                }
+                // Any spelling of the directory's own name, while it holds checks.
+                if active(dir) {
+                    if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                        if command.contains(name) {
+                            return Some(reason());
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let paths: Vec<&str> = ["file_path", "path", "notebook_path", "pattern"]
+            .iter()
+            .filter_map(|k| input.get(*k).and_then(|v| v.as_str()))
+            .collect();
+        for raw in paths {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            for dir in sealed.iter() {
+                if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                    if raw.contains(name) && active(dir) {
+                        return Some(reason());
+                    }
+                }
+            }
+            let path = crate::config::normalize_path(&resolve_user_path(raw, &self.cwd));
+            for dir in sealed.iter() {
+                if path.starts_with(dir) || (dir.starts_with(&path) && path != Path::new("") && active(dir)) {
+                    return Some(reason());
+                }
+            }
+        }
+        None
     }
 
     pub fn current_mode(&self) -> PermissionMode {
@@ -638,6 +718,11 @@ impl PermissionEngine {
 
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
         let mode = self.current_mode();
+
+        // Before every mode, bypass included.
+        if let Some(reason) = self.sealed_reason(tool, input) {
+            return Decision::Deny(reason);
+        }
 
         if let Some(rule) = self.matching_rule(RuleKind::Deny, tool, input) {
             return Decision::Deny(format!("denied by rule `{rule}`"));
@@ -1159,6 +1244,51 @@ mod tests {
             &[],
             &[],
         )
+    }
+
+    #[test]
+    fn sealed_checks_are_denied_to_file_tools_and_shell_in_every_mode() {
+        let session = tempfile::tempdir().unwrap();
+        let sealed = session.path().join("sealed-checks");
+        let e = PermissionEngine::new(
+            PathBuf::from("/work/project"),
+            vec![],
+            PermissionMode::BypassPermissions,
+            false,
+            &PermissionsSettings::default(),
+            &[],
+            &[],
+        );
+        e.seal_dir(&sealed);
+        let inside = sealed.join("checks.json").display().to_string();
+        let denied = |tool: &str, input: Value| matches!(e.check(tool, &input), Decision::Deny(reason) if reason.contains("sealed"));
+        for (tool, input) in [
+            ("Read", json!({"file_path": inside})),
+            ("Write", json!({"file_path": inside, "content": "true"})),
+            ("Edit", json!({"file_path": inside, "old_string": "a", "new_string": "b"})),
+            ("Glob", json!({"pattern": "*", "path": sealed.display().to_string()})),
+            ("Grep", json!({"pattern": "x", "path": sealed.display().to_string()})),
+            ("Bash", json!({"command": format!("cat {inside}")})),
+            ("Bash", json!({"command": format!("cd {} && ls", sealed.display())})),
+        ] {
+            assert!(denied(tool, input.clone()), "{tool} {input}");
+        }
+        // Not yet holding checks: an ancestor search and the bare name are fine.
+        let parent = session.path().display().to_string();
+        assert!(!denied("Grep", json!({"pattern": "x", "path": parent})));
+        assert!(!denied("Bash", json!({"command": "grep -r sealed-checks src/"})));
+        std::fs::create_dir_all(&sealed).unwrap();
+        std::fs::write(sealed.join("checks.json"), "[]").unwrap();
+        // Holding checks: a search from an ancestor, or any spelling of the name, is denied.
+        assert!(denied("Grep", json!({"pattern": "x", "path": parent})));
+        assert!(denied("Glob", json!({"pattern": "**/*", "path": "/"})));
+        assert!(denied("Bash", json!({"command": "find ~ -path '*sealed-checks*'"})));
+        assert!(denied("Read", json!({"file_path": format!("{parent}/./sealed-checks/../sealed-checks/checks.json")})));
+        // Everything else is untouched, and subagents inherit the seal.
+        assert!(matches!(e.check("Read", &json!({"file_path": "/work/project/src/main.rs"})), Decision::Allow));
+        assert!(matches!(e.check("Bash", &json!({"command": "cargo test"})), Decision::Allow));
+        let child = e.child(PermissionMode::BypassPermissions);
+        assert!(matches!(child.check("Read", &json!({"file_path": inside})), Decision::Deny(_)));
     }
 
     #[test]
