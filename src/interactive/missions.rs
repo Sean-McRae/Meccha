@@ -75,6 +75,16 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         if mission.ext.unattended {
             rows.push(("unattended", "on · questions are decided at once".to_string()));
         }
+        if !charter.mode.is_empty() {
+            let cycle = mission.ext.org.as_ref().map(|o| format!(" · cycle {}", o.cycle)).unwrap_or_default();
+            rows.push(("mode", format!("{}{cycle} · /org", charter.mode)));
+        }
+        if !charter.oracles.is_empty() {
+            rows.push(("oracles", charter.oracles.join(" · ")));
+        }
+        if !charter.metric.is_empty() {
+            rows.push(("metric", format!("{} ({})", charter.metric, if charter.metric_goal == "min" { "lower is better" } else { "higher is better" })));
+        }
         out_kv(&rows, color);
     }
     if !mission.criteria.is_empty() {
@@ -289,6 +299,9 @@ fn edit_command(agent: &mut Agent, rest: &str, color: bool) -> Result<()> {
                 (String::new(), "nongoal <text>".into(), "Add a non-goal".into()),
                 (String::new(), "nongoals <a; b|none>".into(), "Replace the non-goals".into()),
                 (String::new(), "unattended <on|off>".into(), "Decide questions at once".into()),
+                (String::new(), "mode <organized|discovery|none>".into(), "Run it as an organization (/org)".into()),
+                (String::new(), "oracle <command>".into(), "Add a check that gates merges".into()),
+                (String::new(), "metric <command|none>".into(), "The number discovery optimizes".into()),
             ],
             color,
         );
@@ -299,7 +312,11 @@ fn edit_command(agent: &mut Agent, rest: &str, color: bool) -> Result<()> {
     let change = {
         let mut guard = agent.state.mission.lock().unwrap();
         let mission = guard.as_mut().expect("checked above");
-        m::edit_charter(mission, field, value)?
+        let change = m::edit_charter(mission, field, value)?;
+        if let Some(notice) = crate::org::ensure(mission, &agent.runtime.cwd, &agent.runtime.loaded.settings.org) {
+            write_out(&theme::status_note(&notice, color));
+        }
+        change
     };
     agent.persist_harness_state()?;
     let version = agent.state.mission.lock().unwrap().as_ref().and_then(|m| m.ext.charter.as_ref().map(|c| c.version)).unwrap_or(1);

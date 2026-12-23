@@ -137,6 +137,9 @@ pub struct Settings {
     /// Durable-memory limits (`"memory": {"indexMaxLines": 120, ...}`).
     #[serde(default)]
     pub memory: crate::memory::MemorySettings,
+    /// The organization and discovery mode (`"org": {"workersPerPlanner": 4, ...}`).
+    #[serde(default)]
+    pub org: crate::org::OrgSettings,
     /// Missions and the absent human (`"missions": {"questionDeadlineSecs": 300, ...}`).
     #[serde(default)]
     pub missions: crate::mission::MissionSettings,
@@ -170,6 +173,7 @@ impl Settings {
         }
         self.memory.merge(other.memory);
         self.missions.merge(other.missions);
+        self.org.merge(other.org);
     }
 }
 
@@ -262,6 +266,11 @@ pub struct AgentDef {
     pub skills: Vec<String>,
     /// Inject the agent's persistent memory file and let writable agents update it.
     pub memory: bool,
+    /// File scope (globs relative to its working directory): writes outside
+    /// are refused (`crate::org::check_write`). Empty: no limit.
+    pub scope: Vec<String>,
+    /// `maintenance`: an organization runs it only when slots would idle.
+    pub role: String,
     pub builtin: bool,
 }
 
@@ -575,6 +584,8 @@ fn agent_from_file(path: &Path) -> Option<AgentDef> {
         .get("memory")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0"))
         .unwrap_or(true);
+    let scope = meta.get("scope").map(|v| split_list(v)).unwrap_or_default();
+    let role = meta.get("role").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
     Some(AgentDef {
         name,
         description,
@@ -586,6 +597,8 @@ fn agent_from_file(path: &Path) -> Option<AgentDef> {
         max_turns,
         skills,
         memory,
+        scope,
+        role,
         builtin: false,
     })
 }
@@ -866,6 +879,15 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                             max_turns,
                             skills,
                             memory,
+                            scope: value
+                                .get("scope")
+                                .map(|v| match v {
+                                    Value::Array(items) => items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
+                                    Value::String(s) => split_list(s),
+                                    _ => Vec::new(),
+                                })
+                                .unwrap_or_default(),
+                            role: value.get("role").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase(),
                             builtin: false,
                         },
                     );
@@ -1063,6 +1085,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1076,6 +1100,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1089,6 +1115,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1102,6 +1130,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1115,6 +1145,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1128,6 +1160,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1141,6 +1175,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1154,6 +1190,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
         AgentDef {
@@ -1167,6 +1205,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             max_turns: None,
             skills: Vec::new(),
             memory: true,
+            scope: Vec::new(),
+            role: String::new(),
             builtin: true,
         },
     ]

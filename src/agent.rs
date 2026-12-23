@@ -600,6 +600,9 @@ impl Agent {
                 // Wait is for unattended runs only: an attended session
                 // never sees it, so its tool list is unchanged.
                 (name != "Wait" || self.runtime.unattended)
+                    // Board exists only while an organization runs, so
+                    // other turns' tool lists are unchanged.
+                    && (name != "Board" || crate::org::active(&self.state).is_some())
                     && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
             })
             .map(|mut def| {
@@ -654,7 +657,15 @@ impl Agent {
             "Current date: {}. Live harness state, refreshed on every request (not written by the user).",
             chrono::Local::now().format("%Y-%m-%d (%A)")
         );
-        let block = self.harness_state().prompt_block();
+        let mut state = self.harness_state();
+        // Blind agents (brainstorm generators, investigators, the control
+        // arm) see the charter, never the lines, hypotheses or organization.
+        if self.depth > 0 && self.state.org.is_blind(&self.session_id) {
+            if let Some(mission) = state.mission.as_mut() {
+                crate::org::blind_view(mission);
+            }
+        }
+        let block = state.prompt_block();
         if !block.trim().is_empty() {
             body.push_str("\n\n");
             body.push_str(block.trim());
@@ -1129,7 +1140,7 @@ impl Agent {
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
         let context_window = self.runtime.context_window.max(8_000);
-        let mut split = cmp::tail_start(&self.messages, context_window / 5);
+        let mut split = if trigger == "cycle" { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
         if split <= 1 {
             split = self.messages.len();
         }
@@ -1790,9 +1801,16 @@ Do not retry this call or a variant that changes the same things; use an allowed
         if agent_calls > 1 || spawns_background {
             self.ensure_swarm_measured(tx).await;
         }
-        let waits_on_children = tool_uses
-            .iter()
-            .any(|(_, name, input)| (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait");
+        let waits_on_children = tool_uses.iter().any(|(_, name, input)| {
+            (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input))
+        });
+        // The throughput governor of an organization: an agent that only
+        // waits on commands or the network does not hold a generation slot.
+        let waits_on_tools = !waits_on_children
+            && self.depth > 0
+            && tool_uses.iter().all(|(_, name, _)| matches!(name.as_str(), "Bash" | "BashOutput" | "WebFetch" | "WebSearch"))
+            && crate::org::active(&self.state).is_some();
+        let waits_on_children = waits_on_children || waits_on_tools;
         match &self.slot {
             Some(slot) if waits_on_children => slot.lend(self.run_tool_batch(tx, tool_uses)).await,
             _ => self.run_tool_batch(tx, tool_uses).await,
@@ -2672,6 +2690,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.messages.push(tool_message.clone());
             self.persist_message(&tool_message);
             self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
+            // The steward ended a cycle: the next starts as a shift.
+            if self.depth == 0 && self.state.org.take_shift() {
+                self.cycle_shift(tx).await;
+            }
             // The measured record changes with every call during a mission:
             // save it with each batch, not only at the end of the turn.
             if self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
@@ -3074,6 +3096,22 @@ Do not retry this call or a variant that changes the same things; use an allowed
         match self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live()) {
             Some(mission) => (mission.done_criteria(), mission.open_criteria().len()),
             None => (0, 0),
+        }
+    }
+
+    /// An organization's cycle ended: the next cycle starts as a shift, its
+    /// whole history summarized into ground truth (no verbatim tail).
+    async fn cycle_shift(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) {
+        if self.messages.len() <= 2 {
+            return;
+        }
+        self.emit_tx(tx, AgentEvent::Notice("Cycle ended · the next cycle starts as a fresh shift from the board, ledger and journal".to_string()));
+        self.emit_tx(tx, AgentEvent::Compacting);
+        let outcome = self.compact_internal("cycle", tx, true).await;
+        let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+        self.emit_tx(tx, AgentEvent::Compacted { summarized });
+        if let Err(err) = outcome {
+            self.emit_tx(tx, AgentEvent::Notice(format!("Shift warning: {err:#}")));
         }
     }
 
@@ -3602,6 +3640,14 @@ fn agent_slug(name: &str) -> String {
 }
 
 fn agent_memory_path(cwd: &Path, agent_type: &str) -> PathBuf {
+    // A worker in an organization's worktree keeps its specialist memory in
+    // the project, not in the throwaway worktree.
+    let text = cwd.to_string_lossy();
+    let marker = format!("{}.meccha{}org{}", std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR);
+    let cwd = match text.find(&marker) {
+        Some(at) => PathBuf::from(&text[..at]),
+        None => cwd.to_path_buf(),
+    };
     cwd.join(".meccha")
         .join("agent-memory")
         .join(format!("{}.md", agent_slug(agent_type)))
@@ -3775,6 +3821,16 @@ pub fn run_subagent_boxed<'a>(
     input: &'a Value,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(run_subagent(ctx, input))
+}
+
+/// Run a subagent with a chosen id (an organization's worker), as a boxed
+/// `Send` future (see [`run_subagent_boxed`]).
+pub fn run_worker_boxed<'a>(
+    ctx: &'a ToolContext,
+    input: &'a Value,
+    id: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(String, bool)>> + Send + 'a>> {
+    Box::pin(run_subagent_inner(ctx, input, id, None))
 }
 
 fn new_subagent_id(parent_session_id: &str) -> String {
@@ -4016,6 +4072,7 @@ impl Drop for SubagentAbandonGuard {
     fn drop(&mut self) {
         // No-op once finish_subagent has set a final status.
         self.state.abandon_subagent(&self.id);
+        self.state.org.clear_scope(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);
@@ -4222,6 +4279,14 @@ async fn run_subagent_inner(
         state: ctx.state.clone(),
         id: child_session_id.clone(),
     };
+    // A specialist's own file scope (a task's scope, set by the
+    // organization, takes precedence).
+    if !def.scope.is_empty() && ctx.state.org.scope(&child_session_id).is_none() {
+        ctx.state.org.set_scope(
+            &child_session_id,
+            crate::org::Scope { root: ctx.runtime.cwd.clone(), globs: def.scope.clone(), owner: def.name.clone() },
+        );
+    }
     crate::agent_control::begin(&child_session_id);
     // Its session view: the main view's renderer, fed its own stream.
     let screen = crate::render::screen::start(&child_session_id, &prompt);
@@ -4679,6 +4744,8 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 
 #[cfg(test)]
 mod mission_tests;
+#[cfg(test)]
+mod org_tests;
 
 #[cfg(test)]
 mod tests {

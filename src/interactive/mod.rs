@@ -42,6 +42,7 @@ mod complete;
 mod prompter;
 mod views;
 mod missions;
+mod org;
 pub use prompter::InteractivePrompter;
 use commands::*;
 use provider_setup::*;
