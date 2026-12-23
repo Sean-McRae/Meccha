@@ -19,6 +19,12 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — research
+
+- WebSearch: keyless chain Bing RSS → DuckDuckGo HTML → Mojeek HTML → Marginalia API (+ arXiv for paper questions), optional SearXNG/Brave/Tavily/Exa from the `research` config block; block detection, per-backend cooldown with jittered backoff, pacing, near-duplicate dedupe, merged deterministic ranking, registry routing (crates.io, PyPI, npm, Go proxy). WebFetch: main-content extraction, outline + BM25 sections for `prompt`, `offset`/`limit`, truncation footers, GitHub blob→raw, PDF text, `llms.txt` probe, `.meccha/research/` cache with conditional GET. Citation check on research-agent reports and `WebFetch` `quote`. Research agents that would queue are not started (research inline instead).
+- Unit tests (no network): canned fixtures for every backend parser, the DuckDuckGo 202 challenge and Mojeek CAPTCHA pages captured during development, ranking, extraction, chunk selection, cache decisions and round trips, citations, registry parsing and routing, PDF streams, research-agent queue refusal. `cargo test` twice: 415 lib + 6 bin passed, 2 ignored, both runs; release build warning-free.
+- Manual requests during development (2026-12-23, a handful each): Bing RSS returned results; DuckDuckGo HTML and lite answered HTTP 202 with a challenge page and Mojeek served a CAPTCHA page from this machine (both detected and cooled down); Marginalia's public API answered once with results and once with 504 / a timeout. crates.io, PyPI JSON, npm registry and the Go proxy answered keylessly. docs.rs returned 304 to a conditional GET; arXiv's Transformer PDF extracted to text; `docs.astral.sh/uv/llms.txt` was found by the first-path-segment probe; Wikipedia and tokio.rs extracted without navigation.
+
 ## v0.6.2 (2026-12-23)
 
 - The mission/task ledger is saved durably: the new file is flushed before it replaces the old one, the rename is flushed, and the previous good copy is kept as `state.json.bak`.

@@ -361,6 +361,11 @@ pub struct AppConfigFile {
     /// How many agents may work at once: "auto" (measure the model) or a number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel_agents: Option<serde_json::Value>,
+    /// Optional research settings (SearXNG URL, keyed search APIs, cache
+    /// TTLs); see `crate::research::ResearchConfig`. Kept as raw JSON so
+    /// saving the config never drops keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -2685,10 +2685,43 @@ async fn run_subagent_from_agent(parent: &Agent, input: &Value) -> Result<String
 /// Entry point used by the Agent tool. Runs a fresh, context-isolated
 /// subagent, or starts one in the background (`run_in_background`).
 pub async fn run_subagent(ctx: &ToolContext, input: &Value) -> Result<String> {
-    if input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false) {
+    let background = input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(text) = research_would_queue(input, background, swarm::pool().stats()) {
+        return Ok(text);
+    }
+    if background {
         return spawn_background_subagent(ctx, input).await;
     }
     run_subagent_inner(ctx, input, None, None).await.map(|(text, _)| text)
+}
+
+/// A research agent is only worth it when it runs now: queued behind busy
+/// model slots it makes the caller wait for what it could look up itself.
+/// When it could not start at once, say so instead of queueing it. A
+/// background agent needs a free slot (the caller keeps its own); a
+/// foreground one gets the caller's lent slot unless others wait ahead.
+fn research_would_queue(input: &Value, background: bool, stats: swarm::PoolStats) -> Option<String> {
+    if input.get("resume").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return None;
+    }
+    let agent_type = input
+        .get("subagent_type")
+        .or_else(|| input.get("subagentType"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("general-purpose");
+    if !crate::research::is_research_agent(agent_type) {
+        return None;
+    }
+    let busy = if background { stats.in_use >= stats.capacity || stats.queued > 0 } else { stats.queued > 0 };
+    if !busy {
+        return None;
+    }
+    let waiting = if stats.queued > 0 { format!(", {} agent{} waiting", stats.queued, if stats.queued == 1 { "" } else { "s" }) } else { String::new() };
+    Some(format!(
+        "Did not start the {agent_type} agent: every model slot is busy ({} of {} in use{waiting}), so it would sit queued. Research inline instead: run the WebSearch and WebFetch calls yourself now and keep only what changes your plan.",
+        stats.in_use.min(stats.capacity),
+        stats.capacity
+    ))
 }
 
 /// `run_subagent` as a boxed `Send` future. The explicit signature breaks
@@ -3480,7 +3513,17 @@ async fn run_subagent_inner(
             false,
         ))
     } else {
-        Ok((format!("{}{}", turn.result, resume_hint), false))
+        // Research reports are checked against what this session fetched.
+        let mut report = turn.result.clone();
+        if crate::research::is_research_agent(&agent_type) {
+            let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
+            let checked = crate::research::citations::check_report(&report, &ctx.session_id, &cache_root);
+            let footer = crate::research::citations::footer(&checked);
+            if !footer.is_empty() {
+                report = format!("{}\n\n{footer}", report.trim_end());
+            }
+        }
+        Ok((format!("{}{}", report, resume_hint), false))
     }
 }
 
@@ -3974,6 +4017,29 @@ mod tests {
         let one = estimate_tokens("system", &[Message::user_text("hello")]);
         let two = estimate_tokens("system", &[Message::user_text("hello"), Message::assistant_text("a longer reply")]);
         assert!(two > one);
+    }
+
+    #[test]
+    fn research_agents_research_inline_instead_of_queueing() {
+        let stats = |capacity, in_use, queued| swarm::PoolStats { capacity, in_use, queued, returning: 0 };
+        let bg = json!({"subagent_type": "researcher", "prompt": "p", "run_in_background": true});
+        // One slot, held by the caller: a background researcher cannot start.
+        let text = research_would_queue(&bg, true, stats(1, 1, 0)).expect("refused");
+        assert!(text.starts_with("Did not start the researcher agent: every model slot is busy (1 of 1 in use)"), "{text}");
+        assert!(text.contains("Research inline instead"));
+        assert!(research_would_queue(&bg, true, stats(2, 1, 0)).is_none(), "a free slot: it starts");
+        assert!(research_would_queue(&bg, true, stats(3, 2, 1)).is_some(), "others already queued ahead");
+        // Foreground gets the caller's lent slot unless others wait ahead.
+        let fg = json!({"subagent_type": "researcher", "prompt": "p"});
+        assert!(research_would_queue(&fg, false, stats(1, 1, 0)).is_none());
+        assert!(research_would_queue(&fg, false, stats(1, 1, 2)).unwrap().contains("2 agents waiting"));
+        // Any research-named type; other types and resumes queue as before.
+        let custom = json!({"subagent_type": "deep-research", "prompt": "p"});
+        assert!(research_would_queue(&custom, true, stats(1, 1, 0)).is_some());
+        let explore = json!({"subagent_type": "Explore", "prompt": "p"});
+        assert!(research_would_queue(&explore, true, stats(1, 1, 0)).is_none());
+        let resume = json!({"subagent_type": "researcher", "resume": "s-sub-1-abc"});
+        assert!(research_would_queue(&resume, true, stats(1, 1, 0)).is_none());
     }
 
     #[test]

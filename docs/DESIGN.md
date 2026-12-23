@@ -920,6 +920,93 @@ files (`MECCHA.md · project instructions · 12 lines`) and lessons
 lesson asks `Forget "…"?` and removes it from the file and from the running
 session's prompt. Without a terminal it prints the same list.
 
+## Research
+
+WebSearch and WebFetch (`src/tools/web.rs`) do the deterministic work of
+research in Rust so every model, however slow, gets the same help
+(`src/research/`). Research runs inline by default; the prompt names the
+value-of-information triggers (unfamiliar API, crate or version; the same
+error after one failed fix; latest or current; choosing between libraries),
+says to check local sources first, and asks each research step to name the
+plan step it changes or say "no change".
+
+- **Search backends.** A configured SearXNG instance or keyed API (Brave,
+  Tavily, Exa) goes first, then the keyless chain Bing RSS, DuckDuckGo HTML,
+  Mojeek HTML, Marginalia's public API, plus arXiv for paper questions.
+  Backends are queried two at a time until two answer. A CAPTCHA or
+  challenge page, HTTP 202/403/429 is a block (cooldown 60 s doubling per
+  strike, cap 30 min, ±20% jitter); an empty page or network failure is a
+  soft strike (20 s base). Requests to one backend are at least
+  `min_interval_ms` (1.5 s) apart per process. A success resets it.
+- **Results.** Merged by URL identity (scheme, `www.`, trailing slash and
+  tracking parameters ignored), ranked by reciprocal-rank fusion (so several
+  engines agreeing rises) times a source weight: registries, standards,
+  language docs and paper archives ×1.5; project repositories and the
+  project's own site ×1.4; docs-shaped hosts and paths ×1.3; known content
+  farms ×0.45; results that mention no query word ×0.5. Ties break on URL.
+  Each result shows `via <engines> · <date>`. The `Sources:` line says which
+  engines answered and which were blocked, failed or cooling down.
+- **Registry routing.** A package question ("serde crate", `pip install x`,
+  `npm i x`, `go get m`, or a dependency this project locks named with a
+  word like version/docs/upgrade) adds a `Package (<registry>)` block from
+  crates.io, PyPI JSON, the npm registry or the Go module proxy: latest
+  version, release date, docs, repo, and the version this project locks.
+  A crates.io page URL given to WebFetch is answered from the API (the page
+  needs JavaScript).
+- **Deduplication.** A near-identical query (same terms, or Jaccard ≥ 0.8)
+  in the same session within 30 minutes returns the earlier results with a
+  note instead of searching again.
+- **WebFetch.** HTML becomes Markdown of the main content (a forgiving
+  tokenizer, `<main>`/`<article>` or readability-style paragraph scoring,
+  navigation, sidebars, cookie banners and link-heavy chrome removed;
+  `raw=true` keeps everything). Pages up to 16,000 chars come back whole;
+  larger ones return an outline with char offsets plus the BM25-best
+  sections for `prompt` (about 9,000 chars), or the first 12,000 chars
+  without one. `offset`/`limit` read any part. Every partial view ends with
+  a footer saying what was shown and how to get more. GitHub `blob` URLs are
+  read raw; PDFs are read with a small pure-Rust text extractor (FlateDecode
+  streams, `Tj`/`TJ`), or a message says the PDF has no extractable text and
+  where to look instead. Cross-host redirects are returned, not followed.
+  Documentation pages are probed once for `llms.txt` (site root, then the
+  first path segment) and the note lists the index entries that best match
+  the prompt.
+- **Cache.** `.meccha/research/` in a project (a directory with `.git` or
+  `.meccha`), else `<session>/research/`. One pretty-printed JSON file per
+  key, named `<readable-slug>-<fnv1a64>.json`, written atomically; a damaged
+  file is a miss. `pages/` hold `url`, `final_url`, `fetched_at`,
+  `validated_at`, `ttl_secs` (24 h), `etag`, `last_modified`,
+  `content_type`, `title`, `text` (the extracted Markdown), optional
+  `full_text` (raw fetches) and `session` (root session id). Within the TTL
+  a page is served from cache; after it, a conditional GET (`If-None-Match`,
+  `If-Modified-Since`) and a 304 renews it. `searches/` hold `query`, `key`
+  (sorted unique terms), `fetched_at`, `ttl_secs` (24 h; 1 h for
+  latest/current queries), `dep_versions` (`name@version` of locked
+  dependencies the query names: a lockfile change invalidates it),
+  `backends`, ranked `results` and the `registry` block. A search cache hit
+  says `Cache hit: results from 3h ago`; a page says `Fetched: cache, …`.
+  All files carry `"schema": 1` and `"kind"` so other tools (MemorySearch)
+  can index them.
+- **Citation check.** Every report from a research-type subagent gets a
+  `Citation check:` footer: each cited URL must have been fetched by this
+  agent tree (the root session and its subagents) and each quoted passage
+  (12+ chars in double quotes on the URL's line) must appear in the cached
+  page (case, punctuation and Markdown ignored; an ellipsis splits it into
+  ordered parts). Flagged claims are listed as not fetched (possibly
+  invented, or only seen in search results) or quote not found. The main
+  agent checks one claim with `WebFetch` `quote` (no network). The research
+  agent is asked to write findings as `claim — "quote" — URL` so the check
+  applies.
+- **Research agents never queue.** An Agent call for a research-type agent
+  (`researcher`, or any agent whose name contains "research") does not start
+  when it would wait for a model slot (background: no free slot; foreground:
+  others already waiting). The tool result says so and tells the model to
+  research inline.
+- **Config** (`research` in the config file, all optional): `searxng_url`,
+  `brave_api_key_env` / `tavily_api_key_env` / `exa_api_key_env` (or the
+  literal `*_api_key`), `backends` (order), `search_ttl_hours`,
+  `page_ttl_hours`, `min_interval_ms`, `boost_domains`, `penalize_domains`.
+  Meccha only reads it.
+
 ## Exiting
 
 Every way out of the REPL (Ctrl+C twice, Ctrl+D, `/exit`, a queued `/exit`,
