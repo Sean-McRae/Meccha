@@ -252,7 +252,7 @@ pub(crate) fn rewind_points(agent: &Agent) -> Vec<RewindPoint> {
         .filter(|(_, m)| is_user_prompt(m))
         .map(|(index, m)| RewindPoint {
             index,
-            prompt: m.text().trim().to_string(),
+            prompt: m.prompt_text().trim().to_string(),
             time: None,
             changes: 0,
             files: Vec::new(),

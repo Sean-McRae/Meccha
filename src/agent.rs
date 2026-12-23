@@ -215,6 +215,12 @@ fn stopped_with_open_goal(open: usize) -> String {
     )
 }
 
+/// Observation masking counts as enough only when it brings the request
+/// under this share of the window; otherwise the history is summarized.
+/// The margin keeps masking from running again a few calls later (each run
+/// rewrites old messages, so the server re-reads the prompt from there).
+const MASK_TARGET_PERCENT: usize = 60;
+
 pub struct Agent {
     pub runtime: Arc<Runtime>,
     pub state: Arc<AppState>,
@@ -249,6 +255,9 @@ pub struct Agent {
     /// Set when the saved ledger had to be recovered on load; shown once at
     /// the start of the next turn.
     state_notice: Option<String>,
+    /// The concurrency note in the Agent tool's description, fixed the
+    /// first time it is sent so the tool definitions never change.
+    agent_tool_note: std::sync::OnceLock<String>,
 }
 
 /// Why a built-in tool's input cannot run: a missing required field, a wrong
@@ -500,6 +509,7 @@ impl Agent {
             prompt_states: Vec::new(),
             finished_results: std::sync::Mutex::new(Vec::new()),
             state_notice: None,
+            agent_tool_note: std::sync::OnceLock::new(),
         }
     }
 
@@ -536,8 +546,11 @@ impl Agent {
             })
             .map(|mut def| {
                 if def.name == "Agent" {
+                    // Fixed for this agent's life: a description that changed
+                    // when concurrency gets measured would invalidate the
+                    // cached prompt from the tools onward.
                     def.description.push(' ');
-                    def.description.push_str(&swarm_concurrency_note());
+                    def.description.push_str(self.agent_tool_note.get_or_init(swarm_concurrency_note));
                 }
                 def
             })
@@ -562,13 +575,33 @@ impl Agent {
         }
     }
 
+    /// The system prompt sent with every request. It never changes between
+    /// requests (no date, git status or ledger), so the server's prompt
+    /// cache keeps matching it; live state goes in [`Self::turn_context`].
     pub fn effective_system_prompt(&self) -> String {
-        let block = self.harness_state().prompt_block();
-        if block.trim().is_empty() {
-            self.system_prompt.clone()
-        } else {
-            format!("{}\n\n{}", self.system_prompt.trim_end(), block.trim_end())
+        let mut system = self.system_prompt.clone();
+        if let Some(schema) = &self.output_schema {
+            system.push_str("\n\n# Required final output (structured)\nYour final response must be ONLY a valid JSON value matching this JSON Schema. Do not wrap it in Markdown fences or add prose before or after it. Do the work with tools first; when you are done, emit the JSON object as your final message.\n\n");
+            system.push_str(&serde_json::to_string_pretty(schema).unwrap_or_default());
         }
+        system
+    }
+
+    /// The volatile state for the next request (today's date, the persisted
+    /// mission, todos and tasks), wrapped in `<turn_context>`. It is added
+    /// to the end of the request only, never to the stored history, so
+    /// everything before it is byte-identical from request to request.
+    pub fn turn_context(&self) -> String {
+        let mut body = format!(
+            "Current date: {}. Live harness state, refreshed on every request (not written by the user).",
+            chrono::Local::now().format("%Y-%m-%d (%A)")
+        );
+        let block = self.harness_state().prompt_block();
+        if !block.trim().is_empty() {
+            body.push_str("\n\n");
+            body.push_str(block.trim());
+        }
+        format!("{}\n{body}\n{}", crate::provider::TURN_CONTEXT_OPEN, crate::provider::TURN_CONTEXT_CLOSE)
     }
 
     pub fn persist_harness_state(&self) -> Result<()> {
@@ -844,11 +877,25 @@ impl Agent {
         }
     }
 
-    /// Estimated size of the next request: system prompt, history, and the
-    /// tool schemas (several thousand tokens on their own).
+    /// The next model request. Its prefix (tools, system prompt, history)
+    /// is exactly what the previous request sent plus the messages appended
+    /// since; only the trailing turn context differs.
+    pub fn build_request(&self) -> ChatRequest {
+        ChatRequest {
+            model: self.model.clone(),
+            system: self.effective_system_prompt(),
+            messages: crate::provider::with_turn_context(&self.messages, &self.turn_context()),
+            tools: self.tool_definitions(),
+            max_tokens: self.runtime.max_tokens,
+            temperature: None,
+        }
+    }
+
+    /// Estimated size of the next request: system prompt, history, turn
+    /// context, and the tool schemas (several thousand tokens on their own).
     fn estimate_request_tokens(&self) -> usize {
         let tools = serde_json::to_string(&self.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
-        estimate_tokens(&self.effective_system_prompt(), &self.messages) + tools
+        estimate_tokens(&self.effective_system_prompt(), &self.messages) + self.turn_context().len() / 4 + tools
     }
 
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
@@ -860,6 +907,35 @@ impl Agent {
         // once the history itself is a real share of the window.
         let history = estimate_tokens("", &self.messages);
         if estimated > threshold && self.messages.len() > 2 && history > context_window / 8 {
+            // Cheapest first: clear old tool outputs the model can re-run or
+            // re-read. Only when that leaves too little headroom is the
+            // history summarized (from the unmasked messages, so the summary
+            // still sees them).
+            let keep_from = crate::compaction::tail_start(&self.messages, context_window / 5);
+            let mut masked = self.messages.clone();
+            let (cleared, _) = crate::compaction::mask_old_observations(&mut masked, keep_from);
+            if cleared > 0 {
+                let unmasked = std::mem::replace(&mut self.messages, masked);
+                if self.estimate_request_tokens() <= context_window * MASK_TARGET_PERCENT / 100 {
+                    if let Some(session) = &mut self.session {
+                        let _ = session.save_snapshot(&self.messages);
+                    } else if self.depth > 0 {
+                        let _ = crate::sessions::append_log_record(
+                            &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+                            &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
+                        );
+                    }
+                    self.emit_tx(
+                        tx,
+                        AgentEvent::Notice(format!(
+                            "Context trimmed · cleared {cleared} old tool output{} (re-run or re-read to see them)",
+                            if cleared == 1 { "" } else { "s" }
+                        )),
+                    );
+                    return Ok(());
+                }
+                self.messages = unmasked;
+            }
             self.emit_tx(tx, AgentEvent::Compacting);
             let outcome = self.compact_internal("auto", tx, true).await;
             let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
@@ -1800,9 +1876,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
         if resumed {
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
-        let user_message = Message::user_text(effective_prompt);
+        let mut user_message = Message::user_text(effective_prompt);
+        // A session's first prompt carries the one-time workspace snapshot,
+        // as its own block (the prompt text stays what was typed). Once in
+        // the history it never changes, so it is cached like the rest.
+        if self.depth == 0 && self.messages.is_empty() && crate::envsnap::enabled() {
+            let cwd = self.runtime.cwd.clone();
+            if let Ok(snapshot) = tokio::task::spawn_blocking(move || crate::envsnap::snapshot(&cwd)).await {
+                user_message.content.push(Block::Text { text: snapshot });
+            }
+        }
         if self.depth == 0 {
-            self.prompt_states.push((user_message.text().trim().to_string(), self.harness_state()));
+            self.prompt_states.push((user_message.prompt_text().trim().to_string(), self.harness_state()));
         }
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
@@ -1882,19 +1967,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             if let Err(err) = self.maybe_compact(tx).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
             }
-            let mut request_system = self.effective_system_prompt();
-            if let Some(schema) = &self.output_schema {
-                request_system.push_str("\n\n# Required final output (structured)\nYour final response must be ONLY a valid JSON value matching this JSON Schema. Do not wrap it in Markdown fences or add prose before or after it. Do the work with tools first; when you are done, emit the JSON object as your final message.\n\n");
-                request_system.push_str(&serde_json::to_string_pretty(schema).unwrap_or_default());
-            }
-            let request = ChatRequest {
-                model: self.model.clone(),
-                system: request_system,
-                messages: self.messages.clone(),
-                tools: self.tool_definitions(),
-                max_tokens: self.runtime.max_tokens,
-                temperature: None,
-            };
+            let request = self.build_request();
             let tx_for_delta = tx.clone();
             // Tool-call markup a local model writes as text never reaches the
             // screen; it is turned into real calls below.
@@ -2620,7 +2693,7 @@ fn subagent_system_prompt(
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
     prompt.push_str("- Match effort to the assignment: a lookup takes a few calls; a large audit or implementation takes as long as it needs. Work through big assignments completely and do not stop early or return a partial report because the work is large; context is compacted automatically.\n");
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
-    prompt.push_str("- If a persisted session mission/task ledger appears later in this prompt, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
+    prompt.push_str("- If a persisted session mission/task ledger appears in the <turn_context> block at the end of the latest message, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
     if !runtime.loaded.memory.is_empty() {
         prompt.push_str("\n# Project memory\n");
         prompt.push_str(&runtime.loaded.memory);

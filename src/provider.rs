@@ -93,9 +93,49 @@ impl Message {
             .join("\n")
     }
 
+    /// What the person typed: the text without context blocks the harness
+    /// attached after it (a later `Text` block that opens with a tag, such
+    /// as the one-time `<environment>` snapshot).
+    pub fn prompt_text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .enumerate()
+            .filter(|(index, text)| *index == 0 || !text.trim_start().starts_with('<'))
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn has_tool_use(&self) -> bool {
         self.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
     }
+}
+
+/// Opens the per-request block of volatile harness state (date, mission
+/// ledger, todos). It rides at the very end of the request and is never
+/// stored in the history, so everything before it stays byte-identical
+/// from one request to the next and the server's prompt cache keeps
+/// matching.
+pub const TURN_CONTEXT_OPEN: &str = "<turn_context>";
+pub const TURN_CONTEXT_CLOSE: &str = "</turn_context>";
+
+/// `messages` with `context` (already wrapped in the turn-context tags)
+/// appended to the newest message, which is always the user's side when a
+/// request is sent. The history itself is left untouched.
+pub fn with_turn_context(messages: &[Message], context: &str) -> Vec<Message> {
+    let mut out = messages.to_vec();
+    if context.trim().is_empty() {
+        return out;
+    }
+    match out.last_mut() {
+        Some(last) if last.role == "user" => last.content.push(Block::Text { text: context.to_string() }),
+        _ => {}
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -783,6 +823,9 @@ impl ProviderClient {
                     .collect(),
             );
         }
+        if self.config.prompt_cache() {
+            add_cache_breakpoints(&mut body);
+        }
         let (temperature, top_p) = self.config.sampling();
         if let Some(temp) = req.temperature.or(temperature) {
             body["temperature"] = json!(temp);
@@ -1175,6 +1218,7 @@ impl ProviderClient {
             if let Some(u) = value.get("usage").filter(|u| !u.is_null()) {
                 merge_openai_usage(usage, u);
             }
+            merge_llama_timings(usage, &value);
             let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
                 return Ok(());
             };
@@ -1454,19 +1498,71 @@ fn merge_anthropic_usage(target: &mut Usage, value: &Value) {
     }
 }
 
+/// Prompt-cache breakpoints on an Anthropic request body: the last tool,
+/// the system prompt, and the newest message's last block before the
+/// per-request turn context. The stable prefix (tools, system, history) is
+/// then cached once and read back on every later request. Three of the
+/// four breakpoints a request may carry.
+fn add_cache_breakpoints(body: &mut Value) {
+    let mark = json!({"type": "ephemeral"});
+    if let Some(last) = body.get_mut("tools").and_then(|t| t.as_array_mut()).and_then(|t| t.last_mut()) {
+        last["cache_control"] = mark.clone();
+    }
+    if let Some(system) = body.get("system").and_then(|s| s.as_str()).map(str::to_string) {
+        body["system"] = json!([{"type": "text", "text": system, "cache_control": mark.clone()}]);
+    }
+    let Some(last) = body.get_mut("messages").and_then(|m| m.as_array_mut()).and_then(|m| m.last_mut()) else {
+        return;
+    };
+    let Some(blocks) = last.get_mut("content").and_then(|c| c.as_array_mut()) else {
+        return;
+    };
+    let target = blocks.iter_mut().rev().find(|b| {
+        let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let context = b.get("text").and_then(|t| t.as_str()).map(|t| t.starts_with(TURN_CONTEXT_OPEN)).unwrap_or(false);
+        // Thinking blocks cannot carry a breakpoint.
+        !context && !matches!(kind, "thinking" | "redacted_thinking")
+    });
+    if let Some(block) = target {
+        block["cache_control"] = mark;
+    }
+}
+
+/// OpenAI-style usage, stored the Anthropic way: `input_tokens` excludes
+/// the prompt tokens served from the cache, which are counted separately
+/// (OpenAI's `prompt_tokens` includes them, so summing would count them
+/// twice). Cache hits come from `prompt_tokens_details.cached_tokens`, or
+/// from llama.cpp's `timings.cache_n` where only that is reported.
 fn merge_openai_usage(target: &mut Usage, value: &Value) {
+    let cached = value
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64());
     if let Some(v) = value.get("prompt_tokens").and_then(|v| v.as_u64()) {
-        target.input_tokens = target.input_tokens.max(v);
+        let uncached = v.saturating_sub(cached.unwrap_or(0));
+        target.input_tokens = target.input_tokens.max(uncached);
     }
     if let Some(v) = value.get("completion_tokens").and_then(|v| v.as_u64()) {
         target.output_tokens = target.output_tokens.max(v);
     }
-    if let Some(v) = value
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(|v| v.as_u64())
-    {
+    if let Some(v) = cached {
         target.cache_read_input_tokens = target.cache_read_input_tokens.max(v);
+    }
+}
+
+/// llama.cpp's final-chunk `timings` (`prompt_n` evaluated, `cache_n`
+/// reused from the cache), used when the usage object has no cache detail.
+fn merge_llama_timings(target: &mut Usage, value: &Value) {
+    let Some(timings) = value.get("timings") else { return };
+    let (Some(cache_n), Some(prompt_n)) = (
+        timings.get("cache_n").and_then(|v| v.as_u64()),
+        timings.get("prompt_n").and_then(|v| v.as_u64()),
+    ) else {
+        return;
+    };
+    if target.cache_read_input_tokens == 0 && cache_n > 0 {
+        target.cache_read_input_tokens = cache_n;
+        target.input_tokens = prompt_n;
     }
 }
 
@@ -1580,7 +1676,7 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
         other => other,
     }
     .to_string();
-    let usage = value
+    let mut usage = value
         .get("usage")
         .map(|u| {
             let mut usage = Usage::default();
@@ -1588,6 +1684,7 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
             usage
         })
         .unwrap_or_default();
+    merge_llama_timings(&mut usage, value);
     Ok(LlmResponse {
         content,
         stop_reason,

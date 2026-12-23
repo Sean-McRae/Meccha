@@ -1,7 +1,8 @@
-//! Context management for indefinitely long runs: what survives a
-//! compaction verbatim (the user's requests, edited files, a recent tail of
-//! the conversation), the summary message layout, a summary-free fallback,
-//! and spilling oversized tool outputs to files.
+//! Context management for indefinitely long runs: observation masking
+//! (old tool outputs cleared to a stub before anything is summarized), what
+//! survives a compaction verbatim (the user's requests, edited files, a
+//! recent tail of the conversation), the summary message layout, a
+//! summary-free fallback, and spilling oversized tool outputs to files.
 //!
 //! Repeated compactions must not decay into a summary of a summary: the
 //! deterministic sections are carried forward exactly, the model's summary
@@ -139,7 +140,7 @@ pub fn user_requests(messages: &[Message]) -> Vec<String> {
         if message.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
             continue;
         }
-        let text = message.text();
+        let text = message.prompt_text();
         let text = text.split("\n\n<session_resumed>").next().unwrap_or("").trim();
         let text = match text.strip_prefix("<steer>").and_then(|t| t.strip_suffix("</steer>")) {
             Some(steer) => format!("(steering) {}", steer.trim()),
@@ -183,7 +184,7 @@ fn request_lines(requests: &[String]) -> String {
 /// The message that replaces compacted history.
 pub fn summary_message(number: usize, requests: &[String], files: &[String], summary: &str) -> Message {
     let mut text = format!(
-        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}). Treat it as accurate context. The persisted mission, todos and tasks in the system prompt are the source of truth for open work; the most recent messages follow verbatim.\n\n"
+        "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}). Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> block are the source of truth for open work; the most recent messages follow verbatim.\n\n"
     );
     if !requests.is_empty() {
         text.push_str(REQUESTS_HEADING);
@@ -258,6 +259,127 @@ pub fn fallback_summary(prefix: &[Message], reason: &str) -> String {
         }
     }
     out
+}
+
+/// Opens a tool result whose body was cleared by [`mask_old_observations`].
+pub const MASKED_PREFIX: &str = "[Output cleared to save context:";
+/// Tool results shorter than this are kept: the stub would save little.
+pub const MASK_MIN_CHARS: usize = 600;
+
+/// Tools whose results are observations of the world that can be produced
+/// again (by re-reading or re-running). Others (subagent reports, the
+/// user's answers, skill instructions, ledger updates) are kept.
+fn is_reproducible(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Read" | "Grep" | "Glob" | "Bash" | "BashOutput" | "WebFetch" | "WebSearch" | "Edit" | "MultiEdit"
+            | "Write" | "NotebookEdit" | "ToolSearch" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
+    ) || tool.starts_with("mcp__")
+}
+
+/// `Read(file_path="src/a.rs", offset=100)`: the call's identifying
+/// arguments, short.
+pub fn call_brief(tool: &str, input: &serde_json::Value) -> String {
+    const KEYS: &[&str] = &[
+        "file_path", "notebook_path", "path", "pattern", "command", "url", "query", "task_id", "glob", "type",
+        "output_mode", "offset", "limit", "head_limit",
+    ];
+    let Some(object) = input.as_object() else { return tool.to_string() };
+    let mut keys: Vec<&str> = KEYS.iter().copied().filter(|k| object.contains_key(*k)).collect();
+    if keys.is_empty() {
+        keys = object.keys().map(String::as_str).take(2).collect();
+    }
+    let args: Vec<String> = keys
+        .into_iter()
+        .take(4)
+        .filter_map(|key| {
+            let value = match &object[key] {
+                serde_json::Value::String(text) => {
+                    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    format!("{:?}", clip(&one_line, 120))
+                }
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => return None,
+            };
+            Some(format!("{key}={value}"))
+        })
+        .collect();
+    format!("{tool}({})", args.join(", "))
+}
+
+/// A path the output says the full text was saved to, if any.
+fn saved_output_path(content: &str) -> Option<String> {
+    for marker in ["/tool-output/", "/background/"] {
+        let Some(at) = content.find(marker) else { continue };
+        let start = content[..at].rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+        let rest = &content[at..];
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ']' | ')' | ',' | '"')).unwrap_or(rest.len());
+        let path = content[start..at + end].trim_end_matches(['.', ':', ';']);
+        if path.starts_with('/') || path.contains(":\\") {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+/// The stub left in place of a cleared tool result.
+fn mask_stub(tool: &str, input: &serde_json::Value, content: &str, is_error: bool) -> String {
+    let rerun = if matches!(tool, "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit") {
+        "Read the file again to see its current text"
+    } else {
+        "Run the call again (or Read the saved file) to see it"
+    };
+    let mut stub = format!(
+        "{MASKED_PREFIX} {} {} {} chars over {} lines. {rerun}.",
+        call_brief(tool, input),
+        if is_error { "failed with" } else { "returned" },
+        crate::tools::thousands(content.chars().count()),
+        crate::tools::thousands(content.lines().count()),
+    );
+    if let Some(path) = saved_output_path(content) {
+        stub.push_str(&format!(" Full output: {path}"));
+    }
+    stub.push(']');
+    stub
+}
+
+/// Observation masking: replace the bodies of reproducible tool results
+/// in `messages[..keep_from]` (everything older than the verbatim tail)
+/// with a short stub naming the call, so the model can re-run or re-read
+/// it. Calls, the model's own text and small results stay. Returns how
+/// many results were cleared and the characters freed.
+pub fn mask_old_observations(messages: &mut [Message], keep_from: usize) -> (usize, usize) {
+    let calls: std::collections::HashMap<String, (String, serde_json::Value)> = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolUse { id, name, input } => Some((id.clone(), (name.clone(), input.clone()))),
+            _ => None,
+        })
+        .collect();
+    let (mut masked, mut freed) = (0, 0);
+    let end = keep_from.min(messages.len());
+    for message in messages[..end].iter_mut() {
+        for block in message.content.iter_mut() {
+            let Block::ToolResult { tool_use_id, content, is_error } = block else { continue };
+            if content.chars().count() < MASK_MIN_CHARS || content.starts_with(MASKED_PREFIX) {
+                continue;
+            }
+            let Some((tool, input)) = calls.get(tool_use_id.as_str()) else { continue };
+            if !is_reproducible(tool) {
+                continue;
+            }
+            let stub = mask_stub(tool, input, content, *is_error);
+            if stub.len() >= content.len() {
+                continue;
+            }
+            freed += content.len() - stub.len();
+            *content = stub;
+            masked += 1;
+        }
+    }
+    (masked, freed)
 }
 
 /// Last-resort shrink: cut every tool result longer than `max_chars` to a
