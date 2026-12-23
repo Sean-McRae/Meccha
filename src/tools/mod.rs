@@ -1724,9 +1724,9 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "budgetMinutes": {"type": "integer", "description": "Wall-clock budget, proportional to the request (generous, not tight)."},
                             "budgetTokens": {"type": "integer"},
                             "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."},
-                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Only for big work: organized runs steward cycles over a board of workers; discovery adds lines with kill conditions and a control arm."},
-                            "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands that gate merges (organized/discovery)."},
-                            "metric": {"type": "string", "description": "Command whose last number is the metric (discovery)."},
+                            "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Big work only: run as an organization (discovery: open-ended research)."},
+                            "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
+                            "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
                         }
                     },
