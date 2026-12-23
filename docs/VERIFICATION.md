@@ -19,7 +19,16 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
-## Unreleased — Layer 5 (organization and discovery)
+## v0.7.0 (2026-12-23)
+
+Long-horizon autonomy (design: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`; research: `docs/superpowers/research/2026-12-23-next-level-research.md`). Final state: `cargo test` 563 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; `cargo build --release` warning-free. Interactive smoke with no provider configured: `/mission`, `/org`, `/memory open`, `/digest` render their empty states.
+
+Live trials on the shared local server (before the owner asked to keep it free):
+- Wave A, interactive: "build a TOML top-level-keys CLI with a unit test and commit": done in 5m13s, 11k output tokens; 4 tests, clippy and fmt clean, committed; episode log written, `.meccha/` kept out of git.
+- Wave A, research: "latest stable Rust and two notable stabilizations, quoted": correct facts and genuine quotes in 3m34s, but it cited a guessed URL (`2026-11-12` for `2026/11/12`) and blamed the environment for its 404s. Fixed by citation integrity (every answer's citations checked against pages fetched by any tool, one correction round, close-link hint on 404), with a mock reproduction test.
+- Wave B, daemon: `meccha mission` "sum primes below 400,000,000 with a segmented sieve as a background job, cross-check independently, record and commit": committed in ~16 min with RESULT.md and the exact commands; SUM=4146437503168147, COUNT=21336326, independently confirmed with numpy. Found `daemon status` showing 0m worked during a long turn; fixed (`status_counts_the_turn_in_progress_as_worked_time`).
+
+### Layer 5 (organization and discovery)
 
 - New `src/org/` (`mod.rs` activation, settings, scopes, prompt and digest lines; `board.rs` tasks, deps, atomic claims, leases, re-queue; `ledger.rs` inbox proposals and steward promotion; `dispatch.rs` worker runs, the merge gate, maintenance in idle slots, blind brainstorm and investigators; `discovery.rs` MinHash graveyard, elites, control arm, tournament; `worktree.rs` per-writer git worktrees; `tool.rs` the `Board` tool) and `/org` in `src/interactive/org.rs`. The charter gains `mode`, `oracles`, `metric`, `metricGoal`; lines of work gain experiment, prior/posterior, niche, verified, score. Agent definitions gain `scope:` and `role:`. The mock server gains a request router for concurrent agents.
 - Unit tests: `org::board::tests::*` (deps gate readiness and unknown deps are refused; a claim is exclusive, renewable by its holder only, and re-queued when its lease expires; eight concurrent claimants, one winner), `org::ledger::tests::workers_propose_and_only_promotion_writes_the_ledger`, `org::tests::writes_outside_a_scope_are_refused_with_the_scope_named`, `org::tests::an_ordinary_mission_never_starts_an_organization`, `org::discovery::tests::*` (graveyard blocks near-duplicates and not new ideas, the control arm gains budget when the loop is not beating it and gives it back, tournament ranking aggregates pairwise wins, ideas parsed, pooled and de-duplicated, elites per niche), `org::dispatch::tests::maintenance_runs_only_in_slots_that_would_idle`.
@@ -28,7 +37,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
 - `cargo test` after merging ux-overhaul: 563 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; release build warning-free.
 - Defaults (`org` in settings): workersPerPlanner 4 (1–8), leaseSecs 900, controlShare 0.15, minArmSamples 2, similarity 0.5, autoOrganizeMinutes 480, maintenance on, brainstormSize 3 (2–5), tournamentPairs 6.
 
-## Unreleased — missions
+### missions
 
 - New `src/mission.rs` (charter, decision log, questions with deadlines, the collective's prompts and tally, held-action mirror, lines of work, live control queues, option worktrees, the live-region view) and `src/snapshot.rs` (shadow-git rollback checkpoints). `permissions::external_effect` classifies irreversible and external commands by program. `shift::mismatches` now compares what a handoff cites (ids, commands, call ids, paths) with ground truth instead of English keywords. `/mission` (alias `/goal`), `/answer`, `/quick` (`/btw`) in `src/interactive/missions.rs`; mid-turn controls and answers in `input.rs`; loop handling in `agent.rs` (`apply_mission_input`, `resolve_due_questions`, `decide_collectively`, `overrule`, `hold_if_beyond_authority`, mission gate).
 - Unit tests: `mission::tests::*` (compound/foreign defaults refused, benign assumed and critical irreversible kept for the human, majority and split tally, adviser isolation and judge visibility, charter versioning and one announcement, kill reasons, mid-turn command parsing, overrule after a decision), `snapshot::tests::*`, `permissions::tests::irreversible_and_external_actions_are_recognized_by_program`, `shift::tests::the_handoff_check_reads_citations_not_wording_so_any_language_works` (Japanese and German handoffs).
@@ -37,7 +46,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
 - `cargo test` after merging ux-overhaul (with Layer 4): 547 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; release build warning-free.
 - Defaults: question deadline 300 s attended, 0 s unattended (`-p`, daemon, or charter `unattended`); collective 3 advisers (3–5) plus a judge, session model unless `collectiveModels`; inline wait cap 3600 s.
 
-## Unreleased — Layer 4 daemon
+### Layer 4 daemon
 
 - New `src/daemon/` (process model, socket server and attach client, journal, managed jobs, wake-ups and the Wait tool, supervisor, per-endpoint circuit breaker, budgets, held actions, janitor, digest, notifications); `meccha daemon start|stop|status|steer|cancel|resume` and `meccha mission <goal>`; `/digest`; daemon missions and agents in the panel, `/subagents` and the live view.
 - Unit tests: `daemon::journal::tests::*`, `daemon::wake::tests::*` (time, cron, file, process, inbox, command conditions; conditionless waits refused; Wait never asks), `daemon::supervisor::tests::*`, `daemon::breaker::tests::*` (auth/4xx never trip, half-open probe, cooldown doubling), `daemon::budget::tests::*`, `daemon::janitor::tests::*` (unrecorded worktrees never touched, jobs reaped only by recorded PID + start time), `daemon::jobs::tests::*`, `daemon::mission::tests::*`, `daemon::held::tests::*`, `daemon::digest::tests::*`, `daemon::notify::tests::*`, `daemon::client::tests::*`.
@@ -46,7 +55,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
 - tmux attach check (session `meccha-l4-attach-<pid>`, local mock provider, temp config): `meccha mission` started the daemon; `meccha daemon status` listed a parked and a needs-you mission; interactive `meccha` listed both in `/subagents` as `parked` / `needs you`; the parked mission's view showed `● … · mission · parked`, the Wait call, and `Message this agent to wake it`; a message typed there woke it and the view updated with the new turn. Only that session, the daemon it started and the mock were stopped.
 - `cargo test`: 517 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; release build warning-free.
 
-## Unreleased — Layers 1–2 (ground truth and shifts)
+### Layers 1–2 (ground truth and shifts)
 
 - New `src/evidence.rs` (evidence, beliefs, observation log, re-checking with suspect propagation, SHA-256) and `src/shift.rs` (ground-truth rebuild at compaction and milestones, handoff mismatch check, lessons). Mission criteria carry proof, an optional check command and a belief; `GoalUpdate` refuses done/met without observed evidence and runs a criterion's check itself when allowed. The harness keeps a measured-progress record per mission, shown in `/goal status`, continuations, the audit and shifts. Sealed checks (`/goal seal <command>`) live in the session directory, are denied to every agent tool in every mode, and run at the audit. Audit verdicts are met / not met / impossible; impossible ends the mission; every ending appends a report of verified, unverified and what more effort would buy. Untrusted (web, MCP, outside-workspace) content in the ledger is tagged and shown only as quoted data.
 - Unit tests: `evidence::tests::*` (SHA-256 vectors, recheck and propagation, reference resolution, untrusted quoting, test-command and protected-path classification), `harness::tests::*` (criteria gating, harness-run checks, facts provenance and retraction, legacy `state.json` loading, measured record, sealed storage, check runner timeouts, audit verdicts incl. impossible, audit prompt and final report), `shift::tests::*` (rebuild contents, mismatch listing, ordering), `permissions::tests::sealed_checks_are_denied_to_file_tools_and_shell_in_every_mode`, `tools::tests::goal_update_and_ledgers_persist_to_session_state`.
@@ -54,7 +63,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
 - Merged on top of Phase 0, Layer 3 memory and research: the ledger and measured line go through `turn_context()`; memory's `Trust`/`Status` are the evidence types; `notes::inspect` re-checks hashed sources with `evidence::recheck`; one session taint (memory's); URL quotes fall back to `research::citations`. `cargo test`: 483 lib + 6 bin passed, 2 ignored, twice; release build warning-free.
 - Defaults: check timeout 600 s (`MECCHA_CHECK_TIMEOUT_SECS`); observation log 600 calls, 60k chars per web result; milestone shift only when history ≥ max(6000 tokens, window/20); measured record keeps 30 recent commands, 20 test commands, 60 checks, 60 protected edits, 2000 changed files.
 
-## Unreleased — Phase 0
+### Phase 0
 
 Speed for every turn (design: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`, contract: DESIGN.md "Phase 0 — speed").
 
@@ -65,12 +74,12 @@ Speed for every turn (design: `docs/superpowers/specs/2026-12-23-long-horizon-au
 - Truncation footers and errors: `cut_off_reads_and_searches_say_what_was_shown_and_how_to_get_more` (Read `showing lines 1–400 of 2,310; use offset=401`, budget-limited reads end on whole lines with the exact next offset, long lines cut with a note, Grep and Glob pages), `huge_foreground_output_is_bounded_and_saved` (line-exact footer whose offset is the first hidden line of the saved copy; streams over 2 MB kept on disk and named), `tool_errors_name_the_fix`, `background_errors_list_the_ids_that_exist`.
 - `cargo test`: 393 lib + 6 bin passed, 2 ignored, twice; `cargo build --release` warning-free. No live provider runs.
 
-## Unreleased — Layer 3 memory
+### Layer 3 memory
 
 - New `src/memory/`: episode log, stamped notes with `(stale?)`/`(suspect)` flags, registers (questions, dead ends, claims, conflicts, decisions), subagent inbox with CONFLICT entries, capped INDEX.md, activation-ranked loaded view, BM25 `MemorySearch`, `Memory` tool, gated consolidation, global/project/local layers, untrusted tagging; `/memory index|open|search|consolidate|inbox`.
 - Unit tests cover each piece: BM25 ranking and tokenizer, snippets, lazy re-indexing, cap refusal, shrink guard, activation, staleness and suspicion propagation, registers and evidence gates, inbox conflicts, layer order, consolidation gating (no model call without verified outcomes; uncited learnings dropped; cap of 3), tool-level stamping/taint/usage, and compaction appending to the episode log in the mock-server long run.
 
-## Unreleased — research
+### research
 
 - WebSearch: keyless chain Bing RSS → DuckDuckGo HTML → Mojeek HTML → Marginalia API (+ arXiv for paper questions), optional SearXNG/Brave/Tavily/Exa from the `research` config block; block detection, per-backend cooldown with jittered backoff, pacing, near-duplicate dedupe, merged deterministic ranking, registry routing (crates.io, PyPI, npm, Go proxy). WebFetch: main-content extraction, outline + BM25 sections for `prompt`, `offset`/`limit`, truncation footers, GitHub blob→raw, PDF text, `llms.txt` probe, `.meccha/research/` cache with conditional GET. Citation check on every final answer and subagent report (fetches by any tool), and `WebFetch` `quote`. Research agents that would queue are not started (research inline instead).
 - Unit tests (no network): canned fixtures for every backend parser, the DuckDuckGo 202 challenge and Mojeek CAPTCHA pages captured during development, ranking, extraction, chunk selection, cache decisions and round trips, citations, registry parsing and routing, PDF streams, research-agent queue refusal. `cargo test` twice: 415 lib + 6 bin passed, 2 ignored, both runs; release build warning-free.
