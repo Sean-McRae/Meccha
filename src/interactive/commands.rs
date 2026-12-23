@@ -1266,7 +1266,21 @@ pub(crate) async fn handle_slash(
                     }
                 }
                 "help" => {
-                    out_usage("/goal <goal> · /goal status · /goal clear", color);
+                    out_usage("/goal <goal> · /goal status · /goal seal <command> · /goal unseal · /goal clear", color);
+                }
+                "seal" => out_usage("/goal seal <command> · a check Meccha runs itself at the audit, hidden from agents", color),
+                "unseal" => {
+                    agent.clear_sealed_checks()?;
+                    out_ok("Sealed checks removed", color);
+                }
+                lower if lower.starts_with("seal ") => {
+                    let command = trimmed[5..].trim();
+                    let count = agent.add_sealed_check(command)?;
+                    out_ok_hint(
+                        &format!("Sealed check added · {count} in this session"),
+                        "Meccha runs it at the audit · agents cannot read or change it",
+                        color,
+                    );
                 }
                 _ => {
                     agent.set_mission_goal(trimmed)?;

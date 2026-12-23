@@ -930,7 +930,7 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let open_todos = todos
         .iter()
         .any(|t| t.get("status").and_then(|v| v.as_str()) != Some("completed"));
-    let active_mission = mission.as_ref().map(|m| m.status != "done").unwrap_or(false);
+    let active_mission = mission.as_ref().map(|m| m.is_live()).unwrap_or(false);
     if !open_todos && !active_mission && background == 0 {
         return None;
     }
@@ -1053,14 +1053,51 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
     for part in theme::wrap_plain(mission.goal.trim(), width + 2) {
         write_out(&format!("    {}\n", theme::paint_hex(theme::TEXT, &part, color)));
     }
+    if mission.status == "impossible" && !mission.outcome.is_empty() {
+        for part in theme::wrap_plain(&format!("Judged impossible: {}", mission.outcome.trim()), width + 2) {
+            write_out(&format!("    {}\n", theme::paint_hex(theme::WARNING, &part, color)));
+        }
+    }
     if !mission.criteria.is_empty() {
         write_out("\n");
         for criterion in mission.criteria.iter().take(12) {
-            let text = theme::truncate_visible(&criterion.text, width);
-            write_out(&format!("    {}\n", crate::render::checklist_row(&criterion.status, &text, color)));
+            // Claimed done without current observed evidence reads as open,
+            // with its evidence state beside it.
+            let (status, note) = if criterion.is_met() {
+                ("done", String::new())
+            } else if criterion.status == "done" {
+                ("in_progress", format!("  {}", criterion.state_label().trim_start_matches("done · ")))
+            } else {
+                (criterion.status.as_str(), String::new())
+            };
+            let text = theme::truncate_visible(&criterion.text, width.saturating_sub(theme::str_width(&note)));
+            write_out(&format!(
+                "    {}{}\n",
+                crate::render::checklist_row(status, &text, color),
+                theme::paint_hex(theme::MUTED, &note, color)
+            ));
         }
         if mission.criteria.len() > 12 {
             write_out(&theme::status_note(&format!("  … +{} more", mission.criteria.len() - 12), color));
+        }
+    }
+    // What Meccha measured itself, beside the agent's claims above.
+    let measured = mission.measured.detail_lines(mission);
+    if mission.measured.tool_calls > 0 || !mission.measured.checks.is_empty() || mission.sealed_checks > 0 {
+        write_out("\n");
+        out_heading_with("Measured", "by Meccha, not claimed", color);
+        for line in measured.iter().take(8) {
+            for (index, part) in theme::wrap_plain(line, width).iter().enumerate() {
+                let bullet = if index == 0 { theme::paint_hex(theme::MUTED, theme::glyph::DOT, color) } else { " ".to_string() };
+                write_out(&format!("    {bullet} {part}\n"));
+            }
+        }
+        if mission.sealed_checks > 0 {
+            write_out(&format!(
+                "    {} {}\n",
+                theme::paint_hex(theme::MUTED, theme::glyph::DOT, color),
+                format!("{} sealed check{} · run by Meccha at the audit", mission.sealed_checks, if mission.sealed_checks == 1 { "" } else { "s" })
+            ));
         }
     }
     for (label, items) in [("Next", &mission.next_steps), ("Blocked by", &mission.blockers)] {
@@ -1081,7 +1118,7 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         }
     }
     write_out("\n");
-    out_note("/goal clear removes the goal · todos and tasks stay", color);
+    out_note("/goal seal <command> adds a hidden check · /goal clear removes the goal", color);
 }
 
 pub(crate) fn print_subagent_list(records: &[SubagentRecord], color: bool) {

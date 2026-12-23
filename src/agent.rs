@@ -215,6 +215,57 @@ fn stopped_with_open_goal(open: usize) -> String {
     )
 }
 
+/// The file a successful edit-tool call wrote, as `(display path,
+/// protected kind, short diff)`: the kind is `test` or `ci` for test files
+/// and CI configuration, `criteria` for files a criterion's check names.
+fn edited_file(name: &str, input: &Value, cwd: &Path, mission: &harness::Mission) -> Option<(String, Option<String>, String)> {
+    if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        return None;
+    }
+    let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str)?;
+    let path = crate::evidence::resolve_path(cwd, raw);
+    let shown = crate::theme::display_path(&path.to_string_lossy(), cwd);
+    let relative = path.strip_prefix(cwd).unwrap_or(&path).to_string_lossy().to_string();
+    let named_by_check = !relative.is_empty()
+        && mission.criteria.iter().filter_map(|c| c.check.as_deref()).any(|check| check.contains(relative.as_str()));
+    let kind = if named_by_check { Some("criteria") } else { crate::evidence::protected_kind(Path::new(&relative)) };
+    let diff = if kind.is_some() { edit_diff(name, input) } else { String::new() };
+    Some((shown, kind.map(str::to_string), diff))
+}
+
+/// A short diff of what an edit-tool call changes, from its arguments.
+fn edit_diff(name: &str, input: &Value) -> String {
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let lines = |prefix: &str, body: &str, max: usize| {
+        let mut out: Vec<String> = body.lines().take(max).map(|l| format!("{prefix}{l}")).collect();
+        let total = body.lines().count();
+        if total > max {
+            out.push(format!("{prefix}… {} more lines", total - max));
+        }
+        out.join("\n")
+    };
+    match name {
+        "Edit" => format!("{}\n{}", lines("-", &text(input, "old_string"), 15), lines("+", &text(input, "new_string"), 15)),
+        "MultiEdit" => input
+            .get("edits")
+            .and_then(Value::as_array)
+            .map(|edits| {
+                edits
+                    .iter()
+                    .take(5)
+                    .map(|e| format!("{}\n{}", lines("-", &text(e, "old_string"), 8), lines("+", &text(e, "new_string"), 8)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+        "Write" => format!("(whole file written)\n{}", lines("+", &text(input, "content"), 20)),
+        _ => lines("+", &text(input, "new_source"), 20),
+    }
+}
+
+/// Smallest history (tokens) worth a fresh shift at a mission milestone;
+/// below it the context is already small and the summary call buys nothing.
+const MILESTONE_SHIFT_MIN_TOKENS: usize = 6_000;
 /// Observation masking counts as enough only when it brings the request
 /// under this share of the window; otherwise the history is summarized.
 /// The margin keeps masking from running again a few calls later (each run
@@ -486,6 +537,9 @@ impl Agent {
         allowed_tools: Option<Vec<String>>,
         disallowed_tools: Vec<String>,
     ) -> Self {
+        if depth == 0 {
+            permissions.seal_dir(&harness::sealed_dir(&session_dir));
+        }
         Self {
             runtime,
             state,
@@ -645,9 +699,31 @@ impl Agent {
                     existing.touch();
                 }
                 _ => {
-                    *guard = Some(harness::Mission::new(goal));
+                    let mut mission = harness::Mission::new(goal);
+                    mission.base_commit = crate::shift::head_commit(&self.runtime.cwd).unwrap_or_else(|| "none".to_string());
+                    mission.sealed_checks = harness::load_sealed(&self.session_dir).len();
+                    *guard = Some(mission);
                 }
             }
+        }
+        self.persist_harness_state()
+    }
+
+    /// Add a sealed acceptance check (the user's; hidden from agents).
+    pub fn add_sealed_check(&mut self, command: &str) -> Result<usize> {
+        let count = harness::add_sealed(&self.session_dir, command)?;
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+            mission.sealed_checks = count;
+        }
+        self.persist_harness_state()?;
+        Ok(count)
+    }
+
+    /// Remove every sealed check of this session.
+    pub fn clear_sealed_checks(&mut self) -> Result<()> {
+        harness::clear_sealed(&self.session_dir)?;
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+            mission.sealed_checks = 0;
         }
         self.persist_harness_state()
     }
@@ -1022,6 +1098,8 @@ impl Agent {
         );
         let state_block = self.harness_state().prompt_block();
         let mut compact_system = cmp::SUMMARIZER_SYSTEM.to_string();
+        compact_system.push_str("\n\n");
+        compact_system.push_str(crate::shift::HANDOFF_RULES);
         if !state_block.trim().is_empty() {
             compact_system.push_str("\n\nPersisted state to carry forward:\n");
             compact_system.push_str(state_block.trim());
@@ -1074,7 +1152,14 @@ impl Agent {
             .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
             .collect();
         files.sort();
-        let summary_message = cmp::summary_message(number, &requests, &files, &summary);
+        let mut summary_message = cmp::summary_message(number, &requests, &files, &summary);
+        // A compaction is a shift: the new context starts from ground truth,
+        // and the handoff just written is read after it, mismatches listed.
+        if let Some(ground) = self.begin_shift(&summary) {
+            if let Some(Block::Text { text }) = summary_message.content.first_mut() {
+                *text = crate::shift::place_before_handoff(text, &ground, cmp::SUMMARY_HEADING);
+            }
+        }
         let mut new_messages = vec![summary_message];
         if tail.is_empty() {
             let between_turns = prefix.last().map(|m| m.role == "assistant").unwrap_or(false);
@@ -1122,6 +1207,28 @@ impl Agent {
             prefix.len(),
             self.messages.len() - 1
         ))
+    }
+
+    /// Start a shift for the root agent: re-check the ledger against the
+    /// workspace, save it, and return the ground truth plus the check of
+    /// `handoff` against it (`None` when there is nothing to show: no
+    /// mission and no git work tree).
+    fn begin_shift(&mut self, handoff: &str) -> Option<String> {
+        if self.depth > 0 {
+            return None;
+        }
+        let mut state = self.harness_state();
+        let ground = crate::shift::begin(&mut state, &self.runtime.cwd);
+        if ground.is_empty() {
+            return None;
+        }
+        let composed = crate::shift::compose(&ground, handoff, &state, &self.runtime.cwd);
+        if let Some(mission) = state.mission.as_mut() {
+            mission.last_handoff = crate::tools::truncate_text(handoff, 12_000);
+        }
+        *self.state.mission.lock().unwrap() = state.mission;
+        let _ = self.persist_harness_state();
+        Some(composed)
     }
 
     async fn prepare_tool_call(
@@ -1429,6 +1536,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 .output
                 .push_str(&format!("\n\nHook context: {context}"));
         }
+        self.observe_call(prepared, &outcome);
         // One giant output must not blow the window: keep a preview inline
         // and the full text in a file the model can page through.
         let limit = crate::compaction::inline_output_limit(self.runtime.context_window);
@@ -1451,6 +1559,34 @@ Do not retry this call or a variant that changes the same things; use an allowed
             },
         );
         outcome
+    }
+
+    /// Record what a finished call returned, so evidence that cites it can
+    /// be confirmed, and during a live mission account for it in the
+    /// measured-progress record. Content from outside the workspace (other
+    /// than Meccha's own scratch and session files) is untrusted.
+    fn observe_call(&self, prepared: &PreparedCall, outcome: &ToolOutcome) {
+        let cwd = &self.runtime.cwd;
+        let permissions = self.permissions.clone();
+        let session_dir = self.session_dir.clone();
+        let outside = move |path: &Path| {
+            !permissions.within_workspace(path)
+                && !crate::permissions::scratch_dir().is_some_and(|dir| path.starts_with(dir))
+                && !path.starts_with(&session_dir)
+        };
+        let observation = crate::evidence::observe(&prepared.id, &prepared.name, &prepared.input, &outcome.output, outcome.is_error, cwd, &outside);
+        {
+            let mut guard = self.state.mission.lock().unwrap();
+            if let Some(mission) = guard.as_mut().filter(|m| m.is_live()) {
+                let changed = if outcome.is_error { None } else { edited_file(&prepared.name, &prepared.input, cwd, mission) };
+                mission.measured.record(&observation, changed);
+            }
+        }
+        // One taint for the session, shared with the memory layer.
+        if observation.untrusted {
+            self.state.memory.taint();
+        }
+        self.state.observations.lock().unwrap().record(observation);
     }
 
     /// Run one batch of tool calls (see `run_tool_batch`). Before a fan-out
@@ -1942,6 +2078,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             .as_ref()
             .map(|mission| mission.status == "done")
             .unwrap_or(false);
+        let mut criteria_met = self.criteria_met();
         let mut empty_response_retries = 0usize;
 
         loop {
@@ -1981,6 +2118,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
             if let Some(slot) = &self.slot {
                 slot.acquire(true).await;
             }
+            // A criterion newly met is a milestone: start a fresh shift from
+            // ground truth (when open work remains and the history is big
+            // enough for a fresh start to matter).
+            let met_now = self.criteria_met();
+            if self.depth == 0 && met_now.0 > criteria_met.0 && met_now.1 > 0 {
+                self.milestone_shift(tx).await;
+            }
+            criteria_met = met_now;
             if let Err(err) = self.maybe_compact(tx).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
             }
@@ -2309,6 +2454,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.messages.push(tool_message.clone());
             self.persist_message(&tool_message);
             self.emit_tx(tx, AgentEvent::UserMessage(tool_message));
+            // The measured record changes with every call during a mission:
+            // save it with each batch, not only at the end of the turn.
+            if self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
+                let _ = self.persist_harness_state();
+            }
         }
 
         self.state.clear_edited_this_turn();
@@ -2361,13 +2511,125 @@ Do not retry this call or a variant that changes the same things; use an allowed
         result
     }
 
+    /// (criteria met with observed evidence, criteria still open) of a live
+    /// mission; (0, 0) without one.
+    fn criteria_met(&self) -> (usize, usize) {
+        match self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live()) {
+            Some(mission) => (mission.done_criteria(), mission.open_criteria().len()),
+            None => (0, 0),
+        }
+    }
+
+    /// A milestone shift: a fresh context rebuilt from ground truth.
+    async fn milestone_shift(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) {
+        let history = estimate_tokens("", &self.messages);
+        let floor = MILESTONE_SHIFT_MIN_TOKENS.max(self.runtime.context_window / 20);
+        if history < floor || self.messages.len() <= 2 {
+            return;
+        }
+        self.emit_tx(tx, AgentEvent::Notice("Criterion met · starting a fresh shift from the ledger and workspace".to_string()));
+        self.emit_tx(tx, AgentEvent::Compacting);
+        let outcome = self.compact_internal("milestone", tx, true).await;
+        let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+        self.emit_tx(tx, AgentEvent::Compacted { summarized });
+        if let Err(err) = outcome {
+            self.emit_tx(tx, AgentEvent::Notice(format!("Shift warning: {err:#}")));
+        }
+    }
+
+    /// Before an audit the harness re-checks the ledger's evidence, re-runs
+    /// every criterion's check and every sealed check itself, and collects
+    /// the diff of test, CI and criteria files changed during the mission.
+    async fn gather_audit_inputs(&self, tx: &Option<UnboundedSender<AgentEvent>>) -> harness::AuditInputs {
+        let cwd = self.runtime.cwd.clone();
+        let mut inputs = harness::AuditInputs::default();
+        let Some(mut mission) = self.state.mission.lock().unwrap().clone() else {
+            return inputs;
+        };
+        let mut probe = crate::evidence::FsProbe { cwd: cwd.clone() };
+        crate::evidence::recheck_all(&mut mission.beliefs_mut(), &mut probe);
+        let checks: Vec<(String, String)> = mission
+            .criteria
+            .iter()
+            .filter_map(|c| c.check.as_ref().map(|cmd| (format!("{} {}", c.id, crate::tools::truncate_text(&c.text, 80)), cmd.clone())))
+            .collect();
+        let sealed = harness::load_sealed(&self.session_dir);
+        if !checks.is_empty() || !sealed.is_empty() {
+            let mut parts = Vec::new();
+            if !checks.is_empty() {
+                parts.push(format!("{} criterion check{}", checks.len(), if checks.len() == 1 { "" } else { "s" }));
+            }
+            if !sealed.is_empty() {
+                parts.push(format!("{} sealed check{}", sealed.len(), if sealed.len() == 1 { "" } else { "s" }));
+            }
+            self.emit_tx(tx, AgentEvent::Notice(format!("Re-running {} before the audit", parts.join(" and "))));
+        }
+        let timeout = harness::check_timeout_secs();
+        for (index, (label, command)) in checks.iter().enumerate() {
+            let run = match self.permissions.check("Bash", &json!({"command": command})) {
+                Decision::Deny(reason) => harness::CheckRun::skipped(label, command, &reason),
+                _ => {
+                    let observation = harness::run_check_command(&cwd, command, timeout, &format!("audit-check:{index}")).await;
+                    harness::CheckRun::from_observation(label, &observation, false)
+                }
+            };
+            mission.measured.record_check(run.clone());
+            inputs.checks.push(run);
+        }
+        for (index, check) in sealed.iter().enumerate() {
+            let observation = harness::run_check_command(&cwd, &check.command, timeout, &format!("sealed:{index}")).await;
+            let run = harness::CheckRun::from_observation(&check.name, &observation, true);
+            mission.measured.record_check(run.clone());
+            inputs.sealed.push(run);
+        }
+        mission.sealed_checks = sealed.len();
+        let base = Some(mission.base_commit.clone()).filter(|b| !b.is_empty() && b != "none").unwrap_or_else(|| "HEAD".to_string());
+        if crate::shift::git(&cwd, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true") {
+            inputs.diff_stat = crate::shift::git(&cwd, &["diff", "--stat", "--stat-width=100", &base]).unwrap_or_default();
+            // Test, CI and criteria files changed since the mission began, by
+            // any means (file tools or shell).
+            let changed = crate::shift::git(&cwd, &["diff", "--name-only", &base]).unwrap_or_default();
+            let named: Vec<String> = mission.criteria.iter().filter_map(|c| c.check.clone()).collect();
+            let mut protected: Vec<String> = changed
+                .lines()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .filter(|p| crate::evidence::protected_kind(Path::new(p)).is_some() || named.iter().any(|c| c.contains(*p)))
+                .map(str::to_string)
+                .collect();
+            protected.truncate(40);
+            if !protected.is_empty() {
+                let mut args: Vec<&str> = vec!["diff", &base, "--"];
+                args.extend(protected.iter().map(String::as_str));
+                inputs.protected_diff = crate::shift::git(&cwd, &args).unwrap_or_default();
+            }
+        }
+        // Keep what the re-checks found, without overwriting a concurrent edit
+        // of anything else.
+        {
+            let mut guard = self.state.mission.lock().unwrap();
+            if let Some(current) = guard.as_mut() {
+                for (live, checked) in current.criteria.iter_mut().zip(&mission.criteria) {
+                    if live.id == checked.id {
+                        live.belief = checked.belief.clone();
+                    }
+                }
+                current.measured.checks = mission.measured.checks.clone();
+                current.sealed_checks = mission.sealed_checks;
+            }
+        }
+        let _ = self.persist_harness_state();
+        inputs
+    }
+
     async fn run_mission_audit(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         final_text: &str,
+        inputs: &harness::AuditInputs,
     ) -> Option<String> {
         let state = self.harness_state();
-        let prompt = harness::audit_prompt(&state, final_text, &self.runtime.cwd);
+        let prompt = harness::audit_prompt(&state, final_text, &self.runtime.cwd, inputs);
         let input = json!({
             "description": "Audit long-horizon mission",
             "prompt": prompt,
@@ -2395,6 +2657,21 @@ Do not retry this call or a variant that changes the same things; use an allowed
         }
     }
 
+    /// Set the live mission's status (and outcome) and save.
+    fn settle_mission(&self, status: &str, outcome: Option<String>) {
+        {
+            let mut guard = self.state.mission.lock().unwrap();
+            if let Some(current) = guard.as_mut() {
+                current.status = status.to_string();
+                if let Some(outcome) = outcome {
+                    current.outcome = outcome;
+                }
+                current.touch();
+            }
+        }
+        let _ = self.persist_harness_state();
+    }
+
     async fn mission_gate(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
@@ -2408,7 +2685,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let Some(mission) = state.mission.as_ref() else {
             return MissionGateAction::Finish;
         };
-        if mission.goal.trim().is_empty() || mission.status == "blocked" {
+        if mission.goal.trim().is_empty() || mission.status == "blocked" || mission.status == "impossible" {
             return MissionGateAction::Finish;
         }
         if mission_done_at_start && mission.status == "done" {
@@ -2446,6 +2723,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             ]));
         }
         *audits += 1;
+        let inputs = self.gather_audit_inputs(tx).await;
         self.emit_tx(
             tx,
             AgentEvent::Notice(format!(
@@ -2453,64 +2731,95 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 *audits
             )),
         );
-        let Some(report) = self.run_mission_audit(tx, final_text).await else {
+        let Some(report) = self.run_mission_audit(tx, final_text, &inputs).await else {
             return MissionGateAction::Finish;
         };
-        match harness::parse_audit_verdict(&report) {
-            AuditVerdict::Complete => {
-                {
-                    let mut guard = self.state.mission.lock().unwrap();
-                    if let Some(current) = guard.as_mut() {
-                        current.status = "done".to_string();
-                        current.touch();
-                    }
+        let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
+        // The auditor's "met" counts only if the harness sees no gap: every
+        // criterion with current observed evidence, every check passing.
+        let verdict = match harness::parse_audit_verdict(&report) {
+            harness::AuditVerdict::Met => {
+                let gaps = inputs.gaps(&current);
+                if gaps.is_empty() {
+                    AuditVerdict::Met
+                } else {
+                    let report = format!(
+                        "AUDIT: NOT MET\nThe auditor reported the goal met, but the harness's own checks disagree:\n{}\n\nAuditor's report:\n{}",
+                        gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
+                        report.trim()
+                    );
+                    return self.audit_not_met(tx, &report, *audits, &current, &inputs);
                 }
-                let _ = self.persist_harness_state();
+            }
+            other => other,
+        };
+        match verdict {
+            AuditVerdict::Met => {
+                let summary = harness::final_report(&current, "goal met, confirmed by an independent audit", Some(&report), &inputs);
+                self.settle_mission("done", Some(summary.clone()));
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(
                         "Goal met · confirmed by an independent audit".to_string(),
                     ),
                 );
-                MissionGateAction::Finish
+                MissionGateAction::FinishWithNote(summary)
             }
-            AuditVerdict::Incomplete | AuditVerdict::Unknown => {
-                {
-                    let mut guard = self.state.mission.lock().unwrap();
-                    if let Some(current) = guard.as_mut() {
-                        if current.status == "done" {
-                            current.status = "active".to_string();
-                            current.touch();
-                        }
-                    }
-                }
-                let _ = self.persist_harness_state();
-                if *audits >= 2 {
-                    self.emit_tx(
-                        tx,
-                        AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
-                    );
-                    return MissionGateAction::FinishWithNote(format!(
-                        "Long-horizon note: the independent audit still reports gaps after {} rounds. Mission state is saved; send another prompt or resume this session to continue.\n\n{}",
-                        *audits,
-                        crate::tools::truncate_text(report.trim(), 1200)
-                    ));
-                }
+            AuditVerdict::Impossible(reason) => {
+                let summary = harness::final_report(&current, &format!("goal judged impossible: {reason}"), Some(&report), &inputs);
+                self.settle_mission("impossible", Some(reason.clone()));
                 self.emit_tx(
                     tx,
-                    AgentEvent::Notice(
-                        "The audit found gaps · continuing with its findings".to_string(),
-                    ),
+                    AgentEvent::Notice(format!(
+                        "Goal judged impossible by the audit · {}",
+                        crate::tools::truncate_text(&reason, 160)
+                    )),
                 );
-                MissionGateAction::Continue(harness::audit_feedback_prompt(&report))
+                MissionGateAction::FinishWithNote(summary)
             }
+            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, *audits, &current, &inputs),
         }
+    }
+
+    /// The audit found gaps: back to work with its findings, or, after the
+    /// last round, finish with the report.
+    fn audit_not_met(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        report: &str,
+        audits: usize,
+        mission: &harness::Mission,
+        inputs: &harness::AuditInputs,
+    ) -> MissionGateAction {
+        if mission.status == "done" {
+            self.settle_mission("active", None);
+        }
+        if audits >= 2 {
+            self.emit_tx(
+                tx,
+                AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
+            );
+            return MissionGateAction::FinishWithNote(format!(
+                "Long-horizon note: the independent audit still reports gaps after {} rounds. Mission state is saved; send another prompt or resume this session to continue.\n\n{}\n{}",
+                audits,
+                crate::tools::truncate_text(report.trim(), 1200),
+                harness::final_report(mission, "not met", Some(report), inputs)
+            ));
+        }
+        self.emit_tx(
+            tx,
+            AgentEvent::Notice(
+                "The audit found gaps · continuing with its findings".to_string(),
+            ),
+        );
+        MissionGateAction::Continue(harness::audit_feedback_prompt(report))
     }
 
     pub fn start_fresh_session(&mut self) -> Result<()> {
         let store = SessionStore::create(&self.runtime.cwd, &self.runtime.model, None, None, None)?;
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
+        self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
         self.session = Some(store);
         self.messages.clear();
         self.sent_init = false;
@@ -2527,6 +2836,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
     pub fn load_session(&mut self, store: SessionStore, messages: Vec<Message>) {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
+        self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
         self.session = Some(store);
         self.messages = messages;
         self.sent_init = false;
@@ -3998,6 +4308,180 @@ mod tests {
         let summary = agent.messages[0].text();
         assert!(summary.contains("automatic summary was unavailable"), "{summary}");
         assert!(summary.contains("- Do the 15 steps."));
+    }
+
+    fn tool_results(agent: &Agent) -> Vec<(String, bool)> {
+        agent
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::ToolResult { content, is_error, .. } => Some((content.clone(), *is_error)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn greeting_mission_script(audit: &str) -> Vec<Reply> {
+        let criterion = "greeting.txt contains hello";
+        vec![
+            Reply::Tool {
+                name: "GoalUpdate".into(),
+                input: json!({"goal": "Write greeting.txt saying hello", "criteria": [{"text": criterion}]}),
+            },
+            // Claiming it done in words is refused.
+            Reply::Tool {
+                name: "GoalUpdate".into(),
+                input: json!({"criteria": [{"text": criterion, "status": "done", "evidence": "I wrote the file and checked it"}], "status": "done"}),
+            },
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "echo hello > greeting.txt"}) },
+            Reply::Tool { name: "Bash".into(), input: json!({"command": "grep -q hello greeting.txt"}) },
+            // With evidence the harness saw (and a check it runs itself) it counts.
+            Reply::Tool {
+                name: "GoalUpdate".into(),
+                input: json!({"criteria": [{"text": criterion, "status": "done", "proof": [{"command": "grep -q hello greeting.txt"}], "check": "grep -q hello greeting.txt"}], "status": "done"}),
+            },
+            Reply::Text("Done: greeting.txt says hello.".into()),
+            // The auditor's reply (a subagent on the same mock server).
+            Reply::Text(audit.into()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_mission_cannot_claim_done_without_evidence_and_finishes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(greeting_mission_script(
+            "AUDIT: MET\nVerified:\n- grep -q hello greeting.txt exits 0\nUnverified:\n- nothing\nWhat more effort would buy:\n- a newline check",
+        ))
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("Write greeting.txt saying hello. Keep going until it is verified.", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+
+        let results = tool_results(&agent);
+        let (refusal, is_error) = &results[1];
+        assert!(*is_error && refusal.contains("without observed evidence") && refusal.contains("claim, not evidence"), "{refusal}");
+        assert!(!results[4].1, "{}", results[4].0);
+
+        let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+        assert_eq!(mission.status, "done");
+        assert!(mission.criteria[0].is_met());
+        assert!(mission.criteria[0].belief.evidence.iter().any(|e| matches!(e, crate::evidence::Evidence::Command { by_harness: true, exit_code: Some(0), .. })));
+        assert!(mission.measured.commands_run >= 2);
+        assert!(mission.measured.checks.iter().all(|c| c.passed), "{:?}", mission.measured.checks);
+        // The auditor was given the harness's re-run of the check and the measured record.
+        let bodies = server.bodies.lock().unwrap();
+        let audit = bodies.last().unwrap().to_string();
+        assert!(audit.contains("Criterion checks the harness re-ran just now"), "{audit}");
+        assert!(audit.contains("Measured by the harness"), "{audit}");
+        // The turn ends with a report built from the ledger.
+        assert!(result.result.contains("Mission report · goal met"), "{}", result.result);
+        assert!(result.result.contains("Verified (observed evidence):\n- C1 greeting.txt contains hello"), "{}", result.result);
+        assert!(result.result.contains("What more effort would buy: \n- a newline check"), "{}", result.result);
+        let saved = SessionState::load(&agent.session_dir);
+        assert_eq!(saved.mission.unwrap().status, "done");
+    }
+
+    #[tokio::test]
+    async fn a_failing_sealed_check_overrides_an_auditor_who_says_met() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = greeting_mission_script("AUDIT: MET\nVerified: all");
+        // After the harness rejects the first "met", the model finishes again
+        // and the second audit round says met too.
+        script.push(Reply::Text("Still done.".into()));
+        script.push(Reply::Text("AUDIT: MET\nVerified: all".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        agent.add_sealed_check("grep -q goodbye greeting.txt").unwrap();
+        // Agents cannot read it, even in bypass mode.
+        let sealed = crate::harness::sealed_dir(&agent.session_dir).join("checks.json");
+        assert!(matches!(
+            agent.permissions.check("Read", &json!({"file_path": sealed.display().to_string()})),
+            Decision::Deny(_)
+        ));
+        let result = agent.run_turn("Write greeting.txt saying hello.", &None).await;
+        assert!(result.result.contains("still reports gaps"), "{}", result.result);
+        assert!(result.result.contains("sealed check 1 failed"), "{}", result.result);
+        let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+        assert_eq!(mission.status, "active");
+        assert!(mission.measured.checks.iter().any(|c| c.sealed && !c.passed));
+        // The sealed command itself never reached a model.
+        for body in server.bodies.lock().unwrap().iter() {
+            assert!(!body.to_string().contains("goodbye"), "sealed check leaked");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_impossible_verdict_ends_the_mission_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(greeting_mission_script(
+            "AUDIT: IMPOSSIBLE\nReason: the goal also requires the file on a read-only volume that does not exist here.",
+        ))
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("Write greeting.txt saying hello.", &None).await;
+        let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+        assert_eq!(mission.status, "impossible");
+        assert!(mission.outcome.contains("read-only volume"), "{}", mission.outcome);
+        assert!(result.result.contains("goal judged impossible: the goal also requires"), "{}", result.result);
+        // A later turn does not try to continue it.
+        assert!(agent.harness_state().open_work_lines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_compaction_during_a_mission_starts_a_shift_from_ground_truth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = vec![Reply::Tool {
+            name: "GoalUpdate".into(),
+            input: json!({"goal": "Run the 12-step migration", "criteria": [{"text": "All 12 steps ran"}]}),
+        }];
+        script.extend((0..12).map(big_output_call));
+        script.push(Reply::Text("Paused here.".into()));
+        let server = MockServer::start(script).await;
+        // The summarizer claims more than the ledger shows.
+        *server.summary.lock().unwrap() = Reply::Text("## Current state\n- All 12 steps ran and were verified.\n- Created migrate/step13.sql.".into());
+        let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+        agent.run_turn("Run the 12-step migration.", &None).await;
+        assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let summary = agent.messages[0].text();
+        let ground = summary.find(crate::shift::GROUND_HEADING).expect("ground truth in the summary");
+        let check = summary.find(crate::shift::CHECK_HEADING).unwrap();
+        let handoff = summary.find(crate::compaction::SUMMARY_HEADING).unwrap();
+        assert!(ground < check && check < handoff, "{summary}");
+        assert!(summary.contains("C1 [pending] All 12 steps ran"), "{summary}");
+        assert!(summary.contains("is [pending] in the ledger"), "{summary}");
+        assert!(summary.contains("`migrate/step13.sql` was written, but it does not exist"), "{summary}");
+        let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+        assert!(mission.measured.shifts >= 1);
+        assert!(mission.last_handoff.contains("All 12 steps ran"));
+        // The summarizer was told how to write a shift handoff.
+        let bodies = server.bodies.lock().unwrap();
+        assert!(bodies.iter().any(|b| b.to_string().contains("tried X; failed because Y")));
+    }
+
+    #[tokio::test]
+    async fn a_criterion_becoming_met_starts_a_fresh_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = vec![Reply::Tool {
+            name: "GoalUpdate".into(),
+            input: json!({"goal": "Two-part job", "criteria": [{"text": "Part one ran"}, {"text": "Part two ran"}]}),
+        }];
+        script.extend((0..12).map(big_output_call));
+        let Reply::Tool { input, .. } = big_output_call(11) else { unreachable!() };
+        script.push(Reply::Tool {
+            name: "GoalUpdate".into(),
+            input: json!({"criteria": [{"text": "Part one ran", "status": "done", "proof": [{"command": input["command"]}]}, {"text": "Part two ran"}]}),
+        });
+        script.push(Reply::Text("Part one is done.".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+        agent.run_turn("Do both parts.", &None).await;
+        // No compaction was needed for space: the one summary is the milestone shift.
+        assert_eq!(server.summaries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let summary = agent.messages[0].text();
+        assert!(summary.contains(crate::shift::GROUND_HEADING), "{summary}");
+        assert!(summary.contains("C1 [done · observed] Part one ran"), "{summary}");
+        assert_eq!(agent.state.mission.lock().unwrap().as_ref().unwrap().measured.shifts, 1);
     }
 
     fn tool_texts(agent: &Agent) -> String {
