@@ -139,6 +139,42 @@ pub enum BeliefStatus {
     Superseded,
 }
 
+impl Trust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Trust::Trusted => "trusted",
+            Trust::Untrusted => "untrusted",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Trust> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "trusted" => Some(Trust::Trusted),
+            "untrusted" => Some(Trust::Untrusted),
+            _ => None,
+        }
+    }
+}
+
+impl BeliefStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BeliefStatus::Current => "current",
+            BeliefStatus::Suspect => "suspect",
+            BeliefStatus::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<BeliefStatus> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "current" => Some(BeliefStatus::Current),
+            "suspect" => Some(BeliefStatus::Suspect),
+            "superseded" => Some(BeliefStatus::Superseded),
+            _ => None,
+        }
+    }
+}
+
 /// A claim with its provenance.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Belief {
@@ -273,7 +309,9 @@ pub fn quote_untrusted(text: &str) -> String {
 /// How the current environment answers for evidence. Implementations decide
 /// what is cheap enough to re-run; the defaults never run anything.
 pub trait Probe {
-    /// SHA-256 of the file now, or `None` when it cannot be read.
+    /// The file's digest now, in the scheme its evidence was recorded with
+    /// (SHA-256 hex unless the caller stores another, as memory notes do),
+    /// or `None` when it cannot be read.
     fn file_sha256(&mut self, path: &str) -> Option<String>;
     /// Re-run a command and report its exit code, or `None` to skip.
     fn rerun(&mut self, _command: &str) -> Option<Option<i32>> {
@@ -342,7 +380,7 @@ pub fn recheck(belief: &mut Belief, probe: &mut dyn Probe) -> Recheck {
             Evidence::Url { url, quote } => {
                 if let Some(page) = probe.cached_page(url) {
                     checked = true;
-                    if !contains_normalized(&page, quote) {
+                    if !crate::research::citations::quote_in_text(quote, &page) {
                         failure = Some(format!("the quote is no longer on {url}"));
                     }
                 }
@@ -454,7 +492,6 @@ pub struct Observation {
 #[derive(Debug, Default)]
 pub struct ObservationLog {
     entries: VecDeque<Observation>,
-    untrusted_in_context: bool,
 }
 
 /// Observations kept; older ones fall off.
@@ -464,9 +501,6 @@ pub const WEB_CONTENT_CAP: usize = 60_000;
 
 impl ObservationLog {
     pub fn record(&mut self, observation: Observation) {
-        if observation.untrusted {
-            self.untrusted_in_context = true;
-        }
         self.entries.push_back(observation);
         while self.entries.len() > OBSERVATION_CAP {
             self.entries.pop_front();
@@ -498,19 +532,7 @@ impl ObservationLog {
         if pages.is_empty() {
             return None;
         }
-        Some(pages.iter().any(|o| contains_normalized(o.content.as_deref().unwrap_or(""), quote)))
-    }
-
-    /// Untrusted content was read since the last shift (it may be in the
-    /// model's context and shape what it writes).
-    pub fn untrusted_in_context(&self) -> bool {
-        self.untrusted_in_context
-    }
-
-    /// After a shift: still tainted only if untrusted content survived in
-    /// the kept part of the conversation.
-    pub fn reset_taint(&mut self, still_in_context: bool) {
-        self.untrusted_in_context = still_in_context;
+        Some(pages.iter().any(|o| crate::research::citations::quote_in_text(quote, o.content.as_deref().unwrap_or(""))))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Observation> {
@@ -677,14 +699,18 @@ pub struct Resolved {
 }
 
 /// Confirm each reference against the observation log, the filesystem and
-/// any commands the harness just ran (`harness_runs`). Only confirmed
-/// references become evidence.
+/// any commands the harness just ran (`harness_runs`). A quote from a page
+/// the log has no text for is checked with `pages(url, quote)` (the
+/// research layer's citation checker over its page cache; `None` when the
+/// page was not fetched this session). Only confirmed references become
+/// evidence.
 pub fn resolve(
     refs: &[EvidenceRef],
     log: &ObservationLog,
     harness_runs: &[Observation],
     cwd: &Path,
     outside: &dyn Fn(&Path) -> bool,
+    pages: &dyn Fn(&str, &str) -> Option<bool>,
 ) -> Resolved {
     let mut out = Resolved::default();
     for reference in refs {
@@ -751,7 +777,7 @@ pub fn resolve(
                     )),
                 }
             }
-            EvidenceRef::Url { url, quote } => match log.page_has_quote(url, quote) {
+            EvidenceRef::Url { url, quote } => match log.page_has_quote(url, quote).or_else(|| pages(url, quote)) {
                 Some(true) => {
                     out.untrusted = true;
                     out.evidence.push(Evidence::Url { url: url.clone(), quote: clip(quote, 400) });
@@ -880,11 +906,6 @@ pub fn resolve_path(cwd: &Path, path: &str) -> PathBuf {
 
 fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn contains_normalized(haystack: &str, needle: &str) -> bool {
-    let needle = normalize_ws(needle).to_lowercase();
-    !needle.is_empty() && normalize_ws(haystack).to_lowercase().contains(&needle)
 }
 
 /// SHA-256 of `bytes`, lowercase hex.
@@ -1054,7 +1075,6 @@ mod tests {
             dir.path(),
             &never_outside,
         ));
-        assert!(log.untrusted_in_context());
 
         let refs = parse_refs(&json!([
             {"call": "toolu_1"},
@@ -1063,7 +1083,7 @@ mod tests {
             {"url": "https://docs.test/page/", "quote": "default timeout is 30 seconds"}
         ]))
         .unwrap();
-        let resolved = resolve(&refs, &log, &[], dir.path(), &never_outside);
+        let resolved = resolve(&refs, &log, &[], dir.path(), &never_outside, &|_, _| None);
         assert!(resolved.problems.is_empty(), "{:?}", resolved.problems);
         assert_eq!(resolved.evidence.len(), 4);
         assert!(resolved.untrusted, "the web quote taints the claim");
@@ -1079,7 +1099,7 @@ mod tests {
             {"url": "https://other.test", "quote": "x"}
         ]))
         .unwrap();
-        let resolved = resolve(&bad, &log, &[], dir.path(), &never_outside);
+        let resolved = resolve(&bad, &log, &[], dir.path(), &never_outside, &|_, _| None);
         assert!(resolved.evidence.is_empty());
         let problems = resolved.problems.join("\n");
         assert!(problems.contains("no tool call `toolu_99`"), "{problems}");

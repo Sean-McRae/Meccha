@@ -148,71 +148,15 @@ impl Default for Limits {
     }
 }
 
-/// Whether content may be followed as guidance (`trusted`) or only cited
-/// as data (`untrusted`: derived from web pages or third-party content).
-///
-/// Stand-in for `crate::evidence` trust until that module lands; the
-/// strings are the same, so stored data stays compatible.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Trust {
-    #[default]
-    Trusted,
-    Untrusted,
-}
-
-impl Trust {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Trust::Trusted => "trusted",
-            Trust::Untrusted => "untrusted",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Trust> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "trusted" => Some(Trust::Trusted),
-            "untrusted" => Some(Trust::Untrusted),
-            _ => None,
-        }
-    }
-}
-
-/// Validity of a belief (a note, a claim). Stand-in for
-/// `crate::evidence::Belief` status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Status {
-    #[default]
-    Current,
-    Suspect,
-    Superseded,
-}
-
-impl Status {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Status::Current => "current",
-            Status::Suspect => "suspect",
-            Status::Superseded => "superseded",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Status> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "current" => Some(Status::Current),
-            "suspect" => Some(Status::Suspect),
-            "superseded" => Some(Status::Superseded),
-            _ => None,
-        }
-    }
-}
+/// Trust and validity are the ground-truth layer's (`crate::evidence`):
+/// one notion everywhere, stored as the same strings (`trusted` /
+/// `untrusted`, `current` / `suspect` / `superseded`).
+pub use crate::evidence::{BeliefStatus as Status, Trust};
 
 /// A pointer to evidence, as stored in memory (`ep:<event>`,
 /// `file:<path>@<hash>`, `cmd:<command>#<exit>`, `url:<url>`, `note:<name>`,
-/// or a register id). Stand-in for `crate::evidence::Evidence`: at merge,
-/// `EvidenceRef::parse` maps onto it one to one (episode → tool result,
-/// file → file+hash, cmd → command+exit, url → URL+quote).
+/// or a register id). [`EvidenceRef::to_evidence`] maps the checkable ones
+/// onto `crate::evidence::Evidence` (file → file+hash, cmd → command+exit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvidenceRef {
     Episode(String),
@@ -255,6 +199,26 @@ impl EvidenceRef {
         EvidenceRef::Other(raw.to_string())
     }
 
+    /// The ground-truth form of this pointer, when it can be re-checked: a
+    /// hashed file (digest in memory's [`content_hash`] scheme) or a command
+    /// with its exit code. `base` resolves relative paths.
+    pub fn to_evidence(&self, base: &Path) -> Option<crate::evidence::Evidence> {
+        match self {
+            EvidenceRef::File { path, hash: Some(hash) } => Some(crate::evidence::Evidence::File {
+                path: crate::evidence::resolve_path(base, path).display().to_string(),
+                sha256: hash.clone(),
+            }),
+            EvidenceRef::Command { text, exit: Some(code) } => Some(crate::evidence::Evidence::Command {
+                command: text.clone(),
+                exit_code: Some(*code),
+                excerpt: String::new(),
+                call_id: String::new(),
+                by_harness: false,
+            }),
+            _ => None,
+        }
+    }
+
     /// Evidence from outside the machine makes what rests on it untrusted.
     pub fn is_third_party(&self) -> bool {
         matches!(self, EvidenceRef::Url(_))
@@ -262,7 +226,8 @@ impl EvidenceRef {
 }
 
 /// Short, stable content hash (FNV-1a 64, hex). Used to tell whether a
-/// note's source changed; not a security boundary.
+/// note's source changed; not a security boundary. [`NoteProbe`] lets
+/// `crate::evidence::recheck` compare in this scheme.
 pub fn content_hash(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in bytes {
@@ -270,6 +235,16 @@ pub fn content_hash(bytes: &[u8]) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")[..12].to_string()
+}
+
+/// Re-checks memory evidence: file digests in [`content_hash`]'s scheme;
+/// commands are never re-run.
+pub struct NoteProbe;
+
+impl crate::evidence::Probe for NoteProbe {
+    fn file_sha256(&mut self, path: &str) -> Option<String> {
+        std::fs::read(path).ok().map(|bytes| content_hash(&bytes))
+    }
 }
 
 /// What a memory file is, by where it sits inside its store.
@@ -435,7 +410,7 @@ pub fn observe_tool(ctx: &crate::tools::ToolContext, name: &str, input: &serde_j
     mem.mark_acted();
     let ok = !outcome.is_error;
     let str_arg = |key: &str| input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let third_party = matches!(name, "WebFetch" | "WebSearch") || crate::mcp::McpManager::is_mcp_tool(name);
+    let third_party = crate::evidence::untrusted_tool(name) || crate::mcp::McpManager::is_mcp_tool(name);
     if third_party && ok {
         mem.taint();
     }

@@ -1086,7 +1086,12 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let log = ctx.state.observations.lock().unwrap();
         let permissions = ctx.permissions.clone();
         let outside = move |path: &Path| !permissions.within_workspace(path);
-        let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside };
+        let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
+        let pages = |url: &str, quote: &str| {
+            crate::research::citations::fetched_page(&ctx.session_id, url, &cache_root)
+                .map(|_| crate::research::citations::verify_one(url, quote, &ctx.session_id, &cache_root).0)
+        };
+        let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
         let mut mission = ctx.state.mission.lock().unwrap();
         let result = harness::apply_goal_update(&mut mission, input, &grounding);
         if let Some(mission) = mission.as_mut() {

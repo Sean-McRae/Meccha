@@ -215,10 +215,16 @@ pub fn inspect(base: &Path, rel: &str, text: &str, mtime_fallback: Option<DateTi
             _ => (raw, None),
         };
         let resolved = resolve_source(base, path);
-        match (std::fs::read(&resolved), hash) {
-            (Err(_), _) => stale = true,
-            (Ok(bytes), Some(hash)) => stale |= content_hash(&bytes) != hash,
-            (Ok(_), None) => {
+        if let Some(hash) = hash {
+            // A hashed source is evidence: re-check it the ground-truth way.
+            let evidence = crate::evidence::Evidence::File { path: resolved.display().to_string(), sha256: hash.to_string() };
+            let mut belief = crate::evidence::Belief::with_evidence("", rel, vec![evidence], false);
+            stale |= matches!(crate::evidence::recheck(&mut belief, &mut super::NoteProbe), crate::evidence::Recheck::Failed(_));
+            continue;
+        }
+        match std::fs::read(&resolved) {
+            Err(_) => stale = true,
+            Ok(_) => {
                 let modified = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok().map(DateTime::<Utc>::from);
                 if let (Some(modified), Some(since)) = (modified, updated.or(mtime_fallback)) {
                     stale |= modified > since;

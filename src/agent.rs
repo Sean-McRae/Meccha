@@ -1173,18 +1173,6 @@ impl Agent {
         }
         new_messages.extend(tail);
         self.messages = new_messages;
-        // Untrusted content stays a taint only while some of it is still in
-        // the kept part of the conversation.
-        {
-            let mut log = self.state.observations.lock().unwrap();
-            let still = self.messages.iter().flat_map(|m| &m.content).any(|b| match b {
-                Block::ToolUse { id, name, .. } => {
-                    crate::evidence::untrusted_tool(name) || log.get(id).is_some_and(|o| o.untrusted)
-                }
-                _ => false,
-            });
-            log.reset_taint(still);
-        }
         if let Some(session) = &mut self.session {
             let _ = session.set_summary(&summary);
             let _ = session.save_snapshot(&self.messages);
@@ -1593,6 +1581,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 let changed = if outcome.is_error { None } else { edited_file(&prepared.name, &prepared.input, cwd, mission) };
                 mission.measured.record(&observation, changed);
             }
+        }
+        // One taint for the session, shared with the memory layer.
+        if observation.untrusted {
+            self.state.memory.taint();
         }
         self.state.observations.lock().unwrap().record(observation);
     }

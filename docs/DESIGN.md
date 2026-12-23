@@ -1243,8 +1243,17 @@ whole goal, failing tests) or names files written that do not exist. The
 summary message keeps the user's requests verbatim first, then the ground
 truth and the handoff check, then `## Summary` (the handoff, labeled
 agent-claimed). The summarizer is told to reduce failures to lessons and
-tag claims observed or claimed. Untrusted taint is cleared at a shift
-unless untrusted results remain in the kept tail.
+tag claims observed or claimed. There is one session taint, the memory
+layer's (`SessionMemory::tainted`): web, search, MCP, `curl`/`wget` and
+outside-workspace reads set it, and while it is set a ledger fact without
+trusted evidence is recorded untrusted. Memory uses the same `Trust` and
+status types (`memory::Status` is `evidence::BeliefStatus`), and
+`notes::inspect` re-checks hashed note sources with `recheck` (through
+`memory::NoteProbe`, which digests in memory's short-hash scheme). A quote
+from a page the observation log has no text for is checked with
+`research::citations` against the page cache. The mission ledger and the
+measured line reach the model through `turn_context()`, never the system
+prompt.
 
 **API for other layers.**
 
