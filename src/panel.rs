@@ -228,6 +228,8 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "Agent" | "Task" => with("Delegating", target),
         "TodoWrite" => "Planning".to_string(),
         "MemorySearch" => with("Recalling", target),
+        "History" => "Reading the session history".to_string(),
+        "CodeMap" => "Mapping the code".to_string(),
         "Memory" => "Updating memory".to_string(),
         "Skill" => with("Using skill", target),
         other => {

@@ -1026,6 +1026,12 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "ExitPlanMode" => ("Exit plan mode".into(), String::new()),
         "ToolSearch" => ("ToolSearch".into(), flat(input_str(input, "query"))),
         "MemorySearch" => ("Recall".into(), format!("\"{}\"", flat(input_str(input, "query")))),
+        "History" => ("History".into(), {
+            let action = input_str(input, "action");
+            let detail = ["id", "pattern"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");
+            if detail.is_empty() { action.to_string() } else { format!("{action} · {}", flat(detail)) }
+        }),
+        "CodeMap" => ("CodeMap".into(), input.get("focus").and_then(|f| f.as_array()).map(|f| f.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
         "Memory" => ("Memory".into(), {
             let action = input_str(input, "action").replace('_', " ");
             let detail = ["text", "title", "key", "tried", "id"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");

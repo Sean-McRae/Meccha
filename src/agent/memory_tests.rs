@@ -272,3 +272,27 @@ fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
         Vec::new(),
     )
 }
+
+#[tokio::test]
+async fn fresh_subagents_get_memory_and_code_pointers_with_their_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pool.rs"), "pub struct ConnectionPool;\n").unwrap();
+    let root = crate::memory::project_root(dir.path());
+    crate::memory::registers::dead_end(&root, "raising the pool size to 64", "postgres max_connections is 50", &[], "main", crate::memory::Trust::Trusted).unwrap();
+    let server = MockServer::start(vec![
+        Reply::Tool { name: "Agent".into(), input: json!({"description": "pool", "prompt": "Find why ConnectionPool runs out under load; check the pool size.", "subagent_type": "Explore"}) },
+        Reply::Text("the pool is capped by max_connections".into()),
+        Reply::Text("Done.".into()),
+    ])
+    .await;
+    let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+    agent.run_turn("Investigate the pool.", &None).await;
+    let bodies = server.bodies.lock().unwrap();
+    let child = bodies.iter().find(|b| b.to_string().contains("Find why ConnectionPool")).expect("child request");
+    let first = child["messages"][0].to_string();
+    assert!(first.contains(crate::memory::pointers::HEADING) && first.contains("[d1] dead end") && first.contains("pool.rs"), "{first}");
+    // The parent's own conversation never carries the pointers.
+    for body in bodies.iter().filter(|b| b["messages"][0].to_string().contains("Investigate the pool.")) {
+        assert!(!body.to_string().contains(crate::memory::pointers::HEADING));
+    }
+}

@@ -27,6 +27,7 @@ pub mod episodes;
 pub mod history;
 pub mod jit;
 pub mod notes;
+pub mod pointers;
 pub mod recall;
 pub mod registers;
 pub mod search;

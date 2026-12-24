@@ -354,6 +354,12 @@ pub fn rank(files: &BTreeMap<String, FileTags>, focus: &Focus) -> (Vec<(String, 
             *def_rank.entry((f, def.name.as_str())).or_insert(0.0) += rank[f] / files[names[f]].defs.len().max(1) as f64;
         }
     }
+    // Definitions of the identifiers the focus names, even unreferenced.
+    for ident in &mentioned {
+        for &d in definers.get(ident).map(Vec::as_slice).unwrap_or(&[]) {
+            *def_rank.entry((d, ident)).or_insert(0.0) += rank[d];
+        }
+    }
     let mut ranked: Vec<(String, Def, f64)> = Vec::new();
     for ((file, ident), score) in &def_rank {
         if let Some(def) = files[names[*file]].defs.iter().find(|d| d.name == *ident) {

@@ -4716,8 +4716,11 @@ async fn run_subagent_inner(
     // which cancels its tools (stopping their commands' process groups)
     // and its own subagents.
     let stop_id = child_session_id.clone();
+    // A fresh child also gets the harness's memory and code-map pointers
+    // for its brief (a resumed one already has its context).
+    let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(&child.tool_context(), &prompt) };
     let turn = tokio::select! {
-        turn = child.run_turn(&prompt, &child_tx_opt) => Some(turn),
+        turn = child.run_turn(&brief, &child_tx_opt) => Some(turn),
         _ = crate::agent_control::wait_stop(&stop_id) => None,
     };
     child.event_tx = None;
