@@ -262,14 +262,14 @@ pub async fn run(args: TalkArgs, cwd: &Path, color: bool) -> Result<i32> {
 /// [`run`] against an explicit store and daemon (tests pass none).
 pub async fn run_with(store: &Store, args: TalkArgs, json: bool, color: bool, state: Option<&Path>, out: &mut dyn Write) -> Result<i32> {
     let who = args.who.clone().unwrap_or_else(|| YOU.to_string());
-    let width = if json { 0 } else { crate::theme::terminal_width() };
+    let width = if json { 0 } else { crate::theme::terminal_width().saturating_sub(2) };
     let emit = |out: &mut dyn Write, value: Value, text: String| -> Result<()> {
         if json {
             writeln!(out, "{}", serde_json::to_string_pretty(&value)?)?;
         } else {
-            write!(out, "{text}")?;
-            if !text.ends_with('\n') {
-                writeln!(out)?;
+            // Two columns in, as every `meccha` command prints.
+            for line in text.lines() {
+                writeln!(out, "{}{line}", if line.is_empty() { "" } else { "  " })?;
             }
         }
         Ok(())

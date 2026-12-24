@@ -1144,6 +1144,33 @@ pub fn parse_questions(input: &Value) -> Result<Vec<PendingQuestion>> {
     Ok(out)
 }
 
+/// How the result of a question asked during a mission starts.
+pub const QUESTIONS_RECORDED: &str = "Question(s) recorded";
+
+/// The questions named in [`ask`]'s result, in order: `(id, what becomes of
+/// it)`, for the screen.
+pub fn recorded_questions(output: &str) -> Vec<(&str, String)> {
+    let quoted = |line: &str| line.split('"').nth(1).unwrap_or("").to_string();
+    output
+        .lines()
+        .filter_map(|l| l.strip_prefix("- Q").map(|_| &l[2..]))
+        .filter_map(|line| {
+            let (id, rest) = line.split_once(' ')?;
+            let state = if rest.starts_with("(benign)") {
+                format!("assumed {}", quoted(rest))
+            } else if rest.starts_with("(critical") {
+                "waits for you".to_string()
+            } else {
+                match rest.split_once("(in ").and_then(|(_, r)| r.split_once(')')) {
+                    Some((left, _)) => format!("default {} in {left}", quoted(rest)),
+                    None => format!("deciding · default {}", quoted(rest)),
+                }
+            };
+            Some((id, state))
+        })
+        .collect()
+}
+
 /// Add questions to the mission: benign ones are assumed at once (their
 /// default is logged, never asked); the rest wait until `deadline_secs`
 /// from now (critical irreversible ones wait for the human with no
@@ -1185,7 +1212,7 @@ pub fn ask(mission: &mut Mission, mut questions: Vec<PendingQuestion>, deadline_
         mission.ext.questions.push(q.clone());
     }
     mission.touch();
-    let mut out = String::from("Question(s) recorded; this call does not wait for an answer.\n");
+    let mut out = format!("{QUESTIONS_RECORDED}; this call does not wait for an answer.\n");
     for line in lines {
         out.push_str(&format!("- {line}\n"));
     }
@@ -1365,8 +1392,8 @@ pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: 
     let summary = held_summary(tool, input);
     if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && h.input == *input) {
         return format!(
-            "Held for the user: {} is already queued as {} ({}). It did not run. Do not retry it or work around it; continue with everything else.",
-            existing.summary, existing.id, existing.reason
+            "{}\nIt is already queued and did not run. Do not retry it or work around it; continue with everything else.",
+            held_line(&existing.id, &existing.summary, &existing.reason)
         );
     }
     mission.ext.record("held", "harness", &format!("{id} {summary}: {reason}"));
@@ -1382,8 +1409,24 @@ pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: 
     });
     mission.touch();
     format!(
-        "Held for the user: {summary} {reason}. During a mission no one takes irreversible or external actions in the user's absence, so it did not run; it is queued as {id} for the user to approve or deny (/mission held), and they were notified. Do not retry it or work around it; continue with everything else and prepare so it can be applied the moment it is approved."
+        "{}\nDuring a mission no one takes irreversible or external actions in the user's absence, so it did not run; it is queued as {id} for the user to approve or deny (/mission held), and they were notified. Do not retry it or work around it; continue with everything else and prepare so it can be applied the moment it is approved.",
+        held_line(id, &summary, reason)
     )
+}
+
+const HELD_FOR_USER: &str = "Held for the user";
+
+/// The first line of a held call's result: the queue id, what it was, why.
+pub fn held_line(id: &str, summary: &str, reason: &str) -> String {
+    format!("{HELD_FOR_USER} ({id}): {summary} — {}", reason.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Read [`held_line`] back from a tool result: `(id, reason)`.
+pub fn parse_held_line(output: &str) -> Option<(&str, &str)> {
+    let rest = output.lines().next()?.strip_prefix(HELD_FOR_USER)?.strip_prefix(" (")?;
+    let (id, rest) = rest.split_once("): ")?;
+    let (_, reason) = rest.rsplit_once(" — ")?;
+    Some((id, reason))
 }
 
 pub fn held_summary(tool: &str, input: &Value) -> String {
@@ -1504,17 +1547,40 @@ pub fn control(key: &str, control: Control) {
 
 /// Deliver the human's answer to question `id` of the mission whose root
 /// is bound as `key`: a reply in the question's thread on Talk.
-pub fn answer(key: &str, id: &str, text: &str) -> Result<()> {
+pub fn answer(key: &str, id: &str, text: &str) -> Result<u64> {
     let binding = crate::talk::binding(key).ok_or_else(|| anyhow!("no mission is running here"))?;
     let thread = crate::talk::question_thread(&binding.store, id, "").ok_or_else(|| anyhow!("no question {id}"))?;
-    binding.store.post(crate::talk::Post {
+    let posted = binding.store.post(crate::talk::Post {
         author: crate::talk::YOU.into(),
         text: text.to_string(),
         reply_to: Some(thread),
         data: Some(crate::talk::Data::Answer { question: id.to_ascii_uppercase(), answer: text.to_string() }),
         ..Default::default()
     })?;
-    Ok(())
+    Ok(posted.msg.id)
+}
+
+static ACKNOWLEDGED: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+/// Message `id` of `store` said nothing new to whoever it is delivered to:
+/// an answer or press confirmed on screen when it was given (`ctrl+g`), or
+/// the record of a held action the agent was already told about. Its
+/// delivery needs no line of its own.
+pub fn acknowledge(store: &crate::talk::Store, id: u64) {
+    ACKNOWLEDGED.lock().unwrap().push((store.dir.clone(), id));
+}
+
+pub fn acknowledged(store: &crate::talk::Store, id: u64) -> bool {
+    ACKNOWLEDGED.lock().unwrap().iter().any(|(dir, i)| *i == id && *dir == store.dir)
+}
+
+/// The mission is done: questions no one answered are moot. Returns them.
+pub fn close_questions(mission: &mut Mission) -> Vec<PendingQuestion> {
+    let open: Vec<PendingQuestion> = mission.ext.questions.iter().filter(|q| q.is_pending()).cloned().collect();
+    for q in mission.ext.questions.iter_mut().filter(|q| q.is_pending()) {
+        q.status = "moot".into();
+    }
+    open
 }
 
 pub fn drain_controls(keys: &[&str]) -> Vec<Control> {
@@ -1557,7 +1623,7 @@ pub fn live_command(message: &str) -> Option<Result<(), String>> {
                     control_main(Control::OpenQuestions);
                     Some(Ok(()))
                 }
-                [id, text @ ..] if !text.is_empty() => Some(answer(MAIN, id, &text.join(" ")).map_err(|e| format!("{e:#}"))),
+                [id, text @ ..] if !text.is_empty() => Some(answer(MAIN, id, &text.join(" ")).map(|_| ()).map_err(|e| format!("{e:#}"))),
                 _ => Some(Err("/answer Q1 <option or text> · /answer opens the questions".to_string())),
             }
         }
@@ -1576,45 +1642,7 @@ pub fn quick_request(message: &str) -> Option<&str> {
     QUICK_PREFIXES.iter().find_map(|p| trimmed.strip_prefix(p).map(str::trim)).filter(|r| !r.is_empty())
 }
 
-// ───────────────────────────── the pending-questions view ─────────────────────────────
-
-static VIEW: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Publish the pending questions for the live region (one short line each).
-pub fn publish_view(mission: Option<&Mission>) {
-    let rows = mission.map(view_rows).unwrap_or_default();
-    *VIEW.lock().unwrap() = rows;
-}
-
-/// One line: `? 2 for you · Q1 Database: default Postgres in 4m · /inbox`.
-pub fn view_rows(mission: &Mission) -> Vec<String> {
-    let questions = mission.ext.pending_questions();
-    let held = mission.ext.pending_held().len();
-    let unseen = mission.ext.unseen_decisions().len();
-    let total = questions.len() + held + unseen;
-    if total == 0 {
-        return Vec::new();
-    }
-    let mut row = format!("? {total} for you");
-    if let Some(q) = questions.first() {
-        let when = if q.status == "awaiting_human" {
-            "needs you".to_string()
-        } else {
-            let left = q.remaining_secs();
-            if left > 0 { format!("default {} in {}", q.default, short_duration(left)) } else { format!("deciding · default {}", q.default) }
-        };
-        row.push_str(&format!(" · {} {}: {when}", q.id, q.header));
-    } else if held > 0 {
-        row.push_str(&format!(" · {held} held"));
-    }
-    row.push_str(" · /inbox");
-    vec![row]
-}
-
-/// The rows the live region shows under the status line.
-pub fn view() -> Vec<String> {
-    VIEW.lock().unwrap().clone()
-}
+// ───────────────────────────── the questions dialog ─────────────────────────────
 
 /// The questions as AskUserQuestion input, for the interactive dialog.
 pub fn dialog_input(questions: &[&PendingQuestion]) -> Value {
@@ -1706,6 +1734,27 @@ mod tests {
     }
 
     #[test]
+    fn a_question_and_a_held_call_read_back_for_the_screen() {
+        let mut m = mission();
+        let qs = parse_questions(&json!({"questions": [
+            {"question": "Tabs or spaces?", "header": "Indent", "options": [{"label": "spaces"}, {"label": "tabs"}], "impact": "benign"},
+            {"question": "Drop it?", "header": "Prod", "options": [{"label": "keep"}, {"label": "drop"}], "impact": "critical", "reversible": false},
+            {"question": "Which store?", "header": "Store", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}
+        ]}))
+        .unwrap();
+        let text = ask(&mut m, qs.clone(), 300, false);
+        let states: Vec<String> = recorded_questions(&text).into_iter().map(|(id, s)| format!("{id} {s}")).collect();
+        assert_eq!(states, ["Q1 assumed spaces", "Q2 waits for you", "Q3 default SQLite in 5m"], "{text}");
+        let now = ask(&mut m, vec![qs[2].clone()], 0, true);
+        assert_eq!(recorded_questions(&now)[0].1, "deciding · default SQLite", "{now}");
+        let held = hold(&mut m, "h1a2", "Bash", &json!({"command": "git push"}), "pushes to a\nremote");
+        assert_eq!(parse_held_line(&held), Some(("h1a2", "pushes to a remote")), "{held}");
+        let again = hold(&mut m, "h9", "Bash", &json!({"command": "git push"}), "x");
+        assert_eq!(parse_held_line(&again).unwrap().0, "h1a2", "the one already queued");
+        assert_eq!(parse_held_line("Held for the user (not run):"), None);
+    }
+
+    #[test]
     fn compound_questions_and_foreign_defaults_are_refused() {
         let compound = json!({"questions": [{"question": "Which db? And which port?", "header": "Db", "options": [{"label": "a"}, {"label": "b"}]}]});
         assert!(parse_questions(&compound).unwrap_err().to_string().contains("split it"));
@@ -1734,7 +1783,6 @@ mod tests {
         assert!(due_questions(&m).is_empty(), "nothing is due before the deadline");
         m.ext.questions[2].deadline_at = "2000-01-01T00:00:00Z".into();
         assert_eq!(due_questions(&m).len(), 1);
-        assert_eq!(view_rows(&m), vec!["? 2 for you · Q2 Prod: needs you · /inbox".to_string()], "one line for the live region");
     }
 
     #[test]

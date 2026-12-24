@@ -337,11 +337,14 @@ pub fn repl_error_hint(message: &str) -> Option<String> {
 /// `✗ message` + muted detail lines + muted hint, for stderr.
 pub fn error_block(message: &str, details: &[String], color: bool) -> String {
     let shown = capitalize(&friendly_error(message));
-    let mut out = format!(
-        "  {} {}\n",
-        theme::paint_hex(theme::ERROR, theme::glyph::CROSS, color),
-        shown
-    );
+    // Wrapped under its own text on a terminal, whole when captured.
+    let room = std::io::IsTerminal::is_terminal(&std::io::stderr()).then(|| theme::content_width().saturating_sub(5).max(20));
+    let rows = |text: &str| -> Vec<String> { text.lines().flat_map(|l| room.map_or(vec![l.to_string()], |w| theme::wrap_plain(l, w))).collect() };
+    let mut out = String::new();
+    for (i, row) in rows(&shown).iter().enumerate() {
+        let lead = if i == 0 { format!("  {} ", theme::paint_hex(theme::ERROR, theme::glyph::CROSS, color)) } else { "    ".to_string() };
+        out.push_str(&format!("{lead}{row}\n"));
+    }
     for detail in details {
         let detail = friendly_error(detail);
         if detail.trim().is_empty() || shown.contains(detail.trim()) {
@@ -354,7 +357,9 @@ pub fn error_block(message: &str, details: &[String], color: bool) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     if let Some(hint) = error_hint(&all).or_else(|| error_hint(&shown)) {
-        out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, &hint, color)));
+        for row in rows(&hint) {
+            out.push_str(&format!("    {}\n", theme::paint_hex(theme::MUTED, &row, color)));
+        }
     }
     out
 }
@@ -1273,13 +1278,16 @@ pub fn finished_tool_block(
     width: usize,
     color: bool,
 ) -> Vec<String> {
-    let (bullet, rows) = match denial_rows(name, output, width, color) {
+    let (note, output) = split_approval_note(output);
+    let (bullet, mut rows) = match denial_rows(name, output, width, color) {
         Some(denied) => denied,
-        None => (
-            if is_error { theme::ERROR } else { theme::SUCCESS },
-            tool_result_block_rows(name, input, output, is_error, cwd, width, false, color),
-        ),
+        None => (result_bullet(output, is_error), tool_result_block_rows(name, input, output, is_error, cwd, width, false, color)),
     };
+    // What the dialog left under the call when it was approved with a note.
+    if let Some(note) = note {
+        let shown = theme::truncate_visible(&flat(note), width.saturating_sub(20).max(20));
+        rows.splice(0..0, under(vec![theme::paint_hex(theme::MUTED, &format!("Approved · \"{shown}\""), color)], color));
+    }
     let mut block = vec![tool_header(name, input, cwd, creates, bullet, width, color)];
     block.extend(rows);
     block
@@ -1380,6 +1388,11 @@ impl ResultCtx<'_> {
 /// Rows under a tool header (already connected with `⎿`).
 fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String> {
     let out = output.trim_end();
+    // Not a failure: it waits for the user.
+    if let Some((_, reason)) = crate::mission::parse_held_line(out) {
+        let row = format!("{}{}", theme::paint_hex(theme::WARNING, "Held for you", ctx.color), ctx.muted(&format!(" · {}", flat(reason))));
+        return under(vec![clip(&row, ctx.width)], ctx.color);
+    }
     let rows = match ctx.name {
         "Bash" => bash_rows(ctx, out, is_error),
         _ if is_error => error_rows(ctx, out),
@@ -1395,6 +1408,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "WebFetch" => web_fetch_rows(ctx, out),
         "Browser" => vec![theme::paint_hex(theme::TEXT, &clip(&crate::tools::browser::result_summary(out), ctx.width), ctx.color)],
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
+        "AskUserQuestion" if out.starts_with(crate::mission::QUESTIONS_RECORDED) => question_rows(ctx, out),
         // These outputs are instructions to the model; the user sees what changed.
         "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],
         "ExitPlanMode" if out.contains("auto-accepted") => vec![ctx.muted("Plan approved · edits auto-accepted")],
@@ -1409,6 +1423,39 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         _ => generic_rows(ctx, out),
     };
     under(rows, ctx.color)
+}
+
+/// A mission's questions, asked without waiting: each one with what
+/// becomes of it (`Q1 Which store? · default SQLite in 5m`).
+fn question_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
+    let asked = ctx.input.get("questions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    asked
+        .iter()
+        .zip(crate::mission::recorded_questions(out))
+        .map(|(q, (id, state))| {
+            let state = format!(" · {state}");
+            let room = ctx.width.saturating_sub(theme::str_width(&state) + theme::str_width(id) + 1).max(12);
+            format!("{} {}{}", theme::paint_hex(theme::LAVENDER, id, ctx.color), theme::paint_hex(theme::TEXT, &clip(&flat(input_str(q, "question")), room), ctx.color), ctx.muted(&state))
+        })
+        .collect()
+}
+
+/// The user's note on their approval leads a result; the dialog showed it
+/// already: `(note, the tool's own output)`.
+fn split_approval_note(output: &str) -> (Option<&str>, &str) {
+    match output.strip_prefix(crate::ui::USER_APPROVED_NOTE_PREFIX).and_then(|rest| rest.split_once("\n\n")) {
+        Some((note, rest)) => (Some(note.trim()), rest),
+        None => (None, output),
+    }
+}
+
+/// The colour of a finished call's bullet.
+fn result_bullet(output: &str, is_error: bool) -> &'static str {
+    match is_error {
+        true if crate::mission::parse_held_line(output).is_some() => theme::WARNING,
+        true => theme::ERROR,
+        false => theme::SUCCESS,
+    }
 }
 
 fn error_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
@@ -2096,7 +2143,7 @@ fn goal_rows(ctx: &ResultCtx) -> Vec<String> {
     }
     let list_len = |key: &str| input.get(key).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
     match input_str(input, "status") {
-        "done" => rows.push(theme::paint_hex(theme::SUCCESS, "Goal met", color)),
+        "done" => rows.push(theme::paint_hex(theme::SUCCESS, "Marked done", color)),
         "blocked" => {
             let blocker = input
                 .get("blockers")
@@ -3986,6 +4033,7 @@ impl InteractiveUi {
         if tool.name == "TodoWrite" && !is_error {
             self.active_form = current_active_form(&tool.input);
         }
+        let (_, output) = split_approval_note(output);
         // The Write tool says whether it created or overwrote the file.
         if output.starts_with("Created ") {
             tool.creates = true;
@@ -4012,7 +4060,7 @@ impl InteractiveUi {
         let rows = progress.unwrap_or_else(|| {
             tool_result_block_rows(&tool.name, &tool.input, output, is_error, &cwd, width, self.opts.verbose, self.color)
         });
-        let bullet = if is_error { theme::ERROR } else { theme::SUCCESS };
+        let bullet = result_bullet(output, is_error);
         let header = self.header_for(&tool, bullet);
         if self.header_adjacent(&tool) {
             // The header is still the last line: repaint its bullet in place
@@ -4527,13 +4575,13 @@ impl InteractiveUi {
         };
         let verb = format!("{}…", verb.trim_end_matches('…').trim_end_matches("..."));
         // Waiting out an outage: the reason and a countdown replace the verb.
-        let verb = match &self.retry {
-            Some((reason, _, at)) => {
-                let left = at.saturating_duration_since(self.now());
-                let secs = if left.is_zero() { None } else { Some(left.as_millis().div_ceil(1000) as u64) };
-                retry_countdown(reason, secs)
-            }
-            None => verb,
+        let countdown = self.retry.as_ref().map(|(_, _, at)| {
+            let left = at.saturating_duration_since(self.now());
+            retry_countdown("", (!left.is_zero()).then(|| left.as_millis().div_ceil(1000) as u64))
+        });
+        let verb = match (&self.retry, &countdown) {
+            (Some((reason, _, _)), Some(when)) => format!("{reason}{when}"),
+            _ => verb,
         };
         // (priority, hint): the elapsed time always stays and "esc to
         // interrupt" goes last; the rest drop lowest priority first.
@@ -4592,7 +4640,14 @@ impl InteractiveUi {
             verb
         } else {
             let room = width.saturating_sub(2 + paren_w(&hints)).max(MIN_VERB.min(verb_w));
-            theme::truncate_visible(&verb, room)
+            // Short of room, a retry keeps its countdown: the reason is cut.
+            match (&self.retry, &countdown) {
+                (Some((reason, _, _)), Some(when)) if room >= theme::str_width(when) + 6 => {
+                    format!("{}{when}", theme::truncate_visible(reason, room - theme::str_width(when)))
+                }
+                (Some(_), Some(when)) => theme::truncate_visible(when.trim_start_matches(" · "), room),
+                _ => theme::truncate_visible(&verb, room),
+            }
         };
         let shimmer_pos = (elapsed_ms / 90) as usize % (verb.chars().count() + 12);
         let verb_styled: String = if color {
@@ -4794,17 +4849,11 @@ impl InteractiveUi {
             let text = format!("↳ after turn: {}", flat(&queued));
             rows.push(theme::paint_hex(theme::MUTED, &clip(&text, width.saturating_sub(2)), color));
         }
-        // Questions waiting for the user and actions held for them: they
-        // can answer any time, mid-turn included.
-        let local = crate::mission::view();
-        for row in &local {
-            rows.push(theme::paint_hex(theme::WARNING, &clip(row, width.saturating_sub(2)), color));
-        }
-        // What waits elsewhere (attached daemon missions, a background
-        // agent's dialog): one line.
-        let elsewhere: Vec<crate::attention::Item> = crate::attention::needs_you().into_iter().filter(|i| !i.mission.is_empty()).collect();
-        if let Some(line) = crate::attention::styled_line(&elsewhere, chrono::Utc::now(), color) {
-            rows.push(theme::truncate_visible(&line, width.saturating_sub(2)));
+        // What needs the user, here or in an attached mission: one line,
+        // and they can act on it any time, mid-turn included.
+        let needing = crate::attention::needs_you();
+        if let Some(line) = crate::attention::styled_line(&needing, chrono::Utc::now(), width.saturating_sub(2), color) {
+            rows.push(line);
         }
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
@@ -4818,13 +4867,8 @@ impl InteractiveUi {
         if let Some((buffer, cursor_at, queued)) = steer {
             let armed = crate::panel::stop_armed().map(|id| format!("Press ctrl+x again to stop {}", crate::panel::name_of(&id)));
             let idle = buffer.is_empty() && queued == 0;
-            let attention = idle && !focused && crate::attention::oldest().is_some();
             let hint = if focused {
                 armed.as_deref().or(Some("↑↓ select · space to peek · enter to view · esc to go back"))
-            } else if attention && panel.rows.len() > 2 {
-                Some("ctrl+g to go · ↓ to view agents")
-            } else if attention {
-                Some("ctrl+g to go")
             } else if panel.rows.len() > 2 && idle {
                 Some("↓ to view agents")
             } else {
@@ -5883,6 +5927,44 @@ mod tests {
             assert_eq!(headers, 1, "{rows:#?}");
             assert!(rows.iter().any(|r| r.contains("Interrupted")), "{rows:#?}");
         }
+    }
+
+    #[test]
+    fn a_narrow_retry_line_keeps_its_countdown() {
+        let mut ui = test_ui();
+        ui.retry = Some(("Can't reach 127.0.0.1:18931 (connection refused)".into(), 3, ui.now() + std::time::Duration::from_secs(16)));
+        for width in [40, 50, 60, 78, 120] {
+            let line = ui.status_line(width);
+            assert!(theme::str_width(&line) <= width, "{width}: {line}");
+            assert!(line.contains("retrying in 1"), "{width}: {line}");
+        }
+        assert!(ui.status_line(78).contains("Can't reach"), "{}", ui.status_line(78));
+    }
+
+    #[test]
+    fn mission_questions_and_held_calls_read_as_what_they_are_for_the_user() {
+        let mut mission = crate::harness::Mission::new("Cache");
+        let input = serde_json::json!({"questions": [{"question": "Which store should the cache use?", "header": "Store", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}]});
+        let asked = crate::mission::ask(&mut mission, crate::mission::parse_questions(&input).unwrap(), 300, false);
+        let rows = finished_tool_block("AskUserQuestion", &input, &asked, false, false, Path::new("/w"), 80, false);
+        assert_eq!(rows, ["● Question", "  ⎿  Q1 Which store should the cache use? · default SQLite in 5m"]);
+        let narrow = tool_result_block_rows("AskUserQuestion", &input, &asked, false, Path::new("/w"), 50, false, false);
+        assert!(narrow[0].contains("default SQLite in 5m"), "the subject is cut, not the time: {narrow:?}");
+        let push = serde_json::json!({"command": "git push"});
+        let held = crate::mission::hold(&mut mission, "h1a2", "Bash", &push, "pushes to a remote");
+        let rows = finished_tool_block("Bash", &push, &held, true, false, Path::new("/w"), 80, false);
+        assert_eq!(rows[1..], ["  ⎿  Held for you · pushes to a remote"]);
+        assert_eq!(result_bullet(&held, true), theme::WARNING, "it waits; it did not fail");
+    }
+
+    #[test]
+    fn an_approval_note_is_shown_once_and_not_as_output() {
+        let input = serde_json::json!({"command": "echo hi"});
+        let out = format!("{} careful\n\nhi", crate::ui::USER_APPROVED_NOTE_PREFIX);
+        assert_eq!(split_approval_note(&out), (Some("careful"), "hi"));
+        assert_eq!(split_approval_note("hi"), (None, "hi"));
+        let rows = finished_tool_block("Bash", &input, &out, false, false, Path::new("/w"), 80, false).join("\n");
+        assert!(rows.contains("Approved · \"careful\"") && !rows.contains("User approved with a note"), "{rows}");
     }
 
     #[test]

@@ -145,7 +145,9 @@ async fn a_hidden_rubric_is_sealed_from_the_worker_and_given_to_the_auditor() {
         tool("Bash", json!({"command": "echo 'Use --fast to skip checks.' >> README.md"})),
         tool("GoalUpdate", json!({"criteria": [{"text": "the README explains the --fast flag", "status": "done", "proof": [{"file": "README.md", "quote": "Use --fast to skip checks."}]}], "status": "done"})),
         text("Done."),
-        text("AUDIT: MET\nVerified: README\nASSERTIONS:\n- R1 | passed | README.md line 2"),
+        // "none" is the report's last line: the resume trailer Meccha adds to a
+        // subagent's result is not an omitted requirement.
+        text("AUDIT: MET\nVerified: README\nASSERTIONS:\n- R1 | passed | README.md line 2\nOmitted requirements: none"),
     ])
     .await;
     server.side.lock().unwrap().insert(0, (crate::autonomy::rubric::MARKER.into(), text("Looked at README.md.\nRUBRIC:\n- C1 | README.md mentions that --fast skips checks | README.md")));

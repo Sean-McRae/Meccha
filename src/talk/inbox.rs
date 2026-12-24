@@ -30,6 +30,10 @@ pub struct Row {
     pub detail: String,
     /// Unacked items for the reader in it.
     pub unread: usize,
+    /// It waits on the reader: a question to answer, an action to decide,
+    /// an ask. Otherwise it is there to look at (a decision made without
+    /// them, a report).
+    pub needs_you: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -47,6 +51,23 @@ pub struct Overview {
 impl Overview {
     pub fn is_empty(&self) -> bool {
         self.for_you.is_empty() && self.activity.is_empty() && self.agents.is_empty() && self.unverified.is_empty()
+    }
+    /// `2 need you · 1 to review`, `nothing for you`: the counts, named as
+    /// the footer names them.
+    pub fn summary(&self) -> String {
+        let needs = self.needs_you();
+        let review = self.for_you.len() - needs;
+        let mut parts = Vec::new();
+        if needs > 0 {
+            parts.push(format!("{needs} need{} you", if needs == 1 { "s" } else { "" }));
+        }
+        if review > 0 {
+            parts.push(format!("{review} to review"));
+        }
+        if parts.is_empty() { "nothing for you".to_string() } else { parts.join(" · ") }
+    }
+    pub fn needs_you(&self) -> usize {
+        self.for_you.iter().filter(|r| r.needs_you).count()
     }
     /// Rows in picker order (for you first).
     pub fn rows(&self) -> Vec<&Row> {
@@ -81,6 +102,7 @@ pub fn countdown(q: &crate::mission::PendingQuestion) -> String {
         "answered" => format!("answered: {}", q.answer),
         "decided" => format!("decided: {}", q.decision),
         "assumed" => format!("assumed: {}", q.default),
+        "moot" => "no longer needed".to_string(),
         _ => {
             let left = q.remaining_secs();
             if left > 0 {
@@ -92,6 +114,21 @@ pub fn countdown(q: &crate::mission::PendingQuestion) -> String {
     }
 }
 
+/// A question as it stands: the mission's own record when the caller has
+/// it, and answered as soon as the human replied in its thread.
+fn current(f: &Folded, thread: ThreadId, question: &crate::mission::PendingQuestion, live_questions: &[crate::mission::PendingQuestion]) -> crate::mission::PendingQuestion {
+    let mut q = live_questions.iter().find(|q| q.id == question.id && q.asked_at == question.asked_at).unwrap_or(question).clone();
+    if q.is_pending() {
+        if let Some(answer) = f.threads.get(&thread).and_then(|t| f.answer_in(t)) {
+            q.status = "answered".into();
+            q.answer = answer;
+        } else if f.threads.get(&thread).is_some_and(|t| t.closed.is_some()) {
+            q.status = "moot".into();
+        }
+    }
+    q
+}
+
 /// The freshest state of a thread's typed top message: a question's
 /// status comes from the mission when the caller has it.
 fn row_detail(f: &Folded, t: &ThreadState, reader: &str, live_questions: &[crate::mission::PendingQuestion]) -> String {
@@ -100,12 +137,11 @@ fn row_detail(f: &Folded, t: &ThreadState, reader: &str, live_questions: &[crate
     let mut parts: Vec<String> = Vec::new();
     match top.and_then(|m| m.data.as_ref()) {
         Some(Data::Ask { question }) => {
-            let q = live_questions.iter().find(|q| q.id == question.id && q.asked_at == question.asked_at).unwrap_or(question);
-            parts.push(countdown(q));
+            parts.push(countdown(&current(f, t.id, question, live_questions)));
         }
         Some(Data::Held { action }) => {
             parts.push(match f.pressed.get(&t.id) {
-                Some((a, by, _)) => format!("{a} by @{by}"),
+                Some((a, by, _)) => format!("{} by {}", past(a), person(by)),
                 None if action.status != "pending" && !action.status.is_empty() => action.status.clone(),
                 None => "[Approve] [Deny]".to_string(),
             });
@@ -193,9 +229,11 @@ fn overview_raw(store: &Store, reader: &str, live_questions: &[crate::mission::P
             let (n, addressed) = unread.get(&t.id).copied().unwrap_or((0, false));
             let waits_on_reader = t.is_open() && t.waiting_on.as_ref().is_some_and(|(w, _)| w == reader);
             let pending_action = t.messages.iter().filter_map(|m| f.messages.get(m)).any(|m| !f.pressed.contains_key(&m.id) && m.actions.iter().any(|a| a.for_.iter().any(|w| w == reader)) && action_live(f, m));
-            let row = Row { thread: t.id, glyph: glyph_of(&top.and_then(|m| m.data.clone())), title: title_of(f, t), detail: row_detail(f, t, reader, live_questions), unread: n };
+            let row = Row { thread: t.id, glyph: glyph_of(&top.and_then(|m| m.data.clone())), title: title_of(f, t), detail: row_detail(f, t, reader, live_questions), unread: n, needs_you: waits_on_reader };
             if addressed || waits_on_reader || pending_action {
-                for_you.push(row);
+                // What waits on the reader first.
+                let at = if waits_on_reader { for_you.iter().take_while(|r: &&Row| r.needs_you).count() } else { for_you.len() };
+                for_you.insert(at, row);
             } else if ((t.is_open() && t.channel != "findings") || n > 0) && activity.len() < 12 {
                 activity.push(row);
             }
@@ -242,12 +280,15 @@ pub fn overview_lines(o: &Overview) -> Vec<Line> {
         out.push((Tone::Muted, "  Nothing yet. Mission questions, decisions made without you and held actions land here, with agents' asks to each other below them.".into()));
         return out;
     }
-    let n = o.for_you.len();
-    out.push((Tone::Heading, if n == 0 { "Inbox · nothing for you".to_string() } else { format!("Inbox · {n} for you") }));
-    if !o.for_you.is_empty() {
+    out.push((Tone::Heading, format!("Inbox · {}", o.summary())));
+    for (title, needs) in [("  Needs you", true), ("  To review", false)] {
+        let rows: Vec<&Row> = o.for_you.iter().filter(|r| r.needs_you == needs).collect();
+        if rows.is_empty() {
+            continue;
+        }
         out.push((Tone::Muted, String::new()));
-        out.push((Tone::Accent, "  For you".into()));
-        for r in &o.for_you {
+        out.push((Tone::Accent, title.into()));
+        for r in rows {
             out.push((Tone::Text, row_line(r)));
         }
     }
@@ -312,6 +353,20 @@ pub fn unverified_line(r: &super::store::Unverified) -> String {
     format!("· {} ({why}){claimed}{text}", r.kind)
 }
 
+/// What a pressed action did, in the past tense.
+fn past(action: &str) -> &str {
+    match action {
+        "approve" => "approved",
+        "deny" => "denied",
+        "keep" => "kept",
+        other => other,
+    }
+}
+
+fn person(name: &str) -> String {
+    if name == super::YOU { name.to_string() } else { format!("@{name}") }
+}
+
 pub fn row_line(r: &Row) -> String {
     let unread = if r.unread > 0 { format!(" ({} new)", r.unread) } else { String::new() };
     format!("    {} t{} {}{unread} · {}", r.glyph, r.thread, r.title, r.detail)
@@ -341,7 +396,7 @@ fn thread_lines_raw(store: &Store, thread: ThreadId, reader: &str, live_question
         out.push((Tone::Heading, head));
         let mut status = Vec::new();
         status.push(match &t.closed {
-            Some((by, at)) => format!("closed by @{by} {}", crate::mission::clock(at)),
+            Some((by, at)) => format!("closed by {} {}", person(by), crate::mission::clock(at)),
             None => "open".into(),
         });
         if let Some((who, what)) = &t.waiting_on {
@@ -376,7 +431,7 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
     let ind = "    ";
     match &m.data {
         Some(Data::Ask { question }) => {
-            let q = live_questions.iter().find(|q| q.id == question.id && q.asked_at == question.asked_at).unwrap_or(question);
+            let q = &current(f, m.thread, question, live_questions);
             out.push((Tone::Text, format!("{ind}{} {}", q.id, q.question)));
             for (i, o) in q.options.iter().enumerate() {
                 let default = if o.label == q.default { "  (default)" } else { "" };

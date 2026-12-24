@@ -140,7 +140,7 @@ impl Agent {
         }));
         let Some((sig, criteria, prompt)) = need else { return };
         let input = json!({
-            "description": "Write the hidden audit rubric",
+            "description": "Audit rubric",
             "prompt": prompt,
             "subagent_type": "Explore",
             "max_turns": 16,
@@ -405,10 +405,10 @@ impl Agent {
         let reserve_left = mission.autonomy.reserve_secs > 0 && !crate::mission::over_budget(mission);
         let (report, inputs) = if reserve_left && *audits == 0 {
             *audits += 1;
-            let inputs = self.gather_audit_inputs(tx).await;
+            let mut inputs = self.gather_audit_inputs(tx).await;
             self.emit_tx(tx, AgentEvent::Notice("Wrapping up · the reserved time goes to the independent audit".to_string()));
             let started = Instant::now();
-            let report = match self.audited(tx, final_text, &inputs, 0).await {
+            let report = match self.audited(tx, final_text, &mut inputs, 0).await {
                 Some((report, model)) => {
                     let (gaps, assertions, omitted) = audit::report_gaps(&report, &inputs);
                     let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
@@ -479,11 +479,11 @@ impl Agent {
 
     /// Run one audit round: pre-registered expectations (one call without
     /// tools), then the auditor on the chosen model. Returns the report and
-    /// the model used.
-    pub(super) async fn audited(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &str, inputs: &harness::AuditInputs, round: usize) -> Option<(String, String)> {
+    /// the model used. The expectations go into `inputs.plan`: the caller
+    /// holds the report to them.
+    pub(super) async fn audited(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &str, inputs: &mut harness::AuditInputs, round: usize) -> Option<(String, String)> {
         let knobs = self.knobs();
         let model = audit::choose_model(&self.runtime.loaded.settings.autonomy.audit_models, &self.model, round);
-        let mut inputs = inputs.clone();
         if knobs.preregister {
             let state = self.harness_state();
             let request = ChatRequest {
@@ -506,7 +506,7 @@ impl Agent {
         if model.is_some() {
             self.emit_tx(tx, AgentEvent::Notice(format!("The audit runs on {used} (a configured audit model)")));
         }
-        self.run_mission_audit(tx, final_text, &inputs, model).await.map(|r| (r, used))
+        self.run_mission_audit(tx, final_text, inputs, model).await.map(|r| (r, used))
     }
 
     /// Keep the audit round in the ledger.

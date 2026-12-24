@@ -66,6 +66,7 @@ impl Daemon {
             })
             .collect();
         let mut items = crate::attention::daemon_items(&missions);
+        crate::attention::drop_decided(&mut items);
         crate::attention::sort(&mut items);
         items
     }
@@ -104,7 +105,9 @@ impl Daemon {
                     ..Default::default()
                 })?;
             }
-            None => crate::mission::answer(&session, &question.id, text)?,
+            None => {
+                crate::mission::answer(&session, &question.id, text)?;
+            }
         }
         self.update(id, |r| r.event("answer", format!("{} answered by the human: {text}", question.id)));
         if !self.live.lock().unwrap().contains_key(id) {
@@ -124,9 +127,12 @@ impl Daemon {
     pub fn held(self: &Arc<Self>, id: &str, h: &str, approve: bool) -> Result<()> {
         let record = self.mission(id).ok_or_else(|| anyhow!("no mission '{id}'"))?;
         let dir = record.session_dir.clone().ok_or_else(|| anyhow!("that mission has not started yet"))?;
-        let in_file = super::super::held::pending(&dir).into_iter().find(|a| a.id.eq_ignore_ascii_case(h));
+        let queued = super::super::held::pending(&dir);
         let ledger = self.ledger(&record);
-        let mirrored = ledger.as_ref().and_then(|l| l.ext.held.iter().find(|x| x.id.eq_ignore_ascii_case(h) && x.status == "pending").cloned());
+        let mirror: Vec<crate::mission::HeldAction> = ledger.as_ref().map(|l| l.ext.held.iter().filter(|x| x.status == "pending").cloned().collect()).unwrap_or_default();
+        let h = super::super::held::named(queued.iter().map(|a| a.id.as_str()).chain(mirror.iter().map(|a| a.id.as_str())), h).unwrap_or_else(|| h.to_string());
+        let in_file = queued.into_iter().find(|a| a.id == h);
+        let mirrored = mirror.into_iter().find(|x| x.id == h);
         let (hid, tool, label) = match (&in_file, &mirrored) {
             (Some(a), _) => (a.id.clone(), a.tool.clone(), if a.target.is_empty() { a.tool.clone() } else { format!("{}({})", a.tool, a.target) }),
             (None, Some(m)) => (m.id.clone(), m.tool.clone(), m.summary.clone()),
@@ -153,6 +159,16 @@ impl Daemon {
             }
         }
         let _ = tool;
+        // Its thread is settled too, so no inbox still asks for it.
+        let store = crate::talk::store_for(&record.cwd);
+        if let Some(m) = crate::talk::held_message(&store, &hid) {
+            let action = if approve { "approve" } else { "deny" };
+            if crate::talk::held_pressed(&store, &hid).is_none() {
+                let _ = store.press(m.id, action, crate::talk::YOU);
+            }
+            let line = if approve { "Approved by you · the mission runs it once." } else { "Denied by you · it will not run." };
+            let _ = crate::talk::post_resolved(&store, &m, action, line, true);
+        }
         let text = held_note(&hid, &label, approve);
         self.update(id, |r| r.event("held", format!("{hid} {} by the human", if approve { "approved" } else { "denied" })));
         self.steer(id, &text)

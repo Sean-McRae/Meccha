@@ -113,6 +113,17 @@ pub fn consume_token(state_dir: &Path, token: &str) -> bool {
     std::fs::remove_file(&path).is_ok() && fresh
 }
 
+/// Answers and held-action decisions are the human's own: never taken from
+/// an agent's shell (the rule Talk applies, `talk::cli::refuse_as_human_from`).
+pub fn check_human(op: &str, peer: &Peer) -> Result<(), String> {
+    match &peer.agent_session {
+        Some(session) if matches!(op, "answer" | "held") => {
+            Err(format!("Refused: a shell inside Meccha session {session} cannot answer or approve for the user. It stays with them (ctrl+g, /inbox, or `meccha inbox` in their own terminal)."))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A steer from an agent's shell is not the human's voice.
 pub fn tag_steer(text: &str, peer: &Peer) -> String {
     match &peer.agent_session {
@@ -176,6 +187,9 @@ mod tests {
         assert!(check_submit(&bypass, &agent, true, true, state.path()).is_err());
         assert!(tag_steer("push now", &agent).contains("not typed by the user"));
         assert_eq!(tag_steer("hi", &peer), "hi");
+        // Nor does it answer or approve in the user's place; looking is fine.
+        assert!(check_human("held", &agent).is_err() && check_human("answer", &agent).is_err());
+        assert!(check_human("attention", &agent).is_ok() && check_human("held", &peer).is_ok());
         let limit = RateLimit::new(2, Duration::from_secs(60));
         assert!(limit.allow() && limit.allow() && !limit.allow());
     }

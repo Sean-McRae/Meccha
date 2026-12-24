@@ -559,6 +559,10 @@ impl Agent {
     ) -> Self {
         if depth == 0 {
             permissions.seal_dir(&harness::sealed_dir(&session_dir));
+            let opened = state.checkpoint_index.lock().unwrap().is_some();
+            if !opened {
+                crate::tools::open_checkpoints(&state, &session_dir);
+            }
         }
         Self {
             runtime,
@@ -892,7 +896,7 @@ impl Agent {
                         models.notice_once(
                             "truncated",
                             format!(
-                                "The server counted {reported} prompt tokens for about {expected} sent: it is probably cutting the prompt to fit a smaller context window than planned. Planning for {reported} tokens from now on. To give it more room: {}.",
+                                "The server counted {reported} prompt tokens for about {expected} sent: it is probably cutting the prompt to fit a smaller context window than planned. Planning for {reported} tokens from now on. To give it more room: {}; then `meccha doctor --model --reset-ledger` forgets this limit.",
                                 profile.profile.errors.window_fix_hint
                             ),
                         );
@@ -2044,12 +2048,11 @@ impl Agent {
             let mut guard = self.state.mission.lock().unwrap();
             let mission = guard.as_mut()?;
             let text = crate::mission::hold(mission, &id, name, input, &reason);
-            crate::mission::publish_view(Some(mission));
             text
         };
         // The held action is a thread for the user, approve/deny on it.
         let held = self.state.mission.lock().unwrap().as_ref().and_then(|m| m.ext.held.iter().find(|h| h.id == id).cloned());
-        if let (Some(held), Some(me)) = (held, self.talk_binding()) {
+        if let (Some(held), Some(me)) = (held, self.talk_binding().or_else(|| crate::talk::speaker(&self.session_id))) {
             let _ = crate::talk::post_held(&me.store, &me.name, &held);
         }
         // The root saves the ledger after every batch; a subagent's hold is
@@ -3441,7 +3444,6 @@ impl Agent {
             }
         }
         self.resolve_due_questions(tx).await;
-        crate::mission::publish_view(self.state.mission.lock().unwrap().as_ref());
         None
     }
 
@@ -3569,7 +3571,6 @@ impl Agent {
             None => text,
         };
         let _ = self.persist_harness_state();
-        crate::mission::publish_view(self.state.mission.lock().unwrap().as_ref());
         Ok(text)
     }
 
@@ -4002,7 +4003,7 @@ impl Agent {
                 "Completion was not confirmed by the independent audit budget.".to_string(),
             ]));
         }
-        let inputs = self.gather_audit_inputs(tx).await;
+        let mut inputs = self.gather_audit_inputs(tx).await;
         // Criteria met early with time to spare and weak verification: one
         // round strengthening it before the audit (measured, once).
         if knobs.strengthen_on_slack {
@@ -4031,7 +4032,7 @@ impl Agent {
             )),
         );
         let started = Instant::now();
-        let Some((report, audit_model)) = self.audited(tx, final_text, &inputs, *audits - 1).await else {
+        let Some((report, audit_model)) = self.audited(tx, final_text, &mut inputs, *audits - 1).await else {
             return MissionGateAction::Finish;
         };
         let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
@@ -4200,7 +4201,7 @@ impl Agent {
         self.session = Some(store);
         self.messages.clear();
         self.sent_init = false;
-        self.state.checkpoints.lock().unwrap().clear();
+        crate::tools::open_checkpoints(&self.state, &self.session_dir);
         self.state.clear_edited_this_turn();
         self.clear_harness_state();
         Ok(())
@@ -4217,7 +4218,7 @@ impl Agent {
         self.session = Some(store);
         self.messages = messages;
         self.sent_init = false;
-        self.state.checkpoints.lock().unwrap().clear();
+        crate::tools::open_checkpoints(&self.state, &self.session_dir);
         self.state.clear_edited_this_turn();
         self.restore_harness_state();
     }
@@ -4488,7 +4489,18 @@ async fn run_subagent_from_agent(parent: &Agent, input: &Value) -> Result<String
         Some(slot) => slot.lend(run).await,
         None => run.await,
     };
-    result.map(|(text, _)| text)
+    result.map(|(text, _)| own_report(&text).to_string())
+}
+
+/// A subagent's own words: its result without the `[agent_id: …]` trailer
+/// that tells a calling model how to resume it. The harness parses reports
+/// by section, and the trailer would read as the last section's content.
+fn own_report(result: &str) -> &str {
+    let text = result.trim_end();
+    match text.rfind("\n\n[agent_id: ") {
+        Some(at) if text.ends_with(']') && !text[at + 2..].contains('\n') => &text[..at],
+        _ => result,
+    }
 }
 
 /// Entry point used by the Agent tool. Runs a fresh, context-isolated

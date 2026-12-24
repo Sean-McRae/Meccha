@@ -139,6 +139,20 @@ pub fn binding(session: &str) -> Option<Binding> {
     with_bindings(|b| b.get(session).cloned())
 }
 
+/// Who speaks to the human for `session`: itself when it has an identity,
+/// else the nearest agent above it that has one (a subagent without its own
+/// asks through the agent that started it). Sessions nest as
+/// `<parent>-sub-<n>-<hex>`.
+pub fn speaker(session: &str) -> Option<Binding> {
+    let mut session = session;
+    loop {
+        if let Some(b) = binding(session) {
+            return Some(b);
+        }
+        session = &session[..session.rfind("-sub-")?];
+    }
+}
+
 /// The session stops speaking as its identity (its run is over): it is
 /// no longer live on the store, so a mention starts a new run.
 pub fn unbind(session: &str) -> Option<Binding> {
@@ -163,11 +177,16 @@ pub fn ensure_steward(store: &Store, session: &str) -> String {
     let mut name = STEWARD.to_string();
     ensure_agent(store, STEWARD, "The mission's root agent: plans, decides, answers its workers", "");
     if store.claim(STEWARD, session, false).is_err() {
-        name = format!("{STEWARD}-{}", std::process::id());
-        let mut ident = Identity::agent(&name, "The root agent of another mission in this project", "");
-        ident.roles = vec![STEWARD.to_string()];
-        let _ = store.join(ident);
-        let _ = store.claim(&name, session, true);
+        // The first free one: `steward-2`, `steward-3`, …
+        for n in 2..=100 {
+            name = format!("{STEWARD}-{n}");
+            let mut ident = Identity::agent(&name, "The root agent of another mission in this project", "");
+            ident.roles = vec![STEWARD.to_string()];
+            let _ = store.join(ident);
+            if store.claim(&name, session, n == 100).is_ok() {
+                break;
+            }
+        }
     }
     bind(session, store, &name);
     name
@@ -334,6 +353,19 @@ pub fn question_thread(store: &Store, id: &str, asked_at: &str) -> Option<Thread
     })
 }
 
+/// What the human replied in a question's thread, if they did: their last
+/// answer there, from any surface, whether or not the mission has read it.
+pub fn human_answer(store: &Store, id: &str, asked_at: &str) -> Option<String> {
+    let thread = question_thread(store, id, asked_at)?;
+    store.read(|f| f.threads.get(&thread).and_then(|t| f.answer_in(t)))
+}
+
+/// What the human pressed on held action `id`, if they did.
+pub fn held_pressed(store: &Store, id: &str) -> Option<String> {
+    let m = held_message(store, id)?;
+    store.read(|f| f.pressed.get(&m.id).map(|(action, _, _)| action.clone()))
+}
+
 /// A mission question to the human as a `#mission` thread waiting on them.
 pub fn post_question(store: &Store, author: &str, q: &crate::mission::PendingQuestion) -> Result<MsgId> {
     let when = if q.status == "awaiting_human" {
@@ -423,9 +455,18 @@ pub fn held_message(store: &Store, id: &str) -> Option<Message> {
     store.read(|f| f.messages.values().rev().find(|m| matches!(&m.data, Some(Data::Held { action }) if action.id == id)).cloned())
 }
 
+/// The held action's message named by id, or by the start of it.
+pub fn held_named(store: &Store, raw: &str) -> Option<Message> {
+    let ids: Vec<String> = store.read(|f| f.messages.values().filter_map(|m| match &m.data {
+        Some(Data::Held { action }) => Some(action.id.clone()),
+        _ => None,
+    }).collect());
+    held_message(store, &crate::daemon::held::named(ids.iter().map(String::as_str), raw)?)
+}
+
 /// Record how a pressed action came out, in its thread (harness text).
-pub fn post_resolved(store: &Store, msg: &Message, action: &str, result: &str, close: bool) -> Result<()> {
-    store.post(Post {
+pub fn post_resolved(store: &Store, msg: &Message, action: &str, result: &str, close: bool) -> Result<MsgId> {
+    let posted = store.post(Post {
         author: HARNESS.into(),
         text: store::clip(result, 600),
         reply_to: Some(msg.thread),
@@ -433,7 +474,7 @@ pub fn post_resolved(store: &Store, msg: &Message, action: &str, result: &str, c
         close,
         ..Default::default()
     })?;
-    Ok(())
+    Ok(posted.msg.id)
 }
 
 /// Held actions and decisions someone pressed that no one has acted on yet

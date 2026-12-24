@@ -471,3 +471,43 @@ async fn a_held_action_the_user_denies_tells_the_agent_not_to_seek_it_another_wa
     let note = press.note.unwrap_or_default();
     assert!(note.contains("status=\"denied\"") && note.contains(crate::ui::DENIAL_GUIDANCE), "{note}");
 }
+
+#[tokio::test]
+async fn a_denial_from_elsewhere_is_told_once_and_a_finished_mission_asks_nothing() {
+    let dir = repo();
+    let root = dir.path();
+    let server = MockServer::start(vec![text("Understood.")]).await;
+    let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    agent.set_mission_goal("Ship it").unwrap();
+    agent.hold_for_user("Bash", &json!({"command": "git push origin main"}), "pushes to a remote").expect("held during the mission");
+    let store = talk::store_for(root);
+    let q: crate::mission::PendingQuestion = serde_json::from_value(json!({"id": "Q1", "question": "Which store?", "header": "Store", "options": [{"label": "A"}, {"label": "B"}], "default": "A", "impact": "critical", "reversible": false, "status": "awaiting_human", "asked_at": "2026-12-23T10:00:00Z", "deadline_at": ""})).unwrap();
+    talk::post_question(&store, talk::STEWARD, &q).unwrap();
+    let held = {
+        let mut guard = agent.state.mission.lock().unwrap();
+        let mission = guard.as_mut().unwrap();
+        mission.ext.questions.push(q);
+        mission.ext.held[0].id.clone()
+    };
+    store.press(talk::held_message(&store, &held).unwrap().id, "deny", talk::YOU).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(agent.inject_talk(&Some(tx.clone())).await || !agent.messages.is_empty());
+    let mut notices = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::Notice(n) = event {
+            notices.push(n);
+        }
+    }
+    assert_eq!(notices, ["Denied · git push origin main"], "once, and no line about Meccha's own record of it");
+    let told = agent.messages.iter().filter(|m| m.text().contains("It will not run") || m.text().contains("it will not run")).count();
+    assert_eq!(told, 1);
+    // Done: the question no one answered is moot here and on Talk.
+    let cwd = root.display().to_string();
+    assert_eq!(crate::attention::project_items(&store, &cwd).len(), 1);
+    agent.state.mission.lock().unwrap().as_mut().unwrap().status = "done".into();
+    agent.talk_turn_end("success");
+    assert!(agent.state.mission.lock().unwrap().as_ref().unwrap().ext.pending_questions().is_empty());
+    assert!(crate::attention::project_items(&store, &cwd).is_empty());
+    let overview = talk::inbox::overview(&store, talk::YOU, &[]);
+    assert!(!overview.for_you.iter().any(|r| r.title.contains("Q1")), "{:?}", overview.for_you);
+}

@@ -32,7 +32,9 @@ fn mission_live(agent: &Agent) -> bool {
 }
 
 fn print_lines(lines: &[view::Line], color: bool) {
-    write_out(&view::paint(lines, out_width(), color));
+    for line in view::paint(lines, out_width().saturating_sub(2), color).lines() {
+        write_out(&if line.is_empty() { "\n".to_string() } else { format!("  {line}\n") });
+    }
 }
 
 /// Writes by the human go through the daemon when it runs.
@@ -40,13 +42,16 @@ fn call(store: &talk::Store, op: talk::cli::Op) -> Result<serde_json::Value> {
     talk::cli::call(store, op, Some(&crate::daemon::state_dir()))
 }
 
-/// The number of threads waiting for you (the strip's `N for you`).
-pub(crate) fn for_you(agent: &Agent) -> usize {
+/// Threads there to look at when you like: decisions made without you,
+/// agents' reports (the strip's `N to review`; the footer counts what needs
+/// you).
+pub(crate) fn to_review(agent: &Agent) -> usize {
     let store = store(agent);
     if !store.exists() {
         return 0;
     }
-    view::overview(&store, talk::YOU, &live_questions(agent)).for_you.len()
+    let o = view::overview(&store, talk::YOU, &live_questions(agent));
+    o.for_you.len() - o.needs_you()
 }
 
 /// `/inbox <t12>` opens a thread (not a subcommand row: any id works).
@@ -70,7 +75,7 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
                 out_usage(&format!("/inbox {sub} <H1|m14>"), color);
                 return Ok(());
             }
-            let msg = match talk::held_message(&store, &rest.to_ascii_uppercase()) {
+            let msg = match talk::held_named(&store, rest) {
                 Some(m) => m.id,
                 None => talk::cli::parse_id(rest)?,
             };
@@ -191,7 +196,7 @@ async fn overview(agent: &mut Agent, store: &talk::Store, verbose: bool, color: 
     // Records that do not prove local authorship are shown, never picked.
     print_lines(&view::unverified_lines(&o), color);
     note_unverified_shown(agent, &o);
-    let title = if o.for_you.is_empty() { "Inbox · nothing for you".to_string() } else { format!("Inbox · {} for you", o.for_you.len()) };
+    let title = format!("Inbox · {}", o.summary());
     let agents: Vec<String> = o.agents.iter().map(|(n, p, _)| format!("{} @{n}", p.glyph())).collect();
     let question = if agents.is_empty() { None } else { Some(agents.join("  ")) };
     match pick_with(&title, question.as_deref(), &rows, None, color) {
@@ -364,7 +369,7 @@ async fn press(agent: &mut Agent, msg: MsgId, action: &str, verbose: bool, color
 async fn answer_and_continue(agent: &mut Agent, qid: &str, answer: &str, verbose: bool, color: bool) {
     match agent.answer_from_user(qid, answer) {
         Ok(text) => {
-            out_ok(&format!("Answered {qid} · {answer}"), color);
+            out_ok(&format!("Answered {qid} · {}", agent.answer_given(qid, answer)), color);
             if mission_live(agent) {
                 run_one_interactive_turn(agent, &text, verbose, color).await;
             } else {

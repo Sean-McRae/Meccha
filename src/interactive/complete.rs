@@ -1084,6 +1084,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("\\⏎ or ctrl+j", "for newline"),
         ("↑↓", "for history"),
         ("ctrl+z", "to suspend"),
+        ("ctrl+g", "for what needs you"),
     ];
     let right: &[(&str, &str)] = &[
         ("shift+tab", "to cycle modes"),
@@ -1093,6 +1094,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("esc twice", "to clear input"),
         ("ctrl+c twice", "to exit"),
         ("/copy", "to copy an answer"),
+        ("↓", "for running agents"),
     ];
     let cell = |(key, action): &(&str, &str)| {
         format!(

@@ -271,6 +271,25 @@ impl Folded {
         self.reads.get(&(who.to_string(), thread)).copied().unwrap_or(0)
     }
 
+    /// The human's last reply in question thread `t`: their answer to it.
+    pub fn answer_in(&self, t: &ThreadState) -> Option<String> {
+        let said = t.messages.iter().rev().filter_map(|id| self.messages.get(id)).find_map(|m| {
+            if m.is_top() || self.kind_of(&m.author) != Kind::Human {
+                return None;
+            }
+            match &m.data {
+                Some(Data::Answer { answer, .. }) => Some(answer.clone()),
+                None => Some(m.text.trim().to_string()),
+                _ => None,
+            }
+        })?;
+        // A number or a label in any case is that option.
+        match self.messages.get(&t.id).and_then(|m| m.data.as_ref()) {
+            Some(Data::Ask { question }) => Some(question.option_named(&said).unwrap_or(said)),
+            _ => Some(said),
+        }
+    }
+
     pub fn kind_of(&self, who: &str) -> Kind {
         if who == YOU {
             return Kind::Human;

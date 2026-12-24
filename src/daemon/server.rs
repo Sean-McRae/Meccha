@@ -969,6 +969,10 @@ impl Daemon {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
+        if let Err(refused) = crate::security::daemon_guard::check_human(op, peer) {
+            crate::security::audit::record("daemon-refused", op, &peer.describe(), &refused);
+            return json!({"ok": false, "error": refused});
+        }
         if let Some(answer) = self.handle_attend(op, &id, &request) {
             return answer;
         }
@@ -1650,21 +1654,30 @@ mod tests {
         assert_eq!(question.mission, record.id);
         assert!(held.title.contains("git push origin main"), "{held:?}");
         assert!(held.reply_command().unwrap().starts_with(&format!("meccha approve {}", &record.id[..8])));
-        // Approve from a shell: allowed once, the mission wakes and runs it.
-        let handled = daemon.handle_attend("held", &record.id, &json!({"h": held.local_id, "decision": "approve"})).unwrap();
+        // The agent's own shell cannot approve what is held for the human.
+        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        let agent = crate::security::daemon_guard::Peer { agent_session: Some("s1".into()), ..me.clone() };
+        let approve = json!({"op": "held", "id": record.id, "h": held.local_id, "decision": "approve"});
+        let refused = daemon.handle(approve.clone(), &agent).await;
+        assert!(refused["ok"] == json!(false) && refused["error"].as_str().unwrap().contains("cannot answer or approve"), "{refused}");
+        assert!(daemon.attention().iter().any(|i| i.local_id == held.local_id), "still held");
+        // Approve from the user's shell: allowed once, the mission wakes and runs it.
+        let handled = daemon.handle(approve, &me).await;
         assert_eq!(handled["ok"], json!(true), "{handled}");
         until(&daemon, &record.id, Status::Parked, 30).await;
         let session_dir = daemon.mission(&record.id).unwrap().session_dir.unwrap();
         let list = super::super::held::list(&session_dir);
         assert!(list.iter().any(|a| a.status == "approved"), "the allowance was used: {list:?}");
         assert!(!daemon.attention().iter().any(|i| i.kind == crate::attention::Kind::Held && i.local_id == held.local_id));
+        // Its Talk thread is settled, so no inbox still asks for it.
+        let store = crate::talk::store_for(work.path());
+        assert_eq!(crate::talk::held_pressed(&store, &held.local_id).as_deref(), Some("approve"));
         // Answer the question from a shell.
         let answered = daemon.handle_attend("answer", &record.id, &json!({"q": question.local_id, "text": "Postgres"})).unwrap();
         assert_eq!(answered["ok"], json!(true), "{answered}");
         // Pause everything, then resume what was paused.
         until(&daemon, &record.id, Status::Parked, 30).await;
         // (`freeze` and `pause_all` are one operation, so either comes back.)
-        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
         assert_eq!(daemon.handle(json!({"op": "freeze"}), &me).await["count"], json!(1));
         let paused = daemon.mission(&record.id).unwrap();
         assert_eq!(paused.status, Status::Stopped);

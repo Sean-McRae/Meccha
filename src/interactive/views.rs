@@ -934,14 +934,10 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     if !open_todos && !active_mission && background == 0 {
         // Decisions or held actions from a mission that is no longer
         // running still need the user.
-        let attention = super::missions::mission_attention(agent)?;
+        let attention = super::missions::mission_review(agent)?;
         return Some(format!("\n{}", theme::status_note(&attention, color)));
     }
-    let goal = mission.as_ref().filter(|_| active_mission).map(|mission| StripGoal {
-        done: mission.done_criteria(),
-        total: mission.criteria.len(),
-        status: (mission.status != "active").then(|| mission.status.clone()),
-    });
+    let goal = mission.as_ref().filter(|_| active_mission).map(StripGoal::of);
     let todo_counts = open_todos.then(|| {
         let status = |t: &serde_json::Value| t.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let done = todos.iter().filter(|t| status(t) == "completed").count();
@@ -960,7 +956,7 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let room = crate::render::block_width().min(theme::content_width().saturating_sub(1)).saturating_sub(2);
     let text = strip_text(goal.as_ref(), todo_counts.as_ref(), background, room);
     let mut out = format!("\n{}", theme::status_note(&text, color));
-    if let Some(attention) = super::missions::mission_attention(agent) {
+    if let Some(attention) = super::missions::mission_review(agent) {
         out.push_str(&theme::status_note(&theme::truncate_visible(&attention, room), color));
     }
     Some(out)
@@ -978,6 +974,20 @@ pub(crate) struct StripGoal {
 /// wording leaves too little room, the `/todos` hint goes first, then the
 /// counts take their short forms (`goal 1/3 · todos 2/5 · … · 1 in
 /// background · /tasks`); only if even that is too wide does the todo go.
+impl StripGoal {
+    fn of(mission: &crate::harness::Mission) -> Self {
+        let (done, total) = (mission.done_criteria(), mission.criteria.len());
+        // Met by the agent's count is not done: say what is left.
+        let status = match mission.autonomy.audits.last() {
+            _ if mission.status != "active" => Some(mission.status.clone()),
+            _ if done < total || total == 0 => None,
+            Some(audit) if audit.verdict != "met" && audit.gaps > 0 => Some(format!("audit found {}", pluralize(audit.gaps, "gap"))),
+            _ => Some("audit next".to_string()),
+        };
+        Self { done, total, status }
+    }
+}
+
 fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<String>)>, background: usize, room: usize) -> String {
     const MIN_NEXT: usize = 16;
     let parts = |short: bool, hint: bool| -> (Vec<String>, Vec<String>) {
@@ -1874,7 +1884,13 @@ fn list_rows(rows: &[(String, String, String)], width: usize, color: bool) -> St
             out.push_str(&format!("{}{}\n", prefix_for(marker), name_cell.trim_end()));
             continue;
         }
-        let parts = if avail < WRAP_DESC_BELOW { theme::wrap_plain(desc, avail) } else { vec![theme::truncate_visible(desc, avail)] };
+        // A second row rather than a cut sentence; only long prose (a
+        // skill's) is cut, where there is room to read enough of it.
+        let mut parts = theme::wrap_plain(desc, avail);
+        if avail >= WRAP_DESC_BELOW && parts.len() > 2 {
+            let rest = parts.split_off(1).join(" ");
+            parts.push(theme::truncate_visible(&rest, avail));
+        }
         for (i, part) in parts.iter().enumerate() {
             let cell = if i == 0 { format!("{}{name_cell}", prefix_for(marker)) } else { " ".repeat(lead + name_w) };
             out.push_str(&format!("{cell}  {}\n", theme::paint_hex(theme::MUTED, part, color)));
@@ -1978,6 +1994,22 @@ mod tests {
         // Wide terminals keep one line per entry.
         let wide = list_rows(&rows, 120, false);
         assert_eq!(wide.lines().count(), 2, "{wide}");
+    }
+
+    #[test]
+    fn the_strip_does_not_call_an_unconfirmed_goal_met() {
+        let mut mission = crate::harness::Mission::new("Cache");
+        mission.criteria = serde_json::from_value(serde_json::json!([{"id": "C1", "text": "fast", "status": "done"}, {"id": "C2", "text": "small", "status": "pending"}])).unwrap();
+        let text = |m: &crate::harness::Mission| strip_text(Some(&StripGoal::of(m)), None, 0, 77);
+        assert!(!text(&mission).contains("audit"), "{}", text(&mission));
+        for c in mission.criteria.iter_mut() {
+            c.status = "done".into();
+            c.belief.kind = crate::evidence::BeliefKind::Observed;
+            c.belief.evidence = vec![crate::evidence::Evidence::File { path: "a.rs".into(), sha256: String::new() }];
+        }
+        assert!(text(&mission).contains("audit next"), "{}", text(&mission));
+        mission.autonomy.audits.push(crate::autonomy::audit::AuditRecord { verdict: "not_met".into(), gaps: 2, ..Default::default() });
+        assert!(text(&mission).contains("audit found 2 gaps"), "{}", text(&mission));
     }
 
     #[test]

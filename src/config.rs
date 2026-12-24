@@ -417,6 +417,30 @@ pub struct AppConfigFile {
     /// object, kept as raw JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polish: Option<serde_json::Value>,
+    /// Keys this version does not know (a typo, a misplaced setting, a
+    /// newer version's): kept when the file is saved, named at startup.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AppConfigFile {
+    /// One line per key of the file that does nothing, and where it goes
+    /// when that is known.
+    pub fn problems(&self) -> Vec<String> {
+        let provider = serde_json::to_value(ProviderConfig::default()).unwrap_or_default();
+        // Fields left out of a default config when unset.
+        let unset = ["api_key", "api_key_env", "small_model", "auth", "context_window", "profile", "pricing", "headers", "effort", "temperature", "top_p", "max_retries", "prompt_cache"];
+        self.unknown
+            .keys()
+            .map(|key| {
+                if provider.get(key).is_some() || unset.contains(&key.as_str()) {
+                    format!("config.json: \"{key}\" does nothing here · it belongs under \"provider\"")
+                } else {
+                    format!("config.json: \"{key}\" is not a setting Meccha knows · it does nothing")
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -674,6 +698,23 @@ pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_that_do_nothing_are_named_and_kept_when_the_file_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"base_url": "http://localhost:1", "api_key_env": "K", "themee": "dark", "theme": "light"}"#).unwrap();
+        let config = load_app_config_at(&path).unwrap();
+        let problems = config.problems();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("\"base_url\" does nothing here · it belongs under \"provider\"")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("\"api_key_env\"") && p.contains("provider")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("\"themee\" is not a setting")), "{problems:?}");
+        update_app_config_at(&path, |c| c.theme = Some("dark".into())).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((saved["themee"].as_str(), saved["theme"].as_str()), (Some("dark"), Some("dark")), "{saved}");
+        assert!(AppConfigFile::default().problems().is_empty());
+    }
 
     #[test]
     fn permission_mode_aliases() {
