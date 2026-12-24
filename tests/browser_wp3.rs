@@ -1209,8 +1209,10 @@ async fn dialogs_auto_and_manual() {
     step("dialogs: stop_loading dismisses");
     let pending_click = click(ix[0]);
     assert!(wait_until(Duration::from_secs(10), || async { input::pending_dialog(&rig.state, &rig.inst).is_some() }).await);
+    let t0 = Instant::now();
     let out = rig.act("stop_loading", json!({})).await.unwrap();
-    assert!(out.contains("dismissed a blocking JS dialog"), "{out}");
+    assert_eq!(out, "stopped in-flight navigation; dismissed a blocking JS dialog");
+    assert!(t0.elapsed() < Duration::from_secs(5), "stop_loading stalled behind the dialog: {:?}", t0.elapsed());
     assert_eq!(input::pending_dialog(&rig.state, &rig.inst), None);
     assert_eq!(
         input::last_dialog(&rig.state, &rig.inst),

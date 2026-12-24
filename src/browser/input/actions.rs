@@ -480,6 +480,9 @@ pub async fn viewport_size(ctx: &ActionCtx) -> Result<ActionResult, ActionError>
     Ok(ActionResult::content(format!("viewport {vw}x{vh}")))
 }
 
+/// How long `stop_loading` waits for `Runtime.terminateExecution`.
+const TERMINATE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// pyris: `stop_loading`: recover a wedged session without restarting it:
 /// `Page.stopLoading`, `Runtime.terminateExecution`, and dismissing a
 /// blocking dialog (clearing a manual-mode `pending_dialog`). Direct CDP
@@ -491,7 +494,17 @@ pub async fn stop_loading(ctx: &ActionCtx) -> Result<ActionResult, ActionError> 
         Ok(_) => done.push("stopped in-flight navigation".into()),
         Err(e) => done.push(format!("no load to stop ({})", e.type_name)),
     }
-    if send(cdp, "Runtime.terminateExecution", Value::Null, Some(sid)).await.is_ok() {
+    // Bounded: Chrome does not answer terminateExecution while a JS dialog
+    // holds the page (measured on Chrome 161: no reply until the dialog
+    // closes), which would stall step 3, the dialog dismissal, for the
+    // whole command timeout. A busy script answers at once (V8 interrupts
+    // it at its next safepoint). A timeout counts as an exception: nothing
+    // is reported, as in Pyris.
+    if cdp
+        .send_timeout("Runtime.terminateExecution", Value::Null, Some(sid), TERMINATE_TIMEOUT)
+        .await
+        .is_ok()
+    {
         done.push("interrupted a hung script".into());
     }
     if send(cdp, "Page.handleJavaScriptDialog", json!({"accept": false}), Some(sid))

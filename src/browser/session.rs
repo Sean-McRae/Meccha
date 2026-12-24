@@ -373,7 +373,14 @@ async fn prepare_target(
             log::warn!("browser: an attach hook ran past {HOOK_TIMEOUT:?} and was dropped");
         }
     }
-    if waiting {
+    // WP3 (additive): resume every new page too, not only those reporting
+    // `waitingForDebugger`. Measured on Chrome 161 (bare headless, pipe,
+    // browser-level auto-attach): a `window.open` popup is held until it
+    // gets this command even though it reports `waitingForDebugger: false`,
+    // and the opener's `Runtime.evaluate` of the `window.open` never answers
+    // meanwhile (test_foreground's popup case). On a page that is not held
+    // it is a no-op answering `{}`.
+    if waiting || target.kind == "page" {
         step(&cdp, &sid, "Runtime.runIfWaitingForDebugger", Value::Null).await;
     }
     let mut ready = None;
