@@ -108,6 +108,9 @@ pub fn tab_id(target_id: &str) -> String {
 pub struct TargetRegistry {
     targets: Mutex<HashMap<String, TargetInfo>>,
     version: watch::Sender<u64>,
+    // WP2 (additive): first-seen order of target ids, so callers can mirror
+    // browser-use's SessionManager dict order ("last page target" = newest).
+    order: Mutex<Vec<String>>,
 }
 
 impl TargetRegistry {
@@ -129,8 +132,26 @@ impl TargetRegistry {
             .cloned()
     }
 
+    /// WP2 (additive): targets in the order the registry first saw them
+    /// (browser-use `SessionManager._targets` insertion order).
+    pub fn snapshot_in_order(&self) -> Vec<TargetInfo> {
+        let targets = self.targets.lock().unwrap();
+        let order = self.order.lock().unwrap();
+        order.iter().filter_map(|id| targets.get(id).cloned()).collect()
+    }
+
     fn update(&self, f: impl FnOnce(&mut HashMap<String, TargetInfo>)) {
-        f(&mut self.targets.lock().unwrap());
+        {
+            let mut targets = self.targets.lock().unwrap();
+            f(&mut targets);
+            // WP2 (additive): keep the first-seen order in step.
+            let mut order = self.order.lock().unwrap();
+            order.retain(|id| targets.contains_key(id));
+            let mut fresh: Vec<&String> =
+                targets.keys().filter(|id| !order.contains(id)).collect();
+            fresh.sort();
+            order.extend(fresh.into_iter().cloned());
+        }
         self.version.send_modify(|v| *v += 1);
     }
 

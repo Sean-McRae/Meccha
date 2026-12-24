@@ -1,3 +1,425 @@
-//! `input`: clear strategies, focus, insertText vs per-char keys, framework events, concatenation retry.
-//!
-//! TODO(WP2): not implemented yet.
+//! `input` (F §1.7) with `on_TypeTextEvent` / `_input_text_element_node_impl`
+//! (F §2.5-§2.6): scrollIntoView, focus (DOM.focus, else a click at the
+//! element centre), direct value assignment [B.3] for date-like inputs,
+//! clear strategies [B.2], per-character key events, framework events
+//! [B.4], value readback and the concatenation retry [B.5]; `_type_to_page`
+//! (F §2.6c) when there is no node or the element path fails.
+
+use super::click::{check_element_occlusion, click_element_node_impl};
+use super::keys::type_char;
+use super::{bu_action, spec};
+use crate::browser::actions::common::{
+    element_by_index, element_coordinates, focused_session, handle_browser_error, not_available, session_for_node,
+    spawn_highlight, with_event_timeout, BuError, BuResult, CdpSession,
+};
+use crate::browser::actions::js;
+use crate::browser::actions::model::{Field, ParamModel, Ty};
+use crate::browser::actions::registry::py_strip;
+use crate::browser::pyfmt::{py_json, py_str, truthy};
+use crate::browser::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+const DESCRIPTION: &str =
+    "Input text into element by index. Clears existing text by default; pass text=\"\" to clear only, or clear=False to append.";
+
+const PARAMS: &[ParamSpec] = &[
+    spec("index", ParamKind::Int, false, None, "from browser_state"),
+    spec("text", ParamKind::Str, false, None, "Text to enter. With clear=True, text=\"\" clears the field without typing."),
+    spec("clear", ParamKind::Bool, false, Some("true"), "Clear existing text before typing. Set to False to append instead."),
+];
+
+/// pyris: InputTextAction
+pub fn model() -> ParamModel {
+    ParamModel::type1(
+        "InputTextAction",
+        vec![
+            Field::required("index", Ty::Int).ge(0.0, "0").desc(PARAMS[0].description),
+            Field::required("text", Ty::Str).desc(PARAMS[1].description),
+            Field::with_default("clear", Ty::Bool, json!(true)).desc(PARAMS[2].description),
+        ],
+    )
+}
+
+bu_action!(Input, "input", DESCRIPTION, PARAMS, false, input);
+
+const READBACK_JS: &str = "function() { return this.value !== undefined ? this.value : this.textContent; }";
+
+fn sleep(secs: f64) -> tokio::time::Sleep {
+    tokio::time::sleep(Duration::from_secs_f64(secs))
+}
+
+/// pyris: tools.service._is_autocomplete_field
+pub fn is_autocomplete_field(node: &EnhancedNode) -> bool {
+    let a = |k: &str| node.attr(k).unwrap_or("");
+    if a("role") == "combobox" {
+        return true;
+    }
+    let ac = a("aria-autocomplete");
+    if !ac.is_empty() && ac != "none" {
+        return true;
+    }
+    if !a("list").is_empty() {
+        return true;
+    }
+    let hp = a("aria-haspopup");
+    !hp.is_empty() && hp != "false" && (!a("aria-controls").is_empty() || !a("aria-owns").is_empty())
+}
+
+/// pyris: Tools.input
+async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
+    let index = p["index"].as_i64().unwrap_or(0);
+    let text = p["text"].as_str().unwrap_or_default().to_string();
+    let clear = p["clear"].as_bool().unwrap_or(true);
+    let Some(node) = element_by_index(ctx, index) else {
+        return Ok(ActionResult::content(not_available(index)));
+    };
+    if let Ok(s) = session_for_node(ctx, &node).await {
+        spawn_highlight(s, node.backend_node_id);
+    }
+    let r: BuResult<ActionResult> = async {
+        let mut metadata = with_event_timeout(
+            "TypeTextEvent",
+            "DefaultActionWatchdog.on_TypeTextEvent",
+            60.0,
+            on_type_text(ctx, &node, &text, clear),
+        )
+        .await?;
+        let mut msg = format!("Typed '{text}'");
+        let actual = metadata.as_mut().and_then(|m| m.remove("actual_value"));
+        if let Some(actual) = actual.filter(|v| !v.is_null()) {
+            if actual.as_str() != Some(text.as_str()) {
+                msg.push_str(&format!(
+                    "\n\u{26a0}\u{fe0f} Note: the field's actual value '{}' differs from typed text '{text}'. The page may have reformatted or autocompleted your input.",
+                    py_str(&actual)
+                ));
+            }
+        }
+        if is_autocomplete_field(&node) {
+            msg.push_str("\n\u{1f4a1} This is an autocomplete field. Wait for suggestions to appear, then click the correct suggestion instead of pressing Enter.");
+            let ac = node.attr("aria-autocomplete").unwrap_or("");
+            if node.attr("role") == Some("combobox") || !(ac.is_empty() || ac == "none") {
+                sleep(0.4).await;
+            }
+        }
+        Ok(ActionResult {
+            extracted_content: Some(msg.clone()),
+            long_term_memory: Some(msg),
+            metadata: metadata.map(Value::Object),
+            ..Default::default()
+        })
+    }
+    .await;
+    match r {
+        Ok(r) => Ok(r),
+        Err(e @ BuError::Browser { .. }) => handle_browser_error(e),
+        Err(e) => Ok(ActionResult {
+            error: Some(format!("Failed to type text into element {index}: {}", e.message())),
+            ..Default::default()
+        }),
+    }
+}
+
+/// pyris: DefaultActionWatchdog.on_TypeTextEvent
+pub async fn on_type_text(
+    ctx: &ActionCtx,
+    node: &EnhancedNode,
+    text: &str,
+    clear: bool,
+) -> BuResult<Option<Map<String, Value>>> {
+    if node.backend_node_id == 0 {
+        type_to_page(ctx, text).await?;
+        return Ok(None);
+    }
+    match input_text_element_node_impl(ctx, node, text, clear || text.is_empty()).await {
+        Ok(m) => Ok(m),
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_secs(10), click_element_node_impl(ctx, node)).await;
+            type_to_page(ctx, text).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// pyris: DefaultActionWatchdog._type_to_page
+pub async fn type_to_page(ctx: &ActionCtx, text: &str) -> BuResult<()> {
+    let r: BuResult<()> = async {
+        let (_, s) = focused_session(ctx).await?;
+        for c in text.chars() {
+            if c == '\n' {
+                s.send(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}),
+                )
+                .await?;
+                s.send("Input.dispatchKeyEvent", json!({"type": "char", "text": "\r"})).await?;
+                s.send(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}),
+                )
+                .await?;
+            } else {
+                let ch = c.to_string();
+                s.send("Input.dispatchKeyEvent", json!({"type": "keyDown", "key": ch})).await?;
+                s.send("Input.dispatchKeyEvent", json!({"type": "char", "text": ch})).await?;
+                s.send("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": ch})).await?;
+            }
+            sleep(0.010).await;
+        }
+        Ok(())
+    }
+    .await;
+    r.map_err(|e| BuError::exception(format!("Failed to type to page: {}", e.message())))
+}
+
+/// pyris: DefaultActionWatchdog._requires_direct_value_assignment
+pub fn requires_direct_value_assignment(node: &EnhancedNode) -> bool {
+    if node.tag.is_empty() || node.attributes.is_empty() {
+        return false;
+    }
+    if node.tag.to_lowercase() != "input" {
+        return false;
+    }
+    let ty = node.attr("type").unwrap_or("").to_lowercase();
+    if ["date", "time", "datetime-local", "month", "week", "color", "range"].contains(&ty.as_str()) {
+        return true;
+    }
+    if ty == "text" || ty.is_empty() {
+        let class = node.attr("class").unwrap_or("").to_lowercase();
+        if ["datepicker", "daterangepicker", "datetimepicker", "bootstrap-datepicker"]
+            .iter()
+            .any(|i| class.contains(i))
+        {
+            return true;
+        }
+        if ["data-datepicker", "data-date-format", "data-provide"].iter().any(|a| node.attr(a).is_some()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// pyris: DefaultActionWatchdog._focus_element_simple
+async fn focus_element_simple(s: &CdpSession, backend: i64, coords: Option<(f64, f64)>) -> bool {
+    if s.send("DOM.focus", json!({"backendNodeId": backend})).await.is_ok() {
+        return true;
+    }
+    if let Some((x, y)) = coords {
+        let r = async {
+            s.send(
+                "Input.dispatchMouseEvent",
+                json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
+            )
+            .await?;
+            s.send(
+                "Input.dispatchMouseEvent",
+                json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
+            )
+            .await
+        }
+        .await;
+        return r.is_ok();
+    }
+    false
+}
+
+async fn key(s: &CdpSession, kind: &str, key: &str, code: &str, modifiers: Option<u32>) -> BuResult<()> {
+    let mut p = json!({"type": kind, "key": key, "code": code});
+    if let Some(m) = modifiers {
+        p["modifiers"] = json!(m);
+    }
+    s.send("Input.dispatchKeyEvent", p).await?;
+    Ok(())
+}
+
+/// pyris: DefaultActionWatchdog._clear_text_field
+async fn clear_text_field(s: &CdpSession, oid: &str) -> bool {
+    // Strategy 1: JS clear [B.2].
+    if let Ok(v) = s.call_value(oid, js::CLEAR_FIELD, &[]).await {
+        if v.get("cleared").is_some_and(truthy) {
+            let final_text = v.get("finalText").map(py_str).unwrap_or_default();
+            if py_strip(&final_text).is_empty() {
+                return true;
+            }
+        }
+    }
+    // Strategy 2: triple-click + Delete.
+    let r: BuResult<bool> = async {
+        let b = s.call_value(oid, "function() { return this.getBoundingClientRect(); }", &[]).await?;
+        if !truthy(&b) {
+            return Ok(false);
+        }
+        let g = |k: &str| b.get(k).and_then(Value::as_f64).ok_or_else(|| BuError::py("KeyError", format!("'{k}'")));
+        let (x, y) = (g("x")? + g("width")? / 2.0, g("y")? + g("height")? / 2.0);
+        s.send(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 3}),
+        )
+        .await?;
+        s.send(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 3}),
+        )
+        .await?;
+        key(s, "keyDown", "Delete", "Delete", None).await?;
+        key(s, "keyUp", "Delete", "Delete", None).await?;
+        Ok(true)
+    }
+    .await;
+    if let Ok(true) = r {
+        return true;
+    }
+    // Strategy 3: select all + Backspace (Meta on macOS, Ctrl elsewhere).
+    let modifier = if cfg!(target_os = "macos") { 4 } else { 2 };
+    let r: BuResult<()> = async {
+        key(s, "keyDown", "a", "KeyA", Some(modifier)).await?;
+        key(s, "keyUp", "a", "KeyA", Some(modifier)).await?;
+        key(s, "keyDown", "Backspace", "Backspace", None).await?;
+        key(s, "keyUp", "Backspace", "Backspace", None).await?;
+        Ok(())
+    }
+    .await;
+    r.is_ok()
+}
+
+/// browser-use `repr(EnhancedDOMTreeNode)`.
+async fn node_repr(s: &CdpSession, node: &EnhancedNode) -> String {
+    let attrs: Vec<String> = node.attributes.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let scrollable = match node.is_scrollable {
+        Some(true) => "True",
+        Some(false) => "False",
+        None => "None",
+    };
+    let mut children = 0;
+    if let Ok(Some(oid)) = s.resolve_node(node.backend_node_id).await {
+        if let Ok(v) = s.call_value(&oid, "function() { return this.childNodes.length; }", &[]).await {
+            children = v.as_i64().unwrap_or(0);
+        }
+    }
+    format!(
+        "<{} {} is_scrollable={scrollable} num_children={children} ></{}>",
+        node.tag,
+        attrs.join(", "),
+        node.tag
+    )
+}
+
+/// pyris: DefaultActionWatchdog._input_text_element_node_impl
+pub async fn input_text_element_node_impl(
+    ctx: &ActionCtx,
+    node: &EnhancedNode,
+    text: &str,
+    clear: bool,
+) -> BuResult<Option<Map<String, Value>>> {
+    let s = session_for_node(ctx, node).await?;
+    match input_inner(&s, node, text, clear).await {
+        Ok(m) => Ok(m),
+        Err(_) => Err(BuError::browser(format!(
+            "Failed to input text into element: {}",
+            node_repr(&s, node).await
+        ))),
+    }
+}
+
+async fn input_inner(s: &CdpSession, node: &EnhancedNode, text: &str, clear: bool) -> BuResult<Option<Map<String, Value>>> {
+    let backend = node.backend_node_id;
+    if s.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend})).await.is_ok() {
+        sleep(0.01).await;
+    }
+    let oid = s.resolve_node(backend).await?.ok_or_else(|| {
+        BuError::py(
+            "AssertionError",
+            "Failed to find DOM element based on backendNodeId, maybe page content changed?",
+        )
+    })?;
+    let mut coords: Option<Map<String, Value>> = None;
+    let mut focus_at = None;
+    if let Some(r) = element_coordinates(s, backend).await {
+        let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
+        if !check_element_occlusion(s, backend, cx, cy).await {
+            let mut m = Map::new();
+            m.insert("input_x".into(), json!(cx));
+            m.insert("input_y".into(), json!(cy));
+            coords = Some(m);
+            focus_at = Some((cx, cy));
+        }
+    }
+    focus_element_simple(s, backend, focus_at).await;
+    if requires_direct_value_assignment(node) {
+        let decl = js::DIRECT_VALUE_SET.replace("__JSON_DUMPS_TEXT__", &py_json(&json!(text)));
+        s.send(
+            "Runtime.callFunctionOn",
+            json!({"objectId": oid, "functionDeclaration": decl, "returnByValue": true}),
+        )
+        .await?;
+        return Ok(coords);
+    }
+    if clear {
+        clear_text_field(s, &oid).await;
+    }
+    let contenteditable = matches!(node.attr("contenteditable"), Some("true") | Some(""))
+        || (node.attr("role") == Some("textbox") && node.tag != "input" && node.tag != "textarea");
+    let check_first = contenteditable && !text.is_empty() && clear;
+    let first_char = if check_first { text.chars().next() } else { None };
+    for (i, c) in text.chars().enumerate() {
+        if c == '\n' {
+            s.send(
+                "Input.dispatchKeyEvent",
+                json!({"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}),
+            )
+            .await?;
+            sleep(0.001).await;
+            s.send("Input.dispatchKeyEvent", json!({"type": "char", "text": "\r", "key": "Enter"}))
+                .await?;
+            s.send(
+                "Input.dispatchKeyEvent",
+                json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}),
+            )
+            .await?;
+        } else {
+            type_char(s, c, Some(Duration::from_millis(5))).await?;
+        }
+        if i == 0 {
+            if let Some(fc) = first_char {
+                let r = s
+                    .send("Runtime.evaluate", json!({"expression": "document.activeElement.textContent"}))
+                    .await?;
+                let content = r.pointer("/result/value").and_then(Value::as_str).unwrap_or("");
+                if !content.contains(fc) {
+                    type_char(s, fc, Some(Duration::from_millis(5))).await?;
+                }
+            }
+        }
+        sleep(0.001).await;
+    }
+    // pyris: DefaultActionWatchdog._trigger_framework_events (errors logged)
+    let _ = s
+        .send(
+            "Runtime.callFunctionOn",
+            json!({"objectId": oid, "functionDeclaration": js::FRAMEWORK_EVENTS, "returnByValue": true}),
+        )
+        .await;
+    sleep(0.05).await;
+    if let Ok(actual) = s.call_value(&oid, READBACK_JS, &[]).await {
+        if !actual.is_null() {
+            coords.get_or_insert_with(Map::new).insert("actual_value".into(), actual);
+        }
+    }
+    if clear {
+        if let Some(m) = coords.as_mut() {
+            if let Some(Value::String(actual)) = m.get("actual_value").cloned() {
+                if actual != text
+                    && actual.chars().count() > text.chars().count()
+                    && (actual.ends_with(text) || actual.starts_with(text))
+                {
+                    if let Ok(v) = s.call_value(&oid, js::CONCAT_RETRY, &[json!(text)]).await {
+                        if !v.is_null() {
+                            m.insert("actual_value".into(), v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(coords)
+}
