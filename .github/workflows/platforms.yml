@@ -17,7 +17,9 @@ concurrency:
 jobs:
   macos:
     name: Check on macOS
-    runs-on: macos-latest
+    # Intel: the check is the same on either, and the Apple silicon pool has
+    # left this job without a machine for whole runs.
+    runs-on: macos-26-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
