@@ -2779,6 +2779,10 @@ impl Agent {
         }
 
         self.set_title_from_prompt(prompt);
+        if self.depth == 0 {
+            let (root, restored) = (crate::memory::project_root(&self.runtime.cwd), !self.messages.is_empty());
+            self.state.memory.note_start(|| !restored || crate::memory::episodes::session_clean(&root, &self.session_id));
+        }
         // A previous run may have been killed mid-tool; close dangling calls
         // before appending the new user message so the request stays valid.
         self.repair_dangling_tool_uses("Interrupted before this tool finished.");
@@ -3359,6 +3363,8 @@ impl Agent {
 
         self.state.clear_edited_this_turn();
         if self.depth == 0 {
+            // What this turn's checks say about the memory it had in context.
+            crate::memory::credit::settle(&self.state, &self.runtime, &self.session_id, subtype == "success", &self.system_prompt, &self.messages);
             let _ = self.persist_harness_state();
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();
@@ -3754,6 +3760,14 @@ impl Agent {
         }
     }
 
+    /// A check Meccha ran itself settled (for `memory::credit`; sealed ones
+    /// by name only).
+    fn note_check(&self, run: &harness::CheckRun) {
+        if self.depth == 0 && run.exit_code.is_some() {
+            self.state.memory.note_outcome(if run.sealed { &run.label } else { &run.command }, run.passed, "");
+        }
+    }
+
     /// Before an audit the harness re-checks the ledger's evidence, re-runs
     /// every criterion's check and every sealed check itself, and collects
     /// the diff of test, CI and criteria files changed during the mission.
@@ -3791,12 +3805,14 @@ impl Agent {
                 }
             };
             mission.measured.record_check(run.clone());
+            self.note_check(&run);
             inputs.checks.push(run);
         }
         for (index, check) in sealed.iter().enumerate() {
             let observation = harness::run_check_command(&cwd, &check.command, timeout, &format!("sealed:{index}")).await;
             let run = harness::CheckRun::from_observation(&check.name, &observation, true);
             mission.measured.record_check(run.clone());
+            self.note_check(&run);
             inputs.sealed.push(run);
         }
         mission.sealed_checks = sealed.len();

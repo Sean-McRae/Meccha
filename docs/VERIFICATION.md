@@ -19,6 +19,31 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — memory credit
+
+Credit for lessons, skills and notes (`src/memory/credit.rs`), and checking doubtful notes while the daemon is idle (`src/memory/verify.rs`). Design: "Durable memory" in DESIGN.md.
+
+- **Prompt unchanged.** First request of `meccha -p hi` in a project with lessons, a note, an index and a skill, captured on a local server from the build at 81fab3f and from this one: system prompt 18,371 bytes both times, tools and messages identical too; the same with 50 turns in the credit log. Only the session id in the scratch path differs between any two runs.
+- **Credit through a real agent loop** (`memory::credit::tests::a_turn_whose_checks_settle…`, scripted model): red then green is a pass, a turn without a check logs nothing, a note the agent edited is not credited to it, a project with only an old `lessons.jsonl` gets ids and its lessons file and prompt stay as they were, and the model cannot write the log.
+- **How often a suggestion is wrong** (`harmless_entries_are_rarely_flagged…`, 400 simulated projects per row, 150 turns each, looked at after every turn, sessions easier or harder at random; base is the pass rate without the entry):
+
+| Entry | Base 30% | 50% | 70% | 90% |
+| --- | --- | --- | --- | --- |
+| No effect, loaded on demand: suggested for removal | 2.5% | 3.2% | 3.2% | 0.2% |
+| No effect, always loaded once recorded | 2.2% | 3.0% | 0.8% | 0.0% |
+| The same by the plain tally (10 turns, more failed than passed), on demand | 98.8% | 79.0% | 27.5% | 0.2% |
+
+  A strongly harmful entry (3 on the logit scale: 90% passes become 31%) is found in 98.5 to 100% of projects, after a median of 42 to 60 turns. A moderate one (1.5: 90% become 67%) is found in 68 to 72% at base 70% and 23 to 27% at base 90%, because it still passes more than it fails there. The simulation does not cover a project that gets harder just when a lesson is recorded.
+- **Checking notes, mechanics** (12 notes: 6 wrong and refuted by the history, 6 right but suspicious; scripted model): with right answers, precision 6/6 and recall 6/6 in 12 calls, notes and index corrected on disk, then nothing left to ask. A model that rewrites every note with an invented figure changes no note's text; one that cites nothing, or ids it was not shown, changes nothing at all. Web-tainted events are never offered, an event older than the note cannot refute it, and an untrusted note stays untrusted and out of the index.
+- **Daemon** (`daemon::server::tests::doubtful_memory_is_checked_only_when_idle…`): no model call and no runtime built with no memory, no note in doubt, a session in use, a mission queued, the day's budget used up, or no missions; one call when idle, charged to the day and shown in the digest; nothing more that day.
+- **Live judgement on Arcane** (`crucible`, three runs under 100 s, the same 12 notes, each judged at least once; the last two through `meccha daemon serve`):
+  - Five of the six wrong notes were acted on correctly the first time (four corrected, one marked suspect), and none of the six right ones was changed: precision 5/5, recall 5/6.
+  - The miss was a note already contradicted by the session that wrote it. The prompt did not say that those older observations count; now it does, and that note was corrected in the third run. That is one retry of one case, not a new measurement.
+  - About 700 to 1,000 tokens a note, and 5 to 16 s each on average on the shared server.
+- `/memory` and `/memory credit` looked at in tmux at 80 and 100 columns.
+
+Full suite in parallel parts, with other builds running: 1450 passed, 2 failed, both timing tests outside this change (`tools::terminal::tests::a_python_repl_keeps_state_and_shows_only_changed_rows`, `browser::stream::motion::tests::wait_change_and_stable_follow_pushed_frames`); each passes 3 of 3 alone. No compiler warnings.
+
 ## Unreleased — follow-ups from the 0.10.0 live checks
 
 - `meccha update` from 0.9.0 to 0.10.0 through a real GitHub download: 2.9 s (15.7 MB), and "already the latest release" after it.

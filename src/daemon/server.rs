@@ -80,6 +80,9 @@ pub struct Daemon {
     subscribers: Mutex<Vec<UnboundedSender<String>>>,
     shutdown: tokio::sync::Notify,
     last_janitor: Mutex<String>,
+    /// When doubtful memory was last looked for, and the pass in progress.
+    last_memory_look: Mutex<Option<Instant>>,
+    memory_pass: tokio::sync::Mutex<()>,
     /// When each mission's current turn began: its spend is only added once
     /// the turn ends, so status adds the turn in progress to show live time.
     turn_started: Mutex<HashMap<String, Instant>>,
@@ -173,6 +176,8 @@ impl Daemon {
             missions: Mutex::new(missions),
             live: Mutex::new(HashMap::new()),
             turn_started: Mutex::new(HashMap::new()),
+            last_memory_look: Mutex::new(None),
+            memory_pass: tokio::sync::Mutex::new(()),
             day: Mutex::new(day),
             version: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
@@ -668,6 +673,74 @@ impl Daemon {
         }
         self.housekeeping();
         self.practice_when_idle();
+        self.verify_memory_when_idle();
+    }
+
+    /// Look for memory notes in doubt, at most every ten minutes.
+    fn verify_memory_when_idle(self: &Arc<Self>) {
+        {
+            let mut last = self.last_memory_look.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            daemon.verify_memory(&|| crate::sessions::active_within(Duration::from_secs(600))).await;
+        });
+    }
+
+    /// Nobody needs the model: no mission live or about to start, no one at
+    /// an attached session, no session in use, and budget left today.
+    fn quiet(&self, in_use: &(dyn Fn() -> bool + Sync)) -> bool {
+        self.live.lock().unwrap().is_empty()
+            && !self.missions.lock().unwrap().values().any(|m| matches!(m.status, Status::Queued | Status::Running))
+            && budget::over(&self.config.budget.day, &self.day.lock().unwrap().total).is_none()
+            && crate::presence::remote() != Some(crate::presence::Presence::Present)
+            && !in_use()
+    }
+
+    /// Check doubtful notes of the projects this daemon has had missions in
+    /// (see `crate::memory::verify`): at most one pass a day for each, one
+    /// project per look. No runtime is built and no model called unless a
+    /// note is in doubt.
+    async fn verify_memory(&self, in_use: &(dyn Fn() -> bool + Sync)) -> Option<crate::memory::verify::Report> {
+        use crate::memory::verify;
+        let _pass = self.memory_pass.try_lock().ok()?;
+        if !self.quiet(in_use) {
+            return None;
+        }
+        let today = budget::today(chrono::Local::now());
+        let mut recent = self.missions();
+        recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let mut seen = std::collections::BTreeSet::new();
+        for record in recent {
+            if !seen.insert(record.cwd.clone()) || verify::checked_today(&self.state_dir, &record.cwd, &today) {
+                continue;
+            }
+            let cwd = record.cwd.clone();
+            let checks = tokio::task::spawn_blocking(move || if verify::enabled(&cwd) { verify::pending(&cwd) } else { Vec::new() }).await.unwrap_or_default();
+            if checks.is_empty() {
+                continue;
+            }
+            let cwd = record.cwd.clone();
+            let Ok(runtime) = (self.factory)(cwd.clone(), record).await else { continue };
+            if super::breaker::gate_open(&runtime.provider.config.base_url) || !self.quiet(in_use) {
+                return None;
+            }
+            let (report, spend) = verify::run(&runtime, checks, &|| self.quiet(in_use)).await;
+            if report.calls > 0 {
+                verify::mark_checked(&self.state_dir, &cwd, &today);
+                let mut day = self.day.lock().unwrap();
+                day.roll(chrono::Local::now());
+                day.add("memory", &spend);
+                day.save(&self.state_dir);
+            }
+            log::info!("memory check {}: {}", cwd.display(), report.summary());
+            return Some(report);
+        }
+        None
     }
 
     /// Idle-time practice (`"autonomy": {"practice": true}`): with no
@@ -1339,6 +1412,70 @@ mod tests {
         assert!(live_hours > 0.0, "status showed no worked time during the turn");
         until(&daemon, &record.id, Status::Done, 30).await;
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn doubtful_memory_is_checked_only_when_idle_within_budget_and_once_a_day() {
+        super::super::notify::silence_for_tests();
+        let server = MockServer::start(vec![Reply::Text(
+            json!({"verdict": "correct", "evidence": ["ep:run1-1"], "edits": [{"old": "port 8080", "new": "port 9090"}], "why": "the server said so"}).to_string(),
+        )])
+        .await;
+        let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let daemon_for = |state: &Path, cwd: &Path, day: budget::Limit| {
+            let mut m = MissionRecord::new(&spec(cwd));
+            m.set_status(Status::Done, "");
+            let mut config = test_config();
+            config.budget.day = day;
+            let (built, inner) = (built.clone(), factory(server.url.clone()));
+            let counting: RuntimeFactory = Arc::new(move |cwd, record| {
+                built.fetch_add(1, Ordering::SeqCst);
+                inner(cwd, record)
+            });
+            let daemon = Daemon::new(state.into(), config, counting, crate::swarm::Pool::new(1));
+            daemon.missions.lock().unwrap().insert(m.id.clone(), m);
+            daemon
+        };
+        let calls = || (server.hits.load(Ordering::SeqCst), built.load(Ordering::SeqCst));
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let daemon = daemon_for(state.path(), work.path(), Default::default());
+        // No memory at all, then memory with nothing in doubt: no runtime,
+        // no model.
+        assert!(daemon.verify_memory(&|| false).await.is_none());
+        let notes = crate::memory::project_root(work.path()).join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("fine.md"), "# Fine\nThe sky is blue.\n").unwrap();
+        assert!(daemon.verify_memory(&|| false).await.is_none());
+        assert_eq!(calls(), (0, 0));
+        // A note in doubt, but the user is working, a mission waits to
+        // start, or the day's budget is spent.
+        crate::memory::verify::tests::plant(work.path(), "port");
+        assert!(daemon.verify_memory(&|| true).await.is_none());
+        let queued = MissionRecord::new(&spec(work.path()));
+        daemon.missions.lock().unwrap().insert(queued.id.clone(), queued.clone());
+        assert_eq!(queued.status, Status::Queued);
+        assert!(daemon.verify_memory(&|| false).await.is_none());
+        daemon.missions.lock().unwrap().remove(&queued.id);
+        let spent_state = tempfile::tempdir().unwrap();
+        let spent = daemon_for(spent_state.path(), work.path(), budget::Limit { tokens: Some(1), ..Default::default() });
+        spent.day.lock().unwrap().add("m", &Spend { tokens: 5, ..Default::default() });
+        assert!(spent.verify_memory(&|| false).await.is_none());
+        // A daemon without missions has no project to look at.
+        let empty = Daemon::new(spent_state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        assert!(empty.verify_memory(&|| false).await.is_none());
+        assert_eq!(calls(), (0, 0));
+        // Idle: one call, charged to the day, reported in the digest.
+        let report = daemon.verify_memory(&|| false).await.unwrap();
+        assert_eq!(report.summary(), "corrected notes/port.md");
+        assert_eq!(calls(), (1, 1));
+        assert!(DayLedger::load(state.path(), chrono::Local::now()).mission("memory").tokens > 0);
+        let digest = super::super::digest::build(state.path(), &daemon.missions(), chrono::Utc::now() - chrono::Duration::hours(1), chrono::Local::now()).unwrap();
+        assert!(digest.contains("### Memory") && digest.contains("corrected notes/port.md: \"port 8080\" → \"port 9090\"") && digest.contains("ep:run1-1"), "{digest}");
+        // Again the same day, with a new doubt: tomorrow.
+        crate::memory::verify::tests::plant(work.path(), "survey");
+        assert!(daemon.verify_memory(&|| false).await.is_none());
+        assert_eq!(calls(), (1, 1));
     }
 
     #[tokio::test]

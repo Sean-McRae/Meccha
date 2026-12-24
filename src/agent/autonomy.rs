@@ -115,6 +115,9 @@ impl Agent {
             let obs = harness::run_check_command(&cwd, command, timeout, &format!("revalidate:{i}")).await;
             runs.push(harness::CheckRun::from_observation(label, &obs, false));
         }
+        for run in &runs {
+            self.note_check(run);
+        }
         let mut reopened = Vec::new();
         if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
             for run in runs {

@@ -19,7 +19,7 @@ pub struct Event {
     pub session: String,
     /// `user`, `steer`, `command`, `fail_to_pass`, `edit`, `agent_report`,
     /// `ledger`, `question`, `dead_end`, `decision`, `claim`, `conflict`,
-    /// `compaction`, `consolidation`, `learning`.
+    /// `compaction`, `consolidation`, `learning`, `lesson`, `memory_check`.
     pub kind: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -28,6 +28,12 @@ pub struct Event {
     pub derived_from: Vec<String>,
     #[serde(default, skip_serializing_if = "is_trusted")]
     pub trust: Trust,
+    /// The harness can vouch that no third-party content had entered the
+    /// session when it logged this. Absent (older logs) means unknown.
+    /// `trust` is about the entry itself; this is about what its text may
+    /// have been written from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
 }
 
 fn is_trusted(trust: &Trust) -> bool {
@@ -45,6 +51,7 @@ impl Event {
             data: Value::Null,
             derived_from: Vec::new(),
             trust: Trust::Trusted,
+            clean: false,
         }
     }
 
@@ -167,6 +174,12 @@ pub fn record_compaction_with(state: &AppState, cwd: &Path, session: &str, depth
         event.trust = Trust::Untrusted;
     }
     append_at(&project_root(cwd), session, &state.memory, event)
+}
+
+/// Whether the last command this session logged was logged while the harness
+/// could vouch for its context: a restored history is only as clean.
+pub fn session_clean(root: &Path, session: &str) -> bool {
+    read_all(root).iter().rev().find(|e| e.session == session && e.kind == "command").is_some_and(|e| e.clean)
 }
 
 /// Every event in a store, oldest month first, in file order.
