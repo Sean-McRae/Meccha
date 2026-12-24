@@ -437,6 +437,43 @@ impl FetchView {
     }
 }
 
+/// The links on `pages` (URL, HTML) to pages of the same site whose paths
+/// share the most words with `url`'s, best first. For a URL that does not
+/// exist: real addresses instead of another guess.
+pub fn similar_links(url: &str, pages: &[(String, String)], max: usize) -> Vec<String> {
+    let Ok(target) = reqwest::Url::parse(url) else { return Vec::new() };
+    let site = |u: &reqwest::Url| u.host_str().unwrap_or("").trim_start_matches("www.").to_ascii_lowercase();
+    let words = |u: &reqwest::Url| {
+        let mut words: Vec<String> = path_tokens(u.path()).into_iter().filter(|t| !matches!(t.as_str(), "html" | "htm" | "php" | "aspx" | "index")).collect();
+        words.sort();
+        words.dedup();
+        words
+    };
+    let wanted = words(&target);
+    // Words of the missing page's own name say more than its folders'.
+    let name = target.path_segments().and_then(|s| s.filter(|p| !p.is_empty()).last().map(path_tokens)).unwrap_or_default();
+    let mut seen: HashSet<String> = HashSet::from([normalize_url(url)]);
+    let mut out: Vec<(f64, String)> = Vec::new();
+    for (base, html) in pages {
+        for link in links_in(html, base) {
+            let Ok(parsed) = reqwest::Url::parse(&link) else { continue };
+            let asset = parsed.path().rsplit_once('.').map(|(_, ext)| matches!(ext, "css" | "js" | "png" | "svg" | "ico" | "jpg" | "jpeg" | "gif" | "webp" | "woff2" | "woff" | "json" | "xml")).unwrap_or(false);
+            if asset || link.len() > 300 || site(&parsed) != site(&target) || !seen.insert(normalize_url(&link)) {
+                continue;
+            }
+            let has = words(&parsed);
+            let named = name.iter().filter(|w| w.chars().count() > 2 && has.contains(w)).count();
+            if named == 0 {
+                continue;
+            }
+            let shared = wanted.iter().filter(|w| has.contains(w)).count();
+            out.push((2.0 * (shared + named) as f64 / (wanted.len() + name.len() + has.len()) as f64, normalize_url(&link)));
+        }
+    }
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(&b.1)));
+    out.into_iter().take(max).map(|(_, link)| link).collect()
+}
+
 /// Lowercase words and numbers of a URL path.
 fn path_tokens(path: &str) -> Vec<String> {
     path.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase).collect()
@@ -826,6 +863,18 @@ mod tests {
             quote: Some(quote.into()),
         }];
         assert_eq!(check(&both, &view)[0].1, Verdict::Verified);
+    }
+
+    #[test]
+    fn a_missing_page_gets_the_sites_own_links_to_similar_ones() {
+        let index = r#"<a href="/guide/install-linux.html">Linux</a><a href="/guide/install-windows">Windows</a><a href="/about">About</a>
+            <a href="https://other.example/install-linux">x</a><link href="/install-linux.css"><a href="/guide/install-linux.html#two">again</a>"#;
+        let pages = vec![("https://www.a.example/guide/".to_string(), index.to_string())];
+        assert_eq!(
+            similar_links("https://a.example/docs/linux-install", &pages, 5),
+            vec!["https://www.a.example/guide/install-linux.html", "https://www.a.example/guide/install-windows"]
+        );
+        assert!(similar_links("https://a.example/pricing", &pages, 5).is_empty(), "nothing alike is not offered");
     }
 
     #[test]

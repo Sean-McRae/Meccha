@@ -1511,31 +1511,71 @@ without dates, so it stays byte-stable. The actions stay in their own
 tool rather than the Memory schema: it is small and `record` has its own
 contract (sources required, condensed rewrites).
 
-- **Search backends.** A configured SearXNG instance or keyed API (Brave,
-  Tavily, Exa) goes first, then the keyless chain Bing RSS, DuckDuckGo HTML,
-  Mojeek HTML, Marginalia's public API, plus arXiv for paper questions.
-  Backends are queried two at a time until two answer. A CAPTCHA or
-  challenge page, HTTP 202/403/429 is a block (cooldown 60 s doubling per
-  strike, cap 30 min, ±20% jitter); an empty page or network failure is a
-  soft strike (20 s base). Requests to one backend are at least
-  `min_interval_ms` (1.5 s) apart per process. A success resets it.
+- **Search backends** (`research::backends`). A configured SearXNG instance
+  or keyed API (Brave, Tavily, Exa) goes first, then the keyless chain:
+  - endpoints whose operators publish them for agents without a key, each
+    one stateless MCP `tools/call` over HTTP: Exa (`mcp.exa.ai/mcp`, also
+    used when no Exa key is set; its keyless access is IPv4 only, so the
+    client is too), Parallel (`mcp.parallel.ai/mcp`) and Firecrawl
+    (`mcp.firecrawl.dev/v2/mcp`, a daily cap per address);
+  - the open indexes Mwmbl and Marginalia (its shared `public` key), then
+    DuckDuckGo HTML;
+  - arXiv beside them for paper questions, never instead of an engine.
+
+  The order is the measured one (docs/VERIFICATION.md). Bing RSS and Mojeek
+  are only used when `backends` names them: their robots.txt keeps programs
+  off `/search`, Bing answers programs with pages about the query's first
+  word or two, and Mojeek answers with a CAPTCHA. So is You.com
+  (`api.you.com/mcp/free`, 100 searches a day), which offers its keyless
+  endpoint for evaluation. Every request says it is
+  `Meccha/<version> (terminal coding agent)`; none poses as a browser. A
+  challenge or CAPTCHA is never solved or worked around, so the Browser is
+  not a fallback for one. Parallel's optional model name is not sent. What a service says in an
+  error is not repeated (third-party text); the line gives Meccha's words.
+- **Which to ask, when to stop** (`research::chain`). Two backends start
+  together. One that fails, is blocked, finds nothing on the asked sites or
+  answers off topic is replaced at once by the next; when nothing useful
+  came for 1.5 s another is started. After the first good answer the rest get
+  900 ms, so a slow engine is named (`slow, not waited for`) and not waited
+  for. Three off-topic answers end the search (the query is likely the
+  problem), as do 12 s. When two good answers lack a distinctive term of the
+  query (a quoted phrase, a word with digits: version, year, id, error code)
+  one more engine is asked, once.
+- **On topic.** An answer counts when one of its first five results covers
+  more than 40% of the query's words (title, excerpt, URL; common English
+  endings ignored, Chinese, Japanese and Thai compared by character pairs)
+  and is not a site's front page, unless the query is one or two words. Results of
+  an engine that missed are left out when another did not; when
+  no engine passes, the results are still shown, under a note that they may
+  be off topic, and are not cached.
+- **Health.** A CAPTCHA or challenge page, HTTP 202/403/429 or a service's
+  "rate limited" message is a block (cooldown 60 s doubling per strike, cap
+  30 min, ±20% jitter, longer when `Retry-After` asks for it, up to a day);
+  an empty page or network failure is a soft strike (20 s base). Requests to
+  one backend are at least `min_interval_ms` (1.5 s; 0.4 s for the agent
+  endpoints) apart per process. A success resets it. A blocked backend is
+  left alone until its cooldown ends; one with a soft strike only moves to
+  the end of the line, so searches work again as soon as a dropped
+  connection is back. When none answered, whatever the mix of
+  reasons, the error says so and that it means nothing about the query.
+- **Sites.** `allowed_domains`, `blocked_domains` and `site:` words in the
+  query become one filter (a URL or `www.` is cut to its host), sent the way
+  each service takes it and applied again to what comes back. A negative
+  number (`-16 LUFS`) goes to engines with search operators without its
+  sign, which they would read as "leave out 16". Words are never quoted or
+  added on the user's behalf.
 - **Results.** Merged by URL identity (scheme, `www.`, trailing slash and
   tracking parameters ignored), ranked by reciprocal-rank fusion (so several
-  engines agreeing rises) times a source weight: registries, standards,
-  language docs and paper archives ×1.5; project repositories and the
-  project's own site ×1.4; docs-shaped hosts and paths ×1.3; known content
-  farms ×0.45; results that mention no query word ×0.5. Ties break on URL.
-  Each result shows `via <engines> · <date>`. The `Sources:` line says which
-  engines answered and which were blocked, failed or cooling down.
-- **Tightened re-query.** A query's distinctive terms are its quoted
-  phrases, words containing digits (versions, years, ids, error codes) and
-  `site:` hosts. When none of the top 8 merged results contains some
-  unquoted digit-bearing term (title, snippet or URL), the chain is run once
-  more with those terms quoted (`Rust 1.100 notes` → `Rust "1.100" notes`)
-  and both result lists are merged and re-ranked; `Sources:` adds
-  `re-searched as <query>: <engines>`. Never more than one retry; a query
-  with nothing distinctive, or whose only gaps are already-quoted phrases or
-  `site:` hosts, is not retried (quoting cannot tighten it).
+  engines agreeing rises) times the share of the query covered (×0.4 to ×1,
+  full from 60%) times a source weight: registries, standards, language docs
+  and paper archives ×1.5; project repositories and the project's own site
+  ×1.4; docs-shaped hosts and paths ×1.3; governments, universities and
+  treaty bodies by their reserved domains (`.gov`, `.edu`, `.int`, `.gov.uk`,
+  `.ac.jp`, …) ×1.25; a front page for a query of three words or more ×0.7;
+  known content farms ×0.45. Ties break on URL. The snippet is the passage
+  of the engine's excerpt with most of the query's words (320 chars). Each
+  result shows `via <engines> · <date>`. The `Sources:` line says which
+  engines answered and which were blocked, failed, slow or cooling down.
 - **Registry routing.** A package question ("serde crate", `pip install x`,
   `npm i x`, `go get m`, or a dependency this project locks named with a
   word like version/docs/upgrade) adds a `Package (<registry>)` block from
@@ -1574,7 +1614,8 @@ contract (sources required, condensed rewrites).
   dependencies the query names: a lockfile change invalidates it),
   `backends`, ranked `results` and the `registry` block. A search cache hit
   says `Cache hit: results from 3h ago`; a page says `Fetched: cache, …`.
-  All files carry `"schema": 1` and `"kind"` so other tools (MemorySearch)
+  All files carry `"schema"` (1; 2 for searches, so results ranked by an
+  older version are not reused) and `"kind"` so other tools (MemorySearch)
   can index them.
 - **Fetched-content record.** Every fetch in an agent tree (the root
   session and its subagents) is recorded with how it was made, its status
@@ -1596,8 +1637,12 @@ contract (sources required, condensed rewrites).
   names the closest link already present in a page this session fetched:
   same host (ignoring `www.`), path words and numbers compared as a
   multiset (Dice ≥ 0.8, at least two shared), shortest on a tie. Links are
-  bare URLs and `href`/`src` attributes resolved against the page. Generic
-  path similarity; no site knowledge.
+  bare URLs and `href`/`src` attributes resolved against the page. When
+  there is none, WebFetch reads the error page and up to three folders above
+  the missing one (same host, same guarded client, at once, 4 s) and lists
+  up to five links found there that share a word with the missing page's
+  name. No search service is told the URL. Generic path similarity; no site
+  knowledge.
 - **Citation check.** Every final answer of every agent (main and
   subagents, any type) is checked when it cites URLs: each cited URL must
   have been fetched successfully by this agent tree (any tool) and each
@@ -1640,7 +1685,9 @@ contract (sources required, condensed rewrites).
   research inline.
 - **Config** (`research` in the config file, all optional): `searxng_url`,
   `brave_api_key_env` / `tavily_api_key_env` / `exa_api_key_env` (or the
-  literal `*_api_key`), `backends` (order), `search_ttl_hours`,
+  literal `*_api_key`), `backends` (the only keyless ones to use, in order:
+  `exa`, `parallel`, `you`, `firecrawl`, `mwmbl`, `marginalia`,
+  `duckduckgo`, `bing`, `mojeek`), `search_ttl_hours`,
   `page_ttl_hours`, `min_interval_ms`, `boost_domains`, `penalize_domains`.
   Meccha only reads it.
 

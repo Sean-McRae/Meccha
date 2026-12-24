@@ -44,6 +44,42 @@ Credit for lessons, skills and notes (`src/memory/credit.rs`), and checking doub
 
 Full suite in parallel parts, with other builds running: 1450 passed, 2 failed, both timing tests outside this change (`tools::terminal::tests::a_python_repl_keeps_state_and_shows_only_changed_rows`, `browser::stream::motion::tests::wait_change_and_stable_follow_pushed_frames`); each passes 3 of 3 alone. No compiler warnings.
 
+## Unreleased — search quality
+
+Measured 2026-12-24 with `live_search_bench` (`src/research/live_bench.rs`, ignored by default) over 36 queries in unrelated fields (`tests/fixtures/search_queries.json`). The queries and the pass rules were written before the first measurement; a third is held out and only its totals were looked at. good@5: an on-topic page that is not a home, login or store page in the first five; p@5: share of such pages in the first five; primary@8: a page of an authoritative host in the first eight. Debug build, one search every 3 s plus its own time, from a machine whose load was 6 to 18.
+
+| Set | Version | good@5 | p@5 | primary@8 | no results | median | p90 | max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| tuning (24) | before | 3 | 0.07 | 15 | 0 | 1.77 s | 12.05 s | 13.30 s |
+| tuning (24) | after, first run | 24 | 0.93 | 22 | 0 | 1.04 s | 1.80 s | 4.06 s |
+| tuning (24) | after, final ranking, network down for two queries | 22 | 0.84 | 21 | 2 | 1.23 s | 6.07 s | 12.08 s |
+| held-out (12) | before | 2 | 0.10 | 8 | 0 | 0.75 s | 12.05 s | 13.09 s |
+| held-out (12) | after, final ranking | 12 | 0.92 | 11 | 0 | 1.29 s | 1.94 s | 2.33 s |
+
+primary@8 does not ask for the topic, so an engine that answers with a brand's own front matter scores there: the 15 and 8 "before" are mostly that. The rule was left as fixed.
+
+Root cause, in order of weight:
+
+- **Bing's feed answers the first word or two.** "snow globe 3D render realism glass dispersion caustics techniques" returned Wikipedia's Snow, ski reports and the SNOW share price, the same with every header, market and User-Agent tried, and in the HTML page too. It is not the parser or the request.
+- **It was the only engine left.** DuckDuckGo answered HTTP 202 with a challenge, Mojeek a CAPTCHA, Marginalia's old endpoint timed out (the 12 s in the p90). Nothing compared an answer with the query, so ten home pages counted as a success.
+- **The re-query made it worse.** It quoted words with digits: `-16 LUFS` became `-"16" LUFS`, which means "leave out 16". It doubled the requests and never helped in this set.
+
+Each candidate alone on the tuning set (good@5 / p@5 / median): Exa 24 / 0.85 / 0.81 s, Parallel 24 / 0.88 / 0.76 s, You.com 23 / 0.91 / 1.10 s, Firecrawl 24 / 0.89 / 3.44 s, Mwmbl 16 / 0.39 / 0.86 s, Wikipedia's search 5 / 0.05. Refused when tried: Brave, Startpage, Qwant, Ecosia, Yep, Yandex (block or challenge). Left out because their robots.txt keeps programs off search: Right Dao, Swisscows, and from the default chain Bing and Mojeek.
+
+Seen while measuring:
+
+- Exa's and You.com's free allowance ran out in the middle of runs (after 10 to 13 searches at this pace on top of earlier tests); Parallel and Firecrawl took over without a lost query, and Exa came back after its cooldown.
+- The machine's own network dropped several times (`example.com` failed too, also while nothing was searched). The first version then left every engine on cooldown and went on failing after the network was back: one tuning run got 13 of 24 with 11 empty. Fixed (`chain::tests::after_an_outage_engines_are_asked_again_but_blocked_ones_rest`); in the final run two searches fell in a drop and the next one worked.
+- With only the open indexes (Mwmbl, Marginalia, DuckDuckGo), as when every agent endpoint is used up: 9 of 24, 14 without results, some of them in network drops. That is the floor, and it is weak.
+
+Live on Arcane (one run, 35 s): WebFetch of a guessed PostgreSQL docs URL got the 404 with the real `indexes.html` link; a search kept to `sqlite.org` returned `partialindex.html` first; "what loudness should a podcast be mastered to" returned Apple's own audio requirements among the results.
+
+Changed at merge, after reading the vendors' own docs: Parallel is asked at `mcp.parallel.ai/mcp` (the address first used is kept for existing users) without a conversation id, and You.com is opt-in, because it offers its keyless endpoint for evaluation. No vendor's terms of service were reviewed. The held-out set again, once, with Firecrawl's allowance already used up, Marginalia rate limited and DuckDuckGo challenging: good@5 11 of 12, p@5 0.85, primary@8 9, median 1.72 s, p90 6.07 s. In the one miss Exa, Parallel and Mwmbl timed out together; its error told the agent to reword the query, which is fixed (`tools::web::tests::engines_that_never_answered_say_nothing_about_the_query`).
+
+Tests, all from recorded answers or scripted timing: `research::backends::tests` (every parser, spent allowances, requests), `research::chain::tests` (stopping, hedging, replacing, outages), `research::rank::tests` (off-topic answers, passages, public bodies), `research::tests::searches_split_into_words_and_sites`, `citations::tests::a_missing_page_gets_the_sites_own_links_to_similar_ones`.
+
+Full suite in four parts side by side at load 20 to 26: 1456 passed, 2 failed, 15 ignored. The two are outside this change and passed 5 of 5 alone: `agent::talk_tests::two_workers_ask_each_other_mid_task_and_both_finish_with_the_answers` (its deadlock time limit) and `browser::stream::motion::tests::wait_change_rearms_a_quiet_cast_between_slices` (also seen under load for v0.10.0). No compiler warnings.
+
 ## Unreleased — follow-ups from the 0.10.0 live checks
 
 - `meccha update` from 0.9.0 to 0.10.0 through a real GitHub download: 2.9 s (15.7 MB), and "already the latest release" after it.
