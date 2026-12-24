@@ -1,5 +1,6 @@
 //! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
 
+pub mod browser;
 pub mod fs_tools;
 pub mod shell;
 pub mod web;
