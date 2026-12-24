@@ -1117,10 +1117,8 @@ mod tests {
         assert!(sent_as_typed_note(&outcome).unwrap().starts_with("Sent as typed · polish failed"));
         // A server that never answers: the timeout wins.
         let silent = MockServer::start(vec![Reply::Hangup]).await;
-        let started = std::time::Instant::now();
         let outcome = polish_with(&client(&silent.url), "test", PolishKind::Prompt, "make it better", "", Duration::from_millis(300)).await;
-        assert!(matches!(outcome, PolishOutcome::Failed(_)), "{outcome:?}");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(matches!(&outcome, PolishOutcome::Failed(why) if why.starts_with("no answer in ")), "{outcome:?}");
     }
 
     #[tokio::test]

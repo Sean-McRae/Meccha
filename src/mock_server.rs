@@ -233,9 +233,27 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<(String, Val
     }
 }
 
-/// Tests that free a port and later bind it again hold this for writing, so
-/// no mock server can be handed that port in between (tests run in parallel).
-pub static PORT_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+/// A port where connections are refused until a server comes back on it. The
+/// socket is bound but not listening: the OS refuses connections and gives
+/// the port to nobody else, so tests running in parallel need no lock.
+pub struct DeadPort {
+    socket: tokio::net::TcpSocket,
+    pub addr: std::net::SocketAddr,
+}
+
+impl DeadPort {
+    pub fn reserve() -> DeadPort {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        DeadPort { socket, addr }
+    }
+
+    /// Start accepting connections on the port.
+    pub fn revive(self) -> TcpListener {
+        self.socket.listen(16).unwrap()
+    }
+}
 
 impl MockServer {
     /// Serve `script` on a random localhost port.
@@ -246,10 +264,7 @@ impl MockServer {
     /// Serve from a shared queue the test can extend while it runs; when the
     /// queue holds one reply it is repeated forever.
     pub async fn start_with(queue: Arc<Mutex<std::collections::VecDeque<Reply>>>) -> Self {
-        let listener = {
-            let _bind = PORT_LOCK.read().await;
-            TcpListener::bind("127.0.0.1:0").await.unwrap()
-        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hits = Arc::new(AtomicUsize::new(0));
         let bodies = Arc::new(Mutex::new(Vec::new()));

@@ -716,6 +716,7 @@ fn read_bounded(path: &std::path::Path) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::robustness::process::{abandon_once_running, gone_within};
     use crate::tools::execute_tool;
     use crate::tools::tests::test_context;
     use serde_json::json;
@@ -728,13 +729,9 @@ mod tests {
         let pidfile = dir.path().join("child.pid");
         let command = format!("bash -c 'exec -a {marker} sleep 300' & echo $! > {} ; wait", pidfile.display());
         let input = json!({ "command": command });
-        let call = execute_tool(&ctx, "Bash", &input);
         // Abandon the call (as an interrupt does) once the child is running.
-        let _ = tokio::time::timeout(Duration::from_millis(800), call).await;
-        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
-        tokio::time::sleep(Duration::from_millis(2000)).await;
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "grandchild {pid} survived its abandoned command");
+        let pid = abandon_once_running(execute_tool(&ctx, "Bash", &input), &pidfile).await;
+        gone_within(pid, 10);
     }
 
     #[tokio::test]
@@ -746,19 +743,18 @@ mod tests {
         let pidfile = dir.path().join("child.pid");
         let command = format!("timeout 300 bash -c 'echo $$ > {}; exec sleep 300' | cat", pidfile.display());
         let input = json!({ "command": command });
-        let call = execute_tool(&ctx, "Bash", &input);
-        let _ = tokio::time::timeout(Duration::from_millis(800), call).await;
-        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
-        tokio::time::sleep(Duration::from_millis(2000)).await;
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "{pid}, run under timeout, survived its abandoned command");
+        let pid = abandon_once_running(execute_tool(&ctx, "Bash", &input), &pidfile).await;
+        gone_within(pid, 10);
     }
 
     #[tokio::test]
     async fn a_command_that_kills_itself_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
-        let out = execute_tool(&ctx, "Bash", &json!({"command": "pkill -f 'unique-marker-xyz'; echo unique-marker-xyz"})).await;
+        // The marker is this run's own: the same test may run in another
+        // checkout at the same time.
+        let marker = format!("unique-marker-{}-xyz", std::process::id());
+        let out = execute_tool(&ctx, "Bash", &json!({"command": format!("pkill -f '{marker}'; echo {marker}")})).await;
         assert!(out.is_error);
         assert!(out.output.contains("killed by SIGTERM (15)"), "{}", out.output);
         assert!(out.output.contains("matches the shell running this command"), "{}", out.output);

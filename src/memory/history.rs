@@ -167,12 +167,16 @@ pub fn ordinal_of(path: &Path, message: &Message) -> Option<u64> {
 /// Read message `n` of a log.
 pub fn read_message(path: &Path, n: u64) -> Option<(Entry, Message)> {
     let entry = with_index(path, |i| i.entries.get(n.checked_sub(1)? as usize).cloned())?;
-    let mut file = std::fs::File::open(path).ok()?;
-    file.seek(SeekFrom::Start(entry.offset)).ok()?;
+    let message = read_entry(&mut std::fs::File::open(path).ok()?, &entry)?;
+    Some((entry, message))
+}
+
+fn read_entry(log: &mut std::fs::File, entry: &Entry) -> Option<Message> {
+    log.seek(SeekFrom::Start(entry.offset)).ok()?;
     let mut buf = vec![0u8; entry.len as usize];
-    file.read_exact(&mut buf).ok()?;
+    log.read_exact(&mut buf).ok()?;
     match serde_json::from_slice::<SessionRecord>(&buf).ok()? {
-        SessionRecord::Message { message, .. } => Some((entry, message)),
+        SessionRecord::Message { message, .. } => Some(message),
         _ => None,
     }
 }
@@ -357,20 +361,29 @@ fn log_for(logs: &[Log], session8_id: &str) -> Option<Log> {
 // ───────────────────────────── rendering ─────────────────────────────
 
 /// One block of a message as searchable, showable text.
-fn block_text(path: &Path, block: &Block) -> Option<(String, String, bool)> {
+fn block_body(block: &Block) -> Option<std::borrow::Cow<'_, str>> {
     match block {
-        Block::Text { text } => Some(("text".to_string(), text.clone(), false)),
-        Block::ToolUse { id, name, input } => {
-            Some((format!("call {}", crate::compaction::call_brief(name, input)), format!("{name} {input} [{id}]"), false))
-        }
-        Block::ToolResult { tool_use_id, content, is_error } => {
+        Block::Text { text } => Some(text.into()),
+        Block::ToolUse { id, name, input } => Some(format!("{name} {input} [{id}]").into()),
+        Block::ToolResult { content, .. } => Some(content.into()),
+        Block::Image { source, .. } => Some(source.into()),
+        Block::Thinking { .. } => None,
+    }
+}
+
+/// What a block is, and whether its text is third-party data.
+fn block_label(path: &Path, block: &Block) -> (String, bool) {
+    match block {
+        Block::Text { .. } => ("text".to_string(), false),
+        Block::ToolUse { name, input, .. } => (format!("call {}", crate::compaction::call_brief(name, input)), false),
+        Block::ToolResult { tool_use_id, is_error, .. } => {
             let tool = tool_name(path, tool_use_id).unwrap_or_default();
             let untrusted = crate::evidence::untrusted_tool(&tool) || crate::mcp::McpManager::is_mcp_tool(&tool);
             let label = format!("{} of {} [call:{tool_use_id}]", if *is_error { "failed result" } else { "result" }, if tool.is_empty() { "a tool" } else { &tool });
-            Some((label, content.clone(), untrusted))
+            (label, untrusted)
         }
-        Block::Image { source, .. } => Some(("image".to_string(), source.clone(), false)),
-        Block::Thinking { .. } => None,
+        Block::Image { .. } => ("image".to_string(), false),
+        Block::Thinking { .. } => ("thinking".to_string(), false),
     }
 }
 
@@ -396,7 +409,8 @@ pub fn show(log: &Log, n: u64, only_call: Option<&str>, offset: usize, limit: us
                 continue;
             }
         }
-        let Some((label, text, third_party)) = block_text(&log.path, block) else { continue };
+        let Some(text) = block_body(block) else { continue };
+        let (label, third_party) = block_label(&log.path, block);
         untrusted |= third_party;
         body.push_str(&format!("[{label}]\n{text}\n\n"));
     }
@@ -434,8 +448,8 @@ pub fn show_range(log: &Log, from: u64, to: u64) -> String {
         let brief: Vec<String> = message
             .content
             .iter()
-            .filter_map(|b| block_text(&log.path, b))
-            .map(|(label, text, untrusted)| if untrusted { format!("{label}: (untrusted data)") } else { format!("{label}: {}", one_line(&text, 140)) })
+            .filter_map(|b| Some((block_body(b)?, block_label(&log.path, b))))
+            .map(|(text, (label, untrusted))| if untrusted { format!("{label}: (untrusted data)") } else { format!("{label}: {}", one_line(&text, 140)) })
             .collect();
         out.push_str(&format!("- h:{}:{n} {} {}: {}\n", session8(&log.session), date(&entry.ts), entry.role, brief.join(" | ")));
     }
@@ -489,14 +503,16 @@ pub fn grep(logs: &[Log], coverage: &[Coverage], opts: &GrepOptions<'_>) -> Stri
     let mut searched = 0usize;
     for log in logs {
         let s8 = session8(&log.session);
-        for entry in entries(&log.path) {
+        let list = entries(&log.path);
+        let mut file = std::fs::File::open(&log.path).ok();
+        for entry in list {
             if opts.since.is_some_and(|s| entry.ts.as_str() < s) || opts.until.is_some_and(|u| entry.ts.as_str() > u) {
                 continue;
             }
             searched += 1;
-            let Some((_, message)) = read_message(&log.path, entry.n) else { continue };
+            let Some(message) = file.as_mut().and_then(|f| read_entry(f, &entry)) else { continue };
             for block in &message.content {
-                let Some((label, text, untrusted)) = block_text(&log.path, block) else { continue };
+                let Some(text) = block_body(block) else { continue };
                 for line in text.lines() {
                     if !opts.pattern.is_match(line) {
                         continue;
@@ -506,6 +522,7 @@ pub fn grep(logs: &[Log], coverage: &[Coverage], opts: &GrepOptions<'_>) -> Stri
                         .find(|c| c.session8 == s8 && entry.n >= c.from && entry.n <= c.to)
                         .map(|c| format!("Summarized by compaction {} of session {s8} (ep:{}, covers h:{s8}:{}–{})", c.number, c.event, c.from, c.to))
                         .unwrap_or_else(|| format!("Session {s8}, not compacted"));
+                    let (label, untrusted) = block_label(&log.path, block);
                     let shown = if untrusted { "(untrusted data; show it to read)".to_string() } else { one_line(line, 200) };
                     hits.push(Hit { group, line: format!("- h:{s8}:{} · {} · {label} · {shown}", entry.n, date(&entry.ts)) });
                     // One hit per block is enough to find it.

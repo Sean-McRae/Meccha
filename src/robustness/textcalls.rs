@@ -6,7 +6,7 @@ use super::Rng;
 use crate::provider::ToolDef;
 use crate::textcalls::{extract, StreamFilter};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn tools() -> Vec<ToolDef> {
     vec![
@@ -97,7 +97,7 @@ fn enormous_and_adversarial_replies_are_parsed_in_linear_time() {
         ("no-marker-json", format!("{{\"name\": \"Bash\", \"arguments\": {{\"command\": \"{}\"}}}}", "x".repeat(n))),
     ];
     for (name, text) in cases {
-        let started = Instant::now();
+        let cpu = super::CpuTimer::start();
         let _ = extract(&text, &tools);
         let mut f = StreamFilter::default();
         for chunk in text.as_bytes().chunks(97) {
@@ -106,7 +106,7 @@ fn enormous_and_adversarial_replies_are_parsed_in_linear_time() {
             let _ = f.push(std::str::from_utf8(chunk).unwrap());
         }
         let _ = f.finish();
-        assert!(started.elapsed() < Duration::from_secs(5), "{name}: {:?}", started.elapsed());
+        assert!(cpu.spent() < Duration::from_secs(5), "{name}: {:?}", cpu.spent());
     }
 }
 

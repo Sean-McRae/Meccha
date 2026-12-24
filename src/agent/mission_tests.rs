@@ -399,7 +399,6 @@ async fn v2_after_reading_a_page_composed_data_cannot_leave_without_the_user() {
         text("Done."),
     ])
     .await;
-    let _bind = crate::mock_server::PORT_LOCK.read().await;
     let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 200_000, usize::MAX);
     // Default mode, nobody to ask (the user's bypass would let it through).
     let permissions = Arc::new(crate::permissions::PermissionEngine::new(dir.path().into(), vec![], PermissionMode::Default, false, &Default::default(), &[], &[]));
@@ -443,7 +442,6 @@ async fn v2_an_unattended_mission_holds_the_send_and_carries_on() {
         text("Set up; one step waits for you."),
     ])
     .await;
-    let _bind = crate::mock_server::PORT_LOCK.read().await;
     let mut agent = agent_with(dir.path(), &server.url, true, MissionSettings::default());
     agent.run_turn("Set the project up from the notes.", &None).await;
     let results = results(&agent);

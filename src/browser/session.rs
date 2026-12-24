@@ -114,6 +114,15 @@ pub struct TargetRegistry {
 }
 
 impl TargetRegistry {
+    /// Wait until Chrome reports a target destroyed, at most `max`. Its
+    /// session detaches a little earlier; until this returns the target can
+    /// still be listed.
+    pub async fn gone(&self, target_id: &str, max: Duration) -> bool {
+        let mut changes = self.version.subscribe();
+        let wait = async { changes.wait_for(|_| self.get(target_id).is_none()).await.is_ok() };
+        tokio::time::timeout(max, wait).await.unwrap_or(false)
+    }
+
     pub fn snapshot(&self) -> Vec<TargetInfo> {
         let mut v: Vec<_> = self.targets.lock().unwrap().values().cloned().collect();
         v.sort_by(|a, b| a.target_id.cmp(&b.target_id));
@@ -1310,25 +1319,13 @@ impl Page {
         if !self.instance.is_alive() {
             return Ok(());
         }
-        let registry = self.instance.registry.clone();
-        let mut rx = registry.version.subscribe();
         self.instance
             .cdp
             .send("Target.closeTarget", json!({"targetId": self.target_id}), None)
             .await
             .map_err(|e| self.classify(e))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            rx.borrow_and_update();
-            // Chrome detaches a closing tab before it destroys it; until then
-            // the tab is still listed.
-            if registry.get(&self.target_id).is_none() {
-                return Ok(());
-            }
-            if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
-                return Ok(());
-            }
-        }
+        self.instance.registry.gone(&self.target_id, Duration::from_secs(5)).await;
+        Ok(())
     }
 
     fn check(&self) -> Result<()> {

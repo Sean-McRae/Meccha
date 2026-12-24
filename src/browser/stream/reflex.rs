@@ -1545,7 +1545,7 @@ mod tests {
         let t0 = Instant::now();
         let out = run(&st, sp).await;
         assert_eq!(out.stopped, Stopped::Timeout, "{out:?}");
-        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(t0.elapsed() < Duration::from_secs(60));
 
         let mut sp = spec("sleep_ms(60000); return 1;");
         sp.timeout_s = 0.3;

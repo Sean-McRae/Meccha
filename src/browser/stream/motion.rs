@@ -446,11 +446,14 @@ mod tests {
         let q = stream_wait_change(&st, &obj(json!({"timeout": 0.2}))).await.unwrap();
         assert_eq!(q["changed"], json!(false));
         // wait_stable counts re-pushed identical frames and still settles.
+        // The picture is made beforehand and the quiet time is 30 slices, so
+        // on a busy machine too a re-arm comes before the page counts as quiet.
+        let picture = scene(60);
         let same = || -> BoxFuture<'_, ()> {
-            let st = st.clone();
-            Box::pin(async move { st.push(scene(60), json!({})); })
+            let (st, picture) = (st.clone(), picture.clone());
+            Box::pin(async move { st.push(picture, json!({})); })
         };
-        let s = stream_wait_stable_with(&st, &obj(json!({"quiet_ms": 200})), Some((0.05, &same)))
+        let s = stream_wait_stable_with(&st, &obj(json!({"quiet_ms": 1500})), Some((0.05, &same)))
             .await
             .unwrap();
         assert_eq!(s["stable"], json!(true), "{s:?}");
@@ -495,21 +498,23 @@ mod tests {
         // Stable: quiet page settles after quiet_ms with frames == 0.
         let s = stream_wait_stable(&st, &obj(json!({"quiet_ms": 50}))).await.unwrap();
         assert_eq!((s["stable"].clone(), s["frames"].clone()), (json!(true), json!(0)));
-        // A page changing faster than quiet_ms times out unstable.
+        // A page changing faster than quiet_ms times out unstable. The
+        // changes come far faster than that, from pictures made beforehand,
+        // so a busy machine cannot stretch a gap into a quiet one.
         let pusher = {
             let st = st.clone();
+            let pictures = [scene(10), scene(60)];
             tokio::spawn(async move {
-                for i in 0..20u32 {
+                for picture in pictures.iter().cycle() {
                     tokio::time::sleep(Duration::from_millis(15)).await;
-                    st.push(scene(10 + (i % 2) * 50), json!({}));
+                    st.push(picture.clone(), json!({}));
                 }
             })
         };
-        let u = stream_wait_stable(&st, &obj(json!({"quiet_ms": 100, "timeout": 0.2}))).await.unwrap();
-        pusher.await.unwrap();
+        let u = stream_wait_stable(&st, &obj(json!({"quiet_ms": 1000, "timeout": 1.2}))).await.unwrap();
+        pusher.abort();
         assert_eq!(u["stable"], json!(false), "{u:?}");
-        // At least the changing frame that kept it unstable (a loaded
-        // machine delivers fewer of the 15 ms pushes inside 0.2 s).
+        // At least the changing frame that kept it unstable.
         assert!(u["frames"].as_u64().unwrap() >= 1, "{u:?}");
     }
 }

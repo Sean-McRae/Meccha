@@ -11,7 +11,7 @@ use crate::runtime::Runtime;
 use crate::sessions::{SessionMeta, SessionStore};
 use crate::swarm::{self, AgentReport};
 use crate::tools::{
-    builtin_tool_defs, AppState, SubagentEntry, SubagentRecord, ToolContext,
+    AppState, SubagentEntry, SubagentRecord, ToolContext,
     ToolOutcome,
 };
 use crate::ui::{PermissionChoice, Prompter};
@@ -331,7 +331,7 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
     if name == "Agent" {
         return None; // resumes omit fields; the tool reports its own errors
     }
-    let def = crate::tools::builtin_tool_defs().into_iter().find(|def| def.name == name)?;
+    let def = crate::tools::builtin_tools().iter().find(|def| def.name == name)?;
     let Some(object) = input.as_object() else {
         return Some("arguments must be a JSON object".to_string());
     };
@@ -626,9 +626,7 @@ impl Agent {
         // the session's tier (under the user's and the model table's tool
         // profile) decides what waits behind ToolSearch; the registry builds
         // the list, shaped by the tier, with ToolSearch's catalog.
-        let mut all = builtin_tool_defs();
-        all.extend(self.runtime.mcp.tool_defs());
-        all.retain(|def| {
+        let offered = |def: &ToolDef| {
             let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
             // Wait is for unattended runs only: an attended session never
             // sees it, so its tool list is unchanged.
@@ -650,7 +648,9 @@ impl Agent {
                 } else {
                     tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
                 }
-        });
+        };
+        let mut all: Vec<ToolDef> = crate::tools::builtin_tools().iter().filter(|def| offered(def)).cloned().collect();
+        all.extend(self.runtime.mcp.tool_defs().into_iter().filter(|def| offered(def)));
         let profile = crate::tools::registry::profile_for(&self.runtime.loaded.settings.tools, &self.runtime.provider.models, &self.model);
         let can_search = all.iter().any(|def| def.name == "ToolSearch");
         let defs = crate::tools::registry::offered_defs(
@@ -5704,7 +5704,6 @@ pub(crate) mod tests {
             Reply::Text(format!("Rust 1.100.0 is the latest stable release.\n- Let chains: \"{quote}\" — {right}")),
         ])
         .await;
-        let _bind = crate::mock_server::PORT_LOCK.read().await;
         let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
         let session_id = format!("cite-trial-{}", uuid::Uuid::new_v4().simple());
         let mut agent = Agent::build(
@@ -6237,7 +6236,6 @@ pub(crate) mod tests {
         for tool in ["Browser", "Bash"] {
             let input = if tool == "Browser" { json!({"action": "navigate", "params": {"url": "https://a.example/"}}) } else { json!({"command": "curl https://a.example/"}) };
             let server = MockServer::start(vec![Reply::Tool { name: tool.into(), input }, Reply::Text("Not allowed here.".into())]).await;
-            let _bind = crate::mock_server::PORT_LOCK.read().await;
             let dir = tempfile::tempdir().unwrap();
             let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
             runtime.permissions.set_mode(PermissionMode::DontAsk);
@@ -6258,7 +6256,6 @@ pub(crate) mod tests {
                 Reply::Text("Done.".into()),
             ])
             .await;
-            let _bind = crate::mock_server::PORT_LOCK.read().await;
             let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
             runtime.permissions.set_mode(mode);
             let mut agent = test_agent(runtime.clone(), dir.path(), &format!("refusal-{}", uuid::Uuid::new_v4().simple()));
@@ -6726,7 +6723,6 @@ pub(crate) mod tests {
             Reply::Text("Recorded what I learned.".into()),
         ])
         .await;
-        let _bind = crate::mock_server::PORT_LOCK.read().await;
         let mut first = mock_agent(dir.path(), &server.url, 100_000);
         let result = first.run_turn("learn variant analysis", &None).await;
         assert_eq!(result.subtype, "success", "{}", result.result);

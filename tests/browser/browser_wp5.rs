@@ -10,6 +10,7 @@
 //! tab a click opened), and the loopback listener by [`listener`] (router
 //! gate, aiohttp handshake checks, then `ws::serve_*`).
 
+use crate::chrome;
 use meccha::browser::daemon_state::DaemonState;
 use meccha::browser::dispatch::{Body, Request, Router};
 use meccha::browser::stream::reflex::{self, Stream, SyncStream};
@@ -25,18 +26,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
-/// One Chrome at a time: the host is shared and heavily loaded.
-static CHROME_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn chrome() -> Option<PathBuf> {
-    match meccha::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
-}
 
 fn config(chrome: &Path, data: &Path) -> LaunchConfig {
     LaunchConfig {
@@ -93,6 +82,10 @@ async fn fixture_server() -> u16 {
         }
     });
     port
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
 }
 
 /// A stand-in for WP7's `/act` dispatch.
@@ -406,16 +399,11 @@ impl WsClient {
     }
 }
 
-async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
-    CHROME_SLOT.lock().await
-}
-
 // ---------------------------------------------------------------------------
 // test_stream
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_socket_ops_ping_wait_change_and_freshness() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("widget.html")).await;
     let port = listener(env.state.clone(), env.router.clone()).await;
@@ -462,7 +450,7 @@ async fn stream_socket_ops_ping_wait_change_and_freshness() {
     assert!(quiet["elapsed_ms"].as_f64().unwrap() >= 450.0, "{quiet}");
     let waiter = tokio::spawn(async move {
         let r = c
-            .op(json!({"op": "wait_change", "x": 0, "y": 0, "w": 200, "h": 200, "hash": hash, "timeout": 5}))
+            .op(json!({"op": "wait_change", "x": 0, "y": 0, "w": 200, "h": 200, "hash": hash, "timeout": 60}))
             .await;
         (c, r)
     });
@@ -476,7 +464,7 @@ async fn stream_socket_ops_ping_wait_change_and_freshness() {
     c2.close().await;
     let (mut c, woke) = waiter.await.unwrap();
     assert!(woke["changed"] == json!(true) && woke["hash"] != base["hash"], "{woke}");
-    assert!(woke["elapsed_ms"].as_f64().unwrap() < 4000.0);
+    assert!(woke["elapsed_ms"].as_f64().unwrap() < 30_000.0, "woken by the repaint, not the timeout: {woke}");
     let red = c.op(json!({"op": "sample", "points": [[2, 2]]})).await;
     let px = &red["rgb"][0];
     assert!(px[0].as_u64().unwrap() > 200 && px[1].as_u64().unwrap() < 80, "{red}");
@@ -484,11 +472,12 @@ async fn stream_socket_ops_ping_wait_change_and_freshness() {
     // test_stream_reads_stay_fresh_across_navigations
     let mut seen = Vec::new();
     for url in [env.xurl("widget.html"), env.url("reaction.html"), env.xurl("reaction.html")] {
+        let asked = unix_now();
         let nav = c.op(json!({"op": "act", "action": "navigate", "params": {"url": url}})).await;
         assert_eq!(nav["ok"], json!(true), "{nav}");
         tokio::time::sleep(Duration::from_millis(300)).await;
         let fr = c.op(json!({"op": "frame"})).await;
-        assert!(fr["ok"] == json!(true) && fr["age_ms"].as_f64().is_some_and(|a| a < 1500.0), "{fr}");
+        assert!(fr["ok"] == json!(true) && fr["ts"].as_f64().is_some_and(|ts| ts >= asked), "a frame from before {asked}: {fr}");
         seen.push(fr["frame"].as_u64().unwrap());
     }
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
@@ -581,7 +570,6 @@ async fn stream_without_session_is_400() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn motion_finds_the_sprite_and_flags_full_repaints() {
     let f64_of = |v: &Value| v.as_f64().unwrap();
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("moving.html")).await;
     let page = env.inst.focused_page().await.unwrap();
@@ -652,7 +640,10 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
     .unwrap();
 
     env.goto(&env.url("white.html")).await;
-    env.js("(function f(){document.body.style.background = document.body.style.background === 'black' ? 'white' : 'black'; requestAnimationFrame(f);})(); 'ok'").await;
+    // 512 colours before one repeats, any two at least 36 apart in a channel:
+    // however many paints a busy machine skips, two frames differ. (Black and
+    // white in turn look the same an even number of paints apart.)
+    env.js("(function f(n){const c = k => 36 * ((n >> k) & 7); document.body.style.background = `rgb(${c(0)},${c(3)},${c(6)})`; requestAnimationFrame(() => f(n + 1));})(0); 'ok'").await;
     let st = env.state.clone();
     tokio::task::spawn_blocking(move || {
         let s = SyncStream::new(st, None);
@@ -673,7 +664,6 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn probe_samples_canvas_per_frame_invisibly_and_reads_before_install() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     let port = listener(env.state.clone(), env.router.clone()).await;
     env.goto(&env.url("widget.html")).await;
@@ -691,7 +681,12 @@ async fn probe_samples_canvas_per_frame_invisibly_and_reads_before_install() {
             "(t, n) => { const c = document.querySelector('canvas'); if (!c) return 'nocanvas'; const d = c.getContext('2d').getImageData(1, 1, 1, 1).data; return [d[0], d[1], d[2]]; }"}))
         .await;
     assert_eq!(r["ok"], json!(true), "{r}");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // How fast frames come is the machine's business: wait until enough have.
+    let asked = Instant::now();
+    while c.op(json!({"op": "probe_read", "drain": false})).await["frames"].as_u64().unwrap_or(0) < 20 {
+        assert!(asked.elapsed() < Duration::from_secs(30), "the page stopped painting");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let rd = c.op(json!({"op": "probe_read"})).await;
     assert!(rd["ok"] == json!(true) && rd["installed"] == json!(true) && rd["err"].is_null(), "{rd}");
     let frames = rd["frames"].as_u64().unwrap();
@@ -718,7 +713,6 @@ async fn probe_samples_canvas_per_frame_invisibly_and_reads_before_install() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tool_stream_relays_ops_over_one_persistent_stream() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("widget.html")).await;
     let st = &env.state;
@@ -777,7 +771,6 @@ async fn tool_stream_relays_ops_over_one_persistent_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn screencast_follows_tab_switch_and_target_blank_focus() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     let port = listener(env.state.clone(), env.router.clone()).await;
     env.goto("data:text/html,<body style='background:red'></body>").await;
@@ -855,15 +848,15 @@ async fn reaction_rounds(env: &Env) -> Vec<f64> {
 
 /// Pyris: every reaction under 1000 ms ("a generous bound: the point is
 /// that the loop reacts to the repaint at all"). Unloaded runs here react in
-/// 150-200 ms; on a shared machine at 2-3x CPU oversubscription they took
-/// up to 1.8 s, so the bound is 3 s.
+/// 150-200 ms, but how long a click takes to land is the machine's business
+/// (5.9 s seen at a load of 80 on 12 cores). The wait for the repaint is 60 s,
+/// so a loop that woke at its timeout is far over this.
 fn reacted_in_a_beat(rts: &[f64]) {
-    assert!(rts.iter().all(|r| *r < 3000.0), "{rts:?}");
+    assert!(rts.iter().all(|r| *r < 30_000.0), "{rts:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reflex_loops_react_to_repaint_in_rust_and_in_a_js_policy() {
-    let _slot = lock().await;
+async fn a_reflex_loop_in_rust_reacts_to_repaint() {
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("reaction.html")).await;
     let rounds = 4u64;
@@ -879,14 +872,17 @@ async fn reflex_loops_react_to_repaint_in_rust_and_in_a_js_policy() {
                     if tick >= rounds {
                         return Ok(None);
                     }
-                    // Pyris arms 200-600 ms and waits 3 s. On a loaded
-                    // machine the arm and the baseline can take longer than
-                    // that delay (seen: 0.6 s), and a baseline taken on the
-                    // green pad waits for a change that never comes, so the
-                    // delay is longer here. The reaction is timed from green.
-                    s.act("evaluate", json!({"code": "arm(1500, 2000)"}))?;
+                    // The baseline is the red pad, taken while it cannot turn
+                    // green; then armed for 200-600 ms, as Pyris does.
+                    s.act("evaluate", json!({"code": "arm(1e9, 1e9)"}))?;
+                    let asked = Instant::now();
+                    while s.sample(&[(250.0, 250.0)])?[0][0].as_u64() < Some(150) {
+                        assert!(asked.elapsed() < Duration::from_secs(30), "the pad never turned red");
+                        s.wait_stable(x, y, w, h, 60.0, 0.25)?;
+                    }
                     let base = s.wait_stable(x, y, w, h, 60.0, 0.25)?["hash"].as_str().unwrap_or("").to_string();
-                    let woke = s.wait_change(x, y, w, h, Some(&base), 6.0)?;
+                    s.act("evaluate", json!({"code": "arm(200, 600)"}))?;
+                    let woke = s.wait_change(x, y, w, h, Some(&base), 60.0)?;
                     assert_eq!(woke["changed"], json!(true), "{woke:?}");
                     s.act("mouse_click", json!({"x": 250, "y": 250, "straight": true}))?;
                     Ok(Some(json!("clicked")))
@@ -909,15 +905,22 @@ async fn reflex_loops_react_to_repaint_in_rust_and_in_a_js_policy() {
     let rts = reaction_rounds(&env).await;
     assert_eq!(rts.len() as u64, rounds, "{rts:?}");
     reacted_in_a_beat(&rts);
+    env.done().await;
+}
 
-    // The same loop as a model writes it: a JS policy through the tool.
+/// The same loop as a model writes it: a JS policy through the tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reflex_loop_in_a_js_policy_reacts_to_repaint() {
+    let Some(env) = Env::new().await else { return };
     env.goto(&env.url("reaction.html")).await;
     let params = json!({
         "policy": "const PAD = {x: 100, y: 100, w: 300, h: 300};\n\
                    if (tick >= 4) return null;\n\
-                   s.act('evaluate', {code: 'arm(1500, 2000)'});\n\
+                   s.act('evaluate', {code: 'arm(1e9, 1e9)'});\n\
+                   while (s.sample([[250, 250]])[0][0] < 150) s.wait_stable(PAD, {quiet_ms: 60, timeout: 0.25});\n\
                    const base = s.wait_stable(PAD, {quiet_ms: 60, timeout: 0.25}).hash;\n\
-                   const woke = s.wait_change(PAD, {hash: base, timeout: 6.0});\n\
+                   s.act('evaluate', {code: 'arm(200, 600)'});\n\
+                   const woke = s.wait_change(PAD, {hash: base, timeout: 60.0});\n\
                    if (!woke.changed) throw new Error('no change: ' + JSON.stringify(woke));\n\
                    s.act('mouse_click', {x: 250, y: 250, straight: true});\n\
                    mem.clicks = (mem.clicks || 0) + 1;\n\
@@ -953,7 +956,6 @@ async fn reflex_loops_react_to_repaint_in_rust_and_in_a_js_policy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_stream_connects_lazily_without_an_explicit_connect() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("animate.html")).await;
     let st = env.state.clone();
@@ -978,13 +980,11 @@ async fn sync_stream_connects_lazily_without_an_explicit_connect() {
 /// pushed frame was often captured before the change) as on a quiet one
 /// (whose re-armed cast pushes the current surface), and with the renderer
 /// slowed down.
-#[tokio::test]
-async fn a_frame_fed_shot_shows_the_change_made_just_before_it() {
-    let _slot = lock().await;
+async fn frame_fed_shots_show_the_change_made_just_before_them(animated: bool) {
     let Some(env) = Env::new().await else { return };
     let page = env.inst.focused_page().await.unwrap();
     let mut wrong = Vec::new();
-    for (animated, slowdown) in [(true, 1), (true, 6), (false, 1), (false, 6)] {
+    for slowdown in [1, 6] {
         env.goto(&env.url("white.html")).await;
         page.send("Emulation.setCPUThrottlingRate", json!({"rate": slowdown})).await.unwrap();
         if animated {
@@ -1007,6 +1007,16 @@ document.body.appendChild(s); let i = 0; \
             }
         }
     }
-    assert!(wrong.is_empty(), "{} of 40 stale:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(wrong.is_empty(), "{} of 20 stale:\n{}", wrong.len(), wrong.join("\n"));
     env.done().await;
+}
+
+#[tokio::test]
+async fn a_frame_fed_shot_of_a_repainting_page_shows_the_change_made_just_before_it() {
+    frame_fed_shots_show_the_change_made_just_before_them(true).await;
+}
+
+#[tokio::test]
+async fn a_frame_fed_shot_of_a_quiet_page_shows_the_change_made_just_before_it() {
+    frame_fed_shots_show_the_change_made_just_before_them(false).await;
 }

@@ -629,7 +629,7 @@ pub fn offered_defs(
 /// profile offers and the MCP tools.
 pub fn catalog(ctx: &ToolContext) -> Vec<ToolDef> {
     let profile = profile_for(settings(ctx), &ctx.runtime.provider.models, &ctx.runtime.model);
-    let mut all: Vec<ToolDef> = super::builtin_tool_defs().into_iter().filter(|d| profile.offered(&d.name)).collect();
+    let mut all: Vec<ToolDef> = super::builtin_tools().iter().filter(|d| profile.offered(&d.name)).cloned().collect();
     all.extend(ctx.runtime.mcp.tool_defs());
     all
 }

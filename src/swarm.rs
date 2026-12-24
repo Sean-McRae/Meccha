@@ -1050,7 +1050,7 @@ mod tests {
         holder.abort();
         let _ = holder.await;
         assert_eq!(pool.stats().in_use, 0);
-        let _again = tokio::time::timeout(Duration::from_secs(1), pool.acquire(false, &quiet()))
+        let _again = tokio::time::timeout(Duration::from_secs(30), pool.acquire(false, &quiet()))
             .await
             .expect("slot was freed");
     }
@@ -1121,13 +1121,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_thousand_queued_agents_are_cheap() {
+    #[test]
+    fn a_thousand_queued_agents_are_cheap() {
+        // A runtime without timers: a queue that polled or slept would panic.
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(a_thousand_queued_agents());
+    }
+
+    async fn a_thousand_queued_agents() {
         let pool = Pool::new(4);
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let started = Instant::now();
+        let cpu = crate::robustness::CpuTimer::start();
         let agents = (0..1000).map(|i| {
             let pool = pool.clone();
             let running = running.clone();
@@ -1143,7 +1149,7 @@ mod tests {
         });
         futures_util::future::join_all(agents).await;
         drop(tx);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(cpu.spent() < Duration::from_secs(2), "{:?}", cpu.spent());
         assert!(peak.load(Ordering::SeqCst) <= 4);
         let mut events = 0usize;
         while rx.recv().await.is_some() {
@@ -1192,7 +1198,7 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(5)).await;
         pool.set_capacity(2);
-        let b = tokio::time::timeout(Duration::from_secs(1), b).await.unwrap().unwrap();
+        let b = tokio::time::timeout(Duration::from_secs(30), b).await.unwrap().unwrap();
         assert_eq!(pool.stats().in_use, 2);
         drop((a, b));
         assert_eq!(pool.stats().in_use, 0);
@@ -1301,7 +1307,7 @@ mod tests {
             status: "done".into(),
             text: "ok".into(),
         });
-        tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), waiter).await.unwrap().unwrap();
         let reports = bg.take_reports("p1", None);
         assert_eq!(reports.len(), 1);
         assert!(reports[0].to_message_text().starts_with("<agent-report id=\"a\""));

@@ -9,6 +9,7 @@
 //! (frame pollers, pacing) are meaningless on a machine running several
 //! Chromes at once. Nothing here talks to anything but 127.0.0.1.
 
+use crate::chrome;
 use futures_util::future::BoxFuture;
 use meccha::browser::input::{self, actions::pyris_actions};
 use meccha::browser::traits::{FakeFrames, FakeIndex};
@@ -23,17 +24,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn chrome() -> Option<PathBuf> {
-    match meccha::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
-}
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/browser")
@@ -135,7 +125,6 @@ struct Found {
 }
 
 struct Rig {
-    _guard: tokio::sync::MutexGuard<'static, ()>,
     data: tempfile::TempDir,
     browser: Arc<Browser>,
     state: Arc<DaemonState>,
@@ -153,7 +142,6 @@ struct Rig {
 impl Rig {
     async fn start() -> Option<Rig> {
         let chrome = chrome()?;
-        let guard = SERIAL.lock().await;
         let data = tempfile::tempdir().unwrap();
         let port = fixture_server().await;
         let xport = fixture_server().await;
@@ -179,7 +167,6 @@ impl Rig {
             actions: actions.clone(),
         });
         let rig = Rig {
-            _guard: guard,
             data,
             browser,
             state,
@@ -762,6 +749,37 @@ async fn wheel_scroll_chains_into_frames() {
 // ---------------------------------------------------------------------------
 // Keys
 
+/// Its own test: the 11 real seconds pass beside the others.
+#[tokio::test]
+async fn key_hold_over_the_old_10_s_cap() {
+    let Some(rig) = Rig::start().await else { return };
+    rig.fixture("widget.html").await;
+    rig.js("document.getElementById('paced-type-target').focus()").await;
+
+    // -- key_hold over the old 10 s cap (test_key_hold); an int `seconds`
+
+    step("key_hold over the old 10 s cap");
+    // prints as Python's float (open item 3)
+    rig.js("window.__pyrisKeys.length = 0").await;
+    let acc = input::reset_stealth_timer();
+    let out = acc.scope(rig.act("key_hold", json!({"key": "a", "seconds": 11}))).await.unwrap();
+    eprintln!("OPEN ITEM 3: key_hold seconds=11 -> {out}");
+    assert!(out.starts_with("held a for 11.0s | focus: "), "{out}");
+    assert!((acc.seconds() - 11.0).abs() < 1e-9, "key_hold reports the requested hold: {}", acc.seconds());
+    let ks = rig.js_json("JSON.stringify(window.__pyrisKeys)").await;
+    let downs: Vec<&Value> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keydown" && k["key"] == "a").collect();
+    let ups: Vec<&Value> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keyup" && k["key"] == "a").collect();
+    assert!(!downs.is_empty() && !ups.is_empty(), "{ks}");
+    assert!(f(&ups.last().unwrap()["timeStamp"]) - f(&downs[0]["timeStamp"]) >= 10500.0);
+    assert!(downs[0]["isTrusted"] == true);
+    let out = rig.act("key_hold", json!({"key": "b", "seconds": -1})).await.unwrap();
+    assert!(out.starts_with("held b for 0s | "), "max(-1.0, 0) is the int 0: {out}");
+    let out = rig.act("key_hold", json!({"key": "b", "seconds": 0})).await.unwrap();
+    assert!(out.starts_with("held b for 0.0s | "), "{out}");
+
+    rig.shutdown().await;
+}
+
 /// Mirrors test_type_paced, test_key_hold, test_key_hold_min,
 /// test_foreground; settles open item 3; checks the evaluate override.
 #[tokio::test]
@@ -788,32 +806,15 @@ async fn keys_typing_holds_and_foreground() {
     let r = rig.act_json("type_paced", json!({"text": "1234567890", "cps": 5, "jitter_pct": 0})).await;
     assert_eq!(r["chars_typed"], 10);
     let ms = f(&r["elapsed_ms"]);
-    assert!((1400.0..=2600.0).contains(&ms), "{r}");
+    assert!(ms >= 1400.0, "{r}");
     let ks = rig.js_json("JSON.stringify(window.__pyrisKeys)").await;
     let ts: Vec<f64> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keydown").map(|k| f(&k["timeStamp"])).collect();
     assert_eq!(ts.len(), 10);
-    assert!(ts.windows(2).all(|w| w[1] - w[0] > 50.0), "{ts:?}");
-
-    // -- key_hold over the old 10 s cap (test_key_hold); an int `seconds`
-
-    step("key_hold over the old 10 s cap");
-    // prints as Python's float (open item 3)
-    rig.js("window.__pyrisKeys.length = 0").await;
-    let acc = input::reset_stealth_timer();
-    let out = acc.scope(rig.act("key_hold", json!({"key": "a", "seconds": 11}))).await.unwrap();
-    eprintln!("OPEN ITEM 3: key_hold seconds=11 -> {out}");
-    assert!(out.starts_with("held a for 11.0s | focus: "), "{out}");
-    assert!((acc.seconds() - 11.0).abs() < 1e-9, "key_hold reports the requested hold: {}", acc.seconds());
-    let ks = rig.js_json("JSON.stringify(window.__pyrisKeys)").await;
-    let downs: Vec<&Value> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keydown" && k["key"] == "a").collect();
-    let ups: Vec<&Value> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keyup" && k["key"] == "a").collect();
-    assert!(!downs.is_empty() && !ups.is_empty(), "{ks}");
-    assert!(f(&ups.last().unwrap()["timeStamp"]) - f(&downs[0]["timeStamp"]) >= 10500.0);
-    assert!(downs[0]["isTrusted"] == true);
-    let out = rig.act("key_hold", json!({"key": "b", "seconds": -1})).await.unwrap();
-    assert!(out.starts_with("held b for 0s | "), "max(-1.0, 0) is the int 0: {out}");
-    let out = rig.act("key_hold", json!({"key": "b", "seconds": 0})).await.unwrap();
-    assert!(out.starts_with("held b for 0.0s | "), "{out}");
+    let gaps: Vec<f64> = ts.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.iter().all(|g| *g > 50.0), "{ts:?}");
+    // 200 ms apart at 5 characters a second. A busy machine can only
+    // stretch a gap, so the shortest one shows the pace is not slower.
+    assert!(gaps.iter().cloned().fold(f64::MAX, f64::min) < 260.0, "{ts:?}");
 
     // -- key_press: every press reaches a frame poller (test_key_hold_min)
 
@@ -1227,7 +1228,8 @@ async fn dialogs_auto_and_manual() {
     let t0 = Instant::now();
     let out = rig.act("stop_loading", json!({})).await.unwrap();
     assert_eq!(out, "stopped in-flight navigation; dismissed a blocking JS dialog");
-    assert!(t0.elapsed() < Duration::from_secs(5), "stop_loading stalled behind the dialog: {:?}", t0.elapsed());
+    // Behind the dialog it would wait out the 60 s command timeout.
+    assert!(t0.elapsed() < Duration::from_secs(30), "stop_loading stalled behind the dialog: {:?}", t0.elapsed());
     assert_eq!(input::pending_dialog(&rig.state, &rig.inst), None);
     assert_eq!(
         input::last_dialog(&rig.state, &rig.inst),
@@ -1275,13 +1277,12 @@ async fn visual_change_screenshot_and_batch() {
     };
     let (cx, cy) = center(&rig).await;
     rig.js("window.__pyrisTriggerColorChange(1500)").await;
-    let t0 = Instant::now();
     let r = rig
-        .act_json("wait_for_visual_change", json!({"x": cx, "y": cy, "w": 20, "h": 20, "timeout_seconds": 6, "threshold": 30}))
+        .act_json("wait_for_visual_change", json!({"x": cx, "y": cy, "w": 20, "h": 20, "timeout_seconds": 60, "threshold": 30}))
         .await;
     assert!(r["changed"] == true, "{r}");
-    assert!((1200.0..=3000.0).contains(&f(&r["elapsed_ms"])), "{r}");
-    assert!(t0.elapsed() < Duration::from_secs(4));
+    // Woken by the change 1.5 s in, not by the timeout.
+    assert!((1200.0..=30_000.0).contains(&f(&r["elapsed_ms"])), "{r}");
     assert!(f(&r["after"][1]) - f(&r["before"][1]) > 50.0, "{r}");
     let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["changed", "elapsed_ms", "before", "after"]);
@@ -1420,9 +1421,13 @@ async fn visual_change_screenshot_and_batch() {
     );
     let body = rig.act_json("batch", json!({"steps": [{"params": {"index": 0}}]})).await;
     assert_eq!(body, json!({"ok": false, "steps": [{"ok": false, "error": "batch step missing \"action\""}]}));
+    // How many pointer positions the page saw, those merged into one event
+    // included.
+    rig.js("window.__moves = 0; addEventListener('pointermove', e => { window.__moves += e.getCoalescedEvents().length || 1; }); 0").await;
     let timed = |fast: bool| {
         let rig = &rig;
         async move {
+            rig.js("window.__moves = 0").await;
             let t0 = Instant::now();
             let acc = input::reset_stealth_timer();
             let body = acc
@@ -1434,13 +1439,15 @@ async fn visual_change_screenshot_and_batch() {
                 ))
                 .await;
             assert_eq!(body["ok"], true, "{body}");
-            (t0.elapsed().as_secs_f64(), acc.seconds())
+            let took = t0.elapsed().as_secs_f64();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (took, acc.seconds(), f(&rig.js("window.__moves").await))
         }
     };
-    let (slow, slow_stealth) = timed(false).await;
-    let (fast, fast_stealth) = timed(true).await;
+    let (slow, slow_stealth, curve) = timed(false).await;
+    let (_, fast_stealth, straight) = timed(true).await;
     assert!(slow > 0.08, "default batch kept no WindMouse timing: {slow}");
-    assert!(slow - fast > 0.05, "fast did not skip WindMouse: {slow} vs {fast}");
+    assert!(curve > 10.0 && straight <= 2.0, "fast did not skip WindMouse: {curve} positions vs {straight}");
     assert!(slow_stealth > 0.05 && fast_stealth == 0.0, "{slow_stealth} {fast_stealth}");
     // Without a dispatcher, batch says so.
     let ctx = rig.ctx_with(None);

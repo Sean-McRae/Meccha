@@ -147,6 +147,66 @@ Clearer
 
 Suite in three parallel parts: 1459 passed, 1 failed (`tools::browser::tests::each_agent_drives_its_own_tab_on_one_lazily_started_browser`, which reads the tab list right after closing a tab: passed in the two full runs before it and 8 of 8 alone). No compiler warnings. Live on Arcane: one edit turn (polish, read, edit, permission dialog, Esc) and `meccha doctor --full`; missions were driven against the scripted server only.
 
+## Unreleased — test speed
+
+Branch `test-speed`, from 81fab3f. 12 cores, shared with other agents' builds the whole time, so every figure has its load average. An idle machine was never available: the one-minute target could not be checked.
+
+**The whole suite** (`cargo test` order, one binary after the other): 243 s at load 4-10 before; 87 to 200 s at load 23-54 over the ten runs below (87, 91 and 97 s in the quietest three) after. The library tests: 86 s before, 33 s after at load 9-12; their CPU time 267 s before, 111 s after.
+
+**Slowest tests** (seconds in a full run: before at load 4-10, after at load 35-51):
+
+| Test | Before | After | Where the time went |
+|---|---|---|---|
+| `org_tests::blind_brainstorm_generators_…` | 61.3 | 1.7-3.6 | CPU: a regex compiled per tool and permission pattern |
+| `collab_tests::a_question_nothing_can_run_…` | 54.6 | 2.1-2.6 | the same |
+| `org_tests::a_steward_cycle_…` | 51.6 | 5.1-6.6 | the same, and Talk polls |
+| `mission_tests::the_collective_decides_…` | 45.0 | 2.7-3.3 | the same |
+| `talk_tests::two_workers_ask_each_other_…` | 44.4 | 4.5-6.0 | the same, and Talk polls |
+| `collab_tests::a_reviewers_confirmed_finding_…` | 43.8 | 4.9-5.8 | the same |
+| `browser_wp5` (each test) | up to 59.8 | 4-22 | queued behind one Chrome at a time |
+| `browser_wp3::frames_keys_and_frame_act` | 51.4 | 15-17 | the same, then real waits |
+| `browser_wp3::keys_typing_…` | 19.8 | 14-15 | an 11 s key hold, now a test of its own beside the others |
+
+**The hang** has two causes, both reproduced:
+
+- `mock_server::PORT_LOCK`: a test held it for reading and took it again inside `MockServer::start`; a test queued for writing in between stopped both, and every mock server after them. `field_notes_recorded_… provider::tests` with 2 threads hung 5 of 5 times before, 0 of 8 after. The lock is gone: a dead port is a socket that is bound and does not listen. This fits the 12 waiting provider tests; that run itself was not seen.
+- A product fault, caught in a full run: the reader of a language server or debug adapter started before the connection was stored. The answer to a request that came in between was dropped, and the server waited for it forever. The reader now passes the connection with each message (`code::transport::tests::a_request_sent_before_the_client_is_ready_is_answered`, which fails without the fix).
+
+**Product faults the slow tests showed:**
+
+- Permission wildcards compiled a regex per check, several times per tool and request: 60 tools against 30 patterns 29 ms, now 0.007 ms (`permissions::tests::wildcards_match_what_their_regular_expression_matches` compares the two).
+- A reply ended when the connection closed, not at its last event. A server that kept it open cost the stall timeout (30 min by default), and then the finished reply was thrown away and asked for again (`provider::tests::a_reply_is_over_at_its_last_event_not_when_the_connection_closes`, which fails without the fix).
+- `Board run` and Talk waits polled every 150 ms, saw a finished worker up to 1 s late and could miss a message. They are woken now.
+- `Page::close` returned while the closed tab was still listed. The `close` action polled every 50 ms.
+- Tool definitions were built on every request and call; History grep opened the log once per message; `/shot` decoded its picture twice.
+
+**Bounds that measured the machine** now test what they stood for: CPU time of the thread for "parsed in linear time", a runtime without timers for the queue of a thousand agents, `loaded` for navigation, the frame's own time for freshness. Five stay clocks but are wider, each set at half of the timeout it must tell apart (60 s): the reflex reaction, `/state` lite, `wait_change` over the stream, `wait_for_visual_change` (3 to 4 s before, 30 s now) and `stop_loading` (5 to 30 s). They no longer notice a browser that is merely slower. Paced typing is judged by its shortest gap instead of its total.
+
+**Found by repeating the suite under load** (each ended a series, was fixed, and the count began again):
+
+- Two frames of a page that flips black and white look alike an even number of paints apart; the page now shows 512 different colours.
+- A navigation judged by a 3 s clock (3.7 s seen), and the reflex loops by a 3 s reaction (5.9 s seen). Their baseline could also be taken too late; it is now taken while the pad cannot change.
+- A 200 ms quiet window that the test's own picture encoding used up.
+- Twelve Chromes beside four compilers put the 16 GB machine into swap: no Chrome answered within its 30 s, and 51 tests in two runs failed on that. A test binary now runs at most 8 (about 200 MB each). A machine that is out of memory for other reasons can still fail them.
+
+By reading, not seen to fail: three tests gave a shell 800 ms to write its pid, and one ran `pkill -f` on a marker that the same test in another checkout shares.
+
+**Consecutive full runs** (runs 3, 6 and 9 with six more busy processes of our own):
+
+| Run | Own load | Load at the start | Seconds | Failed |
+|---|---|---|---|---|
+| 1 |  | 22.91 | 133.5 | 0 of 1448 |
+| 2 |  | 39.00 | 140.2 | 0 of 1448 |
+| 3 | yes | 43.61 | 200.4 | 0 of 1448 |
+| 4 |  | 54.20 | 120.8 | 0 of 1448 |
+| 5 |  | 41.10 | 113.9 | 0 of 1448 |
+| 6 | yes | 48.97 | 107.8 | 0 of 1448 |
+| 7 |  | 40.16 | 86.8 | 0 of 1448 |
+| 8 |  | 33.45 | 91.4 | 0 of 1448 |
+| 9 | yes | 33.33 | 113.2 | 0 of 1448 |
+| 10 |  | 41.75 | 97.0 | 0 of 1448 |
+
+**Building the tests.** The seven browser suites are one binary, `tests/browser/` (`cargo test --test browser browser_wp3::`), so an edit links six binaries fewer. After an edit under load, `-j 3`: a library edit 80 to 194 s (149 to 167 s before), a browser test edit 13 s. Tried and dropped: `opt-level = 1` for the image, regex and QR crates saved 6% of `browser_wp4`'s CPU time and cost about 80 CPU-seconds in every clean build; level 3 cost over 100 for the image crates alone.
 
 ## Unreleased — follow-ups from the 0.10.0 live checks
 
@@ -466,7 +526,7 @@ The Pyris-Browse contract ported to Rust in `src/browser/` (core, indexed DOM,
 engine actions, raw input, capture and vision, stream and reflex, network and
 pages, control plane) and exposed as the `Browser` tool (`src/tools/browser.rs`).
 Each package's tests run against headless Chromium and local fixture servers
-(`tests/browser_core.rs`, `browser_wp1.rs` to `browser_wp6.rs`); none contact
+(`tests/browser/`: `browser_core.rs`, `browser_wp1.rs` to `browser_wp6.rs`); none contact
 external hosts.
 
 ### Execution tools

@@ -102,12 +102,7 @@ async fn on_close_tab(ctx: &ActionCtx, target_id: &str) -> BuResult<()> {
         .await;
     // Wait for the target to go, then recover the agent focus like
     // SessionManager does: the most recently opened page, or a new tab.
-    for _ in 0..40 {
-        if ctx.instance.registry().get(target_id).is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    ctx.instance.registry().gone(target_id, Duration::from_secs(2)).await;
     let focus_lost = match ctx.instance.focused_target() {
         None => true,
         Some(f) => f == target_id,
