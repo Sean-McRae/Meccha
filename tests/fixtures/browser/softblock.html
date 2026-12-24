@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>softblock shell</title>
+<!-- Simulates a bot-manager soft-block: shell renders skeleton loaders, then the
+     same-origin data call is rejected (404 here stands in for a 403), so content
+     never populates. /state should flag soft_block_suspected. -->
+<div class="skeleton-card" aria-busy="true"><div class="shimmer"></div></div>
+<div id="result"></div>
+<script>
+fetch('/no-such-data.json').then(function (r) {
+  if (r.ok) document.getElementById('result').textContent = 'loaded';
+});
+</script>

@@ -5,7 +5,7 @@
 //! and the Meccha tool.
 
 use super::frames::{crop_png, mean_box, region_box, region_hash, rgb_json};
-use super::motion::{stream_motion, stream_wait_change, stream_wait_stable};
+use super::motion::{stream_motion, stream_wait_change_with, stream_wait_stable_with};
 use super::pyval::{float_of, get_or, int_of_float, iter_of, mul_float, unpack2};
 use super::{probe, screencast, stream_state};
 use crate::browser::daemon_state::{now, DaemonState};
@@ -95,8 +95,17 @@ async fn run_op(
         (true, "sample") => op_sample(state, p),
         (true, "region") => op_region(state, p),
         (true, "motion") => stream_motion(store, p),
-        (true, "wait_change") => stream_wait_change(store, p).await,
-        (true, "wait_stable") => stream_wait_stable(store, p).await,
+        (true, "wait_change") | (true, "wait_stable") => {
+            let fresh = || -> futures_util::future::BoxFuture<'_, ()> {
+                Box::pin(screencast::ensure_fresh_frame(state, None))
+            };
+            let rearm = Some((ss.config().frame_stale_ms / 1000.0, &fresh as _));
+            if name == "wait_change" {
+                stream_wait_change_with(store, p, rearm).await
+            } else {
+                stream_wait_stable_with(store, p, rearm).await
+            }
+        }
         (true, "probe_install") => probe::probe_install(state, p).await,
         (true, "probe_read") => probe::probe_read(state, p).await,
         (true, "probe_stop") => probe::probe_stop(state).await,

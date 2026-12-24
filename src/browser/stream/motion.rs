@@ -6,8 +6,33 @@ use super::frames::{reduce_cells, region_box, region_hash, round1, FrameStore, S
 use super::pyval::{float_of, get_or, int_of};
 use crate::browser::pyfmt;
 use crate::browser::traits::ActionError;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Map, Value};
 use std::time::Instant;
+
+/// Re-arms a quiet cast while a wait is in progress: `(slice_s, rearm)`.
+/// The wait checks for a frame at least every `slice_s` seconds and, when
+/// none came, runs `rearm` (the pre-op freshness rule) before waiting on.
+///
+/// Deliberate fix (not in Pyris): Pyris only re-arms before an op, so a
+/// `wait_change` on a cast Chrome stopped pushing sleeps through the very
+/// change it waits for (seen live here under load: the reaction pad turned
+/// green and no frame came for 3 s). On a static page the re-arm just
+/// re-pushes the same picture, which neither wait counts as a change.
+pub type Rearm<'a> = (f64, &'a (dyn Fn() -> BoxFuture<'a, ()> + Send + Sync));
+
+/// Wait for a frame after `seen`, in slices of a [`Rearm`]'s period with a
+/// re-arm between slices. True when a newer frame is there.
+async fn next_frame(store: &FrameStore, seen: u64, remaining: f64, rearm: Option<Rearm<'_>>) -> bool {
+    let Some((slice, rearm)) = rearm.filter(|(s, _)| *s > 0.0 && *s < remaining) else {
+        return store.wait_next(seen, remaining).await;
+    };
+    if store.wait_next(seen, slice).await {
+        return true;
+    }
+    rearm().await;
+    store.id() != seen
+}
 
 /// `MOTION_CELL`: px per analysis cell (a 1280x800 frame is diffed at
 /// 320x200).
@@ -189,6 +214,15 @@ fn elapsed_ms(t0: Instant) -> f64 {
 /// `timeout` (s, default 5.0). With a `hash` given, only frames pushed after
 /// the call starts are compared (the current one never is).
 pub async fn stream_wait_change(store: &FrameStore, p: &Map<String, Value>) -> Result<Map<String, Value>, ActionError> {
+    stream_wait_change_with(store, p, None).await
+}
+
+/// [`stream_wait_change`] that re-arms a quiet cast while it waits.
+pub async fn stream_wait_change_with(
+    store: &FrameStore,
+    p: &Map<String, Value>,
+    rearm: Option<Rearm<'_>>,
+) -> Result<Map<String, Value>, ActionError> {
     let Some(mut img) = store.latest()? else {
         return Ok(err("no frame yet"));
     };
@@ -204,7 +238,10 @@ pub async fn stream_wait_change(store: &FrameStore, p: &Map<String, Value>) -> R
         if remaining <= 0.0 {
             break;
         }
-        if !store.wait_next(img.id, remaining).await {
+        if !next_frame(store, img.id, remaining, rearm).await {
+            if rearm.is_some_and(|(slice, _)| slice > 0.0 && slice < remaining) {
+                continue;
+            }
             break;
         }
         img = next_snap(store)?;
@@ -233,6 +270,15 @@ pub async fn stream_wait_change(store: &FrameStore, p: &Map<String, Value>) -> R
 /// (default 5.0 s). `frames` counts every frame observed. The stable check
 /// comes first, so both at once is `stable: true`.
 pub async fn stream_wait_stable(store: &FrameStore, p: &Map<String, Value>) -> Result<Map<String, Value>, ActionError> {
+    stream_wait_stable_with(store, p, None).await
+}
+
+/// [`stream_wait_stable`] that re-arms a quiet cast while it waits.
+pub async fn stream_wait_stable_with(
+    store: &FrameStore,
+    p: &Map<String, Value>,
+    rearm: Option<Rearm<'_>>,
+) -> Result<Map<String, Value>, ActionError> {
     let Some(mut img) = store.latest()? else {
         return Ok(err("no frame yet"));
     };
@@ -265,7 +311,7 @@ pub async fn stream_wait_stable(store: &FrameStore, p: &Map<String, Value>) -> R
         if remaining <= 0.0 {
             return Ok(done(false, &last_hash, frames_seen, now, &img));
         }
-        if !store.wait_next(img.id, remaining).await {
+        if !next_frame(store, img.id, remaining, rearm).await {
             continue;
         }
         frames_seen += 1;
@@ -377,6 +423,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_change_rearms_a_quiet_cast_between_slices() {
+        let st = Arc::new(FrameStore::default());
+        st.push(scene(10), json!({}));
+        let base = json!(hash_of(&st.latest().unwrap().unwrap(), &obj(json!({}))).unwrap());
+        // The page changed but the cast went quiet: only a re-arm shows it.
+        // Re-arms 1 and 2 re-push the old picture (a static page), 3 the new one.
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let rearm = || -> BoxFuture<'_, ()> {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let st = st.clone();
+            Box::pin(async move { st.push(scene(if n < 2 { 10 } else { 60 }), json!({})); })
+        };
+        let p = obj(json!({"hash": base, "timeout": 3}));
+        let w = stream_wait_change_with(&st, &p, Some((0.05, &rearm))).await.unwrap();
+        assert_eq!(w["changed"], json!(true), "{w:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(w["elapsed_ms"].as_f64().unwrap() < 1000.0, "{w:?}");
+        // Without a re-arm it sleeps through to the timeout (Pyris).
+        let q = stream_wait_change(&st, &obj(json!({"timeout": 0.2}))).await.unwrap();
+        assert_eq!(q["changed"], json!(false));
+        // wait_stable counts re-pushed identical frames and still settles.
+        let same = || -> BoxFuture<'_, ()> {
+            let st = st.clone();
+            Box::pin(async move { st.push(scene(60), json!({})); })
+        };
+        let s = stream_wait_stable_with(&st, &obj(json!({"quiet_ms": 200})), Some((0.05, &same)))
+            .await
+            .unwrap();
+        assert_eq!(s["stable"], json!(true), "{s:?}");
+        assert!(s["frames"].as_u64().unwrap() >= 1, "{s:?}");
+    }
+
+    #[tokio::test]
     async fn wait_change_and_stable_follow_pushed_frames() {
         let st = Arc::new(FrameStore::default());
         assert_eq!(
@@ -427,6 +506,8 @@ mod tests {
         let u = stream_wait_stable(&st, &obj(json!({"quiet_ms": 100, "timeout": 0.2}))).await.unwrap();
         pusher.await.unwrap();
         assert_eq!(u["stable"], json!(false), "{u:?}");
-        assert!(u["frames"].as_u64().unwrap() >= 3);
+        // At least the changing frame that kept it unstable (a loaded
+        // machine delivers fewer of the 15 ms pushes inside 0.2 s).
+        assert!(u["frames"].as_u64().unwrap() >= 1, "{u:?}");
     }
 }

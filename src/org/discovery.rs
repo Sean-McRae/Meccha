@@ -247,6 +247,96 @@ pub fn parse_metric(output: &str) -> Option<f64> {
         .last()
 }
 
+// ───────────────────────────── which line to extend, with which model ─────────────────────────────
+
+/// Weights for extending each open line: `sigmoid((score − median) / MAD)
+/// × 1 / (1 + children)`, so good lines with few children are favoured
+/// and none is starved. An unscored line counts at the median.
+pub fn parent_weights(lines: &[LineOfWork], goal_max: bool) -> Vec<(String, f64)> {
+    let open: Vec<&LineOfWork> = lines.iter().filter(|l| l.status == "active").collect();
+    if open.is_empty() {
+        return Vec::new();
+    }
+    let mut scores: Vec<f64> = open.iter().filter_map(|l| l.score).map(|s| if goal_max { s } else { -s }).collect();
+    scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = |v: &[f64]| if v.is_empty() { 0.0 } else if v.len() % 2 == 1 { v[v.len() / 2] } else { (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0 };
+    let med = median(&scores);
+    let mut dev: Vec<f64> = scores.iter().map(|s| (s - med).abs()).collect();
+    dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mad = median(&dev).max(1e-9);
+    open.iter()
+        .map(|l| {
+            let s = l.score.map(|s| if goal_max { s } else { -s }).unwrap_or(med);
+            let fit = 1.0 / (1.0 + (-(s - med) / mad).exp());
+            let children = lines.iter().filter(|c| c.parent.eq_ignore_ascii_case(&l.name)).count();
+            (l.name.clone(), fit / (1.0 + children as f64))
+        })
+        .collect()
+}
+
+/// One line to extend next, sampled by [`parent_weights`] (seeded, so a
+/// cycle's suggestion is reproducible).
+pub fn sample_parent(lines: &[LineOfWork], goal_max: bool, rng: &mut super::track::Rng) -> Option<String> {
+    let w = parent_weights(lines, goal_max);
+    let total: f64 = w.iter().map(|(_, x)| x).sum();
+    if w.is_empty() || total <= 0.0 {
+        return None;
+    }
+    let mut at = rng.f64() * total;
+    for (name, x) in &w {
+        if at < *x {
+            return Some(name.clone());
+        }
+        at -= x;
+    }
+    w.last().map(|(n, _)| n.clone())
+}
+
+/// UCB1 over the configured models for work on discovery lines; the
+/// reward is the relative improvement Meccha measured on the line's
+/// metric (0 when none).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelBandit {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub arms: BTreeMap<String, (u64, f64)>,
+}
+
+impl ModelBandit {
+    /// The model to try next: each once, then the highest
+    /// `mean + sqrt(2 ln N / n)`.
+    pub fn choose(&self, models: &[String]) -> Option<String> {
+        if let Some(m) = models.iter().find(|m| !self.arms.contains_key(*m)) {
+            return Some(m.clone());
+        }
+        let total: u64 = models.iter().map(|m| self.arms[m].0).sum::<u64>().max(1);
+        models
+            .iter()
+            .map(|m| {
+                let (n, sum) = self.arms[m];
+                let n = n.max(1) as f64;
+                (m, sum / n + (2.0 * (total as f64).ln() / n).sqrt())
+            })
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(m, _)| m.clone())
+    }
+    pub fn reward(&mut self, model: &str, reward: f64) {
+        let e = self.arms.entry(model.to_string()).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += reward.clamp(0.0, 1.0);
+    }
+}
+
+/// Relative improvement of `new` over `old` toward the goal, in 0–1.
+pub fn improvement(old: Option<f64>, new: f64, goal_max: bool) -> f64 {
+    match old {
+        None => 0.5,
+        Some(o) => {
+            let gain = if goal_max { new - o } else { o - new };
+            (gain / o.abs().max(1e-9)).clamp(0.0, 1.0)
+        }
+    }
+}
+
 // ───────────────────────────── brainstorm and tournament ─────────────────────────────
 
 /// One generator's prompt: the charter and the topic only, never another
@@ -522,4 +612,42 @@ mod tests {
         lines[2].verified = true;
         assert_eq!(elites(&lines, false).get("simd").unwrap().0, "a");
     }
+
+    #[test]
+    fn good_lines_with_few_children_are_extended_and_models_are_tried_by_ucb() {
+        let line = |name: &str, score: Option<f64>, parent: &str| LineOfWork { name: name.into(), status: "active".into(), score, parent: parent.into(), ..Default::default() };
+        let lines = vec![line("fast", Some(10.0), ""), line("slow", Some(2.0), ""), line("mid", Some(6.0), ""), line("new", None, ""), line("fast-2", None, "fast"), line("fast-3", None, "fast")];
+        let w: BTreeMap<String, f64> = parent_weights(&lines, true).into_iter().collect();
+        assert!(w["mid"] > w["slow"], "{w:?}");
+        assert!(w["fast"] < w["mid"] * 1.5, "two children damp the best line: {w:?}");
+        let alone = parent_weights(&lines[..4], true).into_iter().collect::<BTreeMap<_, _>>();
+        assert!(alone["fast"] > alone["mid"] && alone["mid"] > alone["slow"]);
+        assert!((alone["new"] - 0.5).abs() < 0.2, "unscored lines sit near the median: {alone:?}");
+        let mut rng = super::super::track::Rng::seeded(7);
+        let mut hits = BTreeMap::new();
+        for _ in 0..400 {
+            *hits.entry(sample_parent(&lines[..4], true, &mut rng).unwrap()).or_insert(0) += 1;
+        }
+        assert!(hits["fast"] > hits["slow"], "{hits:?}");
+        assert!(hits.get("slow").copied().unwrap_or(0) > 0, "nothing is starved: {hits:?}");
+        // Lower is better: the order flips.
+        let low = parent_weights(&lines[..3], false).into_iter().collect::<BTreeMap<_, _>>();
+        assert!(low["slow"] > low["fast"]);
+        // The bandit tries each model once, then follows the reward.
+        let models = vec!["a".to_string(), "b".to_string()];
+        let mut b = ModelBandit::default();
+        assert_eq!(b.choose(&models).as_deref(), Some("a"));
+        b.reward("a", 0.0);
+        assert_eq!(b.choose(&models).as_deref(), Some("b"));
+        b.reward("b", 0.9);
+        for _ in 0..5 {
+            b.reward("b", 0.8);
+            b.reward("a", 0.0);
+        }
+        assert_eq!(b.choose(&models).as_deref(), Some("b"));
+        assert!((improvement(Some(2.0), 3.0, true) - 0.5).abs() < 1e-9);
+        assert_eq!(improvement(Some(2.0), 1.0, true), 0.0);
+        assert!((improvement(Some(2.0), 1.0, false) - 0.5).abs() < 1e-9);
+    }
+
 }
