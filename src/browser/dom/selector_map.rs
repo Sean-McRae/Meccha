@@ -275,7 +275,7 @@ impl SelectorMap {
         }
     }
 
-    /// browser-use `_cached_selector_indices`.
+    /// pyris: browser-use `BrowserSession._cached_selector_indices`.
     pub fn indices(&self) -> HashMap<NodeKey, u64> {
         self.by_index
             .iter()
@@ -375,17 +375,17 @@ impl DomState {
         });
     }
 
-    /// browser-use `BrowserSession.id`.
+    /// pyris: browser-use `BrowserSession.id`.
     pub fn session_uuid(&self) -> String {
         self.inner.lock().unwrap().session_uuid.clone()
     }
 
-    /// browser-use `_cached_selector_map` (None until a build succeeded).
+    /// pyris: browser-use `BrowserSession._cached_selector_map` (None until a build succeeded).
     pub fn selector_map(&self) -> Option<Arc<SelectorMap>> {
         self.inner.lock().unwrap().selector_map.clone()
     }
 
-    /// browser-use `_cached_browser_state_summary`.
+    /// pyris: browser-use `BrowserSession._cached_browser_state_summary`.
     pub fn cached_summary(&self) -> Option<CachedSummary> {
         self.inner.lock().unwrap().summary.clone()
     }
@@ -408,7 +408,7 @@ impl DomState {
         Some((m.tree.clone(), i))
     }
 
-    /// browser-use `get_selector_index(node)`: the index of a node by
+    /// pyris: browser-use `BrowserSession.get_selector_index(node)`: the index of a node by
     /// `(session, backend id)`, defaulting to its backend id.
     pub fn selector_index(&self, session_id: Option<&str>, backend_node_id: i64) -> u64 {
         let key = (session_id.unwrap_or("None").to_string(), backend_node_id);
@@ -619,6 +619,69 @@ pub async fn get_browser_state_summary(st: &DaemonState, inst: &Arc<BrowserInsta
     let dom = st.ext::<DomState>();
     dom.sync_instance(inst);
     let _bus = dom.build_lock.lock().await;
+    let budget = Duration::from_secs_f64(state_request_timeout());
+    match tokio::time::timeout(budget, on_browser_state_request(st, inst, &dom)).await {
+        Ok(r) => r,
+        Err(_) => Ok(state_request_timed_out(inst, &dom)),
+    }
+}
+
+/// pyris: browser-use `BrowserStateRequestEvent.event_timeout`
+/// (`TIMEOUT_BrowserStateRequestEvent`, 30 s).
+pub fn state_request_timeout() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("TIMEOUT_BrowserStateRequestEvent")
+            .ok()
+            .and_then(|v| crate::browser::pyfmt::py_float(&Value::String(v)))
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(30.0)
+    })
+}
+
+/// pyris: browser-use `BrowserSession.get_browser_state_summary`'s
+/// `TimeoutError` branch: clear the selector map and cache a
+/// non-actionable state (url/title from the focused target, else the last
+/// cached state, else `about:blank` / `Browser state unavailable`).
+fn state_request_timed_out(inst: &Arc<BrowserInstance>, dom: &DomState) -> StateSummary {
+    let cached = dom.cached_summary();
+    let target = inst.focused_target().and_then(|id| inst.registry().get(&id));
+    let url = target
+        .as_ref()
+        .map(|t| t.url.clone())
+        .filter(|u| !u.is_empty())
+        .or_else(|| cached.as_ref().map(|c| c.url.clone()))
+        .unwrap_or_else(|| "about:blank".into());
+    let title = target
+        .as_ref()
+        .map(|t| t.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| cached.as_ref().map(|c| c.title.clone()))
+        .unwrap_or_else(|| "Browser state unavailable".into());
+    {
+        let mut g = dom.inner.lock().unwrap();
+        g.selector_map = Some(Arc::new(SelectorMap::default()));
+        g.summary = Some(CachedSummary {
+            url: url.clone(),
+            title: title.clone(),
+            target_id: target.map(|t| t.target_id).unwrap_or_default(),
+            selector_ids: HashSet::new(),
+        });
+    }
+    StateSummary {
+        url,
+        title,
+        text: EMPTY_DOM_TEXT.into(),
+    }
+}
+
+/// pyris: browser-use `DOMWatchdog.on_BrowserStateRequestEvent` (DOM only,
+/// no screenshot) with `_build_dom_tree_without_highlights`.
+async fn on_browser_state_request(
+    st: &DaemonState,
+    inst: &Arc<BrowserInstance>,
+    dom: &DomState,
+) -> Result<StateSummary, String> {
     let page = inst.focused_page().await.map_err(|e| e.to_string())?;
     let target_id = page.target_id().to_string();
     let page_url = page.info().map(|t| t.url).unwrap_or_default();

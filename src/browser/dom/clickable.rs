@@ -64,7 +64,8 @@ const INTERACTIVE_AX_ROLES: [&str; 17] = [
 
 const ICON_ATTRIBUTES: [&str; 5] = ["class", "role", "onclick", "data-action", "aria-label"];
 
-/// The `has_form_control_descendant` helper: an `input`/`select`/`textarea`
+/// pyris: browser-use `has_form_control_descendant` (nested helper of
+/// `is_interactive`): an `input`/`select`/`textarea`
 /// among element children and shadow roots, `max_depth` levels down.
 pub fn has_form_control_descendant(tree: &DomTree, i: NodeIdx, max_depth: usize) -> bool {
     if max_depth == 0 {

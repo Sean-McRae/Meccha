@@ -696,7 +696,13 @@ fn normalize_indices(s: &str) -> String {
 }
 
 /// Spec E §10.4's worked example against real Chrome (the second /state,
-/// so a previous state knows every id).
+/// so a previous state knows every id). Two settled differences from the
+/// spec's text: Chrome reports user-agent shadow roots for input and
+/// select under `DOM.getDocument(pierce)`, so those lines carry
+/// `|SHADOW(open)|` (their UA content has no layout snapshot and is
+/// optimized away, so no `Open Shadow` block follows); and the logo `<a>`
+/// is an inline-block sized by its image so the image is >= 99% contained
+/// (an inline `<a>`'s line box does not contain a broken image).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serializer_worked_example_golden() {
     let Some(chrome) = chrome() else { return };
@@ -711,9 +717,9 @@ async fn serializer_worked_example_golden() {
 [9]<button aria-label=Open menu expanded=false />
 \tMenu
 Search
-[12]<input id=q name=q type=search placeholder=Search products />
-[13]<input type=date name=dob format=YYYY-MM-DD placeholder=YYYY-MM-DD />
-*[14]<select name=size expanded=false compound_components=(name=Dropdown Toggle,role=button),(name=Options,role=listbox,count=3,options=Small|Medium|Large) />
+|SHADOW(open)|[12]<input id=q name=q type=search placeholder=Search products />
+|SHADOW(open)|[13]<input type=date name=dob format=YYYY-MM-DD placeholder=YYYY-MM-DD />
+|SHADOW(open)|*[14]<select name=size expanded=false compound_components=(name=Dropdown Toggle,role=button),(name=Options,role=listbox,count=3,options=Small|Medium|Large) />
 |scroll element[20]<div id=list /> (0.0 pages above, 2.0 pages below)
 \tItem one
 \tItem two

@@ -760,7 +760,7 @@ pub async fn index_pointer_elements(
     Ok((format!("{text}{}", lines.join("\n")), frame_index))
 }
 
-/// The nested `_gather_cross_origin_frames()` of `state()`.
+/// pyris: `_gather_cross_origin_frames()` (nested in `state()`).
 async fn gather_cross_origin_frames(
     st: &DaemonState,
     inst: &Arc<BrowserInstance>,
@@ -894,7 +894,7 @@ fn opt_str(s: Option<String>) -> Value {
     s.map(Value::String).unwrap_or(Value::Null)
 }
 
-/// `_fetch_state_and_text()`, spawned so a build that outlives the 3 s
+/// pyris: `_fetch_state_and_text()`, spawned so a build that outlives the 3 s
 /// wait keeps running (browser-use's event handler is not cancelled with
 /// Pyris's `wait_for`) and still updates the caches.
 async fn fetch_state_and_text(st: Arc<DaemonState>, inst: Arc<BrowserInstance>) -> Result<StateSummary, HandlerError> {
@@ -1158,7 +1158,7 @@ where
     }
 }
 
-/// Install GET /state on the router.
+/// Install GET /state (pyris: `app.router.add_get('/state', state)`).
 pub fn register(router: &mut Router) {
     router.set(
         "GET",

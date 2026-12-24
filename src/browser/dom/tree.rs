@@ -240,7 +240,7 @@ impl DomTree {
         self.nodes[i].children.as_deref().unwrap_or(&[])
     }
 
-    /// browser-use `children_and_shadow_roots`: light children, then shadow
+    /// pyris: browser-use `EnhancedDOMTreeNode.children_and_shadow_roots`: light children, then shadow
     /// roots.
     pub fn children_and_shadow_roots(&self, i: NodeIdx) -> Vec<NodeIdx> {
         let n = &self.nodes[i];
@@ -343,7 +343,7 @@ impl DomTree {
         })
     }
 
-    /// browser-use `_find_html_in_content_document` (note: the first child
+    /// pyris: browser-use `_find_html_in_content_document` (note: the first child
     /// whose tag name is `html` can be the `<!doctype html>` node).
     fn find_html_in_content_document(&self, i: NodeIdx) -> Option<NodeIdx> {
         let cd = self.nodes[i].content_document?;
@@ -455,7 +455,7 @@ impl DomTree {
         same.iter().position(|&s| s == c).map(|p| p + 1).unwrap_or(0)
     }
 
-    /// The `is_hidden_by_threshold` helper of `_count_hidden_elements_in_iframes`:
+    /// pyris: browser-use `is_hidden_by_threshold`, the helper of `_count_hidden_elements_in_iframes`:
     /// outside the viewport threshold but not hidden by CSS.
     fn is_hidden_by_threshold(&self, i: NodeIdx) -> bool {
         let n = &self.nodes[i];
@@ -908,8 +908,9 @@ pub fn get_dom_tree<'a>(
     })
 }
 
-/// Build the whole enhanced tree of the focused target (the top-level
-/// `get_dom_tree` call plus `_count_hidden_elements_in_iframes`).
+/// pyris: browser-use `DomService.get_serialized_dom_tree`'s tree half: the
+/// whole enhanced tree of the focused target (the top-level `get_dom_tree`
+/// call plus `_count_hidden_elements_in_iframes`).
 pub async fn build_enhanced_tree(
     inst: &Arc<BrowserInstance>,
     cfg: DomConfig,

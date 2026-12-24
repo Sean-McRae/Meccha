@@ -330,7 +330,7 @@ pub async fn get_all_trees(cdp: &CdpClient, sid: &str, max_iframes: usize) -> Re
     })
 }
 
-/// browser-use `is_new_tab_page`.
+/// pyris: browser-use `is_new_tab_page`.
 pub fn is_new_tab_page(url: &str) -> bool {
     matches!(
         url,
@@ -374,6 +374,7 @@ pub struct FrameInfo {
     pub is_cross_origin: bool,
 }
 
+/// pyris: browser-use `get_all_frames`'s nested `process_frame_tree`.
 #[allow(clippy::too_many_arguments)] // mirrors browser-use's closure
 fn process_frame_tree(
     node: &Value,
