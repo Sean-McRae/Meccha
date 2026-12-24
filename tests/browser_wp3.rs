@@ -425,7 +425,8 @@ where
 
 /// A progress line, so a hung step is visible in the test output.
 fn step(name: &str) {
-    eprintln!("[wp3] {name}");
+    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    eprintln!("[wp3 {:>7.2}s] {name}", T0.elapsed().as_secs_f64());
 }
 
 fn f(v: &Value) -> f64 {
@@ -859,12 +860,28 @@ async fn keys_typing_holds_and_foreground() {
 
     step("foreground");
     rig.fixture("widget.html").await;
-    rig.act("key_press", json!({"key": "a"})).await.unwrap();
+    step("foreground: key_press");
+    tokio::time::timeout(Duration::from_secs(30), rig.act("key_press", json!({"key": "a"})))
+        .await
+        .unwrap_or_else(|_| panic!("key_press did not finish in 30 s"))
+        .unwrap();
     assert_eq!(rig.js("document.hasFocus() + '|' + document.visibilityState").await, "true|visible");
-    let r = rig.act_full("evaluate", json!({"code": "window.open(\"about:blank\"); \"opened\""})).await.unwrap();
+    step("foreground: evaluate window.open");
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        rig.act_full("evaluate", json!({"code": "window.open(\"about:blank\"); \"opened\""})),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("evaluate window.open did not finish in 30 s"))
+    .unwrap();
     assert_eq!(r.extracted_content.as_deref(), Some("opened"));
     tokio::time::sleep(Duration::from_millis(500)).await;
-    rig.act("key_press", json!({"key": "a"})).await.unwrap();
+    step("foreground: key_press after the popup");
+    tokio::time::timeout(Duration::from_secs(30), rig.act("key_press", json!({"key": "a"})))
+        .await
+        .unwrap_or_else(|_| panic!("key_press after the popup did not finish in 30 s"))
+        .unwrap();
+    step("foreground: focus state");
     assert_eq!(rig.js("document.hasFocus() + '|' + document.visibilityState").await, "true|visible");
 
     // -- evaluate override
@@ -1124,6 +1141,7 @@ async fn frames_keys_and_frame_act() {
 #[tokio::test]
 async fn dialogs_auto_and_manual() {
     let Some(rig) = Rig::start().await else { return };
+    step("dialogs: auto");
     rig.fixture("dialogs.html").await;
     let result = |rig: &Rig| {
         let p = rig.page.clone();
@@ -1145,7 +1163,7 @@ async fn dialogs_auto_and_manual() {
         vec!["[alert] hello".to_string(), "[confirm] ok?".into(), "[prompt] name?".into()]
     );
 
-    // manual
+    step("dialogs: manual confirm");
     assert_eq!(rig.act("dialog_mode", json!({"mode": "MANUAL"})).await.unwrap(), "dialog_mode set to manual");
     let e = rig.act("dialog_mode", json!({"mode": "Never"})).await.unwrap_err();
     assert_eq!(e.message, "mode must be \"auto\" or \"manual\", got 'never'");
@@ -1167,11 +1185,13 @@ async fn dialogs_auto_and_manual() {
     assert_eq!(p["session_id"], json!(rig.page.session_id()));
     let out = rig.act("resolve_dialog", json!({"accept": false})).await.unwrap();
     assert_eq!(out, r#"{"type": "confirm", "message": "ok?", "resolved": "dismiss"}"#);
-    let _ = tokio::time::timeout(Duration::from_secs(10), pending_click).await;
+    let joined = tokio::time::timeout(Duration::from_secs(10), pending_click).await;
+    step(&format!("dialogs: click task joined: {}", joined.is_ok()));
     assert!(wait_until(Duration::from_secs(10), || async { result(&rig).await == "confirm:false" }).await);
     assert_eq!(input::pending_dialog(&rig.state, &rig.inst), None);
     assert_eq!(input::last_dialog(&rig.state, &rig.inst).unwrap()["resolved"], "dismiss");
 
+    step("dialogs: manual prompt");
     rig.js("window.__pyris.result = 'none'").await;
     let pending_click = click(ix[2]);
     assert!(wait_until(Duration::from_secs(10), || async {
@@ -1181,11 +1201,12 @@ async fn dialogs_auto_and_manual() {
     assert_eq!(input::pending_dialog(&rig.state, &rig.inst).unwrap()["message"], "name?");
     let out = rig.act("resolve_dialog", json!({"accept": true, "text": "Ada"})).await.unwrap();
     assert_eq!(out, r#"{"type": "prompt", "message": "name?", "resolved": "accept", "text": "Ada"}"#);
-    let _ = tokio::time::timeout(Duration::from_secs(10), pending_click).await;
+    let joined = tokio::time::timeout(Duration::from_secs(10), pending_click).await;
+    step(&format!("dialogs: click task joined: {}", joined.is_ok()));
     assert!(wait_until(Duration::from_secs(10), || async { result(&rig).await == "prompt:\"Ada\"" }).await);
     assert_eq!(input::last_dialog(&rig.state, &rig.inst).unwrap()["resolved"], "accept");
 
-    // stop_loading dismisses a blocking dialog and clears pending.
+    step("dialogs: stop_loading dismisses");
     let pending_click = click(ix[0]);
     assert!(wait_until(Duration::from_secs(10), || async { input::pending_dialog(&rig.state, &rig.inst).is_some() }).await);
     let out = rig.act("stop_loading", json!({})).await.unwrap();
@@ -1195,7 +1216,9 @@ async fn dialogs_auto_and_manual() {
         input::last_dialog(&rig.state, &rig.inst),
         Some(json!({"type": "unknown", "resolved": "dismiss (via stop_loading)"}))
     );
-    let _ = tokio::time::timeout(Duration::from_secs(10), pending_click).await;
+    let joined = tokio::time::timeout(Duration::from_secs(10), pending_click).await;
+    step(&format!("dialogs: click task joined: {}", joined.is_ok()));
+    step("dialogs: stop_loading idle");
     rig.act("dialog_mode", json!({"mode": "auto"})).await.unwrap();
     let out = rig.act("stop_loading", json!({})).await.unwrap();
     assert_eq!(out, "stopped in-flight navigation; interrupted a hung script");
