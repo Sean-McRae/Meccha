@@ -299,6 +299,9 @@ pub struct Agent {
     /// oldest first, keyed by the prompt's text: rewinding the conversation
     /// to before a prompt restores them too.
     pub prompt_states: Vec<(String, SessionState)>,
+    /// What the person typed when the next prompt is a polished version of
+    /// it (`crate::polish`): sent alongside it, verbatim.
+    pub polish_original: Option<String>,
     /// Results of the current batch's calls that already finished: if the
     /// turn is interrupted, they are kept instead of being reported as
     /// interrupted (a todo update that ran stays done).
@@ -562,6 +565,7 @@ impl Agent {
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
+            polish_original: None,
             finished_results: std::sync::Mutex::new(Vec::new()),
             state_notice: None,
             agent_tool_note: std::sync::OnceLock::new(),
@@ -813,7 +817,7 @@ impl Agent {
 
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
-    fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+    async fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let mut messages = if self.depth == 0 {
             crate::input::drain_steers()
         } else {
@@ -835,13 +839,20 @@ impl Agent {
             // agent (subagents included, through the turn context) sees it;
             // a forced quick request runs first and changes nothing.
             let quick = crate::mission::quick_request(trimmed).map(str::to_string);
+            // Steers are polished like prompts (`crate::polish`); the
+            // original rides along verbatim.
+            let typed = quick.clone().unwrap_or_else(|| trimmed.to_string());
+            let outcome = crate::polish::polish_message(&self.runtime, &self.model, crate::polish::PolishKind::Steer, &typed, &self.messages).await;
+            let polished = outcome.polished().map(str::to_string);
+            let sent = polished.clone().unwrap_or_else(|| typed.clone());
+            let logged = sent.clone();
             let in_mission = {
                 let mut guard = self.state.mission.lock().unwrap();
                 match guard.as_mut().filter(|m| m.is_live()) {
                     Some(mission) => {
                         match &quick {
-                            Some(request) => mission.ext.record("quick", "user", request),
-                            None => mission.ext.record("steer", "user", trimmed),
+                            Some(_) => mission.ext.record("quick", "user", &logged),
+                            None => mission.ext.record("steer", "user", &logged),
                         }
                         true
                     }
@@ -852,16 +863,27 @@ impl Agent {
                 let _ = self.persist_harness_state();
             }
             let body = match (&quick, in_mission) {
-                (Some(request), true) => format!(
-                    "<quick_request>\n{request}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
+                (Some(_), true) => format!(
+                    "<quick_request>\n{sent}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
                 ),
-                (Some(request), false) => format!("<steer>\n{request}\n</steer>"),
-                (None, _) => format!("<steer>\n{trimmed}\n</steer>"),
+                (_, _) => format!("<steer>\n{sent}\n</steer>"),
             };
-            let message = Message::user_text(body);
+            // The original rides in its own block, as with a prompt.
+            let message = match &polished {
+                Some(_) => Message::user_blocks(vec![
+                    Block::Text { text: body },
+                    Block::Text { text: crate::polish::original_block(&typed) },
+                ]),
+                None => Message::user_text(body),
+            };
             self.messages.push(message.clone());
             self.persist_message(&message);
-            self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {}", quick.as_deref().unwrap_or(trimmed))));
+            self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {typed}")));
+            if let Some(polished) = &polished {
+                self.emit_tx(tx, AgentEvent::Notice(format!("{}{polished}", crate::polish::POLISHED_NOTICE)));
+            } else if let Some(note) = crate::polish::sent_as_typed_note(&outcome) {
+                self.emit_tx(tx, AgentEvent::Notice(note));
+            }
             self.emit_tx(tx, AgentEvent::UserMessage(message));
         }
         true
@@ -2234,6 +2256,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
         let mut user_message = Message::user_text(effective_prompt);
+        if let Some(original) = self.polish_original.take() {
+            user_message.content.push(Block::Text { text: crate::polish::original_block(&original) });
+        }
         // A session's first prompt carries the one-time workspace snapshot,
         // as its own block (the prompt text stays what was typed). Once in
         // the history it never changes, so it is cached like the rest.
@@ -2321,7 +2346,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     }
                 }
             }
-            if self.inject_steered_messages(tx) {
+            if self.inject_steered_messages(tx).await {
                 // New human direction means a repeated tool call is intentional.
             }
             if self.inject_agent_reports(tx) {
@@ -2496,7 +2521,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
 
             if tool_uses.is_empty() {
-                if self.inject_steered_messages(tx) {
+                if self.inject_steered_messages(tx).await {
                     continue;
                 }
                 // A daemon agent done for now with waits registered sleeps
@@ -4746,6 +4771,8 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 mod mission_tests;
 #[cfg(test)]
 mod org_tests;
+#[cfg(test)]
+mod polish_tests;
 
 #[cfg(test)]
 mod tests {

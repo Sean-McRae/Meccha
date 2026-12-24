@@ -580,6 +580,70 @@ Long-running work in the transcript:
   `> prompt` (or `! cmd` / `# lesson` with a tinted marker) in muted text on a
   faint full-width band. Slash-command output follows after one blank line.
 
+### Prompt polish (`src/polish.rs`, `src/interactive/polish_ui.rs`)
+
+Whatever is typed is translated into a clear prompt before the agent reads
+it. The translation keeps the intent and every concrete detail (names,
+paths, `@mentions`, numbers, quotes, code, constraints) and the stated
+priority and certainty. It puts lay or vague wording in the precise terms of
+the request's own field, and resolves "it", "that file" and "make it better"
+from the conversation (its newest turns and tool targets) and the project
+(a shallow list of its files). It never adds requirements. Anything it
+cannot resolve stays as written and ends as an `Open question: …` line,
+never a guess.
+
+- Proportion is a rule, not a style. A small ask stays one or two sentences.
+  A few parts get a short paragraph or a short list. Only a large,
+  many-part ask gets a goal line and a compact list. Headings, preamble and
+  specs for small asks are never added. The word budget grows with the
+  task (`word_budget`). A translation over twice its budget is rejected as
+  inflated, and so is one that adds headings or turns a small ask into a
+  list. "Better" means better at what already exists: a vague ask never
+  becomes licence for new features.
+- Skipped without a model call: slash commands, `!` and `#` lines, short
+  replies (`yes`, `continue`, `2`), messages that are already well formed
+  and specific (`looks_clean`), and messages over 12,000 characters. Vague
+  words ("it", "better", "fix", "again") make a message eligible however
+  short it is.
+- The echo is what was typed (`> make it better`). While the translation
+  runs, the live row reads `✻ Polishing prompt… (2s · esc to send as
+  typed)`. Esc sends the prompt as typed (`⎿  Sent as typed`). When the
+  translation is done, one muted block sits under the echo:
+  `⎿  Polished · Improve the error messages in src/cli.rs: …` (at most six
+  rows, then `… +N lines (ctrl+o to expand)`). Skips and `UNCHANGED`
+  answers print nothing.
+- The agent receives the polished text and, as a second block, the original
+  verbatim in `<original_message>`, with a note that the original is what
+  the person meant. Titles and `/rewind` read the polished text
+  (`Message::prompt_text` skips the tagged block); ↑ history keeps what was
+  typed. The transcript viewer shows both.
+- Fenced code is held out of the translation (`[[code N]]`) and put back
+  verbatim; paste chips stay collapsed while it runs and are expanded
+  after. A reply that drops a code block or a paste is rejected. Any other
+  missing detail is appended as `Exact details from the original: …`.
+- Steers typed during a turn, `/quick` requests and messages to a sleeping
+  daemon mission are polished the same way when they are delivered. The
+  translation has a 10-second budget there, and there is no preview. Under the
+  `> steer` row, a `⎿  Polished · …` row shows what was sent.
+- Failure never blocks a message. Errors, timeouts (15s by default),
+  empty or inflated replies all send the original, with one muted
+  `⎿  Sent as typed · polish failed: <reason>` row.
+- `/polish` picks the mode: `on` (default: polish, show it, send), `preview`
+  (show the whole polished text, then `Send polished` / `Edit polished`
+  (into the composer, sent as edited with the original attached) /
+  `Send as typed`; Esc returns the typed prompt to the composer), and `off`.
+  `/polish plain` rewrites the last answer in plain words for a person
+  (outcome first, every path and number kept). The mode is saved under
+  `polish` in the config, which also takes
+  `{"mode": "on", "model": "small", "timeoutSecs": 15, "steers": true}`.
+  `model` defaults to the session's model; `small` uses the provider's
+  `small_model`, or give a model id. The translation goes through the same
+  provider client as everything else, so it works with any provider.
+- Headless runs (`-p`, `--input-format`) are sent as given: scripts need
+  the bytes they wrote. Agent-to-agent asks call
+  `polish::polish_message(runtime, model, PolishKind::AgentAsk, text,
+  messages)` and send `polish::for_agent(polished, text)`.
+
 ## Command output
 
 Keys typed while a slash command runs are not echoed into the transcript;

@@ -24,6 +24,7 @@ pub mod mock_server;
 pub mod textcalls;
 pub mod panel;
 pub mod permissions;
+pub mod polish;
 pub mod provider;
 pub mod render;
 pub mod research;
