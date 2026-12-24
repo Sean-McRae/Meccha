@@ -10,6 +10,7 @@
 //! tab a click opened), and the loopback listener by [`listener`] (router
 //! gate, aiohttp handshake checks, then `ws::serve_*`).
 
+use crate::chrome;
 use meccha::browser::daemon_state::DaemonState;
 use meccha::browser::dispatch::{Body, Request, Router};
 use meccha::browser::stream::reflex::{self, Stream, SyncStream};
@@ -25,16 +26,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
-
-fn chrome() -> Option<PathBuf> {
-    match meccha::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
-}
 
 fn config(chrome: &Path, data: &Path) -> LaunchConfig {
     LaunchConfig {
@@ -408,16 +399,11 @@ impl WsClient {
     }
 }
 
-async fn lock() -> tokio::sync::SemaphorePermit<'static> {
-    crate::CHROMES.acquire().await.unwrap()
-}
-
 // ---------------------------------------------------------------------------
 // test_stream
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_socket_ops_ping_wait_change_and_freshness() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("widget.html")).await;
     let port = listener(env.state.clone(), env.router.clone()).await;
@@ -584,7 +570,6 @@ async fn stream_without_session_is_400() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn motion_finds_the_sprite_and_flags_full_repaints() {
     let f64_of = |v: &Value| v.as_f64().unwrap();
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("moving.html")).await;
     let page = env.inst.focused_page().await.unwrap();
@@ -679,7 +664,6 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn probe_samples_canvas_per_frame_invisibly_and_reads_before_install() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     let port = listener(env.state.clone(), env.router.clone()).await;
     env.goto(&env.url("widget.html")).await;
@@ -729,7 +713,6 @@ async fn probe_samples_canvas_per_frame_invisibly_and_reads_before_install() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tool_stream_relays_ops_over_one_persistent_stream() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("widget.html")).await;
     let st = &env.state;
@@ -788,7 +771,6 @@ async fn tool_stream_relays_ops_over_one_persistent_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn screencast_follows_tab_switch_and_target_blank_focus() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     let port = listener(env.state.clone(), env.router.clone()).await;
     env.goto("data:text/html,<body style='background:red'></body>").await;
@@ -875,7 +857,6 @@ fn reacted_in_a_beat(rts: &[f64]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reflex_loop_in_rust_reacts_to_repaint() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("reaction.html")).await;
     let rounds = 4u64;
@@ -930,7 +911,6 @@ async fn a_reflex_loop_in_rust_reacts_to_repaint() {
 /// The same loop as a model writes it: a JS policy through the tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reflex_loop_in_a_js_policy_reacts_to_repaint() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("reaction.html")).await;
     let params = json!({
@@ -976,7 +956,6 @@ async fn a_reflex_loop_in_a_js_policy_reacts_to_repaint() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_stream_connects_lazily_without_an_explicit_connect() {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("animate.html")).await;
     let st = env.state.clone();
@@ -1002,7 +981,6 @@ async fn sync_stream_connects_lazily_without_an_explicit_connect() {
 /// (whose re-armed cast pushes the current surface), and with the renderer
 /// slowed down.
 async fn frame_fed_shots_show_the_change_made_just_before_them(animated: bool) {
-    let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     let page = env.inst.focused_page().await.unwrap();
     let mut wrong = Vec::new();

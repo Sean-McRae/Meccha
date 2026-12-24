@@ -14,14 +14,12 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[path = "../../../tests/browser/chrome_slot.rs"]
+mod chrome_slot;
+
+/// The Chrome to test with, once a slot for one is free.
 pub fn chrome() -> Option<PathBuf> {
-    match crate::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
+    chrome_slot::chrome(crate::browser::find_chrome(None))
 }
 
 pub fn config(chrome: &Path, data: &Path) -> LaunchConfig {

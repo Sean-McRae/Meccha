@@ -6,6 +6,7 @@
 //! Every test skips (passes with a printed reason) when no Chrome is found.
 //! Nothing here talks to anything but 127.0.0.1.
 
+use crate::chrome;
 use meccha::browser::net::{self, Provenance};
 use meccha::browser::session::BrowserInstance;
 use meccha::browser::{DaemonState, LaunchConfig, Request, Response, Router};
@@ -15,16 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-fn chrome() -> Option<PathBuf> {
-    match meccha::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
-}
 
 fn config(chrome: &Path, data: &Path) -> LaunchConfig {
     LaunchConfig {

@@ -9,6 +9,7 @@
 //! (frame pollers, pacing) are meaningless on a machine running several
 //! Chromes at once. Nothing here talks to anything but 127.0.0.1.
 
+use crate::chrome;
 use futures_util::future::BoxFuture;
 use meccha::browser::input::{self, actions::pyris_actions};
 use meccha::browser::traits::{FakeFrames, FakeIndex};
@@ -23,16 +24,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-
-fn chrome() -> Option<PathBuf> {
-    match meccha::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
-}
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/browser")
@@ -134,7 +125,6 @@ struct Found {
 }
 
 struct Rig {
-    _guard: tokio::sync::SemaphorePermit<'static>,
     data: tempfile::TempDir,
     browser: Arc<Browser>,
     state: Arc<DaemonState>,
@@ -152,7 +142,6 @@ struct Rig {
 impl Rig {
     async fn start() -> Option<Rig> {
         let chrome = chrome()?;
-        let guard = crate::CHROMES.acquire().await.unwrap();
         let data = tempfile::tempdir().unwrap();
         let port = fixture_server().await;
         let xport = fixture_server().await;
@@ -178,7 +167,6 @@ impl Rig {
             actions: actions.clone(),
         });
         let rig = Rig {
-            _guard: guard,
             data,
             browser,
             state,

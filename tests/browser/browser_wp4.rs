@@ -7,6 +7,7 @@
 //! printed reason) when no Chrome is found; /diff and /align need no
 //! browser. Nothing here talks to anything but 127.0.0.1.
 
+use crate::chrome;
 use meccha::browser::capture::img::{self, Pixels, PngLevel};
 use meccha::browser::capture::{self, shot::ScreenshotAction, CaptureLinks};
 use meccha::browser::stream;
@@ -22,16 +23,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-fn chrome() -> Option<PathBuf> {
-    match meccha::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
-}
 
 fn config(chrome: Option<&Path>, data: &Path) -> LaunchConfig {
     LaunchConfig {

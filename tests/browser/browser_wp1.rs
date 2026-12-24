@@ -7,6 +7,7 @@
 //! belongs to other packages). Every test skips with a printed reason when
 //! no Chrome is found; nothing talks to anything but 127.0.0.1.
 
+use crate::chrome;
 use meccha::browser::dom::selector_map::DomState;
 use meccha::browser::dom::pyris_index::frame_world;
 use meccha::browser::{DaemonState, LaunchConfig, Page, Request, Router};
@@ -20,16 +21,6 @@ use tokio::net::TcpListener;
 const BASE: u64 = 100_000;
 const MARKER: &str = "[cross-origin frame contents";
 
-
-fn chrome() -> Option<PathBuf> {
-    match meccha::browser::find_chrome(None) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("SKIP: no Chrome available for browser tests: {e}");
-            None
-        }
-    }
-}
 
 fn config(chrome: &Path, data: &Path) -> LaunchConfig {
     let mut cfg = LaunchConfig {
@@ -105,12 +96,10 @@ struct Rig {
     router: Router,
     page: Page,
     _data: tempfile::TempDir,
-    _permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Rig {
     async fn new(chrome: &Path, engine_cross_origin: bool) -> Rig {
-        let permit = crate::CHROMES.acquire().await.unwrap();
         let data = tempfile::tempdir().unwrap();
         let mut cfg = config(chrome, data.path());
         cfg.engine_cross_origin = engine_cross_origin;
@@ -126,7 +115,6 @@ impl Rig {
             router,
             page,
             _data: data,
-            _permit: permit,
         }
     }
 
