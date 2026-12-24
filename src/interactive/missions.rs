@@ -124,11 +124,32 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
             }
         }
     }
+    // What stands between the criteria above and done.
+    if let Some(audit) = mission.autonomy.audits.last().filter(|a| a.verdict != "met" && mission.is_live()) {
+        use crate::autonomy::audit::AssertionResult;
+        section("Last audit", &format!("round {} · not confirmed", audit.round), color);
+        let failed = audit.assertions.iter().filter(|a| a.result != AssertionResult::Passed).map(|a| {
+            let what = if a.expect.is_empty() { &a.evidence } else { &a.expect };
+            format!("{} {}{}", a.id, if a.result == AssertionResult::Failed { "failed" } else { "untested" }, if what.is_empty() { String::new() } else { format!(" · {what}") })
+        });
+        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Omitted · {o}"))).collect();
+        for gap in gaps.iter().take(5) {
+            dot_row(gap, color);
+        }
+        if gaps.is_empty() {
+            dot_row(&pluralize(audit.gaps, "gap"), color);
+        } else if gaps.len() > 5 {
+            write_out(&theme::status_note(&format!("  … +{} more", gaps.len() - 5), color));
+        }
+    }
     let pending = mission.ext.pending_questions();
     if !pending.is_empty() {
-        section("Waiting for you", "/answer", color);
+        section("Needs you", "/answer", color);
+        let store = crate::talk::store_for(&agent.runtime.cwd);
         for q in pending {
-            let when = if q.status == "awaiting_human" {
+            let when = if let Some(answer) = store.exists().then(|| crate::talk::human_answer(&store, &q.id, &q.asked_at)).flatten() {
+                format!("answered: {answer} · Meccha reads it at its next step")
+            } else if q.status == "awaiting_human" {
                 "critical, stays with you".to_string()
             } else {
                 let left = q.remaining_secs();
@@ -172,7 +193,7 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         dot_row(&mission.ext.best, color);
     }
     for (label, items) in [("Next", &mission.next_steps), ("Blocked by", &mission.blockers)] {
-        if items.is_empty() {
+        if items.is_empty() || mission.status == "done" {
             continue;
         }
         section(label, "", color);
@@ -235,7 +256,6 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
                 needs_mission(color);
             } else {
                 agent.clear_mission()?;
-                crate::mission::publish_view(None);
                 out_ok("Mission cleared · todos and tasks remain", color);
             }
         }
@@ -306,7 +326,8 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
         }
         _ => {
             agent.set_mission_goal(trimmed)?;
-            out_ok_hint("Mission set", "Meccha keeps working until an audit confirms it is met · /mission to see it", color);
+            out_ok_hint("Mission started", "Meccha works until an audit confirms the goal is met", color);
+            run_one_interactive_turn(agent, trimmed, verbose, color).await;
         }
     }
     Ok(())
@@ -561,7 +582,7 @@ pub(crate) async fn answer_command(agent: &mut Agent, args: &str, verbose: bool,
     for (id, answer) in answers {
         match agent.answer_from_user(&id, &answer) {
             Ok(text) => {
-                out_ok(&format!("Answered {id} · {answer}"), color);
+                out_ok(&format!("Answered {id} · {}", agent.answer_given(&id, &answer)), color);
                 messages.push(text);
             }
             Err(err) => out_failure(&err, color),
@@ -577,19 +598,12 @@ pub(crate) async fn answer_command(agent: &mut Agent, args: &str, verbose: bool,
     Ok(())
 }
 
-/// One line under the open-work strip when something waits for the user:
-/// `2 for you · /inbox` (questions, decisions made without them, held
-/// actions, and agents' asks, from Talk).
-pub(crate) fn mission_attention(agent: &Agent) -> Option<String> {
-    let talk = super::inbox::for_you(agent);
-    let (questions, unseen, held) = {
-        let guard = agent.state.mission.lock().unwrap();
-        match guard.as_ref() {
-            Some(mission) => (mission.ext.pending_questions().len(), mission.ext.unseen_decisions().len(), mission.ext.pending_held().len()),
-            None => (0, 0, 0),
-        }
-    };
+/// One line under the open-work strip when something is there to look at:
+/// `2 to review · /inbox` (decisions made without you, agents' reports).
+/// What needs you is the footer's.
+pub(crate) fn mission_review(agent: &Agent) -> Option<String> {
+    let unseen = agent.state.mission.lock().unwrap().as_ref().map_or(0, |m| m.ext.unseen_decisions().len());
     // Before anything reached Talk (or outside git), the mission's own count.
-    let n = talk.max(questions + unseen + held);
-    (n > 0).then(|| format!("{n} for you · /inbox"))
+    let n = super::inbox::to_review(agent).max(unseen);
+    (n > 0).then(|| format!("{n} to review · /inbox"))
 }

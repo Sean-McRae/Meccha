@@ -19,6 +19,31 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — playtest
+
+The merged 0.10.0 driven as a person would, in tmux at 80x24, 120x40 and 50x24 against a scripted local model server: first start with and without a provider, a cloned repository with its own settings (trusted and restricted), an edit with approve / deny / approve with a note, undo after a resume, long output, resize and steering mid-turn, Esc, Ctrl+Z, a mission with questions and a held `git push` answered from `ctrl+g`, `/inbox` and a second shell, a daemon mission, subagents (panel, peek, view, stop), every slash command and every `meccha` subcommand with a wrong argument, and a quick turn (none of the long-running UI). Fixed (the test is named where there is one; the rest was checked on screen):
+
+Wrong results
+- Audits: "Omitted requirements: none" followed by any other line counted that line as an omitted requirement, so a met goal failed its audit (`autonomy::audit::tests`). Behind it: the pre-registered expectations were put on a copy the gate never read, so an expectation the auditor left untested still passed (`agent::autonomy_tests::an_untested_pre_registered_expectation_…`).
+- A question or held action from a subagent never reached Talk, so `/inbox` and other shells could not see it (`talk::tests::an_agent_without_an_identity_speaks_through_the_one_above_it`).
+- An answer given in one place left the others asking: the footer, `/inbox`, `ctrl+g` and `/mission` kept the item until the mission read it (`talk::tests::a_question_answered_anywhere_stops_needing_you_everywhere`, `…a_held_action_pressed_elsewhere…`).
+- A held action decided with `ctrl+g` mid-turn reached the agent only after the turn, as a typed `/mission deny h…`; it is now applied at the next step like any other press (`talk::tests::a_held_action_pressed_elsewhere…`).
+- `meccha inbox`, `answer`, `approve` and `deny` saw only daemon missions; they now cover the session in the current folder, need no mission id unless two missions share one, and take the start of a held id (`tests::answer_and_approve_take_a_mission_only_when_two_have_the_same_id`, `daemon::held::tests`).
+- `/undo` and `/rewind` forgot everything on resume, and two edits in the same moment could share a backup file (`tools::tests::a_resumed_session_can_still_undo_and_backups_never_collide`).
+- After Ctrl+Z, `fg` stopped again at once about half the time: the stop signal was sent twice (`input::tests::a_suspended_meccha_runs_again_after_one_fg`).
+- Keys typed right after `ctrl+g` were dropped by the guard for dialogs that open on their own (`select::tests::a_dialog_opened_by_a_key_takes_the_next_key`).
+- A misspelt or misplaced key in `config.json` was ignored and then deleted at the next save; it is named at start and kept (`config::tests::keys_that_do_nothing_are_named_and_kept_when_the_file_is_saved`).
+- A stopped mission, and a finished one with a question no one answered, still "needed you" (`attention::tests::a_stopped_mission_waits_for_nothing`, `agent::talk_tests::a_denial_from_elsewhere_is_told_once_and_a_finished_mission_asks_nothing`); the second also covers Meccha announcing its own record of a denial as a new message.
+
+Clearer
+- One wording: *needs you*, *to review*, *held for you*, instead of "for you", "waiting for you", "pending" and "Answer ▸" by surface. One live line instead of three saying the same (`attention::tests::a_narrow_attention_line_keeps_the_time_left_and_the_key`).
+- Mission questions and held calls show as themselves, not as JSON-like results in error red plus a repeated notice (`render::tests::mission_questions_and_held_calls_read_as_what_they_are_for_the_user`).
+- The mission strip says `audit next` or `audit found 2 gaps` instead of "2 of 2 met" while the goal is not confirmed (`interactive::views::tests::the_strip_does_not_call_an_unconfirmed_goal_met`); `/mission` lists the gaps.
+- Narrow terminals keep the retry countdown, the time left and the key; `/` descriptions wrap to a second row; tables and `doctor --model` fit the terminal; CLI output shares one indent.
+- An answer by number is confirmed by its option (`Answered Q2 · Keep it`).
+
+Suite in three parallel parts: 1459 passed, 1 failed (`tools::browser::tests::each_agent_drives_its_own_tab_on_one_lazily_started_browser`, which reads the tab list right after closing a tab: passed in the two full runs before it and 8 of 8 alone). No compiler warnings. Live on Arcane: one edit turn (polish, read, edit, permission dialog, Esc) and `meccha doctor --full`; missions were driven against the scripted server only.
+
 ## Unreleased — follow-ups from the 0.10.0 live checks
 
 - `meccha update` from 0.9.0 to 0.10.0 through a real GitHub download: 2.9 s (15.7 MB), and "already the latest release" after it.

@@ -1521,6 +1521,9 @@ mod tests {
         let list = super::super::held::list(&session_dir);
         assert!(list.iter().any(|a| a.status == "approved"), "the allowance was used: {list:?}");
         assert!(!daemon.attention().iter().any(|i| i.kind == crate::attention::Kind::Held && i.local_id == held.local_id));
+        // Its Talk thread is settled, so no inbox still asks for it.
+        let store = crate::talk::store_for(work.path());
+        assert_eq!(crate::talk::held_pressed(&store, &held.local_id).as_deref(), Some("approve"));
         // Answer the question from a shell.
         let answered = daemon.handle_attend("answer", &record.id, &json!({"q": question.local_id, "text": "Postgres"})).unwrap();
         assert_eq!(answered["ok"], json!(true), "{answered}");

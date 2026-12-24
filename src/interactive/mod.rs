@@ -66,6 +66,15 @@ use polish_ui::*;
 /// Run one model turn with the live renderer. Returns true when the user
 /// interrupted it.
 pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: bool, color: bool) -> bool {
+    // Commands and skills start turns too: a provider that cannot work
+    // would only fail this one, so connect one first.
+    if crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source).is_some() && picker_available() {
+        if !connect_provider(agent, Some("Connect a provider to run this"), color).await {
+            out_note("Not sent · no provider is connected", color);
+            return false;
+        }
+        write_out("\n");
+    }
     let (tx, rx) = unbounded_channel();
     let opts = RenderOptions {
         format: OutputFormat::Text,

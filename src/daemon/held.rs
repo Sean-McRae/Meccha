@@ -85,9 +85,29 @@ pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Optio
     let label = if target.is_empty() { tool.to_string() } else { format!("{tool}({target})") };
     super::notify::notify(super::notify::Kind::HeldAction, "Meccha is holding an action for you", &format!("{label}: {reason}"));
     format!(
-        "Held for the human: {label} needs approval ({reason}) and nobody is at the terminal, so it was added to the held-actions queue ({}) and they were notified. Do not retry it or a variant. Carry on with other work that does not depend on it; prepare everything so it can be applied the moment it is approved.",
-        action.id
+        "{}\nIt needs approval and nobody is at the terminal, so it was added to the held-actions queue and the user was notified. Do not retry it or a variant. Carry on with other work that does not depend on it; prepare everything so it can be applied the moment it is approved.",
+        crate::mission::held_line(&action.id, &label, reason)
     )
+}
+
+/// The id `raw` names: itself in any case, or the only one it starts, as
+/// mission ids are named (`h3f` for `h3f2a9c1e`).
+pub fn named<'a>(ids: impl Iterator<Item = &'a str>, raw: &str) -> Option<String> {
+    let raw = raw.trim().to_ascii_lowercase();
+    let mut started: Vec<&str> = Vec::new();
+    for id in ids {
+        let lower = id.to_ascii_lowercase();
+        if lower == raw {
+            return Some(id.to_string());
+        }
+        if raw.len() > 1 && lower.starts_with(&raw) && !started.contains(&id) {
+            started.push(id);
+        }
+    }
+    match started.as_slice() {
+        [one] => Some(one.to_string()),
+        _ => None,
+    }
 }
 
 /// Every action, folded by id (the latest record of each).
@@ -149,11 +169,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_held_action_is_named_by_id_or_unique_prefix_in_any_case() {
+        let ids = ["h3f2a9c1e", "h3f77d001", "H1"];
+        let named = |raw: &str| named(ids.iter().copied(), raw);
+        assert_eq!(named("H3F2A9C1E").as_deref(), Some("h3f2a9c1e"));
+        assert_eq!(named("h3f2").as_deref(), Some("h3f2a9c1e"));
+        assert_eq!(named("h1").as_deref(), Some("H1"));
+        assert_eq!(named("h3f"), None, "two start with it");
+        assert_eq!(named("h"), None);
+        assert_eq!(named("h9"), None);
+    }
+
+    #[test]
     fn held_actions_are_queued_folded_and_resolved() {
         let dir = tempfile::tempdir().unwrap();
         super::super::notify::silence_for_tests();
         let text = hold(dir.path(), "s1", Some("m1"), "Bash", &serde_json::json!({"command": "git push"}), "pushes to a remote");
-        assert!(text.contains("Held for the human") && text.contains("git push"), "{text}");
+        assert!(text.contains("Held for the user") && text.contains("git push"), "{text}");
         let pending = pending(dir.path());
         assert_eq!(pending.len(), 1);
         assert!(resolve(dir.path(), &pending[0].id, "approved"));

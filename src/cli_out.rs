@@ -195,7 +195,12 @@ pub fn table(headers: &[&str], rows: &[Vec<String>], right: &[bool], color: bool
             widths[i] = widths[i].max(theme::visible_width(cell));
         }
     }
+    // On a terminal a row is one line: the widest column gives way.
+    if let Some(room) = layout_width() {
+        fit_widths(&mut widths, room.saturating_sub(3 + 2 * cols.saturating_sub(1)));
+    }
     let fmt_row = |cells: Vec<String>| -> String {
+        let cells: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| theme::truncate_visible(c, *w)).collect();
         let mut line = String::from("  ");
         for (i, cell) in cells.iter().enumerate() {
             let w = theme::visible_width(cell);
@@ -221,6 +226,32 @@ pub fn table(headers: &[&str], rows: &[Vec<String>], right: &[bool], color: bool
         out.push_str(&fmt_row(row.clone()));
     }
     out
+}
+
+/// Narrow the widest columns, one column at a time, until they fit `room`
+/// (never under 8, so every column still says something).
+fn fit_widths(widths: &mut [usize], room: usize) {
+    while widths.iter().sum::<usize>() > room {
+        match widths.iter_mut().max() {
+            Some(widest) if *widest > 8 => *widest -= 1,
+            _ => break,
+        }
+    }
+}
+
+/// `theme::kv_rows` with long values wrapped under their own column on a
+/// terminal, whole when piped.
+pub fn kv_rows(rows: &[(&str, String)], color: bool) -> String {
+    let Some(width) = layout_width() else { return theme::kv_rows(rows, color) };
+    let key_w = rows.iter().map(|(k, _)| theme::str_width(k)).max().unwrap_or(0);
+    let room = width.saturating_sub(4 + key_w + 2 + 1).max(20);
+    let mut lines: Vec<(&str, String)> = Vec::new();
+    for (key, value) in rows {
+        for (i, part) in theme::wrap_plain(value, room).into_iter().enumerate() {
+            lines.push((if i == 0 { key } else { "" }, part));
+        }
+    }
+    theme::kv_rows(&lines, color)
 }
 
 /// Two-column `name  description` list; descriptions are muted and cut to the
@@ -404,6 +435,17 @@ mod tests {
             out,
             "  ID   UPDATED   MSGS  TITLE\n  abc  2h ago      40  hey\n  de   just now     2  Greeting\n"
         );
+    }
+
+    #[test]
+    fn tables_give_up_width_from_the_widest_column_first() {
+        let mut widths = vec![8, 7, 40, 60];
+        fit_widths(&mut widths, 70);
+        assert_eq!(widths.iter().sum::<usize>(), 70);
+        assert_eq!(&widths[..2], &[8, 7], "short columns are whole: {widths:?}");
+        let mut tight = vec![8, 9, 10];
+        fit_widths(&mut tight, 5);
+        assert_eq!(tight, vec![8, 8, 8], "never to nothing");
     }
 
     #[test]

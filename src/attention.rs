@@ -20,7 +20,7 @@
 //! mission, no daemon and no open dialog means [`items`] is empty and every
 //! surface stays exactly as it was.
 //!
-//! For `/inbox`: [`AttentionSource`] is the query behind its "For you" tab
+//! For `/inbox`: [`AttentionSource`] is the query behind its "Needs you" tab
 //! ([`Model`] implements it), [`InboxEntry`] is a neutral row shape, and
 //! [`resolve`] acts on an item from any surface.
 
@@ -122,6 +122,9 @@ pub struct Item {
     pub agent: String,
     /// One line: `Q3 Store: SQLite or Postgres`, `git push origin x`.
     pub title: String,
+    /// A question's short name (`Store`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header: String,
     /// The full question or command.
     #[serde(default)]
     pub detail: String,
@@ -191,30 +194,46 @@ impl Item {
     /// SQLite in 3m`, `Held: git push origin meccha/perf`.
     pub fn headline(&self, now: DateTime<Utc>) -> String {
         match self.kind {
-            Kind::Question => {
-                let when = if self.critical {
-                    "waits for you".to_string()
-                } else {
-                    match self.remaining_secs(now) {
-                        Some(left) if left > 0 && !self.default.is_empty() => {
-                            format!("default {} in {}", self.default, crate::mission::short_duration(left))
-                        }
-                        _ if !self.default.is_empty() => format!("deciding · default {}", self.default),
-                        _ => String::new(),
-                    }
-                };
-                if when.is_empty() {
-                    self.title.clone()
-                } else {
-                    format!("{} · {when}", self.title)
-                }
-            }
+            Kind::Question => match self.when(now) {
+                Some(when) => format!("{} · {when}", self.title),
+                None => self.title.clone(),
+            },
             Kind::Held => format!("Held: {}", self.title),
             Kind::Talk => format!("{} · {}", self.agent, self.title),
             Kind::Permission => format!("Permission: {}", self.title),
-            Kind::Escalation => format!("Needs you: {}", self.title),
-            Kind::Budget => format!("Budget: {}", self.title),
+            Kind::Escalation | Kind::Budget => self.title.clone(),
             Kind::Review => format!("Ready for review · {}", self.title),
+        }
+    }
+
+    /// What becomes of a question no one answers: `default SQLite in 3m`.
+    fn when(&self, now: DateTime<Utc>) -> Option<String> {
+        if self.kind != Kind::Question {
+            return None;
+        }
+        if self.critical {
+            return Some("waits for you".to_string());
+        }
+        match self.remaining_secs(now) {
+            _ if self.default.is_empty() => None,
+            Some(left) if left > 0 => Some(format!("default {} in {}", self.default, crate::mission::short_duration(left))),
+            _ => Some(format!("deciding · default {}", self.default)),
+        }
+    }
+
+    /// [`Item::headline`] in at most `room` columns: the subject is cut, not
+    /// the time it has left.
+    pub fn headline_in(&self, now: DateTime<Utc>, room: usize) -> String {
+        let full = self.headline(now);
+        if crate::theme::str_width(&full) <= room {
+            return full;
+        }
+        match self.when(now) {
+            Some(when) => {
+                let left = room.saturating_sub(crate::theme::str_width(&when) + 3).max(12);
+                format!("{} · {when}", crate::theme::truncate_visible(&self.title, left))
+            }
+            None => crate::theme::truncate_visible(&full, room.max(12)),
         }
     }
 
@@ -239,20 +258,31 @@ impl Item {
     /// The exact shell command that resolves it from another terminal or a
     /// phone (`meccha answer 3f2a Q3`), for daemon items.
     pub fn reply_command(&self) -> Option<String> {
-        if self.mission.is_empty() {
-            return None;
-        }
-        let short: String = self.mission.chars().take(8).collect();
+        (!self.mission.is_empty()).then(|| self.shell_command()).flatten()
+    }
+
+    /// [`Item::reply_command`], also for what a session in this folder
+    /// asked (`meccha answer Q3`, run in the project).
+    pub fn shell_command(&self) -> Option<String> {
+        let short: String = self.mission.chars().take(8).chain((!self.mission.is_empty()).then_some(' ')).collect();
         match self.kind {
-            Kind::Question => Some(format!("meccha answer {short} {}", self.local_id)),
-            Kind::Held => Some(format!("meccha approve {short} {}", self.local_id)),
-            Kind::Escalation | Kind::Budget => Some(format!("meccha daemon resume {short}")),
-            Kind::Talk => Some(format!("meccha talk inbox · {}", self.local_id)),
+            Kind::Question => Some(format!("meccha answer {short}{}", self.local_id)),
+            Kind::Held => Some(format!("meccha approve {short}{}", self.local_id)),
+            Kind::Escalation | Kind::Budget => Some(format!("meccha daemon resume {}", short.trim_end())),
+            Kind::Talk => Some(format!("meccha talk read {}", self.local_id)),
             Kind::Review | Kind::Permission => None,
         }
     }
 
     /// The slash command that resolves it in the REPL.
+    /// An answer as the person means it: an option's number or label (any
+    /// case) is that option, anything else their own words.
+    pub fn chosen(&self, answer: &str) -> String {
+        let answer = answer.trim();
+        let numbered = answer.parse::<usize>().ok().and_then(|n| self.options.get(n.wrapping_sub(1)));
+        numbered.or_else(|| self.options.iter().find(|o| o.label.eq_ignore_ascii_case(answer))).map_or_else(|| answer.to_string(), |o| o.label.clone())
+    }
+
     pub fn slash_command(&self) -> String {
         match self.kind {
             Kind::Talk => format!("/inbox {}", self.local_id),
@@ -270,52 +300,69 @@ impl Item {
 /// actions. `mission` is the daemon mission id ("" for this session),
 /// `agent_id`/`agent` the row they belong to.
 pub fn from_ledger(ledger: &Mission, mission: &str, agent_id: &str, agent: &str, cwd: &str) -> Vec<Item> {
-    let mut out = Vec::new();
-    let key = if mission.is_empty() { "local" } else { mission };
-    for q in ledger.ext.pending_questions() {
-        let header = if q.header.trim().is_empty() { String::new() } else { format!("{}: ", q.header.trim()) };
-        out.push(Item {
-            id: format!("q:{key}:{}:{}", q.id, q.asked_at),
-            kind: Kind::Question,
-            mission: mission.to_string(),
-            agent_id: agent_id.to_string(),
-            agent: agent.to_string(),
-            title: clip(&format!("{} {header}{}", q.id, q.question.trim()), 200),
-            detail: q.question.trim().to_string(),
-            reason: if q.blocks.is_empty() { String::new() } else { format!("Blocks {}", q.blocks.join(", ")) },
-            options: q.options.iter().map(|o| Opt { label: o.label.clone(), description: o.description.clone() }).collect(),
-            default: q.default.clone(),
-            local_id: q.id.clone(),
-            since: q.asked_at.clone(),
-            deadline: (q.status == "pending").then(|| q.deadline_at.clone()),
-            critical: q.status == "awaiting_human",
-            cwd: cwd.to_string(),
-            mirrors: None,
-        });
+    let place = Item { mission: mission.to_string(), agent_id: agent_id.to_string(), agent: agent.to_string(), cwd: cwd.to_string(), ..Default::default() };
+    let questions = ledger.ext.pending_questions().into_iter().map(|q| question_item(q, place.clone()));
+    let held = ledger.ext.pending_held().into_iter().map(|h| held_item(h, place.clone()));
+    questions.chain(held).collect()
+}
+
+/// A pending question as an item of the mission and agent in `place`.
+fn question_item(q: &crate::mission::PendingQuestion, place: Item) -> Item {
+    let key = if place.mission.is_empty() { "local" } else { &place.mission };
+    let header = if q.header.trim().is_empty() { String::new() } else { format!("{}: ", q.header.trim()) };
+    Item {
+        id: format!("q:{key}:{}:{}", q.id, q.asked_at),
+        kind: Kind::Question,
+        title: clip(&format!("{} {header}{}", q.id, q.question.trim()), 200),
+        header: q.header.trim().to_string(),
+        detail: q.question.trim().to_string(),
+        reason: if q.blocks.is_empty() { String::new() } else { format!("Blocks {}", q.blocks.join(", ")) },
+        options: q.options.iter().map(|o| Opt { label: o.label.clone(), description: o.description.clone() }).collect(),
+        default: q.default.clone(),
+        local_id: q.id.clone(),
+        since: q.asked_at.clone(),
+        deadline: (q.status == "pending").then(|| q.deadline_at.clone()),
+        critical: q.status == "awaiting_human",
+        ..place
     }
-    for h in ledger.ext.pending_held() {
-        let command = h.input.get("command").and_then(|v| v.as_str()).map(str::to_string);
-        let title = command.clone().unwrap_or_else(|| h.summary.trim_matches('`').to_string());
-        out.push(Item {
-            id: format!("h:{key}:{}", h.id),
-            kind: Kind::Held,
-            mission: mission.to_string(),
-            agent_id: agent_id.to_string(),
-            agent: agent.to_string(),
-            title: clip(&title, 200),
-            detail: command.unwrap_or_else(|| format!("{} {}", h.tool, h.input)),
-            reason: h.reason.clone(),
-            options: Vec::new(),
-            default: String::new(),
-            local_id: h.id.clone(),
-            since: h.at.clone(),
-            deadline: None,
-            critical: true,
-            cwd: cwd.to_string(),
-            mirrors: None,
-        });
+}
+
+/// A held action as an item of the mission and agent in `place`.
+fn held_item(h: &crate::mission::HeldAction, place: Item) -> Item {
+    let key = if place.mission.is_empty() { "local" } else { &place.mission };
+    let command = h.input.get("command").and_then(|v| v.as_str()).map(str::to_string);
+    let title = command.clone().unwrap_or_else(|| h.summary.trim_matches('`').to_string());
+    Item {
+        id: format!("h:{key}:{}", h.id),
+        kind: Kind::Held,
+        title: clip(&title, 200),
+        detail: command.unwrap_or_else(|| format!("{} {}", h.tool, h.input)),
+        reason: h.reason.clone(),
+        local_id: h.id.clone(),
+        since: h.at.clone(),
+        critical: true,
+        ..place
     }
-    out
+}
+
+/// What waits for you on a project's Talk, from any session in it: its
+/// questions and held actions as such (their mission is "", so they are
+/// answered from the project), other threads as [`Kind::Talk`]. For a shell
+/// (`meccha inbox`), which has no session of its own.
+pub fn project_items(store: &crate::talk::Store, cwd: &str) -> Vec<Item> {
+    use crate::talk::Data;
+    talk_items(store, cwd)
+        .into_iter()
+        .map(|item| {
+            let place = Item { agent: item.agent.clone(), cwd: cwd.to_string(), ..Default::default() };
+            let top = crate::talk::cli::parse_id(&item.local_id).ok().and_then(|id| store.message(id));
+            match top.and_then(|m| m.data) {
+                Some(Data::Ask { question }) => question_item(&question, place),
+                Some(Data::Held { action }) => held_item(&action, place),
+                _ => item,
+            }
+        })
+        .collect()
 }
 
 /// Held actions queued in a session's `held.jsonl` that the ledger does not
@@ -335,6 +382,7 @@ pub fn from_held_file(actions: &[crate::daemon::held::HeldAction], known: &[Item
                 agent_id: agent_id.to_string(),
                 agent: agent.to_string(),
                 title: clip(&title, 200),
+                header: String::new(),
                 detail: command.unwrap_or_else(|| format!("{} {}", a.tool, a.input)),
                 reason: a.reason.clone(),
                 options: Vec::new(),
@@ -372,9 +420,14 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
     for m in missions {
         let name = short_goal(m.goal);
         let cwd = m.cwd;
-        let mut items = m.ledger.as_ref().map(|l| from_ledger(l, m.id, m.id, &name, cwd)).unwrap_or_default();
-        let extra = from_held_file(&m.held, &items, m.id, m.id, &name, cwd);
-        items.extend(extra);
+        // A stopped mission waits for nothing: resuming it brings its
+        // questions and held actions back.
+        let mut items = Vec::new();
+        if m.status != "stopped" {
+            items = m.ledger.as_ref().map(|l| from_ledger(l, m.id, m.id, &name, cwd)).unwrap_or_default();
+            let extra = from_held_file(&m.held, &items, m.id, m.id, &name, cwd);
+            items.extend(extra);
+        }
         if m.status == "needs you" {
             let why = m.attention.unwrap_or("it stopped and waits for you");
             let budget = why.contains("budget");
@@ -385,6 +438,7 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
                 agent_id: m.id.to_string(),
                 agent: name.clone(),
                 title: clip(why, 200),
+                header: String::new(),
                 detail: why.to_string(),
                 reason: String::new(),
                 options: Vec::new(),
@@ -405,6 +459,7 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
                 agent_id: m.id.to_string(),
                 agent: name.clone(),
                 title: clip(m.goal.lines().next().unwrap_or(""), 120),
+                header: String::new(),
                 detail: m.goal.to_string(),
                 reason: String::new(),
                 options: Vec::new(),
@@ -484,6 +539,7 @@ pub fn permission_waiting(target: &str, agent: &str) -> PermissionWait {
         mission: String::new(),
         agent_id: if agent.is_empty() { MAIN.to_string() } else { agent.to_string() },
         agent: if agent.is_empty() { MAIN.to_string() } else { agent.to_string() },
+        header: String::new(),
         title: clip(target, 200),
         detail: target.to_string(),
         reason: String::new(),
@@ -540,6 +596,7 @@ fn local_review(mission: &Mission, cwd: &str) -> Option<Item> {
         mission: String::new(),
         agent_id: MAIN.to_string(),
         agent: MAIN.to_string(),
+        header: String::new(),
         title: clip(mission.goal.lines().next().unwrap_or(""), 100),
         detail: mission.goal.clone(),
         reason: String::new(),
@@ -568,6 +625,7 @@ pub fn items() -> Vec<Item> {
         let talk = talk_items(&crate::talk::store_for(std::path::Path::new(&cwd)), &cwd);
         all.extend(not_listed(talk, &all));
     }
+    drop_decided(&mut all);
     {
         let mut resolved = RESOLVED.lock().unwrap_or_else(|p| p.into_inner());
         // Forget resolutions once their item is gone from every source.
@@ -579,10 +637,46 @@ pub fn items() -> Vec<Item> {
     all
 }
 
+/// Drop questions and held actions the human already answered on another
+/// surface (`meccha talk`, another terminal): the mission picks that up at
+/// its next step, and nothing about them needs the human any more.
+pub fn drop_decided(items: &mut Vec<Item>) {
+    items.retain(|i| i.cwd.is_empty() || decided_elsewhere(i).is_none());
+}
+
+fn decided_elsewhere(item: &Item) -> Option<String> {
+    if !matches!(item.kind, Kind::Question | Kind::Held) {
+        return None;
+    }
+    let store = crate::talk::store_for(std::path::Path::new(&item.cwd));
+    if !store.exists() {
+        return None;
+    }
+    match item.kind {
+        Kind::Question => crate::talk::human_answer(&store, &item.local_id, &item.since),
+        _ => crate::talk::held_pressed(&store, &item.local_id),
+    }
+}
+
+/// What the human decided elsewhere for this session's mission that its
+/// agent has not read yet: `Q1 answered: Postgres`, `h3f2a approved`.
+pub fn waiting_decisions() -> Vec<String> {
+    local_items()
+        .iter()
+        .filter_map(|i| {
+            let decided = decided_elsewhere(i)?;
+            Some(match (i.kind, decided.as_str()) {
+                (Kind::Question, answer) => format!("{} answered: {}", i.local_id, clip(answer, 60)),
+                (_, "approve") => format!("{} approved", i.local_id),
+                _ => format!("{} denied", i.local_id),
+            })
+        })
+        .collect()
+}
+
 // ── Talk ────────────────────────────────────────────────────────────────
 
-/// Open Talk threads waiting on you (`/inbox`'s "For you" that wait for a
-/// reply). A mission question or held action keeps the id it has in the
+/// Open Talk threads waiting on you (`/inbox`'s "Needs you"). A mission question or held action keeps the id it has in the
 /// ledger (`local_id` Q3 / h1a2), so [`not_listed`] drops the copy Talk
 /// mirrors; the rest are [`Kind::Talk`] items that open the thread. Text is
 /// shown with secret stand-ins, as `/inbox` shows it. Nothing when the
@@ -600,7 +694,11 @@ pub fn talk_items(store: &crate::talk::Store, cwd: &str) -> Vec<Item> {
             .map(|t| {
                 let top = f.messages.get(&t.id);
                 let what = t.waiting_on.as_ref().map(|(_, what)| what.clone()).unwrap_or_default();
-                let title = t.title.clone().or_else(|| top.map(|m| m.text.clone())).unwrap_or_default();
+                let title = match top.and_then(|m| m.data.as_ref()) {
+                    // Worded as every other surface words it.
+                    Some(Data::Held { action }) => format!("Held: {}", action.summary.trim_matches('`')),
+                    _ => t.title.clone().or_else(|| top.map(|m| m.text.clone())).unwrap_or_default(),
+                };
                 let mirrors = match top.and_then(|m| m.data.as_ref()) {
                     Some(Data::Ask { question }) => Some((Kind::Question, question.id.clone())),
                     Some(Data::Held { action }) => Some((Kind::Held, action.id.clone())),
@@ -768,19 +866,14 @@ pub fn inbox_available() -> bool {
     crate::interactive::complete::command_exists("/inbox")
 }
 
-/// [`attention_line`] painted: what needs you in LAVENDER, hints MUTED.
-pub fn styled_line(items: &[Item], now: DateTime<Utc>, color: bool) -> Option<String> {
-    let line = attention_line(items, now, inbox_available())?;
+/// [`attention_line`] painted to `room` columns: what needs you in
+/// LAVENDER, hints MUTED.
+pub fn styled_line(items: &[Item], now: DateTime<Utc>, room: usize, color: bool) -> Option<String> {
+    let (head, tail) = line_parts(items, now, inbox_available(), room)?;
     let needs = items.iter().any(Item::needs_you);
     let hex = if needs { crate::theme::LAVENDER } else { crate::theme::SUCCESS };
-    // The hint tail (`ctrl+g to …`, `/inbox`, a slash command) is muted.
-    let cut = ["ctrl+g", "/diff", "/subagents", "/answer", "/mission"]
-        .iter()
-        .filter_map(|h| line.find(&format!(" · {h}")))
-        .min()
-        .unwrap_or(line.len());
-    let (head, tail) = line.split_at(cut);
-    Some(format!("{}{}", crate::theme::paint_hex(hex, head, color), crate::theme::paint_hex(crate::theme::MUTED, tail, color)))
+    let line = format!("{}{}", crate::theme::paint_hex(hex, &head, color), crate::theme::paint_hex(crate::theme::MUTED, &tail, color));
+    Some(crate::theme::truncate_visible(&line, room))
 }
 
 /// The idle footer's left text, or `None` to keep the usual one:
@@ -799,25 +892,49 @@ pub fn footer_text(summary: &Summary) -> Option<String> {
     Some(parts.join(" · "))
 }
 
-/// The one attention line (strip and live region): the item itself when
-/// exactly one waits, else a count. `inbox` adds `/inbox` when that
-/// command exists.
+/// The one attention line (live region, panel): the oldest item that needs
+/// you, counted when more wait. `inbox` adds `/inbox` when that command
+/// exists.
 pub fn attention_line(items: &[Item], now: DateTime<Utc>, inbox: bool) -> Option<String> {
+    line_parts(items, now, inbox, usize::MAX).map(|(head, tail)| head + &tail)
+}
+
+/// The line as (what it is, how to act on it), fitted to `room`: the hint
+/// for `/inbox` goes first, then the subject is cut; the time left and the
+/// key stay.
+fn line_parts(items: &[Item], now: DateTime<Utc>, inbox: bool, room: usize) -> Option<(String, String)> {
     let needing: Vec<&Item> = items.iter().filter(|i| i.needs_you()).collect();
     let review: Vec<&Item> = items.iter().filter(|i| i.kind == Kind::Review).collect();
-    let tail = if inbox { " · /inbox" } else { "" };
-    match needing.as_slice() {
-        [] => match review.as_slice() {
+    let more = if inbox { " · /inbox" } else { "" };
+    let Some(first) = needing.first() else {
+        return match review.as_slice() {
             [] => None,
-            [one] => Some(format!("{} {} · {}", one.glyph(), one.headline(now), one.slash_command())),
-            many => Some(format!("{} {} ready for review · /subagents{tail}", crate::theme::glyph::CHECK, many.len())),
-        },
-        [one] => {
-            let agent = if one.agent.is_empty() || one.agent == MAIN { String::new() } else { format!("{} · ", one.agent) };
-            Some(format!("? {agent}{} · ctrl+g to {}{tail}", one.headline(now), one.verb()))
-        }
-        many => Some(format!("{} need you · ctrl+g to go{tail}", many.len())),
+            [one] => Some((format!("{} {}", one.glyph(), one.headline(now)), format!(" · {}", one.slash_command()))),
+            many => Some((format!("{} {} ready for review", crate::theme::glyph::CHECK, many.len()), format!(" · /subagents{more}"))),
+        };
+    };
+    let mut lead = if needing.len() > 1 { format!("? {} need you · ", needing.len()) } else { "? ".to_string() };
+    if !first.agent.is_empty() && first.agent != MAIN && first.kind != Kind::Talk {
+        lead.push_str(&format!("{} · ", first.agent));
     }
+    let key = format!(" · ctrl+g to {}", first.verb());
+    let width = crate::theme::str_width;
+    let full = first.headline(now);
+    if width(&lead) + width(&full) + width(&key) + width(more) <= room {
+        return Some((lead + &full, format!("{key}{more}")));
+    }
+    let left = room.saturating_sub(width(&lead) + width(&key));
+    let cut = first.headline_in(now, left);
+    if width(&cut) <= left {
+        return Some((lead + &cut, key));
+    }
+    // Very narrow: the item by its id, then without the count.
+    let id = match first.when(now) {
+        Some(when) => format!("{} · {when}", first.local_id),
+        None => first.local_id.clone(),
+    };
+    let lead = if width(&lead) + width(&id) + width(&key) <= room { lead } else { "? ".to_string() };
+    Some((lead + &id, key))
 }
 
 // ── Acting on an item from any surface ──────────────────────────────────
@@ -875,17 +992,39 @@ fn route(item: &Item, resolution: &Resolution, turn_running: bool) -> anyhow::Re
     match (item.kind, resolution) {
         // A reply in the question's Talk thread: the agent reads it at its
         // next step.
-        (Kind::Question, Resolution::Answer(text)) if turn_running && crate::mission::answer(crate::mission::MAIN, &item.local_id, text).is_ok() => Ok(Routed::Queued),
-        (Kind::Question, Resolution::Answer(text)) => Ok(Routed::Command(format!("/answer {} {text}", item.local_id))),
-        (Kind::Held, Resolution::Approve) => Ok(Routed::Command(format!("/mission approve {}", item.local_id))),
-        (Kind::Held, Resolution::Deny) => Ok(Routed::Command(format!("/mission deny {}", item.local_id))),
+        (Kind::Question, Resolution::Answer(text)) => {
+            if turn_running {
+                if let Ok(id) = crate::mission::answer(crate::mission::MAIN, &item.local_id, text) {
+                    if let Some(me) = crate::talk::binding(crate::mission::MAIN) {
+                        crate::mission::acknowledge(&me.store, id);
+                    }
+                    return Ok(Routed::Queued);
+                }
+            }
+            Ok(Routed::Command(format!("/answer {} {text}", item.local_id)))
+        }
+        // Mid-turn a press is recorded on Talk like one from any other
+        // surface: the mission applies it at its next step, not after the turn.
+        (Kind::Held, Resolution::Approve | Resolution::Deny) => {
+            let action = if *resolution == Resolution::Approve { "approve" } else { "deny" };
+            if turn_running {
+                if let Some(me) = crate::talk::binding(crate::mission::MAIN) {
+                    if let Some(m) = crate::talk::held_message(&me.store, &item.local_id) {
+                        me.store.press(m.id, action, crate::talk::YOU)?;
+                        crate::mission::acknowledge(&me.store, m.id);
+                        return Ok(Routed::Queued);
+                    }
+                }
+            }
+            Ok(Routed::Command(format!("/mission {action} {}", item.local_id)))
+        }
         _ => anyhow::bail!("that does not apply to {}", item.headline(Utc::now())),
     }
 }
 
 // ── The inbox adapter ───────────────────────────────────────────────────
 
-/// The query behind `/inbox`'s "For you" tab.
+/// The query behind `/inbox`'s "Needs you" tab.
 pub trait AttentionSource {
     fn attention_items(&self) -> Vec<Item>;
 }
@@ -948,6 +1087,7 @@ pub(crate) mod tests {
             mission: String::new(),
             agent_id: MAIN.into(),
             agent: MAIN.into(),
+            header: "Store".into(),
             title: format!("{id} Store: SQLite or Postgres"),
             detail: "Which store should the cache use?".into(),
             reason: "Blocks C3".into(),
@@ -1039,7 +1179,31 @@ pub(crate) mod tests {
         let line = attention_line(&one, now, false).unwrap();
         assert!(line.starts_with("? Q3 Store: SQLite or Postgres · default SQLite in") && line.ends_with("ctrl+g to answer"), "{line}");
         let two = vec![question("Q3", "a"), question("Q4", "b")];
-        assert_eq!(attention_line(&two, now, true).unwrap(), "2 need you · ctrl+g to go · /inbox");
+        assert!(attention_line(&two, now, true).unwrap().starts_with("? 2 need you · Q3 Store: SQLite or Postgres · "), "the count, and what is first");
+    }
+
+    #[test]
+    fn a_narrow_attention_line_keeps_the_time_left_and_the_key() {
+        let now = parse_time("2026-12-23T10:00:00Z").unwrap();
+        let mut q = question("Q3", "2026-12-23T09:00:00Z");
+        q.title = "Q3 Store: which of the two databases should the cache layer use from now on?".into();
+        q.deadline = Some("2026-12-23T10:03:00Z".into());
+        let items = vec![q.clone(), question("Q4", "z")];
+        for room in [46, 60, 78, 100] {
+            let line = styled_line(&items, now, room, false).unwrap();
+            assert!(crate::theme::str_width(&line) <= room, "{room}: {line}");
+            assert!(line.contains("Q3") && (room < 60 || line.starts_with("? 2 need you · Q3")) && line.contains("default SQLite in 3m") && line.ends_with("ctrl+g to answer"), "{room}: {line}");
+        }
+        assert!(styled_line(&[q], now, 200, false).unwrap().ends_with("ctrl+g to answer · /inbox"));
+    }
+
+    #[test]
+    fn a_stopped_mission_waits_for_nothing() {
+        let mut ledger = Mission::new("Speed up the parser");
+        ledger.ext.held.push(crate::mission::HeldAction { id: "h1".into(), tool: "Bash".into(), status: "pending".into(), ..Default::default() });
+        let mission = |status| DaemonMission { id: "a1", goal: "Port", status, attention: None, updated_at: "2026-12-23T10:00:00Z", cwd: "/w", ledger: Some(ledger.clone()), held: vec![], reviewed: true };
+        assert_eq!(daemon_items(&[mission("running")]).len(), 1);
+        assert!(daemon_items(&[mission("stopped")]).is_empty());
     }
 
     #[test]

@@ -131,6 +131,20 @@ pub fn verify(dir: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
+/// A record for a person: when it happened (their clock) and what.
+pub fn line(record: &Value) -> (String, String) {
+    let field = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let when = chrono::DateTime::parse_from_rfc3339(&field("ts"))
+        .map(|t| t.with_timezone(&chrono::Local).format("%b %e %H:%M").to_string())
+        .unwrap_or_default();
+    let what: Vec<String> = [field("subject"), field("target"), field("detail")]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    (when, format!("{} · {}", field("kind"), what.join(" · ")).trim_end_matches(" · ").to_string())
+}
+
 /// The last `n` records in `dir`, newest last.
 pub fn recent(dir: &Path, n: usize) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
@@ -172,6 +186,15 @@ pub fn canary_value() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_reads_as_one_line_in_local_time() {
+        let at = chrono::Utc::now();
+        let (when, what) = line(&json!({"ts": at.to_rfc3339(), "kind": "held", "subject": "Bash", "target": "git\n push", "detail": ""}));
+        assert_eq!(when, at.with_timezone(&chrono::Local).format("%b %e %H:%M").to_string());
+        assert_eq!(what, "held · Bash · git push");
+        assert_eq!(line(&json!({"kind": "started"})), (String::new(), "started".to_string()));
+    }
 
     #[test]
     fn the_audit_log_is_hash_chained_private_and_tamper_evident() {

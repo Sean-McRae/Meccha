@@ -220,7 +220,8 @@ it. If text had already streamed when the connection dropped, one warning row
 goes to scrollback under the partial text, so it is not mistaken for the
 answer: `⚠ Connection lost mid-reply · the partial reply above was discarded
 and will be regenerated`. Headless text mode prints each retry as a dim
-`· Connection lost · retrying in 4s (attempt 3)` line on stderr.
+`· Connection lost · retrying in 4s (attempt 3)` line on stderr. Short of room the
+reason is cut, never the countdown.
 
 The composer never disappears: while a turn runs it stays at the bottom of
 the live region, framed by the same rules as the idle composer, with a drawn
@@ -700,6 +701,9 @@ show a live `✻ … (12s · esc to cancel)` row.
   result is one `✓ Rewound to before "…" · conversation and 3 files` line
   whose prompt is cut to the terminal width. `/rewind <n>` undoes the newest
   n file changes.
+- The list of file changes and their backups live in the session's folder
+  (`checkpoints/index.json`), so a resumed session (`meccha -c`) can `/undo`
+  and `/rewind` what it changed before.
 - `/diff` lists `M`/`A`/`D`/`R` for tracked changes and `?` (muted) for
   untracked files. Untracked binaries (git's rule: a NUL in the first 8000
   bytes) and files under a directory tagged with `CACHEDIR.TAG` are left out
@@ -1750,7 +1754,7 @@ killing one requires a reason.
 | Command | Effect |
 |---|---|
 | `/mission` | Status: goal, charter and pace, criteria with evidence states, measured record, questions waiting, decisions made without you, held actions, lines of work, recent steering, best so far |
-| `/mission <goal>` | Start one |
+| `/mission <goal>` | Start one: the goal is recorded and a turn starts on it |
 | `/mission edit [field value]` | goal, budget, tokens, stop, nongoal, nongoals, unattended; a new charter version |
 | `/mission pause` · `resume` · `stop` · `tighten` | Mid-turn too: applied before the next model call. Tighten finishes in-flight work, starts nothing new, and ends with the final report |
 | `/mission decisions` | Review decisions made without you; overrule one |
@@ -1762,11 +1766,27 @@ killing one requires a reason.
 | `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
 
 The workflow strip under the composer adds one line while anything waits
-for the user: `2 for you · /inbox` (questions, decisions made without
-them, held actions and agents' asks), which is also the notice the user
-sees when they come back. The live region shows the same count with the
-first waiting question (`? 2 for you · Q1 Store: default SQLite in 4m ·
-/inbox`).
+is there to look at: `2 to review · /inbox` (decisions made without the
+user, agents' reports). What waits on the user is said once, by the footer
+when idle and by the attention line during a turn (see Supervision).
+
+One thing has one name on every surface: a question, a held action, an
+agent's ask or an escalation *needs you* (`2 need you`); what was decided
+or done without you is *to review*; an action waiting for a yes is *held
+for you*.
+
+On screen a mission question is its own tool call, with what becomes of it
+(`⎿  Q1 Which store? · default SQLite in 5m`, `waits for you`, `assumed
+SQLite`), and a held call reads `⎿  Held for you · pushes to a remote` with
+an amber bullet: it waits, it did not fail. Nothing repeats them as a
+notice; only a subagent's question, whose call is not in this transcript,
+gets a line. A question or held action from a subagent with no Talk
+identity is posted by the nearest agent above it that has one
+(`talk::speaker`), so it can be answered everywhere.
+
+When every criterion is marked met the strip says what is left: `goal 2 of
+2 met · audit next`, or `audit found 2 gaps`, which `/mission` lists under
+`Last audit`.
 
 **Steering.** A message typed while a mission runs is a steer: a durable
 message on Talk, delivered before the next model call (or when the daemon
@@ -1942,14 +1962,19 @@ built from harness records; no surface makes a model call.
 
 ### `ctrl+g` and the attention line
 
-- Under the composer, one line: the item itself when one waits
-  (`? Q3 Store: SQLite or Postgres · default SQLite in 3m · ctrl+g to
-  answer`), else a count (`2 need you · ctrl+g to go`). The footer reads
+- During a turn, one line in the live region: the oldest item with the key
+  that acts on it (`? Q3 Store: SQLite or Postgres · default SQLite in 3m ·
+  ctrl+g to answer · /inbox`), after a count when more wait (`? 2 need you ·
+  Q3 Store: …`). When it is too wide `/inbox` goes, then the subject is cut;
+  the time left and the key stay. The idle footer reads
   `1 needs you · ctrl+g to go · 2 running · ↓ to view`.
 - `ctrl+g` (idle or mid-turn) opens the oldest item: a question as the
   question dialog (options plus an editable Other), a held action as
   `Yes, run it as me` / `No, deny` / `Not now`, an escalation as
-  `Resume it` / `Not now`, a review item as `/diff mission`. With nothing
+  `Resume it` / `Not now`, a review item as `/diff mission`. Keys pressed
+  right after it are for the dialog (dialogs that open on their own ignore
+  typing for a moment). Mid-turn the outcome is a line of its own (`✓
+  Answered Q3 · SQLite`), not repeated when the agent reads it. With nothing
   waiting the footer says `Nothing needs you` for a moment.
 
 ### Agent panel additions
@@ -2095,9 +2120,21 @@ Meccha digest  Tue 23 Dec · since you last read it (14h)
 
 ### From a shell or a phone
 
-- `meccha inbox [--json]`, `meccha answer <mission> <Q> <answer>`,
-  `meccha approve|deny <mission> <H>`, `meccha daemon pause|resume
+- `meccha inbox [--json]` lists what needs you in the daemon's missions
+  and in the project of the current folder (what a session there asked,
+  from its Talk store; no daemon needed). `meccha answer [<mission>] <Q>
+  <answer>` and `meccha approve|deny [<mission>] <id>` act on it: the
+  mission's id is needed only when two of them have the same question id,
+  and a held action is named by its id or the start of it. `meccha daemon pause|resume
   [<mission>|all]`, in the command-line grammar.
+- An answer or a press on any surface ends the wait on every surface: the
+  footer, `/inbox`, `ctrl+g` and `/mission` drop it at once, though the
+  mission reads it at its next step. An idle session paints `✓ Q1 answered:
+  Postgres · from another terminal · ctrl+g to continue`.
+- A stopped daemon mission waits for nothing: its questions and held
+  actions leave the lists and come back when it is resumed. A finished
+  mission closes the questions no one answered (here and on Talk); a held
+  action stays, since approving it still does something.
 - An approval from anywhere allows that exact call once: the held entry
   becomes `allowed`, the agent is told to run it again, and the permission
   check consumes the allowance.
@@ -2138,7 +2175,7 @@ counted as a crash.
 Command line (command-line output grammar):
 
 ```
-  ✓ Daemon started · pid 4121
+  ✓ Daemon started
     It keeps running after this terminal closes · meccha daemon status
 
   ✓ Daemon running              pid 4130 · 1 of 2 slots in use · 1 agents in memory
@@ -2727,9 +2764,10 @@ loop).
 
 ### `/inbox`
 
-One place for the human (`/talk` is an alias): `Inbox · 3 for you`, then
-`For you` (questions with their countdown, decisions with `[Keep]
-[Overrule]`, held actions with `[Approve] [Deny]`, asks addressed to you),
+One place for the human (`/talk` is an alias): `Inbox · 2 need you · 1 to
+review`, then `Needs you` (questions with their countdown, held actions with
+`[Approve] [Deny]`, asks waiting on you), `To review` (decisions with
+`[Keep] [Overrule]`, messages to you that wait for nothing),
 `Activity` (agents' open threads) and `Agents` (presence: `● working`,
 `◐ parked · wakes on mention`, `○ idle`, `✗ unreachable · /inbox
 redeliver <name>`). A picker opens a thread: its status, followers and messages

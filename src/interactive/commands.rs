@@ -328,10 +328,9 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
                 return;
             }
             out_heading("Security events", color);
-            for event in &events {
-                let field = |k: &str| event.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-                let line = format!("{}  {} {} {}", field("ts").get(..16).unwrap_or(""), field("kind"), field("subject"), field("target"));
-                write_out(&format!("  {}\n", theme::truncate_visible(line.trim_end(), out_width().saturating_sub(4))));
+            for (when, line) in events.iter().map(security::audit::line) {
+                let row = format!("{}  {line}", theme::paint_hex(theme::MUTED, &when, color));
+                write_out(&format!("  {}\n", theme::truncate_visible(&row, out_width().saturating_sub(4))));
             }
             write_out("\n");
             match security::audit::verify(&dir) {
@@ -1275,7 +1274,15 @@ pub(crate) async fn handle_slash(
                     }
                 }
             } else {
-                switch_model(agent, args.trim(), color);
+                let id = args.trim();
+                switch_model(agent, id, color);
+                // Allowed (servers do not always list every name they
+                // serve), but a typo should not wait for the next turn.
+                if let Ok(list) = agent.runtime.provider.list_models().await {
+                    if !list.models.is_empty() && !list.models.iter().any(|m| m.id == id) {
+                        out_note(&format!("The provider does not list {} · /model shows what it does", id), color);
+                    }
+                }
             }
         }
         "provider" | "login" if args.is_empty() && picker_available() => {
@@ -1445,7 +1452,7 @@ pub(crate) async fn handle_slash(
         "catchup" => supervise::catchup_command(agent, args, color),
         "notify" | "notifications" => supervise::notify_command(args, color),
         "pause" if args.trim() == "all" => supervise::all_missions(agent, true, verbose, color).await?,
-        "pause" => out_err_hint("Usage: /pause all", "/mission pause pauses this session's mission", color),
+        "pause" => out_usage("/pause all · /mission pause pauses this session's mission", color),
         "resume" if args.trim() == "all" => supervise::all_missions(agent, false, verbose, color).await?,
         "doctor" => print_doctor(agent, color).await,
         "ux" => {
@@ -1704,7 +1711,11 @@ pub(crate) async fn handle_slash(
                 // `/rewind <n>`: the newest n file changes, conversation kept.
                 let total = agent.state.checkpoints.lock().unwrap().len();
                 if value == 0 || total == 0 {
-                    out_note(if total == 0 { "No file changes to rewind" } else { "Usage: /rewind [n]  (n ≥ 1)" }, color);
+                    if total == 0 {
+                        out_note("No file changes to rewind", color);
+                    } else {
+                        out_usage("/rewind [n]  (n ≥ 1)", color);
+                    }
                     return Ok(false);
                 }
                 let count = value.min(total);
@@ -2029,11 +2040,15 @@ pub(crate) async fn handle_slash(
                 out_note("The transcript viewer is not available in this build", color);
             } else {
                 let entries = all_slash_entries(agent);
-                out_err(&format!("Unknown command /{other}"), color);
-                match suggest_command(other, &entries) {
-                    Some(guess) => out_note(&format!("Did you mean {guess}?"), color),
-                    None => out_note("/help lists commands", color),
-                }
+                let next = match suggest_command(other, &entries) {
+                    // It may be one of the folder's own.
+                    _ if agent.runtime.loaded.restricted.iter().any(|r| r.contains("command") || r.contains("skill")) => {
+                        "This folder's own commands are ignored until you trust it · /security trust".to_string()
+                    }
+                    Some(guess) => format!("Did you mean {guess}?"),
+                    None => "/help lists commands".to_string(),
+                };
+                out_err_hint(&format!("Unknown command /{other}"), &next, color);
             }
         }
     }

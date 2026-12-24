@@ -58,7 +58,7 @@ impl ToolOutcome {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Checkpoint {
     pub path: PathBuf,
     pub backup: Option<PathBuf>,
@@ -166,6 +166,9 @@ pub struct AppState {
     pub next_background_id: AtomicU64,
     pub background: Mutex<HashMap<String, BackgroundTask>>,
     pub checkpoints: Mutex<Vec<Checkpoint>>,
+    /// Where the list above is kept, so a resumed session can still undo
+    /// (the root session's; its subagents' changes are in it too).
+    pub checkpoint_index: Mutex<Option<PathBuf>>,
     pub read_files: Mutex<HashSet<PathBuf>>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
@@ -197,6 +200,7 @@ impl Default for AppState {
             next_background_id: AtomicU64::new(1),
             background: Mutex::new(HashMap::new()),
             checkpoints: Mutex::new(Vec::new()),
+            checkpoint_index: Mutex::new(None),
             read_files: Mutex::new(HashSet::new()),
             edited_files: Mutex::new(HashSet::new()),
             edited_this_turn: Mutex::new(HashSet::new()),
@@ -636,11 +640,9 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
     let backup = if existed {
         let dir = ctx.session_dir.join("checkpoints");
         fs::create_dir_all(&dir)?;
-        let index = {
-            let guard = ctx.state.checkpoints.lock().unwrap();
-            guard.len()
-        };
-        let backup_path = dir.join(format!("checkpoint-{index:05}.bak"));
+        // A name of its own: edits running side by side, and a session
+        // resumed later, never write over another's backup.
+        let backup_path = dir.join(format!("checkpoint-{}.bak", uuid::Uuid::new_v4().simple()));
         fs::copy(path, &backup_path)?;
         Some(backup_path)
     } else {
@@ -652,7 +654,32 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
         existed,
         created_at: chrono::Utc::now().to_rfc3339(),
     });
+    save_checkpoints(&ctx.state);
     Ok(())
+}
+
+/// Write the session's list of file changes beside their backups.
+pub fn save_checkpoints(state: &AppState) {
+    let Some(index) = state.checkpoint_index.lock().unwrap().clone() else { return };
+    let list = state.checkpoints.lock().unwrap();
+    if list.is_empty() && !index.exists() {
+        return;
+    }
+    if let Some(dir) = index.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_vec(&*list) {
+        let _ = crate::durable::write_atomic(&index, &text, Some(0o600));
+    }
+}
+
+/// Make `session_dir` the session whose file changes this state tracks,
+/// with those an earlier run of it made (their backups still there).
+pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
+    let index = session_dir.join("checkpoints").join("index.json");
+    let list: Vec<Checkpoint> = fs::read(&index).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    *state.checkpoints.lock().unwrap() = list.into_iter().filter(|c| c.backup.as_ref().is_none_or(|b| b.exists())).collect();
+    *state.checkpoint_index.lock().unwrap() = Some(index);
 }
 
 pub fn undo_last_checkpoint(ctx: &ToolContext) -> anyhow::Result<String> {
@@ -660,6 +687,7 @@ pub fn undo_last_checkpoint(ctx: &ToolContext) -> anyhow::Result<String> {
     let Some(checkpoint) = checkpoint else {
         return Ok("No file checkpoints to undo.".to_string());
     };
+    save_checkpoints(&ctx.state);
     restore_checkpoint(&checkpoint)
 }
 
@@ -674,6 +702,7 @@ pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Str
         };
         restored.push(restore_checkpoint(&checkpoint)?);
     }
+    save_checkpoints(&ctx.state);
     if restored.is_empty() {
         return Ok("No file checkpoints to rewind.".to_string());
     }
@@ -1425,7 +1454,6 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 format!("{} {}: {} · {when}", q.id, q.header, q.question)
             })
             .collect();
-        crate::mission::publish_view(Some(mission));
         let asked: Vec<crate::mission::PendingQuestion> = mission.ext.questions[before..].iter().filter(|q| q.is_pending()).cloned().collect();
         (text, shown, asked)
     };
@@ -1433,7 +1461,7 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // Each question is a #mission thread waiting on the user (the answer is
     // a reply in it).
     if !asked.is_empty() {
-        if let Some(me) = crate::talk::tool::me(ctx) {
+        if let Some(me) = crate::talk::tool::me(ctx).or_else(|| crate::talk::speaker(&ctx.session_id)) {
             for q in &asked {
                 let _ = crate::talk::post_question(&me.store, &me.name, q);
             }
@@ -1441,9 +1469,11 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if !shown.is_empty() {
         crate::daemon::notify::notify(crate::daemon::notify::Kind::Question, "Meccha has a question", &shown.join("\n"));
-        if let Some(tx) = &ctx.event_tx {
+        // The root's own question is on screen as its tool call; a
+        // subagent's is not, so it gets a line.
+        if let Some(tx) = ctx.event_tx.as_ref().filter(|_| ctx.depth > 0) {
             for line in &shown {
-                let _ = tx.send(AgentEvent::Notice(format!("Question pending · {line} · ctrl+g to answer")));
+                let _ = tx.send(AgentEvent::Notice(format!("{line} · ctrl+g to answer")));
             }
         }
     }
@@ -1935,6 +1965,36 @@ pub(crate) mod tests {
             prompt: String::new(),
             session_dir: String::new(),
         }
+    }
+
+    #[test]
+    fn a_resumed_session_can_still_undo_and_backups_never_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        open_checkpoints(&ctx.state, &ctx.session_dir);
+        let (a, b, new) = (dir.path().join("a.txt"), dir.path().join("b.txt"), dir.path().join("new.txt"));
+        fs::write(&a, "a1").unwrap();
+        fs::write(&b, "b1").unwrap();
+        for path in [&a, &b, &new] {
+            checkpoint_file(&ctx, path).unwrap();
+        }
+        fs::write(&a, "a2").unwrap();
+        fs::write(&b, "b2").unwrap();
+        fs::write(&new, "x").unwrap();
+        // Another process resumes the session and edits again.
+        let again = ToolContext { state: Arc::new(AppState::default()), ..ctx.clone() };
+        open_checkpoints(&again.state, &again.session_dir);
+        assert_eq!(again.state.checkpoints.lock().unwrap().len(), 3);
+        checkpoint_file(&again, &a).unwrap();
+        fs::write(&a, "a3").unwrap();
+        rewind_checkpoints(&again, 2).unwrap();
+        assert_eq!((fs::read_to_string(&a).unwrap().as_str(), new.exists()), ("a2", false));
+        // What was undone stays undone at the next resume.
+        open_checkpoints(&again.state, &again.session_dir);
+        rewind_checkpoints(&again, 9).unwrap();
+        assert_eq!((fs::read_to_string(&a).unwrap(), fs::read_to_string(&b).unwrap()), ("a1".into(), "b1".into()));
+        open_checkpoints(&again.state, &again.session_dir);
+        assert!(again.state.checkpoints.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -366,7 +366,7 @@ meccha init
 meccha mission "<goal>" [--mission-mode MODE] [--mission-model MODEL] [--cwd DIR] [--json]
 meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|pause [ID]|resume ID|all
 meccha inbox                          what needs you, with the command that answers it
-meccha answer ID Q1 "…"               meccha approve|deny ID H1
+meccha answer Q1 "…"                  meccha approve|deny h3f2   (a mission id goes first when two have one)
 meccha talk inbox | adopt | …         the project's messages (see meccha talk --help)
 meccha trust                          trust this folder, or list and revoke trust
 meccha audit                          the security log, or check that it is unchanged

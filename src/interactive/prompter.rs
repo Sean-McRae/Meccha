@@ -686,7 +686,11 @@ impl Prompter for InteractivePrompter {
                     .collect::<Vec<_>>()
                     .join(", "),
                 SelectOutcome::Cancelled => {
-                    dialog.print(&outcome_line(&theme::paint_hex(theme::MUTED, "Dismissed", color), color));
+                    // Under the agent's question, this records the answer;
+                    // a dialog the person opened themselves just closes.
+                    if crate::input::turn_running() {
+                        dialog.print(&outcome_line(&theme::paint_hex(theme::MUTED, "Dismissed", color), color));
+                    }
                     return Err("The user dismissed the question without answering. Proceed with your best judgment, or ask in plain text.".to_string());
                 }
                 SelectOutcome::Interrupted => {

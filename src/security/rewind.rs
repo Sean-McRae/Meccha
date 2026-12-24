@@ -145,6 +145,9 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
     }
     let count = checkpoints.len();
     ctx.state.checkpoints.lock().unwrap().extend(checkpoints);
+    if count > 0 {
+        crate::tools::save_checkpoints(&ctx.state);
+    }
     count
 }
 

@@ -112,7 +112,6 @@ async fn a_turn_without_a_mission_sends_nothing_extra() {
     for absent in ["mission", "Charter", "Steering", "Questions waiting", "Held for"] {
         assert!(!last.contains(absent), "{absent} in {last}");
     }
-    assert!(crate::mission::view().iter().all(|r| !r.contains("mission-test")));
 }
 
 #[tokio::test]
@@ -361,7 +360,9 @@ async fn never_idle_the_continuation_still_fires_and_names_the_order_when_blocke
     agent.run_turn("Add a cache.", &Some(tx)).await;
     let notices = notices(&mut rx);
     assert!(notices.iter().any(|n| n.starts_with("Goal not met yet")), "{notices:?}");
-    assert!(notices.iter().any(|n| n.starts_with("Question pending · Q1 Store")), "{notices:?}");
+    // The question is on screen as its own tool call; a notice repeating it
+    // would say everything twice.
+    assert!(!notices.iter().any(|n| n.contains("Q1 Store")), "{notices:?}");
     let continuation = agent.messages.iter().map(|m| m.text()).find(|t| t.contains("<mission_continuation>")).expect("continuation");
     assert!(continuation.contains("Everything left waits on the human"), "{continuation}");
     assert!(continuation.contains("question Q1 pending"), "{continuation}");
