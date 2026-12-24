@@ -429,6 +429,17 @@ impl Daemon {
             .map(|r| r.pending_steers.clone())
             .unwrap_or_default();
         self.update(&id, |r| r.pending_steers.clear());
+        // Messages to a sleeping mission are polished like any steer; the
+        // original rides along verbatim (`crate::polish`).
+        let mut polished_steers = Vec::with_capacity(steers.len());
+        for steer in steers {
+            let outcome = crate::polish::polish_message(&agent.runtime, &agent.model, crate::polish::PolishKind::Steer, &steer, &agent.messages).await;
+            polished_steers.push(match outcome.polished() {
+                Some(polished) => crate::polish::for_agent(polished, &steer),
+                None => steer,
+            });
+        }
+        let steers = polished_steers;
         *agent.state.daemon.pace.lock().unwrap() = self.pace(&id);
         let prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),
@@ -621,6 +632,25 @@ impl Daemon {
                         }
                     }
                 }
+                // A mention of the parked mission's steward (or of an agent
+                // only it can start) wakes it, with every waiting item.
+                let talk = crate::talk::store_for(&cwd);
+                if talk.exists() && (talk.wants_run(crate::talk::STEWARD) || !crate::talk::deliver::wanted(&talk).is_empty()) {
+                    fired.push("Someone addressed this mission on Talk".to_string());
+                } else if talk.exists() {
+                    // A press on one of this mission's held actions or
+                    // decisions (another mission's presses are its own).
+                    let ours = crate::harness::SessionState::load(&session_dir).mission.map(|m| {
+                        crate::talk::unresolved_presses(&talk).iter().any(|(msg, _)| match &msg.data {
+                            Some(crate::talk::Data::Held { action }) => m.ext.held.iter().any(|h| h.id == action.id && h.status == "pending"),
+                            Some(crate::talk::Data::Decision { record }) => m.ext.decisions.iter().any(|d| d.id == record.id && d.overruled.is_empty() && !d.seen),
+                            _ => false,
+                        })
+                    });
+                    if ours == Some(true) {
+                        fired.push("You approved, denied or overruled something on Talk".to_string());
+                    }
+                }
                 (fired, waits)
             })
             .await;
@@ -637,6 +667,40 @@ impl Daemon {
             self.activate(&record.id, Activation::Wake(fired));
         }
         self.housekeeping();
+        self.practice_when_idle();
+    }
+
+    /// Idle-time practice (`"autonomy": {"practice": true}`): with no
+    /// mission live or waiting to start, run a practice cycle on the most
+    /// recent mission's project (see `crate::bench::practice`).
+    fn practice_when_idle(self: &Arc<Self>) {
+        if !self.live.lock().unwrap().is_empty() || !crate::bench::practice::check_due() {
+            return;
+        }
+        let missions = self.missions();
+        if missions.iter().any(|m| matches!(m.status, Status::Queued | Status::Running)) {
+            return;
+        }
+        let Some(recent) = missions.into_iter().max_by(|a, b| a.updated_at.cmp(&b.updated_at)) else { return };
+        let factory = self.factory.clone();
+        tokio::spawn(async move {
+            let Ok(runtime) = factory(recent.cwd.clone(), recent.clone()).await else { return };
+            let settings = runtime.loaded.settings.autonomy.clone();
+            let root = crate::bench::tasks::bench_root(&runtime.config_dir);
+            if !settings.practice_enabled() || !crate::bench::practice::due(&root, &recent.cwd, settings.practice_interval_secs()) {
+                return;
+            }
+            let config_dir = runtime.config_dir.clone();
+            let cwd = recent.cwd.clone();
+            let bench: crate::bench::run::Factory = Arc::new(move |cwd: PathBuf| {
+                let (factory, record) = (factory.clone(), recent.clone());
+                Box::pin(async move { Ok(factory(cwd.clone(), record).await?.with_cwd(cwd, Vec::new())) })
+            });
+            match crate::bench::practice::cycle(&cwd, &config_dir, &bench, settings.practice_batch()).await {
+                Ok(report) => log::info!("practice: {} ran · {} proposed", report.ran.len(), report.proposed),
+                Err(err) => log::info!("practice skipped: {err:#}"),
+            }
+        });
     }
 
     fn housekeeping(&self) {
@@ -646,6 +710,11 @@ impl Daemon {
             if day.roll(now) {
                 day.save(&self.state_dir);
             }
+        }
+        // Idle-time memory upkeep (once a day per project, proposals only):
+        // only while no mission agent is running.
+        if self.live.lock().unwrap().is_empty() {
+            crate::memory::maintain::spawn_due(self.state_dir.clone(), self.missions().into_iter().map(|m| m.cwd).collect());
         }
         use chrono::Timelike as _;
         let today = budget::today(now);
@@ -722,18 +791,17 @@ impl Daemon {
         }
         if let Some(record) = self.mission(id) {
             let live = self.live.lock().unwrap().get(id).cloned();
-            if let Some(live) = live {
-                if let Some(session) = live.session_id.lock().unwrap().clone() {
-                    crate::agent_control::steer(&session, text);
-                    self.update(id, |r| r.event("steer", text.to_string()));
-                    return Ok(());
-                }
+            if live.as_ref().is_some_and(|l| l.session_id.lock().unwrap().is_some()) {
+                // Durable and acked: delivered before its next model call.
+                crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
+                self.update(id, |r| r.event("steer", text.to_string()));
+                return Ok(());
             }
             if record.status == Status::Stopped {
                 return Err(anyhow!("that mission was stopped; resume it first"));
             }
+            crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
             self.update(id, |r| {
-                r.pending_steers.push(text.to_string());
                 r.event("steer", text.to_string());
                 if r.status == Status::NeedsHuman || r.status == Status::Done {
                     r.status = Status::Parked;
@@ -824,7 +892,7 @@ impl Daemon {
         self.subscribers.lock().unwrap().retain(|tx| tx.send(line.clone()).is_ok());
     }
 
-    async fn handle(self: &Arc<Self>, request: Value) -> Value {
+    async fn handle(self: &Arc<Self>, request: Value, peer: &crate::security::daemon_guard::Peer) -> Value {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
@@ -834,23 +902,67 @@ impl Daemon {
         match op {
             "ping" => json!({"ok": true, "pid": std::process::id(), "version": crate::config::VERSION}),
             "status" => self.status_json(),
-            "submit" => match serde_json::from_value::<MissionSpec>(request.clone()) {
-                Ok(spec) => match self.submit(spec) {
-                    Ok(record) => json!({"ok": true, "mission": record}),
-                    Err(e) => err(e),
-                },
-                Err(e) => json!({"ok": false, "error": format!("bad submit request: {e}")}),
-            },
+            "submit" => {
+                // The mode ceiling (U13): bypass needs the user's own say.
+                let bypass_configured = self.config.permission_mode == crate::config::PermissionMode::BypassPermissions;
+                if let Err(refused) = crate::security::daemon_guard::check_submit(&request, peer, bypass_configured, self.config.allow_socket_bypass, &self.state_dir) {
+                    crate::security::audit::record("daemon-refused", "submit", &peer.describe(), &refused);
+                    return json!({"ok": false, "error": refused});
+                }
+                match serde_json::from_value::<MissionSpec>(request.clone()) {
+                    Ok(spec) => {
+                        if spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions) {
+                            crate::security::audit::record("bypass-mission", "submit", &peer.describe(), &spec.goal);
+                        }
+                        match self.submit(spec) {
+                            Ok(record) => json!({"ok": true, "mission": record}),
+                            Err(e) => err(e),
+                        }
+                    }
+                    Err(e) => json!({"ok": false, "error": format!("bad submit request: {e}")}),
+                }
+            }
             "steer" => {
                 let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-                self.steer(&id, text).map(|_| json!({"ok": true})).unwrap_or_else(err)
+                // A steer from an agent's shell is not the human's voice.
+                let text = crate::security::daemon_guard::tag_steer(text, peer);
+                self.steer(&id, &text).map(|_| json!({"ok": true})).unwrap_or_else(err)
+            }
+            "freeze" => {
+                let ids: Vec<String> = self.missions().into_iter().filter(|m| !matches!(m.status, Status::Done | Status::Stopped)).map(|m| m.id).collect();
+                for id in &ids {
+                    let _ = self.stop(id);
+                }
+                crate::security::audit::record("daemon-freeze", "freeze", &peer.describe(), &format!("{} missions stopped", ids.len()));
+                json!({"ok": true, "stopped": ids.len()})
             }
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "records" => json!({"ok": true, "records": self.records()}),
+            // The daemon is the single writer of Talk stores while it runs.
+            "talk" => {
+                let dir = request.get("dir").and_then(Value::as_str).unwrap_or("");
+                match serde_json::from_value::<crate::talk::cli::Op>(request.get("call").cloned().unwrap_or(Value::Null)) {
+                    // The peer check covers Talk: an agent's shell never
+                    // acts as the human through the socket either.
+                    Ok(op) if !dir.is_empty() => match crate::talk::cli::refuse_as_human_from(&op, peer.agent_session.as_deref()) {
+                        Err(refused) => {
+                            crate::security::audit::record("daemon-refused", "talk", &peer.describe(), &refused.to_string());
+                            err(refused)
+                        }
+                        Ok(()) => match crate::talk::cli::apply(&crate::talk::Store::open(dir), op) {
+                            Ok(value) => json!({"ok": true, "result": value}),
+                            Err(e) => err(e),
+                        },
+                    },
+                    Ok(_) => json!({"ok": false, "error": "talk needs 'dir'"}),
+                    Err(e) => json!({"ok": false, "error": format!("bad talk request: {e}")}),
+                }
+            }
+            // The connection answers first and then shuts down (see
+            // `serve_connection`); here only the answer and the audit line.
             "shutdown" => {
-                self.shutdown.notify_waiters();
-                self.shutdown.notify_one();
+                crate::security::audit::record("daemon-shutdown", "shutdown", &peer.describe(), "");
                 json!({"ok": true})
             }
             other => json!({"ok": false, "error": format!("unknown op '{other}'")}),
@@ -858,9 +970,20 @@ impl Daemon {
     }
 
     async fn serve_connection(self: Arc<Self>, stream: tokio::net::UnixStream) {
+        // Only this user's processes may talk to the daemon (V9, U13).
+        let peer = crate::security::daemon_guard::Peer::of(&stream);
+        if !peer.same_user() {
+            crate::security::audit::record("daemon-refused", "connect", &format!("uid {:?}", peer.uid), "another user's process");
+            return;
+        }
+        let limit = crate::security::daemon_guard::RateLimit::new(120, Duration::from_secs(10));
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if !limit.allow() {
+                let _ = write.write_all(b"{\"ok\":false,\"error\":\"too many requests; slow down\"}\n").await;
+                continue;
+            }
             let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
                 let _ = write.write_all(b"{\"ok\":false,\"error\":\"not JSON\"}\n").await;
                 continue;
@@ -894,8 +1017,19 @@ impl Daemon {
                 crate::presence::set_remote(client, None);
                 return;
             }
-            let response = self.handle(request).await;
-            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() {
+            let shutdown = request.get("op").and_then(Value::as_str) == Some("shutdown");
+            let response = self.handle(request, &peer).await;
+            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() && !shutdown {
+                return;
+            }
+            if shutdown {
+                // Only once the answer is written: the process exits soon
+                // after the run loop ends, and an answer still waiting for
+                // its turn on a busy machine was lost with it (the client
+                // saw the connection close and took the daemon for gone).
+                let _ = write.flush().await;
+                self.shutdown.notify_waiters();
+                self.shutdown.notify_one();
                 return;
             }
         }
@@ -930,6 +1064,9 @@ impl Daemon {
 
     /// Run the socket, the scheduler and the broadcaster until `shutdown`.
     pub async fn run(self: &Arc<Self>, socket: &Path, tick: Duration) -> Result<()> {
+        // Before touching the socket: it may belong to a daemon still
+        // serving (one whose watchdog was killed, or a second `serve`).
+        let _serving = serve_lock(socket).await?;
         let _ = std::fs::remove_file(socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         {
@@ -978,6 +1115,31 @@ impl Daemon {
     }
 }
 
+/// One process serves a socket. Without this a second daemon would delete
+/// the first one's socket, bind its own and resume the same missions: two
+/// agents working each mission, both writing its records. The second one
+/// waits (its watchdog sees it running) and takes over when the first exits.
+async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd as _;
+    let name = socket.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = socket.with_file_name(format!("{name}.lock"));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    // SAFETY: flock on a file we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    eprintln!("[{}] another daemon is serving {}; waiting for it to exit", super::now_iso(), socket.display());
+    tokio::task::spawn_blocking(move || {
+        // SAFETY: as above; blocks until the lock is free.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            Ok(file)
+        } else {
+            Err(anyhow::anyhow!("locking {}: {}", path.display(), std::io::Error::last_os_error()))
+        }
+    })
+    .await?
+}
+
 /// The runtime a daemon mission runs on: like an interactive session's,
 /// but unattended (nobody can approve, questions are not answered), with
 /// bounded model retries so the circuit breaker, not a retry loop, handles
@@ -995,7 +1157,13 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         plugin_dirs: Vec::new(),
         mcp_configs: Vec::new(),
         bare: false,
+        // The daemon never asks: a folder not trusted runs restricted.
+        trust: None,
     });
+    if !loaded.restricted.is_empty() {
+        log::warn!("{} is not trusted: its {} are ignored (meccha trust {})", cwd.display(), loaded.restricted.join(", "), cwd.display());
+        crate::security::audit::record("restricted", "daemon", &cwd.display().to_string(), &loaded.restricted.join(", "));
+    }
     let mcp = Arc::new(crate::mcp::McpManager::connect_all(&loaded.mcp_servers, cwd).await);
     loaded.warnings.extend(mcp.warnings.clone());
     // The configured model; the record's pin is applied by the caller.
@@ -1020,11 +1188,14 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         &[],
         &[],
     ));
+    let _ = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, cwd, &[]);
     let hooks = Arc::new(crate::hooks::HookEngine::new(loaded.settings.hooks.clone(), cwd.to_path_buf(), false));
     let mut provider = crate::provider::ProviderClient::new(resolved.config.clone())?;
     provider.retry.max_retries = Some(config.provider_retries);
     super::breaker::enforce(&resolved.config.base_url, config.breaker_threshold, config.breaker_cooldown_secs);
     let agents = loaded.agents.clone();
+    // Which subagent types only read in this folder, from their definitions.
+    crate::permissions::set_read_only_agents(cwd, &agents.values().cloned().collect::<Vec<_>>());
     Ok(Arc::new(Runtime {
         provider,
         provider_source: resolved.source.clone(),
@@ -1060,6 +1231,9 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
 pub async fn serve() -> Result<i32> {
     let state_dir = super::state_dir();
     std::fs::create_dir_all(&state_dir)?;
+    // Only this user can reach the socket and the missions' records (U13).
+    crate::security::paths::make_private(&state_dir);
+    crate::security::init(&crate::config::config_dir());
     let app = crate::config::load_app_config().unwrap_or_default();
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     crate::swarm::prepare(&resolved.config, &resolved.config.model);

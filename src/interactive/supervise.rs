@@ -474,6 +474,7 @@ fn escalation_dialog(item: &Item, color: bool) -> Option<Decision> {
 fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String {
     let to = if item.agent.is_empty() || item.agent == attention::MAIN { String::new() } else { format!(" · sent to {}", item.agent) };
     match (resolution, routed) {
+        (_, Routed::Command(command)) if item.kind == Kind::Talk => format!("{command} opens after this turn"),
         (Resolution::Answer(text), _) if item.kind == Kind::Question => format!("Answered {} · \"{}\"{to}", item.local_id, text),
         (Resolution::Approve, Routed::Queued | Routed::Command(_)) => format!("Approved {} · it runs after this turn", item.local_id),
         (Resolution::Approve, _) => format!("Approved {}{to}", item.local_id),
@@ -503,6 +504,8 @@ pub(crate) async fn attend(agent: &mut Agent, verbose: bool, color: bool) -> Res
         Kind::Review => {
             return handle_slash(agent, "/diff mission", color, verbose).await;
         }
+        // A Talk thread waiting on you: `/inbox t7` opens it.
+        Kind::Talk => return handle_slash(agent, &item.slash_command(), color, verbose).await,
         _ => {}
     }
     let decision = match item.kind {
@@ -539,6 +542,8 @@ pub(crate) fn attend_live(color: bool) {
                 Kind::Question => question_dialog(&item, color),
                 Kind::Held => held_dialog(&item, color),
                 Kind::Escalation | Kind::Budget => escalation_dialog(&item, color),
+                // A Talk thread opens after the turn.
+                Kind::Talk => Some(Decision::Resolve(Resolution::Approve)),
                 _ => None,
             };
             if let Some(Decision::Resolve(resolution)) = decision {

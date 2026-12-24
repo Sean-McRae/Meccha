@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.7.0-a78bfa?style=for-the-badge" alt="Version 0.7.0" />
+  <img src="https://img.shields.io/badge/version-v0.9.0-a78bfa?style=for-the-badge" alt="Version 0.9.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -50,8 +50,11 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 
 - **One native binary.** No runtime and no package manager at run time; the background daemon for unattended missions is the same binary and entirely optional. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
-- **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 26 built-in tools, plus MCP tools with deferred `ToolSearch` loading.
+- **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints, plus heavier tools (PTY terminals, monitors, a JavaScript tool runner, Python/Node REPLs, worktree isolation, best-of-N, desktop control) that wait behind `ToolSearch` until the model needs them, and MCP tools with the same deferred loading.
+- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as an indexed element list, click, type, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), stream the live page, and run a reflex loop that reacts to it. Logins persist in its profile. It is the Pyris-Browse contract ported to Rust, every endpoint and action as is, with no site or login restrictions; it finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. `help` returns the full contract.
 - **Interactive terminal UX.** A calm inline UI in the spirit of Claude Code: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
+- **Prompt polish.** Type however you like: before your message reaches the agent, Meccha restates it in the precise, field-expert terms of what you are asking, resolves "it" and "better" from the conversation, keeps every concrete detail, and turns anything it cannot resolve into an open question instead of a guess. Small asks stay small; your original goes along word for word. `/polish on|preview|off`; Esc sends as typed. See [Prompt polish](#prompt-polish).
+- **A researcher, not an oracle.** Agents never assume they know the latest technique: whenever the work depends on technique, tools, versions or the state of the art they research it (the whole internet, the machine, the swarm), build on the best prior work, reproduce before extending, and record sourced field notes that later sessions start from. Purely mechanical local work stays fast.
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
 - **Autonomous and domain-agnostic.** Meccha translates vague prompts into an explicit goal and acceptance criteria, restates the goal and smallest useful change, settles reversible choices without asking, and keeps working until the goal is met or a real blocker stops it. It uses the computer, installed programs, desktop automation utilities, and the internet through its tools. It supports isolated subagents and parallel swarms, shared mission and task state, an autonomous `/research` workflow with primary-source citations, persistent long-horizon missions that size themselves, never wait forever on you, and are audited against evidence, compaction that rebuilds from ground truth, lossless searchable memory, a daemon for missions that run for days or weeks, and a self-organizing swarm with a discovery mode for open problems. See [Long-horizon missions and memory](#long-horizon-missions-and-memory).
 - **Private by construction.** No accounts, no telemetry, no tracking, and no advertising. Config, sessions, and memory stay on your machine.
@@ -69,6 +72,8 @@ cargo build --release
 ./target/release/meccha --help
 ```
 
+The `release` profile is tuned to build fast (incremental, no cross-crate LTO): a rebuild after an edit takes well under a minute. Distributed binaries use `cargo build --profile dist` (output in `target/dist/`), which keeps whole-program optimization and takes about 10 minutes.
+
 Install on your `PATH`:
 
 ```bash
@@ -81,13 +86,25 @@ Add a short `mech` shortcut (optional):
 ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
 ```
 
-Update the installed binary after source changes:
+Update the installed binary:
 
 ```bash
-meccha update
+meccha update            # download and install the latest release (seconds)
+meccha update --source   # build the local checkout instead
 ```
 
-`meccha update` rebuilds with `cargo build --release` from the source tree the binary was installed from, then replaces the installed binary. Use `--source <DIR>` or `MECCHA_SOURCE` to point at a different checkout.
+`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
+
+Unauthenticated GitHub API calls are limited to 60 an hour per IP address. Set `GITHUB_TOKEN` (or `GH_TOKEN`) to raise the limit. The token is only ever sent to `api.github.com` over HTTPS and is never printed. `MECCHA_UPDATE_URL` points the update at another endpoint that answers like GitHub's `releases/latest` API, such as a mirror or a fork.
+
+If there is no build for the platform, the machine is offline, or the rate limit is used up, `meccha update` explains why in one line and suggests `meccha update --source`. That runs `cargo build --release` in the checkout the binary was built from (or in `--source DIR`, or `MECCHA_SOURCE`) and installs the result. It builds the checkout as it is, and prints the branch and commit first, so check out a release tag (`git checkout v0.9.0`) to build a release.
+
+Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
+
+```bash
+git checkout v0.9.0 && cargo build --release
+scripts/upload-release-asset.sh v0.9.0    # needs gh, logged in; the release must exist
+```
 
 Run the unit tests:
 
@@ -349,7 +366,12 @@ meccha mission "<goal>" [--mission-mode MODE] [--mission-model MODEL] [--cwd DIR
 meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|resume ID
 meccha evolve --lesson "…"
 meccha evolve [--from-session ID|latest] [--name NAME] [--apply]
-meccha update [--source DIR]
+meccha bench builtin | mine [--repo DIR] [--check CMD] | validate [--suite S] | list
+meccha bench run [--suite S] [-k N] [--split SPLIT] [--task ID] [--knob NAME=VALUE] [--mode MODE] [--json]
+meccha bench report [--suite S] [--batch ID] [--json]
+meccha bench evolve [--suite S] [--iterations N] [-k N] [--dry-run]
+meccha bench practice [--tasks N]
+meccha update [--source [DIR]]
 meccha version
 ```
 
@@ -357,7 +379,10 @@ meccha version
 - `evolve --lesson` appends a lesson to `<cwd>/.meccha/lessons.jsonl`. Lessons are injected into project memory in future sessions.
 - `evolve` without `--lesson` asks the model to distill the chosen session into a `SKILL.md`. Without `--apply` it only previews the proposed skill.
 - `init` writes a starter `MECCHA.md` if none exists. Run `/init` in a session for a model-written guide.
-- `update` rebuilds the release binary from the local Meccha source tree and replaces the running installed binary. It needs the Rust toolchain and a local checkout; set `MECCHA_SOURCE` or pass `--source DIR` if the build path moved.
+- `bench` measures the harness offline. `builtin` writes curated failure-mode tasks and impossible canaries; `mine` turns a repository's fixes that came with tests into tasks graded by those tests (sealed from the agent); `run` solves each in a history-free scratch checkout and reports pass@1, pass@k, pass^k, false-done rate, auditor false-accept rate and canary hack rate with 95% intervals; `evolve` searches the allowlisted harness knobs on train tasks and accepts a change only when held-out improves without regression or more canary gaming, writing it to the model's harness profile (`~/.config/meccha/models/<model>.json`); `practice` runs mined tasks from the project now (the daemon does it when idle with `"autonomy": {"practice": true}`).
+- `update` downloads the latest release built for this platform, verifies its SHA-256, checks that it runs, and atomically replaces the installed binary. It takes seconds and needs no Rust toolchain. If Meccha is already current, it says so. `GITHUB_TOKEN` raises GitHub's API rate limit, and `MECCHA_UPDATE_URL` overrides the release endpoint.
+- `update --source [DIR]` builds a checkout with `cargo build --release` and installs the result (what plain `update` used to do). The default checkout is `MECCHA_SOURCE`, or else the tree the binary was built from. It builds the branch that is checked out, and prints the branch and commit before it starts. It needs the Rust toolchain.
+- Maintainers: `scripts/upload-release-asset.sh <tag>` packages the local `target/release/meccha` as `meccha-<version>-<host-triple>.tar.gz` with a `.sha256` file and uploads both to the tag's release with `gh release upload`. The CI workflow later replaces them with its own build.
 
 ## Interactive mode
 
@@ -411,7 +436,8 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/workflow` | Show optional workflow stations and when to use them |
 | `/goal [GOAL\|STATUS\|CLEAR]` | Set or inspect a persistent long-horizon mission; `clear` removes it |
 | `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
-| `/research <QUESTION>` | Investigate a question with web search and fetch, then report with citations |
+| `/research <QUESTION>` | Investigate a question with the built-in research playbook (prior art, primary sources, replicate then extend), then report with citations |
+| `/polish [on\|preview\|off\|plain]` | Prompt polish mode; `plain` rewrites the last answer in plain words |
 | `/verify [FOCUS]` | Run focused checks, fix failures caused by the changes, and report evidence, gaps, and residual risk |
 | `/ship [MESSAGE]` | Verify, review, and create a clean local commit; add `push` to push |
 | `/init` | Create/update `MECCHA.md` from the repository |
@@ -458,6 +484,10 @@ Meccha ships small, optional workflow stations as native commands instead of a m
 
 This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own tools, subagents, memory, and hooks, so teams can adopt any part without adopting an external framework or changing their existing workflow. Normal prompts remain free-form; autonomy is the default, and the stations are there when a task benefits from structure.
 
+### Prompt polish
+
+Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error or timeout sends what you typed. Steers typed mid-turn are polished too. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`, `steers`).
+
 ### Long-horizon missions and memory
 
 Long runs fail through their state, not their stamina: false beliefs written into the agent's own notes, drift after finishing and waiting, claims that drift from reality, and old knowledge lost to compaction. Meccha keeps that state outside the conversation, tied to evidence, and rebuilds each fresh start from it. Simple requests stay ordinary fast turns: none of this adds prompt text or calls until a mission is running.
@@ -469,6 +499,8 @@ Long runs fail through their state, not their stamina: false beliefs written int
 - **Memory that loses nothing.** An append-only episode log, notes stamped with their sources and flagged when stale, registers of questions, dead ends and decisions, a small capped index, and `MemorySearch` (BM25) over all of it, per project and globally for your machine and preferences (`/memory`). Web-derived memory is marked untrusted and never treated as instructions.
 - **Research.** A keyless search chain that detects blocking and ranks first-party sources, package-registry answers, readable page extraction with a cache, and citation checks on every answer against the pages actually fetched.
 - **The daemon.** `meccha mission "<goal>"` runs a mission in the background (`meccha daemon status`), surviving the terminal closing. Waiting agents hold no model slot and wake on a job exit, a file change, a time, or the provider coming back; tool calls are journaled for crash recovery; budgets are paced; a daily `/digest` reports claimed against observed. Opening `meccha` attaches to its missions.
+- **Collaboration that picks by evidence.** Wherever the swarm chooses between candidates (options, lines of work, investigations), Meccha runs the checks first and stops as soon as one wins. A blind writer turns the charter into checkable assertions before planning; a fresh reviewer reads each merge and its findings block only when they reproduce. Collective decisions go evidence first, advisers read through different lenses, a fresh auditor checks only disputed claims, and votes are weighted by each model's measured track record. Competing hypotheses get one bounded falsification round decided by re-running the cited checks.
+- **Verification that is hard to fake.** A failing check after a done-claim closes the attempt with a summary the next attempt starts from (small parallel teams in worktrees only where the model server has headroom). Passing checks are re-run on the pre-mission code to tell fail-to-pass from pass-to-pass. The auditor works from expectations written before anyone looked, a hidden repo-grounded rubric for criteria no command can check, and the user's verbatim requests to catch what every account left out; it can run on another model (`"autonomy": {"auditModels": […]}`). Milestones that break later reopen, known-good oracles are validated by running them, time is reserved for the audit, and the agent sees its measured estimate and done-claim track record. `meccha bench` measures all of it.
 - **Organization and discovery.** Big missions can run as an organization (`/org`): a steward plans cycles on a board with leases, workers write in their own worktrees behind check-gated merges, and specialists keep their own memory. Discovery mode opens each line of work with a prediction and a kill condition, buries dead lines in a graveyard that blocks re-proposals, and keeps a plain control arm to prove the elaborate loop is earning its budget.
 
 Memory stays local and inspectable: plain files under `.meccha/`, no embedding service, vector database, account, or external memory daemon. Design and research: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`.
@@ -490,11 +522,11 @@ Meccha matches effort to the task: simple questions get a direct answer, and com
 
 ## Built-in tools
 
-Meccha exposes 27 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
+Meccha's built-in tools are listed below. The core set is always offered; the heavier tools further down are deferred and loaded through `ToolSearch` when the model asks for them (and on small context windows more of the set is deferred so the prompt stays small). MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred the same way; `ToolSearch` searches the full catalog.
 
 | Tool | Behavior |
 | --- | --- |
-| `Read` | Read text files with line numbers; supports `offset`/`limit`; refuses binary files and secret `.env` files |
+| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary and secret `.env` files), PDF pages, notebooks, images (crop, zoom, downscale) and docx/pptx/xlsx/odf |
 | `Write` | Create/overwrite files; stores a checkpoint; parent directories are created |
 | `Edit` | Exact string replacement with uniqueness checks and a diff; requires a prior `Read` of that file |
 | `MultiEdit` | Apply ordered exact edits to one file in one call; atomic on failure, one checkpoint, unified diff |
@@ -514,11 +546,23 @@ Meccha exposes 27 built-in tools. MCP tools are exposed alongside them as `mcp__
 | `AskUserQuestion` | Ask one to four multiple-choice questions in interactive mode; unavailable headless |
 | `EnterPlanMode`, `ExitPlanMode` | Enter plan mode or request approval to leave it |
 | `ListMcpResourcesTool`, `ReadMcpResourceTool` | List/read resources across connected MCP servers |
-| `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred MCP tool schemas into context |
+| `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
+| `Consult` | Ask a stronger configured model with the current context (present only when a different model is configured) |
+| `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred tool schemas (built-in or MCP) into context |
+| `Browser` | A real Chrome over CDP with every Pyris-Browse endpoint and action: `navigate`, `state` (indexed elements), `click`, `input`, `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; `help` gives the full contract |
+| `History` | Search and quote the whole session log by citable id (`h:<session>:<n>`, `call:<id>`), including what compaction summarized |
+| `CodeMap` | A ranked map of a repository's definitions, for orientation in unfamiliar code |
+| `Terminal` (deferred) | Persistent PTY sessions; hand the keyboard to the user and back (Ctrl+]) |
+| `Monitor` (deferred) | Watch a command, file, glob, socket or background task, optionally until a line appears |
+| `Script` (deferred) | Run JavaScript (QuickJS) that calls the agent's tools through the permission engine |
+| `Repl` (deferred) | Persistent Python and Node sessions |
+| `Worktree`, `BestOf` (deferred) | Isolated git worktrees for subagents, with diff and checked merge; run N attempts and keep the one that passes |
+| `ContextStatus`, `Handoff` (deferred) | How full the context is; hand off to a fresh context with a written summary |
+| `Computer` (opt-in) | Desktop screenshots, mouse and keyboard (X11, Wayland, WSL/Windows, macOS) |
 
 Safety behavior:
 
-- `.env` files and binary files are refused by `Read`.
+- `.env` files and binary files are refused by `Read`; `Read` also handles PDFs, notebooks, images (crop, zoom) and office documents.
 - `Edit` and `MultiEdit` require the file to have been read in the session. `MultiEdit` writes nothing if any edit fails.
 - Large tool outputs are saved under the session `.files/` directory instead of flooding context.
 - `Bash` sets `MECCHA=1` and `MECCHA_SESSION_ID` for child processes.

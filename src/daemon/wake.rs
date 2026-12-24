@@ -33,8 +33,14 @@ pub struct FileStamp {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Condition {
-    /// A point in time (RFC 3339, UTC).
-    Time { at: String },
+    /// A point in time (RFC 3339, UTC). A relative wait (`after_secs`) also
+    /// records when it is due on the boot clock, which the wall clock being
+    /// set back (NTP, a VM resuming) cannot move.
+    Time {
+        at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot: Option<BootDeadline>,
+    },
     /// A 5-field cron schedule (minute hour day-of-month month day-of-week,
     /// local time); `next` is the next matching minute.
     Cron { schedule: String, next: String },
@@ -54,11 +60,79 @@ pub enum Condition {
         baseline: Option<String>,
     },
     /// Something is written to the inbox file (default: the mission inbox).
+    /// Kept one release for compatibility; Talk mentions replace it.
     Inbox { path: String },
+    /// Someone addresses identity `who` on the Talk store at `store` (a
+    /// message newer than `after` that it has not acked).
+    Mention {
+        store: String,
+        who: String,
+        #[serde(default)]
+        after: u64,
+    },
     /// The model provider answers again (the circuit breaker closes).
     Provider { base_url: String },
     /// A budget window resets.
     BudgetReset { at: String, scope: String },
+}
+
+/// A deadline on [`boot_clock`] (seconds, counting suspend),
+/// valid only within the boot that recorded it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootDeadline {
+    pub boot_id: String,
+    pub due_secs: u64,
+}
+
+/// This boot's id and a clock that never steps back and keeps counting while
+/// the machine sleeps, when the system can tell. Without one, timed waits use
+/// the wall clock alone.
+pub fn boot_clock() -> Option<(String, u64)> {
+    let id = boot_id().filter(|id| !id.is_empty())?;
+    // Linux's CLOCK_MONOTONIC stops during suspend, macOS's does not.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes into the timespec we own.
+    if unsafe { libc::clock_gettime(CLOCK, &mut ts) } != 0 {
+        return None;
+    }
+    Some((id, ts.tv_sec.max(0) as u64))
+}
+
+#[cfg(target_os = "macos")]
+fn boot_id() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: the name is NUL-terminated, and sysctlbyname writes at most
+    // `len` bytes into the buffer we own.
+    let rc = unsafe {
+        libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    let text = buf[..len.min(buf.len())].split(|b| *b == 0).next()?;
+    Some(String::from_utf8_lossy(text).trim().to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn boot_id() -> Option<String> {
+    Some(std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string())
+}
+
+impl BootDeadline {
+    pub fn after(secs: u64) -> Option<Self> {
+        let (boot_id, now) = boot_clock()?;
+        Some(Self { boot_id, due_secs: now + secs })
+    }
+
+    /// Passed on this boot's clock (never, on another boot).
+    pub fn passed(&self, clock: Option<&(String, u64)>) -> bool {
+        clock.is_some_and(|(id, now)| *id == self.boot_id && *now >= self.due_secs)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -85,13 +159,13 @@ pub struct Wait {
     pub last_checked: i64,
 }
 
-pub const NO_CONDITION: &str = "A wait must name a condition the harness can check, or nothing can ever wake it. Give `condition` one of: {\"type\":\"job\",\"job\":\"bg_1\"}, {\"type\":\"process\",\"pid\":1234}, {\"type\":\"file\",\"path\":\"out/model.bin\"}, {\"type\":\"time\",\"after_secs\":1800} or {\"type\":\"time\",\"at\":\"2026-12-24T09:00:00Z\"}, {\"type\":\"cron\",\"schedule\":\"0 9 * * 1-5\"}, {\"type\":\"command\",\"command\":\"gh run view 123 --json status -q .status | grep -q completed\"}, {\"type\":\"inbox\"}, {\"type\":\"provider\"}. If there is nothing to wait for, do not wait: keep working on something else that moves the goal forward.";
+pub const NO_CONDITION: &str = "A wait must name a condition the harness can check, or nothing can ever wake it. Give `condition` one of: {\"type\":\"job\",\"job\":\"bg_1\"}, {\"type\":\"process\",\"pid\":1234}, {\"type\":\"file\",\"path\":\"out/model.bin\"}, {\"type\":\"time\",\"after_secs\":1800} or {\"type\":\"time\",\"at\":\"2026-12-24T09:00:00Z\"}, {\"type\":\"cron\",\"schedule\":\"0 9 * * 1-5\"}, {\"type\":\"command\",\"command\":\"gh run view 123 --json status -q .status | grep -q completed\"}, {\"type\":\"mention\"} (someone addresses you on Talk), {\"type\":\"provider\"}. If there is nothing to wait for, do not wait: keep working on something else that moves the goal forward.";
 
 impl Condition {
     /// One phrase: what will wake the agent.
     pub fn describe(&self) -> String {
         match self {
-            Condition::Time { at } => match DateTime::parse_from_rfc3339(at) {
+            Condition::Time { at, .. } => match DateTime::parse_from_rfc3339(at) {
                 Ok(t) => format!("at {}", t.with_timezone(&Local).format("%Y-%m-%d %H:%M")),
                 Err(_) => format!("at {at}"),
             },
@@ -104,6 +178,7 @@ impl Condition {
                 Until::Change => format!("when the output of `{}` changes", short(command, 60)),
             },
             Condition::Inbox { .. } => "when a message arrives in the inbox".to_string(),
+            Condition::Mention { who, .. } => format!("when someone addresses @{who} on Talk"),
             Condition::Provider { .. } => "when the model provider answers again".to_string(),
             Condition::BudgetReset { at, scope } => format!("when the {scope} budget resets ({})", local_short(at)),
         }
@@ -163,13 +238,13 @@ pub fn parse_condition(raw: &Value, cwd: &Path, session_dir: &Path, base_url: &s
                     return Err("`after_secs` must be between 1 second and a year.".into());
                 }
                 let at = now + chrono::Duration::milliseconds((secs * 1000.0) as i64);
-                return Ok(Condition::Time { at: at.to_rfc3339() });
+                return Ok(Condition::Time { at: at.to_rfc3339(), boot: BootDeadline::after(secs.ceil() as u64) });
             }
             let Some(at) = text("at") else {
                 return Err("A time wait needs `after_secs` (or `minutes`/`hours`) or `at` (RFC 3339 or local HH:MM).".into());
             };
             let parsed = parse_time(&at, now).ok_or_else(|| format!("Cannot read the time '{at}': use RFC 3339 (2026-12-24T09:00:00Z) or local HH:MM."))?;
-            Ok(Condition::Time { at: parsed.to_rfc3339() })
+            Ok(Condition::Time { at: parsed.to_rfc3339(), boot: None })
         }
         "cron" | "schedule" => {
             let schedule = text("schedule").or_else(|| text("cron")).ok_or("A cron wait needs `schedule`, e.g. \"*/30 * * * *\".")?;
@@ -212,6 +287,12 @@ pub fn parse_condition(raw: &Value, cwd: &Path, session_dir: &Path, base_url: &s
                 .map(|p| crate::config::resolve_user_path(&p, cwd))
                 .unwrap_or_else(|| inbox_path(session_dir));
             Ok(Condition::Inbox { path: path.display().to_string() })
+        }
+        "mention" | "talk" => {
+            let store = text("store").unwrap_or_else(|| crate::talk::store_for(cwd).dir.display().to_string());
+            let who = text("who").unwrap_or_else(|| crate::talk::STEWARD.to_string());
+            let after = num("after").map(|n| n as u64).unwrap_or_else(|| crate::talk::Store::open(&store).read(|f| f.max_id()));
+            Ok(Condition::Mention { store, who, after })
         }
         "provider" | "provider_up" => Ok(Condition::Provider { base_url: base_url.to_string() }),
         "" => Err(NO_CONDITION.to_string()),
@@ -328,7 +409,9 @@ pub struct CheckEnv<'a> {
 /// A command check runs the command (bounded): only when it is due.
 pub fn due(wait: &Wait, now: i64) -> bool {
     match &wait.condition {
-        Condition::Command { every_secs, .. } => now - wait.last_checked >= *every_secs as i64,
+        // A clock set back (now before the last poll) must not postpone the
+        // next poll until the clock catches up: poll now.
+        Condition::Command { every_secs, .. } => now < wait.last_checked || now - wait.last_checked >= *every_secs as i64,
         _ => true,
     }
 }
@@ -340,7 +423,12 @@ pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
     let now = env.now;
     wait.last_checked = now.timestamp();
     match &mut wait.condition {
-        Condition::Time { at } | Condition::Cron { next: at, .. } | Condition::BudgetReset { at, .. } => {
+        Condition::Time { at, boot } => {
+            let wall = DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Utc) <= now).unwrap_or(true);
+            let due = wall || boot.as_ref().is_some_and(|b| b.passed(boot_clock().as_ref()));
+            due.then(|| format!("The time came ({})", local_short(at)))
+        }
+        Condition::Cron { next: at, .. } | Condition::BudgetReset { at, .. } => {
             let due = DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Utc) <= now).unwrap_or(true);
             due.then(|| format!("The time came ({})", local_short(at)))
         }
@@ -392,6 +480,14 @@ pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
         }
         Condition::Provider { base_url } => {
             (super::breaker::state(base_url) == super::breaker::State::Closed).then(|| "The model provider answers again".to_string())
+        }
+        Condition::Mention { store, who, after } => {
+            let store = crate::talk::Store::open(&*store);
+            let new: Vec<crate::talk::InboxItem> = store.inbox(who).into_iter().filter(|i| i.msg.id > *after && (i.for_you() || i.reasons.contains(&crate::talk::Reason::Started))).collect();
+            (!new.is_empty()).then(|| {
+                let from: Vec<String> = new.iter().map(|i| format!("@{}", i.msg.author)).collect();
+                format!("{} message{} for @{who} on Talk (from {})", new.len(), if new.len() == 1 { "" } else { "s" }, from.join(", "))
+            })
         }
     }
 }
@@ -469,15 +565,15 @@ pub fn run_check_command(command: &str, cwd: &Path) -> (Option<i32>, String) {
 pub fn tool_def() -> crate::provider::ToolDef {
     crate::provider::ToolDef {
         name: "Wait".to_string(),
-        description: "Sleep until a condition the harness can check holds, spending no tokens and releasing your model slot meanwhile. A wait must name a checkable condition: a managed background job ending (`job`, the Task ID from Bash run_in_background), a process exiting (`process`), a file changing (`file`), a time (`time` with after_secs or at) or cron schedule (`cron`), a polled command such as a CI status query that exits 0 when ready (`command`), a message in the inbox (`inbox`), or the model provider coming back (`provider`). With then=\"park\" (default) your turn ends after this step and you are resumed with a summary of what changed while you slept. With then=\"continue\" keep working on something else; you sleep on it only if you run out of other work first. Never wait without a condition: if nothing can wake you, keep working instead.".to_string(),
+        description: "Sleep until a condition the harness can check holds, spending no tokens and releasing your model slot meanwhile. A wait must name a checkable condition: a managed background job ending (`job`, the Task ID from Bash run_in_background), a process exiting (`process`), a file changing (`file`), a time (`time` with after_secs or at) or cron schedule (`cron`), a polled command such as a CI status query that exits 0 when ready (`command`), someone addressing you on Talk (`mention`), or the model provider coming back (`provider`). With then=\"park\" (default) your turn ends after this step and you are resumed with a summary of what changed while you slept. With then=\"continue\" keep working on something else; you sleep on it only if you run out of other work first. Never wait without a condition: if nothing can wake you, keep working instead.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "condition": {
                     "type": "object",
-                    "description": "What wakes you. {\"type\": \"job\", \"job\": \"bg_1\"} | {\"type\": \"process\", \"pid\": 123} | {\"type\": \"file\", \"path\": \"out/result.json\"} | {\"type\": \"time\", \"after_secs\": 1800} | {\"type\": \"time\", \"at\": \"09:00\"} | {\"type\": \"cron\", \"schedule\": \"0 */2 * * *\"} | {\"type\": \"command\", \"command\": \"…\", \"until\": \"success\"|\"change\", \"every_secs\": 120} | {\"type\": \"inbox\"} | {\"type\": \"provider\"}",
+                    "description": "What wakes you. {\"type\": \"job\", \"job\": \"bg_1\"} | {\"type\": \"process\", \"pid\": 123} | {\"type\": \"file\", \"path\": \"out/result.json\"} | {\"type\": \"time\", \"after_secs\": 1800} | {\"type\": \"time\", \"at\": \"09:00\"} | {\"type\": \"cron\", \"schedule\": \"0 */2 * * *\"} | {\"type\": \"command\", \"command\": \"…\", \"until\": \"success\"|\"change\", \"every_secs\": 120} | {\"type\": \"mention\"} | {\"type\": \"provider\"}",
                     "properties": {
-                        "type": {"type": "string", "enum": ["job", "process", "file", "time", "cron", "command", "inbox", "provider"]}
+                        "type": {"type": "string", "enum": ["job", "process", "file", "time", "cron", "command", "inbox", "mention", "provider"]}
                     },
                     "required": ["type"]
                 },

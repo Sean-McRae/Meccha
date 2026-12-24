@@ -11,15 +11,22 @@ use crate::tools::{ToolContext, ToolOutcome};
 use serde_json::{json, Value};
 
 pub fn tool_defs() -> Vec<ToolDef> {
+    let mut defs = memory_defs();
+    defs.push(super::history::tool_def());
+    defs.push(super::codemap::tool_def());
+    defs
+}
+
+fn memory_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "MemorySearch",
-            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims and conflicts, and the research cache. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1). Search before redoing work, retrying an approach, or researching again.",
+            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (old values too) and conflicts, and the research cache; scope history: the session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (since 2026-12-01, as of 2026-11) filter by time. Search before redoing work, retrying an approach, or researching again.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Words to look for."},
-                    "scope": {"type": "string", "enum": ["all", "notes", "episodes", "registers", "research"], "description": "Limit the search (default all)."},
+                    "scope": {"type": "string", "enum": ["all", "notes", "episodes", "registers", "research", "history"], "description": "Limit the search (default all)."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum results (default 8)."}
                 },
                 "required": ["query"]
@@ -27,11 +34,11 @@ pub fn tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals), unmerge (id=ep:…), adopt_skill (name), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "resolve", "propose", "merge_inbox", "list"]},
+                    "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "resolve", "propose", "merge_inbox", "unmerge", "adopt_skill", "list"]},
                     "id": {"type": "string", "description": "Question or conflict id to update (q3, c1)."},
                     "text": {"type": "string", "description": "Question or proposal text."},
                     "state": {"type": "string", "enum": ["open", "under_test", "supported", "refuted", "dormant"]},
@@ -44,6 +51,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "consequences": {"type": "string"},
                     "supersedes": {"type": "integer", "minimum": 1},
                     "key": {"type": "string", "description": "Claim key, e.g. db.port."},
+                    "name": {"type": "string"},
                     "value": {"type": "string"},
                     "sources": {"type": "array", "items": {"type": "string"}}
                 },
@@ -63,15 +71,21 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err("MemorySearch needs a non-empty 'query'.");
     }
     let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
-    let kinds: Option<&[&str]> = match s(input, "scope").as_str() {
-        "notes" => Some(&["note", "decision"]),
+    let scope = s(input, "scope");
+    let kinds: Option<&[&str]> = match scope.as_str() {
+        "notes" => Some(&["note", "decision", "fieldnote"]),
         "episodes" => Some(&["episode"]),
         "registers" => Some(&["question", "dead_end", "decision", "claim", "conflict", "inbox"]),
         "research" => Some(&["research"]),
+        "history" => Some(&["history"]),
         _ => None,
     };
-    let corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
-    ToolOutcome::ok(search::search(&corpus, &query, kinds, limit))
+    let mut corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
+    if scope == "history" {
+        corpus = corpus.with_history(&super::history::project_logs(&ctx.session_dir, &ctx.session_id));
+    }
+    let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
+    ToolOutcome::ok(search::search_with(&corpus, &query, &search::Options { kinds, limit, window }))
 }
 
 fn who(ctx: &ToolContext) -> String {
@@ -146,6 +160,9 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     status: "accepted",
                     by: &by,
                     trust,
+                    door: "",
+                    blast_radius: "",
+                    rejected: &[],
                 },
             )?;
             let note = supersedes.map(|n| format!(" (supersedes {n:04})")).unwrap_or_default();
@@ -153,7 +170,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             Ok(format!("Recorded decision {:04}{note}: {} ({})", d.number, d.title, d.rel))
         }
         "claim" => {
-            let claim = Claim { key: s(input, "key"), value: s(input, "value"), sources: list_of(input, "sources"), by: by.clone(), ts: String::new(), trust };
+            let claim = Claim { key: s(input, "key"), value: s(input, "value"), sources: list_of(input, "sources"), by: by.clone(), ts: String::new(), trust, ..Default::default() };
             let (key, value) = (claim.key.clone(), claim.value.clone());
             let outcome = registers::claim(&root, claim, false)?;
             let text = match &outcome {
@@ -175,6 +192,11 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             Ok(text)
         }
         "merge_inbox" => Ok(merge(ctx)),
+        "unmerge" => unmerge(ctx, &s(input, "id")),
+        "adopt_skill" => {
+            let path = super::skills::adopt(&ctx.cwd, &s(input, "name"), false)?;
+            Ok(format!("Adopted: {} · it loads from the next session", crate::tools::fs_tools::rel_display(&ctx.cwd, &path)))
+        }
         "list" => Ok(list(&root)),
         "propose" => Err(anyhow::anyhow!(
             "The main agent writes notes directly: Write or Edit a note under .meccha/memory/ (Meccha stamps its frontmatter)."
@@ -196,7 +218,47 @@ pub fn merge(ctx: &ToolContext) -> String {
     for line in &report.conflicts {
         log(ctx, "conflict", line.clone(), &[], Trust::Trusted);
     }
-    format_merge(&report)
+    let id = log_merge(ctx, &report, registers::MERGE_RULE);
+    let mut text = format_merge(&report);
+    if let Some(id) = id {
+        text.push_str(&format!("\nLogged as ep:{id}; Memory action=unmerge id=ep:{id} reverses it."));
+    }
+    let skills = super::skills::pending_lines(&ctx.cwd);
+    if !skills.is_empty() {
+        if text.starts_with("The inbox is empty") {
+            text = String::from("No memory proposals to merge.");
+        }
+        text.push_str(&format!("\n\nLearned-skill proposals (Memory action=adopt_skill name=…, or /memory adopt <name>):\n{}", skills.join("\n")));
+    }
+    text
+}
+
+/// Record a merge in the episode log with its inputs, outputs and the rule
+/// that decided it, so it can be audited and reversed. `None` when nothing
+/// merged.
+pub fn log_merge(ctx: &ToolContext, report: &registers::MergeReport, rule: &str) -> Option<String> {
+    if report.merged == 0 {
+        return None;
+    }
+    let mut event = Event::new("merge", format!("merged {} inbox proposals: {}", report.merged, report.lines.join("; ")));
+    event.data = json!({"inputs": report.inputs, "outputs": report.outputs, "rule": rule});
+    episodes::append(ctx, event)
+}
+
+/// Reverse a merge logged as `id` (`ep:<id>`).
+fn unmerge(ctx: &ToolContext, id: &str) -> anyhow::Result<String> {
+    let root = project_root(&ctx.cwd);
+    let id = id.trim().trim_start_matches("ep:");
+    let Some(event) = episodes::read_all(&root).into_iter().find(|e| e.id == id && e.kind == "merge") else {
+        anyhow::bail!("no merge logged as ep:{id}; MemorySearch \"merged\" (scope episodes) lists them");
+    };
+    let inputs: Vec<String> = event.data.get("inputs").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let outputs: Vec<Value> = event.data.get("outputs").and_then(Value::as_array).cloned().unwrap_or_default();
+    let lines = registers::unmerge(&root, &inputs, &outputs, &who(ctx))?;
+    let mut done = Event::new("unmerge", format!("reversed ep:{id}: {}", lines.join("; ")));
+    done.derived_from = vec![format!("ep:{id}")];
+    episodes::append(ctx, done);
+    Ok(format!("Reversed ep:{id}:\n- {}", lines.join("\n- ")))
 }
 
 pub fn format_merge(report: &registers::MergeReport) -> String {

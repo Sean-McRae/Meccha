@@ -3,15 +3,17 @@
 
 use crate::config::{Protocol, ProviderConfig};
 use anyhow::{anyhow, Context as _, Result};
-use bytes::BytesMut;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+pub(crate) mod stream;
+pub use stream::SseDecoder;
+use stream::{AnthropicReply, OpenAiReply, ReplyGrammar, ReplyReader};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Usage {
@@ -442,6 +444,9 @@ pub struct RetryPolicy {
     /// (every attempt failed to connect). Once it has answered, outages are
     /// retried for as long as `max_retries` allows.
     pub unreached_grace: Duration,
+    /// How long a reply may go without progress (no bytes at all, or only
+    /// keep-alives) before it counts as a dropped connection.
+    pub stall: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -452,6 +457,7 @@ impl Default for RetryPolicy {
             max_delay: Duration::from_secs(60),
             max_resamples: 2,
             unreached_grace: Duration::from_secs(300),
+            stall: Duration::from_secs(STALL_TIMEOUT_SECS),
         }
     }
 }
@@ -471,16 +477,25 @@ impl RetryPolicy {
         Self {
             max_retries: env.or(config.max_retries),
             unreached_grace: grace.unwrap_or(Self::default().unreached_grace),
+            stall: stall_timeout(),
             ..Self::default()
         }
     }
 
     /// Exponential backoff with jitter (between half and the full step),
-    /// capped at `max_delay`; a server's `Retry-After` wins when given.
+    /// capped at `max_delay`. A server's `Retry-After` is a floor, never a
+    /// licence to retry sooner than the backoff: a server that keeps
+    /// answering 429 with `Retry-After: 0` (or a date in the past) must not
+    /// be hammered in a tight loop for days.
     pub fn delay(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
-        if let Some(after) = retry_after {
-            return after.min(MAX_RETRY_AFTER);
+        let backoff = self.backoff(attempt);
+        match retry_after {
+            Some(after) => after.max(backoff).min(MAX_RETRY_AFTER),
+            None => backoff,
         }
+    }
+
+    fn backoff(&self, attempt: u32) -> Duration {
         let exp = attempt.saturating_sub(1).min(16);
         let step = self
             .base_delay
@@ -775,50 +790,16 @@ impl ProviderClient {
         self.stream(req, &|_| {}).await
     }
 
-    async fn send_stream_request(
-        &self,
-        url: &str,
-        body: &Value,
-    ) -> Result<reqwest::Response> {
-        let headers = self.headers()?;
-        let response = self
-            .client
-            .post(url)
-            .headers(headers)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    ProviderError::Connect(network_error_text(&e))
-                } else {
-                    ProviderError::Network(network_error_text(&e))
-                }
-            })?;
-        mark_reached(&self.config.base_url);
-        let status = response.status();
-        if !status.is_success() {
-            let code = status.as_u16();
-            let retry_after = parse_retry_after(response.headers());
-            let text = response.text().await.unwrap_or_default();
-            let body: String = text.chars().take(4000).collect();
-            return Err(ProviderError::Http {
-                status: code,
-                body,
-                retryable: http_status_is_transient(code),
-                retry_after,
-            }
-            .into());
+    /// The JSON body of a streaming request in the configured protocol.
+    #[cfg(test)]
+    pub(crate) fn request_body(&self, req: &ChatRequest) -> Value {
+        match self.config.protocol {
+            Protocol::Anthropic => self.anthropic_body(req),
+            Protocol::Openai => self.openai_body(req),
         }
-        Ok(response)
     }
 
-    async fn stream_anthropic(
-        &self,
-        req: &ChatRequest,
-        on_delta_cb: DeltaCallback<'_>,
-    ) -> Result<LlmResponse> {
-        let on_delta: DeltaCallback<'_> = on_delta_cb;
+    fn anthropic_body(&self, req: &ChatRequest) -> Value {
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
@@ -856,298 +837,10 @@ impl ProviderClient {
         if let Some(p) = top_p {
             body["top_p"] = json!(p);
         }
-        let url = self.endpoint();
-        let response = self.send_stream_request(&url, &body).await?;
-
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let mut stream = response.bytes_stream();
-        let mut decoder = SseDecoder::default();
-        let mut accumulated = BytesMut::new();
-
-        #[derive(Debug)]
-        enum Partial {
-            Text(String),
-            Thinking(String, Option<String>),
-            ToolUse { id: String, name: String, initial: Value, args: String },
-        }
-        let mut blocks: BTreeMap<usize, Partial> = BTreeMap::new();
-        let mut usage = Usage::default();
-        // Set by the server's final event; empty at the end means the
-        // stream was cut off.
-        let mut stop_reason = String::new();
-        let mut response_model = req.model.clone();
-        let mut saw_stream_event = false;
-        let mut saw_terminal = false;
-
-        let process_event = |payload: &str,
-                             blocks: &mut BTreeMap<usize, Partial>,
-                             usage: &mut Usage,
-                             stop_reason: &mut String,
-                             response_model: &mut String|
-         -> Result<()> {
-            let value: Value = serde_json::from_str(payload)
-                .map_err(|e| ProviderError::Invalid(format!("bad SSE JSON: {e}: {}", payload.chars().take(200).collect::<String>())))?;
-            match value.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                "message_start" => {
-                    if let Some(message) = value.get("message") {
-                        if let Some(model) = message.get("model").and_then(|v| v.as_str()) {
-                            *response_model = model.to_string();
-                        }
-                        if let Some(u) = message.get("usage") {
-                            merge_anthropic_usage(usage, u);
-                        }
-                    }
-                }
-                "content_block_start" => {
-                    let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let block = value.get("content_block").cloned().unwrap_or(Value::Null);
-                    match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                        "text" => {
-                            let text = block.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            if !text.is_empty() {
-                                on_delta(Delta::Text(text.clone()));
-                            }
-                            blocks.insert(index, Partial::Text(text));
-                        }
-                        "thinking" => {
-                            let thinking = block
-                                .get("thinking")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !thinking.is_empty() {
-                                on_delta(Delta::Thinking(thinking.clone()));
-                            }
-                            blocks.insert(index, Partial::Thinking(thinking, None));
-                        }
-                        "tool_use" => {
-                            let id = block
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("toolu_{index}"));
-                            let name = block
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let initial = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                            blocks.insert(
-                                index,
-                                Partial::ToolUse {
-                                    id,
-                                    name,
-                                    initial,
-                                    args: String::new(),
-                                },
-                            );
-                        }
-                        other => {
-                            return Err(ProviderError::Invalid(format!(
-                                "unsupported content block type '{other}'"
-                            ))
-                            .into());
-                        }
-                    }
-                }
-                "content_block_delta" => {
-                    let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let delta = value.get("delta").cloned().unwrap_or(Value::Null);
-                    match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                        "text_delta" => {
-                            let text = delta.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            if !text.is_empty() {
-                                on_delta(Delta::Text(text.clone()));
-                                match blocks.get_mut(&index) {
-                                    Some(Partial::Text(existing)) => existing.push_str(&text),
-                                    _ => {
-                                        blocks.insert(index, Partial::Text(text));
-                                    }
-                                }
-                            }
-                        }
-                        "thinking_delta" => {
-                            let thinking = delta
-                                .get("thinking")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !thinking.is_empty() {
-                                on_delta(Delta::Thinking(thinking.clone()));
-                                match blocks.get_mut(&index) {
-                                    Some(Partial::Thinking(existing, _)) => existing.push_str(&thinking),
-                                    _ => {
-                                        blocks.insert(index, Partial::Thinking(thinking, None));
-                                    }
-                                }
-                            }
-                        }
-                        "signature_delta" => {
-                            if let Some(Partial::Thinking(_, signature)) = blocks.get_mut(&index) {
-                                let part = delta.get("signature").and_then(|v| v.as_str()).unwrap_or("");
-                                let entry = signature.get_or_insert_with(String::new);
-                                entry.push_str(part);
-                            }
-                        }
-                        "input_json_delta" => {
-                            let part = delta
-                                .get("partial_json")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if let Some(Partial::ToolUse { args, .. }) = blocks.get_mut(&index) {
-                                args.push_str(&part);
-                            }
-                            if !part.is_empty() {
-                                on_delta(Delta::ToolInput(part.chars().count()));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                "message_delta" => {
-                    if let Some(reason) = value
-                        .get("delta")
-                        .and_then(|d| d.get("stop_reason"))
-                        .and_then(|v| v.as_str())
-                    {
-                        *stop_reason = reason.to_string();
-                    }
-                    if let Some(u) = value.get("usage") {
-                        merge_anthropic_usage(usage, u);
-                    }
-                }
-                "error" => {
-                    let message = value
-                        .get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown stream error")
-                        .to_string();
-                    return Err(ProviderError::Stream(message).into());
-                }
-                "content_block_stop" | "message_stop" | "ping" => {}
-                _ => {}
-            }
-            Ok(())
-        };
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ProviderError::Stream(e.to_string()))?;
-            if content_type.contains("text/event-stream") || looks_like_sse(&chunk) {
-                saw_stream_event = true;
-                for payload in decoder.push(&chunk) {
-                    if payload.trim().is_empty() || payload.trim() == "[DONE]" {
-                        saw_terminal |= payload.trim() == "[DONE]";
-                        continue;
-                    }
-                    saw_terminal |= payload.contains("\"message_stop\"");
-                    process_event(
-                        &payload,
-                        &mut blocks,
-                        &mut usage,
-                        &mut stop_reason,
-                        &mut response_model,
-                    )?;
-                }
-            } else {
-                accumulated.extend_from_slice(&chunk);
-            }
-        }
-        for payload in decoder.finish() {
-            saw_terminal |= payload.contains("\"message_stop\"") || payload.trim() == "[DONE]";
-            if !payload.trim().is_empty() && payload.trim() != "[DONE]" {
-                saw_stream_event = true;
-                process_event(
-                    &payload,
-                    &mut blocks,
-                    &mut usage,
-                    &mut stop_reason,
-                    &mut response_model,
-                )?;
-            }
-        }
-
-
-        if saw_stream_event && !saw_terminal && stop_reason.is_empty() {
-            return Err(ProviderError::Stream(
-                "the response stream ended before the reply was complete".to_string(),
-            )
-            .into());
-        }
-        if stop_reason.is_empty() {
-            stop_reason = "end_turn".to_string();
-        }
-        if !saw_stream_event && !accumulated.is_empty() {
-            // Non-streaming fallback.
-            let value: Value = serde_json::from_slice(&accumulated)
-                .map_err(|e| ProviderError::Invalid(format!("bad JSON response: {e}")))?;
-            let parsed = parse_anthropic_message(&value)?;
-            if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
-                response_model = model.to_string();
-            }
-            for block in &parsed.content {
-                match block {
-                    Block::Text { text } => on_delta(Delta::Text(text.clone())),
-                    Block::Thinking { thinking, .. } => on_delta(Delta::Thinking(thinking.clone())),
-                    _ => {}
-                }
-            }
-            return Ok(LlmResponse {
-                content: parsed.content,
-                stop_reason: parsed.stop_reason,
-                usage: parsed.usage,
-                model: response_model,
-            });
-        }
-
-        let mut content = Vec::new();
-        for (_, partial) in blocks {
-            match partial {
-                Partial::Text(text) => {
-                    if !text.is_empty() {
-                        content.push(Block::Text { text });
-                    }
-                }
-                Partial::Thinking(thinking, signature) => {
-                    content.push(Block::Thinking { thinking, signature });
-                }
-                Partial::ToolUse {
-                    id,
-                    name,
-                    initial,
-                    args,
-                } => {
-                    let trimmed = args.trim();
-                    let input = if trimmed.is_empty() {
-                        initial
-                    } else {
-                        incomplete_arguments(trimmed)
-                    };
-                    content.push(Block::ToolUse { id, name, input });
-                }
-            }
-        }
-
-        Ok(LlmResponse {
-            content,
-            stop_reason,
-            usage,
-            model: response_model,
-        })
+        body
     }
 
-    async fn stream_openai(
-        &self,
-        req: &ChatRequest,
-        on_delta_cb: DeltaCallback<'_>,
-    ) -> Result<LlmResponse> {
-        let on_delta: DeltaCallback<'_> = on_delta_cb;
+    fn openai_body(&self, req: &ChatRequest) -> Value {
         let mut converted_messages: Vec<Value> = Vec::new();
         if !req.system.trim().is_empty() {
             converted_messages.push(json!({"role": "system", "content": req.system}));
@@ -1184,245 +877,110 @@ impl ProviderClient {
         if let Some(p) = top_p {
             body["top_p"] = json!(p);
         }
+        body
+    }
 
+    async fn send_stream_request(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response> {
+        let headers = self.headers()?;
+        let response = self
+            .client
+            .post(url)
+            .headers(headers)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    ProviderError::Connect(network_error_text(&e))
+                } else {
+                    ProviderError::Network(network_error_text(&e))
+                }
+            })?;
+        mark_reached(&self.config.base_url);
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let retry_after = parse_retry_after(response.headers());
+            let text = read_error_body(response).await;
+            let body: String = text.chars().take(4000).collect();
+            return Err(ProviderError::Http {
+                status: code,
+                body,
+                retryable: http_status_is_transient(code),
+                retry_after,
+            }
+            .into());
+        }
+        Ok(response)
+    }
+
+    async fn stream_anthropic(
+        &self,
+        req: &ChatRequest,
+        on_delta_cb: DeltaCallback<'_>,
+    ) -> Result<LlmResponse> {
+        let on_delta: DeltaCallback<'_> = on_delta_cb;
+        let body = self.anthropic_body(req);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
+        self.read_reply(response, AnthropicReply::new(&req.model), on_delta).await
+    }
+
+    async fn stream_openai(
+        &self,
+        req: &ChatRequest,
+        on_delta_cb: DeltaCallback<'_>,
+    ) -> Result<LlmResponse> {
+        let on_delta: DeltaCallback<'_> = on_delta_cb;
+        let body = self.openai_body(req);
+        let url = self.endpoint();
+        let response = self.send_stream_request(&url, &body).await?;
+        self.read_reply(response, OpenAiReply::new(&req.model), on_delta).await
+    }
+
+    /// Read a reply body to its end. A server that keeps the connection
+    /// open without making progress (keep-alive comments or pings only, or
+    /// bytes trickling in that never complete an event) for the stall
+    /// timeout is treated like a dropped connection and retried: an agent
+    /// left running for days must not hang on one wedged request.
+    async fn read_reply<G: ReplyGrammar>(
+        &self,
+        response: reqwest::Response,
+        grammar: G,
+        on_delta: DeltaCallback<'_>,
+    ) -> Result<LlmResponse> {
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
-            .to_ascii_lowercase();
-
+            .to_string();
+        let mut reader = ReplyReader::new(grammar, &content_type);
         let mut stream = response.bytes_stream();
-        let mut decoder = SseDecoder::default();
-        let mut accumulated = BytesMut::new();
-        let mut text = String::new();
-        let mut thinking = String::new();
-        let mut tool_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-        let mut usage = Usage::default();
-        // Set by the server's final event; empty at the end means the
-        // stream was cut off.
-        let mut stop_reason = String::new();
-        let mut response_model = req.model.clone();
-        let mut saw_stream_event = false;
-        let mut saw_terminal = false;
-
-        let process_chunk = |payload: &str,
-                                 text: &mut String,
-                                 thinking: &mut String,
-                                 tool_calls: &mut BTreeMap<usize, (String, String, String)>,
-                                 usage: &mut Usage,
-                                 stop_reason: &mut String,
-                                 response_model: &mut String|
-         -> Result<()> {
-            if payload.trim() == "[DONE]" || payload.trim().is_empty() {
-                return Ok(());
-            }
-            let value: Value = serde_json::from_str(payload).map_err(|e| {
-                ProviderError::Invalid(format!(
-                    "bad SSE JSON: {e}: {}",
-                    payload.chars().take(200).collect::<String>()
-                ))
-            })?;
-            if let Some(err) = value.get("error") {
-                let message = err
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("provider returned an error")
-                    .to_string();
-                return Err(ProviderError::Stream(message).into());
-            }
-            if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
-                if !model.is_empty() {
-                    *response_model = model.to_string();
+        let stall = self.retry.stall;
+        let mut deadline = tokio::time::Instant::now() + stall;
+        loop {
+            let next = match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return Err(ProviderError::Network(format!(
+                        "the server made no progress for {} (timed out)",
+                        whole_duration(stall)
+                    ))
+                    .into())
                 }
-            }
-            if let Some(u) = value.get("usage").filter(|u| !u.is_null()) {
-                merge_openai_usage(usage, u);
-            }
-            merge_llama_timings(usage, &value);
-            let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
-                return Ok(());
             };
-            if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                *stop_reason = match reason {
-                    "tool_calls" | "function_call" => "tool_use".to_string(),
-                    "length" => "max_tokens".to_string(),
-                    "stop" => "end_turn".to_string(),
-                    other => other.to_string(),
-                };
-            }
-            let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
-                return Ok(());
-            };
-            if let Some(content) = delta.get("content") {
-                match content {
-                    Value::String(s) if !s.is_empty() => {
-                        on_delta(Delta::Text(s.clone()));
-                        text.push_str(s);
-                    }
-                    Value::Array(parts) => {
-                        for part in parts {
-                            if let Some(s) = part.get("text").and_then(|v| v.as_str()) {
-                                if !s.is_empty() {
-                                    on_delta(Delta::Text(s.to_string()));
-                                    text.push_str(s);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(reasoning) = delta
-                .get("reasoning_content")
-                .or_else(|| delta.get("reasoning"))
-                .or_else(|| delta.get("thinking"))
-                .and_then(|v| v.as_str())
-            {
-                if !reasoning.is_empty() {
-                    on_delta(Delta::Thinking(reasoning.to_string()));
-                    thinking.push_str(reasoning);
-                }
-            }
-            if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                for (pos, call) in calls.iter().enumerate() {
-                    let index = call
-                        .get("index")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize)
-                        .unwrap_or(pos);
-                    let entry = tool_calls
-                        .entry(index)
-                        .or_insert_with(|| (String::new(), String::new(), String::new()));
-                    if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
-                        if !id.is_empty() {
-                            entry.0 = id.to_string();
-                        }
-                    }
-                    if let Some(function) = call.get("function") {
-                        if let Some(name) = function.get("name").and_then(|v| v.as_str()) {
-                            if !name.is_empty() {
-                                entry.1.push_str(name);
-                            }
-                        }
-                        if let Some(args) = function.get("arguments") {
-                            let before = entry.2.len();
-                            match args {
-                                Value::String(s) => entry.2.push_str(s),
-                                other if !other.is_null() => entry.2.push_str(&other.to_string()),
-                                _ => {}
-                            }
-                            if entry.2.len() > before {
-                                on_delta(Delta::ToolInput(entry.2[before..].chars().count()));
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ProviderError::Stream(e.to_string()))?;
-            if content_type.contains("text/event-stream") || looks_like_sse(&chunk) {
-                saw_stream_event = true;
-                for payload in decoder.push(&chunk) {
-                    saw_terminal |= payload.trim() == "[DONE]";
-                    process_chunk(
-                        &payload,
-                        &mut text,
-                        &mut thinking,
-                        &mut tool_calls,
-                        &mut usage,
-                        &mut stop_reason,
-                        &mut response_model,
-                    )?;
-                }
-            } else {
-                accumulated.extend_from_slice(&chunk);
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|e| ProviderError::Stream(network_error_text(&e)))?;
+            if reader.feed(&chunk, on_delta)? {
+                deadline = tokio::time::Instant::now() + stall;
             }
         }
-        for payload in decoder.finish() {
-            saw_stream_event = true;
-            saw_terminal |= payload.trim() == "[DONE]";
-            process_chunk(
-                &payload,
-                &mut text,
-                &mut thinking,
-                &mut tool_calls,
-                &mut usage,
-                &mut stop_reason,
-                &mut response_model,
-            )?;
-        }
-
-
-        if saw_stream_event && !saw_terminal && stop_reason.is_empty() {
-            return Err(ProviderError::Stream(
-                "the response stream ended before the reply was complete".to_string(),
-            )
-            .into());
-        }
-        if stop_reason.is_empty() {
-            stop_reason = "end_turn".to_string();
-        }
-        if !saw_stream_event && !accumulated.is_empty() {
-            let value: Value = serde_json::from_slice(&accumulated)
-                .map_err(|e| ProviderError::Invalid(format!("bad JSON response: {e}")))?;
-            if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
-                response_model = model.to_string();
-            }
-            let parsed = parse_openai_completion(&value)?;
-            for block in &parsed.content {
-                match block {
-                    Block::Text { text } => on_delta(Delta::Text(text.clone())),
-                    Block::Thinking { thinking, .. } => on_delta(Delta::Thinking(thinking.clone())),
-                    _ => {}
-                }
-            }
-            return Ok(LlmResponse {
-                content: parsed.content,
-                stop_reason: parsed.stop_reason,
-                usage: parsed.usage,
-                model: response_model,
-            });
-        }
-
-        let mut content = Vec::new();
-        if !thinking.is_empty() {
-            content.push(Block::Thinking {
-                thinking,
-                signature: None,
-            });
-        }
-        if !text.is_empty() {
-            content.push(Block::Text { text });
-        }
-        if !tool_calls.is_empty() {
-            stop_reason = "tool_use".to_string();
-        }
-        for (index, (id, name, args)) in tool_calls {
-            let id = if id.is_empty() {
-                format!("call_{index}")
-            } else {
-                id
-            };
-            let trimmed = args.trim();
-            let input = if trimmed.is_empty() {
-                json!({})
-            } else {
-                incomplete_arguments(trimmed)
-            };
-            content.push(Block::ToolUse { id, name, input });
-        }
-        Ok(LlmResponse {
-            content,
-            stop_reason,
-            usage,
-            model: response_model,
-        })
+        reader.finish(on_delta)
     }
 
     pub async fn list_models(&self) -> Result<ModelList> {
@@ -1493,16 +1051,28 @@ impl ProviderClient {
     }
 }
 
+/// The start of an error response's body: at most 64 KiB, read for at most
+/// 30 seconds. A proxy's multi-megabyte error page, or one that trickles
+/// in forever, must not hold up the retry.
+async fn read_error_body(response: reqwest::Response) -> String {
+    const CAP: usize = 64 * 1024;
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while body.len() < CAP {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    body.truncate(CAP);
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 /// Statuses that mean "try again later": timeouts, conflicts, too-early,
 /// rate limits, any server-side error (incl. 529 overloaded).
 fn http_status_is_transient(code: u16) -> bool {
     matches!(code, 408 | 409 | 425 | 429) || code >= 500
-}
-
-fn looks_like_sse(chunk: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(chunk);
-    let trimmed = text.trim_start();
-    trimmed.starts_with("event:") || trimmed.starts_with("data:") || trimmed.starts_with(':')
 }
 
 fn merge_anthropic_usage(target: &mut Usage, value: &Value) {
@@ -1766,7 +1336,14 @@ fn current_tool_loop_start(messages: &[Message]) -> usize {
         // nor is the harness's turn context.
         .rposition(|m| {
             m.role == "user"
-                && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. }) && !is_turn_context(b))
+                && m.content.iter().any(|b| {
+                    // Nor is the compaction instruction appended to the
+                    // history: the summary request must replay exactly what
+                    // the turns before it sent.
+                    !matches!(b, Block::ToolResult { .. } | Block::Image { .. })
+                        && !is_turn_context(b)
+                        && !matches!(b, Block::Text { text } if crate::compaction::is_compaction_instruction(text))
+                })
         })
         .map_or(0, |i| i + 1)
 }
@@ -1930,65 +1507,6 @@ fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
         }
     }
     out
-}
-
-/// Incremental SSE decoder. Collects `data:` lines until a blank line, then
-/// emits the joined payload.
-#[derive(Default, Debug)]
-pub struct SseDecoder {
-    pending: Vec<u8>,
-    data_lines: Vec<String>,
-    saw_data: bool,
-}
-
-impl SseDecoder {
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(chunk);
-        let mut events = Vec::new();
-        while let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
-            let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes)
-                .trim_end_matches('\n')
-                .trim_end_matches('\r')
-                .to_string();
-            if line.is_empty() {
-                if !self.data_lines.is_empty() {
-                    events.push(self.data_lines.join("\n"));
-                    self.data_lines.clear();
-                }
-                self.saw_data = false;
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("data:") {
-                self.saw_data = true;
-                self.data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-            } else if line.starts_with(':') || line.starts_with("event:") || line.starts_with("id:") || line.starts_with("retry:") {
-                // metadata
-            } else if line.trim_start().starts_with('{') && !self.saw_data {
-                // Tolerate servers that send raw JSON lines without SSE framing.
-                events.push(line);
-            }
-        }
-        events
-    }
-
-    pub fn finish(&mut self) -> Vec<String> {
-        let mut events = Vec::new();
-        if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&self.pending).trim().to_string();
-            self.pending.clear();
-            if let Some(rest) = line.strip_prefix("data:") {
-                self.data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-            } else if line.starts_with('{') {
-                events.push(line);
-            }
-        }
-        if !self.data_lines.is_empty() {
-            events.push(self.data_lines.join("\n"));
-            self.data_lines.clear();
-        }
-        events
-    }
 }
 
 pub fn content_blocks_to_json(content: &[Block]) -> Vec<Value> {

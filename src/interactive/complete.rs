@@ -32,10 +32,12 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Model & permissions", "/config", "Open settings: provider, model, permissions, theme"),
     ("Model & permissions", "/permissions [mode]", "Permission mode, rules, and session grants"),
     ("Model & permissions", "/plan [task]", "Enter plan mode, or plan a task"),
+    ("Model & permissions", "/polish [on|preview|off|plain]", "Translate what you type into a clear prompt"),
+    ("Model & permissions", "/security [trust|secrets|audit]", "Folder trust, untrusted content, granted hosts, secrets"),
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),
     ("Context & memory", "/compact", "Summarize history to free context"),
-    ("Context & memory", "/memory [index|open|search|consolidate|inbox]", "Memory files, index, registers, and search"),
+    ("Context & memory", "/memory [index|open|search|consolidate|inbox|adopt]", "Memory files, index, registers, and search"),
     ("Context & memory", "/cost", "Show token usage for this session"),
     ("Code", "/diff [mission|since <ref>|<path>]", "Show the working-tree diff, or a mission's changes"),
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
@@ -48,6 +50,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/mission [goal]", "Run or steer a mission: status, edit, pause, tighten, stop, decisions, held"),
     ("Workflow", "/goal [goal]", "Alias of /mission"),
     ("Workflow", "/org [start|journal]", "The organization running a big mission: board, specialists, cycle, lines"),
+    ("Workflow", "/inbox [reply|approve|deny|post|who]", "Questions, decisions, held actions and agents' asks, in one place (alias /talk)"),
     ("Workflow", "/answer [Q1 answer]", "Answer the questions a mission is waiting on"),
     ("Workflow", "/quick <request>", "A side request; a running mission resumes after it (alias /btw)"),
     ("Workflow", "/digest [all]", "What the daemon's missions did since you last read it"),
@@ -96,8 +99,11 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
         "/pause" | "/resume" => PAUSE_SUBCOMMANDS,
         "/mission" | "/goal" => super::missions::SUBCOMMANDS,
         "/org" => super::org::SUBCOMMANDS,
+        "/inbox" | "/talk" => super::inbox::SUBCOMMANDS,
+        "/polish" => super::polish_ui::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
         "/tasks" => super::commands::TASKS_SUBCOMMANDS,
+        "/security" => super::commands::SECURITY_SUBCOMMANDS,
         _ => &[],
     }
 }
@@ -2330,7 +2336,7 @@ mod tests {
     fn subcommand_tables_match_usage_and_signatures() {
         assert_eq!(
             subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
-            "/memory [index|open|search <words>|consolidate|inbox]"
+            "/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]"
         );
         // Every literal in a registry signature's `a|b|c` list has a row in
         // the dispatcher's table, so the two cannot drift apart.

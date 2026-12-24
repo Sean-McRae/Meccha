@@ -2,7 +2,7 @@
 //! question prompts, and slash commands.
 
 use crate::agent::{estimate_tokens, Agent, AgentEvent};
-use crate::config::{load_app_config, save_app_config, PermissionMode, VERSION};
+use crate::config::{PermissionMode, VERSION};
 use crate::evolve;
 use crate::permissions::permission_target;
 use crate::render::{render_events, OutputFormat, RenderOptions};
@@ -42,6 +42,7 @@ pub(crate) mod complete;
 mod prompter;
 mod views;
 mod missions;
+mod inbox;
 mod org;
 mod supervise;
 pub(crate) use supervise::{attend_live as supervise_attend_live, peek_answer as supervise_peek_answer, peek_decide as supervise_peek_decide};
@@ -52,6 +53,7 @@ pub(crate) fn diff_since(cwd: &std::path::Path, base: &str) -> std::result::Resu
     let (files, hidden) = views::working_tree_diff_since(cwd, base, "")?;
     Ok((files.into_iter().map(|f| (f.path, f.status, f.adds, f.dels, f.binary, f.body)).collect(), hidden))
 }
+mod polish_ui;
 pub use prompter::InteractivePrompter;
 use commands::*;
 use provider_setup::*;
@@ -59,6 +61,7 @@ use complete::*;
 #[allow(unused_imports)]
 use views::*;
 use missions::*;
+use polish_ui::*;
 
 /// Run one model turn with the live renderer. Returns true when the user
 /// interrupted it.
@@ -239,7 +242,7 @@ pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool)
     if rows.len() > ECHO_MAX_ROWS {
         let hidden = rows.len() - (ECHO_MAX_ROWS - 1);
         rows.truncate(ECHO_MAX_ROWS - 1);
-        rows.push(format!("… +{hidden} lines (ctrl+o to see all)"));
+        rows.push(format!("{} (ctrl+o to see all)", theme::more_lines(hidden)));
     }
     for part in rows {
         let lead = if first { marker } else { " " };
@@ -432,6 +435,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     // and not after `/help` or `!ls`.
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
+    // Set when the composer holds a polished prompt the person chose to
+    // edit (preview mode): what they originally typed.
+    let mut polish_edit: Option<String> = None;
     let mut failure: Option<anyhow::Error> = None;
     // The open-work strip last printed. It is printed again after every model
     // turn, but after a command or a cleared screen only when it changed, so
@@ -622,9 +628,26 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
                 let _ = crate::input::take_leftover();
+                // Translate it into a clear prompt (`crate::polish`).
+                let prompt = match polish_prompt(&agent, &shown, polish_edit.take(), true, color).await {
+                    PolishDecision::Send { prompt, original } => {
+                        agent.polish_original = original;
+                        prompt
+                    }
+                    PolishDecision::Edit { text, original } => {
+                        polish_edit = Some(original);
+                        pending = Some((text.clone(), text.len()));
+                        continue;
+                    }
+                    PolishDecision::Restore(text) => {
+                        pending = Some((text.clone(), text.len()));
+                        continue;
+                    }
+                };
                 // The turn reports on its own commands.
                 watched.clear();
-                let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
+                let mut interrupted = run_one_interactive_turn(&mut agent, &prompt, verbose, color).await;
+                agent.polish_original = None;
                 turn += 1;
                 strip_due = true;
                 // Messages queued after the model's last step run next, as
@@ -641,7 +664,15 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                             pending = Some((draft.clone(), draft.len()));
                         }
                         write_out(&user_echo(&next, theme::glyph::USER, theme::MUTED, color));
-                        interrupted = run_one_interactive_turn(&mut agent, &expand_pastes(&next), verbose, color).await;
+                        let prompt = match polish_prompt(&agent, &next, None, false, color).await {
+                            PolishDecision::Send { prompt, original } => {
+                                agent.polish_original = original;
+                                prompt
+                            }
+                            _ => expand_pastes(&next),
+                        };
+                        interrupted = run_one_interactive_turn(&mut agent, &prompt, verbose, color).await;
+                        agent.polish_original = None;
                         turn += 1;
                         continue;
                     }
@@ -803,7 +834,7 @@ fn remember(agent: &mut Agent, lesson: &str, color: bool) {
                 &[format!(
                     "{} {}",
                     theme::paint_hex(theme::TEXT, "Remembered", color),
-                    theme::paint_hex(theme::MUTED, "· saved to .meccha/lessons.jsonl", color)
+                    theme::paint_hex(theme::MUTED, "· saved to .meccha/memory/notes/feedback.md", color)
                 )],
                 color,
             ));
@@ -999,7 +1030,7 @@ pub(crate) fn shell_result_lines(
     // give stdout the rest of the preview.
     let err_show = err.len().min(if out.is_empty() { SHELL_PREVIEW_LINES } else { 4 });
     let out_show = out.len().min(SHELL_PREVIEW_LINES - err_show);
-    let more = |n: usize| theme::paint_hex(theme::MUTED, &format!("… +{n} lines"), color);
+    let more = |n: usize| theme::paint_hex(theme::MUTED, &theme::more_lines(n), color);
     let mut lines: Vec<String> = out[..out_show]
         .iter()
         .map(|l| theme::paint_hex(theme::TEXT, &theme::truncate_visible(l, width), color))

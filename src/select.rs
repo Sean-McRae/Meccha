@@ -160,6 +160,50 @@ fn typed_text(key: &Key) -> Option<String> {
     }
 }
 
+/// Where a key that reached an approval dialog (one without type-to-edit)
+/// goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// Typed for the composer: the running turn's draft gets it.
+    Draft,
+    /// A deliberate note: focus the note row and type it there.
+    Note,
+    /// The dialog's own key (navigation, answers, Esc).
+    Dialog,
+}
+
+/// Approval dialogs open on their own while the user may be typing a
+/// message, so anything typed in the middle of typing (letters, digits,
+/// Enter, pastes, and the line-editing keys: a Ctrl+U right after `/mi`
+/// clears that line) goes to the composer draft and never answers. At rest
+/// the keyboard is the dialog's: letters other than j/k jump to the note
+/// row and type there, as a paste does, and digits and Enter answer.
+fn route_key(key: &Key, typing: bool, hotkeys: &[(char, usize)]) -> Route {
+    let hotkey = |ch: &char| hotkeys.iter().any(|(k, _)| *k == ch.to_ascii_lowercase());
+    match key {
+        Key::Char(ch) if hotkey(ch) => Route::Dialog,
+        Key::Char(_) | Key::Enter | Key::Paste(_) if typing => Route::Draft,
+        key if typing && crate::input::is_draft_edit(key) => Route::Draft,
+        Key::Char(ch) if !ch.is_ascii_digit() && !matches!(ch, 'j' | 'k' | ' ') => Route::Note,
+        Key::Paste(_) => Route::Note,
+        _ => Route::Dialog,
+    }
+}
+
+/// Hand a key typed for the composer to its draft: text is inserted, an
+/// editing key edits it. False when the key does neither.
+fn to_draft(key: &Key) -> bool {
+    if let Some(text) = typed_text(key) {
+        crate::input::append_to_draft(&text);
+        true
+    } else if crate::input::is_draft_edit(key) {
+        crate::input::edit_draft(key);
+        true
+    } else {
+        false
+    }
+}
+
 /// Keys that could answer a dialog by accident when typed ahead. Navigation,
 /// Esc, and Ctrl+C always work.
 fn is_type_ahead(key: &Key) -> bool {
@@ -240,6 +284,12 @@ impl Dialog {
         })
     }
 
+    /// The next key, for a dialog that draws its own screen (the Terminal
+    /// handover): `Ok(None)` after `timeout`, `Err(())` when input closed.
+    pub(crate) fn read_key(&mut self, timeout: Duration) -> Result<Option<crate::input::Key>, ()> {
+        self.reader.read(timeout)
+    }
+
     /// Print permanent text (e.g. the one-line outcome) after erasing the
     /// current frame. Lines must end with `\n`.
     pub fn print(&mut self, text: &str) {
@@ -289,33 +339,31 @@ impl Dialog {
                 }
                 continue;
             }
-            if opened.elapsed() < TYPE_AHEAD_GUARD && is_type_ahead(&key) {
-                if !spec.type_to_edit {
-                    if let Some(text) = typed_text(&key) {
-                        crate::input::append_to_draft(&text);
-                        last_typed = Some(std::time::Instant::now());
-                    }
+            let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
+            if opened.elapsed() < TYPE_AHEAD_GUARD && (is_type_ahead(&key) || (typing && crate::input::is_draft_edit(&key))) {
+                if !spec.type_to_edit && to_draft(&key) {
+                    last_typed = Some(std::time::Instant::now());
                 }
                 continue;
             }
-            // Approval dialogs open on their own while the user may be typing
-            // a message: letters, j/k, and digits or Enter that arrive in the
-            // middle of typing go to the composer draft, never to the dialog.
+            // Approval dialogs open on their own while the user may be
+            // typing a message (see `route_key`).
             if !spec.type_to_edit && !state.editing(spec) {
-                let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
-                let to_draft = match &key {
-                    Key::Char(ch) if ch.is_ascii_digit() => typing,
-                    Key::Enter => typing,
-                    Key::Char(ch) => !spec.hotkeys.iter().any(|(k, _)| *k == ch.to_ascii_lowercase()),
-                    Key::Paste(_) => true,
-                    _ => false,
-                };
-                if to_draft {
-                    if let Some(text) = typed_text(&key) {
-                        crate::input::append_to_draft(&text);
+                match route_key(&key, typing, &spec.hotkeys) {
+                    Route::Draft => {
+                        to_draft(&key);
+                        last_typed = Some(std::time::Instant::now());
+                        continue;
                     }
-                    last_typed = Some(std::time::Instant::now());
-                    continue;
+                    Route::Note => {
+                        // A dialog without a note row leaves the text to
+                        // the composer, as before.
+                        if !state.type_into_note(spec, &key) {
+                            to_draft(&key);
+                        }
+                        continue;
+                    }
+                    Route::Dialog => {}
                 }
             }
             if let Some(outcome) = state.handle(spec, key) {
@@ -474,6 +522,18 @@ impl State {
             page: 1,
             notes: vec![false; n],
         }
+    }
+
+    /// Focus the note row (the first editable one) and type `key` into it.
+    /// False when the dialog has no note row.
+    fn type_into_note(&mut self, spec: &SelectSpec, key: &Key) -> bool {
+        let Some(index) = spec.choices.iter().position(|c| c.input.is_some()) else { return false };
+        self.focus = index;
+        let _ = self.editors[index].apply(key);
+        if spec.multi {
+            self.checked[index] = !self.editors[index].text.trim().is_empty();
+        }
+        true
     }
 
     fn editing(&self, spec: &SelectSpec) -> bool {
@@ -890,7 +950,7 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
             let hidden = body.len() - keep;
             body.truncate(keep);
             if limit > 0 {
-                body.push(muted(&format!("… +{hidden} lines (ctrl+o to expand)")));
+                body.push(muted(&format!("{} (ctrl+o to expand)", theme::more_lines(hidden))));
             }
         }
     }
@@ -1016,6 +1076,48 @@ fn top_border(title: &str, right: Option<&str>, width: usize, color: bool) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_keys_typed_mid_word_go_to_the_draft_not_the_dialog() {
+        let hotkeys = [('y', 0)];
+        // In the middle of typing (`/mi` then Ctrl+U), editing keys belong
+        // to the draft, as letters, digits and Enter do.
+        for key in [Key::Ctrl('u'), Key::Backspace, Key::Ctrl('w'), Key::Char('x'), Key::Char('2'), Key::Enter] {
+            assert_eq!(route_key(&key, true, &hotkeys), Route::Draft, "{key:?}");
+        }
+        // Navigation and hotkeys are never taken from the dialog.
+        for key in [Key::Down, Key::Up, Key::Esc, Key::Char('y')] {
+            assert_eq!(route_key(&key, true, &hotkeys), Route::Dialog, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn letters_typed_at_rest_go_to_the_note_row() {
+        // Typing at a dialog that is already up is a deliberate answer: `n`
+        // (or any letter) starts the note, as the design says; j/k move,
+        // digits and Enter answer, editing keys mean nothing.
+        let hotkeys: [(char, usize); 0] = [];
+        assert_eq!(route_key(&Key::Char('n'), false, &hotkeys), Route::Note);
+        assert_eq!(route_key(&Key::Paste("use pnpm".into()), false, &hotkeys), Route::Note);
+        for key in [Key::Char('j'), Key::Char('k'), Key::Char('1'), Key::Enter, Key::Ctrl('u'), Key::Backspace] {
+            assert_eq!(route_key(&key, false, &hotkeys), Route::Dialog, "{key:?}");
+        }
+        let mut s = spec(&["Yes", "Always"]);
+        s.choices.push(Choice::new("No").editable("note"));
+        s.type_to_edit = false;
+        let mut st = State::new(&s);
+        assert!(st.type_into_note(&s, &Key::Char('n')));
+        for ch in "o, use pnpm".chars() {
+            st.handle(&s, Key::Char(ch));
+        }
+        assert_eq!(st.focus, 2);
+        assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 2, text: "no, use pnpm".into() }));
+        // A dialog without a note row takes no text (it stays the composer's).
+        let s = spec(&["Yes", "No"]);
+        let mut st = State::new(&s);
+        assert!(!st.type_into_note(&s, &Key::Char('n')));
+        assert_eq!(st.focus, 0);
+    }
 
     fn spec(labels: &[&str]) -> SelectSpec<'static> {
         SelectSpec::new(labels.iter().map(|l| Choice::new(*l)).collect(), false)

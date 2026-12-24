@@ -35,6 +35,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub mod collective;
+
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -114,6 +116,14 @@ pub struct MissionSettings {
     /// questions then follow the unattended rule (default 600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away_after_secs: Option<u64>,
+    /// Blind agents asked for a distinguishing command when the checks
+    /// cannot tell prepared options apart (default 2; 0 turns it off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinguishers: Option<usize>,
+    /// Recombine the advisers' answers (recursive self-aggregation) when
+    /// evidence, the audit and the weighted vote leave a tie (default on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate_ties: Option<bool>,
 }
 
 impl MissionSettings {
@@ -136,6 +146,12 @@ impl MissionSettings {
         if other.away_after_secs.is_some() {
             self.away_after_secs = other.away_after_secs;
         }
+        if other.distinguishers.is_some() {
+            self.distinguishers = other.distinguishers;
+        }
+        if other.aggregate_ties.is_some() {
+            self.aggregate_ties = other.aggregate_ties;
+        }
     }
     pub fn away_after(&self) -> u64 {
         self.away_after_secs.unwrap_or(600)
@@ -153,6 +169,12 @@ impl MissionSettings {
     }
     pub fn max_inline_wait(&self) -> u64 {
         self.max_inline_wait_secs.unwrap_or(3600)
+    }
+    pub fn distinguisher_count(&self) -> usize {
+        self.distinguishers.unwrap_or(2).min(4)
+    }
+    pub fn aggregate_on(&self) -> bool {
+        self.aggregate_ties.unwrap_or(true)
     }
 }
 
@@ -266,6 +288,10 @@ pub struct PendingQuestion {
     /// The answer has reached the agent.
     #[serde(default)]
     pub delivered: bool,
+    /// What a wrong call would touch, in a word or two (the asker's view):
+    /// `file`, `module`, `project`, `data`, `users`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blast_radius: String,
 }
 
 impl PendingQuestion {
@@ -300,6 +326,38 @@ pub struct Vote {
     pub model: String,
     pub choice: String,
     pub why: String,
+    /// The part of the evidence this adviser read mainly (its lens).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lens: String,
+    /// Claims backing the choice, each checked by Meccha.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<VoteClaim>,
+    /// The track-record weight its vote carried (0: not weighed).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub weight: f64,
+}
+
+fn is_zero_f64(x: &f64) -> bool {
+    *x == 0.0
+}
+
+/// One claim an adviser made, and what Meccha found when it checked it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoteClaim {
+    pub text: String,
+    /// The evidence as the adviser cited it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cite: String,
+    /// Meccha confirmed the cited evidence (an unverified claim carries no
+    /// weight).
+    #[serde(default)]
+    pub verified: bool,
+    /// What the check found (the evidence label, or why it failed).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub check: String,
+    /// The divergence audit's finding on it: upheld, rejected, unclear.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verdict: String,
 }
 
 /// A decision made while the human was away.
@@ -314,8 +372,17 @@ pub struct DecisionRecord {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub judge: String,
     pub decision: String,
-    /// collective, default, assumed.
+    /// evidence (the checks decided), collective, default, assumed.
     pub method: String,
+    /// The probe matrix over the prepared options, a row per check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readout: Vec<String>,
+    /// The divergence audit: each contested claim and its finding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit: Vec<String>,
+    /// The auditor's model.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auditor: String,
     /// Shadow-git commit of the workspace right before acting on it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub checkpoint: String,
@@ -330,6 +397,48 @@ pub struct DecisionRecord {
     /// The memory register record (`decisions/NNNN-…md`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub register: String,
+    /// Each option not chosen, and why (from the advisers who chose it, or
+    /// that nobody did).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<crate::talk::Rejected>,
+    /// `two-way` (easy to undo) or `one-way`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub door: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blast_radius: String,
+    /// The decision this one replaces, when it does.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub supersedes: String,
+}
+
+impl DecisionRecord {
+    /// Fill the record's rejected options and door from its question and
+    /// how it was decided (the checks, or the advisers and the audit).
+    pub fn complete_from(&mut self, q: &PendingQuestion) {
+        let decision = self.decision.clone();
+        let audited = if self.audit.is_empty() { "" } else { " after the audit" };
+        self.rejected = self
+            .options
+            .iter()
+            .filter(|o| **o != decision)
+            .map(|o| {
+                let why: Vec<String> = self.votes.iter().filter(|v| v.choice == *o).map(|v| clip(&v.why, 160)).collect();
+                let why = if !why.is_empty() {
+                    format!("chosen by {} of {} advisers, outweighed{audited}: {}", why.len(), self.votes.len(), why.join(" / "))
+                } else if self.method == "evidence" {
+                    format!("Meccha's checks favoured {decision}")
+                } else if self.votes.is_empty() {
+                    "not chosen: no adviser decided it, the default applied".to_string()
+                } else {
+                    "no adviser chose it".to_string()
+                };
+                crate::talk::Rejected { option: o.clone(), why }
+            })
+            .collect();
+        let chosen_reversible = q.options.iter().find(|o| o.label == self.decision).and_then(|o| o.reversible).unwrap_or(q.reversible);
+        self.door = if chosen_reversible { "two-way" } else { "one-way" }.to_string();
+        self.blast_radius = if q.blast_radius.is_empty() { "project".to_string() } else { q.blast_radius.clone() };
+    }
 }
 
 /// An irreversible or external action waiting for the human (a mirror of
@@ -387,6 +496,12 @@ pub struct LineOfWork {
     pub score: Option<f64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub opened_at: String,
+    /// The line this one extends ("" for a root line).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
+    /// The rated idea it tests (`org::ratings` key).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub idea: String,
 }
 
 impl LineOfWork {
@@ -1013,6 +1128,7 @@ pub fn parse_questions(input: &Value) -> Result<Vec<PendingQuestion>> {
                 .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
                 .unwrap_or_default(),
             status: "pending".into(),
+            blast_radius: clip(&field("blast_radius"), 40),
             ..Default::default()
         };
         let default = field("default");
@@ -1130,12 +1246,15 @@ pub fn record_answer(mission: &mut Mission, id: &str, answer: &str) -> Result<(S
 
 // ───────────────────────────── collective decision ─────────────────────────────
 
-/// The prompt for one independent adviser. It names the question and the
-/// options only: never another adviser's answer.
-pub fn adviser_prompt(q: &PendingQuestion, n: usize, total: usize) -> String {
+/// The prompt for one independent adviser. It names the question, the
+/// options and the adviser's lens (the part of the evidence it reads
+/// mainly): never another adviser's answer.
+pub fn adviser_prompt(q: &PendingQuestion, n: usize, total: usize, lens: &str) -> String {
     let mut out = format!(
-        "You are adviser {n} of {total}, deciding one question for an autonomous mission while the user is away. Advisers work independently and never see each other's answers.\n\nRead the real state as far as it helps (files, git, the mission ledger in your turn context), briefly. Change nothing.\n\nQuestion ({}): {}\nOptions:\n",
-        q.header, q.question
+        "You are adviser {n} of {total}, deciding one question for an autonomous mission while the user is away. Advisers work independently and never see each other's answers.\n\nRead the real state as far as it helps, briefly. Change nothing.\n{}\nQuestion ({}): {}\nOptions:\n",
+        if lens.is_empty() { String::new() } else { format!("Your lens: {lens}\n") },
+        q.header,
+        q.question
     );
     for (i, o) in q.options.iter().enumerate() {
         let rev = match o.reversible {
@@ -1150,39 +1269,34 @@ pub fn adviser_prompt(q: &PendingQuestion, n: usize, total: usize) -> String {
         }
     }
     out.push_str(&format!("The asker's default: {}\n\n", q.default));
-    out.push_str("Reply in exactly this form, nothing after it:\nCHOICE: <the exact option label>\nWHY: <one or two sentences grounded in what you observed>");
+    out.push_str("Reply in exactly this form, nothing after it:\nCHOICE: <the exact option label>\nWHY: <one or two sentences grounded in what you observed>\nCLAIM: <one checkable fact behind your choice> | EVIDENCE: <path:line \"quote\", `command`, url \"quote\", or call <id>>\n(Up to 3 CLAIM lines. Meccha checks each one itself; a claim it cannot confirm carries no weight.)");
     out
 }
 
-/// The judge's prompt: the question, the options and every adviser's
-/// answer, anonymous.
-pub fn judge_prompt(q: &PendingQuestion, votes: &[Vote]) -> String {
-    let mut out = adviser_prompt(q, 1, 1).replace(
-        "You are adviser 1 of 1, deciding one question for an autonomous mission while the user is away. Advisers work independently and never see each other's answers.",
-        "You are the judge for one question of an autonomous mission while the user is away. Independent advisers answered it; decide.",
-    );
-    let at = out.find("Reply in exactly").unwrap_or(out.len());
-    let mut answers = String::from("Advisers' answers (anonymous):\n");
-    for (i, v) in votes.iter().enumerate() {
-        answers.push_str(&format!("{}. {} — {}\n", i + 1, if v.choice.is_empty() { "(no valid choice)" } else { &v.choice }, clip(&v.why, 400)));
-    }
-    answers.push_str("Pick the option the evidence supports best. If the answers split and the evidence does not clearly favour one, pick the option easiest to undo.\n\n");
-    out.insert_str(at, &answers);
-    out
-}
-
-/// Read `CHOICE:` / `WHY:` from an adviser's or judge's reply.
+/// Read `CHOICE:`, `WHY:` and `CLAIM: … | EVIDENCE: …` from an adviser's
+/// reply.
 pub fn parse_vote(q: &PendingQuestion, model: &str, reply: &str) -> Vote {
     let mut choice = String::new();
     let mut why = String::new();
+    let mut claims = Vec::new();
     for line in reply.lines() {
         let trimmed = line.trim().trim_start_matches(['*', '-', ' ']);
         let lower = trimmed.to_ascii_lowercase();
         if choice.is_empty() && lower.starts_with("choice") {
             let value = trimmed.split_once(':').map(|(_, v)| v).unwrap_or("");
-            choice = q.option_named(value).unwrap_or_default();
+            choice = q.option_named(value.trim_start_matches(['*', ' '])).unwrap_or_default();
         } else if why.is_empty() && lower.starts_with("why") {
             why = trimmed.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+        } else if lower.starts_with("claim") && claims.len() < 3 {
+            let body = trimmed.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+            let (text, cite) = match body.split_once('|') {
+                Some((t, c)) => (t.trim(), c.trim()),
+                None => (body, ""),
+            };
+            let cite = cite.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("evidence")).map(|(_, v)| v.trim()).unwrap_or(cite);
+            if !text.is_empty() {
+                claims.push(VoteClaim { text: clip(text, 300), cite: clip(cite, 300), ..Default::default() });
+            }
         }
     }
     if choice.is_empty() {
@@ -1195,49 +1309,14 @@ pub fn parse_vote(q: &PendingQuestion, model: &str, reply: &str) -> Vote {
     if why.is_empty() {
         why = clip(reply, 300);
     }
-    Vote { model: model.to_string(), choice, why: clip(&why, 500) }
+    Vote { model: model.to_string(), choice, why: clip(&why, 500), claims, ..Default::default() }
 }
 
-/// The collective's decision: the judge's pick when the advisers agree by a
-/// strict majority (or the majority's pick when the judge named none); on a
-/// split, the most reversible of the options advisers chose (the asker's
-/// default breaks ties, then the judge). With no valid vote, the default.
-pub fn tally(q: &PendingQuestion, votes: &[Vote], judge: Option<&Vote>) -> (String, String) {
-    let valid: Vec<&Vote> = votes.iter().filter(|v| !v.choice.is_empty()).collect();
-    if valid.is_empty() {
-        return (q.default.clone(), "no adviser gave a valid choice: the default applies".to_string());
-    }
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for v in &valid {
-        match counts.iter_mut().find(|(c, _)| *c == v.choice) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((v.choice.clone(), 1)),
-        }
-    }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    let (top, top_n) = counts[0].clone();
-    let judge_pick = judge.map(|j| j.choice.clone()).filter(|c| !c.is_empty());
-    if top_n * 2 > valid.len() {
-        return match judge_pick {
-            Some(pick) => {
-                let note = format!("{top_n} of {} advisers chose {top}; the judge chose {pick}", valid.len());
-                (pick, note)
-            }
-            None => (top.clone(), format!("{top_n} of {} advisers chose it", valid.len())),
-        };
-    }
-    let voted: Vec<String> = counts.iter().map(|(c, _)| c.clone()).collect();
-    let mut best = voted.clone();
-    best.sort_by_key(|c| {
-        (
-            std::cmp::Reverse(q.reversibility(c)),
-            u8::from(*c != q.default),
-            u8::from(Some(c) != judge_pick.as_ref()),
-        )
-    });
-    let pick = best[0].clone();
-    let spread: Vec<String> = counts.iter().map(|(c, n)| format!("{c} {n}")).collect();
-    (pick, format!("the advisers split ({}): the option easiest to undo wins", spread.join(", ")))
+/// The most reversible of `voted` (the asker's default breaks ties).
+pub fn most_reversible(q: &PendingQuestion, voted: &[String]) -> Option<String> {
+    let mut best = voted.to_vec();
+    best.sort_by_key(|c| (std::cmp::Reverse(q.reversibility(c)), u8::from(*c != q.default)));
+    best.into_iter().next()
 }
 
 /// Apply a decision to its question and log it. Returns the message for the
@@ -1400,9 +1479,7 @@ pub enum Control {
 
 #[derive(Default)]
 struct Queues {
-    steers: HashMap<String, VecDeque<String>>,
     controls: HashMap<String, VecDeque<Control>>,
-    answers: HashMap<String, VecDeque<(String, String)>>,
 }
 
 static QUEUES: Mutex<Option<Queues>> = Mutex::new(None);
@@ -1412,43 +1489,41 @@ fn with_queues<T>(f: impl FnOnce(&mut Queues) -> T) -> T {
     f(guard.get_or_insert_with(Queues::default))
 }
 
-/// Steer the agent `key` (a session id, or [`MAIN`]). The daemon's attach
-/// path uses this too.
-pub fn steer(key: &str, text: &str) {
-    with_queues(|q| q.steers.entry(key.to_string()).or_default().push_back(text.to_string()));
+/// Steer identity `to` (the mission's root is [`crate::talk::STEWARD`])
+/// of the project at `cwd`: a durable, acked message on Talk, delivered
+/// before its next model call (or when the daemon wakes it).
+pub fn steer(cwd: &Path, to: &str, text: &str) -> Result<()> {
+    crate::talk::post_steer(&crate::talk::store_for(cwd), to, text).map(|_| ())
 }
 
 /// Change a running mission (`/mission pause|resume|stop|tighten`).
+/// Controls are commands, not conversation: they stay in memory.
 pub fn control(key: &str, control: Control) {
     with_queues(|q| q.controls.entry(key.to_string()).or_default().push_back(control));
 }
 
-/// Deliver the human's answer to question `id`.
-pub fn answer(key: &str, id: &str, text: &str) {
-    with_queues(|q| q.answers.entry(key.to_string()).or_default().push_back((id.to_string(), text.to_string())));
-}
-
-pub fn drain_steers(keys: &[&str]) -> Vec<String> {
-    with_queues(|q| keys.iter().flat_map(|k| q.steers.remove(*k).unwrap_or_default()).collect())
+/// Deliver the human's answer to question `id` of the mission whose root
+/// is bound as `key`: a reply in the question's thread on Talk.
+pub fn answer(key: &str, id: &str, text: &str) -> Result<()> {
+    let binding = crate::talk::binding(key).ok_or_else(|| anyhow!("no mission is running here"))?;
+    let thread = crate::talk::question_thread(&binding.store, id, "").ok_or_else(|| anyhow!("no question {id}"))?;
+    binding.store.post(crate::talk::Post {
+        author: crate::talk::YOU.into(),
+        text: text.to_string(),
+        reply_to: Some(thread),
+        data: Some(crate::talk::Data::Answer { question: id.to_ascii_uppercase(), answer: text.to_string() }),
+        ..Default::default()
+    })?;
+    Ok(())
 }
 
 pub fn drain_controls(keys: &[&str]) -> Vec<Control> {
     with_queues(|q| keys.iter().flat_map(|k| q.controls.remove(*k).unwrap_or_default()).collect())
 }
 
-pub fn drain_answers(keys: &[&str]) -> Vec<(String, String)> {
-    with_queues(|q| keys.iter().flat_map(|k| q.answers.remove(*k).unwrap_or_default()).collect())
-}
-
-/// Anything waiting for agent `keys`?
+/// Any control waiting for agent `keys`?
 pub fn has_input(keys: &[&str]) -> bool {
-    with_queues(|q| {
-        keys.iter().any(|k| {
-            q.steers.get(*k).is_some_and(|v| !v.is_empty())
-                || q.controls.get(*k).is_some_and(|v| !v.is_empty())
-                || q.answers.get(*k).is_some_and(|v| !v.is_empty())
-        })
-    })
+    with_queues(|q| keys.iter().any(|k| q.controls.get(*k).is_some_and(|v| !v.is_empty())))
 }
 
 /// A message typed mid-turn: is it a mission command to apply at once?
@@ -1482,10 +1557,7 @@ pub fn live_command(message: &str) -> Option<Result<(), String>> {
                     control_main(Control::OpenQuestions);
                     Some(Ok(()))
                 }
-                [id, answer @ ..] if !answer.is_empty() => {
-                    answer_main(id, &answer.join(" "));
-                    Some(Ok(()))
-                }
+                [id, text @ ..] if !text.is_empty() => Some(answer(MAIN, id, &text.join(" ")).map_err(|e| format!("{e:#}"))),
                 _ => Some(Err("/answer Q1 <option or text> · /answer opens the questions".to_string())),
             }
         }
@@ -1495,10 +1567,6 @@ pub fn live_command(message: &str) -> Option<Result<(), String>> {
 
 fn control_main(c: Control) {
     control(MAIN, c);
-}
-
-fn answer_main(id: &str, text: &str) {
-    answer(MAIN, id, text);
 }
 
 /// Strip a quick-request prefix: `Some(request)` when the message forces a
@@ -1518,23 +1586,29 @@ pub fn publish_view(mission: Option<&Mission>) {
     *VIEW.lock().unwrap() = rows;
 }
 
-/// `? Q1 Database: Which store? · default Postgres in 4m · /answer`.
+/// One line: `? 2 for you · Q1 Database: default Postgres in 4m · /inbox`.
 pub fn view_rows(mission: &Mission) -> Vec<String> {
-    let mut rows = Vec::new();
-    for q in mission.ext.pending_questions() {
+    let questions = mission.ext.pending_questions();
+    let held = mission.ext.pending_held().len();
+    let unseen = mission.ext.unseen_decisions().len();
+    let total = questions.len() + held + unseen;
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut row = format!("? {total} for you");
+    if let Some(q) = questions.first() {
         let when = if q.status == "awaiting_human" {
             "needs you".to_string()
         } else {
             let left = q.remaining_secs();
             if left > 0 { format!("default {} in {}", q.default, short_duration(left)) } else { format!("deciding · default {}", q.default) }
         };
-        rows.push(format!("? {} {}: {} · {when} · ctrl+g to answer", q.id, q.header, clip(&q.question, 80)));
+        row.push_str(&format!(" · {} {}: {when}", q.id, q.header));
+    } else if held > 0 {
+        row.push_str(&format!(" · {held} held"));
     }
-    let held = mission.ext.pending_held().len();
-    if held > 0 {
-        rows.push(format!("⏸ {held} action{} held for you · ctrl+g to decide", if held == 1 { "" } else { "s" }));
-    }
-    rows
+    row.push_str(" · /inbox");
+    vec![row]
 }
 
 /// The rows the live region shows under the status line.
@@ -1660,36 +1734,30 @@ mod tests {
         assert!(due_questions(&m).is_empty(), "nothing is due before the deadline");
         m.ext.questions[2].deadline_at = "2000-01-01T00:00:00Z".into();
         assert_eq!(due_questions(&m).len(), 1);
-        assert!(view_rows(&m).iter().any(|r| r.starts_with("? Q2 Prod")), "{:?}", view_rows(&m));
+        assert_eq!(view_rows(&m), vec!["? 2 for you · Q2 Prod: needs you · /inbox".to_string()], "one line for the live region");
     }
 
     #[test]
-    fn the_collective_follows_a_majority_and_picks_the_easiest_undo_on_a_split() {
+    fn votes_carry_claims_with_their_evidence_and_ties_go_to_the_easiest_undo() {
         let q = question("Postgres");
-        let v = |c: &str| Vote { model: "m".into(), choice: c.into(), why: "because".into() };
-        let (pick, note) = tally(&q, &[v("Postgres"), v("Postgres"), v("SQLite")], Some(&v("Postgres")));
-        assert_eq!(pick, "Postgres", "{note}");
-        // A split: Postgres is hard to undo, SQLite easy.
-        let (pick, note) = tally(&q, &[v("Postgres"), v("SQLite"), v("Memory")], Some(&v("Postgres")));
-        assert_eq!(pick, "SQLite", "{note}");
-        assert!(note.contains("split"), "{note}");
-        // Nothing valid: the default.
-        assert_eq!(tally(&q, &[v("")], None).0, "Postgres");
-        // Votes are read from free-form replies.
-        let vote = parse_vote(&q, "m", "Looked at Cargo.toml.\nCHOICE: sqlite\nWHY: no server needed");
+        // Votes are read from free-form replies, claims with their citations.
+        let vote = parse_vote(&q, "m", "Looked at Cargo.toml.\nCHOICE: sqlite\nWHY: no server needed\nCLAIM: no db server in compose | EVIDENCE: docker-compose.yml:3 \"services\"\n- CLAIM: tests use a file | EVIDENCE: `grep -r sqlite tests`");
         assert_eq!((vote.choice.as_str(), vote.why.as_str()), ("SQLite", "no server needed"));
+        assert_eq!(vote.claims.len(), 2);
+        assert_eq!(vote.claims[0].cite, "docker-compose.yml:3 \"services\"");
+        assert_eq!(vote.claims[1].cite, "`grep -r sqlite tests`");
+        assert!(!vote.claims[0].verified, "parsing never verifies: Meccha checks claims itself");
         assert_eq!(parse_vote(&q, "m", "**CHOICE:** 3").choice, "Memory");
+        // Postgres is hard to undo, SQLite easy.
+        assert_eq!(most_reversible(&q, &["Postgres".into(), "SQLite".into(), "Memory".into()]).as_deref(), Some("SQLite"));
     }
 
     #[test]
-    fn advisers_never_see_each_other_and_the_judge_sees_all() {
+    fn advisers_never_see_each_other_and_read_through_their_own_lens() {
         let q = question("Postgres");
-        let a = adviser_prompt(&q, 2, 3);
-        assert!(a.contains("adviser 2 of 3") && a.contains("CHOICE:") && a.contains("SQLite — file (easy to undo)"), "{a}");
-        let votes = vec![Vote { model: "m".into(), choice: "SQLite".into(), why: "reason-alpha".into() }];
-        let j = judge_prompt(&q, &votes);
-        assert!(j.contains("reason-alpha") && j.contains("judge") && !j.contains("adviser 1 of 1"), "{j}");
-        assert!(j.find("reason-alpha").unwrap() < j.find("Reply in exactly").unwrap());
+        let a = adviser_prompt(&q, 2, 3, "the git history of what the question touches");
+        assert!(a.contains("adviser 2 of 3") && a.contains("CHOICE:") && a.contains("CLAIM:") && a.contains("SQLite — file (easy to undo)"), "{a}");
+        assert!(a.contains("Your lens: the git history"), "{a}");
     }
 
     #[test]
@@ -1727,12 +1795,13 @@ mod tests {
         assert!(live_command("/mission status").is_none());
         assert!(live_command("/goal tighten").is_some());
         assert_eq!(drain_controls(&[MAIN]), vec![Control::Tighten]);
+        // An answer is a reply on Talk (an error when no mission is bound).
         assert!(live_command("/answer Q1 Postgres").is_some());
         // `/pause all` pauses this session's mission now and still runs
         // after the turn (for the daemon's missions).
         assert!(live_command("/pause all").is_none());
         assert!(live_command("/pause").is_none());
-        assert_eq!(drain_answers(&[MAIN]), vec![("Q1".to_string(), "Postgres".to_string())]);
+        assert!(matches!(live_command("/answer Q1"), Some(Err(_))));
     }
 
     #[test]

@@ -38,6 +38,12 @@ pub fn main_root(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The commit checked out in `dir` (short), None outside git or before
+/// the first commit.
+pub fn head_commit(dir: &Path) -> Option<String> {
+    git(dir, &["rev-parse", "--short=12", "HEAD"]).ok().filter(|c| !c.is_empty())
+}
+
 /// The branch checked out in `repo` (None when detached).
 pub fn current_branch(repo: &Path) -> Option<String> {
     git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().filter(|b| !b.is_empty())
@@ -87,6 +93,17 @@ pub fn commit_all(dir: &Path, base: &str, message: &str) -> Result<bool> {
 pub fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>> {
     let out = git(dir, &["diff", "--name-only", &format!("{base}...HEAD")])?;
     Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// The branch's diff against where it left `base` (no colour, no
+/// external diff driver).
+pub fn diff(dir: &Path, base: &str) -> Result<String> {
+    git(dir, &["-c", "diff.external=", "diff", "--no-color", "--no-ext-diff", &format!("{base}...HEAD")])
+}
+
+/// Files git tracks in `dir` (empty outside git).
+pub fn tracked_files(dir: &Path) -> Vec<String> {
+    git(dir, &["ls-files"]).map(|o| o.lines().map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// Rebase the worktree's branch onto `base`. On conflict the rebase is

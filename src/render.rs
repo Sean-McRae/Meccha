@@ -11,6 +11,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
 pub mod screen;
+#[cfg(test)]
+mod perf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -308,6 +310,12 @@ fn static_error_hint(message: &str) -> Option<&'static str> {
     if m.contains("no previous session") || (m.contains("session") && m.contains("not found")) {
         return Some("See saved sessions with `meccha sessions list`");
     }
+    if m.contains("no saved session") {
+        return Some("Sessions from every directory: `meccha sessions list --all`");
+    }
+    if m.contains("daemon is not running") {
+        return Some("Start it with `meccha daemon start`");
+    }
     None
 }
 
@@ -546,7 +554,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         preview = "(no output)".to_string();
                     }
                     if extra > 0 {
-                        preview.push_str(&format!(" … +{extra} lines"));
+                        preview.push_str(&format!(" {}", theme::more_lines(extra)));
                     }
                     let body = if is_error {
                         theme::paint_hex(theme::ERROR, &preview, color)
@@ -1009,6 +1017,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "Glob" => ("Find".into(), search_target(input, cwd)),
         "WebFetch" => ("Fetch".into(), input_str(input, "url").to_string()),
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
+        "Browser" => ("Browser".into(), crate::tools::browser::call_label(input)),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         // Its result shows the mission; raw criteria JSON says nothing here.
@@ -1026,11 +1035,24 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "ExitPlanMode" => ("Exit plan mode".into(), String::new()),
         "ToolSearch" => ("ToolSearch".into(), flat(input_str(input, "query"))),
         "MemorySearch" => ("Recall".into(), format!("\"{}\"", flat(input_str(input, "query")))),
+        "History" => ("History".into(), {
+            let action = input_str(input, "action");
+            let detail = ["id", "pattern"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");
+            if detail.is_empty() { action.to_string() } else { format!("{action} · {}", flat(detail)) }
+        }),
+        "CodeMap" => ("CodeMap".into(), input.get("focus").and_then(|f| f.as_array()).map(|f| f.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
+        "FieldNotes" => ("Field notes".into(), {
+            let action = input_str(input, "action");
+            let key = [input_str(input, "domain"), input_str(input, "topic")].iter().filter(|v| !v.is_empty()).cloned().collect::<Vec<_>>().join("/");
+            let detail = if key.is_empty() { flat(input_str(input, "query")) } else { key };
+            if detail.is_empty() { action.to_string() } else { format!("{action} · {detail}") }
+        }),
         "Memory" => ("Memory".into(), {
             let action = input_str(input, "action").replace('_', " ");
             let detail = ["text", "title", "key", "tried", "id"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");
             if detail.is_empty() { action } else { format!("{action} · {}", flat(detail)) }
         }),
+        other if crate::tools::registry::find(other).is_some() => crate::tools::registry::label(other, input).unwrap_or_default(),
         _ => {
             let verb = match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
                 Some((server, tool)) => format!("{server} - {tool} (MCP)"),
@@ -1171,6 +1193,7 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
             }
         }
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
+        "FieldNotes" => tool_label(name, input, Path::new(""), false).1,
         _ => permission_target(name, input),
     }
 }
@@ -1314,7 +1337,7 @@ fn collapse_tail(mut rows: Vec<String>, max: usize, color: bool) -> Vec<String> 
 fn collapse_hint(hidden: usize, color: bool) -> String {
     theme::paint_hex(
         theme::MUTED,
-        &format!("{} +{hidden} lines {COLLAPSE_HINT}", theme::glyph::ELLIPSIS),
+        &format!("{} {COLLAPSE_HINT}", theme::more_lines(hidden)),
         color,
     )
 }
@@ -1370,7 +1393,12 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "GoalUpdate" => goal_rows(ctx),
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
+        "Browser" => vec![theme::paint_hex(theme::TEXT, &clip(&crate::tools::browser::result_summary(out), ctx.width), ctx.color)],
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
+        // These outputs are instructions to the model; the user sees what changed.
+        "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],
+        "ExitPlanMode" if out.contains("auto-accepted") => vec![ctx.muted("Plan approved · edits auto-accepted")],
+        "ExitPlanMode" => vec![ctx.muted("Plan approved")],
         "Agent" if output.starts_with("Queued background agent") => {
             vec![ctx.muted("Queued · starts when a model slot frees up")]
         }
@@ -1397,11 +1425,20 @@ fn error_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            let text = if i == 0 && !line.to_ascii_lowercase().starts_with("error") {
+            let mut text = if i == 0 && !line.to_ascii_lowercase().starts_with("error") {
                 format!("Error: {line}")
             } else {
                 line.clone()
             };
+            // Tool errors go on to tell the model what to try next; when
+            // the line does not fit, its first sentence (what happened) is
+            // the part for the user, instead of a cut-off half sentence.
+            if theme::str_width(&text) > ctx.width {
+                let end = sentence_end(&text);
+                if end < text.len() && theme::str_width(text[..end].trim_end_matches('.')) <= ctx.width {
+                    text = text[..end].trim_end_matches('.').to_string();
+                }
+            }
             theme::paint_hex(theme::ERROR, &clip(&text, ctx.width), ctx.color)
         })
         .collect();
@@ -1814,13 +1851,13 @@ fn bash_rows(ctx: &ResultCtx, out: &str, is_error: bool) -> Vec<String> {
     let mut structured = false;
     for line in out.lines() {
         match line.trim_end() {
-            "stdout:" => {
-                stderr = false;
-                structured = true;
-                continue;
-            }
-            "stderr:" => {
-                stderr = true;
+            marker @ ("stdout:" | "stderr:") => {
+                // The blank row before a section marker separates the
+                // sections; inside one block it would read as a gap.
+                while rows.last().map(|r| theme::visible_width(r) == 0).unwrap_or(false) {
+                    rows.pop();
+                }
+                stderr = marker == "stderr:";
                 structured = true;
                 continue;
             }
@@ -2401,7 +2438,11 @@ fn wrap_styled(chars: &[(char, Style)], width: usize) -> Vec<StyledChars> {
             return;
         }
         let space = usize::from(!current.is_empty());
-        if *current_w + space + *word_w > width && !current.is_empty() {
+        // Chinese/Japanese runs may break before any character, so they
+        // fill the row instead of moving whole to the next one.
+        let first = word[0].0;
+        let fills = theme::breaks_anywhere(first) && *current_w + space + theme::char_width(first) <= width;
+        if *current_w + space + *word_w > width && !current.is_empty() && !fills {
             lines.push(std::mem::take(current));
             *current_w = 0;
         }
@@ -2898,6 +2939,7 @@ fn close_inline(partial: &str) -> String {
 
 /// Streaming markdown renderer for one assistant message. Lines go in, styled
 /// rows (each with its 2-column prefix) come out.
+#[derive(Clone, PartialEq)]
 struct Markdown {
     width: usize,
     color: bool,
@@ -3096,6 +3138,17 @@ impl Markdown {
 
     /// Rows previewing a partial line (and any buffered table) without
     /// changing state, for the live region.
+    /// True when [`Markdown::preview`] of `partial` is that of an empty line
+    /// (the buffered table, if any).
+    fn preview_ignores(&self, partial: &str) -> bool {
+        let trimmed = partial.trim_start();
+        partial.trim().is_empty()
+            || (self.code_lang.is_none()
+                && !trimmed.starts_with("```")
+                && !trimmed.starts_with("~~~")
+                && (trimmed.starts_with('|') || is_bare_marker(trimmed)))
+    }
+
     fn preview(&self, partial: &str) -> Vec<String> {
         let mut probe = Markdown {
             width: self.width,
@@ -3134,7 +3187,7 @@ impl Markdown {
 /// rows, rules, lead-ins ending in `:`, and filler openers ("I have
 /// everything I need.", "Let me…", "Now…", "Done.") say less than what
 /// follows, so they are skipped (sentence by sentence within a line).
-fn report_preview(lines: &[String]) -> Option<String> {
+pub(crate) fn report_preview(lines: &[String]) -> Option<String> {
     const FILLER: &[&str] = &[
         "i'll ", "i will ", "i have everything", "i have enough", "i have all", "i've gathered", "i now have",
         "i'm ready", "i am ready", "let me ", "let's ", "now ", "now,", "done", "ok", "okay", "great", "alright",
@@ -3375,6 +3428,20 @@ pub fn markdown_body(text: &str, width: usize, color: bool) -> Vec<String> {
     rows
 }
 
+/// `  ⚠ message` / `  · message` rows: wrapped with a hanging indent under the
+/// text, never cut (a notice's last words are often what to do next).
+pub fn notice_rows(mark: &str, text: &str, hex: &str, width: usize, color: bool) -> Vec<String> {
+    let room = width.saturating_sub(4).max(20);
+    theme::wrap_plain(text, room)
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let lead = if i == 0 { mark } else { " " };
+            format!("  {lead} {}", theme::paint_hex(hex, &part, color))
+        })
+        .collect()
+}
+
 /// Layout width of scrollback blocks: the content width, one column short of
 /// the terminal edge, so streamed prose shown in the live region is never
 /// clipped with `…` and rows never fill the last column.
@@ -3472,6 +3539,30 @@ struct InteractiveUi {
     /// The last printed block is a call still waiting for its result (or
     /// nothing was printed): a closing line hangs under it.
     hangs: bool,
+    /// The live preview of the partial line, kept until its input changes:
+    /// the live region is redrawn on every tick, and a long line or a
+    /// buffered table is expensive to lay out again.
+    preview_cache: Option<PreviewCache>,
+}
+
+/// A laid-out preview and exactly what it was laid out from.
+struct PreviewCache {
+    md: Markdown,
+    partial: String,
+    rows: Vec<String>,
+}
+
+/// The preview of `partial` under `md`, laid out again only when either
+/// changed since the last call.
+fn cached_preview<'a>(cache: &'a mut Option<PreviewCache>, md: &Markdown, partial: &str) -> &'a [String] {
+    // A blank partial line or an unfinished table row shows the buffered
+    // table alone, whatever its text: one layout serves every token of it.
+    let partial = if md.preview_ignores(partial) { "" } else { partial };
+    let fresh = cache.as_ref().is_some_and(|c| c.partial == partial && c.md == *md);
+    if !fresh {
+        *cache = Some(PreviewCache { md: md.clone(), partial: partial.to_string(), rows: md.preview(partial) });
+    }
+    &cache.as_ref().expect("filled above").rows
 }
 
 /// Where an [`InteractiveUi`] prints finished blocks. The main view writes
@@ -3518,6 +3609,7 @@ impl InteractiveUi {
             stop_hint: "esc to interrupt",
             verb_override: None,
             hangs: true,
+            preview_cache: None,
         }
     }
 
@@ -3678,7 +3770,18 @@ impl InteractiveUi {
         }
     }
 
+    /// Streamed prose is laid out at the width of the moment, so a resize
+    /// mid-reply wraps the rest of it to the new width (rows printed
+    /// earlier are the terminal's to reflow).
+    fn sync_text_width(&mut self) {
+        let width = self.width();
+        if let Some(md) = self.md.as_mut() {
+            md.width = width;
+        }
+    }
+
     fn emit_text_line(&mut self, line: &str) {
+        self.sync_text_width();
         let Some(md) = self.md.as_mut() else { return };
         let first = md.bullet_pending;
         let rows = md.push_line(line);
@@ -3700,6 +3803,7 @@ impl InteractiveUi {
         if !rest.trim().is_empty() {
             self.emit_text_line(&rest);
         }
+        self.sync_text_width();
         if let Some(mut md) = self.md.take() {
             let first = md.bullet_pending;
             let rows = md.finish();
@@ -4186,12 +4290,9 @@ impl InteractiveUi {
             self.end_text();
             let color = self.color;
             let text = format!("{reason} mid-reply · the partial reply above was discarded and will be regenerated");
-            let row = format!(
-                "  {} {}",
-                theme::paint_hex(theme::WARNING, theme::glyph::WARN, color),
-                theme::paint_hex(theme::MUTED, &clip(&text, self.width().saturating_sub(4)), color)
-            );
-            self.print_block(&[row]);
+            let mark = theme::paint_hex(theme::WARNING, theme::glyph::WARN, color);
+            let rows = notice_rows(&mark, &text, theme::MUTED, self.width(), color);
+            self.print_block(&rows);
         }
         self.retry = Some((reason.to_string(), attempt, self.now() + Duration::from_millis(delay_ms)));
     }
@@ -4233,6 +4334,12 @@ impl InteractiveUi {
             self.print_block(&rows);
             return;
         }
+        if let Some(text) = message.strip_prefix(crate::polish::POLISHED_NOTICE) {
+            // Under the steer it polished, as part of that block.
+            let rows = crate::polish::polished_rows(text, self.width(), color);
+            self.print_rows(&rows);
+            return;
+        }
         if let Some(rest) = message.strip_prefix("Steering applied") {
             // The `> steer` echo already shows what changed; just settle state.
             self.end_thinking();
@@ -4254,23 +4361,13 @@ impl InteractiveUi {
         let warn = ["warning", "failed", "error", "could not", "skipped", "blocked"]
             .iter()
             .any(|w| lower.contains(w));
-        // Wrapped, never cut: a notice's last words are often what to do next.
-        let width = self.width().saturating_sub(4).max(20);
-        let rows: Vec<String> = theme::wrap_plain(&flat(message), width)
-            .into_iter()
-            .enumerate()
-            .map(|(i, part)| {
-                let lead = if i > 0 {
-                    " ".to_string()
-                } else if warn {
-                    theme::paint_hex(theme::WARNING, theme::glyph::WARN, color)
-                } else {
-                    theme::paint_hex(theme::MUTED, theme::glyph::DOT, color)
-                };
-                let hex = if warn { theme::TEXT } else { theme::MUTED };
-                format!("  {lead} {}", theme::paint_hex(hex, &part, color))
-            })
-            .collect();
+        let mark = if warn {
+            theme::paint_hex(theme::WARNING, theme::glyph::WARN, color)
+        } else {
+            theme::paint_hex(theme::MUTED, theme::glyph::DOT, color)
+        };
+        let hex = if warn { theme::TEXT } else { theme::MUTED };
+        let rows = notice_rows(&mark, &flat(message), hex, self.width(), color);
         self.print_block(&rows);
     }
 
@@ -4740,8 +4837,9 @@ impl InteractiveUi {
         let color = self.color;
         self.queued_steers = queued.len();
         let mut rows: Vec<String> = Vec::new();
+        self.sync_text_width();
         if let Some(md) = self.md.as_ref() {
-            let preview = md.preview(&self.text_buf);
+            let preview = cached_preview(&mut self.preview_cache, md, &self.text_buf);
             let max = (height / 3).max(3);
             let skip = preview.len().saturating_sub(max);
             if !preview.is_empty() && md.bullet_pending {
@@ -4749,7 +4847,7 @@ impl InteractiveUi {
             } else if !preview.is_empty() && md.pending_blank {
                 rows.push(String::new());
             }
-            rows.extend(preview.into_iter().skip(skip));
+            rows.extend(preview.iter().skip(skip).cloned());
         }
         rows.extend(self.running_tool_rows(width));
         rows.push(String::new());
@@ -4880,17 +4978,35 @@ impl InteractiveUi {
     }
 }
 
+/// The live region is redrawn at most this often while events stream in
+/// (about 30 frames a second): a fast model sends hundreds of tokens a
+/// second, and redrawing the whole region for each one costs CPU here and
+/// in the terminal for no visible gain. Anything printed to scrollback is
+/// drawn under at once.
+const FRAME: Duration = Duration::from_millis(33);
+
 async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
     crate::input::begin_live_region();
     screen::configure(&opts);
     let mut ui = InteractiveUi::new(opts);
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // When the live region was last drawn, whether events since then still
+    // wait to be drawn, and when the last event came.
+    let mut drawn_at = tokio::time::Instant::now();
+    let mut pending = false;
+    let mut event_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
             maybe = rx.recv() => {
                 match maybe {
                     Some(event) => {
+                        let seq = ui.seq();
+                        // The first event after a quiet spell (the reply's
+                        // first token, a tool starting) shows at once; only a
+                        // sustained stream waits for frames.
+                        let quiet = event_at.elapsed() >= FRAME;
+                        event_at = tokio::time::Instant::now();
                         if ui.handle_event(event) {
                             break;
                         }
@@ -4905,13 +5021,33 @@ async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: 
                         if done {
                             break;
                         }
-                        ui.refresh_live();
+                        // Scrollback changed: the region under it shows what
+                        // was just printed, so draw it now. Otherwise wait for
+                        // the next frame.
+                        if quiet || ui.seq() != seq || drawn_at.elapsed() >= FRAME {
+                            ui.refresh_live();
+                            drawn_at = tokio::time::Instant::now();
+                            pending = false;
+                        } else {
+                            pending = true;
+                        }
                     }
                     None => break,
                 }
             }
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(drawn_at + FRAME), if pending => {
                 ui.refresh_live();
+                drawn_at = tokio::time::Instant::now();
+                pending = false;
+            }
+            // The spinner and timers move on their own (skipped when a frame
+            // was just drawn).
+            _ = ticker.tick() => {
+                if drawn_at.elapsed() >= FRAME {
+                    ui.refresh_live();
+                    drawn_at = tokio::time::Instant::now();
+                    pending = false;
+                }
             }
         }
     }
@@ -5259,6 +5395,14 @@ mod tests {
     }
 
     #[test]
+    fn command_line_errors_put_the_next_step_on_its_own_line() {
+        let block = error_block("the daemon is not running", &[], false);
+        assert_eq!(block, "  ✗ The daemon is not running\n    Start it with `meccha daemon start`\n");
+        let block = error_block("No saved session in this directory", &[], false);
+        assert!(block.ends_with("    Sessions from every directory: `meccha sessions list --all`\n"), "{block}");
+    }
+
+    #[test]
     fn collapse_hint_is_exact_and_skips_single_line() {
         let rows: Vec<String> = (0..5).map(|i| i.to_string()).collect();
         let out = collapse(rows.clone(), 3, false);
@@ -5308,9 +5452,44 @@ mod tests {
         let out = "stdout:\n1\n2\n3\n4\n5\n6\n\nstderr:\nboom\n\nExit code: 2";
         let rows = bash_rows(&ctx, out, true);
         assert_eq!(rows[0], "Error: Exit code 2");
-        // The tail (where the verdict is) stays visible; the head collapses.
-        assert_eq!(rows[1], "… +5 lines (ctrl+o to expand)");
+        // The tail (where the verdict is) stays visible; the head collapses
+        // (the blank row between stdout and stderr is not output).
+        assert_eq!(rows[1], "… +4 lines (ctrl+o to expand)");
         assert_eq!(rows.last().unwrap(), "boom");
+    }
+
+    #[test]
+    fn stdout_and_stderr_read_as_one_block_without_a_gap() {
+        let input = serde_json::json!({"command": "x"});
+        let ctx = ResultCtx { name: "Bash", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
+        let rows = bash_rows(&ctx, "stdout:\nbuilding\n\nstderr:\nerror[E0425]: cannot find value x\n\nExit code: 101", true);
+        assert_eq!(rows, vec!["Error: Exit code 101", "building", "error[E0425]: cannot find value x"]);
+        // Blank lines the command itself printed stay.
+        let rows = bash_rows(&ctx, "stdout:\na\n\nb\n\nExit code: 0", false);
+        assert_eq!(rows, vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn plan_tools_show_the_mode_change_not_the_models_instructions() {
+        let input = serde_json::json!({});
+        let ctx = |name| ResultCtx { name, input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
+        let rows = tool_result_rows(&ctx("EnterPlanMode"), "Plan mode is now on. Explore and produce a concrete plan. Do not edit files.", false);
+        assert_eq!(rows, vec!["  ⎿  Plan mode on · no edits until the plan is approved"]);
+        let approved = "Plan approved. Plan mode is off and file edits are auto-accepted. Implement the plan.";
+        assert_eq!(tool_result_rows(&ctx("ExitPlanMode"), approved, false), vec!["  ⎿  Plan approved · edits auto-accepted"]);
+        assert!(rows.iter().all(|r| !r.contains('…')));
+    }
+
+    #[test]
+    fn long_tool_errors_show_what_happened_not_a_cut_sentence() {
+        let input = serde_json::json!({"file_path": "/w/app.py"});
+        let ctx = ResultCtx { name: "Edit", input: &input, cwd: Path::new("/w"), width: 60, verbose: false, color: false };
+        let rows = error_rows(&ctx, "old_string was not found in app.py. Read the file again and copy the text exactly, including whitespace.");
+        assert_eq!(rows, vec!["Error: old_string was not found in app.py"]);
+        // A short error is shown whole; one with no sentence break is cut.
+        assert_eq!(error_rows(&ctx, "Permission denied. Try again."), vec!["Error: Permission denied. Try again."]);
+        let long = "x".repeat(100);
+        assert!(error_rows(&ctx, &long)[0].ends_with('…'));
     }
 
     #[test]
@@ -5422,6 +5601,19 @@ mod tests {
     }
 
     #[test]
+    fn japanese_prose_continues_on_the_same_row_as_the_latin_before_it() {
+        let chars = parse_inline("Unicode check: 日本語のテキストが正しく折り返されるか確認します。", Style::default());
+        let lines = wrap_styled(&chars, 30);
+        let texts: Vec<String> = lines.iter().map(|l| l.iter().map(|(c, _)| *c).collect()).collect();
+        assert!(texts[0].starts_with("Unicode check: 日本"), "{texts:?}");
+        assert!(texts.iter().all(|t| theme::str_width(t) <= 30), "{texts:?}");
+        // Spaced words still wrap whole.
+        let chars = parse_inline("alpha beta gamma", Style::default());
+        let texts: Vec<String> = wrap_styled(&chars, 12).iter().map(|l| l.iter().map(|(c, _)| *c).collect()).collect();
+        assert_eq!(texts, vec!["alpha beta", "gamma"]);
+    }
+
+    #[test]
     fn markdown_lists_hang_and_nest() {
         let mut md = Markdown::new(30, false);
         let rows = md.push_line("- first item that is long enough to wrap around");
@@ -5524,6 +5716,93 @@ mod tests {
             color: false,
             cwd: PathBuf::from("/w"),
         })
+    }
+
+    /// The mid-reply warning says what happens next, so it wraps instead
+    /// of being cut at narrow widths.
+    #[test]
+    fn mid_reply_warning_wraps_instead_of_being_cut() {
+        let opts = RenderOptions {
+            format: OutputFormat::Text,
+            include_partial: false,
+            verbose: false,
+            interactive: true,
+            color: false,
+            cwd: PathBuf::from("/w"),
+        };
+        let mut ui = InteractiveUi::with_sink(opts, Sink::Buffer { rows: Vec::new(), seq: 0, width: 60 });
+        ui.handle_event(AgentEvent::TextDelta("Partial answer".into()));
+        ui.retrying(3, 1000, "Connection lost", true);
+        let Sink::Buffer { rows, .. } = &ui.sink else { unreachable!() };
+        let text: String = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("will be regenerated"), "{rows:#?}");
+        assert!(!text.contains('…'), "{rows:#?}");
+        assert!(rows.iter().all(|r| theme::visible_width(r) <= 60), "{rows:#?}");
+        let warn = rows.iter().position(|r| r.contains("⚠")).unwrap();
+        assert!(rows[warn + 1].starts_with("    "), "hanging indent: {rows:#?}");
+    }
+
+    /// A resize mid-reply: the lines streamed after it wrap to the new
+    /// width instead of the width the reply started at.
+    #[test]
+    fn streamed_prose_follows_a_resize_mid_reply() {
+        let opts = RenderOptions {
+            format: OutputFormat::Text,
+            include_partial: false,
+            verbose: false,
+            interactive: true,
+            color: false,
+            cwd: PathBuf::from("/w"),
+        };
+        let mut ui = InteractiveUi::with_sink(opts, Sink::Buffer { rows: Vec::new(), seq: 0, width: 100 });
+        let line = "Step one touches src/mod_1.rs and explains why it matters for the overall design of the system.\n";
+        ui.handle_event(AgentEvent::TextDelta(line.into()));
+        if let Sink::Buffer { width, .. } = &mut ui.sink {
+            *width = 50;
+        }
+        ui.handle_event(AgentEvent::TextDelta(line.replace("one", "two")));
+        ui.handle_event(AgentEvent::TextDelta("Done.".into()));
+        ui.end_text();
+        let Sink::Buffer { rows, .. } = &ui.sink else { unreachable!() };
+        let two = rows.iter().position(|r| r.contains("Step two")).expect("second line");
+        assert!(rows[two..].iter().all(|r| theme::visible_width(r) <= 50), "{rows:#?}");
+        assert!(rows[..two].iter().any(|r| theme::visible_width(r) > 50), "{rows:#?}");
+    }
+
+    /// The live preview is laid out once per change of its input, and what
+    /// it shows is what a fresh layout shows, at every streamed character.
+    #[test]
+    fn cached_preview_matches_a_fresh_layout_at_every_step() {
+        let doc = "Intro with **bold**, `code` and a [link](http://x.y) that runs long enough to wrap.\n\n\
+                   | name | value |\n|------|-------|\n| one | 1 |\n| two | 2 |\n\n\
+                   After the table.\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\
+                   - item one\n  - nested *item*\n1. first\n\n> quoted\n";
+        for color in [false, true] {
+            let opts = RenderOptions {
+                format: OutputFormat::Text,
+                include_partial: false,
+                verbose: false,
+                interactive: true,
+                color,
+                cwd: PathBuf::from("/w"),
+            };
+            let mut ui = InteractiveUi::with_sink(opts, Sink::Buffer { rows: Vec::new(), seq: 0, width: 40 });
+            let mut table_rows_seen = false;
+            for ch in doc.chars() {
+                ui.handle_event(AgentEvent::TextDelta(ch.to_string()));
+                let Some(md) = ui.md.as_ref() else { continue };
+                for _ in 0..2 {
+                    let cached = cached_preview(&mut ui.preview_cache, md, &ui.text_buf).to_vec();
+                    assert_eq!(cached, md.preview(&ui.text_buf), "after {:?}", ui.text_buf);
+                }
+                if ui.text_buf.starts_with("| t") {
+                    // Every token of an unfinished table row shares one layout.
+                    table_rows_seen = true;
+                    assert_eq!(ui.preview_cache.as_ref().unwrap().partial, "");
+                }
+            }
+            assert!(table_rows_seen);
+        }
     }
 
     /// An interrupted subagent whose Task row went to scrollback above its

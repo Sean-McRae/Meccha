@@ -338,6 +338,16 @@ pub fn char_width(ch: char) -> usize {
     unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
 }
 
+/// Chinese and Japanese text has no spaces between words: a line may break
+/// before any ideograph, kana or full-width form, so a run of it fills the
+/// row instead of jumping whole to the next one. (Korean uses spaces and
+/// wraps at them like Latin text.)
+pub fn breaks_anywhere(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2E80..=0x2FDF | 0x3000..=0x303F | 0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
+}
+
 /// Display columns of plain text (no ANSI).
 pub fn str_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
@@ -456,7 +466,10 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
                         current.push(' ');
                     }
                     current.extend(chars.drain(..));
-                } else if current.is_empty() {
+                } else if current.is_empty() || (breaks_anywhere(chars[0]) && char_width(chars[0]) <= room) {
+                    if space == 1 {
+                        current.push(' ');
+                    }
                     let mut used = 0usize;
                     let mut take = 0usize;
                     for c in &chars {
@@ -482,6 +495,82 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     }
     if lines.is_empty() {
         lines.push(String::new());
+    }
+    lines
+}
+
+/// Wrap a hint or status message: between its ` · ` segments first (no row
+/// ends in a separator), then between words, and never inside a `code`
+/// span, so a command such as `meccha config set-provider` is never split
+/// across rows. Only a single word wider than the row is broken.
+pub fn wrap_hint(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for segment in text.split(" · ") {
+        let candidate = if current.is_empty() { segment.to_string() } else { format!("{current} · {segment}") };
+        if str_width(&candidate) <= width {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if str_width(segment) <= width {
+            current = segment.to_string();
+            continue;
+        }
+        let mut rows = wrap_words_keeping_code(segment, width);
+        current = rows.pop().unwrap_or_default();
+        lines.extend(rows);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Greedy word wrap where a `code span` (spaces included) is one word.
+fn wrap_words_keeping_code(text: &str, width: usize) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_code = false;
+    for ch in text.chars() {
+        if ch == '`' {
+            in_code = !in_code;
+        }
+        if ch == ' ' && !in_code {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        word.push(ch);
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in words {
+        let candidate = if current.is_empty() { word.clone() } else { format!("{current} {word}") };
+        if str_width(&candidate) <= width {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if str_width(&word) <= width {
+            current = word;
+        } else {
+            let mut parts = wrap_plain(&word, width);
+            current = parts.pop().unwrap_or_default();
+            lines.extend(parts);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
     }
     lines
 }
@@ -847,6 +936,38 @@ mod tests {
     use super::wrap_verbatim;
 
     #[test]
+    fn hints_wrap_between_segments_and_never_inside_a_command() {
+        let text = "No provider configured · export ANTHROPIC_API_KEY, or run meccha config set-provider";
+        assert_eq!(
+            super::wrap_hint(text, 74),
+            vec!["No provider configured", "export ANTHROPIC_API_KEY, or run meccha config set-provider"]
+        );
+        let text = "Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session";
+        let rows = super::wrap_hint(text, 60);
+        assert!(rows.iter().any(|r| r.contains("`meccha evolve --apply`")), "{rows:?}");
+        assert!(rows.iter().all(|r| super::str_width(r) <= 60), "{rows:?}");
+        assert_eq!(super::wrap_hint("short", 40), vec!["short"]);
+    }
+
+    #[test]
+    fn cjk_runs_fill_the_row_instead_of_jumping_to_the_next() {
+        let rows = super::wrap_plain("Unicode check: 日本語のテキストが正しく折り返されるか確認します", 30);
+        assert!(rows[0].starts_with("Unicode check: 日本"), "{rows:?}");
+        assert!(rows.iter().all(|r| super::str_width(r) <= 30), "{rows:?}");
+        assert_eq!(rows.concat().replace(' ', ""), "Unicodecheck:日本語のテキストが正しく折り返されるか確認します");
+        // Latin words still move whole to the next row.
+        assert_eq!(super::wrap_plain("alpha beta gamma", 12), vec!["alpha beta", "gamma"]);
+        // Korean wraps at its spaces.
+        assert_eq!(super::wrap_plain("안녕하세요 세계입니다", 12), vec!["안녕하세요", "세계입니다"]);
+    }
+
+    #[test]
+    fn collapsed_counts_read_in_the_singular_for_one_line() {
+        assert_eq!(super::more_lines(1), "… +1 line");
+        assert_eq!(super::more_lines(12), "… +12 lines");
+    }
+
+    #[test]
     fn verbatim_wrap_keeps_spacing_and_hangs() {
         let code = "python3 - <<'PY'\nimport sys\n\nfor x in y:\n    if  x:\n\tprint(x)\nPY";
         assert_eq!(
@@ -1020,7 +1141,7 @@ fn status_line(mark: Option<(&str, &str)>, tint: Option<&str>, message: &str, co
         return format!("{lead}{}\n", paint(message));
     }
     let mut out = String::new();
-    for (index, part) in message.lines().flat_map(|line| wrap_plain(line, room)).enumerate() {
+    for (index, part) in message.lines().flat_map(|line| wrap_hint(line, room)).enumerate() {
         if index == 0 {
             out.push_str(&lead);
         } else {
@@ -1052,6 +1173,21 @@ pub fn hint_rows(text: &str, width: usize, color: bool) -> Vec<String> {
             out
         })
         .collect()
+}
+
+/// The first sentence of a description (up to the first `. `), without the
+/// closing period: list rows say what a thing is, not its usage notes.
+pub fn first_sentence(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.find(". ") {
+        Some(i) => flat[..i].to_string(),
+        None => flat.trim_end_matches('.').to_string(),
+    }
+}
+
+/// `… +N lines` (`… +1 line`): how much a collapsed block hides.
+pub fn more_lines(hidden: usize) -> String {
+    format!("{} +{hidden} {}", glyph::ELLIPSIS, if hidden == 1 { "line" } else { "lines" })
 }
 
 /// A section heading: bold text, no decoration.

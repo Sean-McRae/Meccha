@@ -90,7 +90,22 @@ impl Daemon {
             .find(|x| x.id.eq_ignore_ascii_case(q) && (x.is_pending() || x.status == "decided"))
             .cloned()
             .ok_or_else(|| anyhow!("no open question {q} in that mission"))?;
-        crate::mission::answer(&session, &question.id, text);
+        // A reply in the question's thread on the mission's Talk store (the
+        // mission reads it at its next step, now or when it wakes); a
+        // mission whose agent is bound here gets it the same way.
+        let store = crate::talk::store_for(&record.cwd);
+        match crate::talk::question_thread(&store, &question.id, &question.asked_at) {
+            Some(thread) => {
+                store.post(crate::talk::Post {
+                    author: crate::talk::YOU.into(),
+                    text: text.to_string(),
+                    reply_to: Some(thread),
+                    data: Some(crate::talk::Data::Answer { question: question.id.clone(), answer: text.to_string() }),
+                    ..Default::default()
+                })?;
+            }
+            None => crate::mission::answer(&session, &question.id, text)?,
+        }
         self.update(id, |r| r.event("answer", format!("{} answered by the human: {text}", question.id)));
         if !self.live.lock().unwrap().contains_key(id) {
             self.update(id, |r| {

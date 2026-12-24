@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>keypoll slow</title>
+<style>body { margin: 0; background: #111; color: #eee; font: 14px monospace; } #log { padding: 16px; }</style>
+<div id="log">0 presses seen by the frame poller</div>
+<script>
+  // keypoll.html's input model on a page whose frame loop runs at ~25fps:
+  // every animation frame burns ~40ms of main-thread time (a heavy game or
+  // emulator under load), so a key held for one 60fps frame can fall
+  // entirely between two polls. Counts land in window.__pyris and the DOM.
+  const down = {};
+  window.__pyris = { seen: 0, events: 0, frames: 0 };
+  window.addEventListener('keydown', (e) => { if (e.isTrusted) { down[e.key] = true; window.__pyris.events++; } }, true);
+  window.addEventListener('keyup', (e) => { if (e.isTrusted) { down[e.key] = false; } }, true);
+  let wasDown = false;
+  function tick() {
+    const now = !!down['z'];
+    if (now && !wasDown) { window.__pyris.seen++; document.getElementById('log').textContent = window.__pyris.seen + ' presses seen by the frame poller'; }
+    wasDown = now;
+    window.__pyris.frames++;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 40) { /* busy frame */ }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>

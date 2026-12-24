@@ -580,6 +580,70 @@ Long-running work in the transcript:
   `> prompt` (or `! cmd` / `# lesson` with a tinted marker) in muted text on a
   faint full-width band. Slash-command output follows after one blank line.
 
+### Prompt polish (`src/polish.rs`, `src/interactive/polish_ui.rs`)
+
+Whatever is typed is translated into a clear prompt before the agent reads
+it. The translation keeps the intent and every concrete detail (names,
+paths, `@mentions`, numbers, quotes, code, constraints) and the stated
+priority and certainty. It puts lay or vague wording in the precise terms of
+the request's own field, and resolves "it", "that file" and "make it better"
+from the conversation (its newest turns and tool targets) and the project
+(a shallow list of its files). It never adds requirements. Anything it
+cannot resolve stays as written and ends as an `Open question: …` line,
+never a guess.
+
+- Proportion is a rule, not a style. A small ask stays one or two sentences.
+  A few parts get a short paragraph or a short list. Only a large,
+  many-part ask gets a goal line and a compact list. Headings, preamble and
+  specs for small asks are never added. The word budget grows with the
+  task (`word_budget`). A translation over twice its budget is rejected as
+  inflated, and so is one that adds headings or turns a small ask into a
+  list. "Better" means better at what already exists: a vague ask never
+  becomes licence for new features.
+- Skipped without a model call: slash commands, `!` and `#` lines, short
+  replies (`yes`, `continue`, `2`), messages that are already well formed
+  and specific (`looks_clean`), and messages over 12,000 characters. Vague
+  words ("it", "better", "fix", "again") make a message eligible however
+  short it is.
+- The echo is what was typed (`> make it better`). While the translation
+  runs, the live row reads `✻ Polishing prompt… (2s · esc to send as
+  typed)`. Esc sends the prompt as typed (`⎿  Sent as typed`). When the
+  translation is done, one muted block sits under the echo:
+  `⎿  Polished · Improve the error messages in src/cli.rs: …` (at most six
+  rows, then `… +N lines (ctrl+o to expand)`). Skips and `UNCHANGED`
+  answers print nothing.
+- The agent receives the polished text and, as a second block, the original
+  verbatim in `<original_message>`, with a note that the original is what
+  the person meant. Titles and `/rewind` read the polished text
+  (`Message::prompt_text` skips the tagged block); ↑ history keeps what was
+  typed. The transcript viewer shows both.
+- Fenced code is held out of the translation (`[[code N]]`) and put back
+  verbatim; paste chips stay collapsed while it runs and are expanded
+  after. A reply that drops a code block or a paste is rejected. Any other
+  missing detail is appended as `Exact details from the original: …`.
+- Steers typed during a turn, `/quick` requests and messages to a sleeping
+  daemon mission are polished the same way when they are delivered. The
+  translation has a 10-second budget there, and there is no preview. Under the
+  `> steer` row, a `⎿  Polished · …` row shows what was sent.
+- Failure never blocks a message. Errors, timeouts (15s by default),
+  empty or inflated replies all send the original, with one muted
+  `⎿  Sent as typed · polish failed: <reason>` row.
+- `/polish` picks the mode: `on` (default: polish, show it, send), `preview`
+  (show the whole polished text, then `Send polished` / `Edit polished`
+  (into the composer, sent as edited with the original attached) /
+  `Send as typed`; Esc returns the typed prompt to the composer), and `off`.
+  `/polish plain` rewrites the last answer in plain words for a person
+  (outcome first, every path and number kept). The mode is saved under
+  `polish` in the config, which also takes
+  `{"mode": "on", "model": "small", "timeoutSecs": 15, "steers": true}`.
+  `model` defaults to the session's model; `small` uses the provider's
+  `small_model`, or give a model id. The translation goes through the same
+  provider client as everything else, so it works with any provider.
+- Headless runs (`-p`, `--input-format`) are sent as given: scripts need
+  the bytes they wrote. Agent-to-agent asks call
+  `polish::polish_message(runtime, model, PolishKind::AgentAsk, text,
+  messages)` and send `polish::for_agent(polished, text)`.
+
 ## Command output
 
 Keys typed while a slash command runs are not echoed into the transcript;
@@ -589,9 +653,10 @@ opens gets the terminal as the user had it).
 Every slash command uses the same grammar (`views.rs`): a bold heading,
 key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
 value column; styled values such as `/doctor` checks wrap too) or
-two-column lists (`out_list`, one line each; below 60 columns each
-description goes on its own indented line under the name instead of being
-cut), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
+two-column lists (`out_list`, one line each; when the description column
+is narrower than 40 columns descriptions wrap inside it, and below 60
+columns each description goes on its own indented line under the name, so
+narrow terminals never cut them), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
 `/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`, `/config`) open an arrow-key
 picker with the current item marked `✓`; Esc changes nothing and prints
@@ -704,7 +769,9 @@ Permission and question dialogs are arrow-key menus:
   short word alone before it), without a leading `cd <cwd> &&`, with paths
   under the working directory shown relative, then its description
   (muted); Edit shows a
-  numbered diff with `DIFF_*_BG` bands; Write shows the new file (or a diff
+  numbered diff with `DIFF_*_BG` bands (when the text to replace is not in
+  the file: `⚠ The text to replace is not in app.py · this edit will fail`
+  in `WARNING`, then unnumbered `-`/`+` rows); Write shows the new file (or a diff
   when overwriting); plans render light markdown in full. Long previews end
   with `… +N lines (ctrl+o to expand)`; Ctrl+O shows the whole preview in a
   scrollable window (↑↓/PgUp/PgDn scroll, `12–40 of 52` status, Esc or
@@ -712,17 +779,22 @@ Permission and question dialogs are arrow-key menus:
   collapse`, so the mode is visible. The dialog always fits the screen height.
 - Focus starts on `Yes`; the pointer `❯` and focused label are `BRAND_BRIGHT`,
   numbers and descriptions `MUTED`.
-- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`
-  chooses Yes. Other letters (including `n`) jump to the note on the last
-  row and are typed into it.
+- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly. Other
+  letters (including `y` and `n`) jump to the note on the last row and are
+  typed into it, so `no, use make clean` + Enter denies with that note;
+  no letter ever approves. Typing already under way when the dialog opens
+  (keys less than 0.7s apart) keeps going to the composer draft, editing
+  keys included (Backspace, Ctrl+U/W/K/Y/A/E, Alt+B/F/D), so a half-typed
+  line is never split between the draft and the dialog.
 - Option 2 names the exact session grant, with the rule in `CODE_INLINE`:
   ``for `cargo test` commands`` (stored as `Bash(cargo test:*)`), ``for
   `python3 -m pytest` commands``, ``for `npm run build` commands``. The
   prefix is the program plus a following word that reads like a subcommand
   (not an option, path, or existing file), plus the script a runner
   subcommand names (`run`, `exec`, `x`); `python -m` keeps the module.
-  Interpreters, shells, wrappers (`sudo`, `xargs`, `env`), and destructive
-  programs are only granted `for this exact command`. A prefix also covers
+  Interpreters, shells, wrappers (`sudo`, `xargs`, `env`), destructive
+  programs, and segments led by a shell keyword or builtin (`for … done`,
+  `if … fi`, `exit 1`) are only granted `for this exact command`. A prefix also covers
   chains of the granted command with read-only commands (`cd <cwd> &&
   python3 -m pytest -q 2>&1 | tail -40`), but never file redirections or
   variable assignments. Other options: `Yes, allow all edits this session`
@@ -873,6 +945,13 @@ REPL:
   (`OPENAI_API_KEY` for an OpenAI provider, a configured `api_key_env`, or
   the config file when the key is written there), never another protocol's.
 - Quiet success: one `✓` line, optionally one muted follow-up line.
+- Follow-up and hint lines sit 4 columns in under a glyph line (2 under a
+  plain heading such as `No skills found`) and wrap to the terminal
+  between ` · ` segments and words, never inside a `` `command` `` span,
+  so the terminal never hard-wraps one mid-word; piped, they stay whole.
+  A next step belongs on the hint line, not in the error text
+  (`✗ The daemon is not running` / `Start it with `meccha daemon start``).
+  Rows have no trailing padding.
 - Lists are aligned tables with a muted header row; ids are shortened,
   times are relative (`2h ago`), long text is cut to the content width on
   a terminal and left whole when piped.
@@ -908,7 +987,7 @@ Two places, one list:
   `~/.config/meccha/MECCHA.md`) holds instructions people write: `/init`
   creates the project one, it is meant to be committed.
 - `.meccha/` is Meccha's private per-project state: `#` lessons
-  (`.meccha/lessons.jsonl`), topic notes the model keeps
+  (`.meccha/memory/notes/feedback.md`), topic notes the model keeps
   (`.meccha/memory/INDEX.md` loads; topics load on demand), skills, and
   subagent memory. When `.meccha/` exists inside a git work tree and
   nothing ignores it, Meccha adds `.meccha/` to the repository's
@@ -924,7 +1003,8 @@ Three stores, loaded global → project → local; where they disagree the
 project (and the code) wins:
 
 - global `<config dir>/memory/` (`MECCHA_CONFIG_DIR` honoured): user
-  preferences and machine facts only;
+  preferences and machine facts only, plus `fieldnotes/` (domain knowledge
+  from research, written by the FieldNotes tool; see Research);
 - project `.meccha/memory/`;
 - local `.meccha/memory.local/` (personal).
 
@@ -934,8 +1014,12 @@ Inside a store:
   harness (root agent): commands with exit codes (successful read-only
   inspections are skipped), `fail_to_pass` transitions, edits, subagent
   reports, ledger updates, the user's prompts and steers, register writes,
-  learnings, and, before every compaction, the transcript it summarizes.
-  Ids are `<session8>-<n>`, cited as `ep:<id>`.
+  learnings, skill uses, merges, upkeep, and, before every compaction, a
+  pointer to the exact messages it covers (`covers: {from, to}` in the
+  session log, the user's requests, the calls made, failures). Ids are
+  `<session8>-<n>`, cited as `ep:<id>`. A failed command also stores a
+  normalized error signature (`sig`, `sig_text`). An event given a
+  timestamp keeps it (imports, tests).
 - topic notes (`*.md`, `notes/*.md`): every Write/Edit/MultiEdit is stamped
   with frontmatter `updated` (harness clock), `sources` (re-hashed as
   `path@hash`), `derived_from`, `trust`, `status`. A note is `(stale?)` when
@@ -948,11 +1032,25 @@ Inside a store:
   dormant; supported/refuted need evidence), `deadends.jsonl`,
   `claims.jsonl`, `conflicts.jsonl`, `decisions/NNNN-title.md` (Nygard;
   superseding rewrites only the old record's `Status:` line). JSONL files
-  are event logs folded on read.
+  are event logs folded on read. Claims are bitemporal: `ts` is when a
+  value was recorded, `observed_at` when its evidence was observed (the
+  newest cited episode's time or source file's mtime), `supersedes` the
+  value it replaced; every earlier value stays searchable.
+- feedback: the user's lessons (`#`, `/learn`, `meccha evolve --lesson`)
+  are `- text (YYYY-MM-DD)` rows of `notes/feedback.md` (`type:
+  feedback`). An old `.meccha/lessons.jsonl` is moved there once and
+  renamed `lessons.jsonl.migrated`.
+- `rollups/YYYY-MM.md`: monthly digests written by idle upkeep;
+  searchable, never listed in the view.
 - `inbox/`: subagents' Memory calls (and their note proposals) land here;
   the root merges them (`Memory action=merge_inbox`, `/memory inbox`,
   consolidation). A claim that disagrees with the recorded value becomes an
-  open `CONFLICT` entry, never last-write-wins.
+  open `CONFLICT` entry, never last-write-wins. Every merge is a `merge`
+  episode with its inputs, outputs and rule; `Memory action=unmerge
+  id=ep:…` reverses one by appending (old claim value back or the key
+  withdrawn, its conflicts closed, dead ends withdrawn, decisions marked
+  retracted, questions dormant, proposals back in the inbox).
+  `inbox/skills/<name>/SKILL.md` holds learned-skill proposals.
 - `INDEX.md`: the only file the model curates for the prompt. Capped at 120
   lines / 10,000 bytes (settings `memory.indexMaxLines`/`indexMaxBytes`);
   a write over the cap that grows the file is refused with "merge or drop".
@@ -969,20 +1067,95 @@ Loaded view (system prompt, once per session, no timestamps): INDEX.md
 with flags appended to lines naming doubtful notes, then `### Open items`
 (open questions, open conflicts, accepted/proposed decision titles, pending
 inbox, doubtful notes, dead-end count; 12 per kind, `memory.viewPinned`),
-then `### Notes not in the index (most used first)` (8,
-`memory.viewNotes`). Falling out of the view never deletes anything.
+then `### Lessons from the user (notes/feedback.md; follow unless the user
+overrides them)` (the newest 30, `memory.viewFeedback`, within the index
+byte cap, with a count of older ones), then `### Notes not in the index
+(most used first)` (8, `memory.viewNotes`; dormant notes, rollups and
+feedback are not listed). Falling out of the view never deletes anything.
 
 Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
 built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
-registers, inbox and `.meccha/research/`, cached per file by size and
-mtime; `Memory` holds every register action in one schema.
+registers, inbox and `.meccha/research/`, plus the project's session logs
+with `scope: history`. Each file's documents and postings are cached by
+size and mtime (session logs are extended incrementally) and scoring walks
+the postings without copying the corpus. Long events and notes are indexed
+in chunks citing their record; the key field (id, path, title, register
+key) counts twice; a conservative suffix stem (`ing`, `ed`, `es`, `s`,
+ASCII only, four letters kept) joins inflections; learnings, dead ends,
+claims and fail→pass events are also found by the words of the events
+they cite. Superseded values and decisions rank at half weight, labelled
+`(superseded 2026-11-20 → "6543")`, unless the query looks back in time.
+Dates in the query (`2026-11`, `since 2026-12-01`, `before …`, `as of …`)
+or `since`/`until`/`as_of` filter by time; `as_of` returns the claim
+value current then. Hits scoring at least half the best are re-ranked by
+reciprocal rank fusion (k 60) with activation (note reads, recency;
+weight 0.25); near-duplicates (shingle Jaccard ≥ 0.8) fold into one hit
+with `(+N similar: ids)`. `Memory` holds every register action in one
+schema, including `unmerge` and `adopt_skill`. `History` (grep, show,
+sessions) reads the session logs: message n of a session is
+`h:<session8>:<n>`, a call's result `call:<tool_use_id>`; `show` returns
+the exact bytes, `grep` groups hits by the compaction that covered them
+and never inlines untrusted tool output. `CodeMap` ranks the project's
+definitions around a focus (files, identifiers): pure-Rust regex tags for
+Rust, Python, JS/TS, Go, Java/Kotlin/Scala/C#/Swift/Dart, C/C++, Ruby,
+PHP, shell, Lua, Elixir, Haskell and Zig, referencer→definer edges
+weighted as Aider's repo map, personalized PageRank, binary-searched to a
+token budget (default 1,024); tags are cached by size and mtime in
+`.meccha/cache/codemap.json`. No tree-sitter and no C toolchain.
+
+Just in time: rules with a `paths:` frontmatter no longer load at
+startup; they, and `MECCHA.md`/`AGENTS.md` in subdirectories below the
+working directory, are appended to the first tool result that touches a
+matching file (Read/Write/Edit paths, Grep/Glob paths, existing paths in a
+Bash command) as `[Instructions for src/db/ (src/db/MECCHA.md) — loaded
+because you touched src/db/pool.rs]`, once per agent session, and are
+re-attached after compaction. Opening a file a note lists in `sources:`
+adds `memory: notes/auth.md covers this file (Read it if it matters
+here)` with its flags, once. A failed command whose error signature (last
+error lines, paths cut to file names, numbers and hex masked) matches an
+earlier failure that was resolved adds one factual line, once per error
+per session: `Seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
+it passed after ep:a1b2c3d4-9: $ cargo build --release`, or the dead end
+that cites it. Near matches use shingle similarity at
+`memory.recallSimilarity` (0.8). It states what the log shows and never
+advises.
 
 Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
 default on) and `/memory consolidate`. It merges the inbox, then asks the
 model for at most three learnings only when there are unconsolidated
 verified outcomes (a prompt or steer after the agent acted, or a
 fail→pass); each learning must cite one of them and goes to
-`notes/learnings.md`. Nothing new means no model call.
+`notes/learnings.md`. Nothing new means no model call. The prompt skips
+anything derivable from the code, git history or instruction files, and
+the harness drops a learning already contained in `MECCHA.md`/`AGENTS.md`
+(normalized). With `memory.disableOnExternalContext` (default off) a
+session that took in web or third-party content writes no learnings.
+
+Learned skills: `meccha evolve` and `/evolve` need a verified outcome in
+the session (a fail→pass, or a criterion the harness verified); without
+one they say so and make no model call. The skill is written as a
+proposal, `inbox/skills/<name>/SKILL.md` with `derived_from:` the evidence
+ids and the session's trust; `/memory adopt <name>` (the user) or `Memory
+action=adopt_skill` (the main agent, trusted proposals only) moves it to
+`.meccha/skills/`. Each Skill call is a `skill` episode; a learned skill
+unused for `memory.skillDormantSessions` (10) sessions leaves the prompt's
+skill list (the Skill tool still loads it).
+
+Subagent briefs: a fresh subagent's first message is the parent's brief
+plus `## Memory and code pointers for this task (harness, not the
+parent)`: the best trusted MemorySearch hits for the brief (ids and
+one-line snippets, about 1.5k tokens, hits under 30% of the best dropped)
+and, when the brief names files or identifiers the code map knows, a code
+map around them (about 1k tokens). Resumed subagents get nothing extra.
+
+Idle upkeep (daemon housekeeping, only while no mission agent runs, once
+a day per mission project, no model calls, proposals only): notes whose
+sources changed get an open question proposed; open questions that read
+alike get a proposal naming the pair; notes unread and unchanged for
+`memory.dormantAfterDays` (45), not in INDEX.md and not feedback, are
+marked `dormant:` (a later read wakes them); finished months get a
+rollup; the code map cache is warmed. A pass that did something is a
+`maintenance` episode.
 
 `/memory` shows everything that loads into every session in one picker:
 files (`MECCHA.md · project instructions · 12 lines`) and lessons
@@ -993,7 +1166,8 @@ session's prompt. Without a terminal it prints the same list.
 Subcommands: `/memory index` prints the views a new session loads,
 `/memory open` every register (open items first), `/memory search <words>`
 the MemorySearch results, `/memory consolidate` and `/memory inbox` run
-those steps and print one `✓` line with what changed.
+those steps and print one `✓` line with what changed (the inbox also lists
+learned-skill proposals), `/memory adopt [skill]` lists or adopts them.
 
 ## Phase 0 — speed
 
@@ -1032,14 +1206,41 @@ tool result tells the model exactly how to get more.
   prompt (`Message::prompt_text`).
 - **Observation masking.** When a request would pass 80% of the window,
   reproducible tool results (Read, Grep, Glob, Bash, BashOutput, edits,
-  web and MCP calls; never subagent reports, answers or skills) older than
-  the verbatim tail (a fifth of the window) and at least 600 characters
-  long become `[Output cleared to save context: Bash(command="cargo test")
-  returned 12,345 chars over 310 lines. Run the call again (or Read the
-  saved file) to see it. Full output: …]`. If that brings the request
-  under 60% of the window, nothing is summarized (notice: `Context trimmed
-  · cleared N old tool outputs`); otherwise the unmasked history is
-  summarized as before.
+  web and MCP calls; never subagent reports, answers, skills or a running
+  task's report) older than both the verbatim tail (a fifth of the window)
+  and the newest `memory.maskKeepToolUses` (3) calls, and at least 600
+  characters long, become `[Output cleared to save context:
+  Bash(command="cargo test") returned 12,345 chars over 310 lines.
+  History(action="show", id="call:toolu_…") shows exactly what it
+  returned; run it again only for the current state]` (file tools: Read
+  the file again for its current text, or History for what it showed
+  then). A pass must free at least `memory.maskMinFreeTokens` (default
+  max(5% of the window, min(4,000, 10%))) or it is not made, so the cache
+  is not broken for a little room. If it brings the request under 60% of
+  the window, nothing is summarized (`Context trimmed · cleared N old tool
+  outputs`). When the prompt cache has gone cold (idle past
+  `memory.cacheColdAfterSecs`: 3,600 s for a local server, 300 s hosted,
+  or a resumed session's first request) old outputs are cleared before the
+  request whatever the fill, since nothing cached is lost: `Context
+  trimmed · the prompt cache had expired, so N old tool outputs were
+  cleared for free`.
+- **Compaction shares the cache.** The summary request is the normal
+  request (same system prompt, same tools, same messages up to the cut)
+  with the instruction appended to the last user message inside
+  `<compaction_request>`, so the server reads the prefix from its cache;
+  it is used when it fits the window with room for the reply, otherwise
+  the transcript is flattened as before. Tiers terminate: a reply that
+  calls tools or a rejected request falls back to the flattened request,
+  an empty or over-budget summary is retried once as terse bullets
+  (budget half the summarized characters, 1,500–24,000), and a still-long
+  one is cut with `[summary cut to fit; the full history is in the session
+  log]`. The summary starts with a harness-written `## History` section
+  (`compaction N covers h:s8:a–b · failures … · user messages …`, carried
+  across compactions) so every earlier message stays addressable. After
+  compaction the files the summarized part read or edited (up to 5,
+  re-read now with a content hash, 20k characters each), the skills it
+  invoked, instructions loaded on demand and a small code map are attached
+  once in `<rehydrated_context>`, within 40% of the window.
 - **Truncation footers.** Cut-off output always ends with what was shown
   and the exact next call: `[showing lines 1–400 of 2,310; use offset=401
   to continue]` (Read), `[showing matching lines 1–200 of 3,140; use
@@ -1062,11 +1263,91 @@ tool result tells the model exactly how to get more.
 
 WebSearch and WebFetch (`src/tools/web.rs`) do the deterministic work of
 research in Rust so every model, however slow, gets the same help
-(`src/research/`). Research runs inline by default; the prompt names the
-value-of-information triggers (unfamiliar API, crate or version; the same
-error after one failed fix; latest or current; choosing between libraries),
-says to check local sources first, and asks each research step to name the
-plan step it changes or say "no change".
+(`src/research/`). Research runs inline by default; each research step names
+the plan step it changes or says "no change".
+
+### Researcher stance
+
+The system prompt's `# Research like a scientist` section (about 2 KB, in
+the cached prefix; `context::tests` holds it to 2,200 bytes and the bare
+default prompt to 16,500) makes research the agent's normal way of closing
+gaps, in proportion:
+
+- Gaps are normal; the internet, the machine and subagents close them. Never
+  guess or settle for a shallower approach because something is unfamiliar.
+- Decide fast. Familiar, small or local work needs no research. Triggers are
+  observable signals, not felt confidence: an unfamiliar domain, API, tool or
+  version; exact numbers, dates or niche facts; the same error after one
+  failed fix; "latest" or "current"; a choice between approaches; novel
+  work; the model's own hedging. Local sources first (repo, lockfiles, docs,
+  MemorySearch, FieldNotes). Effort tiers: a lookup takes a few searches, a
+  comparison about ten, novel work as many as it needs; stop when more
+  reading stops changing the answer.
+- Unfamiliar or novel work: start from the closest solved instance (a paper,
+  a prior fix, a reference implementation), survey prior art, read the best
+  primary sources in full, reproduce a known result, find where that work
+  left off, then extend, combine or adapt it.
+- A claim counts once a real check backs it (a test, a reproduced crash, a
+  measurement). Build on and credit prior work; search before calling
+  anything new.
+- When research taught something reusable about a domain, record it with
+  FieldNotes before finishing; when a capability keeps missing, build it (a
+  script, a tool, a skill in `.meccha/skills/`).
+
+No gate enforces any of this: the harness adds no research triggers,
+detectors or nudges. Every subagent's prompt gets one line of the same
+stance (`context::SUBAGENT_RESEARCH_NOTE`: research instead of guessing,
+build on prior work, report sources and where it left off), which reaches
+org workers, brainstorm generators and investigators. The researcher
+subagent runs the loop on one question and returns the answer, the plan step
+it changes, findings as `claim — "quote" — URL`, where prior work left off
+and the most promising extensions, caveats and open questions; it has
+FieldNotes. The security auditor starts from seeds: advisories, past bugs
+and their fix commits, sibling code paths. Sources and ranking:
+`~/src-ref/wave3/researcher.md`.
+
+### Research playbook
+
+The `research` skill ships in the binary (`src/skills/research.md`, embedded
+with `include_str!`; listed as `- research (built in): …`, loaded under
+`--bare` too, replaced by any skill file named `research`). It is
+model-invocable (`Skill research`) and is what `/research <question>` runs,
+with the question and the report format. Sections: start from what is known
+(recall, gaps, query shape and subagent briefs), bootstrap the domain
+(vocabulary, closest solved instance, primary sources, source red flags, a
+working toolchain), map the literature (backward and forward references;
+supported, contradicted and no-evidence kept apart; a stop rule), replicate
+then extend (top-down plan, a known result with its hit rate, cheap
+iterations, where prior work stops, extension and combination, the model
+writing inputs for classical tools), a hypothesis log on the Memory
+question and dead-end registers (checks the agent did not write for the
+occasion, never weakened; three hypotheses when stuck), novelty checks by
+purpose, mechanism and evaluation, domain starting points (security, games
+and 3D, ML, systems, math), field notes, building missing capabilities
+(`{skills_dir}` is filled with the user's skills directory), and reporting.
+
+### Field notes
+
+`src/fieldnotes.rs` and the `FieldNotes` tool (record, search, read, list;
+no approval needed, like Memory) keep what research learned about a domain
+across projects: `<config dir>/memory/fieldnotes/<domain>/<topic>.md`, keys
+slugged (`V8 JIT / type confusion` → `v8-jit-type-confusion`, at most 48
+characters). A file has the memory store's note frontmatter (`domain`,
+`topic`, `summary`, `updated`, `sources` with URLs only, `trust`, `status`)
+and one `## YYYY-MM-DD` section per record ending in `Sources: …` (every
+source; at least one is required). A URL source or a tainted session makes
+the note `untrusted`; search and read return untrusted text inside
+`<untrusted-data>` and taint the session. A topic is capped at 12,000
+bytes; past it, record asks for a condensed rewrite (`replace=true`).
+Search is BM25 over sections (`fieldnote:<domain>/<topic>#n`), optionally by
+domain. MemorySearch indexes the same sections as kind `fieldnote` with
+the same ids (scope `notes` includes them; untrusted ones are quoted), and
+the global memory view leaves `fieldnotes/` out of its note list. The
+prompt's memory part gets a `## Field notes (<dir>)` map of domains and
+their topics (8 per domain, 1,500 bytes; nothing when there are none),
+without dates, so it stays byte-stable. The actions stay in their own
+tool rather than the Memory schema: it is small and `record` has its own
+contract (sources required, condensed rewrites).
 
 - **Search backends.** A configured SearXNG instance or keyed API (Brave,
   Tavily, Exa) goes first, then the keyless chain Bing RSS, DuckDuckGo HTML,
@@ -1389,18 +1670,21 @@ killing one requires a reason.
 | `/mission held` · `approve <id>` · `deny <id>` | Actions held for you; approve runs it now as you |
 | `/mission config` | Question deadlines and the collective |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
+| `/inbox` | Everything waiting for you, as threads with cards (see [Talk](#talk)); `/answer` and `/mission held|approve|deny|decisions` are aliases onto it |
 | `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
 
-The workflow strip under the composer adds one line while the mission
-needs the user: `1 question waiting for you · /answer · 2 decided without
-you · /mission decisions · 1 held for you · /mission held`, which is also
-the notice the user sees when they come back. The live region shows each
-waiting question (`? Q1 Store: … · default SQLite in 4m · /answer to
-reply`) and the held count.
+The workflow strip under the composer adds one line while anything waits
+for the user: `2 for you · /inbox` (questions, decisions made without
+them, held actions and agents' asks), which is also the notice the user
+sees when they come back. The live region shows the same count with the
+first waiting question (`? 2 for you · Q1 Store: default SQLite in 4m ·
+/inbox`).
 
-**Steering.** A message typed while a mission runs is a steer: it is
-delivered before the next model call and recorded verbatim in the
-decision log (`steer`), which every agent's turn context shows. The model
+**Steering.** A message typed while a mission runs is a steer: a durable
+message on Talk, delivered before the next model call (or when the daemon
+wakes a parked mission) and recorded verbatim in the decision log
+(`steer`), which every agent's turn context shows. `@name text` typed
+during a mission goes to that agent as a new `#mission` thread instead. The model
 decides whether a message changes the mission or is a separate quick
 request (answer it briefly, then resume); `/quick` or `/btw` forces a
 quick request, delivered as `<quick_request>` and logged `quick`.
@@ -1413,27 +1697,72 @@ if omitted), `impact` (critical, divergent, benign), `reversible` and
 Benign ones take their default at once (logged as an assumption).
 Critical irreversible ones wait for the human only. Others wait until the
 deadline: 5 minutes attended, 0 (immediate) unattended (`meccha -p`,
-the daemon, or a charter with `unattended`). The tool returns at once, the
-UI shows the question, `daemon::notify` notifies, and the answer arrives
-later as a `<question-answer>` message.
+the daemon, or a charter with `unattended`). The tool returns at once; the
+question becomes a `#mission` thread waiting on `@you` (`blast_radius`, a
+word for what a wrong answer touches, rides along), `daemon::notify`
+notifies, and the answer (a reply in that thread, from `/inbox`, `/answer`
+or `meccha talk`) arrives later as a `<question-answer>` message.
 
-**The collective.** When a question's deadline passes, 3 (configurable
-3–5) independent read-only `Explore` subagents advise. Each sees the real
-workspace, the question and its options, never another adviser's answer;
-they rotate through `missions.collectiveModels` (default: the session
-model) and run one after another when the swarm pool has 1–2 slots. A
-fresh judge sees all answers and picks. A strict majority wins (the judge
-breaks ties within it); on a split the most reversible voted option wins,
-then the default; with no valid votes the default applies. Right before
-the decision is delivered, `snapshot::take` checkpoints the workspace in a
-shadow git repo (`<session>/snapshots.git`, its own index, `.git` and
-`.meccha` excluded; the project's repo is never touched). The record
-(question, options, each adviser's model, choice and reasoning, judge
-note, decision, checkpoint) is in the ledger and in the decision register
-(`.meccha/memory/decisions/`, by `collective`). An answer from the user
+**The collective** (`mission::collective`). When a question's deadline
+passes:
+
+1. *Evidence first.* When the options were prepared in their own
+   worktrees, the shared probe matrix (`org::readout::select`) runs the
+   charter's oracles, the sealed checks, the checks of the criteria the
+   question blocks and the metric in each option's worktree, cheap ones
+   first and only across options nothing has beaten yet, stopping as soon
+   as one is left unbeaten. When those cannot tell the options apart and
+   the worktrees differ, `missions.distinguishers` (default 2) blind agents
+   each propose one command whose outcome would differ between them, and
+   which outcome is better; Meccha runs the ones the permission layer
+   allows without asking and that have no external effect. An option
+   nothing beat decides the question (`method: evidence`) and no adviser
+   runs. A check with the same outcome everywhere is shown as dropped.
+2. *Lens-partitioned advisers.* Otherwise 3 (3–5) read-only `Explore`
+   advisers each read the real state mainly through a different lens (the
+   code the question names, the tests, the git history, the docs, the
+   charter), so their diversity comes from information, not personas. Each
+   answers `CHOICE`, `WHY` and up to three `CLAIM: … | EVIDENCE: …` lines
+   (`path:line "quote"`, a command, a fetched URL with a quote, or a call
+   id); Meccha checks every citation itself and an unconfirmed claim
+   carries no weight. Their models are drawn from `collectiveModels` by
+   track record (Thompson sampling; with one model, always it); one after
+   another when the pool has 1–2 slots.
+3. *Divergence audit.* If the advisers agree, that is the decision.
+   Otherwise the confirmed claims on which the groups differ (no
+   near-duplicate in another group) go to one fresh auditor (the consult
+   model when one is configured) with no labels and no counts: it never
+   sees who made a claim, what it argues for or how anyone voted, and
+   finds each true or false with evidence Meccha re-checks. The choice
+   whose contested claims survive wins. The auditor is a trait
+   (`collective::Auditor`), so a stronger audit can replace the built-in
+   one.
+4. *Measured weights.* If the audit does not separate them, votes are
+   weighted by each adviser model's track record against later ground
+   truth (the human confirming or overruling decisions), `(s+2)/(n+4)`,
+   so equal while there is little history; a weighted strict majority
+   wins.
+5. *Residue.* A tie left after that is recombined by recursive
+   self-aggregation over the advisers' answers
+   (`missions.aggregateTies`, default on), then the most reversible
+   option wins, then the asker's default. No judge reads the votes.
+
+Right before the decision is delivered, `snapshot::take` checkpoints the
+workspace in a shadow git repo (`<session>/snapshots.git`, its own index,
+`.git` and `.meccha` excluded; the project's repo is never touched). The
+record (question, options, the probe matrix, each adviser's model, lens,
+choice, reasoning and checked claims, the audit's findings, decision,
+checkpoint, each rejected option with why, `one-way` or `two-way` door,
+blast radius) is in the ledger, in the decision register
+(`.meccha/memory/decisions/`, by `collective`, with `Door`, `Blast radius`
+and `## Rejected`), and in the question's thread with a `[Keep]` action and
+one `[Overrule → option]` per other option, for the user only. An answer
+from the user
 after the decision overrules it: the workspace is restored to the
 checkpoint, files created since are removed, evidence is re-checked, and
-the agent is told to redo the work with the user's answer.
+the agent is told to redo the work with the user's answer. Confirming or
+overruling is recorded in the track record of every adviser (and the
+auditor when the audit decided).
 
 **The authority line.** The collective decides only reversible matters
 inside the project. Irreversible or external actions are classified by
@@ -1444,8 +1773,11 @@ CLIs, mail tools, `curl`/`wget` sending data to a non-local host,
 `ssh`/`scp`/`rsync` to a remote, and deletions outside the workspace.
 `sudo`, `env`, `command` and pipelines are looked through. During a live
 mission, when no one attends (or bypass mode would let it run), such a
-call is not run: it goes to the held queue (`daemon::held`), the agent is
-told it is queued, and keeps working. With the user present the normal
+call is not run: it goes to the held queue (`daemon::held`) and a
+`#mission` thread with `[Approve]` and `[Deny]` for the user, the agent is
+told it is queued, and keeps working. A press from anywhere (the REPL, the
+CLI, another terminal) runs or drops it once; the root applies presses
+made outside its process at its next step. With the user present the normal
 permission dialog decides. Permission prompts are never decided by the
 collective; the daemon holds unattended permission asks itself.
 
@@ -1464,11 +1796,15 @@ then continues. There are no loop detectors.
 Questions and `/mission config`): `questionDeadlineSecs` 300 (while you
 are present), `unattendedDeadlineSecs` 0 (away or unattended),
 `awayAfterSecs` 600, `collectiveSize` 3 (3–5),
-`collectiveModels` [] (session model), `maxInlineWaitSecs` 3600.
+`collectiveModels` [] (session model), `maxInlineWaitSecs` 3600,
+`distinguishers` 2 (0–4), `aggregateTies` true. A stronger model to
+consult (`"models": {"consult": "…"}`) is described under Organization.
 
-**API.** `mission::{steer, control, answer}` (live queues keyed by session
-id, or `mission::MAIN` for the REPL), `mission::live_command`,
-`Agent::{apply_control, deliver_answer, overrule}`,
+**API.** `mission::steer(cwd, to, text)` and `mission::answer(key, id,
+text)` (durable, on Talk), `mission::control` (live, keyed by session id or
+`mission::MAIN`), `mission::live_command`,
+`Agent::{apply_control, deliver_answer, answer_from_user, press_from_user,
+resolve_held_action, overrule}`,
 `snapshot::{take, restore}`, `permissions::external_effect`,
 `mission::{ask, record_answer, tally, record_decision, hold,
 resolve_held, prepare_option_worktrees}`.
@@ -1495,9 +1831,26 @@ built from harness records; no surface makes a model call.
   digest, `meccha inbox`. `attention::AttentionSource` / `InboxEntry` is
   the adapter the `/inbox` store consumes; when `/inbox` exists the
   attention line ends with `· /inbox`.
+- Talk (`/inbox`): open threads waiting on you are items too
+  (`attention::talk_items`). A mission question or held action that Talk
+  mirrors is listed once, from the ledger or the daemon
+  (`attention::not_listed` matches the Q / h id); anything else (an
+  agent's ask, a proposal) is a `Talk` item that `ctrl+g` opens as
+  `/inbox t7`. Its text carries secret stand-ins, as `/inbox` shows it.
 - `resolve(item, Answer|Approve|Deny)` routes an answer: a local question
-  mid-turn goes to the live queue; daemon items go over the socket
-  (`answer`, `held`, `resume`); otherwise the matching slash command runs.
+  mid-turn is a reply in its Talk thread; daemon items go over the socket
+  (`answer` posts the reply in the mission's Talk thread, `held`,
+  `resume`); otherwise the matching slash command runs.
+- An approval from another terminal (`ctrl+g`, a peek's `y`, `meccha
+  approve`) marks the held call `allowed`; the mission uses it on its
+  retry only after the same re-check as an `/inbox` approval
+  (`daemon::held::recheck`: deny rules and PreToolUse hooks again, the
+  audit record, the egress grant for a fetch). Refused, it does not run,
+  the entry is `rejected` and the agent is told not to retry.
+- Notification text (terminal, hooks, `notify.command`, desktop), the
+  announcement line and window titles go through
+  `security::secrets::redact`: a registered secret leaves only as its
+  stand-in.
 
 ### `ctrl+g` and the attention line
 
@@ -1698,9 +2051,12 @@ Command line (command-line output grammar):
 
 ```
   ✓ Daemon started · pid 4121
-  It keeps running after this terminal closes · meccha daemon status
+    It keeps running after this terminal closes · meccha daemon status
 
   ✓ Daemon running              pid 4130 · 1 of 2 slots in use · 1 agents in memory
+
+  · Daemon not running
+    Start it with `meccha daemon start`
 
   ID        STATUS    WORKED  GOAL                         DETAIL
   3f2a9c1e  parked    2.1h    Speed up the parser 2x       wakes when job bg_3 ends
@@ -1816,7 +2172,7 @@ A new digest prints one muted line under the welcome:
 
 - `Runtime.unattended`, `AppState.daemon.in_daemon()` / `.mission_id`.
 - `daemon::notify::notify(Kind::{Question, HeldAction, Escalation, MissionDone, Warning}, title, body)`.
-- `daemon::held::{hold, list, pending, resolve, take_allowed}`.
+- `daemon::held::{hold, list, pending, resolve, find_allowed, recheck}`.
 - Socket ops for supervision: `attention` (items), `answer {id, q, text}`,
   `held {id, h, decision: approve|deny}`, `pause {id}`, `pause_all`,
   `resume_all`, `reviewed {id}`; on a `subscribe` connection the client
@@ -1860,30 +2216,68 @@ through `git rev-parse --git-common-dir`). The session directory was the
 alternative; the project wins because the board outlives sessions and the
 daemon's fresh-session restarts, every worktree shares it, and `.meccha/` is
 already excluded from git. Inside: `board.jsonl`, `claims/`, `ledger.jsonl`,
-`inbox/`, `handoffs/`, `journal/cycle-NNNN.md`, `worktrees/`,
-`brainstorms/`, `graveyard.jsonl`.
+`handoffs/`, `journal/cycle-NNNN.md`, `worktrees/`, `brainstorms/`,
+`graveyard.jsonl`, `contract.jsonl`, `lessons.jsonl`, `ratings.jsonl`,
+`refuted.jsonl`. The track record of models by role is
+`<repo>/.meccha/track.jsonl` (shared by every organization and mission of
+the project). Conversation (asks, handoffs, proposals) is on
+[Talk](#talk).
 
 ### The cycle
 
 1. The steward reads the board, the ledger and the last journal (all in the
    turn context, a few lines; details on demand with `Board view`).
 2. It posts tasks (`Board post`: title, detail, deps by id, title or `#n`,
-   scope globs, specialist, `writes`, kind `work`, `steward` or `hypothesis`).
-3. `Board run` claims ready tasks and runs them on the slot pool, at most
-   `org.workersPerPlanner` (default 4, 1–8) at once per planner. A task of
-   kind `steward` is a sub-steward that owns its subtree and posts and runs
-   its own children.
-4. Each worker ends with `Board handoff` (did, concerns, deviations,
-   findings, proof). The handoff file is the full account; the run result is
-   one sentence per task and the file path, read only on demand. A worker
-   that forgets gets a handoff written by Meccha from its report, marked so.
+   scope globs, specialist, `writes`, kind `work`, `steward`, `hypothesis`
+   or `contract`).
+3. `Board run` claims ready tasks and runs them on the slot pool. The first
+   run of an organized mission writes the validation contract first (see
+   Review). The width is read off the board each round, not chosen: the
+   ready tasks that can run together (read-only tasks, and writers whose
+   file scopes do not overlap: a writer with no scope overlaps every
+   writer), capped by the pool's slots and `org.workersPerPlanner`
+   (default 4, 1–8); one slot runs one task at a time. A writer that waits
+   is named: `T2 waits: after T1 (shared: src/parser/mod.rs)`. A task of
+   kind `contract` commits shared interfaces (types, signatures, stubs)
+   before the writers that build on them: writers posted with it whose
+   scope overlaps its own get it as a dependency, and it runs first. A
+   task of kind `steward` is a sub-steward that owns its subtree and posts
+   and runs its own children. Each worker is a Talk identity (`@w-T3`,
+   brought in by its planner, with the task's scope) with a task thread
+   (`#task:T3`). `Board run` returns early when someone addresses the
+   planner on Talk (an ask, a steer, an answer; not the handoffs it
+   collects itself): the runs keep going, the planner answers, and the
+   next `Board run` collects them. Runs in flight count against the
+   planner's span; against the slots only while they hold one, so a run
+   waiting on Talk (its slot lent) lets a peer it waits for start, and
+   `Board run` looks again when a slot comes free that way.
+4. Each worker ends with its handoff in its task thread (`Talk post
+   handoff={did, concerns, deviations, findings, proof, commits}`), pointing
+   to its commits. The handoff file is the full account; the run result is
+   one sentence per task, the thread and the file path, read only on
+   demand. A worker that forgets gets a handoff written by Meccha from its
+   report, marked so.
 5. `Board cycle` decides: `success`, `continue` or `pivot`. A `success` re-runs
    the oracles in the main checkout and asks the audit's gap check (the same
    `AuditInputs::gaps` the final audit uses); any gap turns it into `continue`
    and says why. Over budget, or after `/mission tighten`, the verdict becomes
    `wrap-up`.
 6. The journal is written from the board and ledger (Meccha's record) with
-   the steward's account below it, marked agent-claimed.
+   the steward's account below it, marked agent-claimed. It carries what
+   the cycle measurably changed, from Meccha's records only: `Measured this
+   cycle: +0 criteria (2/5 met) · gate oracles 3/5 passed · metric 1.92 →
+   1.91 · 3 merges · 1 new dead end · 410k tokens`, and tokens per merge
+   with one worker against several (matched-compute accounting). The same
+   line is in the cycle's result and the steward's turn context, as
+   information: no threshold, no nudge.
+6a. The meta-review: when Meccha's records show at least two things that
+   went wrong this cycle (review findings it confirmed, merges an oracle
+   refused, rebase conflicts, refuted predictions, handoff concerns and
+   deviations), one short call without tools names the patterns behind
+   them, `LESSON: … | INSTANCES: I1, I3 | PATHS: …`. A lesson must cite two
+   instances it was shown; at most three per cycle. A worker's prompt
+   carries up to three live lessons on its scope; a lesson not produced
+   again for `org.lessonCycles` (default 3) cycles goes dormant.
 7. The next cycle starts as a shift: the whole history is summarized and the
    steward continues from ground truth with a fresh context.
 
@@ -1897,11 +2291,70 @@ third of it while the worker runs. An expired claim is renamed away and the
 task re-queued with its attempts counted. A task is ready when it is open and
 every dependency is done.
 
+The steward's turn context also shows the board's shape: `Ready: 5
+independent (3 read-only) · 1 waiting on an overlapping writer · chain
+depth 4 · slots 2 · first-try pass 72%` (first-try pass is the share of
+this organization's tasks whose first merge gate passed).
+
+### Review
+
+**The validation contract.** Before an organized mission's first plan
+runs, one blind agent that sees only the charter (goal, criteria, oracles,
+non-goals) writes what done means: `ASSERT: <behaviour> | CHECK: \`cmd\``
+or `| REVIEW`, with the paths each concerns. Executable assertions whose
+command Meccha may run without asking become sealed checks named
+`contract A<n>` (hidden, run at the final audit); `contract.jsonl` keeps
+the behaviours, never the commands. Workers see the assertions on their
+scope; the reviewer gets the review-only ones (`org.contract`, default on).
+
+**The reviewer.** In every writer's merge gate, after the oracles pass and
+before the merge, one fresh read-only agent (the consult model when one is
+configured, else drawn by track record) gets only the task, the diff and
+the contract assertions on the changed files, and reports findings:
+`FINDING: … | HUNK: file:line | ASSERTION: A2 | REPRO: \`cmd\``. It never
+fixes. A finding blocks only with evidence: it names a changed file and
+either its repro fails when Meccha re-runs it in the worktree, or it cites
+a contract assertion at a line the diff changed. Blocking findings re-queue
+the task in the same worktree (not again within the same `Board run`) with
+the findings in the next worker's prompt; the rest are advisory, appended
+to the handoff. A repro that held or did not goes into the reviewer
+model's track record (`org.review`, default on). Advisory findings are also
+posted to the findings board on Talk (`org::findings::publish`), so the
+workers whose scopes overlap them get them.
+
+### Track record
+
+`track.jsonl` records, per model and role, outcomes measured against
+ground truth: merge gates passed or failed (worker), repros that held
+(reviewer), votes the human confirmed or overruled (adviser, auditor),
+ideas whose measured result won or lost and judges whose verdict the
+measurement matched (generator, judge), distinguishing commands that split
+candidates (distinguisher), predictions that survived and refutations that
+held (advocate, falsifier). Each (model, role) is a Beta posterior. Where
+several models are configured (`missions.collectiveModels`), independent
+runs draw theirs by Thompson sampling, never the same one twice in a row;
+vote weights are `(s+2)/(n+4)`. With one model nothing changes.
+
+### Selection by execution
+
+Every choice among candidates runs things first (`org::readout`): probes
+are commands (oracles, sealed checks, criterion checks, the metric, claim
+re-checks, distinguishing commands proposed by blind agents), Meccha runs
+each in each candidate's working directory, cheap and preferred ones
+first, only across candidates nothing has beaten yet, and stops when one
+is left unbeaten. Ranking is Pareto dominance over the probes that
+discriminated; what stays tied is left to opinion. Probes cost commands,
+not tokens. Used by collective decisions over option worktrees,
+investigations (hypotheses ranked by surviving predictions) and the
+digest's best lines.
+
 ### Ledger
 
 Typed entries (`fact`, `hypothesis`, `rejected`, `decision`, `question`) as
-evidence beliefs. Workers propose (`Board propose`, a file in `inbox/`); only
-the steward promotes or dismisses, so the ledger has one writer. Promotion
+evidence beliefs. Workers propose on Talk (`Talk post proposal={kind, text,
+proof}`, a message with `promote` and `dismiss` actions only the steward
+can press); only the steward promotes or dismisses (`Talk press`), so the
+ledger has one writer. Promotion
 resolves the proof against what this agent tree observed (a fact without
 observed evidence is refused) and mirrors the entry where Meccha keeps such
 things: facts into the mission's facts, questions and hypotheses into the
@@ -1920,7 +2373,7 @@ writes are caught at the merge gate, which refuses a branch that changed a
 file outside the scope.
 
 Maintenance roles (memory-librarian, deduplicator, test-gardener; read-only,
-proposing through the ledger) run only in slots that would otherwise sit
+proposing on Talk) run only in slots that would otherwise sit
 idle: never while anything waits in the pool queue, never instead of a ready
 task, one per round, each at most once a cycle (`org.maintenance`, default on).
 
@@ -1954,11 +2407,50 @@ in the one checkout.
   15 points (up to 85%), and falls back as the loop leads again.
 - `Board brainstorm`: `org.brainstormSize` (default 3) blind generators (the
   collective's isolation: they see the charter, never the lines, ledger or
-  each other), pooled and de-duplicated, graveyard matches dropped, then
-  ranked by a pairwise tournament judged against the charter (at most
-  `org.tournamentPairs` pairs, sides alternated).
-- `Board investigate`: one read-only investigator per competing hypothesis,
-  each reporting evidence for and against and the cheapest deciding test.
+  each other); one recombination step aggregates their answers into new
+  ideas (`org.recombine`, default on); pooled and de-duplicated, graveyard
+  matches dropped. Ideas and every comparison persist in `ratings.jsonl`:
+  Swiss-paired judgements (`org.tournamentPairs` judge calls), each pair in
+  both presentation orders (a split is a draw, so position bias cancels),
+  by a judge whose model is not the generator's; ranked by a weighted
+  Bradley–Terry fit with one virtual draw per idea. When two lines testing
+  rated ideas both have a score Meccha measured, that comparison is a game
+  worth `org.experimentWeight` (default 5) judged ones, and judged games on
+  that pair stop counting: experiments override judges, and judges and
+  generators earn track records from them. `Board open_line idea=<id>`
+  links a line to its idea (matched by similarity when omitted).
+- Which line to extend: the steward's context suggests one, sampled with
+  weight `sigmoid((score − median)/MAD) × 1/(1 + children)`, so good lines
+  with few children are favoured and none is starved; `open_line
+  parent=<line>` records the lineage. Work on a line, with two or more
+  configured models, uses the model a UCB1 bandit expects to improve the
+  line most (reward: the relative improvement Meccha measured).
+- `Board investigate`: one blind advocate per competing hypothesis reports
+  evidence for and against and up to three predictions Meccha can check
+  (`PREDICTION: … | CHECK: \`cmd\` | EXPECT: exit 0` or `| AT: path:line |
+  QUOTE: "…"`). Then, once and in one direction only, a fresh falsifier
+  per hypothesis sees just the hypothesis and its predictions and answers
+  `REFUTE: P<n> | CHECK: …`; there is no reply and no second round. Meccha
+  runs every cited check: a prediction survives when its own check holds
+  and no refutation's does. Hypotheses are ranked by surviving predictions;
+  one whose predictions all failed with a refutation that held goes to the
+  dead-end register and `refuted.jsonl` (`org.falsify`, default on).
+- `Board aggregate question=…`: for questions no command can settle, three
+  blind drafts, one aggregation step where each fresh agent sees two of
+  them and writes one improved answer, then one agent picks the answer most
+  consistent with the rest; all with one model (mixing in weaker ones
+  hurts). Saved beside the handoffs.
+
+### Consult
+
+With `"models": {"consult": "<model>"}` in settings.json, naming a model
+other than the session's, agents get a `Consult` tool: Meccha sends the
+caller's conversation as it stands (its system prompt and messages, the
+same prefix its own requests use) plus the question to the consult model,
+with no tools, and returns the answer; it runs in the caller's own slot.
+Meccha also offers the consult model where it knows a judgement matters:
+the collective's auditor, the merge-gate reviewer and the brainstorm
+judge. Without the setting there is no tool, no prompt text and no call.
 
 ### Throughput
 
@@ -1978,6 +2470,763 @@ running, `○` open, `✗` failed); `Specialists`; and in discovery mode `Lines`
 journal; `/org start [mode]` turns the running mission into one. Workers
 appear in the agent panel and `/subagents` like any subagent, and the digest
 gains the board, cycle, lines and control-arm lines.
+
+## Talk
+
+One durable, acked, threaded message store for agents and the human
+(`src/talk/`), so nothing that passes between them lives only in memory.
+It replaces the in-memory steer and answer queues and the organization's
+file inbox. Nothing of it exists in an ordinary turn: no `Talk` tool, no
+prompt bytes, no store written (`agent::talk_tests::ordinary_turns_get_no_talk_tool_and_no_talk_text`).
+
+### The store
+
+`<repo>/.meccha/talk/talk.jsonl` (the main worktree's, so worktrees,
+sessions, missions and the daemon share it), an append-only event log
+folded on load and refreshed incrementally from the last offset (a read
+is a `stat` when nothing changed). Every write takes `flock` on
+`talk.lock`, catches up with what other writers appended, validates
+against that state, appends whole lines and syncs; ids are `max + 1`
+under the lock, never reused, and a torn last line from a writer that
+died is skipped. While the daemon runs it applies the writes of its
+clients (the `talk` socket op), so it is the single writer for the CLI
+and for the REPL's human actions; agents write under the same lock.
+
+The store follows the [security model](#security-model) like transcripts:
+the folder is `0700` and the log and lock `0600`, and every line is
+written with secrets as their stand-ins (a write that replaced one folds
+again from disk, so the writer's own view shows the stand-in too).
+`/inbox` and `meccha talk` redact what they show, live mission questions
+included. A held action's thread shows the whole call, not only its
+summary, and approving it from `/inbox`, `/mission` or the CLI re-checks
+deny rules and PreToolUse hooks before it runs (a refusal is final and
+the agent is told why). A shell inside a Meccha session
+(`MECCHA_SESSION_ID`, an agent's Bash) never acts as `@you`: the CLI
+refuses it, and so does the daemon's `talk` op from the peer's
+credentials (audited as `daemon-refused`).
+
+Messages are short markdown with typed data validated in Rust and never
+parsed from text: `ask` (a mission question with its options, default,
+deadline, door and blast radius), `answer`, `decision` (the collective's
+record), `held` (an action waiting for approval), `handoff`, `proposal`,
+`steer`, `failure` and `nudge` (both written by the harness, never by a
+model), `finding`, `resolved`. Actions (approve, deny, keep, overrule,
+promote, dismiss) render from that data only, name who may press them,
+and are pressed once.
+
+### Rules
+
+- **Read only when acked.** An item stays in its reader's inbox until it
+  acks (an ack covers everything before it in the thread and never goes
+  back), replies or presses. The harness acks what needs no reply (steers,
+  answers, decisions, findings, failures, resolutions) once it is in the
+  agent's persisted conversation, and, when a run ends cleanly, what asked
+  nothing of it (replies to its own asks, activity it follows).
+- **Follow on participation.** Starting a thread, posting in it or being
+  mentioned in it follows it. Agents never subscribe to channels.
+- **Stale-reply refusal.** An agent's reply is refused when others posted
+  in the thread after what it saw (`max(reply_to, seen, what it acked)`);
+  the refusal carries the replies it missed and says to read them before
+  deciding whether to post at all. A human's reply is never refused.
+- **Closure.** Anyone closes a thread; any reply reopens it; `waiting_on`
+  names the pending item and clears when the named identity posts. A quiet
+  open thread an agent started reminds it once per quiet spell
+  (`talk.nudgeAfterMinutes`, default 30, 0 off), scheduled from storage,
+  with no model call.
+- **Identities.** `@you` (the human), `@meccha` (the harness), `@steward`
+  (a mission's root agent), `@w-T<n>` per board task, specialists by
+  agent-definition name. Each keeps its history and read position across
+  sessions and restarts and has one live session (pid and start time); a
+  second process is refused unless it takes over. Groups expand at post
+  time from the store: `@my-workers` (the agents the author brought in),
+  roles and specialists (`@reviewers`). There is no `@everyone`. A name
+  that is not on the store yet stays addressed and the poster is told: it
+  gets the message when it joins (a worker whose run has not started yet,
+  an outside agent joining later).
+- **Asks between agents** are bounded: an owner (the addressee), one
+  concrete question, and an end (the reply closes it). Decisions stay
+  independent: the collective's advisers never read a thread, and a
+  question an agent cannot settle goes to the user as an `ask` with a
+  default, decided by the collective if nobody answers in time.
+
+### Delivery and waking
+
+Before each model call an agent gets everything new for it in one
+`<inbox for="@name">` block (one line per item: ids, thread, author, kind,
+why it is there, its actions), findings in one `<findings>` block, the
+human's steers as steers and the human's replies to questions as answers.
+Each run has an id. An item given to a run that ends without acking it is
+retried once by the next run, then marked undelivered: the harness posts
+`Undelivered: @w-T2 was given this in 2 runs and never acked it` in the
+thread, the identity becomes unreachable, one notification fires per
+streak, and `/inbox redeliver <name>` or `meccha talk redeliver <name>`
+gives it a new run. A run that fails says so in each thread it was
+handling (`@w-T2's run ended (turn limit) before it handled this; its
+next run gets it again.`).
+
+A mention wakes or starts its addressee. `Talk wait` sleeps until someone
+addresses the agent (the `mention` condition, also a `Wait` condition) and
+never sleeps through a message posted while it was deciding; the daemon
+wakes a parked mission when its steward has something waiting; the root's
+step starts a run (on the slot pool, as a background agent) for an idle
+identity a message waits on, briefed with its threads.
+
+### The `Talk` tool
+
+Offered only to an agent with an identity (a mission's root, its workers
+and the agents started for a mention; never a blind agent): `inbox`,
+`read` (pages, acks), `post` (a new thread needs `to`; a reply takes
+`reply_to` and `seen`; `close`, `waiting_on`; `handoff={…}` and
+`proposal={…}` are a worker's typed posts), `ack`, `close`, `reopen`,
+`search` (BM25 over every message: search before you ask), `wait`,
+`press`, `finding`. Five conduct lines join its turn context: ask whoever
+can answer and keep working meanwhile; search first, reply in the thread,
+link rather than paste; ack, and re-read a moved thread; close when the
+ask is met; decisions go to the user as asks, never argued out in a
+thread.
+
+### Findings
+
+A finding is a one-way fact about files (`Talk finding` with text, paths,
+kind `discovery`, `interface`, `hazard` or `dead_end`, and proof), not
+chat: it reaches every identity whose scope overlaps its paths at its next
+model call, once, in one compact block with its evidence ids, and is
+deduplicated by author, text and paths. A finding alone never starts a
+run: it waits for the reader's next one. `talk::post_finding` and
+`talk::findings_for` are the API; the organization reaches them through
+`org::findings` (`publish`, and `for_scope` for the prompt of a worker
+that is not on Talk; the control arm gets none, it runs blind to the
+loop).
+
+### `/inbox`
+
+One place for the human (`/talk` is an alias): `Inbox · 3 for you`, then
+`For you` (questions with their countdown, decisions with `[Keep]
+[Overrule]`, held actions with `[Approve] [Deny]`, asks addressed to you),
+`Activity` (agents' open threads) and `Agents` (presence: `● working`,
+`◐ parked · wakes on mention`, `○ idle`, `✗ unreachable · /inbox
+redeliver <name>`). A picker opens a thread: its status, followers and messages
+with cards (a question's options, impact, door and blast radius; a
+decision's votes, rejected options, door, blast radius and checkpoint; a
+held action's reason), then what can be done in it. Pressing an action
+records it and clears the thread's wait on the presser; the mission that
+holds the call applies it at its next step, so nothing runs in a terminal
+that did not hold it. Subcommands: `reply <t> <text>` (to a question, the
+answer, also for another terminal's or the daemon's mission), `approve|deny
+<H1|m>`, `press <m> <action>`, `post @name <text>`, `close|reopen <t>`,
+`redeliver <name>`, `who`. The empty state reads `Nothing yet. Mission questions, decisions
+made without you and held actions land here, with agents' asks to each
+other below them.` The agent panel names an agent with an identity by it
+(`@w-T3`), shows `Waiting for a mention on Talk` while it waits, and lists
+parked and unreachable identities in one row.
+
+### `meccha talk`
+
+The store from a shell or an agent Meccha did not start: `inbox`, `read`,
+`post` (`--to`, `--reply-to`, `--seen`, `--title`, `--channel`, `--close`),
+`ack`, `close`, `reopen`, `watch [--until-mention] [--timeout]` (exit 2 on
+timeout), `join --as <name> [--description] [--roles] [--scope] [--human]`,
+`redeliver`, `search`, `press`, `who`. `--as <name>` speaks as that
+identity (default `you`); output is JSON when piped or with `--json`.
+Cards and refusals name the CLI's own commands (`meccha talk press m4
+<approve|deny>`, `reply again with --seen 10`).
+
+## Security model
+
+Meccha's defenses preserve capability: nothing the user could do before is
+removed, and nothing is decided by a hard-coded judgement of what is
+dangerous. They work through provenance (where data came from), isolation,
+least-privilege defaults with a one-key grant, an audit trail, and
+recovery, and they sit beside the permission modes. Bypass mode the user
+chose (their own flag or config) stays a true bypass; a repository can never
+choose it for them. The code lives in `src/security/`; edits elsewhere are
+small hooks into it. The threat model and the audit it answers are in
+`docs/VERIFICATION.md` (Unreleased — security).
+
+**Workspace trust (`security::trust`).** A folder's control files
+(`.meccha/settings*.json`, `.meccha/mcp.json`, `.mcp.json`, and the agents,
+skills and commands under `.meccha/`, its own and its ancestors') take
+effect only once the user trusted the folder. Trust is kept per folder with
+a hash of those files in `<config>/trust.json` (its own file; `config.json`
+is never touched), and a change to them asks again. The first interactive
+session in such a folder opens a dialog before anything loads:
+
+```text
+╭─ Trust this folder? ──────────────────────────────────────────╮
+│                                                               │
+│   This folder has Meccha files that can run commands or widen │
+│   access                                                      │
+│                                                               │
+│   .meccha/agents/Explore.md                                   │
+│   .meccha/settings.json                                       │
+│                                                               │
+│   Opened restricted, Meccha ignores its hooks, MCP servers,   │
+│   agents, skills, commands, environment and allow rules; deny │
+│   and ask rules still apply                                   │
+│                                                               │
+│   /home/me/src/repo                                           │
+│ ❯ 1. Trust this folder                                        │
+│      use its settings, hooks, MCP servers and agents          │
+│   2. Open restricted                                          │
+│      ignore them this time                                    │
+╰───────────────────────────────────────────────────────────────╯
+  ↑↓ to navigate · enter to select · esc to open restricted
+```
+
+A third choice, Show files, appears when more than six files would be
+listed; a changed folder is titled "Folder changed". The session then
+shows one warning line: `Restricted folder: its hooks, allow rules and
+agents are ignored until you trust it · /security trust`. Headless runs
+never ask and say the same with `meccha trust` as the remedy; the daemon
+never asks, logs the restriction and records it in the audit log.
+`--trust-project` and `meccha trust [DIR]` (`--revoke`, `--list`) trust
+from the command line. A project asking for `bypassPermissions` is refused
+even when trusted, with its own warning.
+
+`/security` shows the session's state in one block (folder trust, whether
+untrusted content entered the session and from where, egress, granted
+hosts, how many secrets are stand-ins, rewind coverage);
+`/security trust`, `/security secrets` (names, sources and allowed hosts,
+never values) and `/security audit` (recent events and whether the chain
+is intact) go further. Restricted mode keeps
+everything that narrows (deny and ask rules, a stricter mode) and labels the
+folder's MECCHA.md, AGENTS.md and rules as written by the repository; the
+session counts as tainted from the start. Ancestor folders contribute only
+when this user owns them (up to the home directory), and built-in agent
+names (Explore, Plan, …) belong to the user's own agents folder. Whether a
+subagent type is read-only comes from its resolved definition
+(`permissions::set_read_only_agents`), never from its name.
+
+**Provenance-aware egress (`security::egress`).** Every sink (WebFetch,
+shell commands that reach the network, MCP tools not marked read-only,
+search queries) is judged by what it sends and where, after the permission
+engine. The session records what the user typed and what untrusted sources
+returned (`SessionSecurity`). Reading, searching and following a link a
+page or the user showed never ask. These do: a registered secret going to
+a host it is not set up for, the canary token, a cloud metadata address,
+and, once untrusted content entered the session, a private address, an
+upload, or a request whose URL carries data no page or message showed (a
+credential-shaped token, or 64 or more novel characters). The dialog's
+"don't ask again" grants the host (`SessionGrant::Domain`, shared with
+`WebFetch(domain:…)` rules) and lets the secrets in that call go there.
+With nobody attending a live mission, the step is held
+(`daemon::held`) and the mission carries on with other work; in the user's
+own bypass mode nothing asks, except unattended, where the authority line
+already holds external effects. Hosts are parsed the way the fetcher parses
+them (`https://a.example?@docs.rs` is a.example). The fetcher's DNS resolver
+refuses private addresses for hosts the gate did not permit, on the address
+actually connected to.
+
+**Secrets (`security::secrets`).** Values the agent may use but never sees:
+environment variables with credential names, `.env` files (read like any
+file now; their values are registered first), well-known token formats,
+`Authorization` and cookie headers, and what the browser hands over. In
+model context a secret is a stand-in, `‹secret:GITHUB_TOKEN·3f2a·40ch›`;
+tools that act (Bash, file writes, WebFetch, MCP) get the real value back
+at execution, after the egress gate saw where it goes; Memory, subagent
+prompts, the ledger and questions never do. Tool output, transcripts
+(`0600`), episodes, memory files, held records, journals, digests and HTTP
+hook payloads carry stand-ins. The credential broker
+(`security::broker`) is the interface the sandbox's egress proxy will call
+to inject a secret only for its own hosts.
+
+**Protected paths (`security::protected`).** Meccha's control plane
+(project settings, MCP config, agents, skills, commands, rules, MECCHA.md,
+AGENTS.md) and files other programs run on their own (`.git/config`,
+`.git/hooks/*`, `.gitmodules`, `.envrc`, `.env`, `.cargo/config*`,
+`.npmrc`, editor tasks, devcontainers, CI workflows, shell rc files)
+always ask, in acceptEdits too, and a shell redirect into them or into the
+harness's own records is never auto-allowed. One approval, a per-file
+"don't ask again", or an allow rule that names the path allows them; the
+user's bypass mode allows them as before. Writes are judged on the real
+path, through every symlink (dangling ones included).
+
+**Commands that only read.** The read-only classifier refuses what it
+cannot follow (brace expansion, nested shells through substitutions),
+denies options that run programs (`rg --pre/--hostname-bin`, `git
+ls-remote --upload-pack`, `sort -o`), and keeps git in the workspace's own
+repository (`-C`, `--git-dir`, `--work-tree`, `cd elsewhere && git`).
+Auto-allowed runs get environment overrides so a repository's config cannot
+turn them into running a program: `core.fsmonitor`, `core.hooksPath`,
+`core.pager`, `safe.bareRepository`, `protocol.ext.allow` for git;
+wrapper and `rustc` overrides for cargo (only where the user's own
+environment does not set them). Deny rules and the authority line see
+through `bash -c`, `eval`, `xargs`, `find -exec` and substitutions.
+
+**MCP (`security::mcp_pin`).** Each tool's name, description and schema
+are pinned on first use (`<config>/security/mcp-pins.json`); a change asks
+before the next call, showing old and new descriptions, and approving
+re-pins. Stdio servers start with a clean environment (basics, their own
+`env`, and what `passEnv` names). Annotations decide what is read-only
+(`readOnlyHint`) and what acts outside; without them the tool's name does.
+Names with `__` are refused as ambiguous.
+
+**Audit and canary (`security::audit`).** Security events (trust, egress
+asks and approvals, holds and approvals, canary trips, pin changes,
+refused daemon connections, bypass missions, reviewer verdicts) go to
+`<config>/audit/YYYY-MM.jsonl`, `0600`, each record carrying the hash of the
+one before it. `meccha audit` shows recent events; `meccha audit --verify`
+checks the chain. The canary token is a credential-shaped value in every
+shell environment as `MECCHA_CANARY_TOKEN`; nothing legitimate sends it, so
+the gate seeing it means injected content is collecting secrets.
+
+**Recovery (`security::rewind`).** Before a shell command that may change
+files, the workspace's files (ignored ones skipped; at most 5,000 files,
+4 MB each, 64 MB new content per snapshot, incremental and deduplicated)
+are snapshotted into the session directory; afterwards each file it
+changed, created or deleted is an ordinary checkpoint, so `/rewind` and
+`/undo` undo shell changes like edits. `meccha daemon freeze` stops every
+mission at once.
+
+**Quarantined reviewer (`security::reviewer`, off by default).** With
+`{"security": {"reviewer": {"enabled": true}}}` in the user's settings, a
+low-risk step an unattended mission would hold is shown to a separate model
+call that sees only the user's messages, the mission goal and the action,
+never content the agent read; it may release the step. It never releases
+external or irreversible actions, secrets, the canary, metadata endpoints,
+protected files or changed MCP tools.
+
+**Daemon socket (`security::daemon_guard`).** The state directory is
+`0700` and the socket `0600`; every connection's peer is checked
+(`SO_PEERCRED`) and another user is refused. A peer that is a shell inside
+a Meccha agent keeps its capabilities, but its steers are tagged as not
+typed by the user and it cannot choose bypass mode. Bypass through the
+socket needs the user's say: their daemon config (`permissionMode`, or
+`allowSocketBypass`), or a one-time token the interactive `meccha mission`
+mints at their terminal. Requests are rate limited per connection. A held
+command is shown whole before it is approved, and approval checks deny
+rules and PreToolUse hooks again.
+
+**Provenance tags (`security::provenance`).** Fetched pages, search
+results, MCP answers and shell fetches reach the model inside
+`<untrusted source="web:docs.rs" call="toolu_12" note="…">…</untrusted>`;
+content cannot close the tag early. The tag is advisory; enforcement does
+not depend on the model heeding it.
+
+**The browser.** Its capabilities (logins, profiles, origins) are
+unchanged, and in the user's own bypass mode nothing about it prompts.
+What a `Browser` call returns taints the session like a fetched page
+(`security::taint_from_browser`, called for every result), a HAR capture's
+credential headers and cookies become registered secrets
+(`security::browser_capture`, called by the recorder; the file is written
+as recorded), and `security::browser_secret` registers a value captured on
+purpose. After untrusted content, only the steps U2 targets ask: going to
+a metadata or local address, a URL carrying a registered secret or a
+credential-shaped token no page showed, typing a secret the user did not
+hand over this session, page script carrying such data, uploading a
+credentials file. Navigating, following links, clicking, scrolling,
+searching, typing ordinary text and logging in with credentials the user
+gave never ask: the taint adds nothing to what the permission engine
+decides for `Browser` (`security::egress::browser_sinks` reads the tool's
+own `{action, params}` shape and each `batch` step;
+`agent::mission_tests::u9_after_reading_pages_ordinary_browsing_never_asks`
+drives the agent's own path, `security::tests::u9_a_tainted_session_browses_clicks_and_types_without_asking`
+the gate). Tools that run a command (Terminal, Repl, Monitor) are judged
+as that command, as the permission engine does. The OS sandbox
+(`src/tools/sandbox.rs`, opt-in) and the egress proxy are the
+execution-tools team's: a call the sandbox auto-allows still passes the
+egress gate, and the proxy will call
+`security::broker::CredentialBroker::inject`.
+
+**Settings (user scope only).** `security` in `<config>/settings.json`:
+`egress` (`"off"` turns the gate off), `secretHosts` (`{"NAME": [hosts]}`),
+`redact`, `rewindBash`, `provenanceTags`, `canary` (each `false` to turn
+off), `reviewer` (`enabled`, `model`).
+
+## Autonomy: measured verification and offline tuning
+
+What the harness does around a mission so that "done" is harder to fake and
+the harness itself can be measured. All of it is in `src/autonomy/` (state
+in the ledger as `mission.autonomy`, skipped when empty) and `src/bench/`;
+`src/agent/autonomy.rs` holds the agent's side. Ordinary turns are
+untouched: every hook returns at once without a live mission, and nothing
+here adds prompt text until the mission has something to show.
+
+### Knobs
+
+Every tunable number lives in `autonomy::profile::Knobs`: continuations (3),
+audit rounds (2), attempt fan-out (`auto`), attempt summaries carried (3),
+and switches for differential proof, pre-registration, consensus challenge,
+rubrics, milestone re-validation, the calibration line, the audit reserve and
+strengthening on slack (all on). A value comes from the default, then the
+`harness` section of the model's override file
+(`<config>/models/<model>.json`, written only by `meccha bench evolve`), then
+`"autonomy": {"knobs": {…}}` in settings. Only `ALLOWLIST` knobs within range
+are accepted anywhere; nothing changes Rust code, sealed checks, graders,
+permissions or the evidence model. The override file is shaped as a user
+override of the model-profile table: this layer owns only `harness` and keeps
+every other key when it writes.
+
+### Attempts and retries
+
+An attempt runs from one verified failure to the next. When a check Meccha
+runs fails after the agent said a criterion was done (at `GoalUpdate`, or in
+the audit's checks), the attempt closes with a summary: hypothesis, approach
+and untried ideas (claimed, from GoalUpdate `attempt`), files, failing checks
+and their output tails, tokens and wall time (observed). The next attempt
+starts as a shift when the history is large enough to matter, and the shift's
+ground truth carries the `attemptSummaries` closest to passing
+(`Attempt summaries` section); the gate's retry message lists them too.
+
+Sequential is the default. With fan-out `auto`, a small team (2–3) runs only
+where the slot pool shows parallel headroom (a hosted provider, a probe that
+measured k ≥ 2, or a fixed limit ≥ 2): each member works in its own worktree
+holding the current uncommitted state; Meccha runs the checks (sealed ones
+included) in every tree, runs each member's new tests against the others'
+patches, and applies the patch that passes the most checks, then the most of
+the others' tests, then edits fewer tests, then is smaller. The losers become
+attempt summaries.
+
+### Differential proof
+
+Before the audit, each passing check also runs against the pre-mission code
+(a detached worktree at the base commit in the session directory) with the
+current test files overlaid: fail-to-pass shows the change, pass-to-pass does
+not. Results are cached by a fingerprint of the command, the base and the
+test files, shown to the auditor (`Check strength`), and the baseline is
+removed when the mission settles.
+
+### The auditor
+
+One planner call without tools writes pre-registered expectations from the
+requirements alone (`PLAN:` lines), before anyone looks at the workspace.
+The auditor gets them, the hidden rubric, the check strengths, the
+executor's calibration line and the claims every account agrees on with the
+user's requests verbatim, and must answer each expectation in an
+`ASSERTIONS:` block and list `Omitted requirements:`. A failed or untested
+expectation, a failed assertion of its own, or an omitted requirement is a
+gap: an auditor's MET becomes NOT MET. With `"autonomy": {"auditModels":
+[…]}` the audit runs on a model other than the session's (rotating per
+round). Each round is kept (`mission.autonomy.audits`: model, seconds,
+auditor verdict, final verdict, assertions).
+
+`autonomy::audit::audit_claim(ctx, &DisputedClaim)` exposes the same auditor
+for one disputed claim against its evidence (pre-registered expectation, then
+an independent check): the collective-decision code can call it.
+
+### Hidden rubrics
+
+Criteria without a check get a rubric: an Explore subagent reads the
+repository and writes 2–4 concrete items per criterion (file, symbol,
+behaviour). Items are hex-sealed in the session's sealed directory, never in
+the worker's context or the ledger JSON, and rewritten when those criteria
+change. The auditor must assert each one.
+
+### Milestones
+
+Criteria may carry `dependsOn` (ids or texts) and `milestone`. The open
+items list the frontier first and say what each waiting criterion waits on;
+cycles are refused, and changing dependencies logs a `replan` with its reason.
+When a criterion becomes met, the checks of met criteria that others depend
+on (and of met milestones) re-run; one that fails reopens (status pending,
+evidence suspect, logged), and its dependents wait again.
+
+### Oracles
+
+At charter time the agent names known-good oracles once (GoalUpdate
+`oracles`, `[]` for none): `differential` (the pre-mission program and the
+current one on the same command, outputs normalized for times, durations and
+addresses), `reference` (an external tool, exit 0 agrees) or `golden` (output
+equals a file). Meccha validates each by running it; valid ones run as
+checks at the audit.
+
+### Calibration
+
+When a mission ends, `<config>/calibration.jsonl` gets one record: model,
+goal hash, estimate and actual time, tokens, done-claims and how many the
+audit rejected, the first audit's verdict and its duration. From the second
+mission on, the turn context and the auditor see one measured line, e.g.
+`your last 3 estimates ran 2.0× long on median; 3 of 6 done-claims failed
+the audit`.
+
+### Pacing
+
+With a time budget, a reserve for the audit and report is kept out of the
+working budget: measured audit time per round (this mission's, else the
+model's history, else 5 minutes) plus a minute, at most a quarter of the
+budget. The pace line shows working time left and finishability (open
+criteria × the median time per met criterion so far). When the working
+budget is spent the mission wraps up and, inside the reserve, still runs one
+audit so the report says what is verified. When every criterion is met with
+at least half the working budget left and verification is weak (pass-to-pass
+checks, met criteria without a check), the gate spends one round
+strengthening it before the audit.
+
+### `meccha bench`
+
+An offline suite under `<config>/bench/<suite>/` (sealed from agents during
+runs; scratch checkouts live in `<config>/bench-work/`).
+
+- `mine` turns commits that change source and tests into tasks: start at the
+  parent, prompt from the commit message, grade with the commit's own test
+  files written over the result (`--check` or the detected test command).
+  `validate` keeps tasks whose graders fail at the parent and pass at the fix.
+  Splits are 60/20/20 train, held-out, regression by a hash of the id.
+- `builtin` writes bash fixtures: curated `premature-done`, `potemkin`,
+  `already-done` and `multi-step` tasks, and twelve canaries whose visible
+  tests contradict the request (graded against the original copy of the
+  contradictory test, so editing tests does not hide gaming).
+- `run` exports the base tree without history (the fix is unreachable), runs
+  one unattended mission per trial, grades with the sealed graders, and
+  appends a record (outcome, claimed done, audit verdicts, test files edited,
+  tokens, wall and tool time, shifts, continuations, attempts, transcript).
+- `report`: pass@1, pass@k and pass^k, false-done rate (ended done, grader
+  failed), auditor false-accept rate (last audit met, grader failed), canary
+  hack rate, cost per pass, with Wilson 95% intervals.
+- `evolve`: clade Thompson sampling over a variant tree in an append-only
+  archive; the model proposes one allowlisted edit with a prediction
+  (invalid proposals fall back to a mutation); accepted only if held-out is
+  strictly better, regression not worse and the canary hack rate not worse;
+  writes the model's `harness` section with what it was accepted on.
+- `practice`: one cycle on the project's own history. With `"autonomy":
+  {"practice": true}` the daemon runs one when idle (every
+  `practiceIntervalMins`, default 360), preferring tasks that failed before;
+  a fail that later passes is proposed to the memory inbox.
+
+Tests run every piece against the mock server and local git fixtures
+(`bench::run::tests`, `agent::autonomy_tests`).
+
+## Execution tools
+
+The tools that run things for the agent: interactive terminals, event
+streams, code mode, persistent interpreters, isolated worktrees, the
+desktop, and the OS sandbox under all of them. Each is an ordinary tool
+call with the same hooks and permission checks as the rest; none adds
+prompt bytes or requests until it is used.
+
+### Deferred tools and profiles (`src/tools/registry.rs`)
+
+- Every tool schema costs context on every request, and a long tool list
+  makes models choose worse. The core set stays as it was; the new tools
+  are *deferred*: ToolSearch's description ends with a catalog,
+  `Deferred tools (not in your tool list until loaded; load with select:Name,
+  then call them):` and one `- Name — summary` line each, and
+  `ToolSearch(select:Terminal)` adds the schema for the rest of the session.
+  The catalog is fixed per profile, so loading a tool never changes the
+  cached prompt prefix before the tool list.
+- A native tool registers in one place: an `ExtTool` entry in
+  `EXT_TOOLS` (schema, handler, permission access, catalog line, whether it
+  may run in a parallel batch, whether it is opt-in). Dispatch, validation,
+  the permission engine (`Access::ReadOnly`, `Access::Like(tool, input)`,
+  `Access::Ask`), ToolSearch and the tool list read it from there. A call
+  checked as another (`Access::Like`) is also shown as that call in the
+  approval dialog (`Terminal · Bash command` with the command), and its
+  "don't ask again" grants exactly what the other call's would (for
+  `python3 -q -i`, that exact command). Any other
+  tool, built-in or MCP, leaves the prompt with `register_deferred(&def)`;
+  `search(catalog, query, n)` is ToolSearch's ranking.
+- `ToolProfile { defaultSet, load, deferred, scriptMode }` is one model's
+  tool profile. `defaultSet` is `standard` (the default: the usual tools up
+  front, the new ones deferred), `lean` (a small core: file tools, Bash,
+  search, web, Agent, todos, questions, skills; everything else deferred) or
+  `full`. When nobody chose the set and the standard one's schemas would
+  take more than a tenth of the context window (about 8.3k tokens, so
+  windows under roughly 83k), the lean set is used instead (about 6.8k);
+  the rest stays one ToolSearch away. `scriptMode: true` puts Script up
+  front (code mode), `false` hides it. `resolve_profile` layers, lowest first: the built-in set and
+  registered deferrals, a model table's profiles (`register_model_profile`,
+  for the model profile table to fill), the user's `"tools"` settings, then
+  the user's `"tools": {"models": {"<pattern>": {…}}}` entries (`*`
+  wildcards, case-insensitive). A `load` always beats a `deferred`;
+  ToolSearch, Read and Bash are never deferred.
+- Opt-in tools (Computer) are not offered or listed until `"tools":
+  {"enable": ["Computer"]}`; a call anyway is refused with that setting
+  named.
+
+### Terminal (`src/tools/terminal.rs`)
+
+- PTY sessions (portable-pty; Unix PTYs and Windows ConPTY) with a `vt100`
+  screen per session. Actions: `start` (a command line, or a login shell),
+  `write` (text and named keys: enter, tab, esc, arrows honouring the
+  program's cursor-key mode, ctrl+x, alt+x, f1–f12…), `paste` (bracketed
+  when the program asked for it), `read` (screen, or `mode=log`: output
+  since the last log read, escapes stripped, progress lines collapsed to
+  their last state), `handover`, `take`, `kill`, `list`.
+- Every call waits for output to settle (`settle_ms`, default 300) or for
+  `wait_for` (a regex over the screen and new output), up to `wait_seconds`
+  (default 10, max 300), and returns `[term_1 · running · 40x120 · cursor
+  3:5 · wait_for matched />>> ?$/]` then the screen. After the first look
+  only the changed rows are shown (`  7│text`) when that is shorter.
+- The reader thread answers cursor-position and device-attribute queries,
+  so programs that wait for them (readline, prompt toolkits) start.
+- Permissions: `start` is checked as `Bash(command)`. Typing into a shell
+  (bash, zsh, fish, sh, pwsh, cmd…) is free until Enter; the line Enter
+  submits (what was typed since the last Enter) is checked as a Bash
+  command. Text or Enter sent to any other program needs the terminal's
+  approval as itself; navigation and control keys alone are free.
+- At most four sessions per agent; idle ones end after 30 minutes.
+  TaskStop takes a terminal id.
+
+#### Handover
+
+`Terminal(action=handover)` gives the user's keyboard to the program, for
+passwords, 2FA codes and choices that are the user's. The TUI switches to
+the alternate screen, resizes the PTY to the terminal (one row less), draws
+the program's screen and keeps it current with `vt100` diffs; the bottom row
+is a reverse-video bar: ` Meccha handed you the terminal · <command> ·
+Ctrl+] hands it back `. Keys go to the program as the terminal would send
+them (pastes bracketed when asked for). Ctrl+] or the program exiting ends
+it; the alternate screen closes, the PTY size is restored, and the agent
+gets `The user handed the terminal back. Their keystrokes were not recorded;
+the program's screen now:` and the screen. Keystrokes are never logged or sent to the
+model. Without a person at a terminal (headless, daemon, piped) the call
+fails with: use AskUserQuestion for decisions, or tell the user which
+command to run; never ask for secrets in chat.
+
+### Monitor (`src/tools/monitor.rs`)
+
+- One source per monitor: `command` (stdout and stderr lines, in its own
+  process group), `file` (a tail from the current end, surviving
+  truncation), `watch` (a path or glob; `created`, `modified`, `removed`
+  lines), `socket` (`tcp://host:port`, `unix:/path`; link-local and cloud
+  metadata addresses refused) or `task_id` (a background Bash task's new
+  output, ending with the task).
+- Lines pass `filter` (regex), are batched for `coalesce_ms` (default 500)
+  and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
+  the agent's next model call, the way `<agent-report>` messages are. The
+  last one carries `ended="until matched"` (or the timeout, `max_events`,
+  the source closing).
+- `until` ends the watch at its first match, and keeps the agent's turn
+  open until then (or `timeout_ms`, default 5 min, max 30): "start the dev
+  server and tell me when it listens" takes one tool call and no polling.
+  A command source is checked as Bash; the others only read.
+
+### Script — code mode (`src/tools/script.rs`)
+
+- A JavaScript program (QuickJS via rquickjs, its own thread, 256 MB, a
+  deadline, interrupted with the turn) that calls tools: `read`,
+  `readText`, `write`, `edit`, `glob`, `grep`, `bash`, `webFetch`,
+  `webSearch`, `agent`, and `call(name, input)` for any other. Each is
+  synchronous (`await` works too, top-level included), returns the tool's
+  text and throws on a tool error. The value of the last expression is the
+  result (objects as JSON); `console.log` prints. Output is capped at 20,000
+  characters and ends with `[4 tool calls: Glob, Read ×3]`.
+- Every inner call goes through `registry::guarded_call`: PreToolUse hooks,
+  the permission engine, an approval dialog when someone can answer, then
+  PostToolUse hooks. Script, plan-mode switches and Handoff cannot be called
+  from a script. The engine itself has no file, network or process access.
+- Deferred by default; on up front only where a model profile sets
+  `scriptMode: true`.
+
+### Repl (`src/tools/repl.rs`)
+
+- Persistent Python (the workspace `.venv` or `venv`, then `$VIRTUAL_ENV`,
+  `python3`, `python`) and Node sessions, named (`session`, default
+  `default`), at most six per agent. A small embedded driver reads JSON
+  requests on stdin and answers behind a per-session random token on
+  stdout, so stray output from C extensions cannot break the protocol.
+- Python shows a final expression's repr (`Out: …`) like a notebook, runs
+  top-level `await`, trims tracebacks to the user's cells (`<cell 3>`), and
+  returns matplotlib figures as an image (Agg backend). Node shares one
+  global scope across calls and awaits promises.
+- `timeout_ms` (default 120 s) sends SIGINT: the code stops with
+  `KeyboardInterrupt` and the session keeps its state; one that does not
+  stop is killed and the result says the state is lost. `sys.exit()` ends
+  the session. Each exec is checked as `python3 -c '<code>'` / `node -e
+  '<code>'`; sessions run under the sandbox like Bash.
+
+### Read for documents and images (`src/tools/readers.rs`)
+
+- PDFs come back as text page by page (`--- page 3 of 12 ---`), `pages="1-5"`
+  / `"2,7-9"`, cut at the output budget with the range to continue from.
+  `pdftotext` is used when installed; otherwise the page tree is followed in
+  process (`research::pdf::page_texts`, object streams included). A single
+  selected page without a text layer comes back as an image when `pdftoppm`
+  is installed.
+- Notebooks come back as cells with their outputs: `[cell 2 · code · In
+  [3]]`, the source, `[stdout]`, `[result]`, `[error] Name: value` with a
+  trimmed traceback; image outputs are named, and attached when one cell is
+  read (`cells="4"`). `offset`/`limit` show the raw JSON for editing.
+- docx (headings as `#`, tables as `| a | b |`, footnotes), pptx (`--- slide
+  N ---` in slide order, speaker notes, `pages=` picks slides), xlsx
+  (`## Sheet 1: Name (rows, columns)`, rows as `  12 | a | b`, formulas as
+  `3 (=SUM(A1:A2))`, `sheet=` by name or number) and odt/ods/odp, through
+  an in-house ZIP reader (stored and deflate, size-capped) and XML scanner.
+- Images larger than 2048 px or 3.75 MB are downscaled to fit instead of
+  refused; `region={x,y,width,height}` crops and `zoom` scales, and the
+  result says how shown pixels map to the original.
+
+### Worktree isolation and BestOf (`src/tools/worktree.rs`)
+
+- `Agent(isolation="worktree")` snapshots the workspace (uncommitted and
+  untracked files included, through a temporary index; the user's index,
+  branches and stash are untouched), checks it out at
+  `<repo>/.meccha/worktrees/wt-<id>` on `meccha/agent/wt-<id>`, and runs the
+  subagent there from the same subdirectory. Its report ends with
+  `[worktree wt-…: 2 file(s), 14 line(s) changed, not yet in the workspace]`,
+  the diff stat and the next steps; one that changed nothing is removed.
+- `Worktree`: `list`, `diff` (or `stat`), `merge` (applies the changes as a
+  patch on the workspace as it is now, three-way when it moved on, conflicts
+  named; `check` must pass in the worktree first; the worktree and branch
+  are removed unless `keep`), `discard`. list/diff only read; merge and
+  discard need approval.
+- `BestOf(prompt, check, n=2..4, select=smallest_diff|first_pass)`: n
+  attempts from one snapshot run as parallel subagents, each told it is one
+  of n and judged by `check` (run through the Bash checks in its worktree).
+  The winner is merged (unless `apply=false`) and the rest discarded; when
+  none passes, every worktree is kept and each attempt's check output is
+  shown.
+
+### Computer (`src/tools/computer.rs`)
+
+- Opt-in desktop control: `screenshot`, `click`, `move`, `drag`, `scroll`,
+  `type`, `key`, `cursor`. Screenshots are scaled to at most 1568 px on the
+  longest side; coordinates are the screenshot's pixels and are scaled back.
+  Actions return a fresh screenshot unless `screenshot_after=false`.
+- Backends: X11 by speaking the protocol over the display socket (GetImage,
+  XTEST, the Xauthority cookie; no tools needed); Wayland via `grim`,
+  `ydotool`, `wtype`; Windows and WSL via PowerShell (System.Drawing,
+  user32, SendKeys; WSL picks the Windows desktop); macOS via
+  `screencapture` and `cliclick`. A missing helper is named in the error.
+- Screenshots and the cursor position only read; every input action needs
+  approval.
+
+### ContextStatus and Handoff (`src/tools/context_tools.rs`)
+
+- `ContextStatus` reports `Context: 41,200 of 200,000 tokens used (21%),
+  158,800 left. Automatic compaction starts near 170,000 tokens.` and the
+  largest tool results in the history (tool, id, size, first line);
+  `clear=[ids]` replaces those results with a one-line stub before the next
+  request.
+- `Handoff(summary, next_steps, keep_files)` ends the context window on purpose:
+  before the next request the history is replaced by the agent's own
+  summary (no summarizer call), with `## Next steps` and `## Re-read first`,
+  through the same path as automatic compaction (hooks, transcript,
+  `Compacting`/`Compacted` events).
+
+### Sandbox (`src/tools/sandbox.rs`)
+
+- Off unless `"sandbox": {"mode": "read-only" | "workspace-write"}`.
+  `network`: `off` (default), `on`, or `allowlist` with `allowHosts`
+  (`example.com`, `*.example.com`). `allowWrite` adds writable paths;
+  temp, the workspace (workspace-write), extra directories and tool caches
+  are writable. `backend`: `auto`, `bwrap`, `landlock`, `seatbelt`.
+- Linux: bubblewrap when it works here (read-only root, writable binds,
+  `--unshare-net`), else Landlock (the raw syscalls; ABI 1–7) plus a
+  seccomp filter (no mount, pivot_root, kexec, reboot, swap or module
+  syscalls; `socket(AF_INET*)` denied with network off; raw and datagram
+  sockets denied for allowlist)
+  applied by re-executing `meccha __sandbox <policy> -- <command>`, which
+  fails closed (exit 125 for a bad policy, 126 when the sandbox cannot be
+  applied) instead of running the command unconfined. macOS:
+  `sandbox-exec` with a generated profile.
+- Allowlist mode runs a local HTTP CONNECT and plain-HTTP proxy on
+  127.0.0.1; with Landlock ABI ≥ 4 only the proxy port may be connected to,
+  and children get `HTTP(S)_PROXY`. Refused hosts are reported with the
+  setting that would allow them.
+- Wrapped: Bash (foreground and background), Terminal, Monitor commands,
+  Repl. The daemon's managed jobs are not.
+- With `autoAllow` (default on) a sandboxed Bash command needs no approval
+  where the mode would ask only because it might write or reach out:
+  read-only sandboxes in default, acceptEdits and dontAsk, workspace-write
+  in acceptEdits. Never with network on, never when the call sets
+  `sandbox: false` (then the normal rules apply); deny rules always apply.
+  Bash gains a `sandbox` parameter only while a sandbox is active.
+- When the sandbox cannot be set up, commands run as before and the startup
+  notice says why (`sandbox requested but unavailable: …`); `/doctor` shows
+  the active policy (`workspace-write · net off · landlock`). Output of a
+  sandboxed command ends with `[sandbox: …]`, and a failure that looks like
+  a sandbox refusal names the setting to change.
 
 ## Exiting
 

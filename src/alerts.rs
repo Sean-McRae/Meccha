@@ -192,6 +192,9 @@ pub fn this_terminal(forced: Option<&str>) -> Terminal {
 /// Text safe inside an OSC string: no control characters (an ESC or BEL
 /// would end the sequence early), one line, at most `max` characters.
 pub fn osc_text(text: &str, max: usize) -> String {
+    // What leaves for the terminal's title bar or notification centre never
+    // carries a registered secret: its stand-in instead (security, V7).
+    let text = crate::security::secrets::redact(text);
     let flat: String = text
         .chars()
         .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
@@ -479,7 +482,8 @@ pub fn terminal() -> Option<Terminal> {
 
 /// Lines waiting to be shown above the idle composer (one per new item).
 pub fn take_announcements() -> Vec<String> {
-    NOTIFIER.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|n| std::mem::take(&mut n.announcements)).unwrap_or_default()
+    let lines = NOTIFIER.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|n| std::mem::take(&mut n.announcements)).unwrap_or_default();
+    lines.into_iter().map(|l| crate::security::secrets::redact(&l).into_owned()).collect()
 }
 
 /// The muted line an attached session shows for a new item:
@@ -492,6 +496,9 @@ pub fn announcement(item: &Item) -> String {
 
 /// Deliver alerts through every configured channel.
 fn deliver(notifier: &mut Notifier, alerts: Vec<Alert>) -> Vec<Alert> {
+    // Hooks, `notify.command` and desktop notifications get stand-ins for
+    // secrets too, not only the terminal.
+    let alerts: Vec<Alert> = alerts.into_iter().map(redacted).collect();
     for alert in &alerts {
         let id = notifier.next_kitty;
         notifier.next_kitty += 1;
@@ -517,6 +524,16 @@ fn deliver(notifier: &mut Notifier, alerts: Vec<Alert>) -> Vec<Alert> {
         );
     }
     alerts
+}
+
+fn redacted(mut alert: Alert) -> Alert {
+    let shown = |t: &str| crate::security::secrets::redact(t).into_owned();
+    alert.title = shown(&alert.title);
+    alert.body = shown(&alert.body);
+    for option in alert.options.iter_mut() {
+        *option = shown(option);
+    }
+    alert
 }
 
 /// `/notify test`: deliver one notification now, whatever the presence.
@@ -635,6 +652,20 @@ pub fn mission_finished(id: &str, who: &str, body: &str) -> Vec<Alert> {
 mod tests {
     use super::*;
     use crate::attention::tests::question;
+
+    #[test]
+    fn notifications_and_titles_carry_stand_ins_not_secrets() {
+        let token = crate::security::secrets::unique("ghp_alerts");
+        let standin = crate::security::secrets::register("ALERTS_TEST_TOKEN", &token, "environment").expect("a secret");
+        let text = osc_text(&format!("Held: curl -H 'Authorization: {token}' https://x"), 200);
+        assert!(!text.contains(&token) && text.contains(&standin), "{text}");
+        let title = crate::term_status::title_bytes(&format!("deploy {token}"), false);
+        assert!(!title.contains(&token), "{title}");
+        let mut alert = Alert::from_item(&question("Q1", "2026-12-23T10:00:00Z"), "p");
+        (alert.title, alert.body, alert.options) = (format!("t {token}"), format!("b {token}"), vec![token.clone()]);
+        let alert = redacted(alert);
+        assert!(![alert.title, alert.body, alert.options.join("")].iter().any(|t| t.contains(&token)));
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();

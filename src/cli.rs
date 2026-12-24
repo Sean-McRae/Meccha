@@ -121,6 +121,10 @@ pub struct Cli {
     #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
     pub dangerously_skip_permissions: bool,
 
+    /// Trust this folder's settings, hooks, MCP servers and agents (remembered)
+    #[arg(global = true, long = "trust-project", help_heading = H_PERMISSIONS, hide_short_help = true)]
+    pub trust_project: bool,
+
     // ── Output ───────────────────────────────────────────────────────────
     /// Output with -p: text, json, or stream-json
     #[arg(long = "output-format", value_name = "FORMAT", value_enum, default_value = "text", hide_possible_values = true, help_heading = H_OUTPUT)]
@@ -258,12 +262,13 @@ pub enum CliCommand {
     /// Record a lesson, or turn a session into a reusable skill
     #[command(after_help = EVOLVE_EXAMPLES)]
     Evolve(EvolveArgs),
-    /// Rebuild Meccha from its source tree and reinstall it
+    /// Update Meccha to the latest release (downloads a prebuilt binary)
     #[command(after_help = UPDATE_EXAMPLES)]
     Update {
-        /// Meccha source directory [default: where this binary was built]
-        #[arg(long, value_name = "DIR")]
-        source: Option<PathBuf>,
+        /// Build from a source checkout instead of downloading [default DIR:
+        /// $MECCHA_SOURCE, else where this binary was built]
+        #[arg(long, value_name = "DIR", num_args = 0..=1)]
+        source: Option<Option<PathBuf>>,
     },
     /// Run missions in the background, without a terminal
     #[command(after_help = DAEMON_EXAMPLES)]
@@ -294,6 +299,33 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read and write Talk, the project's message store (for you and for outside agents)
+    #[command(after_help = TALK_EXAMPLES)]
+    Talk(crate::talk::cli::TalkArgs),
+    /// Trust a folder's settings, hooks, MCP servers and agents, or list and revoke trust
+    Trust {
+        /// The folder [default: the working directory]
+        #[arg(value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Stop trusting the folder
+        #[arg(long)]
+        revoke: bool,
+        /// List trusted folders
+        #[arg(long)]
+        list: bool,
+    },
+    /// Show the security audit log, or check that nothing in it was changed
+    Audit {
+        /// Check the hash chain
+        #[arg(long)]
+        verify: bool,
+        /// How many recent events to show
+        #[arg(short = 'n', long = "lines", value_name = "N", default_value_t = 30)]
+        lines: usize,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Answer a mission's question (an option label or your own words)
     #[command(after_help = INBOX_EXAMPLES)]
     Answer {
@@ -320,6 +352,12 @@ pub enum CliCommand {
         mission: String,
         /// Held action id (H1)
         held: String,
+    },
+    /// Measure the harness offline: mined, curated and canary tasks
+    #[command(after_help = BENCH_EXAMPLES)]
+    Bench {
+        #[command(subcommand)]
+        action: crate::bench::cli::BenchAction,
     },
     /// Show version and platform
     Version,
@@ -360,6 +398,8 @@ pub enum DaemonAction {
         /// Mission id (or prefix), or `all`
         id: Option<String>,
     },
+    /// Stop every mission at once (they stay stopped until you resume them)
+    Freeze,
     /// Watchdog process (started by `daemon start`)
     #[command(hide = true)]
     Supervise,
@@ -512,6 +552,14 @@ Examples:
   meccha approve a81b H1                  Run a held action once
   meccha deny a81b H1                     Refuse it";
 
+const BENCH_EXAMPLES: &str = "\
+Examples:
+  meccha bench builtin                    Write the curated tasks and impossible canaries
+  meccha bench mine --repo ~/src/project  Tasks from fixes that came with tests
+  meccha bench run -k 3                   Pass@k, false-done, audit false-accept, canary gaming
+  meccha bench report                     Figures for the recorded runs
+  meccha bench evolve --iterations 6      Search the allowlisted harness knobs offline";
+
 const MISSION_EXAMPLES: &str = "\
 Examples:
   meccha mission \"make the test suite pass on Python 3.13\"
@@ -520,8 +568,12 @@ Examples:
 
 const UPDATE_EXAMPLES: &str = "\
 Examples:
-  meccha update                          Rebuild from the tree this binary came from
-  meccha update --source ~/src/meccha    Rebuild from another checkout";
+  meccha update                          Download and install the latest release
+  meccha update --source                 Build the checkout this binary came from
+  meccha update --source ~/src/meccha    Build another checkout
+
+The release is read from GitHub (set GITHUB_TOKEN to lift the API rate
+limit) or from MECCHA_UPDATE_URL when set.";
 
 const EVOLVE_EXAMPLES: &str = "\
 Examples:
@@ -529,10 +581,19 @@ Examples:
   meccha evolve                          Preview a skill from the latest session
   meccha evolve --name release --apply   Save it as .meccha/skills/release/SKILL.md";
 
+const TALK_EXAMPLES: &str = "\
+Examples:
+  meccha talk inbox                       What is waiting for you
+  meccha talk read t12                    A thread with its cards (acks it)
+  meccha talk post --reply-to t12 2       Answer a question (option 2)
+  meccha talk press m14 approve           Approve a held action
+  meccha talk join --as linter --description \"Runs the linters\"
+  meccha talk watch --as linter --until-mention";
+
 /// Subcommands that talk to the model provider. Only these show the provider
 /// options in their help; every other inherited option stays accepted but
 /// hidden so subcommand help reads cleanly.
-const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp list"];
+const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp list", "bench run", "bench evolve", "bench practice"];
 const PROVIDER_ARGS: &[&str] = &["model", "protocol", "base_url", "api_key", "small_model", "max_tokens"];
 const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
 /// Subcommands that never look at the working directory.

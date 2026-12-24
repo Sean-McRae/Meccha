@@ -76,6 +76,13 @@ pub struct Criterion {
     /// "This criterion is met", with the evidence the harness confirmed.
     #[serde(default)]
     pub belief: Belief,
+    /// Criteria (ids or texts) this one waits on: the plan as a DAG (see
+    /// `autonomy::milestones`).
+    #[serde(default, rename = "dependsOn", skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// The milestone it belongs to (`M1`), if the plan has milestones.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub milestone: String,
 }
 
 impl Criterion {
@@ -87,6 +94,8 @@ impl Criterion {
             id: String::new(),
             check: None,
             belief: Belief::default(),
+            depends_on: Vec::new(),
+            milestone: String::new(),
         }
     }
 
@@ -520,6 +529,10 @@ pub struct Mission {
     /// work and waits (see `mission`).
     #[serde(flatten, default)]
     pub ext: crate::mission::Extras,
+    /// Attempts, proofs, audits, rubric, oracles and pacing (see
+    /// `crate::autonomy`).
+    #[serde(default, skip_serializing_if = "crate::autonomy::MissionAuto::is_empty")]
+    pub autonomy: crate::autonomy::MissionAuto,
 }
 
 impl Mission {
@@ -543,6 +556,7 @@ impl Mission {
             outcome: String::new(),
             last_handoff: String::new(),
             ext: Default::default(),
+            autonomy: Default::default(),
         }
     }
 
@@ -781,6 +795,8 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         "next_steps",
         "blockers",
         "retract",
+        "attempt",
+        "oracles",
     ];
     if !has_any_field(input, &fields) && !has_any_field(input, crate::mission::GOAL_FIELDS) {
         return Err(anyhow!(
@@ -850,6 +866,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
             .as_array()
             .ok_or_else(|| anyhow!("'criteria' must be an array"))?;
         let mut criteria = Vec::with_capacity(array.len());
+        let mut replans: Vec<String> = Vec::new();
         for (index, item) in array.iter().enumerate() {
             let text = item
                 .get("text")
@@ -892,7 +909,13 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
                 id: id.clone(),
                 check: check.clone(),
                 belief: previous.as_ref().map(|c| c.belief.clone()).unwrap_or_default(),
+                depends_on: Vec::new(),
+                milestone: String::new(),
             };
+            let replan_reason = input.get("replanReason").and_then(Value::as_str).unwrap_or("");
+            if let Some(line) = crate::autonomy::milestones::apply_fields(&mut criterion, previous.as_ref(), item, replan_reason)? {
+                replans.push(line);
+            }
             criterion.belief.id = id.clone();
             criterion.belief.text = text.to_string();
             if let Some(parents) = item.get("derivedFrom").or_else(|| item.get("derived_from")).and_then(Value::as_array) {
@@ -972,7 +995,11 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
             }
         }
         cap_front(&mut current.measured.criteria_removed, 40);
+        crate::autonomy::milestones::check_acyclic(&criteria)?;
         current.criteria = criteria;
+        for line in replans {
+            current.ext.record("replan", "agent", &line);
+        }
     }
 
     if let Some(facts) = input.get("facts").filter(|v| !v.is_null()) {
@@ -1063,6 +1090,9 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
     }
 
     notes.extend(crate::mission::apply_goal_fields(current, input, created)?);
+    notes.extend(crate::autonomy::oracles::apply(current, input)?);
+    let tokens_used = current.ext.tokens_used;
+    notes.extend(crate::autonomy::attempts::annotate(current, input, tokens_used)?);
 
     if current.status == "done" {
         if current.criteria.is_empty() {
@@ -1169,17 +1199,19 @@ impl SessionState {
     /// file is kept beside it for inspection rather than overwritten.
     pub fn load_reporting(session_dir: &Path) -> (Self, Option<String>) {
         let path = state_path(session_dir);
-        let Ok(text) = fs::read_to_string(&path) else {
+        // Bytes, not text: a stray invalid byte is damage to recover from,
+        // not a missing ledger.
+        let Ok(text) = fs::read(&path) else {
             return (Self::default(), None);
         };
-        let (mut state, notice) = match serde_json::from_str::<Self>(&text) {
+        let (mut state, notice) = match serde_json::from_slice::<Self>(&text) {
             Ok(state) => (state, None),
             Err(err) => {
                 let kept = session_dir.join(format!("{STATE_FILE}.damaged"));
                 let _ = fs::rename(&path, &kept);
-                let backup = fs::read_to_string(backup_path(session_dir))
+                let backup = fs::read(backup_path(session_dir))
                     .ok()
-                    .and_then(|text| serde_json::from_str::<Self>(&text).ok());
+                    .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
                 let notice = match &backup {
                     Some(_) => format!(
                         "The saved mission and tasks could not be read ({err}); restored the previous good copy. The damaged file is at {}.",
@@ -1203,26 +1235,17 @@ impl SessionState {
         fs::create_dir_all(session_dir)
             .with_context(|| format!("creating state directory {}", session_dir.display()))?;
         let path = state_path(session_dir);
-        let temp = session_dir.join(format!("{STATE_FILE}.tmp"));
         let body = serde_json::to_string_pretty(self)?;
-        // Durable replace: the new bytes reach the disk before the rename
-        // publishes them, and the rename itself is flushed, so a crash or
-        // power cut leaves either the old ledger or the new one, never a
-        // truncated file. The previous good copy is kept as a backup.
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
-            file.write_all(body.as_bytes()).with_context(|| format!("writing {}", temp.display()))?;
-            file.sync_all().with_context(|| format!("flushing {}", temp.display()))?;
-        }
-        if fs::read_to_string(&path).is_ok_and(|text| serde_json::from_str::<Self>(&text).is_ok()) {
+        // Durable replace (`durable::write_atomic`): the new bytes reach the
+        // disk before the rename publishes them, each writer has its own
+        // temporary file, and a crash, power cut or full disk leaves either
+        // the old ledger or the new one, never a truncated file. The
+        // previous good copy is kept as a backup.
+        if fs::read(&path).is_ok_and(|bytes| serde_json::from_slice::<Self>(&bytes).is_ok()) {
             let _ = fs::copy(&path, backup_path(session_dir));
         }
-        fs::rename(&temp, &path)
+        crate::durable::write_atomic(&path, body.as_bytes(), None)
             .with_context(|| format!("replacing {}", path.display()))?;
-        if let Ok(dir) = fs::File::open(session_dir) {
-            let _ = dir.sync_all();
-        }
         Ok(())
     }
 
@@ -1236,14 +1259,16 @@ impl SessionState {
                 lines.push("acceptance criteria: define concrete criteria and next steps with GoalUpdate".to_string());
             }
             if mission.is_live() {
-                for criterion in mission.open_criteria() {
+                // Frontier first; criteria waiting on others say on what.
+                for (criterion, waiting) in crate::autonomy::milestones::ordered_open(mission) {
                     let hint = match criterion.state_label().as_str() {
                         "done · unverified" => " — cite observed evidence (proof) for it",
                         label if label.contains("suspect") => " — its evidence changed; re-verify and cite fresh evidence",
                         _ => "",
                     };
+                    let waits = if waiting.is_empty() { String::new() } else { format!(" (waits on {})", waiting.join(", ")) };
                     lines.push(format!(
-                        "criterion {} [{}]: {}{hint}",
+                        "criterion {} [{}]: {}{hint}{waits}",
                         criterion.id,
                         criterion.state_label(),
                         criterion.text
@@ -1364,6 +1389,7 @@ impl SessionState {
                     }
                 }
                 out.push_str(&crate::mission::prompt_lines(mission));
+                out.push_str(&crate::autonomy::prompt_lines(mission));
                 out.push_str("Mission rules:\n");
                 out.push_str("- Keep working autonomously while the mission is active and work remains. Do not stop at a plan, a partial finding, or a promise to continue later when you can take the next step now.\n");
                 out.push_str("- A criterion counts as met only with observed evidence: cite the tool call, command, file or fetched quote in its `proof` (GoalUpdate refuses done without it). Give criteria a `check` command where one exists; Meccha runs it to verify and again at the audit.\n");
@@ -1559,10 +1585,13 @@ fn hex_encode(text: &str) -> String {
 }
 
 fn hex_decode(hex: &str) -> Option<String> {
+    // By bytes: a damaged file may hold non-ASCII text, and slicing it two
+    // bytes at a time could split a character.
     if hex.len() % 2 != 0 {
         return None;
     }
-    let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect();
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let bytes: Option<Vec<u8>> = hex.as_bytes().chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect();
     String::from_utf8(bytes?).ok()
 }
 
@@ -1588,27 +1617,29 @@ fn save_sealed(session_dir: &Path, checks: &[SealedCheck]) -> Result<()> {
     let stored: Vec<StoredSealed> =
         checks.iter().map(|c| StoredSealed { name: c.name.clone(), command_hex: hex_encode(&c.command) }).collect();
     let path = dir.join(SEALED_FILE);
-    let temp = dir.join(format!("{SEALED_FILE}.tmp"));
-    {
-        use std::io::Write;
-        let mut file = fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
-        file.write_all(serde_json::to_string_pretty(&stored)?.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&temp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    crate::durable::write_atomic(&path, serde_json::to_string_pretty(&stored)?.as_bytes(), None)
+        .with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
 /// Add a sealed check (the user's, never the agent's). Returns how many
 /// there are now.
 pub fn add_sealed(session_dir: &Path, command: &str) -> Result<usize> {
+    let n = load_sealed(session_dir).len() + 1;
+    add_sealed_named(session_dir, &format!("sealed check {n}"), command)
+}
+
+/// A sealed check under a given name (the organization's validation
+/// contract names its checks after their assertions); a name already
+/// present is replaced.
+pub fn add_sealed_named(session_dir: &Path, name: &str, command: &str) -> Result<usize> {
     let command = command.trim();
     if command.is_empty() {
         return Err(anyhow!("a sealed check needs a command"));
     }
     let mut checks = load_sealed(session_dir);
-    let name = format!("sealed check {}", checks.len() + 1);
-    checks.push(SealedCheck { name, command: command.to_string() });
+    checks.retain(|c| c.name != name);
+    checks.push(SealedCheck { name: name.to_string(), command: command.to_string() });
     save_sealed(session_dir, &checks)?;
     Ok(checks.len())
 }
@@ -1636,6 +1667,16 @@ pub struct AuditInputs {
     pub protected_diff: String,
     /// `git diff --stat` since the mission began.
     pub diff_stat: String,
+    /// Differential proof of the passing checks (`autonomy::proof`).
+    pub proofs: Vec<crate::autonomy::proof::ProofRecord>,
+    /// The auditor's pre-registered expectations (`autonomy::audit`).
+    pub plan: Vec<crate::autonomy::audit::Expectation>,
+    /// Hidden rubric items (`autonomy::rubric`), for the auditor only.
+    pub rubric: Vec<crate::autonomy::rubric::RubricItem>,
+    /// Ask the auditor to challenge what every account agrees on.
+    pub challenge: bool,
+    /// The executor's measured calibration line.
+    pub calibration: String,
 }
 
 impl AuditInputs {
@@ -1750,6 +1791,7 @@ pub fn audit_prompt(state: &SessionState, last_message: &str, cwd: &Path, inputs
             out.push_str(&format!("- {line}\n"));
         }
     }
+    out.push_str(&crate::autonomy::audit::prompt_sections(state, inputs));
     out.push_str("\nExecutor's last message (agent-claimed):\n");
     out.push_str(&truncate_chars(last_message.trim(), 4000));
     out.push_str("\n\nAudit the environment against the original goal, its intent, and the criteria. Re-run each criterion's check command yourself, and any test command the executor relied on, and compare exit codes and output. Check that the outcome matches the real intent, not only the literal criteria. Be strict: plausible text, missing evidence, a failing check, or an unfinished requirement means the goal is not met. Use the impossible verdict only when the goal cannot be achieved as stated in this environment (a contradiction in the goal, a missing resource no amount of work will provide), never because it is hard or unfinished.\n\nReturn your first line exactly one of `AUDIT: MET`, `AUDIT: NOT MET`, or `AUDIT: IMPOSSIBLE`. Then use short sections: Verified (what you confirmed and how), Gaps (each specific unmet or unverified requirement; required for NOT MET), Reason (required for IMPOSSIBLE), Unverified (what nobody could check), What more effort would buy (the next improvements and what each would gain), Residual risk.\n");
@@ -1934,6 +1976,7 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
         None => out.push_str("the audit named nothing further.\n"),
     }
     out.push_str(&crate::mission::report_lines(mission));
+    out.push_str(&crate::autonomy::report_lines(mission));
     out
 }
 
@@ -2371,6 +2414,7 @@ mod tests {
             sealed: vec![CheckRun { label: "sealed check 1".into(), exit_code: Some(1), passed: false, sealed: true, excerpt: "expected 2.0x".into(), ..Default::default() }],
             protected_diff: "--- a/tests/bench.rs\n+++ b/tests/bench.rs".into(),
             diff_stat: " src/lib.rs | 4 ++--".into(),
+            ..Default::default()
         };
         let prompt = audit_prompt(&state, "All done! Everything is 3x faster.", Path::new("/w"), &inputs);
         for needle in [

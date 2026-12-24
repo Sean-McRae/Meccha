@@ -69,6 +69,9 @@ pub enum Kind {
     Escalation,
     Budget,
     Review,
+    /// A Talk thread waiting on you that is not a mission question or held
+    /// action already listed (an agent's ask, a proposal): `/inbox t7`.
+    Talk,
 }
 
 impl Kind {
@@ -82,6 +85,7 @@ impl Kind {
             Kind::Escalation => "escalation",
             Kind::Budget => "escalation",
             Kind::Review => "mission_done",
+            Kind::Talk => "message",
         }
     }
 }
@@ -140,6 +144,10 @@ pub struct Item {
     pub critical: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
+    /// A Talk item that mirrors a ledger question or held action: its kind
+    /// and id there, so it is listed once ([`not_listed`]).
+    #[serde(skip)]
+    pub mirrors: Option<(Kind, String)>,
 }
 
 /// The agent row for this session's own agent.
@@ -202,6 +210,7 @@ impl Item {
                 }
             }
             Kind::Held => format!("Held: {}", self.title),
+            Kind::Talk => format!("{} · {}", self.agent, self.title),
             Kind::Permission => format!("Permission: {}", self.title),
             Kind::Escalation => format!("Needs you: {}", self.title),
             Kind::Budget => format!("Budget: {}", self.title),
@@ -214,7 +223,7 @@ impl Item {
         match self.kind {
             Kind::Question => "answer",
             Kind::Held | Kind::Permission => "decide",
-            Kind::Escalation | Kind::Budget => "open",
+            Kind::Escalation | Kind::Budget | Kind::Talk => "open",
             Kind::Review => "review",
         }
     }
@@ -238,6 +247,7 @@ impl Item {
             Kind::Question => Some(format!("meccha answer {short} {}", self.local_id)),
             Kind::Held => Some(format!("meccha approve {short} {}", self.local_id)),
             Kind::Escalation | Kind::Budget => Some(format!("meccha daemon resume {short}")),
+            Kind::Talk => Some(format!("meccha talk inbox · {}", self.local_id)),
             Kind::Review | Kind::Permission => None,
         }
     }
@@ -245,6 +255,7 @@ impl Item {
     /// The slash command that resolves it in the REPL.
     pub fn slash_command(&self) -> String {
         match self.kind {
+            Kind::Talk => format!("/inbox {}", self.local_id),
             Kind::Question if self.mission.is_empty() => format!("/answer {}", self.local_id),
             Kind::Held if self.mission.is_empty() => "/mission held".to_string(),
             Kind::Review if self.mission.is_empty() => "/diff mission".to_string(),
@@ -279,6 +290,7 @@ pub fn from_ledger(ledger: &Mission, mission: &str, agent_id: &str, agent: &str,
             deadline: (q.status == "pending").then(|| q.deadline_at.clone()),
             critical: q.status == "awaiting_human",
             cwd: cwd.to_string(),
+            mirrors: None,
         });
     }
     for h in ledger.ext.pending_held() {
@@ -300,6 +312,7 @@ pub fn from_ledger(ledger: &Mission, mission: &str, agent_id: &str, agent: &str,
             deadline: None,
             critical: true,
             cwd: cwd.to_string(),
+            mirrors: None,
         });
     }
     out
@@ -331,6 +344,7 @@ pub fn from_held_file(actions: &[crate::daemon::held::HeldAction], known: &[Item
                 deadline: None,
                 critical: true,
                 cwd: cwd.to_string(),
+                mirrors: None,
             }
         })
         .collect()
@@ -380,6 +394,7 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
                 deadline: None,
                 critical: true,
                 cwd: cwd.to_string(),
+                mirrors: None,
             });
         }
         if m.status == "done" && !m.reviewed {
@@ -399,6 +414,7 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
                 deadline: None,
                 critical: false,
                 cwd: cwd.to_string(),
+                mirrors: None,
             });
         }
         out.extend(items);
@@ -478,6 +494,7 @@ pub fn permission_waiting(target: &str, agent: &str) -> PermissionWait {
         deadline: None,
         critical: true,
         cwd: String::new(),
+        mirrors: None,
     };
     PERMISSIONS.lock().unwrap_or_else(|p| p.into_inner()).push(item);
     PermissionWait { id }
@@ -533,6 +550,7 @@ fn local_review(mission: &Mission, cwd: &str) -> Option<Item> {
         deadline: None,
         critical: false,
         cwd: cwd.to_string(),
+        mirrors: None,
     })
 }
 
@@ -545,6 +563,11 @@ pub fn items() -> Vec<Item> {
     for feed in FEEDS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         all.extend(feed.items());
     }
+    let cwd = SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.cwd.clone());
+    if let Some(cwd) = cwd {
+        let talk = talk_items(&crate::talk::store_for(std::path::Path::new(&cwd)), &cwd);
+        all.extend(not_listed(talk, &all));
+    }
     {
         let mut resolved = RESOLVED.lock().unwrap_or_else(|p| p.into_inner());
         // Forget resolutions once their item is gone from every source.
@@ -554,6 +577,58 @@ pub fn items() -> Vec<Item> {
     sort(&mut all);
     all.dedup_by(|a, b| a.id == b.id);
     all
+}
+
+// ── Talk ────────────────────────────────────────────────────────────────
+
+/// Open Talk threads waiting on you (`/inbox`'s "For you" that wait for a
+/// reply). A mission question or held action keeps the id it has in the
+/// ledger (`local_id` Q3 / h1a2), so [`not_listed`] drops the copy Talk
+/// mirrors; the rest are [`Kind::Talk`] items that open the thread. Text is
+/// shown with secret stand-ins, as `/inbox` shows it. Nothing when the
+/// project has no store.
+pub fn talk_items(store: &crate::talk::Store, cwd: &str) -> Vec<Item> {
+    use crate::talk::Data;
+    if !store.exists() {
+        return Vec::new();
+    }
+    let shown = |t: &str| crate::security::secrets::redact(t).into_owned();
+    store.read(|f| {
+        f.threads
+            .values()
+            .filter(|t| t.is_open() && t.waiting_on.as_ref().is_some_and(|(who, _)| who == crate::talk::YOU))
+            .map(|t| {
+                let top = f.messages.get(&t.id);
+                let what = t.waiting_on.as_ref().map(|(_, what)| what.clone()).unwrap_or_default();
+                let title = t.title.clone().or_else(|| top.map(|m| m.text.clone())).unwrap_or_default();
+                let mirrors = match top.and_then(|m| m.data.as_ref()) {
+                    Some(Data::Ask { question }) => Some((Kind::Question, question.id.clone())),
+                    Some(Data::Held { action }) => Some((Kind::Held, action.id.clone())),
+                    _ => None,
+                };
+                Item {
+                    id: format!("talk:{}", t.id),
+                    kind: Kind::Talk,
+                    agent: top.map(|m| format!("@{}", m.author)).unwrap_or_default(),
+                    title: clip(&shown(&title), 100),
+                    detail: shown(if what.is_empty() { &title } else { &what }),
+                    local_id: format!("t{}", t.id),
+                    since: t.last_activity.clone(),
+                    cwd: cwd.to_string(),
+                    mirrors,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    })
+}
+
+/// Talk items not already listed by another source: a question or held
+/// action Talk mirrors from a mission ledger or the daemon shows once.
+pub fn not_listed(talk: Vec<Item>, listed: &[Item]) -> Vec<Item> {
+    talk.into_iter()
+        .filter(|t| !t.mirrors.as_ref().is_some_and(|(kind, id)| listed.iter().any(|i| i.kind == *kind && &i.local_id == id)))
+        .collect()
 }
 
 /// The human acted on `id`: hide it until its source drops it.
@@ -780,6 +855,9 @@ pub fn resolve(item: &Item, resolution: &Resolution, turn_running: bool) -> anyh
 }
 
 fn route(item: &Item, resolution: &Resolution, turn_running: bool) -> anyhow::Result<Routed> {
+    if item.kind == Kind::Talk {
+        return Ok(Routed::Command(item.slash_command()));
+    }
     if !item.mission.is_empty() {
         let dir = crate::daemon::state_dir();
         let body = match (item.kind, resolution) {
@@ -795,10 +873,9 @@ fn route(item: &Item, resolution: &Resolution, turn_running: bool) -> anyhow::Re
         return Ok(Routed::Sent);
     }
     match (item.kind, resolution) {
-        (Kind::Question, Resolution::Answer(text)) if turn_running => {
-            crate::mission::answer(crate::mission::MAIN, &item.local_id, text);
-            Ok(Routed::Queued)
-        }
+        // A reply in the question's Talk thread: the agent reads it at its
+        // next step.
+        (Kind::Question, Resolution::Answer(text)) if turn_running && crate::mission::answer(crate::mission::MAIN, &item.local_id, text).is_ok() => Ok(Routed::Queued),
         (Kind::Question, Resolution::Answer(text)) => Ok(Routed::Command(format!("/answer {} {text}", item.local_id))),
         (Kind::Held, Resolution::Approve) => Ok(Routed::Command(format!("/mission approve {}", item.local_id))),
         (Kind::Held, Resolution::Deny) => Ok(Routed::Command(format!("/mission deny {}", item.local_id))),
@@ -881,7 +958,44 @@ pub(crate) mod tests {
             deadline: Some("2099-01-01T00:00:00Z".into()),
             critical: false,
             cwd: String::new(),
+            mirrors: None,
         }
+    }
+
+    #[test]
+    fn talk_threads_waiting_on_you_are_listed_once_and_open_their_thread() {
+        use crate::talk::{Identity, Post, Store, YOU};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join(".meccha/talk"));
+        store.join(Identity::agent("steward", "", "you")).unwrap();
+        // A mission question Talk mirrors, and an agent's own ask.
+        let q = crate::mission::PendingQuestion { id: "Q3".into(), header: "Store".into(), question: "SQLite or Postgres?".into(), default: "SQLite".into(), ..Default::default() };
+        crate::talk::post_question(&store, "steward", &q).unwrap();
+        let token = crate::security::secrets::unique("ghp_attention");
+        let standin = crate::security::secrets::register("ATTENTION_TALK_TEST_TOKEN", &token, "environment").expect("a secret");
+        store
+            .post(Post {
+                author: "steward".into(),
+                text: format!("Can I rotate {token} before the release?"),
+                to: vec![YOU.into()],
+                waiting_on: Some((YOU.into(), "a yes or no".into())),
+                ..Default::default()
+            })
+            .unwrap();
+        let talk = talk_items(&store, "/w");
+        assert_eq!(talk.len(), 2, "{talk:#?}");
+        // With the ledger's Q3 listed, Talk's copy is dropped.
+        let listed = vec![question("Q3", "2026-12-23T10:00:00Z")];
+        let shown = not_listed(talk.clone(), &listed);
+        assert_eq!(shown.len(), 1, "{shown:#?}");
+        let ask = &shown[0];
+        assert_eq!(ask.kind, Kind::Talk);
+        assert!(ask.needs_you());
+        assert!(ask.slash_command().starts_with("/inbox t"), "{}", ask.slash_command());
+        assert!(!ask.title.contains(&token) && ask.title.contains(&standin), "{}", ask.title);
+        assert!(ask.headline(Utc::now()).starts_with("@steward · "));
+        // Without it (no ledger here), the mirrored question shows from Talk.
+        assert_eq!(not_listed(talk, &[]).len(), 2);
     }
 
     #[test]
