@@ -1,3 +1,554 @@
-//! `move_to`, button/modifier bookkeeping (`combined_mods`), drag, `drag_native`, hold, wheel with frame chaining.
+//! Raw mouse (Part D §1, §2, §9): `move_to`, button and modifier
+//! bookkeeping (`combined_mods`), and the mouse actions: move, click,
+//! down/up, drag, native HTML5 drag, hold, wheel with frame chaining.
 //!
-//! TODO(WP3): not implemented yet.
+//! Every action foregrounds the page first ([`cdp_for`]) and dispatches
+//! trusted `Input.dispatchMouseEvent`s on the focused page's session at
+//! viewport coordinates from [`resolve_target_ctx`].
+
+use super::super::pyfmt::{py_json, py_repr_str, py_round, truthy};
+use super::super::traits::{ActionCtx, ActionError, ActionResult};
+use super::frames::{deepest_frame_at, frame_world, py_type};
+use super::num::PyNum;
+use super::state::{held_mods, mouse_pos, set_mouse_pos};
+use super::stealth_timer::report_stealth_delay;
+use super::targeting::{cdp_for, resolve_target_ctx, send};
+use super::windmouse::{tick_delay, wind_mouse_path};
+use super::keys::MAX_HOLD_SECONDS;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+/// pyris: `MOD_BITS`.
+pub const MOD_BITS: &[(&str, i64)] = &[("alt", 1), ("ctrl", 2), ("meta", 4), ("shift", 8)];
+/// pyris: `BUTTON_BITS` (case-sensitive).
+pub const BUTTON_BITS: &[(&str, i64)] = &[("left", 1), ("right", 2), ("middle", 4)];
+
+/// `MOD_BITS.get(name)`.
+pub fn mod_bit(name: &str) -> Option<i64> {
+    MOD_BITS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+}
+
+/// `BUTTON_BITS[button]`: a `KeyError` for anything else (`'Left'` too).
+pub fn button_bit(button: &str) -> Result<i64, ActionError> {
+    BUTTON_BITS
+        .iter()
+        .find(|(n, _)| *n == button)
+        .map(|(_, b)| *b)
+        .ok_or_else(|| ActionError::new("KeyError", py_repr_str(button)))
+}
+
+/// `sorted(m for m, b in MOD_BITS.items() if bits & b)`.
+pub fn mod_names(bits: i64) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = MOD_BITS
+        .iter()
+        .filter(|(_, b)| bits & b != 0)
+        .map(|(n, _)| *n)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// `sum(MOD_BITS[m.lower()] for m in (modifiers or []))`: a SUM, so a
+/// repeated name adds its bit twice (Pyris's own behaviour; `held | extra`
+/// then folds it). Iterates like Python: a list's items, a string's
+/// characters, a dict's keys.
+pub fn modifiers_sum(modifiers: Option<&Value>) -> Result<i64, ActionError> {
+    let Some(m) = modifiers.filter(|v| truthy(v)) else {
+        return Ok(0);
+    };
+    let items: Vec<Value> = match m {
+        Value::Array(a) => a.clone(),
+        Value::String(s) => s.chars().map(|c| Value::String(c.to_string())).collect(),
+        Value::Object(o) => o.keys().map(|k| Value::String(k.clone())).collect(),
+        other => {
+            return Err(ActionError::new(
+                "TypeError",
+                format!("'{}' object is not iterable", py_type(other)),
+            ))
+        }
+    };
+    let mut sum = 0i64;
+    for it in &items {
+        let Value::String(s) = it else {
+            return Err(ActionError::new(
+                "AttributeError",
+                format!("'{}' object has no attribute 'lower'", py_type(it)),
+            ));
+        };
+        let k = s.to_lowercase();
+        sum += mod_bit(&k).ok_or_else(|| ActionError::new("KeyError", py_repr_str(&k)))?;
+    }
+    Ok(sum)
+}
+
+/// pyris: `_combined_mods(browser_session, modifiers)`: the held `key_down`
+/// bits OR'd with this call's one-shot `modifiers`. Neither present is 0.
+pub fn combined_mods_value(held: i64, modifiers: Option<&Value>) -> Result<i64, ActionError> {
+    Ok(held | modifiers_sum(modifiers)?)
+}
+
+/// [`combined_mods_value`] for an action context.
+pub fn combined_mods(ctx: &ActionCtx, modifiers: Option<&Value>) -> Result<i64, ActionError> {
+    combined_mods_value(held_mods(ctx), modifiers)
+}
+
+async fn mouse_event(cdp: &super::super::cdp::CdpClient, sid: &str, params: Value) -> Result<(), ActionError> {
+    send(cdp, "Input.dispatchMouseEvent", params, Some(sid)).await.map(|_| ())
+}
+
+async fn sleep_s(s: f64) {
+    if s > 0.0 && s.is_finite() {
+        tokio::time::sleep(Duration::from_secs_f64(s)).await;
+    }
+}
+
+/// pyris: `_move_to(client, sid, browser_session, ex, ey, buttons, straight,
+/// modifiers)`: a WindMouse curve from the last known cursor position (each
+/// tick's 2-6 ms sleep reported as stealth delay), or one instant jump when
+/// `straight`, when there is no known position yet, or when the curve
+/// yields nothing (within 1 px). Always dispatches at least one
+/// `mouseMoved`; records the new position.
+pub async fn move_to(
+    ctx: &ActionCtx,
+    cdp: &super::super::cdp::CdpClient,
+    sid: &str,
+    ex: PyNum,
+    ey: PyNum,
+    buttons: i64,
+    straight: bool,
+    modifiers: i64,
+) -> Result<(), ActionError> {
+    let last = mouse_pos(ctx);
+    let mut dispatched = false;
+    if let (false, Some((sx, sy))) = (straight, last) {
+        for (px, py) in wind_mouse_path(sx.f(), sy.f(), ex.f(), ey.f()) {
+            mouse_event(
+                cdp,
+                sid,
+                json!({"type": "mouseMoved", "x": px, "y": py, "buttons": buttons, "modifiers": modifiers}),
+            )
+            .await?;
+            let delay = tick_delay();
+            sleep_s(delay).await;
+            report_stealth_delay(delay);
+            dispatched = true;
+        }
+    }
+    if !dispatched {
+        mouse_event(
+            cdp,
+            sid,
+            json!({"type": "mouseMoved", "x": ex.to_json(), "y": ey.to_json(), "buttons": buttons, "modifiers": modifiers}),
+        )
+        .await?;
+    }
+    set_mouse_pos(ctx, ex, ey);
+    Ok(())
+}
+
+/// A target given as `index` | `x,y` | `frame_id`+`selector`.
+#[derive(Debug, Clone, Default)]
+pub struct TargetArgs {
+    pub x: Option<PyNum>,
+    pub y: Option<PyNum>,
+    pub index: Option<i64>,
+    pub frame_id: Option<String>,
+    pub selector: Option<String>,
+}
+
+impl TargetArgs {
+    async fn resolve(&self, ctx: &ActionCtx) -> Result<super::targeting::Target, ActionError> {
+        resolve_target_ctx(
+            ctx,
+            self.index,
+            self.x,
+            self.y,
+            self.frame_id.as_deref(),
+            self.selector.as_deref(),
+        )
+        .await
+    }
+}
+
+/// pyris: `mouse_move`: `mouseMoved to ({cx},{cy})`.
+pub async fn mouse_move(ctx: &ActionCtx, t: &TargetArgs, straight: bool) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let tgt = t.resolve(ctx).await?;
+    let (cx, cy) = (tgt.cx, tgt.cy);
+    move_to(ctx, &cdp, &sid, cx, cy, 0, straight, 0).await?;
+    Ok(ActionResult::content(format!("mouseMoved to ({cx},{cy})")))
+}
+
+/// pyris: `mouse_click`: approach, then `max(1, clicks)` press/release
+/// pairs with rising `clickCount`.
+pub async fn mouse_click(
+    ctx: &ActionCtx,
+    t: &TargetArgs,
+    button: &str,
+    clicks: i64,
+    straight: bool,
+    modifiers: Option<&Value>,
+) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let tgt = t.resolve(ctx).await?;
+    let (cx, cy) = (tgt.cx, tgt.cy);
+    let bit = button_bit(button)?;
+    let mods = combined_mods(ctx, modifiers)?;
+    move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
+    let (x, y) = (cx.to_json(), cy.to_json());
+    for n in 1..=clicks.max(1) {
+        mouse_event(
+            &cdp,
+            &sid,
+            json!({"type": "mousePressed", "x": x, "y": y, "button": button, "buttons": bit, "clickCount": n, "modifiers": mods}),
+        )
+        .await?;
+        mouse_event(
+            &cdp,
+            &sid,
+            json!({"type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": n, "modifiers": mods}),
+        )
+        .await?;
+    }
+    Ok(ActionResult::content(format!(
+        "mouse {button} click x{clicks} at ({cx},{cy})"
+    )))
+}
+
+/// pyris: `mouse_down`: approach, press, leave held.
+pub async fn mouse_down(
+    ctx: &ActionCtx,
+    t: &TargetArgs,
+    button: &str,
+    straight: bool,
+    modifiers: Option<&Value>,
+) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let tgt = t.resolve(ctx).await?;
+    let (cx, cy) = (tgt.cx, tgt.cy);
+    let bit = button_bit(button)?;
+    let mods = combined_mods(ctx, modifiers)?;
+    move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
+    mouse_event(
+        &cdp,
+        &sid,
+        json!({"type": "mousePressed", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": bit, "clickCount": 1, "modifiers": mods}),
+    )
+    .await?;
+    Ok(ActionResult::content(format!("mouse {button} down at ({cx},{cy})")))
+}
+
+/// pyris: `mouse_up`: approach with the button still held, release.
+pub async fn mouse_up(
+    ctx: &ActionCtx,
+    t: &TargetArgs,
+    button: &str,
+    straight: bool,
+    modifiers: Option<&Value>,
+) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let tgt = t.resolve(ctx).await?;
+    let (cx, cy) = (tgt.cx, tgt.cy);
+    let bit = button_bit(button)?;
+    let mods = combined_mods(ctx, modifiers)?;
+    move_to(ctx, &cdp, &sid, cx, cy, bit, straight, mods).await?;
+    mouse_event(
+        &cdp,
+        &sid,
+        json!({"type": "mouseReleased", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods}),
+    )
+    .await?;
+    Ok(ActionResult::content(format!("mouse {button} up at ({cx},{cy})")))
+}
+
+/// `a + (b - a) * i / steps` with Python's typing (and ZeroDivisionError).
+fn lerp(a: PyNum, b: PyNum, i: i64, steps: i64) -> Result<PyNum, ActionError> {
+    b.sub(a).mul(PyNum::Int(i)).div(PyNum::Int(steps)).map(|d| a.add(d))
+}
+
+/// pyris: `mouse_drag`: approach the start, press, then a WindMouse curve
+/// to the end (each tick reported as stealth delay; at least one held move)
+/// or, with `straight`, `max(2, steps)` straight-line moves dividing by
+/// `steps` itself (Pyris's own arithmetic: `steps=1` overshoots, `steps=0`
+/// raises after the press), then release. Only the curved path records the
+/// end as the new cursor position.
+pub async fn mouse_drag(
+    ctx: &ActionCtx,
+    from: &TargetArgs,
+    to: &TargetArgs,
+    steps: i64,
+    straight: bool,
+    modifiers: Option<&Value>,
+) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let start = from.resolve(ctx).await?;
+    let end = to.resolve(ctx).await?;
+    let (sx, sy) = (start.cx, start.cy);
+    let (ex, ey) = (end.cx, end.cy);
+    let mods = combined_mods(ctx, modifiers)?;
+    move_to(ctx, &cdp, &sid, sx, sy, 0, straight, mods).await?;
+    mouse_event(
+        &cdp,
+        &sid,
+        json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": mods}),
+    )
+    .await?;
+    if straight {
+        for i in 1..=steps.max(2) {
+            let px = lerp(sx, ex, i, steps)?;
+            let py = lerp(sy, ey, i, steps)?;
+            mouse_event(
+                &cdp,
+                &sid,
+                json!({"type": "mouseMoved", "x": px.to_json(), "y": py.to_json(), "buttons": 1, "modifiers": mods}),
+            )
+            .await?;
+        }
+    } else {
+        let mut dispatched = false;
+        for (px, py) in wind_mouse_path(sx.f(), sy.f(), ex.f(), ey.f()) {
+            mouse_event(
+                &cdp,
+                &sid,
+                json!({"type": "mouseMoved", "x": px, "y": py, "buttons": 1, "modifiers": mods}),
+            )
+            .await?;
+            let delay = tick_delay();
+            sleep_s(delay).await;
+            report_stealth_delay(delay);
+            dispatched = true;
+        }
+        if !dispatched {
+            mouse_event(
+                &cdp,
+                &sid,
+                json!({"type": "mouseMoved", "x": ex.to_json(), "y": ey.to_json(), "buttons": 1, "modifiers": mods}),
+            )
+            .await?;
+        }
+        set_mouse_pos(ctx, ex, ey);
+    }
+    mouse_event(
+        &cdp,
+        &sid,
+        json!({"type": "mouseReleased", "x": ex.to_json(), "y": ey.to_json(), "button": "left", "buttons": 0, "clickCount": 1, "modifiers": mods}),
+    )
+    .await?;
+    Ok(ActionResult::content(format!("dragged ({sx},{sy})->({ex},{ey})")))
+}
+
+/// pyris: `drag_native`'s synthesized DataTransfer.
+fn drag_data() -> Value {
+    json!({"items": [{"mimeType": "text/plain", "data": "pyris-drag"}], "dragOperationsMask": 1})
+}
+
+/// pyris: `drag_native`: a REAL HTML5 drag through Chromium's drag machinery
+/// (`Input.setInterceptDrags` + `Input.dispatchDragEvent`). A press plus
+/// three small held moves (carrying `button: 'left'`, 30 ms apart) cross the
+/// drag-start threshold and fire the genuine `dragstart`; then dragEnter,
+/// `max(2, steps)` dragOvers and a drop with one `text/plain` item, and the
+/// release. Interception is always disabled again, on failure too.
+pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, steps: i64) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let start = from.resolve(ctx).await?;
+    let end = to.resolve(ctx).await?;
+    let (sx, sy) = (start.cx, start.cy);
+    let (ex, ey) = (end.cx, end.cy);
+    let steps = steps.max(2);
+    let data = drag_data();
+    send(&cdp, "Input.setInterceptDrags", json!({"enabled": true}), Some(&sid)).await?;
+    let body = async {
+        mouse_event(
+            &cdp,
+            &sid,
+            json!({"type": "mouseMoved", "x": sx.to_json(), "y": sy.to_json(), "buttons": 0, "modifiers": 0}),
+        )
+        .await?;
+        mouse_event(
+            &cdp,
+            &sid,
+            json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": 0}),
+        )
+        .await?;
+        let dirx = if ex.f() >= sx.f() { 1 } else { -1 };
+        let diry = if ey.f() >= sy.f() { 1 } else { -1 };
+        let (mx, my) = (sx.add(PyNum::Int(dirx * 15)), sy.add(PyNum::Int(diry * 15)));
+        for i in 1..=3 {
+            let px = lerp(sx, mx, i, 3)?;
+            let py = lerp(sy, my, i, 3)?;
+            mouse_event(
+                &cdp,
+                &sid,
+                json!({"type": "mouseMoved", "x": px.to_json(), "y": py.to_json(), "button": "left", "buttons": 1, "modifiers": 0}),
+            )
+            .await?;
+            sleep_s(0.03).await;
+        }
+        send(
+            &cdp,
+            "Input.dispatchDragEvent",
+            json!({"type": "dragEnter", "x": mx.to_json(), "y": my.to_json(), "data": data, "modifiers": 0}),
+            Some(&sid),
+        )
+        .await?;
+        for i in 1..=steps {
+            let px = lerp(sx, ex, i, steps)?;
+            let py = lerp(sy, ey, i, steps)?;
+            send(
+                &cdp,
+                "Input.dispatchDragEvent",
+                json!({"type": "dragOver", "x": px.to_json(), "y": py.to_json(), "data": data, "modifiers": 0}),
+                Some(&sid),
+            )
+            .await?;
+        }
+        send(
+            &cdp,
+            "Input.dispatchDragEvent",
+            json!({"type": "drop", "x": ex.to_json(), "y": ey.to_json(), "data": data, "modifiers": 0}),
+            Some(&sid),
+        )
+        .await?;
+        mouse_event(
+            &cdp,
+            &sid,
+            json!({"type": "mouseReleased", "x": ex.to_json(), "y": ey.to_json(), "button": "left", "buttons": 0, "clickCount": 1, "modifiers": 0}),
+        )
+        .await
+    }
+    .await;
+    // `finally:` an error here replaces the body's, as in Python.
+    send(&cdp, "Input.setInterceptDrags", json!({"enabled": false}), Some(&sid)).await?;
+    body?;
+    set_mouse_pos(ctx, ex, ey);
+    Ok(ActionResult::content(py_json(&json!({
+        "from": [sx.to_json(), sy.to_json()],
+        "to": [ex.to_json(), ey.to_json()],
+        "steps": steps,
+    }))))
+}
+
+/// pyris: `mouse_hold`: approach on the same curve, press, hold dead still
+/// for `min(max(seconds, 0), 30)` seconds (no jitter: a periodic jiggle is
+/// what Press & Hold challenges read as non-human), release. Reports and
+/// stealth-accounts the MEASURED hold.
+pub async fn mouse_hold(
+    ctx: &ActionCtx,
+    seconds: PyNum,
+    t: &TargetArgs,
+    button: &str,
+    straight: bool,
+    modifiers: Option<&Value>,
+) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let tgt = t.resolve(ctx).await?;
+    let (cx, cy) = (tgt.cx, tgt.cy);
+    let bit = button_bit(button)?;
+    let mods = combined_mods(ctx, modifiers)?;
+    move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
+    mouse_event(
+        &cdp,
+        &sid,
+        json!({"type": "mousePressed", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": bit, "clickCount": 1, "modifiers": mods}),
+    )
+    .await?;
+    let secs = PyNum::py_min(PyNum::py_max(seconds, PyNum::Int(0)), PyNum::Int(MAX_HOLD_SECONDS));
+    let start = Instant::now();
+    sleep_s(secs.f()).await;
+    let held = start.elapsed().as_secs_f64();
+    report_stealth_delay(held);
+    mouse_event(
+        &cdp,
+        &sid,
+        json!({"type": "mouseReleased", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods}),
+    )
+    .await?;
+    Ok(ActionResult::content(py_json(&json!({
+        "held": py_round(held, 3),
+        "x": cx.to_json(),
+        "y": cy.to_json(),
+        "button": button,
+    }))))
+}
+
+/// pyris: `mouse_wheel`: a wheel event at (x,y) that scroll-chains into the
+/// innermost frame under the point first, like a real hovering mouse. A
+/// site-isolated frame (OOPIF) gets the event on its own session in its own
+/// coordinate space; a same-process frame shares the main viewport and needs
+/// no translation (its id is still reported).
+pub async fn mouse_wheel(ctx: &ActionCtx, x: PyNum, y: PyNum, dx: PyNum, dy: PyNum) -> Result<ActionResult, ActionError> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let (mut target_sid, mut tx, mut ty, mut frame_id) = (sid.clone(), x, y, None::<String>);
+    let found = deepest_frame_at(&cdp, &sid, x, y).await.ok().flatten();
+    if let Some((cand, is_oopif, bx)) = found {
+        if is_oopif {
+            match frame_world(&cdp, &ctx.instance, &sid, &Value::String(cand.clone()), "pyris-wheel").await {
+                Ok((psid, _)) => {
+                    if psid != sid {
+                        target_sid = psid;
+                        tx = x.sub(bx.x);
+                        ty = y.sub(bx.y);
+                        frame_id = Some(cand);
+                    }
+                }
+                Err(_) => {
+                    target_sid = sid.clone();
+                    tx = x;
+                    ty = y;
+                    frame_id = None;
+                }
+            }
+        } else {
+            frame_id = Some(cand);
+        }
+    }
+    mouse_event(
+        &cdp,
+        &target_sid,
+        json!({"type": "mouseWheel", "x": tx.to_json(), "y": ty.to_json(), "deltaX": dx.to_json(), "deltaY": dy.to_json()}),
+    )
+    .await?;
+    let mut report = json!({"x": x.to_json(), "y": y.to_json(), "dx": dx.to_json(), "dy": dy.to_json()});
+    if let Some(f) = frame_id {
+        report["frame_id"] = Value::String(f);
+    }
+    Ok(ActionResult::content(py_json(&report)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_sums_like_python() {
+        assert_eq!(modifiers_sum(None).unwrap(), 0);
+        assert_eq!(modifiers_sum(Some(&json!(null))).unwrap(), 0);
+        assert_eq!(modifiers_sum(Some(&json!([]))).unwrap(), 0);
+        assert_eq!(modifiers_sum(Some(&json!(["Shift", "ctrl"]))).unwrap(), 10);
+        // A sum, not an OR: Pyris's quirk survives.
+        assert_eq!(modifiers_sum(Some(&json!(["shift", "shift"]))).unwrap(), 16);
+        assert_eq!(combined_mods_value(8, Some(&json!(["shift"]))).unwrap(), 8);
+        assert_eq!(combined_mods_value(1, Some(&json!(["ctrl"]))).unwrap(), 3);
+        assert_eq!(modifiers_sum(Some(&json!(["Hyper"]))).unwrap_err().to_string(), "KeyError: 'hyper'");
+        assert_eq!(
+            modifiers_sum(Some(&json!([1]))).unwrap_err().to_string(),
+            "AttributeError: 'int' object has no attribute 'lower'"
+        );
+        assert_eq!(button_bit("Left").unwrap_err().to_string(), "KeyError: 'Left'");
+        assert_eq!(button_bit("middle").unwrap(), 4);
+        assert_eq!(mod_names(15), vec!["alt", "ctrl", "meta", "shift"]);
+    }
+
+    #[test]
+    fn lerp_typing_and_zero_steps() {
+        assert_eq!(lerp(PyNum::Int(0), PyNum::Int(10), 1, 2).unwrap(), PyNum::Float(5.0));
+        assert_eq!(
+            lerp(PyNum::Int(0), PyNum::Int(10), 1, 0).unwrap_err().to_string(),
+            "ZeroDivisionError: division by zero"
+        );
+        assert_eq!(
+            lerp(PyNum::Float(0.5), PyNum::Int(10), 1, 0).unwrap_err().to_string(),
+            "ZeroDivisionError: float division by zero"
+        );
+    }
+}

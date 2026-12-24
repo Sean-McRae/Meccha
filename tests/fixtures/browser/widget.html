@@ -1,0 +1,131 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Pyris Input Fixture</title></head>
+<body style="font-family: sans-serif; margin: 20px;">
+  <h1>Pyris Input Fixture</h1>
+
+  <!-- Plain, top-level button -->
+  <button id="plain-btn" style="width: 200px; height: 60px;">PLAIN BUTTON</button>
+  <button id="target-btn" style="width: 200px; height: 60px; margin-left: 40px;">TARGET BUTTON</button>
+
+  <!-- Disabled-state probe (issue #66 item 1): a real HTML `disabled` button, so
+       click's own ack can be checked for a merged disabled field. -->
+  <button id="disabled-btn" disabled style="width: 200px; height: 60px;">DISABLED BUTTON</button>
+  <!-- aria-disabled counterpart: no native `disabled` attribute (so it still
+       dispatches/receives events like a normal button), but a widget library's
+       common "visually/semantically disabled but not HTML-disabled" shape. -->
+  <button id="aria-disabled-btn" aria-disabled="true" style="width: 200px; height: 60px;">ARIA DISABLED BUTTON</button>
+
+  <!-- Walmart topology: a CLOSED shadow root containing a same-origin iframe
+       containing the real button. Mirrors the PerimeterX "Press & Hold" widget. -->
+  <div id="shadow-host"></div>
+
+  <!-- Off-screen button: below the 800px fold (so it needs scroll-into-view)
+       but within the indexer's capture margin so it still gets an index. -->
+  <div style="height: 700px;"></div>
+  <button id="offscreen-btn" style="width: 200px; height: 60px;">OFFSCREEN BUTTON</button>
+
+  <!-- Custom-styled, non-semantic control: a <span> with no interactive tag,
+       role, or tabindex -- only a JS click listener and cursor:pointer, the
+       common shape of a modern site's "fake button" (a sort/filter control
+       built as a styled <div>/<span> rather than a real <button>). Exercises
+       whether the engine's clickable-element detector (has_js_click_listener
+       / cursor-style fallback) actually catches this, not just real <button>/
+       role="button" elements. -->
+  <span id="fake-btn" style="display:inline-block; width:200px; height:60px; cursor:pointer; background:#ddd;">FAKE BUTTON</span>
+
+  <!-- Deterministic visual-change target for wait_for_visual_change: starts red,
+       JS flips it to green after a known delay (set via ?delay_ms=N, default
+       1500) -- mirrors a reaction-time test's "wait, then it turns green" shape
+       without depending on a real external site's timing. -->
+  <div id="color-change-target" style="width:120px; height:120px; background:#cc3333;"></div>
+
+  <!-- Keystroke-timing target for type_paced: records each keydown's value AND
+       a real timestamp (performance.now(), not a later inference), so a test
+       can verify both the exact typed sequence and the actual inter-keystroke
+       spacing the server produced -- not just "the final value looks right"
+       (which a single bulk insertText would also satisfy, defeating the
+       point of this fixture). -->
+  <input id="paced-type-target" type="text" style="width:300px; height:30px;">
+
+  <script>
+    // The oracle: every pointer/mouse event on any wired button is recorded here
+    // (top frame) with the fields the spec calls for.
+    window.__pyris = [];
+    function rec(target, e) {
+      window.__pyris.push({
+        target: target,
+        type: e.type,
+        timeStamp: e.timeStamp,
+        isTrusted: e.isTrusted,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        pageX: e.pageX,
+        pageY: e.pageY,
+      });
+    }
+    function wire(el, name) {
+      ['mousedown', 'mouseup', 'mousemove', 'pointerdown', 'pointerup'].forEach(function (t) {
+        el.addEventListener(t, function (e) { rec(name, e); }, true);
+      });
+    }
+    wire(document.getElementById('plain-btn'), 'plain');
+    wire(document.getElementById('target-btn'), 'target');
+    wire(document.getElementById('offscreen-btn'), 'offscreen');
+    wire(document.getElementById('fake-btn'), 'fake');
+    // Both disabled probes keep their own listeners wired (common real-world
+    // shape: a framework toggles the disabled/aria-disabled attribute but
+    // leaves its own pointer listeners attached) so the engine's
+    // has_js_click_listener detection still indexes them -- a GENUINELY
+    // disabled element (no listener) gets excluded from the index entirely
+    // and could never be the target of click{index} in the first place.
+    wire(document.getElementById('disabled-btn'), 'disabled');
+    wire(document.getElementById('aria-disabled-btn'), 'aria-disabled');
+    // Explicit trigger (window.__pyrisTriggerColorChange(delay_ms)), not an
+    // auto-start-on-load timer -- navigate() itself (browser_use's own
+    // navigation-settling wait) can take several real seconds, which raced an
+    // auto-start timer and made the color change before a test's own clock
+    // even started. A caller starts this only once it's ready to time it.
+    window.__pyrisTriggerColorChange = function (delayMs) {
+      setTimeout(function () {
+        document.getElementById('color-change-target').style.background = '#33cc33';
+      }, delayMs);
+    };
+    // fake-btn's actual activation signal: a real 'click' listener (not just
+    // the pointer-event recorder above), the exact thing has_js_click_listener
+    // detection looks for on an element with no interactive tag/role/tabindex.
+    document.getElementById('fake-btn').addEventListener('click', function () {
+      window.__pyrisFakeBtnClicked = true;
+    });
+
+    // Key-event recorder (for key_hold duration / trust).
+    window.__pyrisKeys = [];
+    ['keydown', 'keyup'].forEach(function (t) {
+      document.addEventListener(t, function (e) {
+        window.__pyrisKeys.push({type: t, key: e.key, timeStamp: e.timeStamp, isTrusted: e.isTrusted});
+      }, true);
+    });
+
+    // Build the closed-shadow-root + same-origin-iframe widget.
+    var host = document.getElementById('shadow-host');
+    var shadow = host.attachShadow({ mode: 'closed' });
+    var iframe = document.createElement('iframe');
+    iframe.style.cssText = 'width: 300px; height: 200px; border: 0; margin: 0;';
+    shadow.appendChild(iframe);
+    // Stash a direct handle so the test harness (same-origin) can read geometry
+    // and the iframe's own recorder can push into the top frame's log.
+    window.__pyrisShadowIframe = iframe;
+    iframe.srcdoc =
+      '<!doctype html><html><head><meta charset="utf-8"></head>' +
+      '<body style="margin:0">' +
+      '<button id="shadow-btn" style="width: 200px; height: 60px; margin: 20px;">SHADOW BUTTON</button>' +
+      '<scr' + 'ipt>' +
+      'function rec(e){ try { parent.__pyris.push({target:"shadow", type:e.type, timeStamp:e.timeStamp,' +
+      ' isTrusted:e.isTrusted, clientX:e.clientX, clientY:e.clientY, pageX:e.pageX, pageY:e.pageY}); } catch(_){} }' +
+      'var b=document.getElementById("shadow-btn");' +
+      '["mousedown","mouseup","mousemove","pointerdown","pointerup"].forEach(function(t){ b.addEventListener(t, rec, true); });' +
+      'parent.__pyrisShadowReady = true;' +
+      '</scr' + 'ipt></body></html>';
+  </script>
+</body>
+</html>

@@ -1,3 +1,269 @@
-//! pyris: `install_dialog_handler` (an `session::AttachHook`; replaces browser-use's auto-accept), `dialog_mode`/`resolve_dialog` state. Answer dialogs from a spawned task with a bounded wait, never inline.
+//! JS dialogs (Part D §10): Pyris's own `Page.javascriptDialogOpening`
+//! handler, replacing browser-use's auto-accepting PopupsWatchdog, and the
+//! `dialog_mode` / `resolve_dialog` state.
 //!
-//! TODO(WP3): not implemented yet.
+//! `auto` (the default) reproduces the watchdog byte for byte: alert,
+//! confirm and beforeunload accepted, prompt dismissed. `manual` leaves the
+//! dialog open and records it as `pending_dialog` for GET /state (WP1) and
+//! `resolve_dialog`.
+//!
+//! The hard-won rule: a CDP event handler must never block on its own
+//! command's response. In Pyris the handler ran inline on the websocket read
+//! loop, so awaiting `handleJavaScriptDialog`'s ack was a reentrant deadlock
+//! that wedged the whole connection; it had to be bounded to 0.5 s. Here the
+//! core's reader task never runs user code: the handler is a separate task
+//! fed by an event subscription, and it still bounds its wait to 0.5 s (so
+//! a renderer that never acks cannot stall the next dialog) and ignores the
+//! outcome, as Pyris does.
+//!
+//! One subscription covers every session on the connection (tabs, popups,
+//! OOPIFs), the way Pyris's single registration on the root client does, so
+//! no per-target attach hook is needed and new tabs cannot revert it.
+
+use super::super::daemon_state::DaemonState;
+use super::super::pyfmt::{py_json, py_repr_str, truthy};
+use super::super::session::BrowserInstance;
+use super::super::traits::{ActionCtx, ActionError, ActionResult};
+use super::targeting::cdp_error;
+use super::super::cdp::EventFilter;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+/// pyris: `DIALOG_AUTO_ACCEPT`: dialog types `auto` mode accepts.
+pub const DIALOG_AUTO_ACCEPT: &[&str] = &["alert", "confirm", "beforeunload"];
+
+/// The bound on the handler's wait for Chrome's ack.
+pub const DIALOG_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct Inner {
+    owner: Weak<BrowserInstance>,
+    /// pyris: `_pyris_dialog_mode`.
+    mode: String,
+    /// pyris: `_pyris_pending_dialog`: `{type, message, session_id}`.
+    pending: Option<Value>,
+    /// pyris: `_pyris_last_dialog`.
+    last: Option<Value>,
+    /// browser-use `_closed_popup_messages`: `[type] message` per dialog.
+    closed_popup_messages: Vec<String>,
+    /// pyris: `_pyris_dialog_handler` (the listener task).
+    handler: Option<JoinHandle<()>>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Inner {
+            owner: Weak::new(),
+            mode: "auto".into(),
+            pending: None,
+            last: None,
+            closed_popup_messages: Vec::new(),
+            handler: None,
+        }
+    }
+}
+
+/// Per-session dialog state, in [`DaemonState::ext`]; reset when the
+/// browser instance changes (Pyris keeps it on the session object).
+#[derive(Default)]
+pub struct DialogState(Mutex<Inner>);
+
+impl DialogState {
+    fn with<T>(&self, inst: &Arc<BrowserInstance>, f: impl FnOnce(&mut Inner) -> T) -> T {
+        let mut g = self.0.lock().unwrap();
+        if !std::ptr::eq(g.owner.as_ptr(), Arc::as_ptr(inst)) {
+            if let Some(h) = g.handler.take() {
+                h.abort();
+            }
+            *g = Inner {
+                owner: Arc::downgrade(inst),
+                ..Default::default()
+            };
+        }
+        f(&mut g)
+    }
+
+    /// Like `with`, but only while `inst` still owns the state (a dying
+    /// instance's listener must not reset a newer instance's state).
+    fn with_owner<T>(&self, inst: &Arc<BrowserInstance>, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
+        let mut g = self.0.lock().unwrap();
+        if !std::ptr::eq(g.owner.as_ptr(), Arc::as_ptr(inst)) {
+            return None;
+        }
+        Some(f(&mut g))
+    }
+}
+
+fn dialogs(state: &DaemonState) -> Arc<DialogState> {
+    state.ext::<DialogState>()
+}
+
+/// `getattr(session, '_pyris_dialog_mode', 'auto')`.
+pub fn dialog_mode_of(state: &DaemonState, inst: &Arc<BrowserInstance>) -> String {
+    dialogs(state).with(inst, |d| d.mode.clone())
+}
+
+/// `session._pyris_pending_dialog` (GET /state's `pending_dialog`).
+pub fn pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<Value> {
+    dialogs(state).with(inst, |d| d.pending.clone())
+}
+
+/// `session._pyris_last_dialog` (GET /state's `last_dialog`).
+pub fn last_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<Value> {
+    dialogs(state).with(inst, |d| d.last.clone())
+}
+
+/// `session._pyris_pending_dialog = None` (WP7 `act()`'s stale-dialog clear
+/// after a navigation).
+pub fn clear_pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+    dialogs(state).with(inst, |d| d.pending = None);
+}
+
+/// pyris: `stop_loading`'s bookkeeping after it dismissed a dialog.
+pub fn note_dismissed_by_stop_loading(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+    dialogs(state).with(inst, |d| {
+        d.pending = None;
+        d.last = Some(json!({"type": "unknown", "resolved": "dismiss (via stop_loading)"}));
+    });
+}
+
+/// browser-use `_closed_popup_messages`.
+pub fn closed_popup_messages(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Vec<String> {
+    dialogs(state).with(inst, |d| d.closed_popup_messages.clone())
+}
+
+/// pyris: `_on_dialog(event_data, session_id)`.
+async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params: &Value, session_id: Option<String>) {
+    let dialog_type = match params.get("type") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => super::super::pyfmt::py_str(other),
+        None => "alert".into(),
+    };
+    let message = match params.get("message") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => super::super::pyfmt::py_str(other),
+        None => String::new(),
+    };
+    let manual = state.with_owner(inst, |d| {
+        if !message.is_empty() {
+            d.closed_popup_messages.push(format!("[{dialog_type}] {message}"));
+        }
+        if d.mode == "manual" {
+            d.pending = Some(json!({"type": dialog_type, "message": message, "session_id": session_id}));
+            true
+        } else {
+            false
+        }
+    });
+    let Some(manual) = manual else { return };
+    if manual {
+        return;
+    }
+    let should_accept = DIALOG_AUTO_ACCEPT.contains(&dialog_type.as_str());
+    let _ = inst
+        .cdp()
+        .send_timeout(
+            "Page.handleJavaScriptDialog",
+            json!({"accept": should_accept}),
+            session_id.as_deref(),
+            DIALOG_ACK_TIMEOUT,
+        )
+        .await;
+    state.with_owner(inst, |d| {
+        d.last = Some(json!({
+            "type": dialog_type,
+            "message": message,
+            "resolved": if should_accept { "accept" } else { "dismiss" },
+        }));
+    });
+}
+
+/// pyris: `install_dialog_handler(browser_session)`: (re)install the
+/// handler for `inst`. Mode, pending and last dialog keep their values for
+/// the same instance (Pyris sets them only when absent); a new instance
+/// starts at `auto`. Call once right after the browser starts (WP7 /start).
+pub fn install_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+    let ds = dialogs(state);
+    // Subscribe before returning so no dialog opened after this call is missed.
+    let mut events = inst.cdp().subscribe(EventFilter::method("Page.javascriptDialogOpening"));
+    let task_state = ds.clone();
+    let weak = Arc::downgrade(inst);
+    let task = tokio::spawn(async move {
+        while let Some(ev) = events.recv().await {
+            let Some(inst) = weak.upgrade() else { break };
+            on_dialog(&task_state, &inst, &ev.params, ev.session_id.clone()).await;
+        }
+    });
+    ds.with(inst, |d| {
+        if let Some(old) = d.handler.replace(task) {
+            old.abort();
+        }
+    });
+}
+
+/// pyris: `reassert_dialog_handler(browser_session)`: cheap re-registration
+/// on hot read paths (GET /state). Pyris needs it because a new tab's
+/// watchdog re-registers the engine's handler over Pyris's; one connection-
+/// wide subscription here cannot be displaced, so this only reinstalls a
+/// listener that has stopped. Nothing happens when none was ever installed.
+pub fn reassert_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+    let dead = dialogs(state).with(inst, |d| d.handler.as_ref().map(JoinHandle::is_finished));
+    if dead == Some(true) {
+        install_dialog_handler(state, inst);
+    }
+}
+
+/// pyris: `dialog_mode(mode)`: `auto` | `manual` (case-insensitive).
+pub fn dialog_mode(ctx: &ActionCtx, mode: &str) -> Result<ActionResult, ActionError> {
+    let mode = mode.to_lowercase();
+    if mode != "auto" && mode != "manual" {
+        return Err(ActionError::value(format!(
+            "mode must be \"auto\" or \"manual\", got {}",
+            py_repr_str(&mode)
+        )));
+    }
+    dialogs(&ctx.state).with(&ctx.instance, |d| d.mode = mode.clone());
+    Ok(ActionResult::content(format!("dialog_mode set to {mode}")))
+}
+
+/// pyris: `resolve_dialog(accept, text)`: answer the pending dialog on the
+/// session it opened on (`promptText` only when `text` is given).
+pub async fn resolve_dialog(ctx: &ActionCtx, accept: bool, text: Option<&str>) -> Result<ActionResult, ActionError> {
+    let ds = dialogs(&ctx.state);
+    let pending = ds.with(&ctx.instance, |d| d.pending.clone());
+    let Some(pending) = pending.filter(truthy) else {
+        return Err(ActionError::value(
+            "no dialog is currently pending (dialog_mode must be \"manual\" and a dialog actually open -- check GET /state.pending_dialog)",
+        ));
+    };
+    let mut params = json!({"accept": accept});
+    if let Some(t) = text {
+        params["promptText"] = json!(t);
+    }
+    let sid = pending.get("session_id").and_then(Value::as_str).map(str::to_string);
+    ctx.instance
+        .cdp()
+        .send("Page.handleJavaScriptDialog", params, sid.as_deref())
+        .await
+        .map_err(cdp_error)?;
+    let field = |k: &str| {
+        pending
+            .get(k)
+            .cloned()
+            .ok_or_else(|| ActionError::new("KeyError", format!("'{k}'")))
+    };
+    let mut resolved = json!({
+        "type": field("type")?,
+        "message": field("message")?,
+        "resolved": if accept { "accept" } else { "dismiss" },
+    });
+    if let Some(t) = text {
+        resolved["text"] = json!(t);
+    }
+    ds.with(&ctx.instance, |d| {
+        d.last = Some(resolved.clone());
+        d.pending = None;
+    });
+    Ok(ActionResult::content(py_json(&resolved)))
+}

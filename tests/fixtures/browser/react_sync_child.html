@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>react-sync child</title>
+<textarea id="ta" style="position:absolute;left:20px;top:20px;width:200px;height:60px"></textarea>
+<button id="submit" disabled style="position:absolute;left:20px;top:90px">Submit</button>
+<pre id="log" hidden></pre>
+<script>
+// Issue #64: reproduces React's own valueTracker mechanism WITHOUT needing
+// React itself, so this fixture is a trustworthy oracle for "did the daemon
+// type into me with real per-character keystrokes, or one bulk insertion."
+//
+// React patches the <textarea>/<input> INSTANCE's `value` accessor (not the
+// prototype) so any `.value = x` done from script -- including a framework's
+// own re-render -- updates a private "tracker" alongside the real value. On
+// a later trusted `input` event, React compares the CURRENT value (read
+// through the untouched prototype getter) against the tracker: if they
+// already agree, the tracker's own setter must have already accounted for
+// this value, so the event is treated as redundant. If they disagree,
+// something changed the real value WITHOUT going through the tracked
+// setter -- exactly what genuine keyboard-driven text insertion does, since
+// it mutates the control's value at the engine level, bypassing the JS
+// property entirely.
+//
+// Confirmed live against this exact fixture while building this test
+// (2026-11-05): a SINGLE bulk `Input.insertText` call bypasses the
+// overridden setter too (Chromium dispatches it via the same engine-level
+// path as real typing), so the tracker-vs-current MISMATCH check alone does
+// not distinguish one bulk call from N real keystrokes -- both end up with
+// current != tracker after insertion finishes. The genuinely distinguishing
+// signal is the *keystroke-level* granularity the issue's own wording calls
+// out: one bulk call produces exactly ONE `input` event carrying the WHOLE
+// string, while N real per-character keydown-driven insertions produce N
+// separate `input` events, each with the value advanced by one character.
+// That is exactly the "keystroke-level valueTracker-style detection" this
+// fixture models: the dependent submit button only enables once the
+// tracker-mismatch check has fired on at least two SEPARATE `input` events
+// (never satisfiable by a single bulk insertion of more than one
+// character, trivially satisfiable by real per-character dispatch).
+const ta = document.getElementById('ta');
+const btn = document.getElementById('submit');
+const log = document.getElementById('log');
+const proto = Object.getPrototypeOf(ta);
+const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+let tracker = desc.get.call(ta);
+let mismatchEvents = 0;
+
+Object.defineProperty(ta, 'value', {
+  configurable: true,
+  get() { return desc.get.call(this); },
+  set(v) {
+    desc.set.call(this, v);
+    tracker = v;  // only a script-level assignment reaches here
+  },
+});
+
+ta.addEventListener('input', () => {
+  const current = desc.get.call(ta);  // the real value, via the unpatched getter
+  if (current !== tracker) {
+    tracker = current;
+    mismatchEvents += 1;
+    if (mismatchEvents >= 2) btn.disabled = false;
+  }
+  log.textContent = JSON.stringify({value: current, mismatchEvents});
+});
+</script>
