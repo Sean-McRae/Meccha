@@ -312,8 +312,11 @@ pub fn run_due(state_dir: &Path, projects: &[PathBuf], now: DateTime<Utc>) -> Ve
             plugin_dirs: Vec::new(),
             mcp_configs: Vec::new(),
             bare: false,
+            trust: None,
         };
-        let limits = crate::context::load_settings(&options).0.memory.limits();
+        // Memory limits are preferences restricted mode keeps, so the
+        // folder's settings are read as untrusted: nothing else is needed.
+        let limits = crate::context::load_settings(&options, false).0.memory.limits();
         out.push((project.clone(), run(project, &limits, now)));
         due.last.insert(key, today.clone());
     }

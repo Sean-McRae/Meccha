@@ -121,6 +121,10 @@ pub struct Cli {
     #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
     pub dangerously_skip_permissions: bool,
 
+    /// Trust this folder's settings, hooks, MCP servers and agents (remembered)
+    #[arg(global = true, long = "trust-project", help_heading = H_PERMISSIONS, hide_short_help = true)]
+    pub trust_project: bool,
+
     // ── Output ───────────────────────────────────────────────────────────
     /// Output with -p: text, json, or stream-json
     #[arg(long = "output-format", value_name = "FORMAT", value_enum, default_value = "text", hide_possible_values = true, help_heading = H_OUTPUT)]
@@ -288,6 +292,30 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Trust a folder's settings, hooks, MCP servers and agents, or list and revoke trust
+    Trust {
+        /// The folder [default: the working directory]
+        #[arg(value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Stop trusting the folder
+        #[arg(long)]
+        revoke: bool,
+        /// List trusted folders
+        #[arg(long)]
+        list: bool,
+    },
+    /// Show the security audit log, or check that nothing in it was changed
+    Audit {
+        /// Check the hash chain
+        #[arg(long)]
+        verify: bool,
+        /// How many recent events to show
+        #[arg(short = 'n', long = "lines", value_name = "N", default_value_t = 30)]
+        lines: usize,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure the harness offline: mined, curated and canary tasks
     #[command(after_help = BENCH_EXAMPLES)]
     Bench {
@@ -328,6 +356,8 @@ pub enum DaemonAction {
         /// Mission id (or prefix)
         id: String,
     },
+    /// Stop every mission at once (they stay stopped until you resume them)
+    Freeze,
     /// Watchdog process (started by `daemon start`)
     #[command(hide = true)]
     Supervise,

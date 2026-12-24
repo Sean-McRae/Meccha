@@ -66,6 +66,9 @@ fn fetch_client() -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(40))
         .user_agent(meccha_ua())
         .redirect(policy)
+        // Local and private addresses only for hosts the egress gate let
+        // through, checked on the address actually connected to (V2).
+        .dns_resolver(std::sync::Arc::new(crate::security::egress::GuardedResolver))
         .build()
         .map_err(|e| format!("Cannot build HTTP client: {e}"))
 }
@@ -675,6 +678,9 @@ pub async fn web_fetch(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if let Some(quote) = input.get("quote").and_then(|v| v.as_str()) {
         let (_, message) = citations::verify_one(url, quote, &ctx.session_id, &cache_root);
         return ToolOutcome::ok(message);
+    }
+    if let Err(refused) = crate::security::egress::check_literal(url) {
+        return ToolOutcome::err(refused);
     }
     let client = match fetch_client() {
         Ok(c) => c,

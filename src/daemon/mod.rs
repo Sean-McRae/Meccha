@@ -122,10 +122,14 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Ok(current) = std::fs::read(path) {
         let json = matches!(current.iter().find(|b| !b.is_ascii_whitespace()), Some(b'{' | b'['));
         if !json || serde_json::from_slice::<serde::de::IgnoredAny>(&current).is_ok() {
-            let _ = crate::durable::write_atomic(&dir.join(format!("{name}.bak")), &current, None);
+            let _ = crate::durable::write_atomic(&dir.join(format!("{name}.bak")), &current, Some(0o600));
         }
     }
-    crate::durable::write_atomic(path, bytes, None).with_context(|| format!("replacing {}", path.display()))
+    // Secrets never reach the daemon's records or digests (U5); the files
+    // are the user's alone (V7).
+    let redacted = std::str::from_utf8(bytes).ok().map(|text| crate::security::secrets::redact_persisted(text).into_owned());
+    let bytes = redacted.as_ref().map(|t| t.as_bytes()).unwrap_or(bytes);
+    crate::durable::write_atomic(path, bytes, Some(0o600)).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Read JSON written by [`write_durable`]; a damaged file falls back to its
@@ -149,7 +153,17 @@ pub fn read_durable<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 /// stays on its own line (see [`crate::durable::append_line`]), so it
 /// never takes this record down with it.
 pub fn append_jsonl_synced(path: &Path, value: &impl Serialize) -> Result<()> {
+    // Held actions, journals and notifications carry stand-ins, never
+    // secrets (U5), in a file only the user can read (V7).
     let line = serde_json::to_string(value)?;
+    let line = crate::security::secrets::redact_persisted(&line);
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
+    }
     crate::durable::append_line(path, &line, true)?;
     Ok(())
 }
@@ -227,6 +241,10 @@ pub struct DaemonSettings {
     pub notify: Option<notify::NotifySettings>,
     /// Permission mode for daemon missions (default `acceptEdits`).
     pub permission_mode: Option<crate::config::PermissionMode>,
+    /// Let a mission submitted over the socket choose bypass mode without a
+    /// one-time token from the terminal (default off; see
+    /// `security::daemon_guard`).
+    pub allow_socket_bypass: Option<bool>,
 }
 
 /// Resolved daemon settings.
@@ -242,6 +260,8 @@ pub struct DaemonConfig {
     pub disk_warn_mib: u64,
     pub notify: notify::NotifySettings,
     pub permission_mode: crate::config::PermissionMode,
+    /// Bypass mode may be chosen over the socket without a token.
+    pub allow_socket_bypass: bool,
     /// The provider is a local server (slow, shared).
     pub local: bool,
 }
@@ -274,6 +294,7 @@ impl DaemonConfig {
             disk_warn_mib: settings.disk_warn_mib.unwrap_or(2048),
             notify: settings.notify.clone().unwrap_or_default(),
             permission_mode: settings.permission_mode.unwrap_or(crate::config::PermissionMode::AcceptEdits),
+            allow_socket_bypass: settings.allow_socket_bypass.unwrap_or(false),
             local,
         }
     }

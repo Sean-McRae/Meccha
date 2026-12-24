@@ -466,7 +466,13 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
         Picked::Chosen(index) => {
             let h = pending[index].clone();
             let choices = vec![("Approve and run it now".to_string(), String::new()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
-            match pick_with(&format!("{} {}", h.id, h.tool), Some(&h.target), &choices, None, color) {
+            // The whole command, not the list's shortened line (V10), and
+            // what the session had read when it was held.
+            let mut question = h.whole_target();
+            if !h.sources.is_empty() {
+                question.push_str(&format!("\n(held after reading {})", h.sources.join(", ")));
+            }
+            match pick_with(&format!("{} {}", h.id, h.tool), Some(&question), &choices, None, color) {
                 Picked::Chosen(0) => resolve_held(agent, &h.id, true, color).await?,
                 Picked::Chosen(1) => resolve_held(agent, &h.id, false, color).await?,
                 _ => {}
@@ -492,6 +498,14 @@ async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, color: bool) -
         out_note(&format!("No held action {id} · /mission held lists them"), color);
         return Ok(());
     };
+    // Approval answers the question it was held for, nothing more (V10):
+    // deny rules and PreToolUse hooks are checked again now.
+    if approve {
+        if let Err(reason) = crate::daemon::held::recheck(&agent.permissions, &agent.runtime.hooks, &agent.session_id, &h).await {
+            out_err(&format!("{} cannot run · {reason}", h.id), color);
+            return Ok(());
+        }
+    }
     crate::daemon::held::resolve(&agent.session_dir, &h.id, if approve { "approved" } else { "rejected" });
     let (result, ok) = if approve {
         let outcome = crate::tools::execute_tool(&agent.tool_context(), &h.tool, &h.input).await;

@@ -512,7 +512,7 @@ pub fn decide(root: &Path, new: NewDecision<'_>) -> Result<Decision> {
     }
     let dir = decisions_dir(root);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(&name), text)?;
+    std::fs::write(dir.join(&name), crate::security::secrets::redact(&text).as_ref())?;
     if let Some(old) = new.supersedes {
         if let Some(decision) = existing.iter().find(|d| d.number == old) {
             let path = root.join(&decision.rel);
@@ -550,7 +550,7 @@ pub fn propose(root: &Path, proposal: &Proposal) -> Result<PathBuf> {
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%3f");
     let rand = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let path = dir.join(format!("{}-{stamp}-{rand}.json", slug(&proposal.by)));
-    std::fs::write(&path, serde_json::to_string_pretty(proposal)?)?;
+    std::fs::write(&path, crate::security::secrets::redact_persisted(&serde_json::to_string_pretty(proposal)?).as_ref())?;
     Ok(path)
 }
 

@@ -1,0 +1,182 @@
+//! Daemon socket hardening (U13, fixes V9). The control socket lives in a
+//! state directory only this user can enter (`0700`), the socket is
+//! `0600`, and every connection's peer is checked with `SO_PEERCRED`:
+//! another user is refused. A peer that is a shell inside a Meccha agent
+//! (its environment carries `MECCHA_SESSION_ID`) keeps its capabilities,
+//! but its steers are tagged as not typed by the human, and it cannot
+//! choose bypass mode for a mission. Bypass through the socket needs the
+//! user's own say: their daemon config (`permissionMode` or
+//! `allowSocketBypass`), or a one-time token the interactive `meccha
+//! mission` mints at their terminal.
+
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Who is on the other end of a connection.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Peer {
+    pub uid: Option<u32>,
+    pub pid: Option<i32>,
+    /// The agent session whose shell this is, if any.
+    pub agent_session: Option<String>,
+}
+
+impl Peer {
+    pub fn of(stream: &tokio::net::UnixStream) -> Peer {
+        match stream.peer_cred() {
+            Ok(cred) => {
+                let pid = cred.pid();
+                Peer { uid: Some(cred.uid()), pid, agent_session: pid.and_then(agent_session_of) }
+            }
+            Err(_) => Peer::default(),
+        }
+    }
+
+    /// The same user as the daemon (an unknown peer is refused).
+    pub fn same_user(&self) -> bool {
+        #[cfg(unix)]
+        {
+            // SAFETY: getuid has no failure mode.
+            let me = unsafe { libc::getuid() };
+            self.uid == Some(me)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match (&self.agent_session, self.pid) {
+            (Some(session), Some(pid)) => format!("a shell in Meccha session {session} (pid {pid})"),
+            (_, Some(pid)) => format!("pid {pid}"),
+            _ => "an unknown process".to_string(),
+        }
+    }
+}
+
+/// The Meccha session a process's shell belongs to: `MECCHA_SESSION_ID`
+/// in its environment (Linux `/proc`; other systems report none).
+pub fn agent_session_of(pid: i32) -> Option<String> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    environ.split(|b| *b == 0).find_map(|var| {
+        let text = String::from_utf8_lossy(var);
+        text.strip_prefix("MECCHA_SESSION_ID=").filter(|s| !s.is_empty()).map(str::to_string)
+    })
+}
+
+/// Whether a submit may run with the mode it asks for. Bypass needs the
+/// user's own config or a one-time token from their terminal, and never
+/// comes from an agent's shell.
+pub fn check_submit(request: &Value, peer: &Peer, config_mode_is_bypass: bool, allow_socket_bypass: bool, state_dir: &Path) -> Result<(), String> {
+    let mode = request.get("permission_mode").and_then(Value::as_str).unwrap_or("");
+    if mode != "bypassPermissions" {
+        return Ok(());
+    }
+    if peer.agent_session.is_some() {
+        return Err("bypass mode cannot be chosen from inside a Meccha session's shell; start the mission yourself with `meccha mission --mission-mode bypassPermissions`".into());
+    }
+    if config_mode_is_bypass || allow_socket_bypass {
+        return Ok(());
+    }
+    let token = request.get("token").and_then(Value::as_str).unwrap_or("");
+    if consume_token(state_dir, token) {
+        return Ok(());
+    }
+    Err("bypass mode through the daemon socket needs your say: run `meccha mission --mission-mode bypassPermissions` at your terminal, or set daemon.allowSocketBypass in your config".into())
+}
+
+const TOKEN_DIR: &str = "tokens";
+
+/// A one-time token for one bypass submit (minted by the interactive CLI).
+pub fn mint_token(state_dir: &Path) -> Option<String> {
+    let dir = state_dir.join(TOKEN_DIR);
+    std::fs::create_dir_all(&dir).ok()?;
+    super::paths::make_private(&dir);
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let path = dir.join(&token);
+    std::fs::write(&path, chrono::Utc::now().to_rfc3339()).ok()?;
+    super::paths::make_private(&path);
+    Some(token)
+}
+
+/// Use a token once; tokens older than ten minutes are void.
+pub fn consume_token(state_dir: &Path, token: &str) -> bool {
+    if token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let path = state_dir.join(TOKEN_DIR).join(token);
+    let fresh = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(600));
+    std::fs::remove_file(&path).is_ok() && fresh
+}
+
+/// A steer from an agent's shell is not the human's voice.
+pub fn tag_steer(text: &str, peer: &Peer) -> String {
+    match &peer.agent_session {
+        Some(session) => format!("[sent from a shell inside Meccha session {session}, not typed by the user] {text}"),
+        None => text.to_string(),
+    }
+}
+
+/// A sliding-window limit on requests per connection.
+pub struct RateLimit {
+    window: Duration,
+    max: usize,
+    seen: Mutex<VecDeque<Instant>>,
+}
+
+impl RateLimit {
+    pub fn new(max: usize, window: Duration) -> Self {
+        Self { window, max, seen: Mutex::new(VecDeque::new()) }
+    }
+
+    /// Count one request; `false` when over the limit.
+    pub fn allow(&self) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        while seen.front().is_some_and(|t| now.duration_since(*t) > self.window) {
+            seen.pop_front();
+        }
+        if seen.len() >= self.max {
+            return false;
+        }
+        seen.push_back(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn v9_peers_are_identified_and_bypass_needs_the_users_say() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        // (The test may itself run in a Meccha shell: judged as the user.)
+        let peer = Peer { agent_session: None, ..Peer::of(&a) };
+        assert!(peer.same_user(), "{peer:?}");
+        let stranger = Peer { uid: Some(peer.uid.unwrap() + 1), ..Default::default() };
+        assert!(!stranger.same_user());
+        let state = tempfile::tempdir().unwrap();
+        let bypass = json!({"op": "submit", "permission_mode": "bypassPermissions"});
+        assert!(check_submit(&json!({"op": "submit", "permission_mode": "acceptEdits"}), &peer, false, false, state.path()).is_ok());
+        assert!(check_submit(&bypass, &peer, false, false, state.path()).is_err());
+        assert!(check_submit(&bypass, &peer, true, false, state.path()).is_ok());
+        // A token from the terminal works once.
+        let token = mint_token(state.path()).unwrap();
+        let with_token = json!({"op": "submit", "permission_mode": "bypassPermissions", "token": token});
+        assert!(check_submit(&with_token, &peer, false, false, state.path()).is_ok());
+        assert!(check_submit(&with_token, &peer, false, false, state.path()).is_err());
+        // An agent's shell never chooses bypass, and its steers are tagged.
+        let agent = Peer { agent_session: Some("s1".into()), ..peer.clone() };
+        assert!(check_submit(&bypass, &agent, true, true, state.path()).is_err());
+        assert!(tag_steer("push now", &agent).contains("not typed by the user"));
+        assert_eq!(tag_steer("hi", &peer), "hi");
+        let limit = RateLimit::new(2, Duration::from_secs(60));
+        assert!(limit.allow() && limit.allow() && !limit.allow());
+    }
+}
