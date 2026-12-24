@@ -1529,6 +1529,11 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
                 }
             ),
         ),
+        ("sandbox", {
+            let status = crate::tools::sandbox::current_status();
+            let text = status.trim_start_matches("sandbox: ").to_string();
+            format!("{} {text}", check(!text.starts_with("unavailable")))
+        }),
     ];
     out_kv(&rows, color);
     let hint = match (&problem, &models) {

@@ -153,8 +153,15 @@ fn a_stream_cut_anywhere_before_its_end_is_a_dropped_connection_never_a_short_re
     ] {
         // The end of the stream: where the terminal event (or stop reason)
         // begins. Any cut before it leaves the reply unfinished.
-        let marker = if name == "anthropic" { "event: message_delta" } else { "data: {\"choices\":[{\"delta\":{},\"finish_reason\"" };
-        let complete_from = String::from_utf8_lossy(&bytes).find(marker).unwrap_or_else(|| panic!("{name}: marker"));
+        // (The OpenAI one is the `data:` line carrying `finish_reason`,
+        // whatever order its keys serialize in.)
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let complete_from = if name == "anthropic" {
+            text.find("event: message_delta")
+        } else {
+            text.find("\"finish_reason\"").and_then(|at| text[..at].rfind("data: "))
+        }
+        .unwrap_or_else(|| panic!("{name}: marker"));
         for cut in 0..complete_from {
             match parse_fn("text/event-stream", &[bytes[..cut].to_vec()]) {
                 Ok(seen) => panic!("{name}: cut at {cut} parsed as a reply: {seen:?}"),

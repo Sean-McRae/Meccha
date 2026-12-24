@@ -525,8 +525,20 @@ fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &Permissio
 
 impl InteractivePrompter {
     fn permission_dialog(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        // A call checked as another (a terminal or REPL running a command is
+        // checked as Bash) is shown as that call: the user approves exactly
+        // what runs, and "don't ask again" names what it grants.
+        let aliased = crate::tools::registry::permission_alias(tool, input);
+        let shown_as = aliased.as_ref().map(|_| crate::tools::registry::label(tool, input).map(|l| l.0).unwrap_or_else(|| tool.to_string()));
+        let (tool, input) = match &aliased {
+            Some((alias, value)) => (alias.as_str(), value),
+            None => (tool, input),
+        };
         let color = self.color;
         let mut view = permission_view(tool, input);
+        if let Some(shown_as) = shown_as {
+            view.title = format!("{shown_as} · {}", view.title);
+        }
         if let Some(agent) = agent {
             view.title = format!("{} · {agent} subagent", view.title);
         }

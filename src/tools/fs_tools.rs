@@ -43,7 +43,7 @@ const GLOB_PAGE: usize = 500;
 /// Characters of output a search or read may return: what the agent keeps
 /// inline for this context window (so its output is never spilled to a
 /// file and previewed instead), within `cap`, leaving room for the footer.
-fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
+pub(crate) fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
     crate::compaction::inline_output_limit(ctx.runtime.context_window).min(cap).saturating_sub(400).max(1_000)
 }
 
@@ -155,10 +155,10 @@ pub fn rel_display(cwd: &Path, path: &Path) -> String {
 
 /// Largest image file shown to the model: base64 must stay under the 5 MB a
 /// request image may take on common APIs.
-const MAX_IMAGE_BYTES: usize = 3_750_000;
+pub(crate) const MAX_IMAGE_BYTES: usize = 3_750_000;
 /// Longest image side shown to the model. Vision models downscale anything
 /// larger anyway, and a bigger picture only costs context.
-const MAX_IMAGE_SIDE: u32 = 2_048;
+pub(crate) const MAX_IMAGE_SIDE: u32 = 2_048;
 
 /// The media type and pixel size of a PNG, JPEG, GIF or WebP file, read
 /// from its header.
@@ -208,7 +208,7 @@ pub fn image_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
     None
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -224,7 +224,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-const IMAGE_ATTACHED: &str = "The image is attached below.";
+pub(crate) const IMAGE_ATTACHED: &str = "The image is attached below.";
 
 /// How the transcript sums up a Read of an image: `Viewed image (640x480)`
 /// or `Image too large to view (3840x2160)`. `None` for other reads.
@@ -457,7 +457,13 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         ));
     }
     if let Some(info) = image_info(&bytes) {
+        if let Some(viewed) = super::readers::view_image(ctx, &path, &bytes, info, input) {
+            return viewed;
+        }
         return read_image(ctx, &path, &bytes, info);
+    }
+    if let Some(document) = super::readers::read_document(ctx, &path, &bytes, input) {
+        return document;
     }
     if looks_binary(&bytes) {
         ctx.state.read_files.lock().unwrap().insert(path.clone());
