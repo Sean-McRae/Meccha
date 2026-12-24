@@ -25,9 +25,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
-/// At most this many Chromes at once: the tests mostly wait on one, and the
-/// machine running them is shared.
-static CHROMES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 fn chrome() -> Option<PathBuf> {
     match meccha::browser::find_chrome(None) {
@@ -412,7 +409,7 @@ impl WsClient {
 }
 
 async fn lock() -> tokio::sync::SemaphorePermit<'static> {
-    CHROMES.acquire().await.unwrap()
+    crate::CHROMES.acquire().await.unwrap()
 }
 
 // ---------------------------------------------------------------------------

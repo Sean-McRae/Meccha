@@ -23,9 +23,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// At most this many Chromes at once: the tests mostly wait on one, and the
-/// machine running them is shared.
-static CHROMES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 fn chrome() -> Option<PathBuf> {
     match meccha::browser::find_chrome(None) {
@@ -155,7 +152,7 @@ struct Rig {
 impl Rig {
     async fn start() -> Option<Rig> {
         let chrome = chrome()?;
-        let guard = CHROMES.acquire().await.unwrap();
+        let guard = crate::CHROMES.acquire().await.unwrap();
         let data = tempfile::tempdir().unwrap();
         let port = fixture_server().await;
         let xport = fixture_server().await;
