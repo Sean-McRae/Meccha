@@ -215,15 +215,14 @@ pub fn append_log_snapshot(path: &Path, messages: &[Message]) -> Result<()> {
     append_line(path, &RecordRef::Snapshot { messages })
 }
 
+/// One record as one line, in one write, torn-line safe like
+/// [`append_log_record`] (`durable::append_line`).
 fn append_line(path: &Path, record: &impl Serialize) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(&line)?;
-    Ok(())
+    crate::durable::append_line(path, &serde_json::to_string(record)?, false)
+        .with_context(|| format!("appending to {}", path.display()))
 }
 
 /// Append-only message log of a subagent (no metadata record): message and
@@ -963,7 +962,8 @@ mod tests {
 
         // A process killed mid-write leaves a snapshot cut off: it changes
         // nothing, and the snapshot before it still counts.
-        let mut file = OpenOptions::new().append(true).open(&store.path).unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&store.path).unwrap();
         writeln!(file, "{{\"type\":\"snapshot\",\"messages\":[{{\"role\":\"user\",\"cont").unwrap();
         drop(file);
         store.append_message(&Message::assistant_text("last")).unwrap();
