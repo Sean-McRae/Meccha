@@ -4,6 +4,7 @@
 //! interrupts at every stage), driven by a small deterministic PRNG so every
 //! failure reproduces from its seed.
 
+mod commands;
 mod files;
 mod interrupt;
 mod process;

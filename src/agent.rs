@@ -4748,7 +4748,7 @@ mod mission_tests;
 mod org_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mock_server::{MockServer, Reply};
 
@@ -4780,7 +4780,7 @@ mod tests {
     }
 
     /// A main agent talking to a mock model server.
-    fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
+    pub(crate) fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
         let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
         Agent::build(
             runtime.clone(),

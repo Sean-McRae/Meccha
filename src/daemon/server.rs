@@ -888,6 +888,9 @@ impl Daemon {
 
     /// Run the socket, the scheduler and the broadcaster until `shutdown`.
     pub async fn run(self: &Arc<Self>, socket: &Path, tick: Duration) -> Result<()> {
+        // Before touching the socket: it may belong to a daemon still
+        // serving (one whose watchdog was killed, or a second `serve`).
+        let _serving = serve_lock(socket).await?;
         let _ = std::fs::remove_file(socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         {
@@ -934,6 +937,31 @@ impl Daemon {
         let _ = std::fs::remove_file(socket);
         Ok(())
     }
+}
+
+/// One process serves a socket. Without this a second daemon would delete
+/// the first one's socket, bind its own and resume the same missions: two
+/// agents working each mission, both writing its records. The second one
+/// waits (its watchdog sees it running) and takes over when the first exits.
+async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd as _;
+    let name = socket.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = socket.with_file_name(format!("{name}.lock"));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    // SAFETY: flock on a file we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    eprintln!("[{}] another daemon is serving {}; waiting for it to exit", super::now_iso(), socket.display());
+    tokio::task::spawn_blocking(move || {
+        // SAFETY: as above; blocks until the lock is free.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            Ok(file)
+        } else {
+            Err(anyhow::anyhow!("locking {}: {}", path.display(), std::io::Error::last_os_error()))
+        }
+    })
+    .await?
 }
 
 /// The runtime a daemon mission runs on: like an interactive session's,

@@ -111,7 +111,19 @@ pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
             return Ok((pid, true));
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(anyhow!("the daemon exited at startup ({status}); see {}", super::log_path(state_dir).display()));
+            // Another `start` won the race: its watchdog holds the lock and
+            // is coming up. Not a failure; wait for it instead.
+            if !lock_held_elsewhere(&super::lock_path(state_dir)) {
+                return Err(anyhow!("the daemon exited at startup ({status}); see {}", super::log_path(state_dir).display()));
+            }
+            while std::time::Instant::now() < deadline {
+                if running(state_dir) {
+                    let pid = read_pidfile(state_dir).map(|p| p.pid).unwrap_or(0);
+                    return Ok((pid, false));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -140,6 +152,12 @@ pub fn stop(state_dir: &Path) -> Result<bool> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(anyhow!("the daemon did not stop within 20s"))
+}
+
+/// Whether some other process holds the watchdog's lock (taking it, if it
+/// is free, only for this check).
+fn lock_held_elsewhere(path: &Path) -> bool {
+    flock(path).is_err()
 }
 
 fn flock(path: &Path) -> Result<std::fs::File> {
