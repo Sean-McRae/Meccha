@@ -766,7 +766,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
     let value = value.clone();
     // A specialist's or task's file scope (organizations only; a map lookup
     // otherwise).
-    if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+    if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "SymbolEdit") {
         if let Some(raw) = value.get("file_path").or_else(|| value.get("notebook_path")).and_then(|v| v.as_str()) {
             if let Some(refused) = crate::org::check_write(&ctx.state, &ctx.session_id, &resolve(ctx, raw)) {
                 return ToolOutcome::err(refused);
@@ -780,12 +780,14 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "History" => crate::memory::history::history_tool(ctx, &value),
         "CodeMap" => crate::memory::codemap::codemap_tool(ctx, &value),
         "FieldNotes" => crate::fieldnotes::run(ctx, &value),
-        "Write" => fs_tools::write_file(ctx, &value),
-        "Edit" => fs_tools::edit_file(ctx, &value),
-        "MultiEdit" => fs_tools::multi_edit_file(ctx, &value),
-        "NotebookEdit" => fs_tools::notebook_edit(ctx, &value),
+        // With post-edit checks (placeholders, whitespace, format, diagnostics).
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => crate::code::checks::edit_tool(ctx, name, &value).await,
         "Glob" => fs_tools::glob_files(ctx, &value),
         "Grep" => fs_tools::grep_files(ctx, &value),
+        // `apply_patch <<'EOF'` from models trained on the shell form.
+        "Bash" if value.get("command").and_then(|v| v.as_str()).and_then(crate::code::patch::from_shell_command).is_some() => {
+            crate::code::patch::apply(ctx, value["command"].as_str().unwrap_or("")).await
+        }
         "Bash" => shell::run_bash(ctx, &value).await,
         "WebFetch" => web::web_fetch(ctx, &value).await,
         "WebSearch" => web::web_search(ctx, &value).await,

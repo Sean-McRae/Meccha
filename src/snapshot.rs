@@ -131,6 +131,34 @@ pub fn restore(session_dir: &Path, cwd: &Path, commit: &str) -> Result<Restored>
     Ok(Restored { written: then.len(), removed })
 }
 
+/// Checkpoints whose label starts with `prefix`, oldest first:
+/// (label, commit).
+pub fn list(session_dir: &Path, cwd: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
+    if !shadow_dir(session_dir).join("HEAD").exists() {
+        return Ok(Vec::new());
+    }
+    let out = git(session_dir, cwd, &["for-each-ref", "--sort=committerdate", "--format=%(refname:strip=2) %(objectname)", "refs/checkpoints/"])?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, commit)| (name.to_string(), commit.to_string()))
+        .collect())
+}
+
+/// How the workspace now differs from checkpoint `commit`: `git diff
+/// --name-status` lines, or the full diff of `path` when given.
+pub fn changes_since(session_dir: &Path, cwd: &Path, commit: &str, path: Option<&str>) -> Result<String> {
+    if !shadow_dir(session_dir).join("HEAD").exists() {
+        return Err(anyhow!("no checkpoints exist for this session"));
+    }
+    git(session_dir, cwd, &["add", "-A", "--ignore-errors", "."])?;
+    match path {
+        Some(path) => git(session_dir, cwd, &["diff", "--cached", "--no-color", commit, "--", path]),
+        None => git(session_dir, cwd, &["diff", "--cached", "--no-color", "--name-status", commit]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

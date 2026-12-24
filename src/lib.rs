@@ -8,6 +8,7 @@ pub mod browser;
 pub mod autonomy;
 pub mod bench;
 pub mod cli;
+pub mod code;
 pub mod clipboard;
 pub mod compaction;
 pub mod config;

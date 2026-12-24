@@ -11,10 +11,23 @@ default-run = "meccha"
 name = "meccha"
 path = "src/main.rs"
 
+[features]
+default = []
+# Structural search through the ast-grep library (tree-sitter; needs a C
+# toolchain to build; 0.36 is the newest whose tree-sitter accepts our regex
+# and serde_json pins). Without it AstGrep uses the ast-grep CLI when
+# installed, else its built-in token matcher.
+ast-grep = ["dep:ast-grep-core", "dep:ast-grep-language"]
+# CodeSearch fuses BM25 with a configured local embeddings endpoint
+# (`code.embeddings`); no extra crates.
+embeddings = []
+
 [dependencies]
 # Set-of-Mark label glyphs (browser capture, WP4): Pillow's default font, embedded.
 ab_glyph = { version = "=0.2.33", default-features = false, features = ["std"] }
 anyhow = "=1.0.95"
+ast-grep-core = { version = "=0.36.3", optional = true }
+ast-grep-language = { version = "=0.36.3", optional = true }
 base64 = "=0.22.1"
 # Browser stream (WP5): BLAKE2b-64 region hashes (Pyris `blake2b(digest_size=8)`).
 blake2 = "=0.10.6"
@@ -35,6 +48,8 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 indexmap = { version = "=2.7.0", features = ["serde"] }
 libc = "=0.2.192"
 log = "=0.4.35"
+# Language Server Protocol types only (the client is ours, in src/code/lsp).
+lsp-types = "=0.97.0"
 # Pure Rust inflate, already in the tree via std backtraces; used for PDF text.
 miniz_oxide = "=0.9.1"
 # Browser capture (WP4): PNG decode with the source colour type and tRNS kept

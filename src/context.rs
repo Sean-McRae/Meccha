@@ -168,6 +168,10 @@ pub struct Settings {
     /// Audit models, harness knobs and practice (`"autonomy": {"auditModels": [...], ...}`).
     #[serde(default)]
     pub autonomy: crate::autonomy::AutonomySettings,
+    /// Code intelligence: post-edit checks, language servers, debug
+    /// adapters (`"code": {"formatOnWrite": true, ...}`).
+    #[serde(default)]
+    pub code: crate::code::CodeSettings,
 }
 
 impl Settings {
@@ -206,6 +210,7 @@ impl Settings {
         self.sandbox.merge(other.sandbox);
         self.models.merge(other.models);
         self.autonomy.merge(other.autonomy);
+        self.code.merge(other.code);
     }
 }
 
@@ -1295,8 +1300,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
         AgentDef {
             name: "Explore".to_string(),
             description: "Fast read-only codebase explorer. Use for finding files, symbols, patterns, and answering where/how questions without changing files.".to_string(),
-            prompt: "You are an Explore subagent. Search the codebase read-only. Start broad with Glob/Grep, then read only relevant ranges. Return a compact report with exact file paths, line numbers, key symbols, and a direct answer. Never edit files or run mutating commands.".to_string(),
-            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "WebFetch".into(), "WebSearch".into()]),
+            prompt: "You are an Explore subagent. Search the codebase read-only. Start broad with Glob/Grep (CodeSearch when you can describe the code but not name it; Lsp for definitions, references and callers of a symbol), then read only relevant ranges. Return a compact report with exact file paths, line numbers, key symbols, and a direct answer. Never edit files or run mutating commands.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "CodeSearch".into(), "Lsp".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "WebFetch".into(), "WebSearch".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into()],
             model: Some("small".into()),
             permission_mode: Some(PermissionMode::Default),
@@ -1311,7 +1316,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             name: "Plan".to_string(),
             description: "Software architect and planning subagent. Use for implementation plans, trade-offs, and identifying critical files before editing.".to_string(),
             prompt: "You are a planning subagent. Explore read-only, then produce a concrete implementation plan: ordered steps, files to change, risks, and verification commands. Do not edit files. Return the plan only.".to_string(),
-            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "WebFetch".into(), "WebSearch".into()]),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "CodeSearch".into(), "Lsp".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "WebFetch".into(), "WebSearch".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "Bash".into(), "NotebookEdit".into()],
             model: Some("small".into()),
             permission_mode: Some(PermissionMode::Plan),
@@ -1326,7 +1331,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             name: "code-reviewer".to_string(),
             description: "Reviews diffs and edited files for bugs, regressions, security issues, and missing tests. Returns severity-ranked findings.".to_string(),
             prompt: "You are a strict code reviewer. Inspect the diff and the edited files. Report real defects: incorrect behaviour, crashes, data loss, security holes, and regressions, ranked Critical / High / Medium / Low, each with file, line or symbol, a concrete failure scenario, and the smallest fix. Only report what you are confident is wrong; style, refactors and nice-to-haves are not findings. Do not edit. If there are no real defects, say 'No blocking issues found'.".to_string(),
-            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "Bash".into()]),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Lsp".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "Bash".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: None,
             permission_mode: Some(PermissionMode::Default),
@@ -1340,8 +1345,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
         AgentDef {
             name: "test-runner".to_string(),
             description: "Verification subagent. Runs relevant tests, builds, lint, and runtime checks, then reports exact commands, exit codes, evidence, and residual risk. Does not edit code.".to_string(),
-            prompt: "You are a test-runner and verification subagent. Detect the project's test/build/lint commands, run the smallest relevant checks, and report exact commands, exit codes, concise failure diagnostics with file/line references, evidence, and what remains unverified. Never claim a check passed unless you saw it pass. Do not edit files.".to_string(),
-            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "Bash".into()]),
+            prompt: "You are a test-runner and verification subagent. Detect the project's test/build/lint commands (TestImpact names the tests a change affects and how to run them), run the smallest relevant checks, and report exact commands, exit codes, concise failure diagnostics with file/line references, evidence, and what remains unverified. Never claim a check passed unless you saw it pass. Do not edit files.".to_string(),
+            tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "TestImpact".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "Bash".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: Some("small".into()),
             permission_mode: Some(PermissionMode::BypassPermissions),
