@@ -2253,30 +2253,30 @@ mod tests {
 
     #[test]
     fn compact_header_drops_version_then_branch_then_model() {
-        let full = compact_header_text(Some("crucible"), "~/code/meccha", Some("master"), 120);
-        assert_eq!(full, format!("Meccha v{VERSION} · crucible · ~/code/meccha · master"));
+        let full = compact_header_text(Some("my-model"), "~/code/meccha", Some("master"), 120);
+        assert_eq!(full, format!("Meccha v{VERSION} · my-model · ~/code/meccha · master"));
         // 44-hdr40: the version goes first, then the branch, then the model.
-        let at = |w| compact_header_text(Some("crucible"), "~/code/meccha", Some("master"), w);
-        assert_eq!(at(48), "Meccha · crucible · ~/code/meccha · master");
-        assert_eq!(at(40), "Meccha · crucible · ~/code/meccha");
+        let at = |w| compact_header_text(Some("my-model"), "~/code/meccha", Some("master"), w);
+        assert_eq!(at(48), "Meccha · my-model · ~/code/meccha · master");
+        assert_eq!(at(40), "Meccha · my-model · ~/code/meccha");
         assert_eq!(at(30), "Meccha · ~/code/meccha");
         // A long path is shortened in the middle, never below a readable
         // length while other segments could go instead.
-        let path = "/tmp/claude-1000/project/scratchpad/pt-ptf";
+        let path = "/tmp/agents-100/project/scratchpad/pt-ptf";
         for width in [40, 50, 60, 70, 80] {
-            let text = compact_header_text(Some("crucible"), path, Some("master"), width);
+            let text = compact_header_text(Some("my-model"), path, Some("master"), width);
             assert!(theme::str_width(&text) + 2 < width, "{width}: {text}");
             assert!(!text.contains('…') || text.split(" · ").any(|p| theme::str_width(p) >= 28), "{width}: {text}");
         }
         assert_eq!(
-            compact_header_text(Some("crucible"), path, Some("master"), 40),
+            compact_header_text(Some("my-model"), path, Some("master"), 40),
             format!("Meccha · {}", middle_ellipsis(path, 28))
         );
     }
 
     #[test]
     fn welcome_names_the_model_and_host_never_the_protocol() {
-        assert_eq!(model_host_line("crucible", "192.168.1.2:8731"), "crucible · 192.168.1.2:8731");
+        assert_eq!(model_host_line("my-model", "192.168.1.2:8731"), "my-model · 192.168.1.2:8731");
         assert_eq!(model_host_line("default", "api.anthropic.com"), "api.anthropic.com");
         assert_eq!(model_host_line("gpt-x", ""), "gpt-x");
     }

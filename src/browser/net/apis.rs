@@ -1,5 +1,5 @@
 //! `GET /apis`: the HAR, flushed on demand, read back as the list of API
-//! calls the site made (spec Part C §6).
+//! calls the site made.
 //!
 //! The HAR has no `request.resourceType` (browser-use does not write one),
 //! so API calls are recognised by a JSON mime type or by status 0 (a
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// pyris: `_flush_har`. `true` when the session's recorder wrote the file.
+/// `true` when the session's recorder wrote the file.
 pub fn flush_har(state: &DaemonState) -> bool {
     let Some(net) = session_net(state) else {
         return false;
@@ -22,8 +22,8 @@ pub fn flush_har(state: &DaemonState) -> bool {
     har.write_har().is_ok()
 }
 
-/// pyris: `_har_entries`: `json.load(open(S['har']))['log']['entries']`.
-/// `Ok(None)` for what Pyris catches (missing file, bad JSON or UTF-8, a
+/// `json.load(open(S['har']))['log']['entries']`.
+/// `Ok(None)` for what the contract catches (missing file, bad JSON or UTF-8, a
 /// missing key); other errors are raised.
 pub fn har_entries(path: &str) -> Result<Option<Value>, PyException> {
     let bytes = match std::fs::read(path) {
@@ -81,8 +81,8 @@ fn py_type(v: &Value) -> &'static str {
     }
 }
 
-/// `obj[key]` where a missing key raises (inside the filter loop Pyris
-/// does not catch it).
+/// `obj[key]` where a missing key raises (the filter loop does
+/// not catch it).
 fn item<'a>(obj: &'a Value, key: &str) -> Result<&'a Value, PyException> {
     subscript(obj, key)?.ok_or_else(|| PyException::key_error(key))
 }
@@ -133,7 +133,7 @@ fn ge_int(v: &Value, n: i64) -> Result<bool, PyException> {
     }
 }
 
-/// pyris: `_is_failed_api`: status 0 (a reset before any response), 4xx/5xx,
+/// Status 0 (a reset before any response), 4xx/5xx,
 /// or an empty 200 JSON body.
 pub fn is_failed_api(e: &Value) -> Result<bool, PyException> {
     let response = item(e, "response")?;
@@ -146,7 +146,6 @@ pub fn is_failed_api(e: &Value) -> Result<bool, PyException> {
     Ok(eq_int(status, 0) || ge_int(status, 400)? || empty_json)
 }
 
-/// pyris: `apis` (GET /apis).
 pub async fn apis(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     let har = state.session.lock().unwrap().har.clone();
     let Some(har) = har.filter(|h| !h.is_empty()) else {

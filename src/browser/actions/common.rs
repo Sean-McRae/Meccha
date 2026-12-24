@@ -1,9 +1,9 @@
 //! Shared pieces of the built-in actions: browser-use's exception shapes
 //! (`BrowserError(message, long_term_memory, short_term_memory)` and plain
 //! Python exceptions), `handle_browser_error`, node -> session resolution
-//! (F §4.6), `get_element_coordinates` (F §4.7), `get_tabs`,
-//! `get_click_description` (F §1.6a), `highlight_interaction_element`
-//! (F §4.9) and bubus handler-timeout emulation (F §0.7).
+//!, `get_element_coordinates`, `get_tabs`,
+//! `get_click_description`, `highlight_interaction_element`
+//! and bubus handler-timeout emulation.
 
 use super::model::param_f64;
 use super::registry::{py_strip, BROWSER_ERROR_LTM};
@@ -127,7 +127,7 @@ impl From<BrowserError> for BuError {
     }
 }
 
-/// pyris: tools.service.handle_browser_error
+/// browser-use: tools.service.handle_browser_error
 pub fn handle_browser_error(e: BuError) -> BuResult<ActionResult> {
     if let BuError::Browser {
         long_term_memory: Some(ltm),
@@ -298,7 +298,7 @@ pub async fn focused_session(ctx: &ActionCtx) -> BuResult<(Page, CdpSession)> {
     Ok((page, s))
 }
 
-/// pyris: BrowserSession.cdp_client_for_node (F §4.6)
+/// browser-use: BrowserSession.cdp_client_for_node
 pub async fn session_for_node(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<CdpSession> {
     let reg = ctx.instance.registry();
     if let Some(sid) = node.session_id.as_deref() {
@@ -339,7 +339,7 @@ pub async fn session_for_node(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<
     Ok(focused_session(ctx).await?.1)
 }
 
-/// pyris: BrowserSession.get_element_by_index (None for a stale index)
+/// browser-use: BrowserSession.get_element_by_index (None for a stale index)
 pub fn element_by_index(ctx: &ActionCtx, index: i64) -> Option<EnhancedNode> {
     if index < 0 {
         return None;
@@ -350,8 +350,8 @@ pub fn element_by_index(ctx: &ActionCtx, index: i64) -> Option<EnhancedNode> {
     }
 }
 
-/// pyris: BrowserSession.get_selector_index: the node's index in the
-/// cached selector map (WP1 `DomState`), keyed by `(session, backend id)`,
+/// browser-use: BrowserSession.get_selector_index: the node's index in the
+/// cached selector map (the dom package `DomState`), keyed by `(session, backend id)`,
 /// else its backend node id.
 pub fn selector_index(ctx: &ActionCtx, node: &EnhancedNode) -> i64 {
     ctx.state
@@ -400,7 +400,7 @@ fn nums(v: Option<&Value>) -> Vec<f64> {
         .unwrap_or_default()
 }
 
-/// pyris: BrowserSession.get_element_coordinates (F §4.7)
+/// browser-use: BrowserSession.get_element_coordinates
 pub async fn element_coordinates(s: &CdpSession, backend_node_id: i64) -> Option<Rect> {
     let mut quads: Vec<Vec<f64>> = Vec::new();
     if let Ok(r) = s
@@ -463,7 +463,7 @@ pub fn page_targets(ctx: &ActionCtx) -> Vec<TargetInfo> {
         .into_iter()
         .filter(|t| t.kind == "page" || t.kind == "tab")
         .collect();
-    // The session's engine order (WP6 `TabOrder`, the one `/tabs` lists);
+    // The session's engine order (the net package `TabOrder`, the one `/tabs` lists);
     // a tab it has not seen yet is the newest.
     if let Some(net) = crate::browser::net::session_net(&ctx.state) {
         let ids = net.tabs.ids();
@@ -472,7 +472,7 @@ pub fn page_targets(ctx: &ActionCtx) -> Vec<TargetInfo> {
     pages
 }
 
-/// pyris: utils.is_new_tab_page
+/// browser-use: utils.is_new_tab_page
 pub fn is_new_tab_page(url: &str) -> bool {
     matches!(
         url,
@@ -484,7 +484,7 @@ pub fn is_new_tab_page(url: &str) -> bool {
     )
 }
 
-/// pyris: BrowserSession.get_target_id_from_tab_id
+/// browser-use: BrowserSession.get_target_id_from_tab_id
 pub fn target_id_from_tab_id(ctx: &ActionCtx, tab_id: &str) -> BuResult<String> {
     for t in ctx.instance.registry().snapshot_in_order() {
         if t.target_id.ends_with(tab_id) && !t.crashed {
@@ -494,7 +494,7 @@ pub fn target_id_from_tab_id(ctx: &ActionCtx, tab_id: &str) -> BuResult<String> 
     Err(BuError::value(format!("No TargetID found ending in tab_id=...{tab_id}")))
 }
 
-/// pyris: BrowserSession.downloaded_files (kept by WP6's DownloadsWatchdog;
+/// browser-use: BrowserSession.downloaded_files (kept by the net package's DownloadsWatchdog;
 /// empty before the session's watchdogs start).
 pub fn downloaded_files(ctx: &ActionCtx) -> Vec<String> {
     crate::browser::net::session_net(&ctx.state)
@@ -511,14 +511,14 @@ pub fn downloads_dir(ctx: &ActionCtx) -> PathBuf {
 }
 
 /// browser-use `event_bus.dispatch(TabCreatedEvent(url='about:blank'))`
-/// without `await`: WP6's watchdogs run in the background.
+/// without `await`: the net package's watchdogs run in the background.
 pub fn spawn_tab_created(ctx: &ActionCtx, target_id: &str) {
     let state = ctx.state.clone();
     let id = target_id.to_string();
     tokio::spawn(async move { crate::browser::net::on_tab_created(&state, &id, "about:blank").await });
 }
 
-/// pyris: BrowserSession.on_SwitchTabEvent — focus the tab (attaching if
+/// browser-use: BrowserSession.on_SwitchTabEvent — focus the tab (attaching if
 /// needed) and activate it; `None` switches to the most recently opened tab
 /// (or a new about:blank one).
 pub async fn switch_tab(ctx: &ActionCtx, target_id: Option<&str>) -> BuResult<String> {
@@ -574,7 +574,7 @@ async fn ax_checked(s: &CdpSession, backend_node_id: Option<i64>, object_id: Opt
     None
 }
 
-/// pyris: tools.utils.get_click_description (F §1.6a)
+/// browser-use: tools.utils.get_click_description
 pub async fn click_description(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode) -> String {
     if let Some((tree, i)) = dom_node(ctx, node) {
         return click_description_from_tree(&tree, i);
@@ -582,7 +582,7 @@ pub async fn click_description(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedN
     click_description_live(s, node).await
 }
 
-/// The enhanced DOM tree node behind `node` (WP1's cached selector map),
+/// The enhanced DOM tree node behind `node` (the dom package's cached selector map),
 /// when the action's node came from it.
 pub fn dom_node(ctx: &ActionCtx, node: &EnhancedNode) -> Option<(Arc<DomTree>, NodeIdx)> {
     let dom = ctx.state.ext::<DomState>();
@@ -601,7 +601,7 @@ fn ax_checked_prop(n: &DomNode) -> Option<bool> {
     Some(p.value == Value::Bool(true) || p.value == json!("true"))
 }
 
-/// pyris: tools.utils.get_click_description over the enhanced DOM tree.
+/// browser-use: tools.utils.get_click_description over the enhanced DOM tree.
 pub fn click_description_from_tree(tree: &DomTree, i: NodeIdx) -> String {
     let node = tree.node(i);
     let mut parts: Vec<String> = vec![node.tag.clone()];
@@ -751,7 +751,7 @@ async fn click_description_live(s: &CdpSession, node: &EnhancedNode) -> String {
     parts.join(" ")
 }
 
-/// pyris: BrowserSession.highlight_interaction_element — fire and forget.
+/// browser-use: BrowserSession.highlight_interaction_element — fire and forget.
 pub fn spawn_highlight(s: CdpSession, backend_node_id: i64) {
     tokio::spawn(async move {
         let Some(rect) = element_coordinates(&s, backend_node_id).await else {

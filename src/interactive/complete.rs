@@ -1887,7 +1887,7 @@ fn swallow_sequence_tail(shared: &Shared, evt: &Event) -> Option<Cmd> {
 }
 
 /// How long `Press ctrl+c again to exit` and `Press esc again to clear`
-/// stay on the footer (Claude Code clears its hint after about as long).
+/// stay on the footer.
 pub(crate) const ARMED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Schedule the expiry of the press-again hint that was just armed.

@@ -1,4 +1,4 @@
-//! Paint-order occlusion (spec E §7.2; browser-use
+//! Paint-order occlusion (browser-use
 //! `dom/serializer/paint_order.py`).
 
 use super::filter::{SimpIdx, SimplifiedTree};
@@ -127,7 +127,7 @@ impl RectUnionPure {
 /// nearest enclosing iframe/frame element.
 type Context = (String, Option<String>);
 
-/// pyris: browser-use `PaintOrderRemover._document_context`.
+/// browser-use `PaintOrderRemover._document_context`.
 fn document_context(tree: &DomTree, original: NodeIdx) -> Context {
     let n = tree.node(original);
     let session = py_str_opt(n.session_id.as_deref());
@@ -147,7 +147,7 @@ fn py_str_opt(s: Option<&str>) -> String {
     s.map(str::to_string).unwrap_or_else(|| "None".into())
 }
 
-/// pyris: browser-use `PaintOrderRemover(root).calculate_paint_order()`:
+/// browser-use `PaintOrderRemover(root).calculate_paint_order()`:
 /// marks `ignored_by_paint_order` on nodes fully covered by opaque content
 /// painted above them (per document context).
 pub fn calculate_paint_order(tree: &DomTree, simp: &mut SimplifiedTree) {

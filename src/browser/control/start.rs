@@ -1,4 +1,4 @@
-//! `POST /start` (Part A §11, §14): launch the stealth browser for the
+//! `POST /start`: launch the stealth browser for the
 //! calling client, or return the live session's contract unchanged when
 //! that client already owns it.
 
@@ -23,12 +23,12 @@ pub const ALREADY_RUNNING_NOTE: &str = "this client already owns a live session;
                                         force:true (or POST /stop first) for a fresh browser.";
 
 /// The warning for the shared `anonymous` identity.
-pub const ANONYMOUS_WARNING: &str = "no X-Pyris-Client header: every other header-less caller is this same \
-                                     \"anonymous\" owner and can drive this session too. Send X-Pyris-Client: \
+pub const ANONYMOUS_WARNING: &str = "no X-Meccha-Client header: every other header-less caller is this same \
+                                     \"anonymous\" owner and can drive this session too. Send X-Meccha-Client: \
                                      <a-name-unique-to-your-process> on every request to hold the lock.";
 
-/// pyris: `_proxy_raw`: an explicit `proxy` key (even falsy) wins; without
-/// one, `PYRIS_PROXY`, then the previous session's proxy, then the config
+/// An explicit `proxy` key (even falsy) wins; without
+/// one, `MECCHA_BROWSER_PROXY`, then the previous session's proxy, then the config
 /// file's.
 pub fn proxy_raw(
     body: &Map<String, Value>,
@@ -51,7 +51,7 @@ pub fn proxy_raw(
     }
 }
 
-/// pyris: `_proxy_settings`: `None` for a falsy value; a string is the
+/// `None` for a falsy value; a string is the
 /// server; a mapping gives `server/bypass/username/password` (each a string
 /// or null; other keys ignored). Anything else fails like Python does.
 pub fn proxy_settings(raw: &Value) -> Result<Option<ProxyConfig>, ActionError> {
@@ -100,8 +100,8 @@ fn py_type(v: &Value) -> &'static str {
     }
 }
 
-/// pyris: `_default_headless(override)`: an explicit body value by Python
-/// truthiness, else `PYRIS_HEADLESS` / the config file, else the display.
+/// An explicit body value by Python
+/// truthiness, else `MECCHA_BROWSER_HEADLESS` / the config file, else the display.
 pub fn default_headless(over: Option<&Value>, configured: Option<bool>) -> bool {
     match over {
         Some(v) if !v.is_null() => truthy(v),
@@ -134,7 +134,7 @@ pub fn mkdtemp(prefix: &str) -> std::io::Result<PathBuf> {
     }
 }
 
-/// pyris: `_headless_user_agent(chrome_path)`, cached per binary (a `None`
+/// Cached per binary (a `None`
 /// result too) like `_UA_CACHE`.
 pub async fn headless_user_agent(state: &DaemonState, chrome: &Path) -> Option<String> {
     if let Some(hit) = state.ua_cache.lock().unwrap().get(chrome) {
@@ -147,8 +147,8 @@ pub async fn headless_user_agent(state: &DaemonState, chrome: &Path) -> Option<S
     ua
 }
 
-/// pyris: `_start_contract(req, har, proxy_on)`: the whole surface, in
-/// Pyris's key order.
+/// The whole surface, in
+/// The contract's key order.
 pub fn start_contract(state: &DaemonState, har: &Value, proxy_on: bool) -> Map<String, Value> {
     let reg = registry(state);
     let mut actions = reg.names();
@@ -185,7 +185,6 @@ fn check_args(cfg: &LaunchConfig) -> Result<(), ActionError> {
     }
 }
 
-/// pyris: `start` (POST /start).
 pub async fn start(state: Arc<DaemonState>, req: Request) -> Response {
     let body = match req.json_body() {
         Ok(b) => b,
@@ -228,7 +227,7 @@ pub async fn start(state: Arc<DaemonState>, req: Request) -> Response {
 
     let base = state.browser.config().clone();
     let last_proxy = state.session.lock().unwrap().last_proxy.clone();
-    let env_proxy = std::env::var("PYRIS_PROXY").ok();
+    let env_proxy = std::env::var("MECCHA_BROWSER_PROXY").ok();
     let file_proxy = if env_proxy.as_deref().is_some_and(|p| !p.is_empty()) { None } else { base.proxy.as_ref() };
     let raw_proxy = proxy_raw(&body, last_proxy.as_ref(), env_proxy, file_proxy);
     let proxy = match proxy_settings(&raw_proxy) {
@@ -374,9 +373,9 @@ mod tests {
 
     #[test]
     fn mkdtemp_shape() {
-        let d = mkdtemp("browser-use-user-data-dir-pyris-test-").unwrap();
+        let d = mkdtemp("meccha-browser-profile-test-").unwrap();
         let name = d.file_name().unwrap().to_string_lossy().to_string();
-        let suffix = name.strip_prefix("browser-use-user-data-dir-pyris-test-").unwrap();
+        let suffix = name.strip_prefix("meccha-browser-profile-test-").unwrap();
         assert_eq!(suffix.len(), 8);
         assert!(suffix.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
         #[cfg(unix)]

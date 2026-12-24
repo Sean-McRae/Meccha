@@ -1,4 +1,4 @@
-//! browser-use's `extract` (F §1.11). Pyris excludes it
+//! browser-use's `extract`. The contract excludes it
 //! (`Tools(exclude_actions=['extract'])`); registered only for a plain
 //! browser-use registry, where it fails as browser-use does without a
 //! `page_extraction_llm`.
@@ -19,7 +19,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("already_collected", ParamKind::List, false, Some("[]"), "Item identifiers (name, URL, or ID) already collected in prior extract calls on other pages. The extractor will skip items matching these to prevent duplicates. Use when paginating across multiple pages."),
 ];
 
-/// pyris: ExtractAction (`output_schema` is a model field kept out of the
+/// browser-use: ExtractAction (`output_schema` is a model field kept out of the
 /// JSON schema by `SkipJsonSchema`).
 pub fn model() -> ParamModel {
     ParamModel::type1(

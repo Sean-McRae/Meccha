@@ -1,10 +1,9 @@
-//! `POST /act` and the single-action path every caller shares (Part A §10,
-//! §12, §15-§17; Part D §9.3-§9.4): `/act`, each `batch` step (WP3) and the
-//! `/stream` `act` op (WP5) all go through [`dispatch_single`], which this
+//! `POST /act` and the single-action path every caller shares (§12, §15-§17): `/act`, each `batch` step and the
+//! `/stream` `act` op all go through [`dispatch_single`], which this
 //! module also exposes as [`ActDispatch`] ([`dispatcher`]).
 //!
-//! The registry is the session's action table (Pyris `S['tools']`, built at
-//! /start). WP2 owns browser-use's `Registry` (validation and error text);
+//! The registry is the session's action table (`S['tools']`, built at
+//! /start). the actions package owns browser-use's `Registry` (validation and error text);
 //! until it is wired with [`super::Wiring::set_registry_builder`],
 //! [`SimpleRegistry`] stands in: same slots, same unknown-action and
 //! error-wrapping text, an approximation of pydantic's validation.
@@ -28,10 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
-/// pyris: `DEFAULT_ACTION_TIMEOUT`.
 pub const DEFAULT_ACTION_TIMEOUT: f64 = 60.0;
 
-/// pyris: `_DEAD_BROWSER_SIGNS`, plus the core's own wording of the same
+/// Plus the core's own wording of the same
 /// condition ([`super::super::BrowserError::BrowserDead`] and a closed CDP
 /// connection), which the Rust engine reports instead of browser-use's.
 pub const DEAD_BROWSER_SIGNS: &[&str] = &[
@@ -56,7 +54,7 @@ pub const NAVIGATE_TIMEOUT_HINT: &str = "navigation aborted; the session is usab
 // The registry seam
 
 /// What /act needs from the session's action registry (browser-use
-/// `Registry`; WP2's implementation plugs in through
+/// `Registry`; the actions package's implementation plugs in through
 /// [`super::Wiring::set_registry_builder`]).
 pub trait ActionRegistry: Send + Sync {
     /// Action names in registration order.
@@ -83,16 +81,15 @@ pub trait ActionRegistry: Send + Sync {
     }
 }
 
-/// WP2's browser-use `Registry` (pydantic-faithful validation and error
-/// text, `action_docs`, `_coerce_params`) as the session registry: Pyris's
+/// The actions package's browser-use `Registry` (pydantic-faithful validation and error
+/// text, `action_docs`, `_coerce_params`) as the session registry: the contract's
 /// `Tools(exclude_actions=['extract'])` with the packages' actions
 /// registered over it (a same-named action keeps the built-in's slot).
 pub struct EngineRegistry(pub crate::browser::actions::Registry);
 
 impl EngineRegistry {
-    /// pyris: `make_tools()`.
     pub fn from_sources(sources: &[ActionSource]) -> Self {
-        let mut r = crate::browser::actions::Registry::pyris_engine();
+        let mut r = crate::browser::actions::Registry::browser_engine();
         for src in sources {
             for a in src() {
                 r.register(a);
@@ -130,7 +127,7 @@ impl ActionRegistry for EngineRegistry {
 
 /// The stand-in registry: actions from the [`ActionSource`]s, a later
 /// source's action replacing a same-named one in its original slot, and
-/// `extract` excluded (Pyris builds `Tools(exclude_actions=['extract'])`).
+/// `extract` excluded (the contract builds `Tools(exclude_actions=['extract'])`).
 #[derive(Default)]
 pub struct SimpleRegistry {
     actions: IndexMap<String, Arc<dyn super::super::traits::Action>>,
@@ -171,7 +168,7 @@ pub fn wrap_action_error(name: &str, e: ActionError) -> ActionError {
 }
 
 /// pydantic-lax coercion of one value to a field kind (an approximation;
-/// WP2's registry carries the exact rules).
+/// The actions package's registry carries the exact rules).
 fn coerce_kind(kind: ParamKind, v: &Value) -> Result<Value, &'static str> {
     match kind {
         ParamKind::Any => Ok(v.clone()),
@@ -302,7 +299,7 @@ impl ActionRegistry for SimpleRegistry {
     }
 }
 
-/// pyris: `_action_docs`: `{name: {description, params}}` in registry order.
+/// `{name: {description, params}}` in registry order.
 pub fn action_docs(reg: &dyn ActionRegistry) -> Map<String, Value> {
     if let Some(docs) = reg.docs() {
         return docs;
@@ -327,9 +324,9 @@ pub fn registry(state: &DaemonState) -> Arc<dyn ActionRegistry> {
 }
 
 // ---------------------------------------------------------------------------
-// Translation helpers (Part A §10, §12)
+// Translation helpers
 
-/// pyris: `_coerce_params`: an exact float aimed at an int-only field is
+/// An exact float aimed at an int-only field is
 /// rounded half to even (632.5 -> 632); top-level keys only.
 pub fn coerce_params(reg: &dyn ActionRegistry, name: &str, params: &Map<String, Value>) -> Map<String, Value> {
     if let Some(out) = reg.coerce(name, params) {
@@ -351,7 +348,6 @@ pub fn coerce_params(reg: &dyn ActionRegistry, name: &str, params: &Map<String, 
     out
 }
 
-/// pyris: `_engine_stale_index_error`.
 pub fn engine_stale_index_error(name: &str, res: &ActionResult) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     if name != "click" && name != "input" {
@@ -363,7 +359,7 @@ pub fn engine_stale_index_error(name: &str, res: &ActionResult) -> Option<String
         .then(|| format!("{text} Call /state to refresh the index, then retry."))
 }
 
-/// pyris: `_click_disabled_state`: from the last /state's cached map.
+/// From the last /state's cached map.
 pub fn click_disabled_state(index: &dyn IndexSource, idx: Option<&Value>) -> Option<bool> {
     let Some(Value::Number(n)) = idx else {
         return None;
@@ -377,7 +373,7 @@ pub fn click_disabled_state(index: &dyn IndexSource, idx: Option<&Value>) -> Opt
     Some(node.attr("disabled").is_some() || aria == "true")
 }
 
-/// pyris: `_dead_browser_note`: the recovery text when `err` means the
+/// The recovery text when `err` means the
 /// browser is gone (also sets `S['browser_dead']`).
 pub fn dead_browser_note(state: &DaemonState, err: &str) -> Option<&'static str> {
     if !DEAD_BROWSER_SIGNS.iter().any(|s| err.contains(s)) {
@@ -387,7 +383,7 @@ pub fn dead_browser_note(state: &DaemonState, err: &str) -> Option<&'static str>
     Some(crate::browser::capture::DEAD_BROWSER_NOTE)
 }
 
-/// pyris: `_active_url`: the focused tab's `location.href` through WP4's
+/// The focused tab's `location.href` through the capture package's
 /// [`crate::browser::capture::shot::active_url`]; `''` on any failure.
 pub async fn active_url(state: &DaemonState) -> String {
     let Some(inst) = state.instance() else {
@@ -445,7 +441,7 @@ fn glob_tree(root: &Path, out: &mut Vec<String>) {
     }
 }
 
-/// pyris: the upload allowlist of `_dispatch_single`: everything under
+/// the upload allowlist of `_dispatch_single`: everything under
 /// `DATA_DIR` and `PROJECT_DIR`, plus the exact file an `upload_file` names.
 /// Computed only for the actions that read it (`upload_file`, `read_file`).
 pub fn available_file_paths(state: &DaemonState, name: &str, params: &Map<String, Value>) -> Vec<String> {
@@ -466,7 +462,7 @@ pub fn available_file_paths(state: &DaemonState, name: &str, params: &Map<String
     allowed
 }
 
-/// The `str()` of an action name as Pyris prints it.
+/// The `str()` of an action name as the contract prints it.
 pub fn action_name(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
@@ -494,7 +490,7 @@ fn params_type_error(v: &Value) -> ActionError {
 }
 
 // ---------------------------------------------------------------------------
-// The dispatch path (Part A §15)
+// The dispatch path
 
 /// The context one dispatch runs in.
 async fn action_ctx(
@@ -521,12 +517,12 @@ async fn frame_act(ctx: ActionCtx, name: &str, params: Map<String, Value>) -> Re
         Some(f) => f(ctx, name.to_string(), params).await,
         None => Err(ActionError::new(
             "NotImplementedError",
-            "frame_act is not wired yet (TODO WP3: input::frames::frame_act)",
+            "frame_act is not wired yet (TODO input: input::frames::frame_act)",
         )),
     }
 }
 
-/// pyris: `_dispatch_single`'s inner `_dispatch()`.
+/// `_dispatch_single`'s inner `_dispatch()`.
 async fn dispatch_inner(
     state: Arc<DaemonState>,
     inst: Arc<BrowserInstance>,
@@ -578,7 +574,7 @@ async fn dispatch_inner(
     reg.execute(&name, coerced, &ctx).await
 }
 
-/// pyris: `_dispatch_single(name, params, timeout)` -> `(status, body)`.
+/// `_dispatch_single(name, params, timeout)` -> `(status, body)`.
 pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Value, timeout: f64) -> (u16, Value) {
     let Some(inst) = state.instance() else {
         return (
@@ -642,7 +638,7 @@ async fn error_reply(state: &DaemonState, name: &str, e: ActionError) -> (u16, V
     (500, out)
 }
 
-/// pyris: `_batch_step_dispatch` / the `/stream` act path: the single path
+/// `_batch_step_dispatch` / the `/stream` act path: the single path
 /// as [`ActDispatch`]. Holds the daemon weakly so it can be stored anywhere.
 pub struct Dispatcher {
     state: Weak<DaemonState>,
@@ -663,7 +659,7 @@ impl ActDispatch for Dispatcher {
     }
 }
 
-/// The single-action path for `batch` (WP3) and `/stream` `act` (WP5).
+/// The single-action path for `batch` and `/stream` `act`.
 pub fn dispatcher(state: &Arc<DaemonState>) -> Arc<dyn ActDispatch> {
     Arc::new(Dispatcher {
         state: Arc::downgrade(state),
@@ -671,7 +667,7 @@ pub fn dispatcher(state: &Arc<DaemonState>) -> Arc<dyn ActDispatch> {
 }
 
 // ---------------------------------------------------------------------------
-// POST /act (Part A §16)
+// POST /act
 
 async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeout: f64) -> (u16, Value) {
     let _act = state.locks.act.lock().await;
@@ -712,7 +708,6 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
     (200, Value::Object(out))
 }
 
-/// pyris: `act` (POST /act).
 pub async fn act(state: Arc<DaemonState>, req: Request) -> Response {
     let body = match req.json_body() {
         Ok(b) => b,
@@ -746,9 +741,9 @@ pub async fn act(state: Arc<DaemonState>, req: Request) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// POST /observer_note (Part A §17)
+// POST /observer_note
 
-/// pyris: `observer_note`: the observer's one-slot mailbox, delivered once
+/// The observer's one-slot mailbox, delivered once
 /// on the driver's next /state.
 pub async fn observer_note(state: Arc<DaemonState>, req: Request) -> Response {
     let Some(body) = lenient_json(&req) else {
@@ -801,7 +796,6 @@ mod tests {
         SimpleRegistry::from_sources(&[src])
     }
 
-    // pyris: test_param_coercion.py (the coercion half)
     #[test]
     fn coerce_rounds_half_even_only_for_int_fields() {
         let r = reg();
@@ -839,15 +833,15 @@ mod tests {
                 Arc::new(Named("evaluate", "builtin")),
             ]
         });
-        let pyris: ActionSource = Arc::new(|| {
+        let custom: ActionSource = Arc::new(|| {
             vec![
                 Arc::new(Named("viewport_size", "v")) as Arc<dyn super::super::super::traits::Action>,
-                Arc::new(Named("screenshot", "pyris")),
+                Arc::new(Named("screenshot", "meccha")),
             ]
         });
-        let r = SimpleRegistry::from_sources(&[builtins, pyris]);
+        let r = SimpleRegistry::from_sources(&[builtins, custom]);
         assert_eq!(r.names(), ["done", "screenshot", "evaluate", "viewport_size"]);
-        assert_eq!(r.description("screenshot").unwrap(), "pyris");
+        assert_eq!(r.description("screenshot").unwrap(), "meccha");
         let docs = action_docs(&r);
         assert_eq!(docs["done"], json!({"description": "d", "params": []}));
     }
@@ -905,7 +899,7 @@ mod tests {
         assert_eq!(click_disabled_state(&idx, Some(&json!(99))), None);
         assert_eq!(click_disabled_state(&idx, None), None);
 
-        // `_tab_lost_note` as /act uses it (WP4's, over `S['last_url']`).
+        // `_tab_lost_note` as /act uses it (the capture package's, over `S['last_url']`).
         let st = DaemonState::for_config(crate::browser::LaunchConfig::default());
         let note = |last: Option<&str>, active: &str| {
             st.session.lock().unwrap().last_url = last.map(str::to_string);

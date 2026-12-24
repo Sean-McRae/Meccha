@@ -1,10 +1,10 @@
-//! The one shared CDP screencast (Pyris Part C §1-§2): acquire / release
+//! The one shared CDP screencast: acquire / release
 //! refcounting over `/screencast` viewers and `/stream` consumers,
 //! retargeting to the focused tab, teardown, frame acks, the shot-cast idle
 //! timer, stale-frame re-arming and the frame-fed capture and wait
 //! primitives the actions use.
 //!
-//! MUST PRESERVE (each confirmed live in Pyris):
+//! MUST PRESERVE (each confirmed live in the contract):
 //! - `state.locks.screencast` serializes only the read-decide-write
 //!   transitions, never a viewer's lifetime (a rapid reconnect otherwise
 //!   races a late `stopScreencast` and freezes the new viewer).
@@ -18,9 +18,9 @@
 //!   capture: casts go quiet after navigations.
 //! - A scaled frame is never served as a screenshot.
 //!
-//! Deliberate fix (not in Pyris): a screenshot is only served from a frame
+//! Deliberate fix (not in the contract): a screenshot is only served from a frame
 //! Chrome captured after everything the page had done by the time of the
-//! call was on screen ([`painted_at`]). Pyris took the next frame pushed, or
+//! call was on screen ([`painted_at`]). The contract took the next frame pushed, or
 //! the one a re-arm brings; both can still show the page from before the
 //! change (or before the navigation), since a repaint takes two to three
 //! animation frames to get from the page into the cast.
@@ -68,7 +68,7 @@ struct Viewer {
 }
 
 /// A registered `/screencast` viewer: frames arrive on `frames`; `closed`
-/// fires when teardown closes it (Pyris `ws.close()`, code 1000).
+/// fires when teardown closes it (`ws.close()`, code 1000).
 pub struct ViewerHandle {
     pub id: u64,
     pub frames: mpsc::Receiver<ViewerMsg>,
@@ -114,10 +114,10 @@ impl Default for Cast {
     }
 }
 
-/// Deliberate fix (not in Pyris): while a clipped `Page.captureScreenshot`
+/// Deliberate fix (not in the contract): while a clipped `Page.captureScreenshot`
 /// runs, Chrome's screencast pushes clip-sized frames (50x50, 50x31, ...)
 /// whose metadata reports the clip as the device (`deviceWidth: 50`), so
-/// Pyris's `_frame_scale` reads them as full 1:1 frames and the store
+/// The contract's `_frame_scale` reads them as full 1:1 frames and the store
 /// serves a tiny crop as "the page". The gate compares each frame's
 /// metadata size with the viewport the cast knows (the configured
 /// emulated viewport, else the first frame's) and holds back frames of
@@ -225,7 +225,7 @@ impl Cast {
     pub fn add_viewer(&self) -> ViewerHandle {
         let id = self.new_token();
         // A few frames of buffering, then the fan-out waits for the viewer
-        // (Pyris awaits each `ws.send_str`, which drains the socket).
+        // (the contract awaits each `ws.send_str`, which drains the socket).
         let (tx, frames) = mpsc::channel(4);
         let (ctx, closed) = oneshot::channel();
         self.viewers.lock().unwrap().push(Viewer {
@@ -242,7 +242,7 @@ impl Cast {
 }
 
 /// Removes a consumer token when dropped and releases the cast, so a
-/// cancelled caller still runs Pyris's `finally: discard; release`.
+/// cancelled caller still runs the contract's `finally: discard; release`.
 pub struct ConsumerGuard {
     state: Arc<DaemonState>,
     token: u64,
@@ -285,7 +285,7 @@ impl Drop for ConsumerGuard {
     }
 }
 
-/// pyris: `_on_screencast_frame` registered for `page` (the handler is
+/// `_on_screencast_frame` registered for `page` (the handler is
 /// bound to the session it was registered for: acks go there).
 fn spawn_frame_handler(ss: Arc<StreamState>, page: Page) -> JoinHandle<()> {
     // Subscribed before the caller starts the cast, so the first frame is
@@ -299,7 +299,7 @@ fn spawn_frame_handler(ss: Arc<StreamState>, page: Page) -> JoinHandle<()> {
     })
 }
 
-/// pyris: `_on_screencast_frame(cdp, event, _session_id)`: store the frame,
+/// Store the frame,
 /// fan it out to every `/screencast` viewer (dropping dead ones), then ack
 /// it on a detached task.
 async fn on_screencast_frame(ss: &StreamState, page: &Page, params: &Value) {
@@ -335,11 +335,10 @@ async fn on_screencast_frame(ss: &StreamState, page: &Page, params: &Value) {
     if !dead.is_empty() {
         ss.cast.viewers.lock().unwrap().retain(|v| !dead.contains(&v.id));
     }
-    // pyris: `asyncio.create_task(_ack_screencast_frame(cdp, frame_num))`.
     ack_screencast_frame(page, frame_num);
 }
 
-/// pyris: `_ack_screencast_frame(cdp, frame_num)`: never awaited.
+/// Never awaited.
 pub fn ack_screencast_frame(page: &Page, frame_num: Value) {
     page.cdp().send_detached(
         "Page.screencastFrameAck",
@@ -349,7 +348,7 @@ pub fn ack_screencast_frame(page: &Page, frame_num: Value) {
 }
 
 /// `S['session'].get_or_create_cdp_session(focus=True)`: the focused tab.
-/// Not time-bounded (Pyris: cancelling it mid-flight corrupts the session
+/// Not time-bounded (cancelling it mid-flight corrupts the session
 /// manager). No live browser is browser-use's root-client assertion.
 async fn focused_session(state: &DaemonState) -> Result<Page, ActionError> {
     let inst = state.instance().ok_or_else(no_root_client)?;
@@ -359,7 +358,7 @@ async fn focused_session(state: &DaemonState) -> Result<Page, ActionError> {
     inst.focused_page().await.map_err(browser_exc)
 }
 
-/// pyris: `_screencast_acquire()`: start the shared cast for the first
+/// Start the shared cast for the first
 /// consumer of either kind; a no-op while one runs.
 pub async fn screencast_acquire(state: &DaemonState) -> Result<(), ActionError> {
     let ss = stream_state(state);
@@ -377,7 +376,7 @@ pub async fn screencast_acquire(state: &DaemonState) -> Result<(), ActionError> 
     Ok(())
 }
 
-/// pyris: `_screencast_release()`: stop the cast once no viewer and no
+/// Stop the cast once no viewer and no
 /// stream consumer remains. Errors swallowed.
 pub async fn screencast_release(state: &DaemonState) {
     let ss = stream_state(state);
@@ -391,7 +390,7 @@ pub async fn screencast_release(state: &DaemonState) {
     }
 }
 
-/// pyris: `_screencast_retarget()`: point a running cast at the tab that is
+/// Point a running cast at the tab that is
 /// focused now (a no-op when nothing casts or the session is the same).
 /// Only the new `startScreencast` error propagates; /act swallows it.
 pub async fn screencast_retarget(state: &DaemonState) -> Result<(), ActionError> {
@@ -418,10 +417,10 @@ pub async fn screencast_retarget(state: &DaemonState) -> Result<(), ActionError>
     Ok(())
 }
 
-/// pyris: `_teardown_screencast()`: called by /start (after killing a prior
+/// Called by /start (after killing a prior
 /// session) and /stop. Clears the store (ids kept), stops the cast (bounded
 /// 5 s), and closes every `/screencast` viewer. `/stream` consumers stay
-/// registered (Pyris does not close those sockets).
+/// registered (the contract does not close those sockets).
 /// [`screencast_acquire`], then [`watch_focus`].
 pub async fn screencast_acquire_watched(state: &Arc<DaemonState>) -> Result<(), ActionError> {
     screencast_acquire(state).await?;
@@ -430,7 +429,7 @@ pub async fn screencast_acquire_watched(state: &Arc<DaemonState>) -> Result<(), 
 }
 
 /// Retarget the cast whenever the agent focus moves, whatever moved it.
-/// Pyris retargets after each /act dispatch only (WP7 keeps that call);
+/// The contract retargets after each /act dispatch only (the control package keeps that call);
 /// this also covers a `switch` sent as a stream `act` and any other focus
 /// move. One watcher per browser instance; it ends with the instance's
 /// event bus (or the state), and [`screencast_retarget`] is a no-op when
@@ -497,7 +496,7 @@ pub async fn teardown_screencast(state: &DaemonState) {
     }
 }
 
-/// pyris: `_shot_cast_touch()`: keep the capture cast armed for
+/// Keep the capture cast armed for
 /// `SHOT_CAST_IDLE_S` more seconds.
 pub fn shot_cast_touch(state: &Arc<DaemonState>) {
     let ss = stream_state(state);
@@ -512,7 +511,6 @@ pub fn shot_cast_touch(state: &Arc<DaemonState>) {
     let st = state.clone();
     slot.1 = Some(tokio::spawn(async move {
         tokio::time::sleep(Duration::try_from_secs_f64(idle.max(0.0)).unwrap_or(Duration::MAX / 4)).await;
-        // pyris: `_shot_cast_idle()`.
         let ss = stream_state(&st);
         {
             let mut slot = ss.cast.shot_timer.lock().unwrap();
@@ -526,7 +524,6 @@ pub fn shot_cast_touch(state: &Arc<DaemonState>) {
     }));
 }
 
-/// pyris: `_shot_cast_clear()`.
 pub fn shot_cast_clear(ss: &StreamState) {
     ss.cast.discard_client(SHOT_TOKEN);
     let mut slot = ss.cast.shot_timer.lock().unwrap();
@@ -541,7 +538,7 @@ pub fn shot_cast_armed(ss: &StreamState) -> bool {
     ss.cast.clients.lock().unwrap().contains(&SHOT_TOKEN)
 }
 
-/// pyris: `_ensure_fresh_frame(max_age_ms=None)`: re-arm a stale cast
+/// Re-arm a stale cast
 /// (stop + start, 0.5 s each, then 0.25 s for a frame), else capture
 /// directly (1 s) and push that. Never fails; bounded at about 2.25 s.
 pub async fn ensure_fresh_frame(state: &DaemonState, max_age_ms: Option<f64>) {
@@ -549,7 +546,7 @@ pub async fn ensure_fresh_frame(state: &DaemonState, max_age_ms: Option<f64>) {
     let Some(page) = ss.cast.target() else {
         return;
     };
-    // Deliberate fix (not in Pyris): right after the cast started or moved
+    // Deliberate fix (not in the contract): right after the cast started or moved
     // to another tab, the store still holds the previous cast's frame
     // (possibly another tab's, and young enough to pass the age check).
     // Wait (bounded) for the new cast's first frame.
@@ -602,7 +599,7 @@ async fn painted_at(state: &DaemonState) -> Option<f64> {
         // An isolated world: the page may have replaced requestAnimationFrame.
         let frame = page.main_frame_id().await.ok()?;
         let world = page
-            .send("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "pyris-paint"}))
+            .send("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "meccha-paint"}))
             .await
             .ok()?;
         let js = format!(
@@ -685,7 +682,7 @@ async fn capture_into_store(ss: &StreamState, page: &Page) -> bool {
     true
 }
 
-/// pyris: `_frame_capture()`: the full viewport from the frame store as
+/// The full viewport from the frame store as
 /// `(jpeg_bytes, {id, age_ms, source})`, or None (the caller captures
 /// directly). Keeps the cast armed for `SHOT_CAST_IDLE_S`.
 pub async fn frame_capture(state: &Arc<DaemonState>) -> Option<(Vec<u8>, Value)> {
@@ -705,7 +702,7 @@ pub async fn frame_capture(state: &Arc<DaemonState>) -> Option<(Vec<u8>, Value)>
             }
         }
         // The page cannot repaint now (a dialog blocks it, it is hidden or
-        // its script hangs), so what is on screen is current: Pyris's rule.
+        // its script hangs), so what is on screen is current: the contract's rule.
         None => {
             let live = ss.frames.has_data() && ss.frames.age_ms() <= SHOT_FRAME_LIVE_MS;
             if !live {
@@ -734,7 +731,7 @@ fn mean_abs(a: [u8; 3], b: [u8; 3]) -> f64 {
     (0..3).map(|c| (a[c] as i32 - b[c] as i32).abs()).sum::<i32>() as f64 / 3.0
 }
 
-/// pyris: `_frame_wait_change(cx, cy, w, h, timeout_seconds, threshold)`,
+/// `_frame_wait_change(cx, cy, w, h, timeout_seconds, threshold)`,
 /// the pushed-frame fast path of `wait_for_visual_change`: wait for the
 /// region's mean colour to move by `threshold`, after settling the baseline
 /// (quiet 60 ms, capped at 300 ms). None when no frame can be had.

@@ -1,7 +1,7 @@
-//! Image primitives with Pillow's semantics (Part B §5.1, §5.2, §5.5 and the
+//! Image primitives with Pillow's semantics (§5.5 and the
 //! PIL calls behind /diff, /align, /decode and the visual tracker).
 //!
-//! Pyris does its pixel work in Pillow, and several results are contractual
+//! The contract does its pixel work in Pillow, and several results are contractual
 //! (blank detection is exact uniformity, /align scores are exact sums, the
 //! stagnation tracker thresholds a grayscale fingerprint), so the operations
 //! here follow Pillow 10's own integer arithmetic rather than a generic
@@ -32,7 +32,7 @@
 
 use std::io::Cursor;
 
-/// PIL's image mode for an opened file (only the modes Pyris branches on).
+/// PIL's image mode for an opened file (only the modes the contract branches on).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     L,
@@ -290,7 +290,7 @@ impl Opened {
         matches!(self.mode, Mode::Rgba | Mode::LA) || self.transparency
     }
 
-    /// pyris: `_flatten(im)`: RGB with any transparency composited over
+    /// RGB with any transparency composited over
     /// white (never a bare RGB convert, which turns alpha-0 regions black).
     pub fn flatten(&self) -> Pixels {
         if !self.needs_flatten() {
@@ -648,7 +648,7 @@ pub fn encode_png(p: &Pixels, level: PngLevel) -> Vec<u8> {
 }
 
 /// `bytes[:2] == b'\xff\xd8'`: the file extension tells the truth about
-/// the bytes (Pyris writes `.jpg` for these, `.png` otherwise).
+/// the bytes (the contract writes `.jpg` for these, `.png` otherwise).
 pub fn is_jpeg(data: &[u8]) -> bool {
     data.starts_with(&[0xff, 0xd8])
 }

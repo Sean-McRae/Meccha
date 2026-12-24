@@ -1,4 +1,4 @@
-//! WP1 Indexed DOM (spec Part E; Part B §2-§4; Part C §5). Builds the
+//! The dom package Indexed DOM. Builds the
 //! numbered element list of GET /state and implements `traits::IndexSource`.
 //!
 //! The pipeline, in browser-use 0.13.11's order:
@@ -14,7 +14,7 @@
 //! 5. [`selector_map`]: index assignment and `*` marks, the cached selector
 //!    map ([`DomState`], the [`IndexSource`](super::traits::IndexSource)).
 //! 6. [`serialize`]: the exact text format.
-//! 7. [`pyris_index`]: Pyris's GET /state (synthetic cross-origin and pointer
+//! 7. [`page_index`]: the contract's GET /state (synthetic cross-origin and pointer
 //!    indices), [`lite`] (`?lite=1`) and [`softblock`].
 
 pub mod clickable;
@@ -22,7 +22,7 @@ pub mod collect;
 pub mod filter;
 pub mod lite;
 pub mod paint_order;
-pub mod pyris_index;
+pub mod page_index;
 pub mod selector_map;
 pub mod serialize;
 pub mod snapshot;
@@ -30,7 +30,7 @@ pub mod softblock;
 pub mod tree;
 pub mod visibility;
 
-pub use pyris_index::register;
+pub use page_index::register;
 pub use selector_map::{index_source, DomState};
 
 /// Python `str` semantics the port relies on, where Rust's differ.

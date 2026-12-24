@@ -1,6 +1,6 @@
-//! `send_keys` (F §1.15) with `DefaultActionWatchdog.on_SendKeysEvent`
-//! (F §2.8), browser-use's `get_key_info` key map (actor/utils.py) and the
-//! per-character key helpers `input` shares (F §2.6a-b).
+//! `send_keys` with `DefaultActionWatchdog.on_SendKeysEvent`
+//!, browser-use's `get_key_info` key map (actor/utils.py) and the
+//! per-character key helpers `input` shares.
 
 use super::{bu_action, spec};
 use crate::browser::actions::common::{error_result, focused_session, memory_result, with_event_timeout, BuResult, CdpSession};
@@ -17,7 +17,7 @@ const PARAMS: &[ParamSpec] = &[spec(
     "keys (Escape, Enter, PageDown) or shortcuts (Control+o)",
 )];
 
-/// pyris: SendKeysAction
+/// browser-use: SendKeysAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "SendKeysAction",
@@ -146,7 +146,7 @@ const KEY_MAP: &[(&str, &str, u32)] = &[
 ,
 ];
 
-/// pyris: actor.utils.get_key_info -> (code, windowsVirtualKeyCode)
+/// browser-use: actor.utils.get_key_info -> (code, windowsVirtualKeyCode)
 pub fn get_key_info(key: &str) -> (String, Option<u32>) {
     if let Some((_, code, vk)) = KEY_MAP.iter().find(|(k, _, _)| *k == key) {
         return (code.to_string(), Some(*vk));
@@ -186,7 +186,7 @@ fn vk_from(c: char) -> u32 {
     }
 }
 
-/// pyris: DefaultActionWatchdog._get_char_modifiers_and_vk -> (modifiers, vk, base_key)
+/// browser-use: DefaultActionWatchdog._get_char_modifiers_and_vk -> (modifiers, vk, base_key)
 pub fn char_modifiers_and_vk(c: char) -> (u32, u32, String) {
     const SHIFT: &[(char, char, u32)] = &[
         ('!', '1', 49), ('@', '2', 50), ('#', '3', 51), ('$', '4', 52), ('%', '5', 53),
@@ -219,7 +219,7 @@ pub fn char_modifiers_and_vk(c: char) -> (u32, u32, String) {
     (0, if c.is_alphabetic() { vk_from(c) } else { c as u32 }, c.to_string())
 }
 
-/// pyris: DefaultActionWatchdog._get_key_code_for_char
+/// browser-use: DefaultActionWatchdog._get_key_code_for_char
 pub fn key_code_for_char(base: &str) -> String {
     let mut it = base.chars();
     let single = match (it.next(), it.next()) {
@@ -265,8 +265,7 @@ pub fn key_code_for_char(base: &str) -> String {
     format!("Key{}", base.to_uppercase())
 }
 
-/// The keyDown/char/keyUp triple for one character (F §2.6 step 8 /
-/// §2.8 text path); `gap` is the keyDown -> char pause.
+/// The keyDown/char/keyUp triple for one character (§2.8 text path); `gap` is the keyDown -> char pause.
 pub async fn type_char(s: &CdpSession, c: char, gap: Option<Duration>) -> BuResult<()> {
     let (modifiers, vk, base) = char_modifiers_and_vk(c);
     let code = key_code_for_char(&base);
@@ -288,7 +287,7 @@ pub async fn type_char(s: &CdpSession, c: char, gap: Option<Duration>) -> BuResu
     Ok(())
 }
 
-/// pyris: DefaultActionWatchdog._dispatch_key_event
+/// browser-use: DefaultActionWatchdog._dispatch_key_event
 async fn dispatch_key_event(s: &CdpSession, kind: &str, key: &str, modifiers: u32) -> BuResult<()> {
     let (code, vk) = get_key_info(key);
     let mut p = json!({"type": kind, "key": key, "code": code});
@@ -375,7 +374,7 @@ const SPECIAL: &[&str] = &[
     "F6", "F7", "F8", "F9", "F10", "F11", "F12",
 ];
 
-/// pyris: DefaultActionWatchdog.on_SendKeysEvent
+/// browser-use: DefaultActionWatchdog.on_SendKeysEvent
 pub async fn on_send_keys(s: &CdpSession, keys: &str) -> BuResult<()> {
     if let Some((mods, main)) = parse_combination(keys) {
         let bits = mods.iter().filter_map(|m| modifier_bit(m)).fold(0, |a, b| a | b);
@@ -420,7 +419,7 @@ pub async fn on_send_keys(s: &CdpSession, keys: &str) -> BuResult<()> {
     Ok(())
 }
 
-/// pyris: Tools.send_keys
+/// browser-use: Tools.send_keys
 async fn send_keys(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let keys = p["keys"].as_str().unwrap_or_default().to_string();
     let r = with_event_timeout("SendKeysEvent", "DefaultActionWatchdog.on_SendKeysEvent", 60.0, async {

@@ -1,4 +1,4 @@
-//! browser-use's built-in `evaluate` (F §1.24). Pyris overrides it in place
+//! browser-use's built-in `evaluate`. The contract overrides it in place
 //! (same slot, error reporting only); the shared pieces are public here.
 
 use super::{bu_action, spec};
@@ -14,7 +14,7 @@ const DESCRIPTION: &str = "Execute browser JavaScript. Best practice: wrap in II
 
 const PARAMS: &[ParamSpec] = &[spec("code", ParamKind::Str, false, None, "")];
 
-/// pyris: evaluate_Params (Type 2)
+/// browser-use: evaluate_Params (Type 2)
 pub fn model() -> ParamModel {
     ParamModel::type2("evaluate", vec![Field::required("code", Ty::Str)])
 }
@@ -25,7 +25,7 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("valid regex"))
 }
 
-/// pyris: Tools._validate_and_fix_javascript
+/// browser-use: Tools._validate_and_fix_javascript
 pub fn validate_and_fix_javascript(code: &str) -> String {
     static R1: OnceLock<Regex> = OnceLock::new();
     static R2: OnceLock<Regex> = OnceLock::new();
@@ -63,7 +63,7 @@ pub fn py_json_unicode(v: &Value) -> String {
     }
 }
 
-/// The success-path text of an evaluate result (steps 5-9 of F §1.24):
+/// The success-path text of an evaluate result:
 /// `(extracted_content, long_term_memory, metadata)`.
 pub fn format_evaluate_value(result_data: &Value) -> (String, String, Option<Value>) {
     let mut text = match result_data.get("value") {
@@ -94,7 +94,7 @@ pub fn format_evaluate_value(result_data: &Value) -> (String, String, Option<Val
     (text, memory, metadata)
 }
 
-/// pyris: Tools.evaluate (built-in)
+/// browser-use: Tools.evaluate (built-in)
 async fn evaluate(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let code = p["code"].as_str().unwrap_or_default().to_string();
     let (_, s) = focused_session(ctx).await?;

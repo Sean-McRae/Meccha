@@ -1,4 +1,4 @@
-//! `GET /frames` (spec Part C §4): every frame of the focused tab, the
+//! `GET /frames`: every frame of the focused tab, the
 //! cross-origin (OOPIF) ones included, so `/js` can be pointed at one.
 
 use super::super::daemon_state::DaemonState;
@@ -18,7 +18,7 @@ fn s(v: Option<&Value>) -> String {
     }
 }
 
-/// pyris: `_frame_tree`: `Page.getFrameTree`, depth first, `{frame_id, url
+/// `Page.getFrameTree`, depth first, `{frame_id, url
 /// (160 chars), name}`.
 pub async fn frame_tree(page: &Page) -> Result<Vec<Value>, PyException> {
     let r = page.send("Page.getFrameTree", Value::Null).await?;
@@ -60,7 +60,7 @@ fn is_iframe(t: &Value) -> bool {
     t.get("type").and_then(Value::as_str) == Some("iframe")
 }
 
-/// pyris: `_oopif_target_frames`: iframe targets whose URL has settled
+/// Iframe targets whose URL has settled
 /// (Chrome gives an OOPIF target the frame's own id).
 pub async fn oopif_target_frames(page: &Page) -> Result<Vec<Value>, PyException> {
     Ok(target_infos(page)
@@ -77,7 +77,7 @@ pub async fn oopif_target_frames(page: &Page) -> Result<Vec<Value>, PyException>
         .collect())
 }
 
-/// pyris: `_frame_targets`: every iframe target.
+/// Every iframe target.
 pub async fn frame_targets(page: &Page) -> Result<Vec<Value>, PyException> {
     Ok(target_infos(page)
         .await?
@@ -86,7 +86,6 @@ pub async fn frame_targets(page: &Page) -> Result<Vec<Value>, PyException> {
         .collect())
 }
 
-/// pyris: `frames` (GET /frames).
 pub async fn frames(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     let Some(inst) = state.instance() else {
         return Ok(no_session());

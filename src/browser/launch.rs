@@ -1,34 +1,34 @@
 //! Finding, configuring and starting Chrome.
 //!
-//! Everything here mirrors Pyris Browse (`pyris_daemon.py` `start()`,
+//! Everything here is the browser's start sequence (`start()`,
 //! `_detect_chrome`, `_default_headless`, `STEALTH_ARGS`) and the engine it
 //! ran on (browser-use 0.13.11, `BrowserProfile.get_args`), so a page sees
-//! the same browser it saw under Pyris:
+//! the same browser it saw under the contract:
 //!
-//! - **Binary**: `PYRIS_CHROME_PATH`, then the config file's
+//! - **Binary**: `MECCHA_BROWSER_CHROME_PATH`, then the config file's
 //!   `browser.chrome_path`, then `PATH` (`google-chrome`,
 //!   `google-chrome-stable`, `chromium`, `chromium-browser`, `chrome`), then
 //!   the macOS/Windows install locations, then Playwright's browser cache
 //!   (newest revision first), then a Chrome for Testing that
 //!   [`download_chrome_for_testing`] fetched into Meccha's config dir.
-//!   Real Google Chrome first, on purpose: Pyris found it load-bearing for
+//!   Real Google Chrome first, on purpose: the contract found it load-bearing for
 //!   stealth (Widevine, codecs, `userAgentData` brands).
-//! - **Headless**: `PYRIS_HEADLESS`, then `browser.headless`; otherwise
+//! - **Headless**: `MECCHA_BROWSER_HEADLESS`, then `browser.headless`; otherwise
 //!   visible on macOS and Windows, and on Linux headless exactly when
 //!   neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
-//! - **Flags**: browser-use's defaults plus Pyris's `STEALTH_ARGS`, merged and
+//! - **Flags**: browser-use's defaults plus the contract's `STEALTH_ARGS`, merged and
 //!   de-duplicated the way browser-use does it, then
-//!   `PYRIS_EXTRA_CHROME_ARGS` (`;`-separated) and `browser.extra_args`.
+//!   `MECCHA_BROWSER_EXTRA_CHROME_ARGS` (`;`-separated) and `browser.extra_args`.
 //!   Headless runs get `--screen-info={1920x1080}` and a user agent without
 //!   the `HeadlessChrome` token, rebuilt from the binary's real version.
-//! - **Profile**: with `PYRIS_PROFILE_DIR` (or `browser.profile_dir`) the
+//! - **Profile**: with `MECCHA_BROWSER_PROFILE_DIR` (or `browser.profile_dir`) the
 //!   profile is persistent at `<dir>/browser-use-user-data-dir-persistent`
-//!   (the same subdirectory Pyris uses, so the two can share a login). Without
+//!   (the same subdirectory the contract uses, so the two can share a login). Without
 //!   it each launch gets its own temporary profile, removed at shutdown; ones
 //!   left behind by a Meccha process that no longer exists are swept on the
 //!   next launch.
-//! - **Data dir**: `PYRIS_DATA_DIR` (or `browser.data_dir`), default
-//!   `<tmp>/pyris-browse`: downloads, HAR, screenshots, uploads.
+//! - **Data dir**: `MECCHA_BROWSER_DATA_DIR` (or `browser.data_dir`), default
+//!   `<tmp>/meccha-browser`: downloads, HAR, screenshots, uploads.
 //!
 //! The transport is `--remote-debugging-pipe` (no port, nothing listening):
 //! the child's fd 3 is our command pipe and fd 4 its answer pipe. Chrome is
@@ -45,7 +45,7 @@ use std::time::Duration;
 
 pub use super::cft::download_chrome_for_testing;
 
-/// Pyris's own flags (`STEALTH_ARGS`), in order. The ANGLE backend is
+/// The contract's own flags (`STEALTH_ARGS`), in order. The ANGLE backend is
 /// platform-specific: Metal on macOS, Vulkan elsewhere.
 pub fn stealth_args() -> Vec<String> {
     let angle = if cfg!(target_os = "macos") { "metal" } else { "vulkan" };
@@ -170,7 +170,7 @@ pub const CHROME_DOCKER_ARGS: &[&str] = &[
     "--disable-site-isolation-trials",
 ];
 
-/// Pyris's `_WINDOW_GEOMETRY_STEALTH_JS`: makes `outerWidth/outerHeight`
+/// The contract's `_WINDOW_GEOMETRY_STEALTH_JS`: makes `outerWidth/outerHeight`
 /// report a believable window around the emulated viewport (unpatched,
 /// outer < inner, a clean automation tell). Installed on every page with
 /// `Page.addScriptToEvaluateOnNewDocument`.
@@ -185,15 +185,15 @@ pub const WINDOW_GEOMETRY_STEALTH_JS: &str = r#"
 })();
 "#;
 
-/// The persistent profile's subdirectory under `PYRIS_PROFILE_DIR`
-/// (identical to Pyris's, so a profile dir can be shared with it).
+/// The persistent profile's subdirectory under `MECCHA_BROWSER_PROFILE_DIR`
+/// (identical to the contract's, so a profile dir can be shared with it).
 pub const PERSISTENT_SUBDIR: &str = "browser-use-user-data-dir-persistent";
 
 /// Prefix of the temporary profiles Meccha owns:
 /// `<tmp>/browser-use-user-data-dir-meccha-<meccha pid>-<random>`.
 pub const OWNED_PROFILE_PREFIX: &str = "browser-use-user-data-dir-meccha-";
 
-/// Pyris's viewport.
+/// The contract's viewport.
 pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
 
 /// Where Chrome's profile lives.
@@ -216,7 +216,7 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// A URL string or `{server, bypass?, username?, password?}` (Pyris's
+    /// A URL string or `{server, bypass?, username?, password?}` (the contract's
     /// `proxy` shapes). Empty or null means no proxy.
     pub fn from_value(v: &Value) -> Option<ProxyConfig> {
         match v {
@@ -264,7 +264,7 @@ pub struct LaunchConfig {
     pub launch_timeout: Duration,
     /// Default deadline of each CDP command.
     pub command_timeout: Duration,
-    /// Pyris's `PYRIS_ENGINE_XORIGIN`: whether DOM indexing descends into
+    /// The contract's `MECCHA_BROWSER_ENGINE_XORIGIN`: whether DOM indexing descends into
     /// cross-origin frames itself (read by the DOM layer). Default true.
     pub engine_cross_origin: bool,
     /// Load browser-use's three default extensions (uBlock Origin Lite, I
@@ -275,7 +275,7 @@ pub struct LaunchConfig {
     /// Where the extensions are cached (browser-use's
     /// `BROWSER_USE_EXTENSIONS_DIR`, see `extensions::cache_dir`).
     pub extension_cache: PathBuf,
-    /// Pyris installs the window-geometry script and focus emulation on the
+    /// The contract installs the window-geometry script and focus emulation on the
     /// tab focused at start only; `true` applies them to every tab.
     pub stealth_all_tabs: bool,
 }
@@ -303,10 +303,10 @@ impl Default for LaunchConfig {
 }
 
 fn default_data_dir() -> PathBuf {
-    std::env::temp_dir().join("pyris-browse")
+    std::env::temp_dir().join("meccha-browser")
 }
 
-/// Pyris's `PYRIS_HEADLESS` test: `strip().lower() in ('1','true','yes')`.
+/// The contract's `MECCHA_BROWSER_HEADLESS` test: `strip().lower() in ('1','true','yes')`.
 fn env_true(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
@@ -329,7 +329,7 @@ pub fn extensions_enabled_from(raw: Option<&str>) -> bool {
 }
 
 impl LaunchConfig {
-    /// The environment (Pyris's variable names) over the config file's
+    /// The environment (the contract's variable names) over the config file's
     /// `browser` block over the defaults.
     pub fn from_env() -> LaunchConfig {
         let file = crate::config::load_app_config()
@@ -357,20 +357,20 @@ impl LaunchConfig {
                 .map(str::to_string)
         };
         let mut cfg = LaunchConfig::default();
-        cfg.chrome_path = env("PYRIS_CHROME_PATH")
+        cfg.chrome_path = env("MECCHA_BROWSER_CHROME_PATH")
             .or_else(|| text("chrome_path"))
             .map(PathBuf::from);
-        // Present, even empty, counts (Pyris: `is not None`).
-        cfg.headless = raw_env("PYRIS_HEADLESS")
+        // Present, even empty, counts (`is not None`).
+        cfg.headless = raw_env("MECCHA_BROWSER_HEADLESS")
             .map(|v| env_true(&v))
             .or_else(|| file.get("headless").and_then(Value::as_bool));
-        if let Some(d) = env("PYRIS_DATA_DIR").or_else(|| text("data_dir")) {
+        if let Some(d) = env("MECCHA_BROWSER_DATA_DIR").or_else(|| text("data_dir")) {
             cfg.data_dir = PathBuf::from(d);
         }
-        if let Some(d) = env("PYRIS_PROFILE_DIR").or_else(|| text("profile_dir")) {
+        if let Some(d) = env("MECCHA_BROWSER_PROFILE_DIR").or_else(|| text("profile_dir")) {
             cfg.profile = ProfileMode::Persistent(PathBuf::from(d).join(PERSISTENT_SUBDIR));
         }
-        if let Some(extra) = env("PYRIS_EXTRA_CHROME_ARGS") {
+        if let Some(extra) = env("MECCHA_BROWSER_EXTRA_CHROME_ARGS") {
             cfg.extra_args.extend(
                 extra
                     .split(';')
@@ -383,8 +383,8 @@ impl LaunchConfig {
             cfg.extra_args
                 .extend(list.iter().filter_map(Value::as_str).map(str::to_string));
         }
-        cfg.user_agent = env("PYRIS_USER_AGENT").or_else(|| text("user_agent"));
-        cfg.proxy = match env("PYRIS_PROXY") {
+        cfg.user_agent = env("MECCHA_BROWSER_USER_AGENT").or_else(|| text("user_agent"));
+        cfg.proxy = match env("MECCHA_BROWSER_PROXY") {
             Some(p) => ProxyConfig::from_value(&Value::String(p)),
             None => file.get("proxy").and_then(ProxyConfig::from_value),
         };
@@ -417,7 +417,7 @@ impl LaunchConfig {
         if let Some(t) = secs("launch_timeout_secs") {
             cfg.launch_timeout = t;
         }
-        if let Some(v) = env("PYRIS_ENGINE_XORIGIN") {
+        if let Some(v) = env("MECCHA_BROWSER_ENGINE_XORIGIN") {
             cfg.engine_cross_origin =
                 !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no");
         }
@@ -555,7 +555,7 @@ pub fn find_chrome(explicit: Option<&Path>) -> Result<PathBuf> {
         }
         return Err(BrowserError::ChromeNotFound(format!(
             "the configured Chrome ({}) does not exist or is not executable \
-             (set by PYRIS_CHROME_PATH or browser.chrome_path)",
+             (set by MECCHA_BROWSER_CHROME_PATH or browser.chrome_path)",
             p.display()
         )));
     }
@@ -567,7 +567,7 @@ pub fn find_chrome(explicit: Option<&Path>) -> Result<PathBuf> {
 
 const NOT_FOUND_HELP: &str = "no Chrome or Chromium found. Install one of: \
 Google Chrome (https://www.google.com/chrome/), your distribution's chromium package, \
-or Playwright's build (`npx playwright install chromium`); or point PYRIS_CHROME_PATH \
+or Playwright's build (`npx playwright install chromium`); or point MECCHA_BROWSER_CHROME_PATH \
 (or browser.chrome_path in Meccha's config) at an existing binary. Meccha can also \
 download Chrome for Testing into its config directory.";
 
@@ -591,7 +591,7 @@ fn parse_major_version(text: &str) -> Option<u32> {
     re.captures(text)?.get(1)?.as_str().parse().ok()
 }
 
-/// What headed Chrome of this version sends on this OS: Pyris's
+/// What headed Chrome of this version sends on this OS: the contract's
 /// `_headless_user_agent`, so headless pages do not see `HeadlessChrome`.
 pub fn headless_user_agent(major: u32) -> String {
     let os = if cfg!(target_os = "macos") {
@@ -641,7 +641,7 @@ pub fn in_container() -> bool {
 }
 
 /// The full Chrome command line (without the transport flag), assembled
-/// like browser-use's `BrowserProfile.get_args`: defaults, then Pyris's
+/// like browser-use's `BrowserProfile.get_args`: defaults, then the contract's
 /// stealth flags and the extras, then profile, container, headless, window,
 /// proxy and user agent; every `--disable-features` merged into one; repeated
 /// flags collapsed with the last value winning at the first position.
@@ -836,7 +836,7 @@ fn check_profile_free(path: &Path) -> Result<()> {
         if host == hostname() && pid_alive(pid) {
             return Err(BrowserError::Launch(format!(
                 "the profile {} is in use by another Chrome (pid {pid}); close it or use a \
-                 different PYRIS_PROFILE_DIR",
+                 different MECCHA_BROWSER_PROFILE_DIR",
                 path.display()
             )));
         }
@@ -989,7 +989,7 @@ pub(crate) fn kill_group(pid: u32) {
 #[cfg(not(unix))]
 pub(crate) fn kill_group(_pid: u32) {}
 
-/// Pyris's `_kill_chrome_using`: SIGKILL every process whose command line
+/// The contract's `_kill_chrome_using`: SIGKILL every process whose command line
 /// has an argument containing `--user-data-dir=<dir>` (as given or
 /// symlink-resolved). Returns how many were signalled. Only for profile dirs
 /// Meccha created; the sweep uses it for profiles whose Meccha is gone.
@@ -1079,10 +1079,10 @@ mod tests {
     #[test]
     fn env_beats_config_file_and_defaults_hold() {
         let env = |k: &str| match k {
-            "PYRIS_CHROME_PATH" => Some("/opt/c".to_string()),
-            "PYRIS_HEADLESS" => Some("false".to_string()),
-            "PYRIS_EXTRA_CHROME_ARGS" => Some("--a=1; --b ;".to_string()),
-            "PYRIS_PROFILE_DIR" => Some("/p".to_string()),
+            "MECCHA_BROWSER_CHROME_PATH" => Some("/opt/c".to_string()),
+            "MECCHA_BROWSER_HEADLESS" => Some("false".to_string()),
+            "MECCHA_BROWSER_EXTRA_CHROME_ARGS" => Some("--a=1; --b ;".to_string()),
+            "MECCHA_BROWSER_PROFILE_DIR" => Some("/p".to_string()),
             _ => None,
         };
         let file = json!({"chrome_path": "/ignored", "headless": true, "extra_args": ["--c"],
@@ -1100,10 +1100,10 @@ mod tests {
         assert_eq!(cfg.proxy.as_ref().unwrap().bypass.as_deref(), Some("localhost"));
         assert_eq!(cfg.viewport, Some((800, 600)));
 
-        // PYRIS_HEADLESS present but empty means headed.
-        let cfg = LaunchConfig::from_sources(|k| (k == "PYRIS_HEADLESS").then(String::new), None);
+        // MECCHA_BROWSER_HEADLESS present but empty means headed.
+        let cfg = LaunchConfig::from_sources(|k| (k == "MECCHA_BROWSER_HEADLESS").then(String::new), None);
         assert_eq!(cfg.headless, Some(false));
-        let cfg = LaunchConfig::from_sources(|k| (k == "PYRIS_HEADLESS").then(|| " YES ".into()), None);
+        let cfg = LaunchConfig::from_sources(|k| (k == "MECCHA_BROWSER_HEADLESS").then(|| " YES ".into()), None);
         assert_eq!(cfg.headless, Some(true));
         assert_eq!(cdp_timeout_from(Some("5")), Duration::from_secs(5));
         assert_eq!(cdp_timeout_from(Some("nan")), Duration::from_secs(60));
@@ -1116,7 +1116,7 @@ mod tests {
         assert_eq!(cfg.chrome_path, None);
         assert_eq!(cfg.headless, None);
         assert_eq!(cfg.profile, ProfileMode::Temporary);
-        assert_eq!(cfg.data_dir, std::env::temp_dir().join("pyris-browse"));
+        assert_eq!(cfg.data_dir, std::env::temp_dir().join("meccha-browser"));
         assert_eq!(cfg.viewport, Some(DEFAULT_VIEWPORT));
         assert!(cfg.engine_cross_origin);
     }
@@ -1185,7 +1185,7 @@ mod tests {
     fn explicit_missing_chrome_is_a_clear_error() {
         let err = find_chrome(Some(Path::new("/definitely/not/chrome"))).unwrap_err();
         assert!(err.to_string().contains("/definitely/not/chrome"));
-        assert!(NOT_FOUND_HELP.contains("PYRIS_CHROME_PATH"));
+        assert!(NOT_FOUND_HELP.contains("MECCHA_BROWSER_CHROME_PATH"));
     }
 
     #[test]
@@ -1195,7 +1195,7 @@ mod tests {
         // pid 0x7ffffff0 is far above any real pid_max.
         let dead = tmp.join(format!("{OWNED_PROFILE_PREFIX}2147483632-abc"));
         let mine = tmp.join(format!("{OWNED_PROFILE_PREFIX}{}-abc", std::process::id()));
-        let other = tmp.join("browser-use-user-data-dir-pyris-8811-xyz");
+        let other = tmp.join("meccha-browser-profile-8811-xyz");
         for d in [&dead, &mine, &other] {
             std::fs::create_dir_all(d).unwrap();
         }

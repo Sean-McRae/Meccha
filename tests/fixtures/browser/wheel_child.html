@@ -13,10 +13,10 @@
 // Oracle for cross-world reads (see frame_child.html): record trusted wheel
 // events into the DOM, not a JS global, so /js{frame_id} (isolated world)
 // can read it back even for a genuinely cross-process OOPIF.
-window.__pyrisWheel = [];
+window.__mecchaWheel = [];
 const log = document.getElementById('xlog');
 window.addEventListener('wheel', (e) => {
-  window.__pyrisWheel.push({isTrusted: e.isTrusted, deltaY: e.deltaY, deltaX: e.deltaX});
-  log.textContent = JSON.stringify(window.__pyrisWheel);
+  window.__mecchaWheel.push({isTrusted: e.isTrusted, deltaY: e.deltaY, deltaX: e.deltaX});
+  log.textContent = JSON.stringify(window.__mecchaWheel);
 }, true);
 </script>

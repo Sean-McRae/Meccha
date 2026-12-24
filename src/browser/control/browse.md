@@ -27,10 +27,10 @@ Setup (idempotent):
    every agent in this Meccha process, and closes when the process exits.
 2. Call `start` yourself only to choose launch options or to re-read the contract: `har` (path),
    `proxy` (`"http://host:port"` or `{"server":...,"username":...,"password":...}`) to route
-   through a proxy — the fix for IP-reputation soft-blocks; also the `PYRIS_PROXY` /
-   `PYRIS_PROFILE_DIR` environment; `"headless": false` to open a real, visible Chrome window on
+   through a proxy — the fix for IP-reputation soft-blocks; also the `MECCHA_BROWSER_PROXY` /
+   `MECCHA_BROWSER_PROFILE_DIR` environment; `"headless": false` to open a real, visible Chrome window on
    this machine — e.g. to watch the session live or hand off a manual step (login, CAPTCHA) —
-   instead of PYRIS_HEADLESS / `$DISPLAY`; only useful when a real display is attached. Its
+   instead of MECCHA_BROWSER_HEADLESS / `$DISPLAY`; only useful when a real display is attached. Its
    response advertises the authoritative `actions` and `keys` lists — trust them over this prose.
    A repeat `start` from the client that owns the live session is a no-op that returns the same
    contract (`already_running: true`, current `url`) — safe to call again to re-read the docs;

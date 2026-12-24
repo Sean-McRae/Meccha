@@ -1,8 +1,8 @@
-//! Set-of-Mark overlay (`_marks_overlay`, B §5.7): every engine-indexed
+//! Set-of-Mark overlay (`_marks_overlay`): every engine-indexed
 //! element's box and `[index]` label drawn on the capture, so what the model
 //! sees maps straight onto `click{index}`.
 //!
-//! Labels use the font Pyris draws with, Pillow's `ImageFont.load_default`
+//! Labels use the font the contract draws with, Pillow's `ImageFont.load_default`
 //! (a subset of Aileron Regular, public domain, embedded here byte for byte
 //! as `aileron_subset.ttf`). Label placement depends only on the text's
 //! bounding box, so [`LABEL_METRICS`] carries Pillow's own `textbbox`
@@ -10,7 +10,7 @@
 //! hinted metrics, measured with Pillow 10.3); a label's box is composed
 //! from them exactly as Pillow composes it (verified against Pillow for
 //! 7140 random labels), so label rectangles land on the same pixels as
-//! Pyris's. Glyph coverage itself is rasterized with `ab_glyph` (unhinted),
+//! that baseline. Glyph coverage itself is rasterized with `ab_glyph` (unhinted),
 //! so the anti-aliased digit pixels differ slightly: not contractual.
 
 use super::img::{self, Pixels};
@@ -22,7 +22,6 @@ use crate::browser::traits::ActionError;
 use ab_glyph::{Font, FontRef, PxScale};
 use serde_json::{json, Value};
 
-/// pyris: `_MARK_COLORS`.
 pub const MARK_COLORS: [[u8; 3]; 6] = [
     [230, 57, 70],
     [29, 53, 87],
@@ -252,7 +251,7 @@ pub fn draw_label_text(im: &mut Pixels, label: &str, size: u32, x: f64, y: f64) 
     }
 }
 
-/// pyris: `_main_viewport(bs)`: the main frame's layout viewport in CSS px,
+/// The main frame's layout viewport in CSS px,
 /// truncated to ints (the Input.dispatch* coordinate space).
 pub async fn main_viewport(page: &Page) -> Result<(i64, i64), ActionError> {
     let m = page
@@ -288,7 +287,7 @@ fn py_max(a: f64, b: f64) -> f64 {
     }
 }
 
-/// pyris: `_marks_overlay(data, clip, scale)` -> `(png bytes, marks)`.
+/// `_marks_overlay(data, clip, scale)` -> `(png bytes, marks)`.
 /// Engine indices only. With nothing indexed the bytes come back untouched
 /// (not re-encoded). Marks are in viewport CSS px whatever the clip/scale.
 pub async fn marks_overlay(
@@ -313,7 +312,7 @@ pub async fn marks_overlay(
         return Ok((data, Vec::new()));
     }
     // Calibrate the engine's coordinate space once against the CDP box model
-    // of the first node (scrolls it into view if needed, like Pyris).
+    // of the first node (scrolls it into view if needed, like the contract).
     let (mut dx, mut dy) = (0.0, 0.0);
     if let Some(resolver) = links.resolver() {
         let (i0, ap0) = nodes[0];

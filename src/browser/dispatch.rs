@@ -1,15 +1,15 @@
-//! The one entry point for every Pyris endpoint: a [`Request`] in, a
-//! [`Response`] out. The Meccha `Browser` tool (WP7 `src/tools/browser.rs`)
-//! and the optional loopback HTTP/WS listener (WP7 `control::http`) both call
+//! The one entry point for every contract endpoint: a [`Request`] in, a
+//! [`Response`] out. The Meccha `Browser` tool (`src/tools/browser.rs`)
+//! and the optional loopback HTTP/WS listener (the control package `control::http`) both call
 //! [`Router::dispatch`], so the two surfaces cannot drift.
 //!
-//! [`ROUTES`] is Pyris's router table in registration order (that order is
+//! [`ROUTES`] is the contract's router table in registration order (that order is
 //! also the `endpoints` list in the /start contract). [`Router::with_stubs`]
 //! answers every route with `501` naming the package that owns it; each
 //! package installs its handlers with [`Router::set`] from its own module
-//! (e.g. `dom::install(&mut router)`), and WP7 composes them.
+//! (e.g. `dom::install(&mut router)`), and the control package composes them.
 //!
-//! Semantics kept from aiohttp: the middleware (WP7's owner lock) runs
+//! Semantics kept from aiohttp: the middleware (the control package's owner lock) runs
 //! before route resolution, so a locked stranger gets 423 even on an
 //! unknown path; HEAD is answered for every GET route; an unknown path is
 //! `404: Not Found` and a known path with the wrong method
@@ -34,7 +34,7 @@ pub struct Request {
     /// Raw body; `None` when the request has none (aiohttp `can_read_body`
     /// false).
     pub body: Option<Vec<u8>>,
-    /// `X-Pyris-Client` or `anonymous`.
+    /// `X-Meccha-Client` or `anonymous`.
     pub client_id: String,
     /// A WebSocket upgrade (`/screencast`, `/stream`).
     pub websocket: bool,
@@ -61,7 +61,7 @@ impl Request {
         self.query.push((k.into(), v.into()));
         self
     }
-    /// Pyris `_client_id`: empty means `anonymous`.
+    /// `_client_id`: empty means `anonymous`.
     pub fn with_client(mut self, id: &str) -> Self {
         self.client_id = if id.is_empty() { "anonymous".into() } else { id.into() };
         self
@@ -73,8 +73,8 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Pyris `_json_body`: no body is `{}`; JSON `null` is `{}`; a parse
-    /// error or a non-object is a 400 with Pyris's error text.
+    /// `_json_body`: no body is `{}`; JSON `null` is `{}`; a parse
+    /// error or a non-object is a 400 with the contract's error text.
     pub fn json_body(&self) -> Result<Map<String, Value>, Response> {
         let Some(raw) = &self.body else {
             return Ok(Map::new());
@@ -173,7 +173,7 @@ impl Response {
 pub struct Route {
     pub method: &'static str,
     pub path: &'static str,
-    /// Pyris handler name.
+    /// The contract handler name.
     pub handler: &'static str,
     /// Wrapped in `bounded_read` (25 s, 504 + stop_loading).
     pub bounded_read: bool,
@@ -200,32 +200,32 @@ const fn r(
     }
 }
 
-/// Pyris's router table, in registration order (Part A §20).
+/// The contract's router table, in registration order.
 pub const ROUTES: &[Route] = &[
-    r("POST", "/start", "start", false, false, "WP7"),
-    r("POST", "/act", "act", false, false, "WP7"),
-    r("GET", "/state", "state", true, false, "WP1"),
-    r("GET", "/shot", "shot", true, false, "WP4"),
-    r("GET", "/decode", "decode", true, false, "WP4"),
-    r("GET", "/diff", "diff", true, false, "WP4"),
-    r("GET", "/align", "align", true, false, "WP4"),
-    r("GET", "/screencast", "screencast_ws", false, true, "WP5"),
-    r("GET", "/stream", "stream_ws", false, true, "WP5"),
-    r("GET", "/apis", "apis", true, false, "WP6"),
-    r("GET", "/downloads", "downloads", true, false, "WP6"),
-    r("GET", "/console", "console_log", true, false, "WP6"),
-    r("POST", "/js", "js", true, false, "WP6"),
-    r("GET", "/tabs", "tabs", true, false, "WP6"),
-    r("GET", "/frames", "frames", true, false, "WP6"),
-    r("GET", "/focus", "focus", true, false, "WP6"),
-    r("GET", "/fetch", "fetch", true, false, "WP6"),
-    r("POST", "/observer_note", "observer_note", false, false, "WP7"),
-    r("POST", "/handoff", "handoff", false, false, "WP7"),
-    r("POST", "/heartbeat", "heartbeat", false, false, "WP7"),
-    r("GET", "/memory", "memory", false, false, "WP7"),
-    r("POST", "/memory", "memory", false, false, "WP7"),
-    r("GET", "/history", "history", false, false, "WP7"),
-    r("POST", "/stop", "stop", false, false, "WP7"),
+    r("POST", "/start", "start", false, false, "control"),
+    r("POST", "/act", "act", false, false, "control"),
+    r("GET", "/state", "state", true, false, "dom"),
+    r("GET", "/shot", "shot", true, false, "capture"),
+    r("GET", "/decode", "decode", true, false, "capture"),
+    r("GET", "/diff", "diff", true, false, "capture"),
+    r("GET", "/align", "align", true, false, "capture"),
+    r("GET", "/screencast", "screencast_ws", false, true, "stream"),
+    r("GET", "/stream", "stream_ws", false, true, "stream"),
+    r("GET", "/apis", "apis", true, false, "net"),
+    r("GET", "/downloads", "downloads", true, false, "net"),
+    r("GET", "/console", "console_log", true, false, "net"),
+    r("POST", "/js", "js", true, false, "net"),
+    r("GET", "/tabs", "tabs", true, false, "net"),
+    r("GET", "/frames", "frames", true, false, "net"),
+    r("GET", "/focus", "focus", true, false, "net"),
+    r("GET", "/fetch", "fetch", true, false, "net"),
+    r("POST", "/observer_note", "observer_note", false, false, "control"),
+    r("POST", "/handoff", "handoff", false, false, "control"),
+    r("POST", "/heartbeat", "heartbeat", false, false, "control"),
+    r("GET", "/memory", "memory", false, false, "control"),
+    r("POST", "/memory", "memory", false, false, "control"),
+    r("GET", "/history", "history", false, false, "control"),
+    r("POST", "/stop", "stop", false, false, "control"),
 ];
 
 /// `"METHOD /path"` for every route, in order (the contract's `endpoints`).
@@ -282,7 +282,7 @@ impl Router {
         let route = ROUTES
             .iter()
             .find(|r| r.method == method && r.path == path)
-            .unwrap_or_else(|| panic!("{method} {path} is not in the Pyris route table"));
+            .unwrap_or_else(|| panic!("{method} {path} is not in the contract route table"));
         self.handlers.insert((route.method, route.path), h);
     }
 
@@ -336,7 +336,7 @@ mod tests {
         assert!(resp.json_value().unwrap()["error"]
             .as_str()
             .unwrap()
-            .contains("TODO WP1: state"));
+            .contains("TODO dom: state"));
         assert_eq!(router.dispatch(st.clone(), Request::get("/nope")).await, Response::not_found());
         assert_eq!(
             router.dispatch(st.clone(), Request::get("/stop")).await,

@@ -1,11 +1,11 @@
-//! WP5 (screencast, stream, reflex) against real headless Chromium and a
-//! local fixture server: mirrors Pyris's test_stream, test_stream_motion,
+//! The stream package (screencast, stream, reflex) against real headless Chromium and a
+//! local fixture server: mirrors the contract's test_stream, test_stream_motion,
 //! test_stream_probe, test_stream_mcp (as tool tests), test_screencast_retarget,
 //! test_reflex and test_reflex_sync_lazy. Every test skips (passes with a
 //! printed reason) without Chrome. Nothing here talks to anything but
 //! 127.0.0.1 / localhost.
 //!
-//! Until WP7 lands, `/act` is stood in for by [`MiniDispatch`] (navigate,
+//! Until the control package lands, `/act` is stood in for by [`MiniDispatch`] (navigate,
 //! evaluate, switch, mouse_click over CDP, with browser-use's switch to a
 //! tab a click opened), and the loopback listener by [`listener`] (router
 //! gate, aiohttp handshake checks, then `ws::serve_*`).
@@ -88,7 +88,7 @@ fn unix_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
 }
 
-/// A stand-in for WP7's `/act` dispatch.
+/// A stand-in for the control package's `/act` dispatch.
 struct MiniDispatch {
     inst: Arc<BrowserInstance>,
 }
@@ -219,7 +219,7 @@ impl Env {
         format!("http://localhost:{}/{name}", self.port)
     }
 
-    /// `/act` (WP7 stand-in).
+    /// `/act` (the control package stand-in).
     async fn act(&self, name: &str, params: Value) -> Value {
         let (status, body) = self.dispatch.dispatch_single(name, params, None).await;
         assert_eq!(status, 200);
@@ -243,7 +243,7 @@ impl Env {
 }
 
 // ---------------------------------------------------------------------------
-// Loopback listener and WebSocket client (WP7 owns the real listener)
+// Loopback listener and WebSocket client (the control package owns the real listener)
 
 async fn listener(state: Arc<DaemonState>, router: Arc<Router>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -287,7 +287,7 @@ async fn serve_conn(state: Arc<DaemonState>, router: Arc<Router>, mut sock: TcpS
     let hs = headers(&head);
     let header = |k: &str| hs.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
     let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let client = header("x-pyris-client").unwrap_or_default();
+    let client = header("x-meccha-client").unwrap_or_default();
     let mut req = Request::get(&path).with_client(&client);
     req.websocket = header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
     let resp = router.dispatch(state.clone(), req).await;
@@ -338,7 +338,7 @@ struct WsClient {
 async fn ws_connect(port: u16, path: &str, client: Option<&str>) -> Result<WsClient, (u16, String)> {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
-    let extra = client.map(|c| format!("X-Pyris-Client: {c}\r\n")).unwrap_or_default();
+    let extra = client.map(|c| format!("X-Meccha-Client: {c}\r\n")).unwrap_or_default();
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n"
     );
@@ -560,7 +560,7 @@ async fn stream_without_session_is_400() {
     let e = reflex::tool_stream(&state, None, "me", "frame", None).await.unwrap_err();
     assert_eq!(
         e.to_string(),
-        "RuntimeError: /stream refused (400): no session, or it is locked by another client -- call pyris_start first"
+        "RuntimeError: /stream refused (400): no session, or it is locked by another client -- call start first"
     );
 }
 
@@ -579,7 +579,7 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
         let h = tokio::runtime::Handle::current();
         let s = SyncStream::new(st, None);
         let sprite = || -> Value {
-            let t = h.block_on(p2.evaluate("JSON.stringify(window.__pyrisSprite)")).unwrap();
+            let t = h.block_on(p2.evaluate("JSON.stringify(window.__mecchaSprite)")).unwrap();
             serde_json::from_str(t.as_str().unwrap()).unwrap()
         };
         s.frame().unwrap();
@@ -704,7 +704,7 @@ async fn probe_samples_canvas_per_frame_invisibly_and_reads_before_install() {
     let after = c.op(json!({"op": "probe_read"})).await;
     assert!(after["installed"] == json!(true) && after["on"] == json!(false), "{after}");
     c.close().await;
-    assert_eq!(env.js("typeof window.__pyrisProbe").await, json!("undefined"), "invisible to the page");
+    assert_eq!(env.js("typeof window.__mecchaProbe").await, json!("undefined"), "invisible to the page");
     env.done().await;
 }
 
@@ -841,12 +841,12 @@ async fn screencast_follows_tab_switch_and_target_blank_focus() {
 const PAD: (f64, f64, f64, f64) = (100.0, 100.0, 300.0, 300.0);
 
 async fn reaction_rounds(env: &Env) -> Vec<f64> {
-    let got = env.js("JSON.stringify(window.__pyris.rounds)").await;
+    let got = env.js("JSON.stringify(window.__meccha.rounds)").await;
     let got: Vec<Value> = serde_json::from_str(got.as_str().unwrap()).unwrap();
     got.iter().filter_map(|r| r["reaction_ms"].as_f64()).collect()
 }
 
-/// Pyris: every reaction under 1000 ms ("a generous bound: the point is
+/// every reaction under 1000 ms ("a generous bound: the point is
 /// that the loop reacts to the repaint at all"). Unloaded runs here react in
 /// 150-200 ms, but how long a click takes to land is the machine's business
 /// (5.9 s seen at a load of 80 on 12 cores). The wait for the repaint is 60 s,
@@ -873,7 +873,7 @@ async fn a_reflex_loop_in_rust_reacts_to_repaint() {
                         return Ok(None);
                     }
                     // The baseline is the red pad, taken while it cannot turn
-                    // green; then armed for 200-600 ms, as Pyris does.
+                    // green; then armed for 200-600 ms, as the contract does.
                     s.act("evaluate", json!({"code": "arm(1e9, 1e9)"}))?;
                     let asked = Instant::now();
                     while s.sample(&[(250.0, 250.0)])?[0][0].as_u64() < Some(150) {

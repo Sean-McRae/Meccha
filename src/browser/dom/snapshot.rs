@@ -1,11 +1,11 @@
 //! `build_snapshot_lookup(snapshot, dpr)` -> backend node id -> SnapshotNode
-//! (spec E §3; browser-use `dom/enhanced_snapshot.py`).
+//! (browser-use `dom/enhanced_snapshot.py`).
 
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// pyris: browser-use `REQUIRED_COMPUTED_STYLES` (order matters: the
+/// browser-use `REQUIRED_COMPUTED_STYLES` (order matters: the
 /// snapshot's style indices are aligned with it).
 pub const REQUIRED_COMPUTED_STYLES: [&str; 10] = [
     "display",
@@ -95,7 +95,7 @@ fn string_at(strings: &[Value], idx: i64) -> Option<&str> {
     strings.get(idx as usize).and_then(Value::as_str)
 }
 
-/// pyris: browser-use `_parse_computed_styles`.
+/// browser-use `_parse_computed_styles`.
 fn parse_computed_styles(strings: &[Value], style_indices: &Value) -> IndexMap<String, String> {
     let mut styles = IndexMap::new();
     for (i, idx) in style_indices.as_array().into_iter().flatten().enumerate() {
@@ -109,7 +109,7 @@ fn parse_computed_styles(strings: &[Value], style_indices: &Value) -> IndexMap<S
     styles
 }
 
-/// pyris: browser-use `_is_sensitive_input`: password/file/hidden inputs and
+/// browser-use `_is_sensitive_input`: password/file/hidden inputs and
 /// payment or one-time-code autocomplete fields keep their live value out.
 fn is_sensitive_input(strings: &[Value], nodes: &Value, snapshot_index: usize) -> bool {
     let Some(lists) = nodes.get("attributes").and_then(Value::as_array) else {
@@ -140,7 +140,7 @@ fn is_sensitive_input(strings: &[Value], nodes: &Value, snapshot_index: usize) -
     false
 }
 
-/// pyris: browser-use `build_snapshot_lookup(snapshot, device_pixel_ratio)`:
+/// browser-use `build_snapshot_lookup(snapshot, device_pixel_ratio)`:
 /// one entry per backend node id over every snapshot document (a later
 /// document wins a duplicate id).
 pub fn build_snapshot_lookup(snapshot: &Value, device_pixel_ratio: f64) -> HashMap<i64, SnapshotNode> {

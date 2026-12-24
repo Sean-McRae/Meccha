@@ -1209,12 +1209,7 @@ impl ProviderClient {
         }
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| anyhow!("model list was not JSON: {e}"))?;
-        let server_version = value
-            .get("arcane_version")
-            .or_else(|| value.get("server_version"))
-            .or_else(|| value.get("version"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let server_version = crate::models::probe::server_version(&value);
         let mut models = Vec::new();
         if let Some(items) = value.get("data").and_then(|v| v.as_array()) {
             for item in items {

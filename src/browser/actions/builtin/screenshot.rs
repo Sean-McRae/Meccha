@@ -1,4 +1,4 @@
-//! browser-use's built-in `screenshot` (F §1.17). Pyris overrides it in
+//! browser-use's built-in `screenshot`. The contract overrides it in
 //! place (same registry slot) with its own frame-store version.
 
 use super::{bu_action, spec};
@@ -15,7 +15,7 @@ const FILE_NAME_DESC: &str =
 
 const PARAMS: &[ParamSpec] = &[spec("file_name", ParamKind::Str, true, Some("null"), FILE_NAME_DESC)];
 
-/// pyris: ScreenshotAction (`extra='ignore'`)
+/// browser-use: ScreenshotAction (`extra='ignore'`)
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "ScreenshotAction",
@@ -25,7 +25,7 @@ pub fn model() -> ParamModel {
 
 bu_action!(Screenshot, "screenshot", DESCRIPTION, PARAMS, false, screenshot);
 
-/// pyris: BrowserSession.take_screenshot(full_page=False)
+/// browser-use: BrowserSession.take_screenshot(full_page=False)
 pub async fn take_screenshot(ctx: &ActionCtx) -> BuResult<Vec<u8>> {
     let (_, s) = focused_session(ctx).await?;
     let r = s
@@ -40,7 +40,7 @@ pub async fn take_screenshot(ctx: &ActionCtx) -> BuResult<Vec<u8>> {
         .map_err(|e| BuError::py("Error", e.to_string()))
 }
 
-/// pyris: Tools.screenshot (built-in)
+/// browser-use: Tools.screenshot (built-in)
 async fn screenshot(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let Some(name) = p.get("file_name").and_then(Value::as_str).filter(|f| !f.is_empty()) else {
         let mut meta = Map::new();

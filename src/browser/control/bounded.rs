@@ -1,10 +1,10 @@
-//! `bounded_read` (Part A §4, Part C §9): every read endpoint answers
+//! `bounded_read`: every read endpoint answers
 //! within `?timeout=` seconds (default 25) with a JSON 504, and any failure
 //! is a JSON 500, both after an automatic `stop_loading` so a jammed page
 //! does not wedge every later route.
 //!
-//! A handler signals "Pyris's handler would have raised here" by returning
-//! [`raised`]; under `bounded_read` that becomes Pyris's JSON 500, on other
+//! A handler signals "The contract's handler would have raised here" by returning
+//! [`raised`]; under `bounded_read` that becomes the contract's JSON 500, on other
 //! routes aiohttp's HTML 500 (see [`unbounded`]). A panic counts the same.
 
 use super::super::daemon_state::DaemonState;
@@ -22,16 +22,14 @@ use std::time::{Duration, Instant};
 /// The JSON key a [`raised`] response carries its exception under.
 pub const RAISED_KEY: &str = "__raised__";
 
-/// pyris: `DEFAULT_READ_TIMEOUT` (`PYRIS_READ_TIMEOUT`, default 25).
 pub fn default_read_timeout() -> f64 {
     static V: OnceLock<f64> = OnceLock::new();
-    *V.get_or_init(|| env_f64("PYRIS_READ_TIMEOUT", 25.0))
+    *V.get_or_init(|| env_f64("MECCHA_BROWSER_READ_TIMEOUT", 25.0))
 }
 
-/// pyris: `STATE_SUBSTEP_TIMEOUT` (`PYRIS_STATE_SUBSTEP_TIMEOUT`, default 2).
 pub fn state_substep_timeout() -> f64 {
     static V: OnceLock<f64> = OnceLock::new();
-    *V.get_or_init(|| env_f64("PYRIS_STATE_SUBSTEP_TIMEOUT", 2.0))
+    *V.get_or_init(|| env_f64("MECCHA_BROWSER_STATE_SUBSTEP_TIMEOUT", 2.0))
 }
 
 pub(crate) fn env_f64(name: &str, default: f64) -> f64 {
@@ -41,13 +39,13 @@ pub(crate) fn env_f64(name: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-/// What a handler returns where its Pyris original raised `e`.
+/// What a handler returns that failed with `e`.
 pub fn raised(e: impl Into<ActionError>) -> Response {
     raised_as(e, false)
 }
 
 /// [`raised`], with the package's own verdict that the browser is gone
-/// (WP6 knows it from the error's kind, not only from its text).
+/// (the net package knows it from the error's kind, not only from its text).
 pub fn raised_as(e: impl Into<ActionError>, browser_dead: bool) -> Response {
     let e = e.into();
     Response::json(
@@ -77,9 +75,9 @@ pub fn raised_parts(resp: &Response) -> Option<(ActionError, bool)> {
     ))
 }
 
-/// A package route that returns `Result<Response, exception>` (WP6's
+/// A package route that returns `Result<Response, exception>` (the net package's
 /// `ReadHandler`) as a plain handler for [`super::wrap_routes`]: an `Err` is
-/// [`raised_as`], which `bounded_read` turns into Pyris's 500.
+/// [`raised_as`], which `bounded_read` turns into the contract's 500.
 pub fn raising(h: crate::browser::net::ReadHandler) -> Handler {
     handler(move |st: Arc<DaemonState>, req: Request| {
         let h = h.clone();
@@ -92,11 +90,11 @@ pub fn raising(h: crate::browser::net::ReadHandler) -> Handler {
     })
 }
 
-/// WP1's handler result (`Result<Response, HandlerError>`) as a plain
+/// The dom package's handler result (`Result<Response, HandlerError>`) as a plain
 /// response for [`super::wrap_routes`]: its timeout is a raised
 /// `TimeoutError` (504), any other exception a raised one (500).
-pub fn from_dom(r: Result<Response, crate::browser::dom::pyris_index::HandlerError>) -> Response {
-    use crate::browser::dom::pyris_index::HandlerError;
+pub fn from_dom(r: Result<Response, crate::browser::dom::page_index::HandlerError>) -> Response {
+    use crate::browser::dom::page_index::HandlerError;
     match r {
         Ok(resp) => resp,
         Err(HandlerError::Timeout) => raised(ActionError::new("TimeoutError", "")),
@@ -150,7 +148,7 @@ pub(crate) async fn run_bounded<T: Send + 'static>(
     })
 }
 
-/// pyris: `_best_effort_stop_loading`: `Page.stopLoading` then
+/// `Page.stopLoading` then
 /// `Runtime.terminateExecution` on the focused tab, each bounded at 5 s,
 /// never failing.
 pub async fn best_effort_stop_loading(state: &DaemonState) {
@@ -198,7 +196,6 @@ pub fn failure_body(state: &DaemonState, method: &str, path: &str, e: &ActionErr
     out
 }
 
-/// pyris: `bounded_read(handler)`.
 pub async fn bounded_read<F>(state: Arc<DaemonState>, req: Request, inner: F) -> Response
 where
     F: FnOnce(Arc<DaemonState>, Request) -> BoxFuture<'static, Response> + Send + 'static,
@@ -247,7 +244,7 @@ where
     resp
 }
 
-/// A route Pyris does not bound: a raise or a panic is aiohttp's HTML 500.
+/// A route the contract does not bound: a raise or a panic is aiohttp's HTML 500.
 pub async fn unbounded<F>(state: Arc<DaemonState>, req: Request, inner: F) -> Response
 where
     F: FnOnce(Arc<DaemonState>, Request) -> BoxFuture<'static, Response> + Send + 'static,
@@ -262,9 +259,9 @@ where
 }
 
 /// aiohttp's HTML 500, with the exception appended so a caller is not left
-/// guessing (Pyris logs it to the daemon's stderr instead).
+/// guessing (the contract logs it to the daemon's stderr instead).
 pub fn server_error_with(e: &ActionError) -> Response {
-    eprintln!("pyris: unhandled {e}");
+    eprintln!("browser: unhandled {e}");
     let base = Response::server_error();
     match base.body {
         Body::Text(t) => Response::text(500, format!("{t}\n\n{e}")),

@@ -1,8 +1,8 @@
-//! The isolated-world rAF sampler (Pyris Part C §2.14): ops
+//! The isolated-world rAF sampler: ops
 //! `probe_install`, `probe_read`, `probe_stop`. The model supplies a JS
 //! function `(t, n) => value` that runs on every animation frame in the
 //! daemon's own isolated world of the main frame, which page scripts cannot
-//! see. The JS below is byte-exact with Pyris.
+//! see. The JS below is byte-exact with the contract.
 
 use super::pyval::{browser_exc, get_or, int_of, type_name};
 use crate::browser::daemon_state::DaemonState;
@@ -11,11 +11,11 @@ use crate::browser::traits::ActionError;
 use serde_json::{json, Map, Value};
 
 /// `_PROBE_WORLD`.
-pub const PROBE_WORLD: &str = "pyris-probe";
+pub const PROBE_WORLD: &str = "meccha-probe";
 
 /// `_PROBE_INSTALL_JS` (`%d` = max samples, `%s` = the function source).
 pub const PROBE_INSTALL_JS: &str = "(function(){
-  var p = window.__pyrisProbe = {buf: [], n: 0, err: null, on: true, max: %d, t0: performance.now()};
+  var p = window.__mecchaProbe = {buf: [], n: 0, err: null, on: true, max: %d, t0: performance.now()};
   p.fn = (%s);
   function tick(t){
     if (!p.on) return;
@@ -28,13 +28,13 @@ pub const PROBE_INSTALL_JS: &str = "(function(){
 })()";
 
 /// `_PROBE_READ_JS` (`%s` = `true` to drain, `false` to keep).
-pub const PROBE_READ_JS: &str = "(function(d){ var p = window.__pyrisProbe; if (!p) return JSON.stringify({installed:false});
+pub const PROBE_READ_JS: &str = "(function(d){ var p = window.__mecchaProbe; if (!p) return JSON.stringify({installed:false});
   var out = {installed:true, on:p.on, frames:p.n, err:p.err, elapsed_ms: Math.round(performance.now()-p.t0), samples:p.buf};
   if (d) p.buf = []; return JSON.stringify(out); })(%s)";
 
 /// `_PROBE_STOP_JS`.
 pub const PROBE_STOP_JS: &str =
-    "(function(){ var p = window.__pyrisProbe; if (!p) return 'not installed'; p.on=false; return 'stopped'; })()";
+    "(function(){ var p = window.__mecchaProbe; if (!p) return 'not installed'; p.on=false; return 'stopped'; })()";
 
 /// `_PROBE_INSTALL_JS % (max_n, code)`.
 pub fn probe_install_js(max_n: i64, code: &str) -> String {
@@ -48,12 +48,12 @@ pub fn probe_read_js(drain: bool) -> String {
     PROBE_READ_JS.replacen("%s", if drain { "true" } else { "false" }, 1)
 }
 
-/// pyris: `_probe_eval(expression)`: evaluate in the `pyris-probe`
+/// Evaluate in the `meccha-probe`
 /// isolated world of the focused tab's main frame and return the value.
 /// An exception becomes `RuntimeError(description or text or 'probe error')`.
 ///
 /// The world comes from `Page.createIsolatedWorld` on the page session:
-/// for the main frame that is the first (and succeeding) step of Pyris's
+/// for the main frame that is the first (and succeeding) step of the contract's
 /// `_frame_world`; its later steps only reach cross-origin frames, so a
 /// failure here ends with that function's own "unknown frame_id" error.
 pub async fn probe_eval(state: &DaemonState, expression: &str) -> Result<Value, ActionError> {
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn templates_format_like_python_percent() {
         let js = probe_install_js(200, "(t, n) => n % 2");
-        assert!(js.starts_with("(function(){\n  var p = window.__pyrisProbe = {buf: [], n: 0, err: null, on: true, max: 200, t0: performance.now()};\n  p.fn = ((t, n) => n % 2);\n"));
+        assert!(js.starts_with("(function(){\n  var p = window.__mecchaProbe = {buf: [], n: 0, err: null, on: true, max: 200, t0: performance.now()};\n  p.fn = ((t, n) => n % 2);\n"));
         assert!(js.ends_with("  requestAnimationFrame(tick);\n  return 'installed';\n})()"));
         assert!(probe_read_js(true).ends_with("return JSON.stringify(out); })(true)"));
         assert!(probe_read_js(false).ends_with("})(false)"));

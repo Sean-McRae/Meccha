@@ -1,15 +1,15 @@
-//! Session, viewport and target resolution (Part D §6): where a raw input
+//! Session, viewport and target resolution: where a raw input
 //! action aims. Geometry always comes from CDP box models measured on the
 //! node's own session, never from page JS (a page can poison its own
 //! geometry APIs).
 //!
 //! - [`resolve_target`]: `index` | `x,y` | `frame_id`+`selector` to a
 //!   [`Target`] (viewport-space aim point plus the true box), with every
-//!   Pyris error string, the OOPIF frame-owner offset and the viewport clamp.
+//!   The contract error string, the OOPIF frame-owner offset and the viewport clamp.
 //! - [`ensure_foreground`], [`main_viewport`], [`scroll_offset`]: exported
-//!   helpers the daemon side (WP7, WP4) also calls.
+//!   helpers the daemon side also calls.
 //! - [`InputBoxResolver`], [`link_capture`]: `_resolve_target(index=N)` as
-//!   WP4's `/shot?clip_index=` and Set-of-Mark calibration use it, synthetic
+//!   the capture package's `/shot?clip_index=` and Set-of-Mark calibration use it, synthetic
 //!   indices included.
 
 use super::super::capture::{self, BoxResolver, CaptureLinks};
@@ -24,7 +24,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// pyris: `Target`: the aim point (`cx`, `cy`; clamped into the viewport for
+/// The aim point (`cx`, `cy`; clamped into the viewport for
 /// index and frame targets) and the element's true border box in viewport
 /// px (`None` for raw coordinates).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,7 +91,7 @@ pub async fn send(cdp: &CdpClient, method: &str, params: Value, session_id: Opti
     cdp.send(method, params, session_id).await.map_err(cdp_error)
 }
 
-/// pyris: `ensure_foreground(cdp)`: `Page.bringToFront` then
+/// `Page.bringToFront` then
 /// `Emulation.setFocusEmulationEnabled{enabled:true}`; any failure is
 /// ignored (a failed bringToFront skips the second call). A headless tab that
 /// is not the active one reports `document.hasFocus()` false and
@@ -102,14 +102,14 @@ pub async fn ensure_foreground(page: &Page) {
     let _ = page.bring_to_front().await;
 }
 
-/// pyris: `_cdp(browser_session)`: the focused page's client and session,
+/// The focused page's client and session,
 /// foregrounded first.
 pub async fn cdp_for(ctx: &ActionCtx) -> (CdpClient, String) {
     ensure_foreground(&ctx.page).await;
     (ctx.page.cdp().clone(), ctx.page.session_id().to_string())
 }
 
-/// pyris: `_main_viewport(browser_session)`: the focused page's layout
+/// The focused page's layout
 /// viewport in CSS px (the `Input.dispatch*` space), `int()`-truncated.
 pub async fn main_viewport(page: &Page) -> Result<(i64, i64), ActionError> {
     let m = send(page.cdp(), "Page.getLayoutMetrics", Value::Null, Some(page.session_id())).await?;
@@ -126,7 +126,7 @@ pub async fn main_viewport(page: &Page) -> Result<(i64, i64), ActionError> {
     Ok((dim("clientWidth")?, dim("clientHeight")?))
 }
 
-/// pyris: `scroll_offset(client, sid)`: `(scrollX, scrollY)`, to turn a
+/// `(scrollX, scrollY)`, to turn a
 /// viewport coordinate into the document-absolute one
 /// `Page.captureScreenshot`'s `clip` expects (confirmed live 2026-10-26: a
 /// scrolled page otherwise captures the wrong, often blank, region).
@@ -160,7 +160,7 @@ pub async fn scroll_offset(cdp: &CdpClient, session_id: &str) -> Result<(PyNum, 
 pub const NO_SELECTOR_MAP: &str = "this engine build exposes no cached selector map (_cached_selector_map): \
 index targets are unavailable — the browser-use engine was renamed or upgraded.";
 
-/// pyris: `_node_for_index(browser_session, index)`: the node the last
+/// The node the last
 /// /state indexed under `index`. Before any /state the map is empty
 /// (browser-use's default), so that is the same stale error.
 pub fn node_for_index(index_src: &dyn IndexSource, index: i64) -> Result<EnhancedNode, ActionError> {
@@ -175,7 +175,7 @@ pub fn node_for_index(index_src: &dyn IndexSource, index: i64) -> Result<Enhance
     index_src.engine_node(index as u64).map_err(|_| stale())
 }
 
-/// pyris: `_node_connected(cdp_client, sid, backend_node_id)`: CDP still
+/// CDP still
 /// resolves the node and it is in its document. Distinguishes "detached
 /// since /state" from "present but unmeasurable". Any failure is `false`.
 pub async fn node_connected(cdp: &CdpClient, session_id: &str, backend_node_id: i64) -> bool {
@@ -200,7 +200,7 @@ pub async fn node_connected(cdp: &CdpClient, session_id: &str, backend_node_id: 
         .is_some_and(super::super::pyfmt::truthy)
 }
 
-/// browser-use `cdp_client_for_node(node)` (Part F §4.6): the session the
+/// browser-use `cdp_client_for_node(node)`: the session the
 /// node's DOM came from. 1. `node.session_id` if that session is live;
 /// 2. the session of the target that owns `node.frame_id`; 3. the session of
 /// `node.target_id`; 4. the focused page. Never fails (browser-use falls
@@ -263,7 +263,6 @@ fn tree_has_frame(node: &Value, frame_id: &str) -> bool {
 // ---------------------------------------------------------------------------
 // resolve_target
 
-/// pyris: `_resolve_target(browser_session, index, x, y, frame_id, selector)`.
 ///
 /// - `index` >= 100000: a synthetic cross-origin-frame element from the
 ///   last /state, resolved through [`frame_target`].
@@ -331,7 +330,7 @@ pub async fn resolve_target_ctx(
     resolve_target(&ctx.page, ctx.index.as_ref(), index, x, y, frame_id, selector).await
 }
 
-/// pyris: `_resolve_target(session, index=N).box` for WP4's capture
+/// `_resolve_target(session, index=N).box` for the capture package's capture
 /// handlers: the element's true (unclamped) viewport border box `[x, y, w,
 /// h]`, scrolled into view first. Engine indices are measured exactly as
 /// the raw input actions measure them (OOPIF owner offset included);
@@ -351,9 +350,9 @@ impl BoxResolver for InputBoxResolver {
     }
 }
 
-/// Set WP4's capture links with WP3's resolver: `links.resolver` is filled
+/// Set the capture package's capture links with the input package's resolver: `links.resolver` is filled
 /// with an [`InputBoxResolver`] over `links.index` unless one is given. The
-/// control plane (WP7) calls this where it would call [`capture::link`],
+/// control plane calls this where it would call [`capture::link`],
 /// and again whenever the index source changes.
 pub fn link_capture(state: &DaemonState, mut links: CaptureLinks) {
     if links.resolver.is_none() {

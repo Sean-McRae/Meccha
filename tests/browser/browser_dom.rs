@@ -1,6 +1,6 @@
-//! WP1 (indexed DOM, GET /state) against real headless Chromium and local
-//! fixture servers (the Pyris fixtures in tests/fixtures/browser). Mirrors
-//! Pyris's test_clickable_divs, test_custom_control_indexing,
+//! The dom package (indexed DOM, GET /state) against real headless Chromium and local
+//! fixture servers (the contract fixtures in tests/fixtures/browser). Mirrors
+//! The contract's test_clickable_divs, test_custom_control_indexing,
 //! test_index_targets, test_oopif_index, test_state_lite, test_state_title,
 //! test_tampered_geometry, test_overlays and test_softblock_detect, with
 //! clicks driven through CDP at the indexed element's box (the /act layer
@@ -9,7 +9,7 @@
 
 use crate::chrome;
 use meccha::browser::dom::selector_map::DomState;
-use meccha::browser::dom::pyris_index::frame_world;
+use meccha::browser::dom::page_index::frame_world;
 use meccha::browser::{DaemonState, LaunchConfig, Page, Request, Router};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ fn config(chrome: &Path, data: &Path) -> LaunchConfig {
         extensions: false,
         ..LaunchConfig::default()
     };
-    // Two registrable domains, so Chrome isolates the child (Pyris conftest).
+    // Two registrable domains, so Chrome isolates the child (the contract conftest).
     cfg.extra_args
         .push("--host-resolver-rules=MAP oopif-a.test 127.0.0.1, MAP oopif-b.test 127.0.0.1".into());
     cfg
@@ -201,7 +201,7 @@ impl Rig {
                 return (b[0], b[1]);
             }
             let inst = self.page.instance().clone();
-            let (sid, ctx) = frame_world(&inst, &dom, self.page.session_id(), &e.frame_id, "wp1-test")
+            let (sid, ctx) = frame_world(&inst, &dom, self.page.session_id(), &e.frame_id, "frames-test")
                 .await
                 .unwrap();
             let code = format!(
@@ -262,7 +262,7 @@ impl Rig {
     }
 }
 
-/// Pyris conftest `find_index`: the first `[digits]` on the first line
+/// `find_index`: the first `[digits]` on the first line
 /// containing `needle` (case-insensitive).
 fn find_index(dom: &str, needle: &str) -> Option<u64> {
     let needle = needle.to_lowercase();
@@ -349,10 +349,10 @@ async fn index_targets_custom_controls_and_tampered_geometry() {
     let rig = Rig::new(&chrome, true).await;
     rig.goto(&format!("http://127.0.0.1:{port}/widget.html")).await;
     let _ = eventually(30, || async {
-        rig.js("!!window.__pyrisShadowReady").await.as_bool().unwrap_or(false).then_some(Value::Null)
+        rig.js("!!window.__mecchaShadowReady").await.as_bool().unwrap_or(false).then_some(Value::Null)
     })
     .await;
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let dom = rig.state().await["dom"].as_str().unwrap().to_string();
     eprintln!("widget dom:\n{dom}");
     // test_index_targets: plain-btn and target-btn by index, trusted, inside.
@@ -362,7 +362,7 @@ async fn index_targets_custom_controls_and_tampered_geometry() {
         rig.click_index(idx).await;
         let evs = rig
             .js(&format!(
-                "JSON.stringify(window.__pyris.filter(e => e.target === '{target}' && e.type === 'mousedown'))"
+                "JSON.stringify(window.__meccha.filter(e => e.target === '{target}' && e.type === 'mousedown'))"
             ))
             .await;
         let evs: Vec<Value> = serde_json::from_str(evs.as_str().unwrap()).unwrap();
@@ -385,7 +385,7 @@ async fn index_targets_custom_controls_and_tampered_geometry() {
     // listener is indexed and a click by index fires its listener.
     let idx = find_index(&dom, "fake-btn").expect("fake-btn indexed");
     rig.click_index(idx).await;
-    assert_eq!(rig.js("window.__pyrisFakeBtnClicked === true").await, json!(true));
+    assert_eq!(rig.js("window.__mecchaFakeBtnClicked === true").await, json!(true));
 
     // test_tampered_geometry: a poisoned getBoundingClientRect changes nothing.
     rig.goto(&format!("http://127.0.0.1:{port}/tampered.html")).await;
@@ -400,7 +400,7 @@ async fn index_targets_custom_controls_and_tampered_geometry() {
     assert!((b.x - 60.0).abs() <= 1.0 && (b.y - 120.0).abs() <= 1.0 && b.width > 0.0 && b.height > 0.0);
     rig.click_index(idx).await;
     let evs = rig
-        .js("JSON.stringify(window.__pyris.filter(e => e.type === 'click' && e.target === 'plain-btn'))")
+        .js("JSON.stringify(window.__meccha.filter(e => e.type === 'click' && e.target === 'plain-btn'))")
         .await;
     let evs: Vec<Value> = serde_json::from_str(evs.as_str().unwrap()).unwrap();
     assert_eq!(evs.len(), 1, "{evs:?}");
@@ -446,7 +446,7 @@ async fn clickable_divs_get_pointer_pass_indices() {
         None => find_index(dom, "id=t2").expect("t2 indexed somewhere"),
     };
     rig.click_index(idx).await;
-    let evs = rig.js("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js("JSON.stringify(window.__meccha)").await;
     let evs: Vec<Value> = serde_json::from_str(evs.as_str().unwrap()).unwrap();
     assert_eq!(evs.len(), 1, "{evs:?}");
     assert_eq!(evs[0]["target"], "t2");
@@ -703,7 +703,7 @@ fn normalize_indices(s: &str) -> String {
     out
 }
 
-/// Spec E §10.4's worked example against real Chrome (the second /state,
+/// A worked example against real Chrome (the second /state,
 /// so a previous state knows every id). Two settled differences from the
 /// spec's text: Chrome reports user-agent shadow roots for input and
 /// select under `DOM.getDocument(pierce)`, so those lines carry

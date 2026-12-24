@@ -1,7 +1,7 @@
-//! WP4 Capture and vision (spec Part B §5-§8; D §10.3): `/shot`, `/decode`,
+//! The capture package Capture and vision: `/shot`, `/decode`,
 //! `/diff`, `/align` and the `screenshot` action.
 //!
-//! | Pyris | Rust |
+//! | The contract | Rust |
 //! |---|---|
 //! | `_flatten`, `_flatten_png`, `_upscale` | [`img::Opened::flatten`], [`shot::flatten_png`], [`shot::upscale`] |
 //! | `_is_blank`, `_alt_captures`, `ALT_CAPTURE_PATHS` | [`blank::is_blank`], [`blank::alt_captures`], [`blank::ALT_CAPTURE_PATHS`] |
@@ -11,7 +11,7 @@
 //! | `decode` | [`decode::decode`] |
 //! | `_safe_shot_path`, `_connected_components`, `diff` | [`diff::safe_shot_path`], [`diff::connected_components`], [`diff::diff`] |
 //! | `align` | [`align::align`] |
-//! | `screenshot` action (pyris_input) | [`shot::screenshot_action`], [`shot::ScreenshotAction`] |
+//! | `screenshot` action (the input package) | [`shot::screenshot_action`], [`shot::ScreenshotAction`] |
 //!
 //! # Wiring
 //!
@@ -19,21 +19,21 @@
 //! what they need from other packages through [`CaptureLinks`], which the
 //! control plane sets with [`link`]:
 //!
-//! - `index` ([`IndexSource`], WP1): the selector map for `marks=1` and the
+//! - `index` ([`IndexSource`], the dom package): the selector map for `marks=1` and the
 //!   default `clip_index` resolver.
-//! - `frames` ([`FrameSource`], WP5): the frame store behind full-viewport
+//! - `frames` ([`FrameSource`], the stream package): the frame store behind full-viewport
 //!   shots. Without it every shot captures directly (`fresh=1` behaviour).
-//! - `resolver` ([`BoxResolver`]): Pyris's `_resolve_target(index=N)` (WP3
+//! - `resolver` ([`BoxResolver`]): the contract's `_resolve_target(index=N)` (the input package
 //!   owns it; synthetic indices need it). Unset, [`EngineResolver`] handles
 //!   engine indices exactly as `_resolve_target` does.
-//! - `project_dir`: Pyris's `PROJECT_DIR`, the second root `/diff` and
+//! - `project_dir`: the contract's `PROJECT_DIR`, the second root `/diff` and
 //!   `/align` accept files under (default: the process working directory).
 //!
 //! The handlers return `Result<Response, ActionError>`: an `Err` is a
-//! Python exception escaping the handler, which Pyris's `bounded_read`
+//! Python exception escaping the handler, which the contract's `bounded_read`
 //! turns into its 500 body after a `stop_loading`. [`register`] performs that
 //! conversion with [`exception_response`] (same text as `bounded_read`);
-//! WP7's `bounded_read` (timeout, 504, latency log) wraps the route around
+//! The control package's `bounded_read` (timeout, 504, latency log) wraps the route around
 //! it.
 
 pub mod align;
@@ -58,7 +58,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-/// pyris: `_resolve_target(session, index=N)` as `/shot?clip_index=` and the
+/// `_resolve_target(session, index=N)` as `/shot?clip_index=` and the
 /// Set-of-Mark calibration use it: the element's true (unclamped) viewport
 /// border box `[x, y, w, h]`. Scrolls the element into view first (a side
 /// effect callers rely on).
@@ -72,7 +72,7 @@ pub struct CaptureLinks {
     pub index: Option<Arc<dyn IndexSource>>,
     pub frames: Option<Arc<dyn FrameSource>>,
     pub resolver: Option<Arc<dyn BoxResolver>>,
-    /// Pyris `PROJECT_DIR`.
+    /// `PROJECT_DIR`.
     pub project_dir: Option<PathBuf>,
 }
 
@@ -105,7 +105,7 @@ pub struct CaptureState {
     pub shot_seq: AtomicU64,
 }
 
-/// Set the links (WP7 calls this when it composes the packages, and again
+/// Set the links (the control package calls this when it composes the packages, and again
 /// whenever a source changes).
 pub fn link(state: &DaemonState, links: CaptureLinks) {
     *state.ext::<CaptureState>().links.write().unwrap() = links;
@@ -136,7 +136,7 @@ where
 }
 
 /// `bounded_read`'s answer to an exception escaping a handler: a best-effort
-/// `stop_loading`, then 500 with Pyris's text (and the dead-browser note
+/// `stop_loading`, then 500 with the contract's text (and the dead-browser note
 /// when the browser is gone).
 pub async fn exception_response(state: &DaemonState, req: &Request, e: &ActionError) -> Response {
     best_effort_stop_loading(state).await;
@@ -157,10 +157,10 @@ pub async fn exception_response(state: &DaemonState, req: &Request, e: &ActionEr
     Response::json(500, body)
 }
 
-/// Pyris `_dead_browser_note` text.
+/// `_dead_browser_note` text.
 pub const DEAD_BROWSER_NOTE: &str = "the browser behind this session is gone (Chrome exited or its CDP socket closed and reconnection failed): no action or read can succeed until the session is recreated -- POST /stop, then POST /start, then navigate again (page state is lost).";
 
-/// pyris: `_best_effort_stop_loading()`: `Page.stopLoading` then
+/// `Page.stopLoading` then
 /// `Runtime.terminateExecution` on the focused tab, 5 s each, errors ignored.
 pub async fn best_effort_stop_loading(state: &DaemonState) {
     let Some(inst) = state.instance() else { return };
@@ -172,7 +172,7 @@ pub async fn best_effort_stop_loading(state: &DaemonState) {
     let _ = page.send_timeout("Runtime.terminateExecution", Value::Null, five).await;
 }
 
-/// A [`BrowserError`] as the Python exception Pyris would have seen.
+/// A [`BrowserError`] as the exception name the contract reports.
 pub fn browser_exc(e: BrowserError) -> ActionError {
     if e.is_browser_dead() {
         ActionError::new("BrowserDead", e.to_string())
@@ -194,9 +194,9 @@ pub async fn focused_page(state: &DaemonState) -> Result<Page, ActionError> {
     inst.focused_page().await.map_err(browser_exc)
 }
 
-/// pyris: `_resolve_target` for engine indices (Part D §6.6-§6.8 step 4),
+/// `_resolve_target` for engine indices ,
 /// over an [`IndexSource`]. Synthetic indices (>= 100000) are resolved
-/// through frames by WP3's `_frame_target`; link WP3's resolver for those.
+/// through frames by the input package's `_frame_target`; link the input package's resolver for those.
 pub struct EngineResolver {
     pub index: Arc<dyn IndexSource>,
 }
@@ -287,7 +287,6 @@ impl BoxResolver for EngineResolver {
     }
 }
 
-/// pyris: `_node_connected`.
 async fn node_connected(page: &Page, sid: &str, backend_node_id: i64) -> bool {
     let cdp = page.cdp();
     let Ok(r) = cdp

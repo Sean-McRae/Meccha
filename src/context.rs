@@ -1767,7 +1767,7 @@ mod tests {
     /// Before the expert stance it was ~16.1k. The expert stance (being the
     /// field's expert on every request, the step back to its pipeline and
     /// checklist: ~800 bytes in the stance) and the expert skill's line
-    /// (~250) are the owner's foundational requirement, so both budgets
+    /// (~250) are foundational, so both budgets
     /// moved by that much and keep the earlier headroom, no more.
     const PROMPT_BUDGET: usize = 17_500;
     const STANCE_BUDGET: usize = 3_250;

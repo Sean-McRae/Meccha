@@ -1,4 +1,4 @@
-//! `find_elements` (F §1.13): CSS-selector query run as one
+//! `find_elements`: CSS-selector query run as one
 //! `Runtime.evaluate` of [A.2] with the parameters injected as `var` lines.
 
 use super::search_page::{evaluate_tool_js, not_one};
@@ -26,7 +26,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("include_text", ParamKind::Bool, false, Some("true"), "Include text content of each element"),
 ];
 
-/// pyris: FindElementsAction
+/// browser-use: FindElementsAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "FindElementsAction",
@@ -43,7 +43,7 @@ pub fn model() -> ParamModel {
 
 bu_action!(FindElements, "find_elements", DESCRIPTION, PARAMS, false, find_elements);
 
-/// pyris: _build_find_elements_js
+/// browser-use: _build_find_elements_js
 pub fn build_find_elements_js(p: &Map<String, Value>) -> String {
     let get = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
     let params_js = format!(
@@ -56,7 +56,7 @@ pub fn build_find_elements_js(p: &Map<String, Value>) -> String {
     format!("(function() {{\n{params_js}{}\n}})()", js::FIND_ELEMENTS_BODY)
 }
 
-/// pyris: _format_find_results
+/// browser-use: _format_find_results
 pub fn format_find_results(data: &Value, selector: &str) -> String {
     let Some(d) = data.as_object() else {
         return format!("find_elements returned unexpected result: {}", py_str(data));
@@ -107,7 +107,7 @@ pub fn format_find_results(data: &Value, selector: &str) -> String {
     lines.join("\n")
 }
 
-/// pyris: Tools.find_elements
+/// browser-use: Tools.find_elements
 async fn find_elements(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let selector = p["selector"].as_str().unwrap_or_default().to_string();
     let data = match evaluate_tool_js(ctx, build_find_elements_js(&p), "find_elements").await? {

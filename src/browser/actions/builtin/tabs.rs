@@ -1,4 +1,4 @@
-//! `switch` and `close` (F §1.9-§1.10) with `BrowserSession.on_SwitchTabEvent`,
+//! `switch` and `close` with `BrowserSession.on_SwitchTabEvent`,
 //! `on_CloseTabEvent` / `on_TabClosedEvent` and SessionManager's focus
 //! recovery after the focused tab goes away.
 
@@ -20,12 +20,12 @@ fn tab_model(title: &str) -> ParamModel {
     )
 }
 
-/// pyris: SwitchTabAction
+/// browser-use: SwitchTabAction
 pub fn switch_model() -> ParamModel {
     tab_model("SwitchTabAction")
 }
 
-/// pyris: CloseTabAction
+/// browser-use: CloseTabAction
 pub fn close_model() -> ParamModel {
     tab_model("CloseTabAction")
 }
@@ -58,7 +58,7 @@ pub async fn switch_tab_event(ctx: &ActionCtx, target_id: Option<&str>) -> BuRes
     .await
 }
 
-/// pyris: Tools.switch
+/// browser-use: Tools.switch
 async fn switch(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let tab_id = p["tab_id"].as_str().unwrap_or_default().to_string();
     let r = async {
@@ -89,7 +89,7 @@ async fn switch(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult
     Ok(memory_result(memory.clone(), memory))
 }
 
-/// pyris: BrowserSession.on_CloseTabEvent (+ on_TabClosedEvent and
+/// browser-use: BrowserSession.on_CloseTabEvent (+ on_TabClosedEvent and
 /// SessionManager._recover_agent_focus)
 async fn on_close_tab(ctx: &ActionCtx, target_id: &str) -> BuResult<()> {
     if ctx.instance.focused_target().as_deref() == Some(target_id) {
@@ -122,7 +122,7 @@ async fn on_close_tab(ctx: &ActionCtx, target_id: &str) -> BuResult<()> {
     Ok(())
 }
 
-/// pyris: Tools.close
+/// browser-use: Tools.close
 async fn close(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let tab_id = p["tab_id"].as_str().unwrap_or_default().to_string();
     match target_id_from_tab_id(ctx, &tab_id) {

@@ -5,7 +5,7 @@
 //! `on_BrowserStateRequestEvent`, `BrowserSession.update_cached_selector_map`).
 //!
 //! [`DomState`] is the package's state in `DaemonState::ext`: the engine's
-//! cached selector map and browser state summary, plus Pyris's synthetic
+//! cached selector map and browser state summary, plus the contract's synthetic
 //! index table, and it implements [`IndexSource`].
 
 use super::filter::{
@@ -37,7 +37,7 @@ pub struct SerializedDomState {
 }
 
 impl SerializedDomState {
-    /// pyris: browser-use `SerializedDOMState.llm_representation()`.
+    /// browser-use `SerializedDOMState.llm_representation()`.
     pub fn llm_representation(&self) -> String {
         llm_representation(&self.tree, &self.simp)
     }
@@ -61,7 +61,7 @@ struct Assigner<'a> {
 }
 
 impl Assigner<'_> {
-    /// pyris: browser-use `_is_interactive_cached`.
+    /// browser-use `_is_interactive_cached`.
     fn interactive(&mut self, i: NodeIdx) -> bool {
         if let Some(&v) = self.cache.get(&i) {
             return v;
@@ -71,7 +71,7 @@ impl Assigner<'_> {
         v
     }
 
-    /// pyris: browser-use `_has_interactive_descendants`.
+    /// browser-use `_has_interactive_descendants`.
     fn has_interactive_descendants(&mut self, simp: &SimplifiedTree, s: SimpIdx) -> bool {
         for &c in &simp.nodes[s].children {
             if self.interactive(simp.nodes[c].original) || self.has_interactive_descendants(simp, c) {
@@ -81,7 +81,7 @@ impl Assigner<'_> {
         false
     }
 
-    /// pyris: browser-use `_is_inside_shadow_dom`.
+    /// browser-use `_is_inside_shadow_dom`.
     fn inside_shadow_dom(&self, i: NodeIdx) -> bool {
         let mut cur = self.tree.node(i).parent;
         while let Some(p) = cur {
@@ -94,7 +94,7 @@ impl Assigner<'_> {
         false
     }
 
-    /// pyris: browser-use `_reserve_backend_node_ids`.
+    /// browser-use `_reserve_backend_node_ids`.
     fn reserve(&mut self, simp: &SimplifiedTree) {
         let Some(root) = simp.root else {
             return;
@@ -107,7 +107,7 @@ impl Assigner<'_> {
         self.next_synthetic = self.reserved.iter().copied().max().unwrap_or(0) + 1;
     }
 
-    /// pyris: browser-use `_allocate_selector_index`.
+    /// browser-use `_allocate_selector_index`.
     fn allocate(&mut self, backend_node_id: i64) -> u64 {
         if !self.selector_map.contains_key(&(backend_node_id as u64)) {
             return backend_node_id as u64;
@@ -120,7 +120,7 @@ impl Assigner<'_> {
         idx as u64
     }
 
-    /// pyris: browser-use `_assign_interactive_indices_and_mark_new_nodes`.
+    /// browser-use `_assign_interactive_indices_and_mark_new_nodes`.
     fn assign(&mut self, simp: &mut SimplifiedTree, s: SimpIdx) {
         let sn = &simp.nodes[s];
         if !sn.excluded_by_parent && !sn.ignored_by_paint_order {
@@ -172,7 +172,7 @@ impl Assigner<'_> {
     }
 }
 
-/// pyris: browser-use `DOMTreeSerializer(root, previous_state,
+/// browser-use `DOMTreeSerializer(root, previous_state,
 /// paint_order_filtering, session_id).serialize_accessible_elements()`.
 pub fn serialize_accessible_elements(
     mut tree: DomTree,
@@ -215,7 +215,7 @@ pub fn serialize_accessible_elements(
     }
 }
 
-/// The trait-level view of a node (plus the WP1 additions consumers read).
+/// The trait-level view of a node (plus the the dom package additions consumers read).
 pub fn enhanced_node(tree: &DomTree, i: NodeIdx) -> EnhancedNode {
     let n = tree.node(i);
     EnhancedNode {
@@ -275,7 +275,7 @@ impl SelectorMap {
         }
     }
 
-    /// pyris: browser-use `BrowserSession._cached_selector_indices`.
+    /// browser-use `BrowserSession._cached_selector_indices`.
     pub fn indices(&self) -> HashMap<NodeKey, u64> {
         self.by_index
             .iter()
@@ -302,28 +302,28 @@ struct Inner {
     session_uuid: String,
     selector_map: Option<Arc<SelectorMap>>,
     summary: Option<CachedSummary>,
-    /// Pyris `session._pyris_frame_index`.
+    /// `session._meccha_frame_index`.
     frame_index: BTreeMap<u64, SyntheticEntry>,
 }
 
-/// Dialog state supplied by the input package (Pyris
-/// `_pyris_pending_dialog` / `_pyris_last_dialog` / `reassert_dialog_handler`).
+/// Dialog state supplied by the input package (pending and last dialog, and
+/// re-arming the handler).
 pub trait DialogSource: Send + Sync {
     fn reassert(&self, st: Arc<DaemonState>) -> futures_util::future::BoxFuture<'static, ()>;
     fn pending(&self) -> Value;
     fn last(&self) -> Value;
 }
 
-/// WP1's package state (fetched with `DaemonState::ext::<DomState>()`).
+/// The dom package's package state (fetched with `DaemonState::ext::<DomState>()`).
 #[derive(Default)]
 pub struct DomState {
     inner: Mutex<Inner>,
     /// browser-use's event bus runs state requests one at a time; a build
-    /// that outlives Pyris's 3 s wait keeps running and the next one queues.
+    /// that outlives the contract's 3 s wait keeps running and the next one queues.
     build_lock: tokio::sync::Mutex<()>,
     dialogs: Mutex<Option<Arc<dyn DialogSource>>>,
-    /// Pyris `_OOPIF_SESSIONS`: frame id -> a session `_frame_world`
-    /// attached itself (process-wide in Pyris, so not reset per browser;
+    /// `_OOPIF_SESSIONS`: frame id -> a session `_frame_world`
+    /// attached itself (process-wide in the contract, so not reset per browser;
     /// stale entries self-heal).
     oopif_sessions: Mutex<HashMap<String, String>>,
 }
@@ -375,22 +375,22 @@ impl DomState {
         });
     }
 
-    /// pyris: browser-use `BrowserSession.id`.
+    /// browser-use `BrowserSession.id`.
     pub fn session_uuid(&self) -> String {
         self.inner.lock().unwrap().session_uuid.clone()
     }
 
-    /// pyris: browser-use `BrowserSession._cached_selector_map` (None until a build succeeded).
+    /// browser-use `BrowserSession._cached_selector_map` (None until a build succeeded).
     pub fn selector_map(&self) -> Option<Arc<SelectorMap>> {
         self.inner.lock().unwrap().selector_map.clone()
     }
 
-    /// pyris: browser-use `BrowserSession._cached_browser_state_summary`.
+    /// browser-use `BrowserSession._cached_browser_state_summary`.
     pub fn cached_summary(&self) -> Option<CachedSummary> {
         self.inner.lock().unwrap().summary.clone()
     }
 
-    /// pyris: `session._pyris_frame_index = frame_index` (replaced wholesale).
+    /// `session._meccha_frame_index = frame_index` (replaced wholesale).
     pub fn publish_frame_index(&self, index: BTreeMap<u64, SyntheticEntry>) {
         self.inner.lock().unwrap().frame_index = index;
     }
@@ -408,7 +408,7 @@ impl DomState {
         Some((m.tree.clone(), i))
     }
 
-    /// pyris: browser-use `BrowserSession.get_selector_index(node)`: the index of a node by
+    /// browser-use `BrowserSession.get_selector_index(node)`: the index of a node by
     /// `(session, backend id)`, defaulting to its backend id.
     pub fn selector_index(&self, session_id: Option<&str>, backend_node_id: i64) -> u64 {
         let key = (session_id.unwrap_or("None").to_string(), backend_node_id);
@@ -567,8 +567,8 @@ pub const PENDING_REQUESTS_JS: &str = r#"
 })()
 "#;
 
-/// pyris: browser-use DOM watchdog `_get_pending_network_requests` (count
-/// only; the list itself feeds the Agent prompt, which Pyris has none of).
+/// browser-use DOM watchdog `_get_pending_network_requests` (count
+/// only; the list itself feeds the Agent prompt, which is not used here).
 pub async fn pending_network_requests(inst: &Arc<BrowserInstance>, sid: &str) -> usize {
     let r = inst
         .cdp()
@@ -592,7 +592,7 @@ pub async fn pending_network_requests(inst: &Arc<BrowserInstance>, sid: &str) ->
         .unwrap_or(0)
 }
 
-/// What Pyris's `_fetch_state_and_text()` returns: `st.url`, `st.title` and
+/// What the contract's `_fetch_state_and_text()` returns: `st.url`, `st.title` and
 /// `st.dom_state.llm_representation()`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateSummary {
@@ -602,7 +602,7 @@ pub struct StateSummary {
 }
 
 /// The DOM service config for this daemon (browser-use profile defaults,
-/// `cross_origin_iframes` from `PYRIS_ENGINE_XORIGIN`).
+/// `cross_origin_iframes` from `MECCHA_BROWSER_ENGINE_XORIGIN`).
 pub fn dom_config(st: &DaemonState) -> DomConfig {
     DomConfig {
         cross_origin_iframes: st.browser.config().engine_cross_origin,
@@ -610,7 +610,7 @@ pub fn dom_config(st: &DaemonState) -> DomConfig {
     }
 }
 
-/// pyris: browser-use `BrowserSession.get_browser_state_summary(include_screenshot=False)`
+/// browser-use `BrowserSession.get_browser_state_summary(include_screenshot=False)`
 /// -> DOM watchdog `on_BrowserStateRequestEvent` ->
 /// `_build_dom_tree_without_highlights` -> `DomService.get_serialized_dom_tree`.
 /// One build, no screenshot. Updates the cached selector map (on a
@@ -626,7 +626,7 @@ pub async fn get_browser_state_summary(st: &DaemonState, inst: &Arc<BrowserInsta
     }
 }
 
-/// pyris: browser-use `BrowserStateRequestEvent.event_timeout`
+/// browser-use `BrowserStateRequestEvent.event_timeout`
 /// (`TIMEOUT_BrowserStateRequestEvent`, 30 s).
 pub fn state_request_timeout() -> f64 {
     static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
@@ -639,7 +639,7 @@ pub fn state_request_timeout() -> f64 {
     })
 }
 
-/// pyris: browser-use `BrowserSession.get_browser_state_summary`'s
+/// browser-use `BrowserSession.get_browser_state_summary`'s
 /// `TimeoutError` branch: clear the selector map and cache a
 /// non-actionable state (url/title from the focused target, else the last
 /// cached state, else `about:blank` / `Browser state unavailable`).
@@ -675,7 +675,7 @@ fn state_request_timed_out(inst: &Arc<BrowserInstance>, dom: &DomState) -> State
     }
 }
 
-/// pyris: browser-use `DOMWatchdog.on_BrowserStateRequestEvent` (DOM only,
+/// browser-use `DOMWatchdog.on_BrowserStateRequestEvent` (DOM only,
 /// no screenshot) with `_build_dom_tree_without_highlights`.
 async fn on_browser_state_request(
     st: &DaemonState,

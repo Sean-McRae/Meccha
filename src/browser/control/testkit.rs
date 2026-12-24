@@ -1,6 +1,6 @@
 //! Test scaffolding for the live-Chrome tests of the control plane and the
 //! Browser tool: a fixture server, a handful of stand-in actions (the real
-//! ones are WP2/WP3's) and a stand-in GET /state (WP1's), all over real
+//! ones are the actions package/the input package's) and a stand-in GET /state (the dom package's), all over real
 //! headless Chromium. Every live test skips with a printed reason when no
 //! Chrome is found.
 

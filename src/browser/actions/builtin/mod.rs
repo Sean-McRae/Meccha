@@ -1,5 +1,4 @@
-//! WP2 built-in actions, one file per family (F §1 actions, F §2
-//! DefaultActionWatchdog CDP sequences). [`browser_use_actions`] lists them
+//! The built-in actions, one file per family. [`browser_use_actions`] lists them
 //! in browser-use's registration order with their param models.
 
 pub mod click;
@@ -75,7 +74,7 @@ macro_rules! bu_action {
 }
 pub(crate) use bu_action;
 
-/// Every browser-use built-in in registration order (F §0.1), with its
+/// Every browser-use built-in in registration order, with its
 /// param model. `Tools._coordinate_clicking_enabled` is false, so `click`
 /// is the index-only variant.
 pub fn browser_use_actions() -> Vec<(Arc<dyn Action>, ParamModel)> {

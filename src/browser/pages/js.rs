@@ -1,11 +1,11 @@
-//! `POST /js` (spec Part C §4): `Runtime.evaluate` with `returnByValue` and
+//! `POST /js`: `Runtime.evaluate` with `returnByValue` and
 //! `awaitPromise` in the focused tab's main world; in a fresh isolated
 //! world inside a frame (`frame_id`, from `/frames`); or in another
 //! target's main world (`target_id`).
 //!
 //! Main-world calls share one execution context for the life of the page,
 //! so a bare top-level `const` on a second call throws "Identifier already
-//! declared" (as with Pyris; wrap the code in an IIFE).
+//! declared" (as with the contract; wrap the code in an IIFE).
 
 use super::super::cdp::CdpClient;
 use super::super::daemon_state::DaemonState;
@@ -18,20 +18,19 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// pyris: `_OOPIF_SESSIONS` (frame id -> attached OOPIF session).
 ///
-/// TODO(merge): WP3's `input` module owns `_frame_world` and this map
+/// TODO(merge): the input package's `input` module owns `_frame_world` and this map
 /// (`frame_interactive`, frame clicks); this is a local copy until it lands.
 #[derive(Default)]
 pub struct OopifSessions(Mutex<HashMap<String, String>>);
 
-/// pyris: `_frame_world`: `(session_id, execution_context_id)` of a new
+/// `(session_id, execution_context_id)` of a new
 /// isolated world named `world_name` inside `frame_id`. Same-process frames
 /// answer on the tab's session; a site-isolated frame through its own
 /// target's session (the core's auto-attached one when there is one, else
-/// Pyris's attach).
+/// The contract's attach).
 ///
-/// TODO(merge): WP3 (`input`) owns `_frame_world`; keep the two identical.
+/// `input` owns `_frame_world`; keep the two identical.
 pub async fn frame_world(
     state: &DaemonState,
     instance: &BrowserInstance,
@@ -163,7 +162,7 @@ pub async fn frame_world(
                         .lock()
                         .unwrap()
                         .insert(frame_id.to_string(), sid.clone());
-                    // Pyris returns `await _try(sid)` here: its failure is
+                    // The contract returns `await _try(sid)` here: its failure is
                     // swallowed by the scan's own `except` and the scan goes on.
                     if let Ok(r) = try_world(sid.clone()).await {
                         return Ok(r);
@@ -181,7 +180,6 @@ pub async fn frame_world(
     )))
 }
 
-/// pyris: `js` (POST /js).
 pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
     let body = match req.json_body() {
         Ok(b) => b,
@@ -204,9 +202,9 @@ pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
     let target_id = body.get("target_id").filter(|v| pyfmt::truthy(v));
     let frame_id = body.get("frame_id").filter(|v| pyfmt::truthy(v));
     if let Some(tid) = target_id {
-        // Pyris attaches a fresh flat session per call; the core already
+        // The contract attaches a fresh flat session per call; the core already
         // holds one for every target it auto-attached, so that one is used
-        // and Pyris's attach runs only for a target the core has not
+        // and the contract's attach runs only for a target the core has not
         // attached (same context, same errors).
         let known = tid
             .as_str()
@@ -234,7 +232,7 @@ pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
         };
     } else if let Some(fid) = frame_id {
         let fid = pyfmt::py_str(fid);
-        let (s, ctx) = frame_world(&state, &inst, &client, &sid, &fid, "pyris").await?;
+        let (s, ctx) = frame_world(&state, &inst, &client, &sid, &fid, "meccha").await?;
         if let Some(t) = inst.registry().get(&fid) {
             source = t.url;
         }

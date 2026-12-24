@@ -1,6 +1,6 @@
-//! WP6 (network, frames, observability) against real headless Chromium and
+//! The net package (network, frames, observability) against real headless Chromium and
 //! local fixture servers (plain HTTP, a second origin, and a self-signed
-//! HTTPS twin). Mirrors Pyris's test_console, test_fetch, test_apis_status0,
+//! HTTPS twin). Mirrors the contract's test_console, test_fetch, test_apis_status0,
 //! test_downloads, test_upload (allowlist side) and test_browser_dead, plus
 //! /frames, /js, /focus, /tabs and the security and about:blank watchdogs.
 //! Every test skips (passes with a printed reason) when no Chrome is found.
@@ -41,7 +41,7 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-/// Pyris's `_FixtureHandler`: static fixtures plus /setcookie,
+/// The contract's `_FixtureHandler`: static fixtures plus /setcookie,
 /// /echo-cookies, /hang and /reset (closes the connection unanswered).
 async fn handle<S: AsyncRead + AsyncWrite + Unpin>(mut sock: S) {
     let mut buf = vec![0u8; 8192];
@@ -76,7 +76,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(mut sock: S) {
         .to_string();
     let mut extra = String::new();
     let (status, ctype, body): (&str, &str, Vec<u8>) = if path.starts_with("/setcookie") {
-        extra.push_str("Set-Cookie: pyris_test=cookievalue; HttpOnly; Path=/\r\n");
+        extra.push_str("Set-Cookie: meccha_test=cookievalue; HttpOnly; Path=/\r\n");
         ("200 OK", "text/html", b"cookie set".to_vec())
     } else if path.starts_with("/echo-cookies") {
         let body = json!({"cookie": cookie, "ua": ua}).to_string().into_bytes();
@@ -120,7 +120,7 @@ async fn fixture_server() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// Pyris `https_fixture_server`: the same handler over TLS with a
+/// `https_fixture_server`: the same handler over TLS with a
 /// throwaway self-signed certificate for 127.0.0.1 (Chrome runs with
 /// `--ignore-certificate-errors`).
 async fn https_fixture_server() -> String {
@@ -152,8 +152,8 @@ async fn https_fixture_server() -> String {
     format!("https://127.0.0.1:{port}")
 }
 
-/// A started session the way WP7's /start leaves it: `S['session']`,
-/// `S['har']`, then WP6's `on_session_start`.
+/// A started session the way the control package's /start leaves it: `S['session']`,
+/// `S['har']`, then the net package's `on_session_start`.
 struct Session {
     st: Arc<DaemonState>,
     inst: Arc<BrowserInstance>,
@@ -195,7 +195,7 @@ impl Session {
         inst
     }
 
-    /// WP7's /stop then /start on the same daemon.
+    /// The control package's /stop then /start on the same daemon.
     async fn restart(&mut self, har: Option<String>) {
         net::on_session_stop(&self.st).await;
         self.st.session.lock().unwrap().instance = None;
@@ -221,7 +221,7 @@ impl Session {
         (r.status, r.json_value().cloned().unwrap_or(Value::Null))
     }
 
-    /// WP2's navigate: load, then browser-use's awaited NavigationCompleteEvent.
+    /// The actions package's navigate: load, then browser-use's awaited NavigationCompleteEvent.
     async fn goto(&self, url: &str) {
         let page = self.inst.focused_page().await.unwrap();
         page.navigate(url).await.unwrap();
@@ -232,7 +232,7 @@ impl Session {
         self.inst.focused_page().await.unwrap().url().await.unwrap()
     }
 
-    /// WP7's /stop: WP6 first (HAR written), then the browser.
+    /// The control package's /stop: the net package first (HAR written), then the browser.
     async fn stop(self) {
         net::on_session_stop(&self.st).await;
         self.st.session.lock().unwrap().instance = None;
@@ -269,7 +269,7 @@ async fn console_log_captures_console_calls_and_uncaught_exceptions() {
     let s = Session::start(&chrome, None).await;
     s.goto(&format!("{base}/widget.html")).await;
     let (code, r) = s
-        .js("console.log('pyris-console-test', 42); console.error('pyris-error-test')")
+        .js("console.log('meccha-console-test', 42); console.error('meccha-error-test')")
         .await;
     assert_eq!(code, 200, "{r}");
     let found = poll(5, async || {
@@ -277,11 +277,11 @@ async fn console_log_captures_console_calls_and_uncaught_exceptions() {
         let entries = v["console"].as_array()?.clone();
         let log = entries
             .iter()
-            .find(|e| e["type"] == "log" && has_arg(e, "pyris-console-test"))?
+            .find(|e| e["type"] == "log" && has_arg(e, "meccha-console-test"))?
             .clone();
         let err = entries
             .iter()
-            .find(|e| e["type"] == "error" && has_arg(e, "pyris-error-test"))?
+            .find(|e| e["type"] == "error" && has_arg(e, "meccha-error-test"))?
             .clone();
         Some((log, err))
     })
@@ -290,9 +290,9 @@ async fn console_log_captures_console_calls_and_uncaught_exceptions() {
     assert!(has_arg(&log, "42"), "{log}");
     assert_eq!(log["kind"], "console");
     assert!(log["timestamp"].is_number());
-    assert_eq!(err["args"], json!(["pyris-error-test"]));
+    assert_eq!(err["args"], json!(["meccha-error-test"]));
 
-    s.js("setTimeout(() => { throw new Error('pyris-uncaught-test') }, 0)")
+    s.js("setTimeout(() => { throw new Error('meccha-uncaught-test') }, 0)")
         .await;
     let exc = poll(5, async || {
         let (_, v) = s.get("/console", &[]).await;
@@ -304,7 +304,7 @@ async fn console_log_captures_console_calls_and_uncaught_exceptions() {
                     && e["description"]
                         .as_str()
                         .unwrap_or("")
-                        .contains("pyris-uncaught-test")
+                        .contains("meccha-uncaught-test")
             })
             .cloned()
     })
@@ -389,7 +389,7 @@ async fn fetch_reads_with_session_cookies_and_leaves_the_tab() {
         echoed["cookie"]
             .as_str()
             .unwrap()
-            .contains("pyris_test=cookievalue"),
+            .contains("meccha_test=cookievalue"),
         "{r}"
     );
     let ua = s.js("navigator.userAgent").await.1["result"].clone();
@@ -596,15 +596,15 @@ async fn downloads_lists_a_saved_file() {
     .expect("a download was reported");
     let entry = downloads.last().unwrap();
     let path = entry["path"].as_str().unwrap();
-    assert!(path.ends_with("pyris-download-test.txt"), "{entry}");
+    assert!(path.ends_with("meccha-download-test.txt"), "{entry}");
     assert!(Path::new(path).exists());
-    assert_eq!(entry["bytes"], "pyris-download-test".len());
-    // The click-handler callbacks (WP2's download detection) saw it all.
+    assert_eq!(entry["bytes"], "meccha-download-test".len());
+    // The click-handler callbacks (the actions package's download detection) saw it all.
     let mut kinds = Vec::new();
     while let Ok(sig) = signals.try_recv() {
         kinds.push(match sig {
             net::downloads::DownloadSignal::Start(v) => {
-                assert_eq!(v["suggested_filename"], "pyris-download-test.txt");
+                assert_eq!(v["suggested_filename"], "meccha-download-test.txt");
                 "start"
             }
             net::downloads::DownloadSignal::Progress(_) => "progress",
@@ -683,12 +683,12 @@ async fn frames_js_focus_and_tabs() {
     let s = Session::start_with(
         &chrome,
         None,
-        &["--host-resolver-rules=MAP wp6-a.test 127.0.0.1, MAP wp6-b.test 127.0.0.1"],
+        &["--host-resolver-rules=MAP site-a.test 127.0.0.1, MAP site-b.test 127.0.0.1"],
     )
     .await;
-    let child = format!("http://wp6-b.test:{port}/frame_child.html");
+    let child = format!("http://site-b.test:{port}/frame_child.html");
     s.goto(&format!(
-        "http://wp6-a.test:{port}/frames.html?child={child}"
+        "http://site-a.test:{port}/frames.html?child={child}"
     ))
     .await;
     let frames = poll(10, async || {
@@ -715,11 +715,11 @@ async fn frames_js_focus_and_tabs() {
 
     // Main world: state persists across calls.
     assert_eq!(
-        s.js("window.__wp6 = 7; 1").await.1,
+        s.js("window.__meccha = 7; 1").await.1,
         json!({"ok": true, "result": 1})
     );
     assert_eq!(
-        s.js("window.__wp6").await.1,
+        s.js("window.__meccha").await.1,
         json!({"ok": true, "result": 7})
     );
     assert_eq!(
@@ -743,7 +743,7 @@ async fn frames_js_focus_and_tabs() {
     let r = s
         .call(Request::post(
             "/js",
-            json!({"code": "[document.title, typeof window.__pyrisX]", "frame_id": fid}),
+            json!({"code": "[document.title, typeof window.__mecchaX]", "frame_id": fid}),
         ))
         .await;
     assert_eq!(
@@ -754,7 +754,7 @@ async fn frames_js_focus_and_tabs() {
     let r = s
         .call(Request::post(
             "/js",
-            json!({"code": "typeof window.__pyrisX", "target_id": fid}),
+            json!({"code": "typeof window.__mecchaX", "target_id": fid}),
         ))
         .await;
     assert_eq!(
@@ -773,7 +773,7 @@ async fn frames_js_focus_and_tabs() {
         r.json_value().unwrap(),
         &json!({"ok": true, "result": "/frames.html"})
     );
-    // An unknown frame is the Pyris ValueError, through bounded_read's 500.
+    // An unknown frame is the contract ValueError, through bounded_read's 500.
     let r = s
         .call(Request::post(
             "/js",
@@ -814,7 +814,7 @@ async fn frames_js_focus_and_tabs() {
     // Titles are browser-use's SessionManager cache, fed only by Chrome's
     // Target.targetInfoChanged. Probe whether Chrome pushes a title-only
     // change (it does not in Chromium 161: the cache keeps the commit-time
-    // placeholder, so /tabs shows that, as Pyris would).
+    // placeholder, so /tabs shows that, as the contract would).
     let mut changes = s
         .inst
         .cdp()

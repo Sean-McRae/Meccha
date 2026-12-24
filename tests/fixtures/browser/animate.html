@@ -9,10 +9,10 @@
   // taken a frame apart differ everywhere. Models the game loops (canvas and
   // WebGL) whose capture cadence the frame-fed /shot path exists for.
   var c = document.getElementById('c'), ctx = c.getContext('2d'), n = 0;
-  window.__pyrisFrames = 0;
+  window.__mecchaFrames = 0;
   function tick() {
     n++;
-    window.__pyrisFrames = n;
+    window.__mecchaFrames = n;
     ctx.fillStyle = 'hsl(' + ((n * 7) % 360) + ',80%,45%)';
     ctx.fillRect(0, 0, c.width, c.height);
     ctx.fillStyle = '#fff';

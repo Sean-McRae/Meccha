@@ -1,4 +1,4 @@
-//! The enhanced DOM tree (spec E §4, §5, §9.1-§9.3, §9.5, §9.6; browser-use
+//! The enhanced DOM tree (§5, §9.1-§9.3, §9.5, §9.6; browser-use
 //! `DomService.get_dom_tree` and `EnhancedDOMTreeNode`).
 //!
 //! The tree is an arena ([`DomTree`]) of [`DomNode`]s addressed by
@@ -48,7 +48,7 @@ pub struct AxNode {
 }
 
 impl AxNode {
-    /// pyris: browser-use `DomService._build_enhanced_ax_node`.
+    /// browser-use `DomService._build_enhanced_ax_node`.
     pub fn from_cdp(ax: &Value) -> AxNode {
         let text_of = |k: &str| -> Option<String> {
             match ax.get(k).and_then(|o| o.get("value")) {
@@ -125,7 +125,7 @@ impl PyNum {
     }
 }
 
-/// One `hidden_elements_info` entry (E §9.6).
+/// One `hidden_elements_info` entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HiddenElement {
     pub tag: String,
@@ -134,7 +134,7 @@ pub struct HiddenElement {
     pub pages: PyNum,
 }
 
-/// One `_compound_children` dict (E §9.4).
+/// One `_compound_children` dict.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CompoundComponent {
     pub role: String,
@@ -199,7 +199,7 @@ impl DomNode {
     }
 }
 
-/// The scroll numbers of `EnhancedDOMTreeNode.scroll_info` (E §9.3), each
+/// The scroll numbers of `EnhancedDOMTreeNode.scroll_info`, each
 /// already `round(x, 1)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollInfo {
@@ -240,7 +240,7 @@ impl DomTree {
         self.nodes[i].children.as_deref().unwrap_or(&[])
     }
 
-    /// pyris: browser-use `EnhancedDOMTreeNode.children_and_shadow_roots`: light children, then shadow
+    /// browser-use `EnhancedDOMTreeNode.children_and_shadow_roots`: light children, then shadow
     /// roots.
     pub fn children_and_shadow_roots(&self, i: NodeIdx) -> Vec<NodeIdx> {
         let n = &self.nodes[i];
@@ -251,7 +251,7 @@ impl DomTree {
         out
     }
 
-    /// pyris: browser-use `EnhancedDOMTreeNode.is_actually_scrollable`.
+    /// browser-use `EnhancedDOMTreeNode.is_actually_scrollable`.
     pub fn is_actually_scrollable(&self, i: NodeIdx) -> bool {
         let n = &self.nodes[i];
         if n.is_scrollable == Some(true) {
@@ -285,7 +285,7 @@ impl DomTree {
         self.nodes[i].is_scrollable == Some(true) || self.is_actually_scrollable(i)
     }
 
-    /// pyris: browser-use `EnhancedDOMTreeNode.should_show_scroll_info`.
+    /// browser-use `EnhancedDOMTreeNode.should_show_scroll_info`.
     pub fn should_show_scroll_info(&self, i: NodeIdx) -> bool {
         let n = &self.nodes[i];
         if n.tag == "iframe" {
@@ -305,7 +305,7 @@ impl DomTree {
         true
     }
 
-    /// pyris: browser-use `EnhancedDOMTreeNode.scroll_info`.
+    /// browser-use `EnhancedDOMTreeNode.scroll_info`.
     pub fn scroll_info(&self, i: NodeIdx) -> Option<ScrollInfo> {
         if !self.is_actually_scrollable(i) {
             return None;
@@ -343,7 +343,7 @@ impl DomTree {
         })
     }
 
-    /// pyris: browser-use `_find_html_in_content_document` (note: the first child
+    /// browser-use `_find_html_in_content_document` (note: the first child
     /// whose tag name is `html` can be the `<!doctype html>` node).
     fn find_html_in_content_document(&self, i: NodeIdx) -> Option<NodeIdx> {
         let cd = self.nodes[i].content_document?;
@@ -353,7 +353,7 @@ impl DomTree {
         self.children(cd).iter().copied().find(|&c| self.nodes[c].tag == "html")
     }
 
-    /// pyris: browser-use `EnhancedDOMTreeNode.get_scroll_info_text`.
+    /// browser-use `EnhancedDOMTreeNode.get_scroll_info_text`.
     pub fn get_scroll_info_text(&self, i: NodeIdx) -> String {
         if self.nodes[i].tag == "iframe" {
             if self.nodes[i].content_document.is_some() {
@@ -387,7 +387,7 @@ impl DomTree {
         parts.join(" ")
     }
 
-    /// pyris: browser-use `EnhancedDOMTreeNode.get_all_children_text()`:
+    /// browser-use `EnhancedDOMTreeNode.get_all_children_text()`:
     /// text nodes reached through element children (no shadow roots, no
     /// content documents), joined with newlines, stripped.
     pub fn get_all_children_text(&self, i: NodeIdx) -> String {
@@ -406,7 +406,7 @@ impl DomTree {
         py::strip(&parts.join("\n")).to_string()
     }
 
-    /// pyris: browser-use `EnhancedDOMTreeNode.xpath`.
+    /// browser-use `EnhancedDOMTreeNode.xpath`.
     pub fn xpath(&self, i: NodeIdx) -> String {
         let mut segments: Vec<String> = Vec::new();
         let mut cur = Some(i);
@@ -455,7 +455,7 @@ impl DomTree {
         same.iter().position(|&s| s == c).map(|p| p + 1).unwrap_or(0)
     }
 
-    /// pyris: browser-use `is_hidden_by_threshold`, the helper of `_count_hidden_elements_in_iframes`:
+    /// browser-use `is_hidden_by_threshold`, the helper of `_count_hidden_elements_in_iframes`:
     /// outside the viewport threshold but not hidden by CSS.
     fn is_hidden_by_threshold(&self, i: NodeIdx) -> bool {
         let n = &self.nodes[i];
@@ -523,7 +523,7 @@ impl DomTree {
                 .any(|&s| self.has_any_hidden_content(s))
     }
 
-    /// pyris: browser-use `DomService._count_hidden_elements_in_iframes`.
+    /// browser-use `DomService._count_hidden_elements_in_iframes`.
     pub fn count_hidden_elements_in_iframes(&mut self, i: NodeIdx) {
         let mut stack = vec![i];
         let mut order = Vec::new();
@@ -566,8 +566,8 @@ impl DomTree {
     }
 }
 
-/// `DomService` configuration (browser-use profile defaults; Pyris sets
-/// `cross_origin_iframes` from `PYRIS_ENGINE_XORIGIN`).
+/// `DomService` configuration (browser-use profile defaults; the contract sets
+/// `cross_origin_iframes` from `MECCHA_BROWSER_ENGINE_XORIGIN`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DomConfig {
     pub cross_origin_iframes: bool,
@@ -619,7 +619,7 @@ fn is_truthy(v: Option<&Value>) -> Option<&Value> {
 }
 
 impl TargetBuild {
-    /// pyris: browser-use `_construct_enhanced_node` (minus the cross-origin
+    /// browser-use `_construct_enhanced_node` (minus the cross-origin
     /// recursion, which [`get_dom_tree`] runs afterwards for each collected
     /// candidate, in the same order).
     fn construct(
@@ -791,7 +791,7 @@ pub struct DomTreeRequest<'a> {
     pub focus_target: Option<&'a str>,
 }
 
-/// pyris: browser-use `DomService.get_dom_tree(target_id, all_frames,
+/// browser-use `DomService.get_dom_tree(target_id, all_frames,
 /// initial_html_frames, initial_total_frame_offset, iframe_depth,
 /// visited_cross_origin_targets)`. Appends the target's nodes to `tree`
 /// and returns its root (`#document`).
@@ -908,7 +908,7 @@ pub fn get_dom_tree<'a>(
     })
 }
 
-/// pyris: browser-use `DomService.get_serialized_dom_tree`'s tree half: the
+/// browser-use `DomService.get_serialized_dom_tree`'s tree half: the
 /// whole enhanced tree of the focused target (the top-level `get_dom_tree`
 /// call plus `_count_hidden_elements_in_iframes`).
 pub async fn build_enhanced_tree(

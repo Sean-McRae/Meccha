@@ -1,4 +1,4 @@
-//! Frames and OOPIF targeting (Part D §5) and `frame_act` (§8).
+//! Frames and OOPIF targeting and `frame_act` (§8).
 //!
 //! A same-process frame answers `Page.createIsolatedWorld` on the page's own
 //! session; a site-isolated frame (OOPIF) rejects it there ("No frame for
@@ -6,16 +6,16 @@
 //! gives an OOPIF's target the same id as its frame, so that lookup is one
 //! step.
 //!
-//! Session reuse: Pyris attaches a second flat session to the OOPIF
+//! Session reuse: the contract attaches a second flat session to the OOPIF
 //! (`Target.attachToTarget`) because browser-use tolerates several sessions
 //! per target. The core here already auto-attaches every OOPIF and keeps one
 //! session per target in its registry, and a second attach would replace
 //! that registry entry (and its detach would orphan the live session), the
-//! same bookkeeping damage Pyris's "never attach the page target" rule
+//! same bookkeeping damage the contract's "never attach the page target" rule
 //! guards against. So [`frame_world`] uses the registry's session for the
 //! OOPIF and only attaches (and later detaches) when the registry has none.
 //! The observable behaviour (one round trip, no leaked sessions, the page
-//! target never attached) is Pyris's.
+//! target never attached) is the contract's.
 
 use super::super::cdp::CdpClient;
 use super::super::pyfmt::{py_json, py_repr, py_str, truthy};
@@ -31,7 +31,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
-/// pyris: `_OOPIF_PROBE` (pyris_input.py 155-211), verbatim. Enumerates the
+/// Verbatim. Enumerates the
 /// interactive elements of a frame from an isolated world; geometry is
 /// frame-local viewport space.
 pub const OOPIF_PROBE: &str = r##"() => {
@@ -93,7 +93,7 @@ pub const OOPIF_PROBE: &str = r##"() => {
 }"##;
 
 /// The element probe `_frame_target` runs in the frame's isolated world
-/// (pyris_input.py 747-754), verbatim.
+/// (the input package 747-754), verbatim.
 pub const FRAME_TARGET_PROBE: &str = r#"(sel) => {
       const els = document.querySelectorAll(sel);
       if (!els.length) return {err: 'no-match'};
@@ -103,8 +103,8 @@ pub const FRAME_TARGET_PROBE: &str = r#"(sel) => {
       return {x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height};
     }"#;
 
-/// pyris: `_OOPIF_SESSIONS`: frame id -> session id of the OOPIF target.
-/// Process-global (survives /stop -> /start), like Pyris's module dict; a
+/// Frame id -> session id of the OOPIF target.
+/// Process-global (survives /stop -> /start), like the contract's module dict; a
 /// stale entry fails its world creation, is dropped and re-resolved.
 static OOPIF_SESSIONS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
@@ -159,7 +159,7 @@ async fn session_to(cdp: &CdpClient, inst: &BrowserInstance, main_sid: &str, tar
     Some(sid)
 }
 
-/// pyris: `_frame_world(client, main_sid, frame_id, world_name)`:
+/// `_frame_world(client, main_sid, frame_id, world_name)`:
 /// `(session_id, executionContextId)` of a new isolated world inside
 /// `frame_id`. The session is `main_sid` for a same-process frame, the
 /// OOPIF's own session for a site-isolated one. Only `iframe` targets are
@@ -220,7 +220,7 @@ pub async fn frame_world(
             if let Some(w) = try_world(cdp, &sid, frame_id, world_name).await {
                 return Ok(w);
             }
-            // Pyris detaches but leaves the cache entry (self-heals next time).
+            // The contract detaches but leaves the cache entry (self-heals next time).
         }
         detach_if_ours(cdp, main_sid, &sid).await;
     }
@@ -230,7 +230,7 @@ pub async fn frame_world(
     )))
 }
 
-/// pyris: `frame_interactive(cdp_client, sid, frame_id)`: the interactive
+/// The interactive
 /// elements inside a frame (the /state synthetic-index source), via an
 /// isolated world. Each entry `{tag, id, role, text, selector, x, y, w, h,
 /// via}`.
@@ -240,7 +240,7 @@ pub async fn frame_interactive(
     sid: &str,
     frame_id: &str,
 ) -> Result<Vec<Value>, ActionError> {
-    let (sid2, exec_id) = frame_world(cdp, inst, sid, &Value::String(frame_id.to_string()), "pyris-index").await?;
+    let (sid2, exec_id) = frame_world(cdp, inst, sid, &Value::String(frame_id.to_string()), "meccha-index").await?;
     let r = send(
         cdp,
         "Runtime.callFunctionOn",
@@ -260,7 +260,7 @@ pub async fn frame_interactive(
     }
 }
 
-/// pyris: `_synthetic_entry(browser_session, index)`: the entry the last
+/// The entry the last
 /// /state published for a synthetic index.
 pub fn synthetic_entry(index_src: &dyn IndexSource, index: i64) -> Result<SyntheticEntry, ActionError> {
     u64::try_from(index)
@@ -305,7 +305,7 @@ pub fn py_type(v: &Value) -> &'static str {
     }
 }
 
-/// pyris: `_frame_target(browser_session, frame_id, selector)`: a CSS
+/// A CSS
 /// selector inside a (possibly cross-origin) frame to a viewport point. The
 /// element's rect is measured in an isolated world of the frame; the frame's
 /// offset is its owner's border box on the main session (`(0, 0)` when
@@ -313,7 +313,7 @@ pub fn py_type(v: &Value) -> &'static str {
 pub async fn frame_target(page: &Page, frame_id: &Value, selector: &Value) -> Result<Target, ActionError> {
     let cdp = page.cdp();
     let sid = page.session_id();
-    let (psid, exec_id) = frame_world(cdp, page.instance(), sid, frame_id, "pyris-act").await?;
+    let (psid, exec_id) = frame_world(cdp, page.instance(), sid, frame_id, "meccha-act").await?;
     let r = send(
         cdp,
         "Runtime.callFunctionOn",
@@ -385,7 +385,7 @@ pub async fn frame_target(page: &Page, frame_id: &Value, selector: &Value) -> Re
     })
 }
 
-/// pyris: `_descendant_frame_ids(client, sid)`: every frame below the page's
+/// Every frame below the page's
 /// root: same-process descendants (pre-order) as `(id, false)`, then the
 /// browser-wide `iframe` targets with a URL as `(id, true)`.
 pub async fn descendant_frame_ids(cdp: &CdpClient, sid: &str) -> Result<Vec<(String, bool)>, ActionError> {
@@ -421,7 +421,7 @@ pub async fn descendant_frame_ids(cdp: &CdpClient, sid: &str) -> Result<Vec<(Str
         .collect())
 }
 
-/// pyris: `_frame_box(client, sid, frame_id)`: the frame's own `<iframe>`
+/// The frame's own `<iframe>`
 /// border box in viewport space, from CDP; `None` when it has none now.
 pub async fn frame_box(cdp: &CdpClient, sid: &str, frame_id: &str) -> Option<BoxRect> {
     let owner = send(cdp, "DOM.getFrameOwner", json!({"frameId": frame_id}), Some(sid))
@@ -438,7 +438,7 @@ pub async fn frame_box(cdp: &CdpClient, sid: &str, frame_id: &str) -> Option<Box
     Some(b)
 }
 
-/// pyris: `_deepest_frame_at(client, sid, x, y)`: the innermost frame whose
+/// The innermost frame whose
 /// box contains the point (edges inclusive; smallest area wins, first found
 /// on ties): `(frame_id, is_oopif, box)`.
 pub async fn deepest_frame_at(
@@ -467,7 +467,7 @@ fn param<'a>(params: &'a Map<String, Value>, k: &str) -> Result<&'a Value, Actio
     params.get(k).ok_or_else(|| key_error(k))
 }
 
-/// pyris: `frame_act(browser_session, name, params)`: `click`/`input` on a
+/// `click`/`input` on a
 /// `frame_id` + CSS `selector` target (not a registry action; the dispatcher
 /// routes there for `frame_id`+`selector`, or for a synthetic index with the
 /// entry's `frame_id`/`selector`). Params are raw (not validated); errors
@@ -509,7 +509,7 @@ pub async fn frame_act(ctx: &ActionCtx, name: &str, params: &Map<String, Value>)
     .await?;
     let mut report = json!({"x": x, "y": y, "frame_id": frame_id, "selector": selector});
     if name == "input" {
-        // Deliberate fix (not in Pyris): hold the caret in the clicked
+        // Deliberate fix (not in the contract): hold the caret in the clicked
         // element, or a focus-stealing ad gets part of the text.
         let caret = key_session_at_caret(ctx, frame_id, selector).await;
         let (cdp, sid) = match &caret {

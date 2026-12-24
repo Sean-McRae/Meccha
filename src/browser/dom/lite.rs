@@ -1,8 +1,8 @@
-//! GET /state?lite=1 (spec B §3; Pyris `_LITE_WALK_JS`, `_probe_eval`,
+//! GET /state?lite=1 (`_LITE_WALK_JS`, `_probe_eval`,
 //! `_state_lite`): one native DOM walk of the main frame in the daemon's
 //! isolated world, plus the main-world pointer pass.
 
-use super::pyris_index::{
+use super::page_index::{
     frame_tree, frame_world, pointer_pass_main, state_substep_timeout, wait_for, Elapsed, HandlerError,
 };
 use super::selector_map::DomState;
@@ -13,7 +13,7 @@ use crate::browser::session::BrowserInstance;
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, OnceLock};
 
-/// pyris: `_LITE_WALK_JS` (verbatim template: `%d` is the element cap,
+/// `_LITE_WALK_JS` (verbatim template: `%d` is the element cap,
 /// `%%` a literal percent sign).
 pub const LITE_WALK_JS: &str = r##"(() => {
   const t0 = performance.now();
@@ -80,19 +80,17 @@ pub const LITE_WALK_JS: &str = r##"(() => {
     ms: Math.round((performance.now() - t0) * 10) / 10});
 })()"##;
 
-/// pyris: `LITE_MAX_ELEMENTS` (`PYRIS_LITE_MAX_ELEMENTS`, 400).
 pub fn lite_max_elements() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("PYRIS_LITE_MAX_ELEMENTS")
+        std::env::var("MECCHA_BROWSER_LITE_MAX_ELEMENTS")
             .ok()
             .and_then(|v| super::py::strip(&v).parse().ok())
             .unwrap_or(400)
     })
 }
 
-/// pyris: `_PROBE_WORLD`.
-pub const PROBE_WORLD: &str = "pyris-probe";
+pub const PROBE_WORLD: &str = "meccha-probe";
 
 /// Python's `template % n` for a template whose only conversions are `%d`
 /// and `%%`.
@@ -124,8 +122,8 @@ pub fn lite_walk_expression() -> String {
     percent_d(LITE_WALK_JS, lite_max_elements())
 }
 
-/// pyris: `_probe_eval(expression)`: evaluate in the daemon's own isolated
-/// world (`pyris-probe`) of the focused tab's main frame.
+/// Evaluate in the daemon's own isolated
+/// world (`meccha-probe`) of the focused tab's main frame.
 pub async fn probe_eval(inst: &Arc<BrowserInstance>, dom: &DomState, expression: &str) -> Result<Value, HandlerError> {
     let page = inst
         .focused_page()
@@ -165,7 +163,6 @@ fn round_num(v: f64) -> Value {
     json!(pyfmt::py_round_int(v))
 }
 
-/// pyris: `_state_lite()`.
 pub async fn state_lite(st: &Arc<DaemonState>, inst: &Arc<BrowserInstance>) -> Result<Response, HandlerError> {
     let dom = st.ext::<DomState>();
     let max = lite_max_elements();

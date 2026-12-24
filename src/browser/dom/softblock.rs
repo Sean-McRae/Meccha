@@ -1,4 +1,4 @@
-//! Soft-block observability (spec C §5; Pyris `_SOFTBLOCK_JS`,
+//! Soft-block observability (`_SOFTBLOCK_JS`,
 //! `_soft_block_diag`, `_soft_block_diag_default`): evidence that a page
 //! loaded its shell but its same-origin data calls were rejected.
 
@@ -6,7 +6,6 @@ use crate::browser::cdp::CdpClient;
 use crate::browser::pyfmt;
 use serde_json::{json, Map, Value};
 
-/// pyris: `_SOFTBLOCK_JS` (verbatim).
 pub const SOFTBLOCK_JS: &str = r##"(function(){
   var page=location.origin, failed=0;
   var res=performance.getEntriesByType('resource');
@@ -27,7 +26,7 @@ pub const SOFTBLOCK_JS: &str = r##"(function(){
                          ready: document.readyState});
 })()"##;
 
-/// pyris: `_soft_block_diag_default()`: `{soft_block_suspected,
+/// `{soft_block_suspected,
 /// diagnostics}` (merged into the /state body with `**diag`).
 pub fn soft_block_diag_default() -> Map<String, Value> {
     let mut m = Map::new();
@@ -57,7 +56,7 @@ fn py_strip_int(s: &str) -> Option<i64> {
     t.parse::<i64>().ok()
 }
 
-/// pyris: `_soft_block_diag(cdp)` on the focused tab's session.
+/// `_soft_block_diag(cdp)` on the focused tab's session.
 pub async fn soft_block_diag(cdp: &CdpClient, session_id: &str) -> Map<String, Value> {
     let r = match cdp
         .send(

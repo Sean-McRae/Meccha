@@ -30,7 +30,7 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 - [Command-line reference](#command-line-reference) · [Interactive mode](#interactive-mode) · [Built-in tools](#built-in-tools) · [Permissions](#permissions)
 - [Hooks](#hooks) · [MCP](#mcp) · [Subagents](#subagents) · [Skills](#skills) · [Custom slash commands](#custom-slash-commands)
 - [Project memory and self-evolution](#project-memory-and-self-evolution) · [Sessions, compaction, and checkpoints](#sessions-compaction-and-checkpoints)
-- [Reliability and provider behavior](#reliability-and-provider-behavior) · [Known limits](#known-limits) · [Verification](#verification) · [License](#license)
+- [Reliability and provider behavior](#reliability-and-provider-behavior) · [Known limits](#known-limits) · [Testing and changes](#testing-and-changes) · [License](#license)
 
 ## See it in action
 
@@ -51,8 +51,8 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 - **One native binary.** No runtime and no package manager at run time; the background daemon for unattended missions is the same binary and entirely optional. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
 - **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints, plus heavier tools (PTY terminals, monitors, a JavaScript tool runner, Python/Node REPLs, worktree isolation, best-of-N, desktop control) that wait behind `ToolSearch` until the model needs them, and MCP tools with the same deferred loading.
-- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as an indexed element list, click, type, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), stream the live page, and run a reflex loop that reacts to it. Logins persist in its profile. It is the Pyris-Browse contract ported to Rust, every endpoint and action as is, with no site or login restrictions; it finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. `help` returns the full contract.
-- **Interactive terminal UX.** A calm inline UI in the spirit of Claude Code: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
+- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as an indexed element list, click, type, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), stream the live page, and run a reflex loop that reacts to it. Logins persist in its profile. It has no site or login restrictions, finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. `help` returns the full contract.
+- **Interactive terminal UX.** A calm inline UI: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
 - **Prompt polish.** Type however you like: before your message reaches the agent, Meccha restates it in the precise, field-expert terms of what you are asking, resolves "it" and "better" from the conversation, keeps every concrete detail, and turns anything it cannot resolve into an open question instead of a guess. Small asks stay small; your original goes along word for word. `/polish on|preview|off`; Esc sends as typed. See [Prompt polish](#prompt-polish).
 - **A researcher, not an oracle.** Agents never assume they know the latest technique: whenever the work depends on technique, tools, versions or the state of the art they research it (the whole internet, the machine, the swarm), build on the best prior work, reproduce before extending, and record sourced field notes that later sessions start from. Purely mechanical local work stays fast.
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
@@ -393,7 +393,7 @@ meccha version
 
 ## Interactive mode
 
-Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code: one calm, left-aligned column in your normal scrollback, with live state redrawn in place at the bottom. The full visual contract lives in [`docs/DESIGN.md`](docs/DESIGN.md).
+Meccha's interactive mode is an inline terminal UI: one calm, left-aligned column in your normal scrollback, with live state redrawn in place at the bottom. The full visual contract lives in [`docs/DESIGN.md`](docs/DESIGN.md).
 
 - **Welcome** — a compact card with the version, model and provider host, working directory and git branch. With no usable provider it says so and tells you how to fix it; in a project without `MECCHA.md` it suggests `/init`.
 - **Composer** — a `❯` prompt between two rules with a footer: `? for shortcuts` on the left, the permission mode on the right (`⏵⏵ accept edits on`, `⏸ plan mode on`). The rules turn pink for `!` shell mode and lavender for `#` memory mode. Placeholders suggest real files from your project. Large pastes collapse into `[Pasted text #1 +150 lines]` chips.
@@ -520,11 +520,7 @@ Long runs fail through their state, not their stamina: false beliefs written int
 - **Verification that is hard to fake.** A failing check after a done-claim closes the attempt with a summary the next attempt starts from (small parallel teams in worktrees only where the model server has headroom). Passing checks are re-run on the pre-mission code to tell fail-to-pass from pass-to-pass. The auditor works from expectations written before anyone looked, a hidden repo-grounded rubric for criteria no command can check, and the user's verbatim requests to catch what every account left out; it can run on another model (`"autonomy": {"auditModels": […]}`). Milestones that break later reopen, known-good oracles are validated by running them, time is reserved for the audit, and the agent sees its measured estimate and done-claim track record. `meccha bench` measures all of it.
 - **Organization and discovery.** Big missions can run as an organization (`/org`): a steward plans cycles on a board with leases, workers write in their own worktrees behind check-gated merges, and specialists keep their own memory. Discovery mode opens each line of work with a prediction and a kill condition, buries dead lines in a graveyard that blocks re-proposals, and keeps a plain control arm to prove the elaborate loop is earning its budget.
 
-Memory stays local and inspectable: plain files under `.meccha/`, no embedding service, vector database, account, or external memory daemon. Design and research: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`.
-
-![Persistent mission ledger at 80 columns](docs/screenshots/long-horizon-goal.png)
-
-<p align="center"><sub><code>/goal</code> shows the persisted mission, criteria with evidence, facts, artifacts, and open work; resumed sessions restore it from the session ledger.</sub></p>
+Memory stays local and inspectable: plain files under `.meccha/`, no embedding service, vector database, account, or external memory daemon.
 
 ### Long-running autonomous work
 
@@ -566,7 +562,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
 | `Consult` | Ask a stronger configured model with the current context (present only when a different model is configured) |
 | `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred tool schemas (built-in or MCP) into context |
-| `Browser` | A real Chrome over CDP with every Pyris-Browse endpoint and action: `navigate`, `state` (indexed elements), `click`, `input`, `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; `help` gives the full contract |
+| `Browser` | A real Chrome over CDP with every endpoint and action: `navigate`, `state` (indexed elements), `click`, `input`, `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; `help` gives the full contract |
 | `History` | Search and quote the whole session log by citable id (`h:<session>:<n>`, `call:<id>`), including what compaction summarized |
 | `CodeMap` | A ranked map of a repository's definitions, for orientation in unfamiliar code |
 | `Talk` | Durable messages between agents and with you: asks, handoffs, findings (present only when there is someone to talk to) |
@@ -950,10 +946,10 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
-## Verification
+## Testing and changes
 
-See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the exact end-to-end checks run against a local Arcane server, including headless formats, tools, permissions, hooks, MCP transports, sessions, subagents, auto-review, compaction, interactive tmux flows, screenshot-based visual review (images in [`docs/screenshots/`](docs/screenshots/)), and self-evolution.
+See [docs/TESTING.md](docs/TESTING.md) for how to run the tests, [docs/DESIGN.md](docs/DESIGN.md) for the interface and behaviour contract, and [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text. Included third-party work is credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

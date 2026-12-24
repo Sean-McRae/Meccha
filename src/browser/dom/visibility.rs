@@ -1,11 +1,11 @@
-//! `is_element_visible_according_to_all_parents` (spec E §4.1; browser-use
+//! `is_element_visible_according_to_all_parents` (browser-use
 //! `DomService.is_element_visible_according_to_all_parents`).
 
 use super::py;
 use super::snapshot::DomRect;
 use super::tree::{DomTree, NodeIdx, ELEMENT_NODE};
 
-/// pyris: browser-use `DomService.is_element_visible_according_to_all_parents(node,
+/// browser-use `DomService.is_element_visible_according_to_all_parents(node,
 /// html_frames, viewport_threshold)`: CSS-visible, laid out, and inside
 /// every enclosing frame viewport (vertically extended by the threshold).
 /// Only `<html>` viewports clip; an inner `overflow:auto` box does not.

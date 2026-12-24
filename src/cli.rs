@@ -542,7 +542,7 @@ Examples:
 
 const SET_PROVIDER_EXAMPLES: &str = "\
 Examples:
-  meccha config set-provider --base-url http://127.0.0.1:8731 --model crucible
+  meccha config set-provider --base-url http://127.0.0.1:8731 --model my-model
   meccha config set-provider --protocol openai --base-url http://localhost:11434/v1
   meccha config set-provider --api-key-env ANTHROPIC_API_KEY";
 

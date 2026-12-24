@@ -5,7 +5,7 @@
 //!
 //! # The one rule this module exists to enforce
 //!
-//! Pyris learned it the hard way: its CDP library ran event callbacks inline
+//! The contract learned it the hard way: its CDP library ran event callbacks inline
 //! on the single task that reads the socket, so an event handler that sent a
 //! command and awaited the answer deadlocked the whole connection (the
 //! answer could not be read until the handler returned). Here that cannot
@@ -66,7 +66,7 @@ pub enum CdpError {
         data: Option<Box<Value>>,
     },
     /// No answer within the deadline. The command may still have taken
-    /// effect in the browser (Pyris: a click that opened a dialog).
+    /// effect in the browser (a click that opened a dialog).
     #[error("{method}: no response from the browser within {timeout:?}")]
     Timeout { method: String, timeout: Duration },
     /// The connection is gone: the browser exited, crashed or was closed.
@@ -517,7 +517,7 @@ pub fn decode_base64_field(result: &Value, field: &str) -> Result<Vec<u8>, Strin
         .map_err(|e| format!("CDP field {field:?} is not base64: {e}"))
 }
 
-/// The deepest JSON nesting accepted from the browser (WP1 addition).
+/// The deepest JSON nesting accepted from the browser (the dom package addition).
 /// serde_json's default limit (128) drops the `DOM.getDocument` reply of any
 /// document more than ~60 elements deep, so the DOM build timed out on such
 /// pages; Python's `json` (browser-use's CDP client) recurses to about

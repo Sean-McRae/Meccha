@@ -12,8 +12,7 @@
 //! - [`Page`]: one tab, addressed through its flattened CDP session.
 //!
 //! A background *target manager* task keeps the registry current from
-//! `Target.*` events and prepares every attached target (Pyris/browser-use
-//! parity: OOPIF auto-attach, `Page`/lifecycle/`Network` domains, the
+//! `Target.*` events and prepares every attached target (OOPIF auto-attach, `Page`/lifecycle/`Network` domains, the
 //! viewport, focus emulation, the window-geometry stealth script, then the
 //! registered [`AttachHook`]s). It runs on its own task and spawns one task
 //! per target, so a slow target never holds up the connection or another
@@ -64,7 +63,7 @@ pub struct TargetInfo {
 }
 
 impl TargetInfo {
-    /// Pyris's tab id: the last 4 characters of the target id.
+    /// The contract's tab id: the last 4 characters of the target id.
     pub fn tab_id(&self) -> String {
         tab_id(&self.target_id)
     }
@@ -97,7 +96,7 @@ impl TargetInfo {
     }
 }
 
-/// Pyris's tab id for a target id.
+/// The contract's tab id for a target id.
 pub fn tab_id(target_id: &str) -> String {
     let n = target_id.chars().count();
     target_id.chars().skip(n.saturating_sub(4)).collect()
@@ -108,7 +107,7 @@ pub fn tab_id(target_id: &str) -> String {
 pub struct TargetRegistry {
     targets: Mutex<HashMap<String, TargetInfo>>,
     version: watch::Sender<u64>,
-    // WP2 (additive): first-seen order of target ids, so callers can mirror
+    // The actions package (additive): first-seen order of target ids, so callers can mirror
     // browser-use's SessionManager dict order ("last page target" = newest).
     order: Mutex<Vec<String>>,
 }
@@ -141,7 +140,7 @@ impl TargetRegistry {
             .cloned()
     }
 
-    /// WP2 (additive): targets in the order the registry first saw them
+    /// The actions package (additive): targets in the order the registry first saw them
     /// (browser-use `SessionManager._targets` insertion order).
     pub fn snapshot_in_order(&self) -> Vec<TargetInfo> {
         let targets = self.targets.lock().unwrap();
@@ -153,7 +152,7 @@ impl TargetRegistry {
         {
             let mut targets = self.targets.lock().unwrap();
             f(&mut targets);
-            // WP2 (additive): keep the first-seen order in step.
+            // The actions package (additive): keep the first-seen order in step.
             let mut order = self.order.lock().unwrap();
             order.retain(|id| targets.contains_key(id));
             let mut fresh: Vec<&String> =
@@ -403,7 +402,7 @@ async fn prepare_target(
             log::warn!("browser: an attach hook ran past {HOOK_TIMEOUT:?} and was dropped");
         }
     }
-    // WP3 (additive): resume every new page too, not only those reporting
+    // The input package (additive): resume every new page too, not only those reporting
     // `waitingForDebugger`. Measured on Chrome 161 (bare headless, pipe,
     // browser-level auto-attach): a `window.open` popup is held until it
     // gets this command even though it reports `waitingForDebugger: false`,
@@ -660,7 +659,7 @@ impl BrowserInstance {
     }
 
     /// browser-use's startup: new-tab pages become `about:blank`, a tab is
-    /// created if none exists, focus goes to the first; then Pyris's /start
+    /// created if none exists, focus goes to the first; then the contract's /start
     /// steps 15-16 on it: `ensure_foreground` and the window-geometry script.
     async fn initial_focus(self: &Arc<Self>) -> Result<()> {
         let mut pages: Vec<TargetInfo> = self
@@ -789,7 +788,7 @@ impl BrowserInstance {
     pub fn profile_is_temporary(&self) -> bool {
         self.profile.owned
     }
-    /// `PYRIS_DATA_DIR`: HAR, screenshots, uploads.
+    /// `MECCHA_BROWSER_DATA_DIR`: HAR, screenshots, uploads.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -1114,7 +1113,7 @@ impl Page {
     pub fn target_id(&self) -> &str {
         &self.target_id
     }
-    /// Pyris's 4-character tab id.
+    /// The contract's 4-character tab id.
     pub fn tab_id(&self) -> String {
         tab_id(&self.target_id)
     }
@@ -1305,7 +1304,7 @@ impl Page {
             .to_string())
     }
 
-    /// Make this the tab Chrome treats as visible and focused (Pyris's
+    /// Make this the tab Chrome treats as visible and focused (the contract's
     /// `ensure_foreground`: `Page.bringToFront` plus focus emulation).
     pub async fn bring_to_front(&self) -> Result<()> {
         self.send("Page.bringToFront", Value::Null).await?;
@@ -1471,7 +1470,7 @@ impl Browser {
     /// running instance first and keeping every registered hook; later
     /// [`Browser::start`] calls return this instance while it lives.
     ///
-    /// Added for WP7 (`control::start`): Pyris's POST /start takes headless,
+    /// Added for the control package (`control::start`): the contract's POST /start takes headless,
     /// proxy and the profile per request, so one handle launches with a
     /// per-call config.
     pub async fn start_with(&self, config: &LaunchConfig) -> Result<Arc<BrowserInstance>> {

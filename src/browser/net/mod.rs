@@ -1,7 +1,6 @@
-//! WP6 Network and observability (spec Part C §1.8, §6-§8b; Part F
-//! §3.2-§3.8), plus the session wiring shared with `pages` (Part C §4, F §3.4).
+//! Network and observability, plus the session wiring shared with `pages`.
 //!
-//! | Pyris / browser-use | Rust |
+//! | The contract / browser-use | Rust |
 //! |---|---|
 //! | `HarRecordingWatchdog` | [`har::HarRecorder`] |
 //! | `apis`, `_flush_har`, `_har_entries`, `_is_failed_api` | [`apis`] |
@@ -10,21 +9,21 @@
 //! | `fetch` | [`fetch`] |
 //! | `SecurityWatchdog` | [`security`] |
 //! | `PermissionsWatchdog` | [`permissions`] |
-//! | `bounded_read` (WP7's, for a standalone [`register`]) | [`bounded_read`] |
+//! | `bounded_read` (the control package's, for a standalone [`register`]) | [`bounded_read`] |
 //!
-//! # Wiring (for WP7)
+//! # Wiring (for the control package)
 //!
-//! - Routes: [`register`] installs every WP6 route (`/apis /downloads
+//! - Routes: [`register`] installs every route of the net package (`/apis /downloads
 //!   /console /fetch` and `pages`' `/js /tabs /frames /focus`), each wrapped
-//!   in [`bounded_read`] (WP7's); [`register_with`] takes another wrapper
+//!   in [`bounded_read`] (the control package's); [`register_with`] takes another wrapper
 //!   (the composed daemon's `control::bounded::raising`). The handlers return [`ReadResult`]: `Err` is a Python
 //!   exception escaping the handler, which `bounded_read` turns into its 500
 //!   body (with `browser_dead` when [`PyException::browser_dead`]).
-//! - `/start`: after the browser is up (Pyris: after `session.start()`,
+//! - `/start`: after the browser is up (after `session.start()`,
 //!   `ensure_foreground` and the init script), call [`on_session_start`]
 //!   with `S['har']`. It reproduces what browser-use's watchdogs do at
 //!   connect (downloads setup, security and about:blank checks of the
-//!   initial tabs, the permission grant, HAR recording) and then Pyris's
+//!   initial tabs, the permission grant, HAR recording) and then the contract's
 //!   console capture (`S['console_log'].clear()`, `Runtime.enable`).
 //! - `/stop` (and a `/start` that replaces a session): call
 //!   [`on_session_stop`] *before* killing the browser (browser-use's
@@ -38,12 +37,12 @@
 //!   no tab left, focus recovery): call [`on_tab_created`] (browser-use's
 //!   `TabCreatedEvent`, which only the engine dispatches; popups the page
 //!   opens never get one).
-//! - `navigate` (WP2), after the load and before it returns: call
+//! - `navigate`, after the load and before it returns: call
 //!   [`on_navigation_complete`] with the requested URL (browser-use awaits
 //!   its `NavigationCompleteEvent`: PDF auto-download, security bounce).
-//! - `/tabs` builds the browser state first, as Pyris does: WP1/WP7 install
+//! - `/tabs` builds the browser state first, as the contract does: the dom package/the control package install
 //!   their state build with [`set_state_hook`].
-//! - Provenance: the tool layer may [`set_provenance_hook`]; every WP6 read
+//! - Provenance: the tool layer may [`set_provenance_hook`]; every the net package read
 //!   that returns web-derived content reports where it came from. The hook
 //!   only observes; it never changes a response.
 
@@ -68,14 +67,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::task::JoinHandle;
 
-/// Pyris `DEFAULT_READ_TIMEOUT` (`PYRIS_READ_TIMEOUT`, default 25 s).
+/// `DEFAULT_READ_TIMEOUT` (`MECCHA_BROWSER_READ_TIMEOUT`, default 25 s).
 pub const DEFAULT_READ_TIMEOUT: f64 = 25.0;
 
 // ---------------------------------------------------------------------------
 // Python exceptions
 
-/// A Python exception escaping a handler, as Pyris reports it
-/// (`f'{type(e).__name__}: {e}'`). `browser_dead` marks the errors Pyris's
+/// A Python exception escaping a handler, as the contract reports it
+/// (`f'{type(e).__name__}: {e}'`). `browser_dead` marks the errors the contract's
 /// `_dead_browser_note` recognises (the browser behind the session is gone).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PyException {
@@ -203,11 +202,11 @@ pub fn fmt_0f(t: f64) -> String {
 // ---------------------------------------------------------------------------
 // Handlers and routes
 
-/// What a WP6 route handler returns: its response, or the exception
+/// What a the net package route handler returns: its response, or the exception
 /// `bounded_read` turns into a 500.
 pub type ReadResult = Result<Response, PyException>;
 
-/// A WP6 route handler before `bounded_read`.
+/// A the net package route handler before `bounded_read`.
 pub type ReadHandler =
     Arc<dyn Fn(Arc<DaemonState>, Request) -> BoxFuture<'static, ReadResult> + Send + Sync>;
 
@@ -220,7 +219,7 @@ where
     Arc::new(move |st, req| Box::pin(f(st, req)))
 }
 
-/// Every WP6 route, in router order, with its handler.
+/// Every the net package route, in router order, with its handler.
 pub fn routes() -> Vec<(&'static str, &'static str, ReadHandler)> {
     vec![
         ("GET", "/apis", read_handler(apis::apis)),
@@ -234,28 +233,28 @@ pub fn routes() -> Vec<(&'static str, &'static str, ReadHandler)> {
     ]
 }
 
-/// Install every WP6 route, wrapped in [`bounded_read`].
+/// Install every route of the net package, wrapped in [`bounded_read`].
 pub fn register(router: &mut Router) {
     register_with(router, bounded_read);
 }
 
-/// Install every WP6 route, wrapped by `wrap` (WP7's `bounded_read`).
+/// Install every route of the net package, wrapped by `wrap` (the control package's `bounded_read`).
 pub fn register_with(router: &mut Router, wrap: impl Fn(&'static Route, ReadHandler) -> Handler) {
     for (method, path, h) in routes() {
-        let route = Router::route(method, path).expect("WP6 routes are in the Pyris route table");
+        let route = Router::route(method, path).expect("the net package routes are in the contract route table");
         router.set(method, path, wrap(route, h));
     }
 }
 
-/// pyris: `_dead_browser_note`'s text.
+/// `_dead_browser_note`'s text.
 pub const DEAD_BROWSER_NOTE: &str = "the browser behind this session is gone (Chrome exited or its CDP socket \
      closed and reconnection failed): no action or read can succeed until the session is recreated -- \
      POST /stop, then POST /start, then navigate again (page state is lost).";
 
-/// pyris: `_best_effort_stop_loading`: WP7's (`control::bounded`).
+/// The control package's (`control::bounded`).
 pub use crate::browser::control::bounded::best_effort_stop_loading;
 
-/// The bound a `?timeout=` asks for (Pyris: `float(query timeout)`, default
+/// The bound a `?timeout=` asks for (`float(query timeout)`, default
 /// 25 on a parse error).
 pub fn read_timeout(req: &Request) -> f64 {
     req.query_get("timeout")
@@ -301,16 +300,16 @@ pub fn exception_response(
     Response::json(500, body)
 }
 
-/// pyris: `bounded_read(handler)`: WP7's (`control::bounded`: `?timeout=`,
+/// The control package's (`control::bounded`: `?timeout=`,
 /// the 504 and the JSON 500 after a stop_loading, the latency log). The
-/// composed daemon installs WP6's routes with [`register_with`] and wraps
+/// composed daemon installs the net package's routes with [`register_with`] and wraps
 /// them with every other bounded route instead.
 pub fn bounded_read(route: &'static Route, h: ReadHandler) -> Handler {
     let _ = route;
     crate::browser::control::bounded::bounded_route(h)
 }
 
-/// Pyris's `{"error": "no session"}` 400.
+/// The contract's `{"error": "no session"}` 400.
 pub fn no_session() -> Response {
     Response::json(400, json!({"error": "no session"}))
 }
@@ -318,7 +317,7 @@ pub fn no_session() -> Response {
 // ---------------------------------------------------------------------------
 // Provenance
 
-/// Web-derived content a WP6 read returned, for Meccha's security layer to
+/// Web-derived content a the net package read returned, for Meccha's security layer to
 /// mark as untrusted. Informational only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provenance {
@@ -360,7 +359,7 @@ pub fn focused_url(inst: &BrowserInstance) -> String {
 // Per-session state
 
 /// Builds the whole browser state (browser-use `get_browser_state_summary`:
-/// DOM, selector map, tabs). Installed by WP1/WP7; it must call
+/// DOM, selector map, tabs). Installed by the dom package/the control package; it must call
 /// [`on_browser_state_request`] itself, as browser-use's state build fires
 /// the downloads watchdog.
 pub type StateHook =
@@ -371,8 +370,8 @@ pub fn set_state_hook(state: &DaemonState, hook: Option<StateHook>) {
     *state.ext::<NetState>().state_hook.lock().unwrap() = hook;
 }
 
-/// What Pyris's `/tabs` does before reading the tabs: the full state build
-/// when a hook is installed, else WP6's part of it.
+/// What the contract's `/tabs` does before reading the tabs: the full state build
+/// when a hook is installed, else the net package's part of it.
 pub async fn build_browser_state(state: &Arc<DaemonState>) -> Result<(), PyException> {
     let hook = state.ext::<NetState>().state_hook.lock().unwrap().clone();
     match hook {
@@ -389,7 +388,7 @@ pub async fn build_browser_state(state: &Arc<DaemonState>) -> Result<(), PyExcep
     }
 }
 
-/// WP6's own state (`DaemonState::ext::<NetState>()`).
+/// The net package's own state (`DaemonState::ext::<NetState>()`).
 #[derive(Default)]
 pub struct NetState {
     provenance: Mutex<Option<ProvenanceHook>>,
@@ -398,7 +397,7 @@ pub struct NetState {
 }
 
 impl NetState {
-    /// The live session's WP6 state, if [`on_session_start`] ran.
+    /// The live session's the net package state, if [`on_session_start`] ran.
     pub fn session(&self) -> Option<Arc<SessionNet>> {
         self.session.lock().unwrap().clone()
     }
@@ -444,12 +443,12 @@ impl Drop for SessionNet {
     }
 }
 
-/// The live session's WP6 state.
+/// The live session's the net package state.
 pub fn session_net(state: &DaemonState) -> Option<Arc<SessionNet>> {
     state.ext::<NetState>().session()
 }
 
-/// Everything browser-use's watchdogs and Pyris's /start do for a new
+/// Everything browser-use's watchdogs and the contract's /start do for a new
 /// session (see the module docs). Best-effort throughout: nothing here
 /// fails /start. `har` is `S['har']` (`None`/empty: no HAR recording).
 pub async fn on_session_start(
@@ -457,7 +456,7 @@ pub async fn on_session_start(
     instance: &Arc<BrowserInstance>,
     har: Option<&str>,
 ) {
-    // A previous session that was not stopped is stopped now (Pyris kills
+    // A previous session that was not stopped is stopped now (the contract kills
     // the prior session before launching, which writes its HAR).
     on_session_stop(state).await;
     let label = {
@@ -497,7 +496,7 @@ pub async fn on_session_start(
         on_tab_created(state, &target_id, &url).await;
     }
 
-    // BrowserConnectedEvent: PermissionsWatchdog (already sent by the WP0
+    // BrowserConnectedEvent: PermissionsWatchdog (already sent by the core
     // launch sequence, see `permissions`), then HarRecordingWatchdog.
     let recorder = match har.filter(|h| !h.is_empty()) {
         Some(path) => Some(har::HarRecorder::start(instance, path).await),
@@ -513,13 +512,13 @@ pub async fn on_session_start(
         let _ = net.har.set(r);
     }
 
-    // Pyris /start: passive console capture on the focused tab.
+    // The contract /start: passive console capture on the focused tab.
     if let Some(task) = console::install(state, instance).await {
         net.add_task(task);
     }
 }
 
-/// browser-use `BrowserStopEvent` for WP6: write the HAR, stop reopening
+/// browser-use `BrowserStopEvent` for the net package: write the HAR, stop reopening
 /// tabs, end the listeners. Idempotent.
 pub async fn on_session_stop(state: &Arc<DaemonState>) {
     let net = state.ext::<NetState>().session.lock().unwrap().take();
@@ -557,7 +556,7 @@ pub async fn on_tab_created(state: &Arc<DaemonState>, target_id: &str, url: &str
 
 /// browser-use `NavigationCompleteEvent` for a tab: the downloads watchdog's
 /// PDF check, then the security watchdog's bounce (bus order). browser-use's
-/// `navigate` awaits this before it returns, so WP2's navigate calls it
+/// `navigate` awaits this before it returns, so the actions package's navigate calls it
 /// (awaited) after the page load, with the requested URL.
 pub async fn on_navigation_complete(state: &Arc<DaemonState>, target_id: &str, url: &str) {
     let Some(net) = session_net(state) else {

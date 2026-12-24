@@ -26,7 +26,7 @@ fn config(chrome: &Path, data: &Path) -> LaunchConfig {
 }
 
 /// A tiny concurrent HTTP server (one task per connection: a sequential
-/// server head-of-line-blocks frames, Pyris learned).
+/// server head-of-line-blocks frames).
 async fn fixture_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -156,7 +156,7 @@ async fn launch_navigate_evaluate() {
         other => panic!("expected a JS error, got {other:?}"),
     }
 
-    // Pyris parity on the page: viewport, window geometry, no Headless token,
+    // The contract parity on the page: viewport, window geometry, no Headless token,
     // no webdriver flag.
     let probe = page
         .evaluate(
@@ -276,7 +276,7 @@ async fn events_reach_subscribers_and_handlers_may_send() {
         .unwrap();
     assert!(ev.is_some());
 
-    // Pyris's deadlock scenario: a dialog handler that sends a command and
+    // The contract's deadlock scenario: a dialog handler that sends a command and
     // awaits it while the triggering call is still blocked.
     let mut dialogs = page.subscribe(EventFilter::method("Page.javascriptDialogOpening"));
     let handler_page: Page = page.clone();
@@ -458,7 +458,7 @@ async fn oopifs_get_their_own_sessions_under_the_page() {
     let base = fixture_server().await;
     let port = base.rsplit(':').next().unwrap().to_string();
     let mut cfg = config(&chrome, data.path());
-    // Two registrable domains, so Chrome isolates the child (Pyris conftest).
+    // Two registrable domains, so Chrome isolates the child (the contract conftest).
     cfg.extra_args
         .push("--host-resolver-rules=MAP oopif-a.test 127.0.0.1, MAP oopif-b.test 127.0.0.1".into());
     let browser = Browser::new(cfg);
@@ -525,7 +525,7 @@ async fn lifecycle_events_focus_and_parity_setup() {
     let focused = inst.focused_page().await.unwrap();
     assert_eq!(focused.target_id(), first.target_id());
 
-    // Pyris parity: the geometry script only on the tab focused at start;
+    // Same as at start: the geometry script only on the tab focused at start;
     // the viewport on every tab; clipboard permission granted.
     first.navigate(&format!("{base}/")).await.unwrap();
     let third = browser.new_page().await.unwrap();

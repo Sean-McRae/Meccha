@@ -1,7 +1,7 @@
 //! `GET /fetch?url=`: a background HTTP GET carrying the browser's cookies
-//! (spec Part C §8b). The tab never moves.
+//!. The tab never moves.
 //!
-//! Pyris replays the session's cookies (`Network.getCookies`, httpOnly
+//! The contract replays the session's cookies (`Network.getCookies`, httpOnly
 //! included) and user agent on a fresh `aiohttp.ClientSession` per call:
 //! a direct HTTP/1.1 connection from the daemon (no proxy, certificates
 //! verified), at most 10 redirects, 30 s in all, `Accept: */*`,
@@ -24,10 +24,10 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Pyris `FETCH_MAX_BODY`.
+/// `FETCH_MAX_BODY`.
 pub const FETCH_MAX_BODY: usize = 200_000;
 
-/// aiohttp's `SERVER_SOFTWARE` under Pyris's Python 3.12 + aiohttp 3.14.3.
+/// aiohttp's `SERVER_SOFTWARE` under the contract's Python 3.12 + aiohttp 3.14.3.
 pub const AIOHTTP_USER_AGENT: &str = "Python/3.12 aiohttp/3.14.3";
 
 /// `ClientTimeout(total=30)`.
@@ -52,7 +52,6 @@ const CACHE_HEADERS: [&str; 10] = [
     "last-modified",
 ];
 
-/// pyris: `fetch` (GET /fetch).
 pub async fn fetch(state: Arc<DaemonState>, req: Request) -> ReadResult {
     let url = req.query_get("url").unwrap_or("").to_string();
     if !(url.starts_with("http://") || url.starts_with("https://")) {

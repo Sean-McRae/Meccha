@@ -1,9 +1,9 @@
-//! `input` (F §1.7) with `on_TypeTextEvent` / `_input_text_element_node_impl`
-//! (F §2.5-§2.6): scrollIntoView, focus (DOM.focus, else a click at the
+//! `input` with `on_TypeTextEvent` / `_input_text_element_node_impl`
+//!: scrollIntoView, focus (DOM.focus, else a click at the
 //! element centre), direct value assignment [B.3] for date-like inputs,
 //! clear strategies [B.2], per-character key events, framework events
 //! [B.4], value readback and the concatenation retry [B.5]; `_type_to_page`
-//! (F §2.6c) when there is no node or the element path fails.
+//! when there is no node or the element path fails.
 
 use super::click::{check_element_occlusion, click_element_node_impl};
 use super::keys::type_char;
@@ -29,7 +29,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("clear", ParamKind::Bool, false, Some("true"), "Clear existing text before typing. Set to False to append instead."),
 ];
 
-/// pyris: InputTextAction
+/// browser-use: InputTextAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "InputTextAction",
@@ -49,7 +49,7 @@ fn sleep(secs: f64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_secs_f64(secs))
 }
 
-/// pyris: tools.service._is_autocomplete_field
+/// browser-use: tools.service._is_autocomplete_field
 pub fn is_autocomplete_field(node: &EnhancedNode) -> bool {
     let a = |k: &str| node.attr(k).unwrap_or("");
     if a("role") == "combobox" {
@@ -66,7 +66,7 @@ pub fn is_autocomplete_field(node: &EnhancedNode) -> bool {
     !hp.is_empty() && hp != "false" && (!a("aria-controls").is_empty() || !a("aria-owns").is_empty())
 }
 
-/// pyris: Tools.input
+/// browser-use: Tools.input
 async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let index = p["index"].as_i64().unwrap_or(0);
     let text = p["text"].as_str().unwrap_or_default().to_string();
@@ -120,7 +120,7 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
     }
 }
 
-/// pyris: DefaultActionWatchdog.on_TypeTextEvent
+/// browser-use: DefaultActionWatchdog.on_TypeTextEvent
 pub async fn on_type_text(
     ctx: &ActionCtx,
     node: &EnhancedNode,
@@ -141,7 +141,7 @@ pub async fn on_type_text(
     }
 }
 
-/// pyris: DefaultActionWatchdog._type_to_page
+/// browser-use: DefaultActionWatchdog._type_to_page
 pub async fn type_to_page(ctx: &ActionCtx, text: &str) -> BuResult<()> {
     let r: BuResult<()> = async {
         let (_, s) = focused_session(ctx).await?;
@@ -172,7 +172,7 @@ pub async fn type_to_page(ctx: &ActionCtx, text: &str) -> BuResult<()> {
     r.map_err(|e| BuError::exception(format!("Failed to type to page: {}", e.message())))
 }
 
-/// pyris: DefaultActionWatchdog._requires_direct_value_assignment
+/// browser-use: DefaultActionWatchdog._requires_direct_value_assignment
 pub fn requires_direct_value_assignment(node: &EnhancedNode) -> bool {
     if node.tag.is_empty() || node.attributes.is_empty() {
         return false;
@@ -199,7 +199,7 @@ pub fn requires_direct_value_assignment(node: &EnhancedNode) -> bool {
     false
 }
 
-/// pyris: DefaultActionWatchdog._focus_element_simple
+/// browser-use: DefaultActionWatchdog._focus_element_simple
 async fn focus_element_simple(s: &CdpSession, backend: i64, coords: Option<(f64, f64)>) -> bool {
     if s.send("DOM.focus", json!({"backendNodeId": backend})).await.is_ok() {
         return true;
@@ -232,7 +232,7 @@ async fn key(s: &CdpSession, kind: &str, key: &str, code: &str, modifiers: Optio
     Ok(())
 }
 
-/// pyris: DefaultActionWatchdog._clear_text_field
+/// browser-use: DefaultActionWatchdog._clear_text_field
 async fn clear_text_field(s: &CdpSession, oid: &str) -> bool {
     // Strategy 1: JS clear [B.2].
     if let Ok(v) = s.call_value(oid, js::CLEAR_FIELD, &[]).await {
@@ -319,7 +319,7 @@ async fn node_repr(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode) -> Stri
     )
 }
 
-/// pyris: DefaultActionWatchdog._input_text_element_node_impl
+/// browser-use: DefaultActionWatchdog._input_text_element_node_impl
 pub async fn input_text_element_node_impl(
     ctx: &ActionCtx,
     node: &EnhancedNode,
@@ -407,7 +407,7 @@ async fn input_inner(s: &CdpSession, node: &EnhancedNode, text: &str, clear: boo
         }
         sleep(0.001).await;
     }
-    // pyris: DefaultActionWatchdog._trigger_framework_events (errors logged)
+    // browser-use: DefaultActionWatchdog._trigger_framework_events (errors logged)
     let _ = s
         .send(
             "Runtime.callFunctionOn",

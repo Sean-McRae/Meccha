@@ -1,7 +1,7 @@
-//! WP3 Raw input: pyris_input.py (spec Part D). Trusted Input.dispatch*
+//! The input package Raw input: the input package. Trusted Input.dispatch*
 //! events, targeting via CDP box models (never page JS geometry).
 //!
-//! | Module | Pyris |
+//! | Module | The contract |
 //! |---|---|
 //! | [`keys`] | `KEY_MAP`, `_PUNCT_CODE`, `_vk_for`, `_dom_key`, `_raw_key`, `valid_keys`, `_space_from_last_release`, `_adaptive_hold_s`, `key_press`, `type_paced`, `key_hold`, `key_down`, `key_up` |
 //! | [`windmouse`] | `_wind_mouse_path` and its constants (seedable generator) |
@@ -11,9 +11,9 @@
 //! | [`frames`] | `_OOPIF_PROBE`, `_OOPIF_SESSIONS`, `_frame_world`, `frame_interactive`, `_synthetic_entry`, `_frame_target`, `_descendant_frame_ids`, `_frame_box`, `_deepest_frame_at`, `frame_act` |
 //! | [`focus`] | `_key_session`, `_FOCUS_SUMMARY_JS`, `_focus_summary`, `_key_landing_report` |
 //! | [`dialogs`] | `DIALOG_AUTO_ACCEPT`, `install_dialog_handler`, `reassert_dialog_handler`, `dialog_mode`, `resolve_dialog` |
-//! | [`actions`] | `make_tools`' 24 registry entries (`evaluate` override, `batch`; the `screenshot` slot is WP4's [`ScreenshotAction`](crate::browser::capture::shot::ScreenshotAction)) |
+//! | [`actions`] | `make_tools`' 24 registry entries (`evaluate` override, `batch`; the `screenshot` slot is the capture package's [`ScreenshotAction`](crate::browser::capture::shot::ScreenshotAction)) |
 //! | [`stealth_timer`] | `reset_stealth_timer`, `_report_stealth_delay` |
-//! | [`state`] | `_pyris_mouse_pos`, `_pyris_held_mods` |
+//! | [`state`] | `_meccha_mouse_pos`, `_meccha_held_mods` |
 //! | [`num`] | Python int/float arithmetic for result text |
 
 pub mod keys;
@@ -29,7 +29,7 @@ pub mod stealth_timer;
 pub mod state;
 pub mod num;
 
-pub use actions::{pyris_actions, PyrisAction, PYRIS_ACTION_NAMES, WINDMOUSE_ACTIONS};
+pub use actions::{input_actions, BrowserAction, BROWSER_ACTION_NAMES, WINDMOUSE_ACTIONS};
 pub use dialogs::{
     clear_pending_dialog, closed_popup_messages, install_dialog_handler, last_dialog, pending_dialog,
     reassert_dialog_handler,

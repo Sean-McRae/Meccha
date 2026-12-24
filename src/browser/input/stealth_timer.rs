@@ -1,9 +1,9 @@
-//! Stealth-delay accounting (Part D §1, Part A §3).
+//! Stealth-delay accounting.
 //!
 //! WindMouse's per-tick sleeps and the deliberate holds of `mouse_hold`,
 //! `key_hold` and `key_press` are human-mimicry time, not daemon overhead,
-//! so the latency log (WP7 `control::signals`) records them separately.
-//! Pyris carries the accumulator in a contextvar and mutates the *object*
+//! so the latency log (the control package `control::signals`) records them separately.
+//! The contract carries the accumulator in a contextvar and mutates the *object*
 //! in place so the parent task sees what the dispatched task added; here the
 //! accumulator is a shared handle carried by a task-local:
 //!
@@ -17,7 +17,7 @@
 //! directly in a test). A dispatcher that moves work onto a new task must
 //! wrap it with [`propagate`] so the spawned future keeps the accumulator.
 //!
-//! What is reported (must match Pyris, the latency log depends on it):
+//! What is reported (must match the contract, the latency log depends on it):
 //! `_move_to` and curved `mouse_drag` tick sleeps, `_space_from_last_release`
 //! waits, the `key_press` hold (if non-zero), `mouse_hold`'s *measured* held
 //! time and `key_hold`'s *requested* hold. Not reported: `type_paced`'s
@@ -31,7 +31,7 @@ tokio::task_local! {
     static ACCUMULATOR: StealthAccumulator;
 }
 
-/// pyris: `_StealthAccumulator`: seconds of intentional delay in one request.
+/// Seconds of intentional delay in one request.
 #[derive(Debug, Clone, Default)]
 pub struct StealthAccumulator(Arc<Mutex<f64>>);
 
@@ -51,14 +51,14 @@ impl StealthAccumulator {
     }
 }
 
-/// pyris: `reset_stealth_timer()`: a fresh accumulator for one request.
+/// A fresh accumulator for one request.
 /// Activate it around the dispatch with [`StealthAccumulator::scope`] and
 /// read the *returned* handle afterwards.
 pub fn reset_stealth_timer() -> StealthAccumulator {
     StealthAccumulator::default()
 }
 
-/// pyris: `_report_stealth_delay(seconds)`: add to the active accumulator,
+/// Add to the active accumulator,
 /// if any. Never fails.
 pub fn report_stealth_delay(seconds: f64) {
     let _ = ACCUMULATOR.try_with(|acc| acc.add(seconds));

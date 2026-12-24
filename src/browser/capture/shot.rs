@@ -1,6 +1,5 @@
-//! `GET /shot` (B §6), the visual stagnation tracker (`_visual_track`,
-//! A §3), `_active_url` / `_tab_lost_note`, and the `screenshot` action
-//! override (D §10.3).
+//! `GET /shot`, the visual stagnation tracker, `_active_url` / `_tab_lost_note`, and the `screenshot` action
+//! override.
 
 use super::img::{self, Filter, PngLevel};
 use super::region::{self, Region};
@@ -15,10 +14,10 @@ use serde_json::{json, Map, Value};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// `STATE_SUBSTEP_TIMEOUT` (`PYRIS_STATE_SUBSTEP_TIMEOUT`, default 2 s):
+/// `STATE_SUBSTEP_TIMEOUT` (`MECCHA_BROWSER_STATE_SUBSTEP_TIMEOUT`, default 2 s):
 /// the bound on `_active_url`.
 pub fn state_substep_timeout() -> Duration {
-    let s = std::env::var("PYRIS_STATE_SUBSTEP_TIMEOUT")
+    let s = std::env::var("MECCHA_BROWSER_STATE_SUBSTEP_TIMEOUT")
         .ok()
         .and_then(|v| py_float_parse(&v))
         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -50,7 +49,7 @@ pub fn parse_scale(raw: Option<&str>) -> f64 {
     }
 }
 
-/// pyris: `_flatten_png(data)`: the bytes with any transparency composited
+/// The bytes with any transparency composited
 /// over white, re-encoded as PNG; unchanged when there is no alpha (JPEG
 /// frames pass through) or when the bytes do not decode.
 pub fn flatten_png(data: Vec<u8>) -> Vec<u8> {
@@ -66,7 +65,7 @@ fn flatten_opened(data: Vec<u8>) -> (Vec<u8>, Option<img::Opened>) {
     }
 }
 
-/// pyris: `_upscale(data, scale)`: nearest-neighbour resize to
+/// Nearest-neighbour resize to
 /// `(max(1, round(w*scale)), max(1, round(h*scale)))`, always saved as PNG;
 /// the original bytes if anything fails.
 pub fn upscale(data: Vec<u8>, scale: f64) -> Vec<u8> {
@@ -107,10 +106,10 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// pyris: `_visual_track(data)`: a 128x80 grayscale fingerprint (Pillow
+/// A 128x80 grayscale fingerprint (Pillow
 /// `convert('L').resize((128, 80), BILINEAR)`) compared with the previous
 /// shot's; changed when more than 0.3% of cells moved by over 12 levels.
-/// `None` (Pyris's `{}`, omitted from the body) when the bytes do not
+/// `None` (the contract's `{}`, omitted from the body) when the bytes do not
 /// decode, leaving the state untouched. The fingerprint is kept hex-encoded
 /// in `S['visual']['fp']`.
 pub fn visual_track(state: &DaemonState, data: &[u8]) -> Option<Value> {
@@ -142,7 +141,7 @@ fn track_opened(state: &DaemonState, o: &img::Opened) -> Value {
     })
 }
 
-/// pyris: `_active_url()`: `location.href` of the focused tab, `''` on any
+/// `location.href` of the focused tab, `''` on any
 /// error. The evaluate is bounded (`STATE_SUBSTEP_TIMEOUT`): a renderer
 /// blocked by a manual-mode dialog otherwise hangs it forever.
 pub async fn active_url(page: Option<&Page>) -> String {
@@ -166,7 +165,7 @@ pub async fn active_url(page: Option<&Page>) -> String {
     }
 }
 
-/// pyris: `_tab_lost_note(active)`: set when the page we were driving
+/// Set when the page we were driving
 /// vanished (the last page was a real URL and the active tab is now blank,
 /// `about:` or `chrome:`).
 pub fn tab_lost_note(state: &DaemonState, active: &str) -> Option<String> {
@@ -183,7 +182,7 @@ pub fn tab_lost_note(state: &DaemonState, active: &str) -> Option<String> {
     None
 }
 
-/// pyris: `shot(req)`: `GET /shot`.
+/// `GET /shot`.
 ///
 /// Query: `fresh` (1/true/yes), `clip=x,y,w,h` (viewport CSS px),
 /// `clip_index=N`, `scale=F` (1-8, nearest-neighbour), `quality=N` (1-100,
@@ -286,9 +285,9 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
 }
 
 // ---------------------------------------------------------------------------
-// The `screenshot` action (pyris_input override, D §10.3)
+// The `screenshot` action (the input package override)
 
-/// pyris: the `screenshot` action's description (verbatim).
+/// the `screenshot` action's description (verbatim).
 pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~0.1s) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
 
 /// `time.monotonic_ns()` (CLOCK_MONOTONIC on Linux, as CPython).
@@ -336,7 +335,7 @@ pub fn sanitize_filename(file_name: &str) -> String {
     format!("{name}.{}", ext.to_lowercase())
 }
 
-/// pyris: the `screenshot` action: served from the frame store when it has
+/// the `screenshot` action: served from the frame store when it has
 /// a frame (a JPEG; an explicit `.png` name is re-encoded as a real PNG),
 /// else captured directly; always persisted under the FileSystem dir, with
 /// a unique auto name (monotonic ns + a call counter) when none is given.
@@ -390,7 +389,7 @@ pub async fn screenshot_action(ctx: &ActionCtx, file_name: Option<String>) -> Re
 }
 
 /// The `screenshot` registry action (replaces the browser-use built-in in
-/// its slot); WP3/WP7 register it.
+/// its slot); the input package/the control package register it.
 pub struct ScreenshotAction;
 
 const SCREENSHOT_PARAMS: &[ParamSpec] = &[ParamSpec {

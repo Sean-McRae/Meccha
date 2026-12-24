@@ -117,7 +117,7 @@ fn cases() -> Vec<Case> {
         Case {
             name: "anthropic_unknown_server",
             protocol: Protocol::Anthropic,
-            model: "crucible",
+            model: "my-model",
             routes: vec![],
             config: no_config,
             history: history(None, Some("sig")),

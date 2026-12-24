@@ -660,7 +660,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 turn += 1;
                 strip_due = true;
                 // Messages queued after the model's last step run next, as
-                // their own turn (Claude Code style). After an interrupt they
+                // their own turn. After an interrupt they
                 // return to the composer with any unsent draft instead.
                 loop {
                     let (queued, draft) = crate::input::take_leftover();

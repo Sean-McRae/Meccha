@@ -1,12 +1,12 @@
-//! The 24 Pyris registry entries (Part D §10-§12), in registration order,
-//! with verbatim descriptions and param declarations: [`pyris_actions`].
+//! The 24 custom registry entries, in registration order,
+//! with verbatim descriptions and param declarations: [`input_actions`].
 //! Two of them override browser-use built-ins of the same name
 //! (`screenshot`, `evaluate`); `batch` runs its steps through
 //! [`ActDispatch`].
 //!
-//! Each entry is a [`PyrisAction`]: `run` reads its params with [`Args`]
+//! Each entry is a [`BrowserAction`]: `run` reads its params with [`Args`]
 //! (defaults filled from the declaration, pydantic-style lax coercion) and
-//! calls the named Rust port of the Pyris function.
+//! calls the named function.
 
 use super::super::pyfmt::{py_float, py_float_str, py_json, py_repr, py_round_int, py_str, truthy};
 use super::frames::py_type as py_type_name;
@@ -28,13 +28,13 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-/// pyris: `_WINDMOUSE_ACTIONS`: the steps `batch(fast=true)` forces straight.
+/// The steps `batch(fast=true)` forces straight.
 pub const WINDMOUSE_ACTIONS: &[&str] = &["mouse_move", "mouse_click", "mouse_down", "mouse_up", "mouse_drag", "mouse_hold"];
 
 type RunFn = for<'a> fn(&'a ActionCtx, Args) -> BoxFuture<'a, Result<ActionResult, ActionError>>;
 
-/// One Pyris registry entry.
-pub struct PyrisAction {
+/// One contract registry entry.
+pub struct BrowserAction {
     pub name: &'static str,
     pub description: &'static str,
     pub params: &'static [ParamSpec],
@@ -42,7 +42,7 @@ pub struct PyrisAction {
     run: RunFn,
 }
 
-impl Action for PyrisAction {
+impl Action for BrowserAction {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -234,38 +234,33 @@ const fn p(name: &'static str, kind: ParamKind, optional: bool, default: Option<
 }
 
 // ---------------------------------------------------------------------------
-// Descriptions and params (generated from pyris_input.py, verbatim)
+// Descriptions and params (generated from the input package, verbatim)
 
-/// pyris: `viewport_size`'s description, verbatim.
 pub const VIEWPORT_SIZE_DESCRIPTION: &str = "Report viewport size in pixels (the coordinate space for all mouse actions).";
 pub const VIEWPORT_SIZE_PARAMS: &[ParamSpec] = &[
 ];
 
-/// pyris: `stop_loading`'s description, verbatim.
 pub const STOP_LOADING_DESCRIPTION: &str = "Recover a wedged session WITHOUT restarting it: abort any in-flight navigation (CDP Page.stopLoading), interrupt a currently-running script that is hogging the page's JS thread (CDP Runtime.terminateExecution), and dismiss a blocking JS dialog (alert/confirm/beforeunload). Use when /state or other reads time out because an unresponsive page is jamming the browser event bus -- either an ad-redirect loop that never settles (a stuck navigation) OR a heavy/hostile page whose own script (ad auctions, trackers, consent scripts) is pegging its JS thread so hard that nothing needing that thread (DOM reads, screenshots) can get a turn, even though nothing is still loading. This issues DIRECT CDP calls, which bypass the event bus, so it works even while the bus is stuck.";
 pub const STOP_LOADING_PARAMS: &[ParamSpec] = &[
 ];
 
-/// pyris: `screenshot`'s description, verbatim (the slot is served by WP4's
+/// `screenshot`'s description, verbatim (the slot is served by the capture package's
 /// action; `registry_order_and_flags` checks it still matches).
 pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~0.1s) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
 pub const SCREENSHOT_PARAMS: &[ParamSpec] = &[
     p("file_name", ParamKind::Str, true, Some("null")),
 ];
 
-/// pyris: `evaluate`'s description, verbatim.
 pub const EVALUATE_DESCRIPTION: &str = "Execute browser JavaScript. Best practice: wrap in IIFE (function(){...})() with try-catch for safety. Use ONLY browser APIs (document, window, DOM). NO Node.js APIs (fs, require, process). Example: (function(){try{const el=document.querySelector('#id');return el?el.value:'not found'}catch(e){return 'Error: '+e.message}})() Avoid comments. Use for hover, drag, zoom, custom selectors, extract/filter links, or analysing page structure. IMPORTANT: Shadow DOM elements with [index] markers can be clicked directly with click(index) -- do NOT use evaluate() to click them. Only use evaluate for shadow DOM elements that are NOT indexed. Limit output size. Thrown errors (even without a try-catch) report the real message/stack, not just \"Uncaught\". Runs in the SAME JS execution context across every evaluate/`/js` call for the life of the page (reset only by navigation) -- a bare top-level `const x = ...`/`let x = ...` on a second call throws `SyntaxError: Identifier already declared`. Always wrap in an IIFE `(function(){...})()` to avoid this, unless you intend state (a helper function, a counter) to persist for later calls.";
 pub const EVALUATE_PARAMS: &[ParamSpec] = &[
     p("code", ParamKind::Str, false, None),
 ];
 
-/// pyris: `element_bounds`'s description, verbatim.
 pub const ELEMENT_BOUNDS_DESCRIPTION: &str = "Viewport bounding box of an indexed element: {x,y,w,h,cx,cy} in viewport px (the coordinate space for mouse actions), plus frame context. cx/cy are the TRUE center (unclamped). Works inside iframes and closed shadow roots — the geometry a blank screenshot cannot show.";
 pub const ELEMENT_BOUNDS_PARAMS: &[ParamSpec] = &[
     p("index", ParamKind::Int, false, None),
 ];
 
-/// pyris: `mouse_move`'s description, verbatim.
 pub const MOUSE_MOVE_DESCRIPTION: &str = "Move the real mouse to an indexed element (index), a cross-origin frame element (frame_id+selector), or viewport pixel (x,y). For hover menus, canvas, custom widgets. Travels a human-like curved path from the last known cursor position by default; straight=True jumps instantly.";
 pub const MOUSE_MOVE_PARAMS: &[ParamSpec] = &[
     p("x", ParamKind::Int, true, Some("null")),
@@ -276,7 +271,6 @@ pub const MOUSE_MOVE_PARAMS: &[ParamSpec] = &[
     p("straight", ParamKind::Bool, false, Some("false")),
 ];
 
-/// pyris: `mouse_click`'s description, verbatim.
 pub const MOUSE_CLICK_DESCRIPTION: &str = "Real mouse click on an indexed element (index), a cross-origin frame element (frame_id+selector), or at viewport pixel (x,y). button: left|right|middle. clicks: 2 for double-click. Approaches on a human-like curved path by default; straight=True jumps instantly. modifiers: any of alt/ctrl/meta/shift (e.g. modifiers=[\"shift\"] for a shift-click) -- folded with any key_down you currently have held.";
 pub const MOUSE_CLICK_PARAMS: &[ParamSpec] = &[
     p("x", ParamKind::Int, true, Some("null")),
@@ -290,7 +284,6 @@ pub const MOUSE_CLICK_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-/// pyris: `wait_for_visual_change`'s description, verbatim.
 pub const WAIT_FOR_VISUAL_CHANGE_DESCRIPTION: &str = "Wait for a VISUAL change at a point/region, returning the moment it happens instead of needing a poll-and-decide round-trip per check. For ANY \"react to a visible cue\" situation on any site -- a reaction-time test turning green, a loading spinner disappearing, a button becoming enabled, a countdown finishing -- since this samples raw rendered pixels server-side on a tight internal loop, not DOM state, so it works regardless of how the site implements the change (CSS class, inline style, canvas redraw, video). Target an indexed element (index) or a viewport point (x,y, optionally w,h for a region average instead of one pixel). threshold (0-255, default 30) is how much average color difference counts as \"changed\" -- raise it on a site with visual noise (ads, animations) to avoid a false positive, lower it to catch a subtle change. timeout_seconds (default 10, capped at 30, matching mouse_hold/key_hold's cap) bounds the wait. Returns changed (bool), elapsed_ms, and the sampled color before/after -- combine with mouse_click/key_press in one `batch` call to react at the moment of change, not a model-reasoning-loop later.";
 pub const WAIT_FOR_VISUAL_CHANGE_PARAMS: &[ParamSpec] = &[
     p("index", ParamKind::Int, true, Some("null")),
@@ -303,7 +296,6 @@ pub const WAIT_FOR_VISUAL_CHANGE_PARAMS: &[ParamSpec] = &[
     p("poll_ms", ParamKind::Int, false, Some("80")),
 ];
 
-/// pyris: `mouse_down`'s description, verbatim.
 pub const MOUSE_DOWN_DESCRIPTION: &str = "Press mouse button down on an indexed element (index), a cross-origin frame element (frame_id+selector), or at (x,y) and leave it held (for drag sequences). Approaches on a human-like curved path by default; straight=True jumps instantly. modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held.";
 pub const MOUSE_DOWN_PARAMS: &[ParamSpec] = &[
     p("x", ParamKind::Int, true, Some("null")),
@@ -316,7 +308,6 @@ pub const MOUSE_DOWN_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-/// pyris: `mouse_up`'s description, verbatim.
 pub const MOUSE_UP_DESCRIPTION: &str = "Release mouse button on an indexed element (index), a cross-origin frame element (frame_id+selector), or at (x,y). Approaches on a human-like curved path by default; straight=True jumps instantly. modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held.";
 pub const MOUSE_UP_PARAMS: &[ParamSpec] = &[
     p("x", ParamKind::Int, true, Some("null")),
@@ -329,7 +320,6 @@ pub const MOUSE_UP_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-/// pyris: `mouse_drag`'s description, verbatim.
 pub const MOUSE_DRAG_DESCRIPTION: &str = "Drag between two points, each an indexed element (index1/index2), coords (x1,y1 / x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair for a target inside a cross-origin frame the indexed DOM cannot enumerate (e.g. a drag source/target that only has mouse handlers, not a click listener, so it is correctly absent from the click-indexed list -- same resolver mouse_click/mouse_down/mouse_up already use for this, see GET /frames for frame_id), with intermediate moves. For drag-drop AND game swipes. The drag itself travels a human-like curved path by default; straight=True keeps the old fixed-`steps` straight-line interpolation (still needed if a drop target only responds to perfectly steady dragover events). modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held. Raw mouse events only -- for a REAL HTML5 drag (dragstart/dragover/drop), see drag_native instead.";
 pub const MOUSE_DRAG_PARAMS: &[ParamSpec] = &[
     p("x1", ParamKind::Int, true, Some("null")),
@@ -347,7 +337,6 @@ pub const MOUSE_DRAG_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-/// pyris: `drag_native`'s description, verbatim.
 pub const DRAG_NATIVE_DESCRIPTION: &str = "REAL HTML5 drag-and-drop (spec #46) between two points, each an indexed element (index1/index2), coords (x1,y1/x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair -- same target resolver mouse_drag uses, see GET /frames. Unlike mouse_drag (which only ever dispatches raw mouse events -- no dragstart/dragover/drop at all), this drives Chromium's own HTML5 drag machinery via CDP Input.setInterceptDrags + Input.dispatchDragEvent, with a synthesized DataTransfer (one text/plain item) fed into every dragEnter/dragOver/drop -- for draggable=\"true\" sources and drop zones that only respond to the real drag event family. steps (default 10) is the number of intermediate dragOver points between the two ends. Interception is always disabled again before returning, including on failure, so it is never left armed.";
 pub const DRAG_NATIVE_PARAMS: &[ParamSpec] = &[
     p("x1", ParamKind::Int, true, Some("null")),
@@ -363,7 +352,6 @@ pub const DRAG_NATIVE_PARAMS: &[ParamSpec] = &[
     p("selector2", ParamKind::Str, true, Some("null")),
 ];
 
-/// pyris: `mouse_hold`'s description, verbatim.
 pub const MOUSE_HOLD_DESCRIPTION: &str = "Press and HOLD a mouse button for N seconds in ONE atomic call, then release — approaching on the same human-like curved path as mouse_click/mouse_down (see straight), with human-like micro-jitter while held. Target an indexed element (index), a cross-origin frame element (frame_id+selector), or raw coords (x,y). button: left|right|middle. seconds capped at 30. For Press & Hold human challenges and held-button canvas targets. Reports actual held duration. modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held.";
 pub const MOUSE_HOLD_PARAMS: &[ParamSpec] = &[
     p("seconds", ParamKind::Float, false, Some("1.0")),
@@ -377,7 +365,6 @@ pub const MOUSE_HOLD_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-/// pyris: `mouse_wheel`'s description, verbatim.
 pub const MOUSE_WHEEL_DESCRIPTION: &str = "Mouse wheel at (x,y): deltaY>0 scrolls down, deltaX>0 scrolls right. Scroll-chains into whichever frame (same-origin or a cross-origin OOPIF) actually owns the point under (x,y) first, same as a real mouse hovering a nested scrollable iframe, before falling back to the top-level page.";
 pub const MOUSE_WHEEL_PARAMS: &[ParamSpec] = &[
     p("x", ParamKind::Int, false, None),
@@ -386,7 +373,6 @@ pub const MOUSE_WHEEL_PARAMS: &[ParamSpec] = &[
     p("dy", ParamKind::Int, false, Some("0")),
 ];
 
-/// pyris: `touch_swipe`'s description, verbatim.
 pub const TOUCH_SWIPE_DESCRIPTION: &str = "Touch swipe gesture from (x1,y1) to (x2,y2). Use for touch-only canvas games (2048 etc.) where mouse events are ignored.";
 pub const TOUCH_SWIPE_PARAMS: &[ParamSpec] = &[
     p("x1", ParamKind::Int, false, None),
@@ -396,7 +382,6 @@ pub const TOUCH_SWIPE_PARAMS: &[ParamSpec] = &[
     p("steps", ParamKind::Int, false, Some("8")),
 ];
 
-/// pyris: `touch_tap`'s description, verbatim.
 pub const TOUCH_TAP_DESCRIPTION: &str = "Trusted single touch tap at viewport pixel (x,y) or on an indexed element (index) — the touch sibling of mouse_click. Use for touch-only canvases and overlays that ignore mouse events (mobile UIs, emulator button pads, kiosk widgets).";
 pub const TOUCH_TAP_PARAMS: &[ParamSpec] = &[
     p("x", ParamKind::Int, true, Some("null")),
@@ -404,7 +389,6 @@ pub const TOUCH_TAP_PARAMS: &[ParamSpec] = &[
     p("index", ParamKind::Int, true, Some("null")),
 ];
 
-/// pyris: `key_press`'s description, verbatim.
 pub const KEY_PRESS_DESCRIPTION: &str = "Press a key or chord. key: any single char, or a named key — the full list is advertised by /start under \"keys\" (arrows, enter, escape, tab, backspace, space, delete, insert, home, end, pageup, pagedown, f1-f12, shift, control, alt, meta, capslock, and named punctuation). modifiers: any of alt/ctrl/meta/shift (e.g. key=a modifiers=[ctrl] for Ctrl+A). frame_id (from GET /frames, + optional selector) delivers the key INTO that frame -- a game/emulator/editor inside an iframe -- focusing it first; the result reports what had focus when the key landed, so a key that went nowhere is visible. The key is held for one page frame plus margin (so a frame-polling game loop always sees it; 40ms when the page's frame rate is unknown); hold_ms=N forces a timed hold, 0 an instant tap.";
 pub const KEY_PRESS_PARAMS: &[ParamSpec] = &[
     p("key", ParamKind::Str, false, None),
@@ -415,7 +399,6 @@ pub const KEY_PRESS_PARAMS: &[ParamSpec] = &[
     p("release_ms", ParamKind::Float, false, Some("20")),
 ];
 
-/// pyris: `type_paced`'s description, verbatim.
 pub const TYPE_PACED_DESCRIPTION: &str = "Type a full text string with REALISTIC internal pacing between keystrokes, dispatched ENTIRELY server-side in ONE call -- for any site whose own \"too many pauses\"/inactivity-reset timing would be tripped by the real HTTP round-trip gap BETWEEN separate send_keys/key_press calls. Confirmed live, 2026-10-26: a typing-speed test site reset repeatedly from exactly that inter-call gap, even with zero diagnostic calls between batches -- not from typing speed itself, and not fixable by typing faster/more carefully from the caller side, since the gap is inherent to issuing separate tool calls at all. Dispatches real per-character keydown/keyup events (the same trusted CDP events key_press uses, not a single bulk insertText), so a site tracking individual keystrokes (a WPM counter, a game) sees genuine keystroke-level events -- just with no agent-reasoning-loop gap between them. Types into whatever already has focus -- click/focus the field first (a separate click, or the same `batch` call) the same as any other typing action. IMPORTANT: pass the WHOLE available passage in ONE call, not several smaller calls -- confirmed live, a gap between two separate type_paced calls (e.g. a screenshot taken in between) re-triggers the exact same inactivity-reset this action exists to avoid, just at the inter-call level instead of the inter-character level. cps (characters per second, default 20) sets timing -- confirmed live, 2026-10-26, against a real typing-speed test: 20 cps was clean with zero errors; 25-30 cps produced real dropped/merged keystrokes (a dispatch-reliability ceiling, not site detection -- the same test never flagged 20 cps as \"too fast\", only inactivity gaps ever triggered a reset) -- do not raise this above the 24 cap without first re-verifying accuracy the same way. jitter_pct (default 25) adds small per-character randomness so spacing is not perfectly uniform (a mechanical giveaway some sites flag). Returns chars_typed/chars_requested/elapsed_ms/landing; an unmappable character is skipped (not aborted) and chars_typed will be lower than chars_requested, visible in the result rather than silently wrong. `landing` reports what actually had focus when typing started (as key_press/key_hold already do), so a frame_id+selector that resolved to nothing/the wrong element is visible from the result itself, not just a downstream side-effect check. Never clears existing text or repositions the caret -- it types wherever the real browser caret already is, same as a human typing into that field would. To guarantee end-of-text insertion (or a clean field), clear first with input{clear:true} or send an explicit End key via key_press before calling this.";
 pub const TYPE_PACED_PARAMS: &[ParamSpec] = &[
     p("text", ParamKind::Str, false, None),
@@ -425,7 +408,6 @@ pub const TYPE_PACED_PARAMS: &[ParamSpec] = &[
     p("selector", ParamKind::Str, true, Some("null")),
 ];
 
-/// pyris: `key_hold`'s description, verbatim.
 pub const KEY_HOLD_DESCRIPTION: &str = "Hold a key down for N seconds then release (e.g. hold ArrowRight 2s in a game). Capped at 30s. frame_id (+ optional selector) delivers it into that frame, as key_press.";
 pub const KEY_HOLD_PARAMS: &[ParamSpec] = &[
     p("key", ParamKind::Str, false, None),
@@ -434,7 +416,6 @@ pub const KEY_HOLD_PARAMS: &[ParamSpec] = &[
     p("selector", ParamKind::Str, true, Some("null")),
 ];
 
-/// pyris: `key_down`'s description, verbatim.
 pub const KEY_DOWN_DESCRIPTION: &str = "Press a key or modifier DOWN and leave it held -- unlike key_hold, this does NOT auto-release; the key (or alt/ctrl/meta/shift) stays down until a matching key_up, and in the meantime applies automatically to every OTHER mouse/key action issued (a held shift makes the next mouse_click report shiftKey, with no modifiers param needed on that call) -- the session-level counterpart to the one-shot `modifiers` list other actions accept. modifiers: any of alt/ctrl/meta/shift to set on THIS keyDown itself (in addition to whatever is already held). IMPORTANT: a key_down with no matching key_up leaves that key/modifier stuck held for the rest of the session -- always pair it with key_up (a try/finally shape, or inside one `batch` call), especially for a modifier, or every later action will carry it unintentionally.";
 pub const KEY_DOWN_PARAMS: &[ParamSpec] = &[
     p("key", ParamKind::Str, false, None),
@@ -443,7 +424,6 @@ pub const KEY_DOWN_PARAMS: &[ParamSpec] = &[
     p("selector", ParamKind::Str, true, Some("null")),
 ];
 
-/// pyris: `key_up`'s description, verbatim.
 pub const KEY_UP_DESCRIPTION: &str = "Release a key previously pressed with key_down (or clear a held modifier). Dispatches ONE keyUp; does nothing to any OTHER key/modifier still held.";
 pub const KEY_UP_PARAMS: &[ParamSpec] = &[
     p("key", ParamKind::Str, false, None),
@@ -451,20 +431,17 @@ pub const KEY_UP_PARAMS: &[ParamSpec] = &[
     p("selector", ParamKind::Str, true, Some("null")),
 ];
 
-/// pyris: `dialog_mode`'s description, verbatim.
 pub const DIALOG_MODE_DESCRIPTION: &str = "Switch this session's JS-dialog (alert/confirm/prompt/beforeunload) handling: \"auto\" (the default, and the ONLY behavior before this action existed) resolves a dialog the instant it opens -- alert/confirm accepted, prompt dismissed (there is nothing to supply it); \"manual\" instead leaves it open until resolve_dialog runs, surfaced meanwhile as GET /state's pending_dialog {type,message}. Switching modes does not retroactively affect a dialog already resolved.";
 pub const DIALOG_MODE_PARAMS: &[ParamSpec] = &[
     p("mode", ParamKind::Str, false, None),
 ];
 
-/// pyris: `resolve_dialog`'s description, verbatim.
 pub const RESOLVE_DIALOG_DESCRIPTION: &str = "Resolve the dialog GET /state currently reports under pending_dialog (only ever non-null in manual dialog_mode): accept (default True) clicks OK/Allow, False clicks Cancel; text supplies the value typed into a \"prompt\" dialog's input (ignored for alert/confirm -- they have no input to fill). Errors if no dialog is currently pending.";
 pub const RESOLVE_DIALOG_PARAMS: &[ParamSpec] = &[
     p("accept", ParamKind::Bool, false, Some("true")),
     p("text", ParamKind::Str, true, Some("null")),
 ];
 
-/// pyris: `batch`'s description, verbatim.
 pub const BATCH_DESCRIPTION: &str = "Run an ORDERED list of other /act actions in ONE HTTP + CDP round-trip -- steps=[{\"action\":\"...\", \"params\":{...}}, ...], same action names and params shapes a normal /act call uses. Cuts round-trip count for a multi-step gesture (a paint stroke, a short sequence of game inputs). Aborts on the FIRST step that errors; the response always reports a status array covering every step actually attempted (steps after an abort are never run). Stealth timing (the WindMouse human-motion curve + jitter already built into mouse_move/click/down/up/drag) is preserved between steps by default -- exactly as if each step had been issued as its own /act call; fast=true opts out of it for this call (forces an instant straight-line move) when evasion does not matter.";
 pub const BATCH_PARAMS: &[ParamSpec] = &[
     p("steps", ParamKind::List, false, None),
@@ -474,7 +451,7 @@ pub const BATCH_PARAMS: &[ParamSpec] = &[
 // ---------------------------------------------------------------------------
 // viewport_size, stop_loading
 
-/// pyris: `viewport_size`: `viewport {w}x{h}` (the layout viewport).
+/// `viewport {w}x{h}` (the layout viewport).
 pub async fn viewport_size(ctx: &ActionCtx) -> Result<ActionResult, ActionError> {
     let (vw, vh) = main_viewport(&ctx.page).await?;
     Ok(ActionResult::content(format!("viewport {vw}x{vh}")))
@@ -483,7 +460,7 @@ pub async fn viewport_size(ctx: &ActionCtx) -> Result<ActionResult, ActionError>
 /// How long `stop_loading` waits for `Runtime.terminateExecution`.
 const TERMINATE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// pyris: `stop_loading`: recover a wedged session without restarting it:
+/// Recover a wedged session without restarting it:
 /// `Page.stopLoading`, `Runtime.terminateExecution`, and dismissing a
 /// blocking dialog (clearing a manual-mode `pending_dialog`). Direct CDP
 /// calls on the active target, no foregrounding.
@@ -499,7 +476,7 @@ pub async fn stop_loading(ctx: &ActionCtx) -> Result<ActionResult, ActionError> 
     // closes), which would stall step 3, the dialog dismissal, for the
     // whole command timeout. A busy script answers at once (V8 interrupts
     // it at its next safepoint). A timeout counts as an exception: nothing
-    // is reported, as in Pyris.
+    // is reported, as in the contract.
     if cdp
         .send_timeout("Runtime.terminateExecution", Value::Null, Some(sid), TERMINATE_TIMEOUT)
         .await
@@ -523,8 +500,8 @@ pub async fn stop_loading(ctx: &ActionCtx) -> Result<ActionResult, ActionError> 
 }
 
 // ---------------------------------------------------------------------------
-// screenshot: WP4's [`ScreenshotAction`] fills this registry slot (see
-// [`pyris_actions`]).
+// screenshot: the capture package's [`ScreenshotAction`] fills this registry slot (see
+// [`input_actions`]).
 
 // ---------------------------------------------------------------------------
 // evaluate
@@ -609,7 +586,7 @@ pub fn py_json_unicode(v: &Value) -> String {
 /// The CDP deadline for `evaluate`'s one command (effectively none).
 const EVALUATE_CDP_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
-/// pyris: the `evaluate` override: browser-use's own evaluate, except a
+/// the `evaluate` override: browser-use's own evaluate, except a
 /// thrown error reports `exceptionDetails.exception.description` (the real
 /// message and stack) instead of the bare `Uncaught`. Success handling
 /// (value text, `data:image` extraction into `metadata.images`, the 20000
@@ -617,7 +594,7 @@ const EVALUATE_CDP_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 pub async fn evaluate(ctx: &ActionCtx, code: &str) -> Result<ActionResult, ActionError> {
     let validated = validate_and_fix_javascript(code);
     // No CDP-level deadline of its own (an awaited promise may take long):
-    // the dispatcher's action timeout bounds it, as in Pyris.
+    // the dispatcher's action timeout bounds it, as in the contract.
     let r = match ctx
         .page
         .cdp()
@@ -700,10 +677,10 @@ pub async fn evaluate(ctx: &ActionCtx, code: &str) -> Result<ActionResult, Actio
 // ---------------------------------------------------------------------------
 // element_bounds, wait_for_visual_change
 
-/// pyris: `element_bounds`: `{x, y, w, h, cx, cy, frame_target_id,
+/// `{x, y, w, h, cx, cy, frame_target_id,
 /// frame_id}` (+ `synthetic`, `selector` for a synthetic index): the true
 /// border box in viewport px and its unclamped center. Numbers keep the
-/// types CDP sent (see the open-item note in the WP3 tests).
+/// types CDP sent (see the open-item note in the the input package tests).
 pub async fn element_bounds(ctx: &ActionCtx, index: i64) -> Result<ActionResult, ActionError> {
     let synthetic = index >= SYNTHETIC_BASE as i64;
     let node = if synthetic {
@@ -741,7 +718,7 @@ pub async fn element_bounds(ctx: &ActionCtx, index: i64) -> Result<ActionResult,
     Ok(ActionResult::content(py_json(&payload)))
 }
 
-/// Pyris's `_sample()` reduction: the capture decoded (WP4's Pillow-exact
+/// The contract's `_sample()` reduction: the capture decoded (the capture package's Pillow-exact
 /// decoder) and converted to RGB, then each channel's mean over all pixels.
 fn mean_rgb(data: &[u8]) -> Result<[f64; 3], ActionError> {
     let o = img::open(data).map_err(|e| ActionError::new(e.type_name, e.message))?;
@@ -756,7 +733,7 @@ fn mean_rgb(data: &[u8]) -> Result<[f64; 3], ActionError> {
     Ok(sum.map(|c| c / n))
 }
 
-/// pyris: `wait_for_visual_change`: block until the average color at a
+/// Block until the average color at a
 /// point/region changes by `threshold` (0-255) or `timeout_seconds`
 /// (clamped to [0.1, 30]) passes. Fast path: the pushed-frame store
 /// (`FrameSource::frame_wait_change`); otherwise a clipped PNG capture loop
@@ -833,7 +810,7 @@ pub async fn wait_for_visual_change(
 // ---------------------------------------------------------------------------
 // batch
 
-/// pyris: `batch`: run `steps` in order through the daemon's step dispatcher
+/// Run `steps` in order through the daemon's step dispatcher
 /// (the same path a lone /act takes), aborting on the first failing step.
 /// `fast=true` forces `straight=true` on WindMouse actions. A step
 /// `timeout` that is truthy is passed through (`None` = the dispatcher's
@@ -1057,7 +1034,7 @@ run_fn!(run_batch, |ctx, a| {
 });
 
 fn entry(name: &'static str, description: &'static str, params: &'static [ParamSpec], run: RunFn) -> Arc<dyn Action> {
-    Arc::new(PyrisAction {
+    Arc::new(BrowserAction {
         name,
         description,
         params,
@@ -1066,16 +1043,16 @@ fn entry(name: &'static str, description: &'static str, params: &'static [ParamS
     })
 }
 
-/// pyris: the registry entries `make_tools` adds, in registration order
+/// the registry entries `make_tools` adds, in registration order
 /// (24). `evaluate` is the only one with `terminates_sequence`.
-pub fn pyris_actions() -> Vec<Arc<dyn Action>> {
+pub fn input_actions() -> Vec<Arc<dyn Action>> {
     vec![
         entry("viewport_size", VIEWPORT_SIZE_DESCRIPTION, VIEWPORT_SIZE_PARAMS, run_viewport_size),
         entry("stop_loading", STOP_LOADING_DESCRIPTION, STOP_LOADING_PARAMS, run_stop_loading),
-        // The built-in slot, filled by WP4's action (Pyris's override: same
+        // The built-in slot, filled by the capture package's action (the contract's override: same
         // name, description and params).
         Arc::new(ScreenshotAction),
-        Arc::new(PyrisAction {
+        Arc::new(BrowserAction {
             name: "evaluate",
             description: EVALUATE_DESCRIPTION,
             params: EVALUATE_PARAMS,
@@ -1111,7 +1088,7 @@ pub fn pyris_actions() -> Vec<Arc<dyn Action>> {
 }
 
 /// The registry names in registration order.
-pub const PYRIS_ACTION_NAMES: &[&str] = &[
+pub const BROWSER_ACTION_NAMES: &[&str] = &[
     "viewport_size",
     "stop_loading",
     "screenshot",
@@ -1145,9 +1122,9 @@ mod tests {
 
     #[test]
     fn registry_order_and_flags() {
-        let a = pyris_actions();
+        let a = input_actions();
         let names: Vec<&str> = a.iter().map(|x| x.name()).collect();
-        assert_eq!(names, PYRIS_ACTION_NAMES);
+        assert_eq!(names, BROWSER_ACTION_NAMES);
         assert_eq!(a.len(), 24);
         let term: Vec<&str> = a.iter().filter(|x| x.terminates_sequence()).map(|x| x.name()).collect();
         assert_eq!(term, vec!["evaluate"]);

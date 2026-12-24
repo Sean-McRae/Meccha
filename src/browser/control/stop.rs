@@ -1,4 +1,4 @@
-//! Teardown (Part A §18 `/stop`, §19): `/stop` always finishes, the engine
+//! Teardown: `/stop` always finishes, the engine
 //! kill is bounded (20 s, then SIGKILL by `--user-data-dir`), the owned
 //! profile directory is removed, and a daemon that starts after a crash
 //! sweeps what its predecessor left behind.
@@ -13,15 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// pyris: `_kill_session_bounded`'s default.
+/// `_kill_session_bounded`'s default.
 pub const KILL_TIMEOUT_S: f64 = 20.0;
 
-/// pyris: `_OWNED_PROFILE_MARKER` for a daemon on `port`.
+/// `_OWNED_PROFILE_MARKER` for a daemon on `port`.
 pub fn owned_profile_marker(port: u16) -> String {
-    format!("browser-use-user-data-dir-pyris-{port}-")
+    format!("meccha-browser-profile-{port}-")
 }
 
-/// pyris: `_cleanup_owned_profile_dir`: remove the profile this daemon
+/// Remove the profile this daemon
 /// created (never the persistent one).
 pub fn cleanup_owned_profile_dir(state: &DaemonState) {
     let dir = state.session.lock().unwrap().owned_profile_dir.take();
@@ -30,7 +30,7 @@ pub fn cleanup_owned_profile_dir(state: &DaemonState) {
     }
 }
 
-/// Run every teardown hook (pyris: `_teardown_screencast`, plus whatever a
+/// Run every teardown hook (Plus whatever a
 /// package flushes before the browser goes).
 pub async fn run_teardown(state: &Arc<DaemonState>) {
     for h in state.ext::<Wiring>().teardown() {
@@ -38,7 +38,7 @@ pub async fn run_teardown(state: &Arc<DaemonState>) {
     }
 }
 
-/// pyris: `_kill_session_bounded(timeout)`: wait at most `timeout` for the
+/// Wait at most `timeout` for the
 /// dispatch lock and at most `timeout` for the engine's kill, then SIGKILL
 /// the Chrome tree by its profile dir; the session is dropped regardless.
 pub async fn kill_session_bounded(state: &Arc<DaemonState>, timeout: f64) {
@@ -55,7 +55,7 @@ pub async fn kill_session_bounded(state: &Arc<DaemonState>, timeout: f64) {
     }
     let kill = async {
         // browser-use's `session.kill()` dispatches BrowserStopEvent first
-        // (WP6 writes the HAR there).
+        // (the net package writes the HAR there).
         for h in state.ext::<Wiring>().on_stop() {
             h(state.clone()).await;
         }
@@ -79,7 +79,7 @@ pub async fn kill_session_bounded(state: &Arc<DaemonState>, timeout: f64) {
     drop(held);
 }
 
-/// pyris: `stop` (POST /stop): always succeeds once admitted.
+/// Always succeeds once admitted.
 pub async fn stop(state: Arc<DaemonState>, _req: Request) -> Response {
     let _session = state.locks.session.lock().await;
     run_teardown(&state).await;
@@ -135,8 +135,8 @@ fn kill_processes_with_arg(_needle: &str) -> usize {
     0
 }
 
-/// pyris: `_sweep_orphaned_profile_dirs` (startup only). On a port: remove
-/// every `<tmp>/browser-use-user-data-dir-pyris-<PORT>-*`, SIGKILL the
+/// On a port: remove
+/// every `<tmp>/meccha-browser-profile-<PORT>-*`, SIGKILL the
 /// processes carrying that marker and the Chrome left on the persistent
 /// profile. In-process: the core's pid-scoped sweep (other live Meccha
 /// processes and their browsers are never touched).
@@ -169,7 +169,7 @@ pub fn sweep_orphaned_profile_dirs(naming: &ProfileNaming, tmp: &Path, persisten
     }
 }
 
-/// The persistent profile (`PYRIS_PROFILE_DIR/browser-use-user-data-dir-persistent`)
+/// The persistent profile (`MECCHA_BROWSER_PROFILE_DIR/browser-use-user-data-dir-persistent`)
 /// when one is configured.
 pub fn persistent_profile(state: &DaemonState) -> Option<PathBuf> {
     match &state.browser.config().profile {

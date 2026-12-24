@@ -1387,8 +1387,8 @@ heading is unchanged so the tier table still finds it:
 - Completeness before depth (step-back prompting, generated knowledge,
   Plan-and-Solve): first walk the field's whole pipeline from preparation to
   finishing, name each stage's fundamentals even when they seem obvious, and
-  spread depth evenly before going deep on one part. The owner's trigger
-  was an answer that opened with one clever insight and skipped whole
+  spread depth evenly before going deep on one part. The failure this
+  prevents is an answer that opens with one clever insight and skips whole
   stages.
 - Proportion is explicit, thinking included: small work gets that judgment
   silently, a short answer and no checklist deliberation; the plan is
@@ -1436,9 +1436,7 @@ subagent runs the loop on one question and returns the answer, the plan step
 it changes, findings as `claim — "quote" — URL`, where prior work left off
 and the most promising extensions, caveats and open questions; it has
 FieldNotes. The security auditor starts from seeds: advisories, past bugs
-and their fix commits, sibling code paths. Sources and ranking:
-`~/src-ref/wave3/researcher.md`; for the expert stance,
-`~/src-ref/wave3/expert-craft.md`. The hidden mission rubric
+and their fix commits, sibling code paths. The hidden mission rubric
 (`autonomy::rubric`) checks each criterion the way a demanding
 professional of its field would, supplying the field's standards where the
 criterion states none: the stages of its pipeline that the result involves,
@@ -1538,7 +1536,7 @@ contract (sources required, condensed rewrites).
     DuckDuckGo HTML;
   - arXiv beside them for paper questions, never instead of an engine.
 
-  The order is the measured one (docs/VERIFICATION.md). Bing RSS and Mojeek
+  The order is the measured one. Bing RSS and Mojeek
   are only used when `backends` names them: their robots.txt keeps programs
   off `/search`, Bing answers programs with pages about the query's first
   word or two, and Mojeek answers with a CAPTCHA. So is You.com
@@ -3115,8 +3113,7 @@ least-privilege defaults with a one-key grant, an audit trail, and
 recovery, and they sit beside the permission modes. Bypass mode the user
 chose (their own flag or config) stays a true bypass; a repository can never
 choose it for them. The code lives in `src/security/`; edits elsewhere are
-small hooks into it. The threat model and the audit it answers are in
-`docs/VERIFICATION.md` (Unreleased — security).
+small hooks into it. The threat model is part of this section.
 
 **Workspace trust (`security::trust`).** A folder's control files
 (`.meccha/settings*.json`, `.meccha/mcp.json`, `.mcp.json`, and the agents,
@@ -3436,8 +3433,7 @@ MCP tools through ToolSearch too.
 At session start the fixed prefix (system prompt plus the tool list exactly
 as the registry builds it) is measured for each tier, and the largest one
 whose prefix fits `limits.prefix_budget_pct` (15%) of the window and whose
-tools fit `limits.tool_budget_pct` (10%, the share at which Claude Code
-starts deferring) is used, the smallest when none fits. That folds in two
+tools fit `limits.tool_budget_pct` (10%) is used, the smallest when none fits. That folds in two
 earlier rules: "no chosen tool set and the standard tools over a tenth of
 the window means the lean set", and "below 32K tokens the Browser tool
 waits behind ToolSearch" (the Browser is heavy, so the tiers that fit a

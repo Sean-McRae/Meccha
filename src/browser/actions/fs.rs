@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// pyris: filesystem.file_system.UNSUPPORTED_BINARY_EXTENSIONS
+/// browser-use: filesystem.file_system.UNSUPPORTED_BINARY_EXTENSIONS
 pub const UNSUPPORTED_BINARY_EXTENSIONS: &[&str] = &[
     "bmp", "svg", "ico", "mp3", "mp4", "wav", "avi", "mov", "zip", "tar", "gz", "rar", "exe", "bin",
     "dll", "so",
@@ -32,7 +32,7 @@ pub const FILE_TYPES: &[&str] = &[
     "webp",
 ];
 
-/// pyris: DEFAULT_FILE_SYSTEM_PATH
+/// browser-use: DEFAULT_FILE_SYSTEM_PATH
 pub const DEFAULT_FILE_SYSTEM_PATH: &str = "browseruse_agent_data";
 
 const BINARY_TYPES: &[&str] = &["png", "gif", "jpg", "jpeg", "webp"];
@@ -45,7 +45,7 @@ pub fn basename(p: &str) -> &str {
     }
 }
 
-/// pyris: _build_filename_error_message
+/// browser-use: _build_filename_error_message
 pub fn build_filename_error_message(file_name: &str, supported: &[&str]) -> String {
     let base = basename(file_name);
     let exts = supported.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
@@ -72,7 +72,7 @@ pub fn build_filename_error_message(file_name: &str, supported: &[&str]) -> Stri
     )
 }
 
-/// pyris: _split_heading
+/// browser-use: _split_heading
 pub fn split_heading(line: &str) -> (&str, Option<u8>) {
     if let Some(t) = line.strip_prefix("### ") {
         return (t, Some(3));
@@ -121,7 +121,7 @@ pub fn py_splitlines(s: &str) -> Vec<&str> {
 /// as is) or any other exception (the FileSystem method prefixes it).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileError {
-    /// pyris: FileSystemError
+    /// browser-use: FileSystemError
     Fs(String),
     Other(String),
 }
@@ -154,7 +154,7 @@ impl FsFile {
         }
     }
 
-    /// pyris: BaseFile.full_name
+    /// browser-use: BaseFile.full_name
     pub fn full_name(&self) -> String {
         format!("{}.{}", self.name, self.extension)
     }
@@ -167,7 +167,7 @@ impl FsFile {
         b64_validate(&self.content)
     }
 
-    /// pyris: BaseFile.write_file_content (+ CsvFile / Base64BinaryFile)
+    /// browser-use: BaseFile.write_file_content (+ CsvFile / Base64BinaryFile)
     pub fn write_file_content(&mut self, content: &str) -> Result<(), FileError> {
         if self.extension == "csv" {
             self.content = normalize_csv(content).map_err(FileError::Other)?;
@@ -180,7 +180,7 @@ impl FsFile {
         Ok(())
     }
 
-    /// pyris: BaseFile.append_file_content (+ CsvFile / Base64BinaryFile)
+    /// browser-use: BaseFile.append_file_content (+ CsvFile / Base64BinaryFile)
     pub fn append_file_content(&mut self, content: &str) -> Result<(), FileError> {
         if self.is_binary() {
             return Err(FileError::Fs(format!(
@@ -236,7 +236,7 @@ impl FsFile {
         Ok(())
     }
 
-    /// pyris: BaseFile.read (+ Base64BinaryFile.read)
+    /// browser-use: BaseFile.read (+ Base64BinaryFile.read)
     pub fn read(&self) -> String {
         if self.is_binary() {
             return match self.decoded() {
@@ -247,7 +247,7 @@ impl FsFile {
         self.content.clone()
     }
 
-    /// pyris: BaseFile.sync_to_disk (per type)
+    /// browser-use: BaseFile.sync_to_disk (per type)
     pub fn sync_to_disk(&self, dir: &Path) -> Result<(), FileError> {
         let path = dir.join(self.full_name());
         let fail = |e: String| FileError::Fs(format!("Error: Could not write to file '{}'. {e}", self.full_name()));
@@ -438,7 +438,7 @@ pub fn csv_write(rows: &[Vec<String>]) -> String {
     out
 }
 
-/// pyris: CsvFile._normalize_csv
+/// browser-use: CsvFile._normalize_csv
 pub fn normalize_csv(raw: &str) -> Result<String, String> {
     let mut stripped = raw.trim_matches(['\n', '\r']).to_string();
     if stripped.is_empty() {
@@ -469,7 +469,7 @@ fn xml_compatible(s: &str) -> bool {
         .all(|c| matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'))
 }
 
-/// pyris: DocxFile.sync_to_disk_sync (python-docx `add_heading` /
+/// browser-use: DocxFile.sync_to_disk_sync (python-docx `add_heading` /
 /// `add_paragraph` per line).
 pub fn docx_bytes(content: &str) -> Result<Vec<u8>, String> {
     let mut body = String::new();
@@ -698,7 +698,7 @@ pub fn docx_text(bytes: &[u8]) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 // FileSystem
 
-/// pyris: FileSystem
+/// browser-use: FileSystem
 #[derive(Debug, Clone)]
 pub struct FileSystem {
     pub base_dir: PathBuf,
@@ -719,7 +719,7 @@ fn valid_name_re() -> &'static Regex {
 }
 
 impl FileSystem {
-    /// pyris: FileSystem.__init__(base_dir, create_default_files=True):
+    /// browser-use: FileSystem.__init__(base_dir, create_default_files=True):
     /// wipes `base_dir/browseruse_agent_data` and creates `todo.md`.
     pub fn new(base_dir: &Path) -> std::io::Result<FileSystem> {
         std::fs::create_dir_all(base_dir)?;
@@ -740,12 +740,12 @@ impl FileSystem {
         Ok(fs)
     }
 
-    /// pyris: FileSystem.get_allowed_extensions
+    /// browser-use: FileSystem.get_allowed_extensions
     pub fn get_allowed_extensions(&self) -> Vec<&'static str> {
         FILE_TYPES.to_vec()
     }
 
-    /// pyris: FileSystem._is_valid_filename
+    /// browser-use: FileSystem._is_valid_filename
     pub fn is_valid_filename(file_name: &str) -> bool {
         let base = basename(file_name);
         if !valid_name_re().is_match(base) {
@@ -755,7 +755,7 @@ impl FileSystem {
         !py_strip(name_part).is_empty()
     }
 
-    /// pyris: FileSystem.sanitize_filename
+    /// browser-use: FileSystem.sanitize_filename
     pub fn sanitize_filename(file_name: &str) -> String {
         static BAD: OnceLock<Regex> = OnceLock::new();
         static DASHES: OnceLock<Regex> = OnceLock::new();
@@ -775,7 +775,7 @@ impl FileSystem {
         format!("{name_part}.{}", ext.to_lowercase())
     }
 
-    /// pyris: FileSystem._resolve_filename -> (resolved, was_changed)
+    /// browser-use: FileSystem._resolve_filename -> (resolved, was_changed)
     pub fn resolve_filename(file_name: &str) -> (String, bool) {
         let base_name = basename(file_name);
         let was_changed = base_name != file_name;
@@ -789,19 +789,19 @@ impl FileSystem {
         (base_name.to_string(), was_changed)
     }
 
-    /// pyris: FileSystem._parse_filename
+    /// browser-use: FileSystem._parse_filename
     fn parse_filename(filename: &str) -> Option<(String, String)> {
         filename
             .rsplit_once('.')
             .map(|(n, e)| (n.to_string(), e.to_lowercase()))
     }
 
-    /// pyris: FileSystem.get_dir
+    /// browser-use: FileSystem.get_dir
     pub fn get_dir(&self) -> &Path {
         &self.data_dir
     }
 
-    /// pyris: FileSystem.get_file
+    /// browser-use: FileSystem.get_file
     pub fn get_file(&self, full_filename: &str) -> Option<&FsFile> {
         let (resolved, _) = Self::resolve_filename(full_filename);
         if !Self::is_valid_filename(&resolved) {
@@ -810,17 +810,17 @@ impl FileSystem {
         self.files.get(&resolved)
     }
 
-    /// pyris: FileSystem.list_files
+    /// browser-use: FileSystem.list_files
     pub fn list_files(&self) -> Vec<String> {
         self.files.values().map(FsFile::full_name).collect()
     }
 
-    /// pyris: FileSystem.display_file
+    /// browser-use: FileSystem.display_file
     pub fn display_file(&self, full_filename: &str) -> Option<String> {
         self.get_file(full_filename).map(FsFile::read)
     }
 
-    /// pyris: FileSystem.write_file
+    /// browser-use: FileSystem.write_file
     pub fn write_file(&mut self, full_filename: &str, content: &str) -> String {
         let original = full_filename;
         let (resolved, was_sanitized) = Self::resolve_filename(full_filename);
@@ -865,7 +865,7 @@ impl FileSystem {
         }
     }
 
-    /// pyris: FileSystem.append_file
+    /// browser-use: FileSystem.append_file
     pub fn append_file(&mut self, full_filename: &str, content: &str) -> String {
         let original = full_filename;
         let (resolved, was_sanitized) = Self::resolve_filename(full_filename);
@@ -897,7 +897,7 @@ impl FileSystem {
         }
     }
 
-    /// pyris: FileSystem.replace_file_str
+    /// browser-use: FileSystem.replace_file_str
     pub fn replace_file_str(&mut self, full_filename: &str, old_str: &str, new_str: &str) -> String {
         let original = full_filename;
         let (resolved, was_sanitized) = Self::resolve_filename(full_filename);
@@ -939,7 +939,7 @@ impl FileSystem {
         }
     }
 
-    /// pyris: FileSystem.read_file_structured -> {'message', 'images'}
+    /// browser-use: FileSystem.read_file_structured -> {'message', 'images'}
     pub fn read_file_structured(&self, full_filename: &str, external_file: bool) -> (String, Option<Value>) {
         if external_file {
             return read_external(full_filename);
@@ -1159,7 +1159,7 @@ pub struct FileSystemSlot {
 }
 
 impl FileSystemSlot {
-    /// Install a fresh FileSystem (Pyris `/start`: `FileSystem(base_dir=FS_DIR)`).
+    /// Install a fresh FileSystem (`/start`: `FileSystem(base_dir=FS_DIR)`).
     pub fn install(&self, fs: FileSystem) {
         *self.fs.lock().unwrap() = Some(fs);
     }

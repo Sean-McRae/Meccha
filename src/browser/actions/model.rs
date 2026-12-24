@@ -1,7 +1,7 @@
 //! Param models: browser-use's pydantic models (Type 1, `tools/views.py`)
 //! and the auto-generated `{func}_Params` models (Type 2, `ActionModel`
 //! with `extra='forbid'`), validated with pydantic 2.13's lax-mode rules and
-//! rendered with pydantic's exact `ValidationError` text (F §0.3, §0.4).
+//! rendered with pydantic's exact `ValidationError` text (§0.4).
 //!
 //! Validated params come back as `model_dump()`: every field in declaration
 //! order, defaults filled in, values coerced (`"5"` -> `5` for `int`,
@@ -143,7 +143,7 @@ impl ParamModel {
     }
 
     /// The Type-2 model of an action declared only by its [`ParamSpec`]s
-    /// (every Pyris custom action).
+    /// (every contract custom action).
     pub fn from_specs(action_name: &str, specs: &[ParamSpec]) -> ParamModel {
         let fields = specs
             .iter()

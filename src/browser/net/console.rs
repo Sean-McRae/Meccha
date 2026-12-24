@@ -1,4 +1,4 @@
-//! Passive console capture and `GET /console` (spec Part C §7, F §3.6).
+//! Passive console capture and `GET /console`.
 //!
 //! `/start` clears `S['console_log']`, sends `Runtime.enable` to the tab
 //! focused then (only that one: other tabs report only if something else
@@ -6,7 +6,7 @@
 //! `Runtime.consoleAPICalled` and `Runtime.exceptionThrown`, so events from
 //! any session land in the 1000-entry ring. Messages Chrome replays during
 //! `Runtime.enable` arrive before the callbacks exist and are not kept,
-//! as in Pyris.
+//! as in the contract.
 
 use super::super::cdp::EventFilter;
 use super::super::daemon_state::DaemonState;
@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Weak};
 use tokio::task::JoinHandle;
 
-/// pyris: `_console_arg_repr`.
 pub fn console_arg_repr(arg: &Value) -> String {
     if let Some(v) = arg.get("value") {
         return pyfmt::py_str(v);
@@ -37,7 +36,6 @@ fn get_or(v: &Value, k: &str, default: Value) -> Value {
     v.get(k).cloned().unwrap_or(default)
 }
 
-/// pyris: `_on_console_api_called`.
 pub fn console_entry(event: &Value) -> Option<Value> {
     let args = match event.get("args") {
         None => Vec::new(),
@@ -53,7 +51,6 @@ pub fn console_entry(event: &Value) -> Option<Value> {
     }))
 }
 
-/// pyris: `_on_exception_thrown`.
 pub fn exception_entry(event: &Value) -> Option<Value> {
     let details = get_or(event, "exceptionDetails", json!({}));
     if !details.is_object() {
@@ -76,7 +73,7 @@ pub fn exception_entry(event: &Value) -> Option<Value> {
     }))
 }
 
-/// Pyris /start's console block: clear the ring, `Runtime.enable` on the
+/// /start's console block: clear the ring, `Runtime.enable` on the
 /// focused tab, then the root callbacks. Best-effort; returns the capture
 /// task (aborted by `net::on_session_stop`).
 pub async fn install(
@@ -106,7 +103,7 @@ pub async fn install(
     }))
 }
 
-/// pyris: `console_log` (GET /console). Read-only and non-clearing.
+/// Read-only and non-clearing.
 pub async fn console_log(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     let Some(inst) = state.instance() else {
         return Ok(no_session());
@@ -162,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn entries_have_pyris_shape() {
+    fn entries_have_meccha_shape() {
         let c = console_entry(
             &json!({"type": "error", "args": [{"type": "string", "value": "boom"}], "timestamp": 1.5}),
         );

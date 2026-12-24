@@ -1,4 +1,4 @@
-//! Pyris's process-global state `S` (Part A §2, Part C §0), its four locks,
+//! The contract's process-global state `S`, its four locks,
 //! `OBSERVER_NOTE` and the user-agent cache, as one shared struct.
 //!
 //! Fields every package reads live here in typed groups, each behind its
@@ -8,7 +8,7 @@
 //!
 //! ```ignore
 //! #[derive(Default)]
-//! pub struct DomState { /* WP1's synthetic table, ... */ }
+//! pub struct DomState { /* the dom package's synthetic table, ... */ }
 //! let dom = state.ext::<DomState>(); // Arc<DomState>, created on first use
 //! ```
 //!
@@ -31,7 +31,7 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Pyris's file layout under `DATA_DIR` (Part A §1 "Paths").
+/// The contract's file layout under `DATA_DIR`.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub data_dir: PathBuf,
@@ -92,7 +92,7 @@ pub struct SessionState {
     pub owned_profile_dir: Option<PathBuf>,
 }
 
-/// The owner-lock part of `S` (WP7 `control::lock` drives it).
+/// The owner-lock part of `S` (the control package `control::lock` drives it).
 #[derive(Debug, Default, Clone)]
 pub struct OwnerState {
     pub owner: Option<String>,
@@ -120,7 +120,7 @@ pub struct ObserverNote {
     pub delivered: bool,
 }
 
-/// Pyris's asyncio locks (non-reentrant; tokio mutexes, held across awaits).
+/// The contract's asyncio locks (non-reentrant; tokio mutexes, held across awaits).
 #[derive(Default)]
 pub struct Locks {
     /// `_session_lock`: /start and /stop.
@@ -136,7 +136,7 @@ pub struct Locks {
 pub const CONSOLE_LOG_MAX: usize = 1000;
 pub const HISTORY_MAX: usize = 500;
 
-/// Everything the Pyris daemon kept in module globals.
+/// Everything the contract daemon kept in module globals.
 pub struct DaemonState {
     /// Owns the Chrome process (lazy; /start drives it).
     pub browser: Arc<Browser>,
@@ -146,9 +146,9 @@ pub struct DaemonState {
     pub owner: Mutex<OwnerState>,
     pub visual: Mutex<VisualState>,
     pub observer_note: Mutex<ObserverNote>,
-    /// `S['console_log']`, bounded to 1000 (WP6 fills it).
+    /// `S['console_log']`, bounded to 1000 (the net package fills it).
     pub console_log: Mutex<VecDeque<Value>>,
-    /// `S['history']`, bounded to 500 (WP7 fills it).
+    /// `S['history']`, bounded to 500 (the control package fills it).
     pub history: Mutex<VecDeque<Value>>,
     /// `S['memory']`: `None` until lazily loaded from `memory.json`.
     pub memory: Mutex<Option<IndexMap<String, Value>>>,
@@ -234,7 +234,7 @@ mod tests {
         *st.ext::<MyPackageState>().hits.lock().unwrap() += 1;
         assert_eq!(*st.ext::<MyPackageState>().hits.lock().unwrap(), 2);
         assert!(!st.browser.is_running());
-        assert!(st.paths.shot.ends_with("pyris-browse/screenshot.png"));
+        assert!(st.paths.shot.ends_with("meccha-browser/screenshot.png"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! WP2 engine actions against real headless Chromium and a local fixture
-//! server (tests/fixtures/browser). Mirrors Pyris's test_action_list,
+//! The engine actions against real headless Chromium and a local fixture
+//! server (tests/fixtures/browser). Mirrors the contract's test_action_list,
 //! test_param_coercion, test_errors, test_extract_action,
 //! test_click_disabled_ack (engine side), test_save_as_pdf, test_upload,
 //! test_downloads (click side) and test_act_no_change_signal (engine side),
@@ -172,8 +172,8 @@ impl Env {
         Env::start(chrome, false).await
     }
 
-    /// A session as `/start` opens it: WP6's watchdogs (and, with `har`,
-    /// HAR recording to `<data>/session.har`, Pyris's default).
+    /// A session as `/start` opens it: the net package's watchdogs (and, with `har`,
+    /// HAR recording to `<data>/session.har`, the contract's default).
     async fn start(chrome: &Path, har: bool) -> Env {
         let data = tempfile::tempdir().unwrap();
         let data_dir = data.path().to_path_buf();
@@ -200,7 +200,7 @@ impl Env {
             data_dir,
             base,
             browser,
-            reg: Registry::pyris_engine(),
+            reg: Registry::browser_engine(),
             index,
             ctx,
         }
@@ -271,7 +271,7 @@ fn content(r: &ActionResult) -> &str {
 /// test_action_list / test_extract_action (advertising side) / _action_docs.
 #[test]
 fn action_list_docs_and_coercion() {
-    let reg = Registry::pyris_engine();
+    let reg = Registry::browser_engine();
     let names = reg.names();
     assert_eq!(
         names,
@@ -350,7 +350,7 @@ async fn navigation_tabs_scroll_keys_and_search() {
     // a throw has no extracted_content.
     let a = env.ok("evaluate", json!({"code": "document.title"})).await;
     let b = env.ok("evaluate", json!({"code": "document.title"})).await;
-    assert_eq!(content(&a), "WP2 Actions: fixture");
+    assert_eq!(content(&a), "the actions package Actions: fixture");
     assert_eq!(a.extracted_content, b.extracted_content);
     let t = env.ok("evaluate", json!({"code": "thisIsNotDefinedAnywhere123()"})).await;
     assert!(t.extracted_content.is_none(), "{t:?}");
@@ -572,7 +572,7 @@ async fn click_input_dropdown_upload_download() {
     assert_eq!(env.ctx.instance.focused_target().unwrap(), first);
 
     // test_upload: a path outside the data dir, authorized by
-    // available_file_paths (Pyris widens it); a label finds its input.
+    // available_file_paths (the contract widens it); a label finds its input.
     let outside = tempfile::tempdir().unwrap();
     let payload = outside.path().join("xxe.svg");
     std::fs::write(&payload, "<svg/>").unwrap();
@@ -610,12 +610,12 @@ async fn click_input_dropdown_upload_download() {
     let r = env.ok("click", json!({"index": dl})).await;
     let meta = r.metadata.clone().unwrap();
     let d = &meta["download"];
-    assert_eq!(d["file_name"], json!("pyris-download-test.txt"), "{meta}");
-    assert_eq!(d["file_size"], json!(b"pyris-download-test".len()));
+    assert_eq!(d["file_name"], json!("meccha-download-test.txt"), "{meta}");
+    assert_eq!(d["file_size"], json!(b"meccha-download-test".len()));
     assert_eq!(d["file_type"], json!("txt"));
     let path = d["path"].as_str().unwrap().to_string();
-    assert!(path.ends_with("pyris-download-test.txt"));
-    assert_eq!(std::fs::read(&path).unwrap(), b"pyris-download-test");
+    assert!(path.ends_with("meccha-download-test.txt"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"meccha-download-test");
     assert!(env.downloaded_files().contains(&path));
 
     // test_click_disabled_ack (engine side): the click goes through.
@@ -627,7 +627,7 @@ async fn click_input_dropdown_upload_download() {
     let plain = env.idx("#plain-btn").await;
     let r = env.ok("click", json!({"index": plain})).await;
     assert_eq!(content(&r), "Clicked button \"PLAIN BUTTON\" id=plain-btn");
-    let got = env.js("window.__pyris.filter(e => e.target === 'plain').map(e => e.type + ':' + e.isTrusted).join(',')").await;
+    let got = env.js("window.__meccha.filter(e => e.target === 'plain').map(e => e.type + ':' + e.isTrusted).join(',')").await;
     assert_eq!(got, json!("mousemove:true,pointerdown:true,mousedown:true,pointerup:true,mouseup:true"));
 
     env.shutdown().await;
@@ -729,7 +729,7 @@ fn navigations(events: &mut tokio::sync::broadcast::Receiver<BrowserEvent>) -> V
 }
 
 /// Open items 2 and 4 against real Chrome: box-model number types, and
-/// `navigate` returning at `load` (Pyris's HAR-shadowed wait is not
+/// `navigate` returning at `load` (the contract's HAR-shadowed wait is not
 /// reproduced; see nav::REPRODUCE_HAR_LIFECYCLE_SHADOWING).
 #[tokio::test]
 async fn open_items_box_model_and_navigate_latency() {
@@ -756,7 +756,7 @@ async fn open_items_box_model_and_navigate_latency() {
     assert!(content.iter().any(Value::is_i64), "{content:?}");
     env.shutdown().await;
 
-    // With HAR recording (Pyris's default) navigation still returns at
+    // With HAR recording (the contract's default) navigation still returns at
     // `load`: the library's lifecycle-handler shadowing, which made every
     // cross-document navigation run out its 3-8 s budget, is not
     // reproduced (nav::REPRODUCE_HAR_LIFECYCLE_SHADOWING).
@@ -777,7 +777,7 @@ async fn open_items_box_model_and_navigate_latency() {
     env.shutdown().await;
 }
 
-/// The actions over WP1's real index (`DomState`, browser-use's cached
+/// The actions over the dom package's real index (`DomState`, browser-use's cached
 /// selector map): the click description and the file-input search read
 /// the enhanced tree.
 #[tokio::test]

@@ -1,5 +1,5 @@
-//! Pyris's own signals back to the driving agent (Part A §3): the visual
-//! tracker's state (its fingerprinting is WP4's `capture::shot::visual_track`),
+//! The contract's own signals back to the driving agent: the visual
+//! tracker's state (its fingerprinting is the capture package's `capture::shot::visual_track`),
 //! the action history and its loop signal, and the latency log. These are outputs the agent reads, so
 //! their shapes and thresholds are kept exactly.
 
@@ -61,7 +61,7 @@ fn py_json_sorted_unicode(v: &Value, out: &mut String) {
     }
 }
 
-/// pyris: `_params_digest`: sorted-key JSON, cut to 157 code points + `...`
+/// Sorted-key JSON, cut to 157 code points + `...`
 /// past 160.
 pub fn params_digest(params: &Value) -> String {
     let mut s = String::new();
@@ -76,19 +76,18 @@ pub fn params_digest(params: &Value) -> String {
 // ---------------------------------------------------------------------------
 // Visual tracking
 
-/// pyris: `_fresh_visual`.
 pub fn fresh_visual() -> VisualState {
     VisualState::default()
 }
 
-// pyris `_visual_track` itself (the 128x80 fingerprint behind `/shot`'s
-// `visual`) is WP4's `capture::shot::visual_track`; the act count it reads
+// The visual tracker itself (the 128x80 fingerprint behind `/shot`'s
+// `visual`) is the capture package's `capture::shot::visual_track`; the act count it reads
 // is kept by [`record_history`].
 
 // ---------------------------------------------------------------------------
 // History and the loop signal
 
-/// pyris: `_record_history`: counts one act for the visual tracker and
+/// Counts one act for the visual tracker and
 /// appends `{ts, via, action, params, ok, url, ms}` to the bounded history.
 pub fn record_history(state: &DaemonState, via: &str, action: &Value, params: &Value, ok: bool, total_ms: f64) {
     state.visual.lock().unwrap().acts += 1;
@@ -104,7 +103,7 @@ pub fn record_history(state: &DaemonState, via: &str, action: &Value, params: &V
     state.push_history(Value::Object(rec));
 }
 
-/// pyris: `_loop_signal`: the longest run of identical `(action, params,
+/// The longest run of identical `(action, params,
 /// url)` keys and the shortest cycle (period 2..6) repeated three times at
 /// the end, or null.
 pub fn loop_signal(records: &[&Value]) -> Value {
@@ -132,7 +131,7 @@ pub fn loop_signal(records: &[&Value]) -> Value {
 // ---------------------------------------------------------------------------
 // Latency log
 
-/// pyris: `_log_latency`: one JSON line per /act dispatch and per bounded
+/// One JSON line per /act dispatch and per bounded
 /// read, intentional stealth delay split out of the total. Best effort.
 pub fn log_latency(path: &Path, endpoint: &str, action: Option<&str>, total_ms: f64, stealth_ms: f64) {
     let mut rec = Map::new();
@@ -164,7 +163,6 @@ mod tests {
         assert_eq!(params_digest(&json!({})), "{}");
     }
 
-    // pyris: test_memory_history.py::test_loop_signal (alternating keys)
     #[test]
     fn loop_signal_runs_and_cycles() {
         let rec = |a: &str| json!({"action": a, "params": "{}", "url": "u", "via": "act"});
@@ -180,7 +178,6 @@ mod tests {
         assert_eq!(loop_signal(&refs)["repeating_cycle"], Value::Null);
     }
 
-    // pyris: test_latency_log.py (record shape)
     #[test]
     fn latency_record_shape() {
         let dir = tempfile::tempdir().unwrap();

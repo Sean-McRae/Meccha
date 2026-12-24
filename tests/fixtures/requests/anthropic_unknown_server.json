@@ -1,5 +1,5 @@
 {
-  "model": "crucible",
+  "model": "my-model",
   "max_tokens": 4096,
   "stream": true,
   "messages": [

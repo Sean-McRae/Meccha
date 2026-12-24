@@ -1,4 +1,4 @@
-//! Keys (Part D §3): `KEY_MAP`, `_PUNCT_CODE`, `vk_for`, `dom_key`,
+//! Keys: `KEY_MAP`, `_PUNCT_CODE`, `vk_for`, `dom_key`,
 //! `raw_key`, `valid_keys()` (sorted; the /start `keys` list), the
 //! release-gap rule and the adaptive hold.
 
@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// pyris: `KEY_MAP`: named key -> (DOM `code`, windowsVirtualKeyCode), in
-/// Pyris's declaration order. Any single printable character is also
+/// Named key -> (DOM `code`, windowsVirtualKeyCode), in
+/// The contract's declaration order. Any single printable character is also
 /// accepted (see [`vk_for`]).
 pub const KEY_MAP: &[(&str, &str, i64)] = &[
     ("enter", "Enter", 13),
@@ -70,7 +70,7 @@ pub const KEY_MAP: &[(&str, &str, i64)] = &[
     ("backquote", "Backquote", 192),
 ];
 
-/// pyris: `_PUNCT_CODE`: single printable char -> (code, vk) for the ones
+/// Single printable char -> (code, vk) for the ones
 /// without a letter/digit shape.
 pub const PUNCT_CODE: &[(char, &str, i64)] = &[
     ('.', "Period", 190),
@@ -86,14 +86,14 @@ pub const PUNCT_CODE: &[(char, &str, i64)] = &[
     ('`', "Backquote", 192),
 ];
 
-/// pyris: `_NAMED_TEXT`: named keys that insert text.
+/// Named keys that insert text.
 pub const NAMED_TEXT: &[(&str, &str)] = &[("space", " "), ("enter", "\r")];
 
-/// pyris: `KEY_HOLD_DEFAULT_S`: hold when the page's frame rate is unknown.
+/// Hold when the page's frame rate is unknown.
 pub const KEY_HOLD_DEFAULT_S: f64 = 0.040;
-/// pyris: `KEY_HOLD_MIN_S`: one 60fps frame + margin.
+/// One 60fps frame + margin.
 pub const KEY_HOLD_MIN_S: f64 = 0.020;
-/// pyris: `MAX_HOLD_SECONDS` (an int: `min(max(s, 0), 30)` can print `30`).
+/// `MAX_HOLD_SECONDS` (an int: `min(max(s, 0), 30)` can print `30`).
 pub const MAX_HOLD_SECONDS: i64 = 30;
 
 /// `KEY_MAP[k]`.
@@ -101,7 +101,7 @@ pub fn key_map(k: &str) -> Option<(&'static str, i64)> {
     KEY_MAP.iter().find(|(n, _, _)| *n == k).map(|(_, c, v)| (*c, *v))
 }
 
-/// pyris: `valid_keys()`: every accepted named key, sorted (any single
+/// Every accepted named key, sorted (any single
 /// printable char is also valid).
 pub fn valid_keys() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = KEY_MAP.iter().map(|(n, _, _)| *n).collect();
@@ -163,7 +163,7 @@ pub struct KeySpec {
     pub text: Option<String>,
 }
 
-/// pyris: `_vk_for(key)`: `(code, vk, text)` for a key name. Named keys
+/// `(code, vk, text)` for a key name. Named keys
 /// (case-insensitive) come from [`KEY_MAP`] (`space`/`enter` carry text,
 /// or Chrome inserts nothing); a single character is a letter
 /// (`Key<UPPER>`), digit (`Digit<d>`), named punctuation, or anything else
@@ -236,7 +236,7 @@ pub fn vk_for(key: &str) -> Result<KeySpec, ActionError> {
     )))
 }
 
-/// pyris: `_dom_key(key, code, text)`: the `KeyboardEvent.key` a page sees:
+/// The `KeyboardEvent.key` a page sees:
 /// `' '` for space, the code name for other named keys, the character
 /// itself (case preserved) for printable input.
 pub fn dom_key(key: &str, code: &str, text: Option<&str>) -> String {
@@ -252,7 +252,7 @@ pub fn dom_key(key: &str, code: &str, text: Option<&str>) -> String {
 }
 
 /// The shared `{key, code, windowsVirtualKeyCode, nativeVirtualKeyCode,
-/// modifiers}` part of a key event, in Pyris's key order, after `type`.
+/// modifiers}` part of a key event, in the contract's key order, after `type`.
 pub fn key_event(kind: &str, key_name: &str, spec: &KeySpec, modifiers: i64) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("type".into(), json!(kind));
@@ -264,7 +264,7 @@ pub fn key_event(kind: &str, key_name: &str, spec: &KeySpec, modifiers: i64) -> 
     m
 }
 
-/// pyris: `_raw_key(client, sid, key, modifiers, commands)`: one trusted
+/// One trusted
 /// chord (keyDown + keyUp) on `session_id`. `text` rides along only without
 /// modifiers; `commands` (CDP editing commands, e.g. `selectAll`, the one
 /// portable way to trigger an editor action) go on the keyDown.
@@ -291,7 +291,7 @@ pub async fn raw_key(
     Ok(())
 }
 
-/// pyris: `_KEY_RELEASED_AT`: when each key (by DOM code) was last released.
+/// When each key (by DOM code) was last released.
 /// Process-global, so the gap rule holds across calls.
 static KEY_RELEASED_AT: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
 
@@ -303,7 +303,7 @@ pub fn mark_released(code: &str) {
         .insert(code.to_string(), Instant::now());
 }
 
-/// pyris: `_space_from_last_release(code, min_gap_s)`: before the next
+/// Before the next
 /// keyDown of the SAME key, wait out what is left of `min_gap_s` since its
 /// last release (two presses inside one frame read as one held key to a
 /// frame poller). Costs nothing for a different key. The wait is reported as
@@ -321,7 +321,7 @@ pub async fn space_from_last_release(code: &str, min_gap_s: f64) {
     }
 }
 
-/// pyris: `_adaptive_hold_s(frame_interval_s)`: one of the page's own frames
+/// One of the page's own frames
 /// plus 6 ms, within [20 ms, 40 ms]; 40 ms when the frame rate is unknown
 /// (`None` or 0).
 pub fn adaptive_hold_s(frame_interval_s: Option<f64>) -> f64 {
@@ -333,7 +333,7 @@ pub fn adaptive_hold_s(frame_interval_s: Option<f64>) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Key actions (Part D §9)
+// Key actions
 
 /// The names `'+'.join([*(modifiers or []), key])` iterates: a list's
 /// strings, a dict's keys (anything else already failed `combined_mods`).
@@ -357,12 +357,12 @@ async fn key_event_send(cdp: &CdpClient, sid: &str, p: &Map<String, Value>) -> R
         .map(|_| ())
 }
 
-/// pyris: `key_press`: one key or chord. The landing report is read before
+/// One key or chord. The landing report is read before
 /// the keyDown (focus at dispatch decides where the key lands); the same key
 /// stays released for `release_ms` since its last release; the key is held
 /// for one page frame plus margin (`adaptive_hold_s`) or `hold_ms`, counted
 /// as stealth delay; the frame is refocused before the keyUp. With
-/// `PYRIS_KEY_TIMING=1` the report carries per-phase timings.
+/// `MECCHA_BROWSER_KEY_TIMING=1` the report carries per-phase timings.
 #[allow(clippy::too_many_arguments)]
 pub async fn key_press(
     ctx: &ActionCtx,
@@ -382,11 +382,11 @@ pub async fn key_press(
         params.insert("text".into(), json!(t));
     }
     let gap = ms_param(release_ms);
-    let timing = std::env::var("PYRIS_KEY_TIMING").is_ok_and(|v| v == "1");
+    let timing = std::env::var("MECCHA_BROWSER_KEY_TIMING").is_ok_and(|v| v == "1");
     let mut marks: Vec<(&str, Instant)> = vec![("start", Instant::now())];
     space_from_last_release(&spec.code, gap).await;
     marks.push(("gap", Instant::now()));
-    // Deliberate fix (not in Pyris, whose rule is "before EVERY down and up"
+    // Deliberate fix (not in the contract, whose rule is "before EVERY down and up"
     // but whose gap wait came after the refocus): a thief that took the
     // focus during the gap got the keyDown, and the press was lost.
     ks.refocus().await?;
@@ -425,11 +425,11 @@ pub async fn key_press(
     Ok(ActionResult::content(format!("pressed {combo} | {report}")))
 }
 
-/// pyris: `type_paced`: the whole text server-side in one call, one real
+/// The whole text server-side in one call, one real
 /// keystroke per character at `cps` (clamped to [0.5, 24]) with
 /// `jitter_pct` spacing jitter; the frame is refocused before every
 /// character; an unmappable character is skipped, not fatal. The pacing
-/// sleeps are NOT stealth-accounted (Pyris does not report them).
+/// sleeps are NOT stealth-accounted (the contract does not report them).
 pub async fn type_paced(
     ctx: &ActionCtx,
     text: &str,
@@ -469,7 +469,7 @@ pub async fn type_paced(
     }))))
 }
 
-/// pyris: `key_hold`: hold one key `min(max(seconds, 0), 30)` seconds
+/// Hold one key `min(max(seconds, 0), 30)` seconds
 /// (the requested hold is stealth-accounted), with the held modifiers and
 /// no `text`; refocus before the release so it lands in the frame too.
 /// The result prints the hold as Python would (`2.0s`, `0s`, `30s`).
@@ -509,7 +509,7 @@ fn held_report(key: &str, bits: i64) -> ActionResult {
     })))
 }
 
-/// pyris: `key_down`: press and leave held. The new held set is the old one
+/// Press and leave held. The new held set is the old one
 /// OR this call's `modifiers` OR the key's own bit (`key='shift'` holds
 /// shift), and applies to every later raw action until `key_up`. `text`
 /// rides along only with no modifier held.
@@ -536,7 +536,7 @@ pub async fn key_down(
     Ok(held_report(key, new_held))
 }
 
-/// pyris: `key_up`: ONE keyUp (with the currently held modifiers), then the
+/// ONE keyUp (with the currently held modifiers), then the
 /// key's own modifier bit (if any) is cleared.
 pub async fn key_up(
     ctx: &ActionCtx,
@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn vk_for_matches_pyris() {
+    fn vk_for_matches_the_contract() {
         assert_eq!(vk_for("Enter").unwrap(), spec("Enter", 13, Some("\r")));
         assert_eq!(vk_for("SPACE").unwrap(), spec("Space", 32, Some(" ")));
         assert_eq!(vk_for("esc").unwrap(), spec("Escape", 27, None));

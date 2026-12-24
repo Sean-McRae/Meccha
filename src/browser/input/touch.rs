@@ -1,4 +1,4 @@
-//! Touch (Part D §9): `touch_tap`, `touch_swipe`, trusted
+//! Touch: `touch_tap`, `touch_swipe`, trusted
 //! `Input.dispatchTouchEvent`s for touch-only canvases and overlays.
 
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
@@ -10,8 +10,8 @@ async fn touch(cdp: &super::super::cdp::CdpClient, sid: &str, params: Value) -> 
     send(cdp, "Input.dispatchTouchEvent", params, Some(sid)).await.map(|_| ())
 }
 
-/// pyris: `touch_swipe`: touchStart at (x1,y1), `max(2, steps)` touchMoves
-/// at `p1 + (p2 - p1) * i / steps` (dividing by `steps` itself, Pyris's
+/// TouchStart at (x1,y1), `max(2, steps)` touchMoves
+/// at `p1 + (p2 - p1) * i / steps` (dividing by `steps` itself, the contract's
 /// arithmetic: `steps=0` raises after the touchStart), touchEnd.
 pub async fn touch_swipe(
     ctx: &ActionCtx,
@@ -44,7 +44,7 @@ pub async fn touch_swipe(
     )))
 }
 
-/// pyris: `touch_tap`: one trusted tap (touchStart + touchEnd) at (x,y) or
+/// One trusted tap (touchStart + touchEnd) at (x,y) or
 /// on an indexed element, the touch sibling of `mouse_click`.
 pub async fn touch_tap(
     ctx: &ActionCtx,

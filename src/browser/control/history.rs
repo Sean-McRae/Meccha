@@ -1,4 +1,4 @@
-//! `GET /history?n=50` (Part A §18, Part C §8d): the last actions with the
+//! `GET /history?n=50`: the last actions with the
 //! repetition signal. `loop` covers model-issued /act steps only; scripted
 //! /stream repetition is reported separately as `loop_stream`.
 
@@ -34,7 +34,6 @@ pub fn act_loop(records: &[Value]) -> Value {
     loop_signal(&acts)
 }
 
-/// pyris: `history` (GET /history).
 pub async fn history(state: Arc<DaemonState>, req: Request) -> Response {
     let n = parse_n(req.query_get("n"));
     let records = recent(&state, n);
@@ -69,7 +68,6 @@ mod tests {
         assert_eq!(parse_n(Some("1_0")), 10);
     }
 
-    // pyris: test_memory_history.py::test_history_records_actions_and_flags_a_repeating_cycle
     #[tokio::test]
     async fn history_counts_and_loops() {
         let st = DaemonState::for_config(LaunchConfig::default());

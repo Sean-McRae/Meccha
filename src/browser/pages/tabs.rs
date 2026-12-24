@@ -1,4 +1,4 @@
-//! `GET /tabs` (spec Part C §4; browser-use `get_tabs`): every tab in the
+//! `GET /tabs` (browser-use `get_tabs`): every tab in the
 //! order the engine learned of it, `tab_id` = the last 4 characters of the
 //! target id, `url` cut to 90 characters and `title` to 60.
 
@@ -99,11 +99,10 @@ pub fn get_tabs(instance: &BrowserInstance, order: Option<&TabOrder>) -> Vec<Tab
         .collect()
 }
 
-/// pyris: `tabs` (GET /tabs).
 ///
-/// Pyris builds the whole browser state (`get_browser_state_summary`) and
+/// The contract builds the whole browser state (`get_browser_state_summary`) and
 /// lists its tabs; that build is the state hook's ([`net::set_state_hook`])
-/// when WP1/WP7 installed one, else only WP6's part of it runs
+/// when the dom package/the control package installed one, else only the net package's part of it runs
 /// ([`net::on_browser_state_request`]).
 pub async fn tabs(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     let Some(inst) = state.instance() else {

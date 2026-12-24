@@ -1,4 +1,4 @@
-//! The text format of the indexed DOM (spec E §10; browser-use
+//! The text format of the indexed DOM (browser-use
 //! `DOMTreeSerializer.serialize_tree`, `_build_attributes_string`,
 //! `_get_child_image_context`; `SerializedDOMState.llm_representation`).
 
@@ -75,7 +75,7 @@ pub const MAX_CHILD_IMAGE_CONTEXTS: usize = 3;
 pub const MAX_CHILD_IMAGE_DESCENDANTS: usize = 100;
 pub const MAX_IMAGE_CONTEXT_ATTRIBUTE_LENGTH: usize = 4096;
 
-/// pyris: browser-use `cap_text_length(text, max_length)`.
+/// browser-use `cap_text_length(text, max_length)`.
 pub fn cap_text_length(text: &str, max_length: usize) -> String {
     if py::len(text) <= max_length {
         return text.to_string();
@@ -83,7 +83,7 @@ pub fn cap_text_length(text: &str, max_length: usize) -> String {
     format!("{}...", py::head(text, max_length))
 }
 
-/// pyris: browser-use `DOMTreeSerializer._build_attributes_string(node,
+/// browser-use `DOMTreeSerializer._build_attributes_string(node,
 /// include_attributes, text)`.
 pub fn build_attributes_string(tree: &DomTree, i: NodeIdx, include: &[&str], text: &str) -> String {
     let node = tree.node(i);
@@ -276,7 +276,7 @@ fn add_image_context(tree: &DomTree, i: NodeIdx, out: &mut Vec<String>) {
     }
 }
 
-/// pyris: browser-use `DOMTreeSerializer._get_child_image_context(node)`.
+/// browser-use `DOMTreeSerializer._get_child_image_context(node)`.
 pub fn get_child_image_context(tree: &DomTree, simp: &SimplifiedTree, s: SimpIdx) -> String {
     let mut ctx = Vec::new();
     add_image_context(tree, simp.nodes[s].original, &mut ctx);
@@ -361,7 +361,7 @@ fn join_nonempty(parts: Vec<String>) -> String {
     parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// pyris: browser-use `DOMTreeSerializer.serialize_tree(node,
+/// browser-use `DOMTreeSerializer.serialize_tree(node,
 /// include_attributes, depth)`.
 pub fn serialize_tree(tree: &DomTree, simp: &SimplifiedTree, node: Option<SimpIdx>, include: &[&str], depth: usize) -> String {
     let Some(s) = node else {
@@ -506,7 +506,7 @@ pub fn serialize_tree(tree: &DomTree, simp: &SimplifiedTree, node: Option<SimpId
     out.join("\n")
 }
 
-/// pyris: browser-use `SerializedDOMState.llm_representation()` with the
+/// browser-use `SerializedDOMState.llm_representation()` with the
 /// default include list.
 pub fn llm_representation(tree: &DomTree, simp: &SimplifiedTree) -> String {
     if simp.root.is_none() {

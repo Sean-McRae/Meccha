@@ -2,8 +2,8 @@
 //! does it (`BrowserProfile._ensure_default_extensions_downloaded`): each is
 //! downloaded once as a CRX from Google's update service into browser-use's
 //! own cache (`$BROWSER_USE_CONFIG_DIR` or `$XDG_CONFIG_HOME/browseruse` or
-//! `~/.config/browseruse`, then `/extensions/<id>/`, so Meccha and a Python
-//! Pyris share the cache), unpacked, skipped when its manifest is older than
+//! `~/.config/browseruse`, then `/extensions/<id>/`, so other
+//! installs share the cache), unpacked, skipped when its manifest is older than
 //! V3, and the cookie extension is patched to pre-allow the whitelisted
 //! domains. A failure only skips that extension.
 //!

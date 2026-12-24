@@ -65,7 +65,7 @@ jobs:
           if [[ "$TARGET" == *windows* ]]; then exe=".exe"; fi
           mkdir -p "dist/$name"
           cp "target/$TARGET/dist/meccha$exe" "dist/$name/"
-          cp README.md LICENSE "dist/$name/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "dist/$name/"
           cd dist
           if [[ "$TARGET" == *windows* ]]; then
             archive="$name.zip"

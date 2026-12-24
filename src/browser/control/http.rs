@@ -1,14 +1,14 @@
-//! The optional loopback listener: Pyris's HTTP API on `127.0.0.1:PORT`
-//! over the same [`Daemon`] the Meccha tool drives, so Pyris's own Python
-//! test suite (and any Pyris client) can run against the Rust build. Opt
+//! The optional loopback listener: the contract's HTTP API on `127.0.0.1:PORT`
+//! over the same [`Daemon`] the Meccha tool drives, so HTTP clients
+//! (and any contract client) can run against the Rust build. Opt
 //! in: nothing listens unless [`run_daemon`] / [`serve`] is called (the
-//! `pyris_daemon` example binary does: `cargo run --example pyris_daemon --
+//! `browser_daemon` example binary does: `cargo run --example browser_daemon --
 //! 8811`).
 //!
 //! A small HTTP/1.1 server: keep-alive, `Content-Length` and chunked
-//! bodies, `Expect: 100-continue`, `X-Pyris-Client` as the client id, and
+//! bodies, `Expect: 100-continue`, `X-Meccha-Client` as the client id, and
 //! WebSocket upgrades handed (after the owner lock) to the stream package's
-//! [`WsHandler`]. Binds 127.0.0.1 only, like Pyris.
+//! [`WsHandler`]. Binds 127.0.0.1 only, like the contract.
 
 use super::super::daemon_state::DaemonState;
 use super::super::dispatch::{Request, Response, Router};
@@ -30,7 +30,7 @@ pub struct WsUpgrade {
     pub buffered: Vec<u8>,
 }
 
-/// Serves `/screencast` and `/stream` upgrades (WP5): performs the
+/// Serves `/screencast` and `/stream` upgrades: performs the
 /// handshake and runs the socket.
 pub type WsHandler = Arc<dyn Fn(Arc<DaemonState>, Request, WsUpgrade) -> BoxFuture<'static, ()> + Send + Sync>;
 
@@ -183,7 +183,7 @@ async fn write_response(sock: &mut TcpStream, resp: &Response, head_only: bool, 
     let (ct, body) = resp.encode();
     let len = if head_only { 0 } else { body.len() };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {ct}\r\nContent-Length: {len}\r\nServer: meccha-pyris\r\n{}\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {ct}\r\nContent-Length: {len}\r\nServer: meccha-browser\r\n{}\r\n",
         resp.status,
         reason(resp.status),
         if close { "Connection: close\r\n" } else { "" }
@@ -248,7 +248,7 @@ async fn handle_conn(daemon: Daemon, mut sock: TcpStream) {
         req.query = query;
         req.body = body;
         req.websocket = upgrade;
-        req = req.with_client(head.header("X-Pyris-Client").unwrap_or(""));
+        req = req.with_client(head.header("X-Meccha-Client").unwrap_or(""));
         let keep_alive = match head.header("Connection").map(str::to_ascii_lowercase) {
             Some(c) if c.contains("close") => false,
             Some(c) if c.contains("keep-alive") => true,
@@ -291,7 +291,7 @@ pub async fn serve(daemon: Daemon, listener: TcpListener) -> std::io::Result<()>
     }
 }
 
-/// A Pyris-style daemon over `config` for port `port`: Pyris's port-scoped
+/// A daemon over `config` for port `port`: the contract's port-scoped
 /// profile naming, the working directory as `PROJECT_DIR`.
 pub fn daemon_for_port(config: LaunchConfig, port: u16) -> Daemon {
     let state = DaemonState::new(Browser::new(config));
@@ -301,7 +301,7 @@ pub fn daemon_for_port(config: LaunchConfig, port: u16) -> Daemon {
     Daemon::new(state)
 }
 
-/// pyris: `__main__`: sweep what a previous instance on this port left,
+/// Sweep what a previous instance on this port left,
 /// then serve `127.0.0.1:port` (the environment configures the browser).
 /// Exits on SIGINT/SIGTERM after killing the browsers it launched.
 pub async fn run_daemon(port: u16) -> std::io::Result<()> {

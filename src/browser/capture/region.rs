@@ -1,4 +1,4 @@
-//! `_capture_region(req)`, shared by /shot and /decode (B §5.6): clip /
+//! `_capture_region(req)`, shared by /shot and /decode: clip /
 //! clip_index resolution, `quality=` JPEG, the document-absolute clip fix,
 //! and the blank check with alternates for full-viewport captures.
 
@@ -25,7 +25,7 @@ pub enum Region {
     Invalid(Response),
 }
 
-/// pyris: `scroll_offset(client, sid)`: `(window.scrollX, window.scrollY)`,
+/// `(window.scrollX, window.scrollY)`,
 /// `(0, 0)` when the answer does not parse. CDP errors propagate.
 pub async fn scroll_offset(page: &Page) -> Result<(f64, f64), ActionError> {
     let r = page
@@ -76,7 +76,6 @@ pub fn parse_clip(raw: &str) -> Option<Clip> {
     Some(out)
 }
 
-/// pyris: `_capture_region(req)`.
 pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) -> Result<Region, ActionError> {
     let mut clip_desc = None;
     let clip: Option<Clip> = if let Some(raw) = req.query_get("clip_index") {

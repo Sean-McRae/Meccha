@@ -3062,7 +3062,7 @@ impl Agent {
             let api_started = Instant::now();
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
-            // its next step, like Claude Code.
+            // its next step.
             let options = crate::models::CallOptions::lane(lane);
             let response = self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await;
             api_ms += api_started.elapsed().as_millis() as u64;

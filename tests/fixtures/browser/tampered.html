@@ -10,9 +10,9 @@ Element.prototype.getBoundingClientRect = () => undefined;
 <h1>Tampered Geometry Fixture</h1>
 <button id="plain-btn" style="position:absolute;left:60px;top:120px;width:200px;height:60px">TAMPERED BUTTON</button>
 <script>
-  window.__pyris = [];
+  window.__meccha = [];
   for (const t of ['mousedown', 'mouseup', 'click']) {
-    window.addEventListener(t, (e) => window.__pyris.push({
+    window.addEventListener(t, (e) => window.__meccha.push({
       target: e.target && e.target.id, type: e.type, timeStamp: e.timeStamp,
       isTrusted: e.isTrusted, clientX: e.clientX, clientY: e.clientY,
     }), true);

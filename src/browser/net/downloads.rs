@@ -1,18 +1,18 @@
-//! browser-use's `DownloadsWatchdog` as Pyris configures it, `GET
-//! /downloads`, and the upload allowlist (spec Part F §3.7, Part C §7).
+//! browser-use's `DownloadsWatchdog` as the contract configures it, `GET
+//! /downloads`, and the upload allowlist.
 //!
 //! - Downloads land in `<data>/downloads` (`Browser.setDownloadBehavior`
 //!   allow + `eventsEnabled`, sent at launch and again when the first tab
 //!   is attached, as browser-use does).
 //! - `Browser.downloadWillBegin` / `downloadProgress` drive the session's
 //!   `downloaded_files` list, which `/downloads` reports.
-//! - `auto_download_pdfs` is on (browser-use's default; Pyris keeps it): a
+//! - `auto_download_pdfs` is on (browser-use's default; the contract keeps it): a
 //!   navigation-complete on a URL that looks like a PDF saves a copy through
 //!   the page's own `fetch` (cache first).
 //! - The network-sniffing auto-download (`Network.responseReceived` on the
 //!   first tab) is live only when no HAR is recorded; with a HAR the HAR
 //!   watchdog's callback replaces it (cdp_use keeps one per method).
-//! - The direct start/progress/complete callbacks (for WP2's click download
+//! - The direct start/progress/complete callbacks (for the actions package's click download
 //!   detection) and `FileDownloadedEvent` are a broadcast of
 //!   [`DownloadSignal`] ([`DownloadsWatchdog::subscribe`]).
 
@@ -418,13 +418,13 @@ impl DownloadsWatchdog {
         self.signal(DownloadSignal::FileDownloaded(ev));
     }
 
-    /// WP2 (additive): `event_bus.dispatch(FileDownloadedEvent(...))` from
+    /// The actions package (additive): `event_bus.dispatch(FileDownloadedEvent(...))` from
     /// outside the watchdog (`_handle_print_button_click`'s PDF).
     pub fn dispatch_file_downloaded(&self, ev: FileDownloaded) {
         self.file_downloaded(ev);
     }
 
-    /// pyris engine: `on_BrowserLaunchEvent` (mkdir + snapshot of what is
+    /// browser-use: `on_BrowserLaunchEvent` (mkdir + snapshot of what is
     /// already there).
     pub fn on_browser_launch(&self) {
         let _ = std::fs::create_dir_all(&self.dir);
@@ -452,7 +452,7 @@ impl DownloadsWatchdog {
         tasks.push(t);
     }
 
-    /// pyris engine: `attach_to_target` (from `on_TabCreatedEvent`): the
+    /// browser-use: `attach_to_target` (from `on_TabCreatedEvent`): the
     /// browser-level download setup, once per session, and the first tab's
     /// network monitoring.
     pub async fn attach_to_target(
@@ -585,7 +585,7 @@ impl DownloadsWatchdog {
         }
     }
 
-    /// pyris engine: `_track_download`.
+    /// browser-use: `_track_download`.
     fn track_download(&self, file_path: &str, guid: Option<&str>) {
         let path = PathBuf::from(file_path);
         let Ok(meta) = std::fs::metadata(&path) else {
@@ -619,7 +619,7 @@ impl DownloadsWatchdog {
         });
     }
 
-    /// pyris engine: `_handle_cdp_download` (local browser): poll the
+    /// browser-use: `_handle_cdp_download` (local browser): poll the
     /// directory every 5 s for up to 20 s.
     async fn handle_cdp_download(self: Arc<Self>, guid: String, url: String) {
         let max_wait = Duration::from_secs(20);
@@ -690,7 +690,7 @@ impl DownloadsWatchdog {
         log::warn!("browser: Download did not complete within 20 seconds");
     }
 
-    /// pyris engine: `on_NavigationCompleteEvent`.
+    /// browser-use: `on_NavigationCompleteEvent`.
     pub async fn on_navigation_complete(
         &self,
         instance: &Arc<BrowserInstance>,
@@ -708,7 +708,7 @@ impl DownloadsWatchdog {
         }
     }
 
-    /// pyris engine: `check_for_pdf_viewer` (URL patterns only, cached).
+    /// browser-use: `check_for_pdf_viewer` (URL patterns only, cached).
     fn check_for_pdf_viewer(&self, instance: &BrowserInstance, target_id: &str) -> bool {
         let Some(target) = instance
             .registry()
@@ -727,7 +727,7 @@ impl DownloadsWatchdog {
         is_pdf
     }
 
-    /// pyris engine: `trigger_pdf_download`.
+    /// browser-use: `trigger_pdf_download`.
     async fn trigger_pdf_download(
         &self,
         instance: &Arc<BrowserInstance>,
@@ -829,7 +829,7 @@ impl DownloadsWatchdog {
         Some(path)
     }
 
-    /// pyris engine: `download_file_from_url` (network-sniffed downloads).
+    /// browser-use: `download_file_from_url` (network-sniffed downloads).
     async fn download_file_from_url(
         &self,
         instance: &Arc<BrowserInstance>,
@@ -1107,7 +1107,6 @@ const URL_FETCH_JS: &str = r#"
 				})()
 				"#;
 
-/// pyris: `downloads` (GET /downloads).
 pub async fn downloads(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     if state.instance().is_none() {
         return Ok(no_session());
@@ -1127,7 +1126,7 @@ pub async fn downloads(state: Arc<DaemonState>, _req: Request) -> ReadResult {
 }
 
 // ---------------------------------------------------------------------------
-// Upload allowlist (Pyris `_dispatch_single`, browser-use `upload_file`)
+// Upload allowlist (`_dispatch_single`, browser-use `upload_file`)
 
 /// `glob.glob(str(dir / '**' / '*'), recursive=True)`: every non-hidden
 /// entry below `dir`, files and directories, hidden directories not
@@ -1183,7 +1182,7 @@ pub fn abspath_expanduser(raw: &str) -> String {
     format!("{lead}{}", parts.join("/"))
 }
 
-/// pyris: the `available_file_paths` allowlist `_dispatch_single` builds
+/// the `available_file_paths` allowlist `_dispatch_single` builds
 /// for every action: everything under `DATA_DIR` and `PROJECT_DIR`, plus
 /// the one file an `upload_file` call names (that path is the trust
 /// boundary: the caller may upload any file it crafted).

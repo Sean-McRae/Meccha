@@ -1,19 +1,18 @@
-//! WP5 Screencast, stream, reflex (spec Part C §0-§3, §10; Part D §10.8
-//! hooks).
+//! Screencast, stream, reflex.
 //!
 //! - [`frames`]: the pushed-frame store and pixel helpers; [`StreamFrames`]
-//!   implements [`FrameSource`] for WP3 (`wait_for_visual_change`, key hold)
-//!   and WP4 (`/shot`, the `screenshot` action).
+//!   implements [`FrameSource`] for the input package (`wait_for_visual_change`, key hold)
+//!   and the capture package (`/shot`, the `screenshot` action).
 //! - [`screencast`]: the one shared CDP screencast (acquire / release /
 //!   retarget / teardown, frame acks, the shot-cast idle timer, freshness).
 //! - [`ops`], [`motion`], [`probe`]: the 11 `/stream` ops.
 //! - [`ws`]: `/screencast` and `/stream` over WebSocket for the loopback
 //!   listener, plus the route handlers ([`install`]).
-//! - [`reflex`]: `pyris_reflex` in Rust (`Stream`, `SyncStream`, `run`), the
-//!   persistent tool stream (`pyris_stream`) and the policy runner a model
+//! - [`reflex`]: the frame-speed client (`Stream`, `SyncStream`, `run`), the
+//!   persistent tool stream (`stream`) and the policy runner a model
 //!   drives through the Meccha tool.
 //!
-//! # Wiring (for WP7)
+//! # Wiring (for the control package)
 //!
 //! - Routes: `stream::install(&mut router)` (GET /screencast, GET /stream).
 //!   The handler answers 400 `{"error": "no session"}` without a session,
@@ -24,12 +23,12 @@
 //! - `/act`: call [`screencast::screencast_retarget`] after every dispatch
 //!   (errors swallowed). `/start` (after killing a prior session) and `/stop`
 //!   (first thing, under the session lock): [`screencast::teardown_screencast`].
-//! - The `act` op dispatches through [`set_dispatch`] (WP7's
-//!   `ActDispatch`); [`set_stealth_scope`] lets WP3's stealth timer measure
+//! - The `act` op dispatches through [`set_dispatch`] (the control package's
+//!   `ActDispatch`); [`set_stealth_scope`] lets the input package's stealth timer measure
 //!   the intentional delay of a `/stream` act for the latency log.
 //! - `FrameSource` for actions: [`frame_source`].
-//! - The tool: [`reflex::tool_stream`] (`pyris_stream`, described by
-//!   [`reflex::PYRIS_STREAM_DOC`]) and [`reflex::tool_reflex`] (run a JS
+//! - The tool: [`reflex::tool_stream`] (`stream`, described by
+//!   [`reflex::MECCHA_BROWSER_STREAM_DOC`]) and [`reflex::tool_reflex`] (run a JS
 //!   policy at frame speed, described by [`reflex::REFLEX_DOC`]), under the
 //!   action names [`reflex::TOOL_STREAM_ACTION`] / [`reflex::TOOL_REFLEX_ACTION`].
 //!   Pass the router so opening a stream goes through the owner lock.
@@ -61,17 +60,16 @@ pub use screencast::{
 };
 
 /// Wraps one `/stream` act dispatch in the stealth timer's scope and
-/// reports the intentional delay it accumulated, in seconds (Pyris
-/// `accum = reset_stealth_timer()` ... `accum.seconds`).
+/// reports the intentional delay it accumulated, in seconds.
 pub type StealthScope =
     Arc<dyn Fn(BoxFuture<'static, (u16, Value)>) -> BoxFuture<'static, ((u16, Value), f64)> + Send + Sync>;
 
-/// Settings read from the environment once (Pyris reads them at import).
+/// Settings read from the environment once (the contract reads them at import).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamConfig {
-    /// `FRAME_STALE_MS` (`PYRIS_FRAME_STALE_MS`, default 500).
+    /// `FRAME_STALE_MS` (`MECCHA_BROWSER_FRAME_STALE_MS`, default 500).
     pub frame_stale_ms: f64,
-    /// `SHOT_CAST_IDLE_S` (`PYRIS_SHOT_CAST_IDLE_S`, default 20).
+    /// `SHOT_CAST_IDLE_S` (`MECCHA_BROWSER_SHOT_CAST_IDLE_S`, default 20).
     pub shot_cast_idle_s: f64,
 }
 
@@ -84,8 +82,8 @@ impl StreamConfig {
                 .unwrap_or(default)
         }
         StreamConfig {
-            frame_stale_ms: env_f64("PYRIS_FRAME_STALE_MS", 500.0),
-            shot_cast_idle_s: env_f64("PYRIS_SHOT_CAST_IDLE_S", 20.0),
+            frame_stale_ms: env_f64("MECCHA_BROWSER_FRAME_STALE_MS", 500.0),
+            shot_cast_idle_s: env_f64("MECCHA_BROWSER_SHOT_CAST_IDLE_S", 20.0),
         }
     }
 }
@@ -102,7 +100,7 @@ struct Hooks {
     stealth: Option<StealthScope>,
 }
 
-/// WP5's part of the daemon state (`DaemonState::ext`).
+/// The stream package's part of the daemon state (`DaemonState::ext`).
 #[derive(Default)]
 pub struct StreamState {
     /// `_LATEST_FRAME`, `_FRAME_RING`, `_FRAME_EVENT`.
@@ -111,7 +109,7 @@ pub struct StreamState {
     pub cast: screencast::Cast,
     config: Mutex<StreamConfig>,
     hooks: Mutex<Hooks>,
-    /// The tool's persistent `/stream` connections (`pyris_stream`).
+    /// The tool's persistent `/stream` connections (`stream`).
     pub(crate) tool_streams: reflex::ToolStreams,
 }
 
@@ -131,7 +129,7 @@ impl StreamState {
     }
 }
 
-/// WP5's state for a daemon.
+/// The stream package's state for a daemon.
 pub fn stream_state(state: &DaemonState) -> Arc<StreamState> {
     state.ext::<StreamState>()
 }
@@ -157,7 +155,7 @@ pub fn frame_source(state: &Arc<DaemonState>) -> Arc<dyn FrameSource> {
 }
 
 /// [`FrameSource`] for the actions (`make_tools(frame_capture=...,
-/// frame_interval=..., frame_wait=...)` in Pyris).
+/// frame_interval=..., frame_wait=...)` in the contract).
 #[derive(Clone)]
 pub struct StreamFrames {
     state: Arc<DaemonState>,

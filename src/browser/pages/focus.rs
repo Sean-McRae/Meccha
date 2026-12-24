@@ -1,4 +1,4 @@
-//! `GET /focus` (spec Part C §4): what has keyboard focus in the focused
+//! `GET /focus`: what has keyboard focus in the focused
 //! tab (check input routing before sending keys).
 
 use super::super::daemon_state::DaemonState;
@@ -9,7 +9,7 @@ use super::focused_session;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// pyris: `_FOCUS_JS`, verbatim.
+/// Verbatim.
 pub const FOCUS_JS: &str = r#"(function(){
   var a = document.activeElement;
   if (!a || a === document.body) return {node_name: a ? a.nodeName : null, note: 'nothing focused'};
@@ -24,7 +24,6 @@ pub const FOCUS_JS: &str = r#"(function(){
   return out;
 })()"#;
 
-/// pyris: `focus` (GET /focus).
 pub async fn focus(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     let Some(inst) = state.instance() else {
         return Ok(no_session());

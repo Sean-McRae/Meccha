@@ -1,23 +1,23 @@
-//! JS dialogs (Part D §10): Pyris's own `Page.javascriptDialogOpening`
+//! JS dialogs: the contract's own `Page.javascriptDialogOpening`
 //! handler, replacing browser-use's auto-accepting PopupsWatchdog, and the
 //! `dialog_mode` / `resolve_dialog` state.
 //!
 //! `auto` (the default) reproduces the watchdog byte for byte: alert,
 //! confirm and beforeunload accepted, prompt dismissed. `manual` leaves the
-//! dialog open and records it as `pending_dialog` for GET /state (WP1) and
+//! dialog open and records it as `pending_dialog` for GET /state and
 //! `resolve_dialog`.
 //!
 //! The hard-won rule: a CDP event handler must never block on its own
-//! command's response. In Pyris the handler ran inline on the websocket read
+//! command's response. In the contract the handler ran inline on the websocket read
 //! loop, so awaiting `handleJavaScriptDialog`'s ack was a reentrant deadlock
 //! that wedged the whole connection; it had to be bounded to 0.5 s. Here the
 //! core's reader task never runs user code: the handler is a separate task
 //! fed by an event subscription, and it still bounds its wait to 0.5 s (so
 //! a renderer that never acks cannot stall the next dialog) and ignores the
-//! outcome, as Pyris does.
+//! outcome, as the contract does.
 //!
 //! One subscription covers every session on the connection (tabs, popups,
-//! OOPIFs), the way Pyris's single registration on the root client does, so
+//! OOPIFs), the way the contract's single registration on the root client does, so
 //! no per-target attach hook is needed and new tabs cannot revert it.
 
 use super::super::daemon_state::DaemonState;
@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
-/// pyris: `DIALOG_AUTO_ACCEPT`: dialog types `auto` mode accepts.
+/// Dialog types `auto` mode accepts.
 pub const DIALOG_AUTO_ACCEPT: &[&str] = &["alert", "confirm", "beforeunload"];
 
 /// The bound on the handler's wait for Chrome's ack.
@@ -39,15 +39,12 @@ pub const DIALOG_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct Inner {
     owner: Weak<BrowserInstance>,
-    /// pyris: `_pyris_dialog_mode`.
     mode: String,
-    /// pyris: `_pyris_pending_dialog`: `{type, message, session_id}`.
+    /// `{type, message, session_id}`.
     pending: Option<Value>,
-    /// pyris: `_pyris_last_dialog`.
     last: Option<Value>,
     /// browser-use `_closed_popup_messages`: `[type] message` per dialog.
     closed_popup_messages: Vec<String>,
-    /// pyris: `_pyris_dialog_handler` (the listener task).
     handler: Option<JoinHandle<()>>,
 }
 
@@ -65,7 +62,7 @@ impl Default for Inner {
 }
 
 /// Per-session dialog state, in [`DaemonState::ext`]; reset when the
-/// browser instance changes (Pyris keeps it on the session object).
+/// browser instance changes (the contract keeps it on the session object).
 #[derive(Default)]
 pub struct DialogState(Mutex<Inner>);
 
@@ -99,28 +96,28 @@ fn dialogs(state: &DaemonState) -> Arc<DialogState> {
     state.ext::<DialogState>()
 }
 
-/// `getattr(session, '_pyris_dialog_mode', 'auto')`.
+/// `getattr(session, '_meccha_dialog_mode', 'auto')`.
 pub fn dialog_mode_of(state: &DaemonState, inst: &Arc<BrowserInstance>) -> String {
     dialogs(state).with(inst, |d| d.mode.clone())
 }
 
-/// `session._pyris_pending_dialog` (GET /state's `pending_dialog`).
+/// `session._meccha_pending_dialog` (GET /state's `pending_dialog`).
 pub fn pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<Value> {
     dialogs(state).with(inst, |d| d.pending.clone())
 }
 
-/// `session._pyris_last_dialog` (GET /state's `last_dialog`).
+/// `session._meccha_last_dialog` (GET /state's `last_dialog`).
 pub fn last_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<Value> {
     dialogs(state).with(inst, |d| d.last.clone())
 }
 
-/// `session._pyris_pending_dialog = None` (WP7 `act()`'s stale-dialog clear
+/// `session._meccha_pending_dialog = None` (the control package `act()`'s stale-dialog clear
 /// after a navigation).
 pub fn clear_pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) {
     dialogs(state).with(inst, |d| d.pending = None);
 }
 
-/// pyris: `stop_loading`'s bookkeeping after it dismissed a dialog.
+/// `stop_loading`'s bookkeeping after it dismissed a dialog.
 pub fn note_dismissed_by_stop_loading(state: &DaemonState, inst: &Arc<BrowserInstance>) {
     dialogs(state).with(inst, |d| {
         d.pending = None;
@@ -133,7 +130,6 @@ pub fn closed_popup_messages(state: &DaemonState, inst: &Arc<BrowserInstance>) -
     dialogs(state).with(inst, |d| d.closed_popup_messages.clone())
 }
 
-/// pyris: `_on_dialog(event_data, session_id)`.
 async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params: &Value, session_id: Option<String>) {
     let dialog_type = match params.get("type") {
         Some(Value::String(s)) => s.clone(),
@@ -179,10 +175,10 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
     });
 }
 
-/// pyris: `install_dialog_handler(browser_session)`: (re)install the
+/// (re)install the
 /// handler for `inst`. Mode, pending and last dialog keep their values for
-/// the same instance (Pyris sets them only when absent); a new instance
-/// starts at `auto`. Call once right after the browser starts (WP7 /start).
+/// the same instance (the contract sets them only when absent); a new instance
+/// starts at `auto`. Call once right after the browser starts (the control package /start).
 pub fn install_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>) {
     let ds = dialogs(state);
     // Subscribe before returning so no dialog opened after this call is missed.
@@ -202,9 +198,9 @@ pub fn install_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>) 
     });
 }
 
-/// pyris: `reassert_dialog_handler(browser_session)`: cheap re-registration
-/// on hot read paths (GET /state). Pyris needs it because a new tab's
-/// watchdog re-registers the engine's handler over Pyris's; one connection-
+/// Cheap re-registration
+/// on hot read paths (GET /state). The contract needs it because a new tab's
+/// watchdog re-registers the engine's handler over the contract's; one connection-
 /// wide subscription here cannot be displaced, so this only reinstalls a
 /// listener that has stopped. Nothing happens when none was ever installed.
 pub fn reassert_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>) {
@@ -214,7 +210,7 @@ pub fn reassert_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>)
     }
 }
 
-/// pyris: `dialog_mode(mode)`: `auto` | `manual` (case-insensitive).
+/// `auto` | `manual` (case-insensitive).
 pub fn dialog_mode(ctx: &ActionCtx, mode: &str) -> Result<ActionResult, ActionError> {
     let mode = mode.to_lowercase();
     if mode != "auto" && mode != "manual" {
@@ -227,7 +223,7 @@ pub fn dialog_mode(ctx: &ActionCtx, mode: &str) -> Result<ActionResult, ActionEr
     Ok(ActionResult::content(format!("dialog_mode set to {mode}")))
 }
 
-/// pyris: `resolve_dialog(accept, text)`: answer the pending dialog on the
+/// Answer the pending dialog on the
 /// session it opened on (`promptText` only when `text` is given).
 pub async fn resolve_dialog(ctx: &ActionCtx, accept: bool, text: Option<&str>) -> Result<ActionResult, ActionError> {
     let ds = dialogs(&ctx.state);

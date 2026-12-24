@@ -13,13 +13,13 @@
 <script>
   // JS-dialog oracle (spec #46): each button blocks on a real alert/confirm/
   // prompt, then records what the call ITSELF returned (not a guess) into
-  // both window.__pyris.result and the DOM -- so a test can read it from
+  // both window.__meccha.result and the DOM -- so a test can read it from
   // either world. While a dialog is open and unresolved, this script is
-  // genuinely suspended (a real browser dialog), so #result/window.__pyris
+  // genuinely suspended (a real browser dialog), so #result/window.__meccha
   // only update AFTER resolution -- the "pending" window a manual-mode test
   // depends on.
-  window.__pyris = { result: 'none' };
-  const show = (v) => { window.__pyris.result = v; document.getElementById('result').textContent = v; };
+  window.__meccha = { result: 'none' };
+  const show = (v) => { window.__meccha.result = v; document.getElementById('result').textContent = v; };
   document.getElementById('btn-alert').addEventListener('click', () => {
     alert('hello');
     show('alert:done');

@@ -1,7 +1,6 @@
-//! WP3 raw input against real headless Chromium and local fixture servers
-//! (the Pyris fixtures, copied under tests/fixtures/browser with their Pyris
-//! names). Each suite mirrors a group of Pyris tests (named in its doc) and
-//! drives the registry actions exactly as WP7's /act would: an
+//! Raw input against real headless Chromium and local fixture servers
+//! (fixtures under tests/fixtures/browser). Each suite
+//! drives the registry actions exactly as the control package's /act would: an
 //! `ActionCtx`, the action's `run`, and the result text.
 //!
 //! Every suite skips (passes with a printed reason) when no Chrome is found.
@@ -11,7 +10,7 @@
 
 use crate::chrome;
 use futures_util::future::BoxFuture;
-use meccha::browser::input::{self, actions::pyris_actions};
+use meccha::browser::input::{self, actions::input_actions};
 use meccha::browser::traits::{FakeFrames, FakeIndex};
 use meccha::browser::{
     ActDispatch, Action, ActionCtx, ActionError, ActionResult, Browser, BrowserInstance, DaemonState, EnhancedNode,
@@ -29,7 +28,7 @@ fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/browser")
 }
 
-/// A static server over the Pyris fixtures: any Host, query strings ignored,
+/// A static server over the fixtures: any Host, query strings ignored,
 /// one task per connection.
 async fn fixture_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -82,7 +81,7 @@ async fn fixture_server() -> u16 {
 // ---------------------------------------------------------------------------
 // Test doubles for the other work packages
 
-/// WP7's `_dispatch_single` for batch steps: run the named Pyris action with
+/// The control package's `_dispatch_single` for batch steps: run the named contract action with
 /// the same context and wrap it the way the registry + daemon do.
 struct RigDispatch {
     ctx: Mutex<Option<ActionCtx>>,
@@ -159,9 +158,9 @@ impl Rig {
         let page = browser.first_page().await.expect("first page");
         let state = DaemonState::new(browser.clone());
         state.session.lock().unwrap().instance = Some(inst.clone());
-        // WP7's /start installs the dialog handler right after launch.
+        // The control package's /start installs the dialog handler right after launch.
         input::install_dialog_handler(&state, &inst);
-        let actions = pyris_actions();
+        let actions = input_actions();
         let dispatch = Arc::new(RigDispatch {
             ctx: Mutex::new(None),
             actions: actions.clone(),
@@ -249,7 +248,7 @@ impl Rig {
     /// `/js {frame_id}`: an isolated world in the frame (DOM shared).
     async fn frame_js(&self, frame_id: &str, expr: &str) -> Value {
         let cdp = self.page.cdp();
-        let (sid, ctx) = input::frame_world(cdp, &self.inst, self.page.session_id(), &json!(frame_id), "wp3-test")
+        let (sid, ctx) = input::frame_world(cdp, &self.inst, self.page.session_id(), &json!(frame_id), "frames-test")
             .await
             .unwrap_or_else(|e| panic!("frame world {frame_id}: {e}"));
         let r = cdp
@@ -413,7 +412,7 @@ where
 /// A progress line, so a hung step is visible in the test output.
 fn step(name: &str) {
     static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    eprintln!("[wp3 {:>7.2}s] {name}", T0.elapsed().as_secs_f64());
+    eprintln!("[input {:>7.2}s] {name}", T0.elapsed().as_secs_f64());
 }
 
 fn f(v: &Value) -> f64 {
@@ -431,7 +430,7 @@ async fn mouse_bounds_touch_and_modifiers() {
     let Some(rig) = Rig::start().await else { return };
     rig.fixture("widget.html").await;
     assert!(
-        wait_until(Duration::from_secs(10), || async { rig.js("!!window.__pyrisShadowReady").await == json!(true) }).await,
+        wait_until(Duration::from_secs(10), || async { rig.js("!!window.__mecchaShadowReady").await == json!(true) }).await,
         "shadow iframe never became ready"
     );
 
@@ -474,8 +473,8 @@ async fn mouse_bounds_touch_and_modifiers() {
     let b = rig.act_json("element_bounds", json!({"index": ix[1]})).await;
     let exp = rig
         .js_json(
-            "(() => { const fr = window.__pyrisShadowIframe.getBoundingClientRect(); \
-             const br = window.__pyrisShadowIframe.contentDocument.getElementById('shadow-btn').getBoundingClientRect(); \
+            "(() => { const fr = window.__mecchaShadowIframe.getBoundingClientRect(); \
+             const br = window.__mecchaShadowIframe.contentDocument.getElementById('shadow-btn').getBoundingClientRect(); \
              return JSON.stringify({left: fr.left + br.left, top: fr.top + br.top, width: br.width, height: br.height}); })()",
         )
         .await;
@@ -489,10 +488,10 @@ async fn mouse_bounds_touch_and_modifiers() {
     assert!((f(&b["cy"]) - (f(&rect["top"]) + f(&rect["height"]) / 2.0)).abs() <= 4.0);
 
     // click on the off-screen element registers (test_click_index_registers_on_offscreen_element)
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let out = rig.act("mouse_click", json!({"index": ix[2]})).await.unwrap();
     assert!(out.starts_with("mouse left click x1 at ("), "{out}");
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     assert!(events(&evs, Some("offscreen")).iter().any(|e| e["type"] == "mousedown" && e["isTrusted"] == true), "{evs}");
 
     // Stale and both-target errors.
@@ -511,7 +510,7 @@ async fn mouse_bounds_touch_and_modifiers() {
     // -- mouse_hold (test_mouse_hold), 1 s holds to keep the suite short
 
     step("mouse_hold");
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let ix = rig.index_ids(&["plain-btn", "shadow-btn"]).await;
     let acc = input::reset_stealth_timer();
     let r = acc
@@ -519,7 +518,7 @@ async fn mouse_bounds_touch_and_modifiers() {
         .await;
     assert!(f(&r["held"]) >= 0.95, "{r}");
     assert!(acc.seconds() >= 0.95, "mouse_hold's measured hold is stealth time: {}", acc.seconds());
-    let evs = events(&rig.js_json("JSON.stringify(window.__pyris)").await, Some("plain"));
+    let evs = events(&rig.js_json("JSON.stringify(window.__meccha)").await, Some("plain"));
     let (downs, ups) = (of_type(&evs, "mousedown"), of_type(&evs, "mouseup"));
     assert!(downs.len() == 1 && ups.len() == 1, "{evs:?}");
     assert!(downs[0]["isTrusted"] == true && ups[0]["isTrusted"] == true);
@@ -532,20 +531,20 @@ async fn mouse_bounds_touch_and_modifiers() {
     let keys: Vec<String> = r.as_object().unwrap().keys().cloned().collect();
     assert_eq!(keys, ["held", "x", "y", "button"]);
 
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let (cx, cy) = (
         (f(&rect["left"]) + f(&rect["width"]) / 2.0) as i64,
         (f(&rect["top"]) + f(&rect["height"]) / 2.0) as i64,
     );
     let r = rig.act_json("mouse_hold", json!({"x": cx, "y": cy, "seconds": 0.5})).await;
     assert!(f(&r["held"]) >= 0.45 && r["x"] == json!(cx), "{r}");
-    let evs = events(&rig.js_json("JSON.stringify(window.__pyris)").await, Some("plain"));
+    let evs = events(&rig.js_json("JSON.stringify(window.__meccha)").await, Some("plain"));
     assert!(of_type(&evs, "mousedown").len() == 1 && of_type(&evs, "mouseup").len() == 1, "{evs:?}");
 
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let r = rig.act_json("mouse_hold", json!({"index": ix[1], "seconds": 1})).await;
     assert!(f(&r["held"]) >= 0.95);
-    let evs = events(&rig.js_json("JSON.stringify(window.__pyris)").await, Some("shadow"));
+    let evs = events(&rig.js_json("JSON.stringify(window.__meccha)").await, Some("shadow"));
     let (downs, ups) = (of_type(&evs, "mousedown"), of_type(&evs, "mouseup"));
     assert!(downs.len() == 1 && ups.len() == 1, "pierces closed shadow root + iframe: {evs:?}");
     assert!(downs[0]["isTrusted"] == true);
@@ -568,37 +567,37 @@ async fn mouse_bounds_touch_and_modifiers() {
     rig.fixture("modifiers.html").await;
     let ix = rig.index_ids(&["target"]).await;
     rig.act("mouse_click", json!({"index": ix[0]})).await.unwrap();
-    let clicks = of_type(&rig.js_json("JSON.stringify(window.__pyris)").await.as_array().cloned().unwrap(), "click")
+    let clicks = of_type(&rig.js_json("JSON.stringify(window.__meccha)").await.as_array().cloned().unwrap(), "click")
         .into_iter()
         .cloned()
         .collect::<Vec<_>>();
     assert!(!clicks.is_empty());
     assert!(clicks.last().unwrap()["shiftKey"] == false && clicks.last().unwrap()["ctrlKey"] == false);
 
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     rig.act("mouse_click", json!({"index": ix[0], "modifiers": ["shift"]})).await.unwrap();
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     let c = of_type(evs.as_array().unwrap(), "click");
     assert!(c.last().unwrap()["shiftKey"] == true && c.last().unwrap()["ctrlKey"] == false, "{evs}");
 
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     rig.act("mouse_down", json!({"index": ix[0], "modifiers": ["ctrl"]})).await.unwrap();
     rig.act("mouse_up", json!({"index": ix[0], "modifiers": ["ctrl"]})).await.unwrap();
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     assert!(of_type(evs.as_array().unwrap(), "mousedown").last().unwrap()["ctrlKey"] == true, "{evs}");
     assert!(of_type(evs.as_array().unwrap(), "mouseup").last().unwrap()["ctrlKey"] == true, "{evs}");
 
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let down = rig.act("key_down", json!({"key": "shift"})).await.unwrap();
     assert_eq!(down, r#"{"key": "shift", "held_modifiers": ["shift"]}"#);
     rig.act("mouse_click", json!({"index": ix[0]})).await.unwrap();
     let up = rig.act("key_up", json!({"key": "shift"})).await.unwrap();
     assert_eq!(up, r#"{"key": "shift", "held_modifiers": []}"#);
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     assert!(of_type(evs.as_array().unwrap(), "click").last().unwrap()["shiftKey"] == true, "held shift: {evs}");
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     rig.act("mouse_click", json!({"index": ix[0]})).await.unwrap();
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     assert!(of_type(evs.as_array().unwrap(), "click").last().unwrap()["shiftKey"] == false);
     let e = rig.act("mouse_click", json!({"index": ix[0], "modifiers": ["hyper"]})).await.unwrap_err();
     assert_eq!(e.to_string(), "KeyError: 'hyper'");
@@ -617,7 +616,7 @@ async fn mouse_bounds_touch_and_modifiers() {
     let (ex, ey) = center(&rig.js_json("JSON.stringify(document.getElementById('tgt').getBoundingClientRect())").await);
     let r = rig.act_json("drag_native", json!({"x1": sx, "y1": sy, "x2": ex, "y2": ey})).await;
     assert_eq!(r, json!({"from": [sx, sy], "to": [ex, ey], "steps": 10}));
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     let pairs: Vec<(String, String)> = evs
         .as_array()
         .unwrap()
@@ -630,12 +629,12 @@ async fn mouse_bounds_touch_and_modifiers() {
     rig.fixture("dnd.html").await;
     let r = rig.act_json("drag_native", json!({"x1": sx, "y1": sy, "x2": ex, "y2": ey, "steps": 4})).await;
     assert_eq!(r["steps"], 4);
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     assert!(evs.as_array().unwrap().iter().any(|e| e["type"] == "dragover" && e["target"] == "tgt"), "{evs}");
     rig.fixture("dnd.html").await;
     let out = rig.act("mouse_drag", json!({"x1": sx, "y1": sy, "x2": ex, "y2": ey})).await.unwrap();
     assert_eq!(out, format!("dragged ({sx},{sy})->({ex},{ey})"));
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     let types: Vec<&str> = evs.as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
     assert!(!types.iter().any(|t| t.starts_with("drag")), "mouse_drag fired HTML5 drag events: {types:?}");
     assert!(types.contains(&"mousedown") && types.contains(&"mouseup"));
@@ -643,7 +642,7 @@ async fn mouse_bounds_touch_and_modifiers() {
     // second native drag still fires dragstart).
     rig.fixture("dnd.html").await;
     rig.act("drag_native", json!({"x1": sx, "y1": sy, "x2": ex, "y2": ey})).await.unwrap();
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     assert!(evs.as_array().unwrap().iter().any(|e| e["type"] == "drop"));
 
     // -- touch (test_universal_gaps)
@@ -652,7 +651,7 @@ async fn mouse_bounds_touch_and_modifiers() {
     rig.fixture("touch.html").await;
     let out = rig.act("touch_tap", json!({"x": 200, "y": 140})).await.unwrap();
     assert_eq!(out, "touch tap at (200,140)");
-    let evs = rig.js_json("JSON.stringify(window.__pyrisTouch)").await;
+    let evs = rig.js_json("JSON.stringify(window.__mecchaTouch)").await;
     let types: Vec<&str> = evs.as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
     assert_eq!(types, ["touchstart", "touchend"], "{evs}");
     assert!(evs.as_array().unwrap().iter().all(|e| e["isTrusted"] == true));
@@ -660,13 +659,13 @@ async fn mouse_bounds_touch_and_modifiers() {
     rig.fixture("touch.html").await;
     let ix = rig.index_ids(&["pad"]).await;
     rig.act("touch_tap", json!({"index": ix[0]})).await.unwrap();
-    let evs = rig.js_json("JSON.stringify(window.__pyrisTouch)").await;
+    let evs = rig.js_json("JSON.stringify(window.__mecchaTouch)").await;
     let types: Vec<&str> = evs.as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
     assert_eq!(types, ["touchstart", "touchend"]);
     rig.fixture("touch.html").await;
     let out = rig.act("touch_swipe", json!({"x1": 150, "y1": 140, "x2": 300, "y2": 140, "steps": 3})).await.unwrap();
     assert_eq!(out, "touch swiped (150,140)->(300,140)");
-    let evs = rig.js_json("JSON.stringify(window.__pyrisTouch)").await;
+    let evs = rig.js_json("JSON.stringify(window.__mecchaTouch)").await;
     let types: Vec<&str> = evs.as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
     assert_eq!(types, ["touchstart", "touchend"], "{evs}");
     assert!((f(&evs[0]["x"]) - 150.0).abs() <= 1.0, "{evs}");
@@ -760,13 +759,13 @@ async fn key_hold_over_the_old_10_s_cap() {
 
     step("key_hold over the old 10 s cap");
     // prints as Python's float (open item 3)
-    rig.js("window.__pyrisKeys.length = 0").await;
+    rig.js("window.__mecchaKeys.length = 0").await;
     let acc = input::reset_stealth_timer();
     let out = acc.scope(rig.act("key_hold", json!({"key": "a", "seconds": 11}))).await.unwrap();
     eprintln!("OPEN ITEM 3: key_hold seconds=11 -> {out}");
     assert!(out.starts_with("held a for 11.0s | focus: "), "{out}");
     assert!((acc.seconds() - 11.0).abs() < 1e-9, "key_hold reports the requested hold: {}", acc.seconds());
-    let ks = rig.js_json("JSON.stringify(window.__pyrisKeys)").await;
+    let ks = rig.js_json("JSON.stringify(window.__mecchaKeys)").await;
     let downs: Vec<&Value> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keydown" && k["key"] == "a").collect();
     let ups: Vec<&Value> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keyup" && k["key"] == "a").collect();
     assert!(!downs.is_empty() && !ups.is_empty(), "{ks}");
@@ -790,24 +789,24 @@ async fn keys_typing_holds_and_foreground() {
 
     step("type_paced");
     rig.fixture("widget.html").await;
-    rig.js("document.getElementById('paced-type-target').focus(); window.__pyrisKeys.length = 0").await;
+    rig.js("document.getElementById('paced-type-target').focus(); window.__mecchaKeys.length = 0").await;
     let r = rig.act_json("type_paced", json!({"text": "hi 2u", "cps": 20, "jitter_pct": 10})).await;
     assert_eq!((r["chars_typed"].clone(), r["chars_requested"].clone()), (json!(5), json!(5)), "{r}");
     let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["chars_typed", "chars_requested", "elapsed_ms", "landing"]);
     assert_eq!(r["landing"], "focus: INPUT#paced-type-target | frame: main");
     assert_eq!(rig.js("document.getElementById('paced-type-target').value").await, "hi 2u");
-    let ks = rig.js_json("JSON.stringify(window.__pyrisKeys)").await;
+    let ks = rig.js_json("JSON.stringify(window.__mecchaKeys)").await;
     let downs: Vec<&Value> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keydown").collect();
     assert_eq!(downs.iter().map(|k| k["key"].as_str().unwrap()).collect::<Vec<_>>(), ["h", "i", " ", "2", "u"]);
     assert!(downs.iter().all(|k| k["isTrusted"] == true));
 
-    rig.js("document.getElementById('paced-type-target').focus(); window.__pyrisKeys.length = 0").await;
+    rig.js("document.getElementById('paced-type-target').focus(); window.__mecchaKeys.length = 0").await;
     let r = rig.act_json("type_paced", json!({"text": "1234567890", "cps": 5, "jitter_pct": 0})).await;
     assert_eq!(r["chars_typed"], 10);
     let ms = f(&r["elapsed_ms"]);
     assert!(ms >= 1400.0, "{r}");
-    let ks = rig.js_json("JSON.stringify(window.__pyrisKeys)").await;
+    let ks = rig.js_json("JSON.stringify(window.__mecchaKeys)").await;
     let ts: Vec<f64> = ks.as_array().unwrap().iter().filter(|k| k["type"] == "keydown").map(|k| f(&k["timeStamp"])).collect();
     assert_eq!(ts.len(), 10);
     let gaps: Vec<f64> = ts.windows(2).map(|w| w[1] - w[0]).collect();
@@ -821,7 +820,7 @@ async fn keys_typing_holds_and_foreground() {
     step("key_press: every press reaches a frame poller");
     let seen = |rig: &Rig| {
         let p = rig.page.clone();
-        async move { p.evaluate("window.__pyris.seen + '|' + window.__pyris.events").await.unwrap() }
+        async move { p.evaluate("window.__meccha.seen + '|' + window.__meccha.events").await.unwrap() }
     };
     rig.fixture("keypoll.html").await;
     let acc = input::reset_stealth_timer();
@@ -1067,7 +1066,7 @@ async fn frames_keys_and_frame_act() {
     let v = rig.frame_js(&ofid, "document.getElementById('inp').value").await;
     assert!(v.as_str().unwrap().ends_with("ab"), "{v}");
 
-    // -- OOPIF index: the frame owner's offset is added (Part D §6)
+    // -- OOPIF index: the frame owner's offset is added
 
     step("OOPIF index: the frame owner's offset is added");
     let ix = rig.index_ids(&["btn"]).await;
@@ -1083,7 +1082,7 @@ async fn frames_keys_and_frame_act() {
     assert!(evs.iter().any(|e| e["type"] == "click" && e["isTrusted"] == true), "{evs:?}");
     assert_eq!(child_keys(ofid.clone()).await.len(), before);
 
-    // -- frame_interactive + a synthetic index (Part D §5, §6)
+    // -- frame_interactive + a synthetic index
 
     step("frame_interactive + a synthetic index");
     let ctx = rig.ctx();
@@ -1106,8 +1105,8 @@ async fn frames_keys_and_frame_act() {
     assert_eq!(b["selector"], "#btn");
     assert_eq!(b["frame_id"], json!(ofid));
     assert_eq!(b["frame_target_id"], Value::Null);
-    // WP4's /shot clip_index and marks resolve the same synthetic index
-    // through WP3's resolver once linked.
+    // The capture package's /shot clip_index and marks resolve the same synthetic index
+    // through the input package's resolver once linked.
     let links = meccha::browser::capture::CaptureLinks {
         index: Some(rig.index.lock().unwrap().clone()),
         ..Default::default()
@@ -1161,11 +1160,11 @@ async fn dialogs_auto_and_manual() {
     rig.fixture("dialogs.html").await;
     let result = |rig: &Rig| {
         let p = rig.page.clone();
-        async move { p.evaluate("window.__pyris.result").await.unwrap() }
+        async move { p.evaluate("window.__meccha.result").await.unwrap() }
     };
     let ix = rig.index_ids(&["btn-alert", "btn-confirm", "btn-prompt"]).await;
     for (i, want) in [(0, "alert:done"), (1, "confirm:true"), (2, "prompt:null")] {
-        rig.js("window.__pyris.result = 'none'").await;
+        rig.js("window.__meccha.result = 'none'").await;
         rig.act("mouse_click", json!({"index": ix[i]})).await.unwrap();
         assert!(wait_until(Duration::from_secs(10), || async { result(&rig).await == want }).await, "{want}");
     }
@@ -1190,7 +1189,7 @@ async fn dialogs_auto_and_manual() {
         let a = rig.action("mouse_click");
         tokio::spawn(async move { a.run(&ctx, json!({"index": idx}).as_object().cloned().unwrap()).await })
     };
-    rig.js("window.__pyris.result = 'none'").await;
+    rig.js("window.__meccha.result = 'none'").await;
     let pending_click = click(ix[1]);
     assert!(wait_until(Duration::from_secs(10), || async {
         input::pending_dialog(&rig.state, &rig.inst).is_some_and(|p| p["type"] == "confirm")
@@ -1208,7 +1207,7 @@ async fn dialogs_auto_and_manual() {
     assert_eq!(input::last_dialog(&rig.state, &rig.inst).unwrap()["resolved"], "dismiss");
 
     step("dialogs: manual prompt");
-    rig.js("window.__pyris.result = 'none'").await;
+    rig.js("window.__meccha.result = 'none'").await;
     let pending_click = click(ix[2]);
     assert!(wait_until(Duration::from_secs(10), || async {
         input::pending_dialog(&rig.state, &rig.inst).is_some_and(|p| p["type"] == "prompt")
@@ -1276,7 +1275,7 @@ async fn visual_change_screenshot_and_batch() {
         }
     };
     let (cx, cy) = center(&rig).await;
-    rig.js("window.__pyrisTriggerColorChange(1500)").await;
+    rig.js("window.__mecchaTriggerColorChange(1500)").await;
     let r = rig
         .act_json("wait_for_visual_change", json!({"x": cx, "y": cy, "w": 20, "h": 20, "timeout_seconds": 60, "threshold": 30}))
         .await;
@@ -1317,7 +1316,7 @@ async fn visual_change_screenshot_and_batch() {
     assert_eq!(body["ok"], true, "{body}");
     let first: Value = serde_json::from_str(body["steps"][0]["extracted_content"].as_str().unwrap()).unwrap();
     assert_eq!(first, answer);
-    let rounds = rig.js_json("JSON.stringify(window.__pyris.rounds)").await;
+    let rounds = rig.js_json("JSON.stringify(window.__meccha.rounds)").await;
     assert!(rounds[0].get("reaction_ms").is_some(), "{rounds}");
     *rig.frames.lock().unwrap() = None;
 
@@ -1347,7 +1346,7 @@ async fn visual_change_screenshot_and_batch() {
     let r3 = rig.act("screenshot", json!({"file_name": "My Shot"})).await.unwrap();
     assert!(r3.ends_with("/My-Shot.png"), "{r3}");
     // A live frame (JPEG) is saved as is, with its age; an explicit .png
-    // name gets it re-encoded as a real PNG (WP4's action fills the slot).
+    // name gets it re-encoded as a real PNG (the capture package's action fills the slot).
     let jpeg = {
         let r = rig
             .page
@@ -1384,7 +1383,7 @@ async fn visual_change_screenshot_and_batch() {
     step("batch");
     rig.fixture("widget.html").await;
     let ix = rig.index_ids(&["plain-btn", "target-btn"]).await;
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let body = rig
         .act_json(
             "batch",
@@ -1394,12 +1393,12 @@ async fn visual_change_screenshot_and_batch() {
     assert_eq!(body["ok"], true);
     assert_eq!(body["steps"].as_array().unwrap().len(), 2);
     assert!(body["steps"].as_array().unwrap().iter().all(|s| s["ok"] == true && s["action"] == "mouse_click"));
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     for t in ["plain", "target"] {
         let downs = of_type(&events(&evs, Some(t)), "mousedown").len();
         assert_eq!(downs, 1, "{t}: {evs}");
     }
-    rig.js("window.__pyris.length = 0").await;
+    rig.js("window.__meccha.length = 0").await;
     let body = rig
         .act_json(
             "batch",
@@ -1414,7 +1413,7 @@ async fn visual_change_screenshot_and_batch() {
     assert_eq!(steps.len(), 2, "{body}");
     assert!(steps[0]["ok"] == true && steps[1]["ok"] == false);
     assert!(steps[1]["error"].as_str().unwrap().contains("99999"));
-    let evs = rig.js_json("JSON.stringify(window.__pyris)").await;
+    let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     assert!(
         of_type(&events(&evs, Some("target")), "mousedown").is_empty(),
         "the step after the failure ran: {evs}"
@@ -1460,7 +1459,7 @@ async fn visual_change_screenshot_and_batch() {
 /// A nested ad that grabs the focus every 10 ms, so a steal falls into
 /// every gap between two messages: no press may be lost, no key may reach
 /// the ad, and `input` types its whole text into the clicked field. (The
-/// Pyris fixtures steal every 200 ms, which hits such a gap only now and
+/// The contract fixtures steal every 200 ms, which hits such a gap only now and
 /// then: 8 of 120 presses lost and 13 of 20 texts cut short before the fix.)
 #[tokio::test]
 async fn a_relentless_focus_thief_gets_no_keys() {

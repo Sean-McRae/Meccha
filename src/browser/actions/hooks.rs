@@ -7,7 +7,7 @@
 //!   viewport.
 //!
 //! `downloaded_files` and the downloads folder belong to the session's
-//! DownloadsWatchdog (WP6 `net::downloads`).
+//! DownloadsWatchdog (the net package `net::downloads`).
 
 use std::sync::Mutex;
 
@@ -28,7 +28,7 @@ pub struct EngineHooks {
 }
 
 impl EngineHooks {
-    /// pyris: BrowserSession._original_viewport_size (set on state capture)
+    /// browser-use: BrowserSession._original_viewport_size (set on state capture)
     pub fn set_original_viewport_size(&self, width: f64, height: f64) {
         *self.original_viewport_size.lock().unwrap() = Some((width, height));
     }

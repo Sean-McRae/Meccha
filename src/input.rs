@@ -1302,7 +1302,7 @@ pub fn is_large_paste(text: &str) -> bool {
     text.lines().count() > 8 || text.chars().count() > 800
 }
 
-/// `[Pasted text #1 +150 lines]` (Claude Code's wording).
+/// `[Pasted text #1 +150 lines]`.
 pub fn paste_chip(id: usize, text: &str) -> String {
     let lines = text.trim_end_matches('\n').lines().count();
     if lines <= 1 {

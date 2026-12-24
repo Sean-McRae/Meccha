@@ -54,7 +54,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/$name"
 cp "$bin" "$work/$name/meccha"
 chmod 755 "$work/$name/meccha"
-cp "$root/README.md" "$root/LICENSE" "$work/$name/"
+cp "$root/README.md" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$work/$name/"
 (
   cd "$work"
   COPYFILE_DISABLE=1 tar -czf "$archive" "$name"

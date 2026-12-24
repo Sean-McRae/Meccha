@@ -127,7 +127,7 @@ const B_OFF: char = '\u{e001}';
 const I_ON: char = '\u{e002}';
 const I_OFF: char = '\u{e003}';
 
-/// pyris: _markdown_inline_to_rml, as styled characters.
+/// browser-use: _markdown_inline_to_rml, as styled characters.
 fn inline_runs(text: &str, base: Font) -> Vec<(char, Font)> {
     static CODE_RE: OnceLock<Regex> = OnceLock::new();
     static BOLD_RE: OnceLock<Regex> = OnceLock::new();

@@ -1,8 +1,8 @@
-//! URL rules of browser-use's `SecurityWatchdog` (F §3.5). WP2 uses them in
-//! `navigate`; WP6 (`net::security`) reuses them for the navigation-complete
+//! URL rules of browser-use's `SecurityWatchdog`. the actions package uses them in
+//! `navigate`; the net package (`net::security`) reuses them for the navigation-complete
 //! bounce and the tab-creation close.
 //!
-//! With Pyris's defaults (no `allowed_domains`, no `prohibited_domains`,
+//! With the contract's defaults (no `allowed_domains`, no `prohibited_domains`,
 //! `block_ip_addresses=False`) the rule that bites is "no hostname =>
 //! blocked", evaluated with Python's `urllib.parse.urlparse`: `file:///x`,
 //! `about:srcdoc`, `about:newtab`, `javascript:...`, `view-source:...` and the
@@ -36,34 +36,34 @@ pub struct UrlPolicy {
     pub block_ip_addresses: bool,
 }
 
-/// pyris: SecurityWatchdog._is_url_allowed with Pyris's profile (no lists,
+/// browser-use: SecurityWatchdog._is_url_allowed with the contract's profile (no lists,
 /// IPs allowed).
 pub fn is_url_allowed(url: &str) -> bool {
     UrlPolicy::default().is_url_allowed(url)
 }
 
-/// pyris: SecurityWatchdog.on_NavigateToUrlEvent's `ValueError` text.
+/// browser-use: SecurityWatchdog.on_NavigateToUrlEvent's `ValueError` text.
 pub fn navigation_blocked_message(url: &str) -> String {
     format!("Navigation to {url} blocked by security policy")
 }
 
-/// pyris: SecurityWatchdog.on_NavigateToUrlEvent's BrowserErrorEvent message.
+/// browser-use: SecurityWatchdog.on_NavigateToUrlEvent's BrowserErrorEvent message.
 pub fn navigation_blocked_event_message(url: &str) -> String {
     format!("Navigation blocked to disallowed URL: {url}")
 }
 
-/// pyris: SecurityWatchdog.on_NavigationCompleteEvent's BrowserErrorEvent message.
+/// browser-use: SecurityWatchdog.on_NavigationCompleteEvent's BrowserErrorEvent message.
 pub fn navigation_redirect_message(url: &str) -> String {
     format!("Navigation blocked to non-allowed URL: {url} - redirecting to about:blank")
 }
 
-/// pyris: SecurityWatchdog.on_TabCreatedEvent's BrowserErrorEvent message.
+/// browser-use: SecurityWatchdog.on_TabCreatedEvent's BrowserErrorEvent message.
 pub fn tab_blocked_message(url: &str) -> String {
     format!("Tab created with non-allowed URL: {url}")
 }
 
 impl UrlPolicy {
-    /// pyris: SecurityWatchdog._is_url_allowed
+    /// browser-use: SecurityWatchdog._is_url_allowed
     pub fn is_url_allowed(&self, url: &str) -> bool {
         if matches!(
             url,
@@ -114,7 +114,7 @@ impl UrlPolicy {
     }
 }
 
-/// pyris: SecurityWatchdog._get_domain_variants
+/// browser-use: SecurityWatchdog._get_domain_variants
 fn domain_variants(host: &str) -> (String, String) {
     match host.strip_prefix("www.") {
         Some(rest) => (host.to_string(), rest.to_string()),
@@ -122,7 +122,7 @@ fn domain_variants(host: &str) -> (String, String) {
     }
 }
 
-/// pyris: SecurityWatchdog._is_root_domain
+/// browser-use: SecurityWatchdog._is_root_domain
 fn is_root_domain(domain: &str) -> bool {
     if domain.contains('*') || domain.contains("://") {
         return false;
@@ -130,7 +130,7 @@ fn is_root_domain(domain: &str) -> bool {
     domain.matches('.').count() == 1
 }
 
-/// pyris: SecurityWatchdog._is_url_match
+/// browser-use: SecurityWatchdog._is_url_match
 pub fn is_url_match(url: &str, host: &str, scheme: &str, pattern: &str) -> bool {
     let full_url_pattern = format!("{scheme}://{host}");
     if pattern.contains('*') {
@@ -268,7 +268,7 @@ impl ParsedUrl {
 
 const SCHEME_CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.";
 
-/// `urllib.parse.urlsplit`'s scheme/netloc split as Python 3.12 (Pyris's
+/// `urllib.parse.urlsplit`'s scheme/netloc split as Python 3.12 (the contract's
 /// container) has it, including its `ValueError`s for malformed brackets.
 pub fn urlparse(url: &str) -> Result<ParsedUrl, String> {
     // WHATWG C0 control-or-space stripped at the start, tab/CR/LF removed.
@@ -350,7 +350,7 @@ fn check_bracketed_host(hostname: &str) -> Result<(), String> {
     }
 }
 
-/// pyris: SecurityWatchdog._is_ip_address (ipaddress + inet_aton forms;
+/// browser-use: SecurityWatchdog._is_ip_address (ipaddress + inet_aton forms;
 /// NFKC normalization of full-width digits is not applied).
 pub fn is_ip_address(host: &str) -> bool {
     let bare = host.trim_matches(|c| c == '[' || c == ']');
@@ -436,7 +436,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pyris_defaults() {
+    fn default_rules() {
         for u in [
             "about:blank",
             "chrome://new-tab-page/",
@@ -475,7 +475,7 @@ mod tests {
     }
 
     /// Python 3.12's bracket checks (CVE-2025-0938 form), and the vectors
-    /// WP6's net::security relies on.
+    /// The net package's net::security relies on.
     #[test]
     fn brackets_like_python_312() {
         for bad in [

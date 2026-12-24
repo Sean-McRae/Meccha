@@ -1,6 +1,6 @@
-//! `dropdown_options` / `select_dropdown` (F §1.19-§1.20) with
+//! `dropdown_options` / `select_dropdown` with
 //! `on_GetDropdownOptionsEvent` (+ `_handle_aria_combobox_options`) and
-//! `on_SelectDropdownOptionEvent` (F §2.13-§2.14, [B.8]-[B.9] and the
+//! `on_SelectDropdownOptionEvent` ([B.8]-[B.9] and the
 //! selection / click-fallback scripts).
 
 use super::{bu_action, spec};
@@ -22,12 +22,12 @@ const SELECT_PARAMS: &[ParamSpec] = &[
     spec("text", ParamKind::Str, false, None, "exact text/value"),
 ];
 
-/// pyris: GetDropdownOptionsAction
+/// browser-use: GetDropdownOptionsAction
 pub fn options_model() -> ParamModel {
     ParamModel::type1("GetDropdownOptionsAction", vec![Field::required("index", Ty::Int)])
 }
 
-/// pyris: SelectDropdownOptionAction
+/// browser-use: SelectDropdownOptionAction
 pub fn select_model() -> ParamModel {
     ParamModel::type1(
         "SelectDropdownOptionAction",
@@ -58,7 +58,7 @@ fn get_str(d: &Value, k: &str) -> Option<String> {
     d.get(k).map(py_str)
 }
 
-/// pyris: Tools.dropdown_options
+/// browser-use: Tools.dropdown_options
 pub async fn dropdown_options(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let index = p["index"].as_i64().unwrap_or(0);
     let Some(node) = element_by_index(ctx, index) else {
@@ -101,7 +101,7 @@ fn format_options(options: &[Value]) -> BuResult<Vec<String>> {
     Ok(out)
 }
 
-/// pyris: DefaultActionWatchdog.on_GetDropdownOptionsEvent
+/// browser-use: DefaultActionWatchdog.on_GetDropdownOptionsEvent
 pub async fn on_get_dropdown_options(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<StrDict> {
     let idx = selector_index(ctx, node);
     let r = get_dropdown_options_inner(ctx, node, idx).await;
@@ -182,7 +182,7 @@ async fn get_dropdown_options_inner(ctx: &ActionCtx, node: &EnhancedNode, idx: i
     ]))
 }
 
-/// pyris: DefaultActionWatchdog._handle_aria_combobox_options
+/// browser-use: DefaultActionWatchdog._handle_aria_combobox_options
 async fn aria_combobox_options(
     s: &CdpSession,
     oid: &str,
@@ -241,7 +241,7 @@ async fn aria_combobox_options(
     ]))
 }
 
-/// pyris: Tools.select_dropdown
+/// browser-use: Tools.select_dropdown
 async fn select_dropdown(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let index = p["index"].as_i64().unwrap_or(0);
     let text = p["text"].as_str().unwrap_or_default().to_string();
@@ -304,7 +304,7 @@ fn py_type_name(v: &Value) -> &'static str {
     }
 }
 
-/// pyris: DefaultActionWatchdog.on_SelectDropdownOptionEvent
+/// browser-use: DefaultActionWatchdog.on_SelectDropdownOptionEvent
 pub async fn on_select_dropdown_option(ctx: &ActionCtx, node: &EnhancedNode, text: &str) -> BuResult<StrDict> {
     let idx = selector_index(ctx, node);
     let r: BuResult<StrDict> = async {

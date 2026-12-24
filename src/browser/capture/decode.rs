@@ -1,11 +1,11 @@
-//! `GET /decode` (B §7): server-side QR/barcode decode of a captured region,
+//! `GET /decode`: server-side QR/barcode decode of a captured region,
 //! so the model never transcribes modules or bar widths by eye.
 //!
 //! # Decoder and format set (spec open item 8, settled)
 //!
-//! Pyris decodes with pyzbar (zbar). This port decodes with `rxing` (a pure
+//! The contract decodes with pyzbar (zbar). This port decodes with `rxing` (a pure
 //! Rust port of ZXing; no system library), and reports formats under zbar's
-//! `type` names so callers keyed on Pyris's output keep working:
+//! `type` names so callers keyed on the contract's output keep working:
 //!
 //! | rxing | `format` | note |
 //! |---|---|---|
@@ -48,7 +48,7 @@ use crate::browser::traits::ActionError;
 use rxing::{BarcodeFormat, DecodeHints, RXingResult};
 use serde_json::{json, Value};
 
-/// One decoded symbol, as Pyris's `results` entries carry it.
+/// One decoded symbol, as the contract's `results` entries carry it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Symbol {
     /// zbar's `type` name.
@@ -299,7 +299,7 @@ pub fn decode_symbols(luma: &Pixels) -> Vec<Symbol> {
         .collect()
 }
 
-/// pyris: `decode(req)`: `GET /decode`. Query: `clip=x,y,w,h` |
+/// `GET /decode`. Query: `clip=x,y,w,h` |
 /// `clip_index=N` (neither: the full viewport), `quality`, `timeout`. Never
 /// served from the frame store.
 pub async fn decode(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
@@ -466,14 +466,14 @@ mod tests {
         assert_eq!(b, [20, 20, side, side]);
 
         let dm = rxing::MultiFormatWriter
-            .encode("WP4-DM", &BarcodeFormat::DATA_MATRIX, 0, 0)
+            .encode("MECCHA-DM", &BarcodeFormat::DATA_MATRIX, 0, 0)
             .unwrap();
         let im = render(&dm, 6, 24);
         let got = decode_symbols(&im);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(
             (got[0].format.as_str(), got[0].payload.as_str()),
-            ("DATAMATRIX", "WP4-DM")
+            ("DATAMATRIX", "MECCHA-DM")
         );
     }
 

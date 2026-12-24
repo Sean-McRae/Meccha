@@ -1,8 +1,8 @@
 <!doctype html>
 <html>
-<head><meta charset="utf-8"><title>Pyris Input Fixture</title></head>
+<head><meta charset="utf-8"><title>Input Fixture</title></head>
 <body style="font-family: sans-serif; margin: 20px;">
-  <h1>Pyris Input Fixture</h1>
+  <h1>Input Fixture</h1>
 
   <!-- Plain, top-level button -->
   <button id="plain-btn" style="width: 200px; height: 60px;">PLAIN BUTTON</button>
@@ -51,9 +51,9 @@
   <script>
     // The oracle: every pointer/mouse event on any wired button is recorded here
     // (top frame) with the fields the spec calls for.
-    window.__pyris = [];
+    window.__meccha = [];
     function rec(target, e) {
-      window.__pyris.push({
+      window.__meccha.push({
         target: target,
         type: e.type,
         timeStamp: e.timeStamp,
@@ -81,12 +81,12 @@
     // and could never be the target of click{index} in the first place.
     wire(document.getElementById('disabled-btn'), 'disabled');
     wire(document.getElementById('aria-disabled-btn'), 'aria-disabled');
-    // Explicit trigger (window.__pyrisTriggerColorChange(delay_ms)), not an
+    // Explicit trigger (window.__mecchaTriggerColorChange(delay_ms)), not an
     // auto-start-on-load timer -- navigate() itself (browser_use's own
     // navigation-settling wait) can take several real seconds, which raced an
     // auto-start timer and made the color change before a test's own clock
     // even started. A caller starts this only once it's ready to time it.
-    window.__pyrisTriggerColorChange = function (delayMs) {
+    window.__mecchaTriggerColorChange = function (delayMs) {
       setTimeout(function () {
         document.getElementById('color-change-target').style.background = '#33cc33';
       }, delayMs);
@@ -95,14 +95,14 @@
     // the pointer-event recorder above), the exact thing has_js_click_listener
     // detection looks for on an element with no interactive tag/role/tabindex.
     document.getElementById('fake-btn').addEventListener('click', function () {
-      window.__pyrisFakeBtnClicked = true;
+      window.__mecchaFakeBtnClicked = true;
     });
 
     // Key-event recorder (for key_hold duration / trust).
-    window.__pyrisKeys = [];
+    window.__mecchaKeys = [];
     ['keydown', 'keyup'].forEach(function (t) {
       document.addEventListener(t, function (e) {
-        window.__pyrisKeys.push({type: t, key: e.key, timeStamp: e.timeStamp, isTrusted: e.isTrusted});
+        window.__mecchaKeys.push({type: t, key: e.key, timeStamp: e.timeStamp, isTrusted: e.isTrusted});
       }, true);
     });
 
@@ -114,17 +114,17 @@
     shadow.appendChild(iframe);
     // Stash a direct handle so the test harness (same-origin) can read geometry
     // and the iframe's own recorder can push into the top frame's log.
-    window.__pyrisShadowIframe = iframe;
+    window.__mecchaShadowIframe = iframe;
     iframe.srcdoc =
       '<!doctype html><html><head><meta charset="utf-8"></head>' +
       '<body style="margin:0">' +
       '<button id="shadow-btn" style="width: 200px; height: 60px; margin: 20px;">SHADOW BUTTON</button>' +
       '<scr' + 'ipt>' +
-      'function rec(e){ try { parent.__pyris.push({target:"shadow", type:e.type, timeStamp:e.timeStamp,' +
+      'function rec(e){ try { parent.__meccha.push({target:"shadow", type:e.type, timeStamp:e.timeStamp,' +
       ' isTrusted:e.isTrusted, clientX:e.clientX, clientY:e.clientY, pageX:e.pageX, pageY:e.pageY}); } catch(_){} }' +
       'var b=document.getElementById("shadow-btn");' +
       '["mousedown","mouseup","mousemove","pointerdown","pointerup"].forEach(function(t){ b.addEventListener(t, rec, true); });' +
-      'parent.__pyrisShadowReady = true;' +
+      'parent.__mecchaShadowReady = true;' +
       '</scr' + 'ipt></body></html>';
   </script>
 </body>

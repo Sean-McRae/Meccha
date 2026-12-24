@@ -1,4 +1,4 @@
-//! The serializer's tree passes before indexing (spec E §7.1, §7.3, §7.4,
+//! The serializer's tree passes before indexing (§7.3, §7.4,
 //! §9.4; browser-use `DOMTreeSerializer._create_simplified_tree`,
 //! `_add_compound_components`, `_extract_select_options`, `_optimize_tree`,
 //! `_apply_bounding_box_filtering`).
@@ -84,7 +84,7 @@ pub const PROPAGATING_ELEMENTS: [(&str, Option<&str>); 8] = [
 /// browser-use `DEFAULT_CONTAINMENT_THRESHOLD`.
 pub const DEFAULT_CONTAINMENT_THRESHOLD: f64 = 0.99;
 
-/// Step 1: pyris: browser-use `DOMTreeSerializer._create_simplified_tree`.
+/// Step 1: browser-use `DOMTreeSerializer._create_simplified_tree`.
 /// Also fills `_compound_children` on the original nodes (hence `&mut`).
 pub fn create_simplified_tree(
     tree: &mut DomTree,
@@ -191,7 +191,7 @@ fn component(role: &str, name: &str) -> CompoundComponent {
     }
 }
 
-/// pyris: browser-use `DOMTreeSerializer._add_compound_components`.
+/// browser-use `DOMTreeSerializer._add_compound_components`.
 pub fn add_compound_components(tree: &mut DomTree, simplified: &mut SimplifiedNode, node: NodeIdx) {
     let n = tree.node(node);
     let tag = n.tag.as_str();
@@ -318,7 +318,7 @@ pub struct SelectOptions {
     pub format_hint: Option<String>,
 }
 
-/// pyris: browser-use `DOMTreeSerializer._extract_select_options`.
+/// browser-use `DOMTreeSerializer._extract_select_options`.
 pub fn extract_select_options(tree: &DomTree, select: NodeIdx) -> Option<SelectOptions> {
     if tree.children(select).is_empty() {
         return None;
@@ -391,7 +391,7 @@ pub fn extract_select_options(tree: &DomTree, select: NodeIdx) -> Option<SelectO
     })
 }
 
-/// Step 3: pyris: browser-use `DOMTreeSerializer._optimize_tree` (post-order).
+/// Step 3: browser-use `DOMTreeSerializer._optimize_tree` (post-order).
 pub fn optimize_tree(tree: &DomTree, simp: &mut SimplifiedTree, node: Option<SimpIdx>) -> Option<SimpIdx> {
     let s = node?;
     let children = std::mem::take(&mut simp.nodes[s].children);
@@ -416,14 +416,14 @@ pub fn optimize_tree(tree: &DomTree, simp: &mut SimplifiedTree, node: Option<Sim
     None
 }
 
-/// pyris: browser-use `DOMTreeSerializer._is_propagating_element`.
+/// browser-use `DOMTreeSerializer._is_propagating_element`.
 pub fn is_propagating_element(tag: &str, role: Option<&str>) -> bool {
     PROPAGATING_ELEMENTS
         .iter()
         .any(|(t, r)| *t == tag && (r.is_none() || *r == role))
 }
 
-/// pyris: browser-use `DOMTreeSerializer._is_contained`.
+/// browser-use `DOMTreeSerializer._is_contained`.
 pub fn is_contained(child: &DomRect, parent: &DomRect, threshold: f64) -> bool {
     let x_overlap = (child.x + child.width).min(parent.x + parent.width) - child.x.max(parent.x);
     let y_overlap = (child.y + child.height).min(parent.y + parent.height) - child.y.max(parent.y);
@@ -436,7 +436,7 @@ pub fn is_contained(child: &DomRect, parent: &DomRect, threshold: f64) -> bool {
     x_overlap * y_overlap / area >= threshold
 }
 
-/// pyris: browser-use `DOMTreeSerializer._should_exclude_child`.
+/// browser-use `DOMTreeSerializer._should_exclude_child`.
 pub fn should_exclude_child(tree: &DomTree, original: NodeIdx, active: &DomRect, threshold: f64) -> bool {
     let n = tree.node(original);
     if n.node_type == TEXT_NODE {
@@ -470,7 +470,7 @@ pub fn should_exclude_child(tree: &DomTree, original: NodeIdx, active: &DomRect,
     true
 }
 
-/// Step 4: pyris: browser-use `DOMTreeSerializer._apply_bounding_box_filtering`
+/// Step 4: browser-use `DOMTreeSerializer._apply_bounding_box_filtering`
 /// / `_filter_tree_recursive` (pre-order bounds propagation).
 pub fn apply_bounding_box_filtering(tree: &DomTree, simp: &mut SimplifiedTree, root: Option<SimpIdx>, threshold: f64) {
     let Some(root) = root else {

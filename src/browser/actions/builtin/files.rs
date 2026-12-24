@@ -1,4 +1,4 @@
-//! `write_file`, `replace_file`, `read_file` (F §1.21-§1.23) over the
+//! `write_file`, `replace_file`, `read_file` over the
 //! session's browser-use `FileSystem` ([`crate::browser::actions::fs`]).
 
 use super::{bu_action, spec};
@@ -26,7 +26,7 @@ const REPLACE_PARAMS: &[ParamSpec] = &[
 ];
 const READ_PARAMS: &[ParamSpec] = &[spec("file_name", ParamKind::Str, false, None, "")];
 
-/// pyris: write_file_Params (Type 2)
+/// browser-use: write_file_Params (Type 2)
 pub fn write_model() -> ParamModel {
     ParamModel::type2(
         "write_file",
@@ -40,7 +40,7 @@ pub fn write_model() -> ParamModel {
     )
 }
 
-/// pyris: replace_file_Params (Type 2)
+/// browser-use: replace_file_Params (Type 2)
 pub fn replace_model() -> ParamModel {
     ParamModel::type2(
         "replace_file",
@@ -52,7 +52,7 @@ pub fn replace_model() -> ParamModel {
     )
 }
 
-/// pyris: read_file_Params (Type 2)
+/// browser-use: read_file_Params (Type 2)
 pub fn read_model() -> ParamModel {
     ParamModel::type2("read_file", vec![Field::required("file_name", Ty::Str)])
 }
@@ -65,7 +65,7 @@ fn s<'a>(p: &'a Map<String, Value>, k: &str) -> &'a str {
     p.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// pyris: Tools.write_file
+/// browser-use: Tools.write_file
 async fn write_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let file_name = s(&p, "file_name").to_string();
     let mut content = s(&p, "content").to_string();
@@ -90,7 +90,7 @@ async fn write_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionRe
     })
 }
 
-/// pyris: Tools.replace_file
+/// browser-use: Tools.replace_file
 async fn replace_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let result = with_fs(ctx, |fs| fs.replace_file_str(s(&p, "file_name"), s(&p, "old_str"), s(&p, "new_str")));
     Ok(ActionResult {
@@ -130,7 +130,7 @@ pub fn read_memory(result: &str) -> String {
     }
 }
 
-/// pyris: Tools.read_file
+/// browser-use: Tools.read_file
 async fn read_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let file_name = s(&p, "file_name").to_string();
     let external = ctx.available_file_paths.contains(&file_name);

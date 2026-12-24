@@ -1,5 +1,5 @@
 //! `_safe_shot_path` (the /diff and /align trust boundary),
-//! `_connected_components` and `GET /diff` (B §8.1-§8.3).
+//! `_connected_components` and `GET /diff`.
 
 use super::img::{self, Filter, Pixels};
 use super::shot::monotonic_ns;
@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-/// pyris: `_DIFF_MAX_CHANGED_PIXELS`: above this, region labelling is skipped.
+/// Above this, region labelling is skipped.
 pub const DIFF_MAX_CHANGED_PIXELS: usize = 500_000;
 
 /// `os.path.expanduser`: a leading `~` or `~/` becomes `$HOME`.
@@ -75,7 +75,7 @@ fn join_realpath(mut path: PathBuf, rest: &Path, seen: &mut HashSet<PathBuf>) ->
     path
 }
 
-/// pyris: `_safe_shot_path(raw)`: the resolved path when it lies under the
+/// The resolved path when it lies under the
 /// data dir or the project dir (or is one of them), else `None`. Stops
 /// /diff and /align from reading arbitrary files.
 pub fn safe_shot_path(raw: &str, roots: &[&Path]) -> Option<PathBuf> {
@@ -100,7 +100,7 @@ pub struct DiffRegion {
     pub area: usize,
 }
 
-/// pyris: `_connected_components(mask, min_area)`: 4-connected components of
+/// 4-connected components of
 /// the set cells, those with at least `min_area` cells, largest first.
 /// Ties keep discovery order; seeds are taken in row-major order (Python's
 /// order there is its set iteration order: arbitrary, not contractual).
@@ -175,7 +175,7 @@ fn open_flat(path: &Path) -> Result<Pixels, ActionError> {
         .map_err(|e| ActionError::new(e.type_name, e.message))
 }
 
-/// pyris: `diff(req)`: `GET /diff?shot_a=&shot_b=&threshold=24&min_area=16`.
+/// `GET /diff?shot_a=&shot_b=&threshold=24&min_area=16`.
 /// Pure image math on two files under the data or project dir; no session
 /// needed. Writes `DATA_DIR/diff_<monotonic_ns>.png` (image A with a red
 /// box round every region) on every call.

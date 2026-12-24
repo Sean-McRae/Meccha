@@ -1277,7 +1277,7 @@ mod tests {
         assert_eq!(Limit::from_value(&serde_json::json!("auto")), Some(Limit::Auto));
         assert!(is_local_endpoint("http://localhost:8080"));
         assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
-        assert!(is_local_endpoint("http://192.168.68.76:8731"));
+        assert!(is_local_endpoint("http://192.168.1.20:8731"));
         assert!(is_local_endpoint("http://10.0.0.5"));
         assert!(is_local_endpoint("http://gpu-box:8000"));
         assert!(is_local_endpoint("http://llm.lan:8000"));

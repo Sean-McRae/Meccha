@@ -1,5 +1,5 @@
-//! `upload_file` (F §1.8) with `find_file_input_near_element` (F §4.9),
-//! the scroll-position fallback and `on_UploadFileEvent` (F §2.11).
+//! `upload_file` with `find_file_input_near_element`,
+//! the scroll-position fallback and `on_UploadFileEvent`.
 
 use super::click::is_file_input;
 use super::{bu_action, spec};
@@ -21,7 +21,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("path", ParamKind::Str, false, None, ""),
 ];
 
-/// pyris: UploadFileAction
+/// browser-use: UploadFileAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "UploadFileAction",
@@ -68,7 +68,7 @@ fn tree_is_file_input(n: &DomNode) -> bool {
     n.node_name.to_uppercase() == "INPUT" && n.attr("type").unwrap_or("").to_lowercase() == "file"
 }
 
-/// pyris: BrowserSession.find_file_input_near_element over the enhanced
+/// browser-use: BrowserSession.find_file_input_near_element over the enhanced
 /// DOM tree (`children_nodes`, `parent_node`).
 pub fn find_file_input_in_tree(
     tree: &DomTree,
@@ -113,7 +113,7 @@ pub fn find_file_input_in_tree(
     None
 }
 
-/// pyris: BrowserSession.find_file_input_near_element
+/// browser-use: BrowserSession.find_file_input_near_element
 async fn find_file_input_near_element(ctx: &ActionCtx, node: &EnhancedNode) -> Option<EnhancedNode> {
     if is_file_input(node) {
         return Some(node.clone());
@@ -129,7 +129,7 @@ async fn find_file_input_near_element(ctx: &ActionCtx, node: &EnhancedNode) -> O
     node_from_object(&s, found, node).await
 }
 
-/// pyris: Tools.upload_file
+/// browser-use: Tools.upload_file
 async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let index = p["index"].as_i64().unwrap_or(0);
     let mut path = p["path"].as_str().unwrap_or_default().to_string();
@@ -236,7 +236,7 @@ async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionR
     }
 }
 
-/// pyris: DefaultActionWatchdog._get_session_id_for_element
+/// browser-use: DefaultActionWatchdog._get_session_id_for_element
 async fn session_for_element(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<CdpSession> {
     if let Some(fid) = node.frame_id.as_deref() {
         for t in ctx.instance.registry().snapshot_in_order() {
@@ -254,7 +254,7 @@ async fn session_for_element(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<C
     Ok(focused_session(ctx).await?.1)
 }
 
-/// pyris: DefaultActionWatchdog.on_UploadFileEvent
+/// browser-use: DefaultActionWatchdog.on_UploadFileEvent
 pub async fn on_upload_file(ctx: &ActionCtx, node: &EnhancedNode, file_path: &str) -> BuResult<()> {
     let idx = selector_index(ctx, node);
     if !is_file_input(node) {

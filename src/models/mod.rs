@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(anthropic.profile.sampling.mode, SamplingMode::ServerDefault);
         assert_eq!(anthropic.profile.reasoning.replay, Replay::All);
         assert_eq!(anthropic.profile.limits.window(), 200_000);
-        let local = registry("http://192.168.68.76:8731", Protocol::Anthropic).build("crucible", None, None);
+        let local = registry("http://192.168.1.20:8731", Protocol::Anthropic).build("my-model", None, None);
         assert_eq!(local.profile.server, None);
         assert!(local.profile.matched.is_empty());
         assert_eq!(local.profile.sampling.temperature, Some(0.7));

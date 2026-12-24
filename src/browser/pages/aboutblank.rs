@@ -1,10 +1,10 @@
-//! browser-use's `AboutBlankWatchdog` (spec Part F §3.5): the "Starting
+//! browser-use's `AboutBlankWatchdog`: the "Starting
 //! agent XXXX..." DVD-screensaver overlay on `about:blank` tabs, and a new
 //! `about:blank` tab when the last tab closes (so the browser never exits
 //! for want of a window).
 //!
 //! The overlay is visible in screenshots of an `about:blank` tab, exactly
-//! as with Pyris. `XXXX` is the last 4 characters of the session's id.
+//! as with the contract. `XXXX` is the last 4 characters of the session's id.
 
 use super::super::net::SessionNet;
 use super::super::session::BrowserInstance;
@@ -144,7 +144,7 @@ pub fn valid_pages(instance: &BrowserInstance) -> Vec<super::super::session::Tar
         .collect()
 }
 
-/// pyris engine: `_show_dvd_screensaver_loading_animation_cdp`.
+/// browser-use: `_show_dvd_screensaver_loading_animation_cdp`.
 pub async fn show_dvd_screensaver_loading_animation(
     instance: &BrowserInstance,
     target_id: &str,
@@ -167,7 +167,7 @@ pub async fn show_dvd_screensaver_loading_animation(
     }
 }
 
-/// pyris engine: `_show_dvd_screensaver_on_about_blank_tabs`.
+/// browser-use: `_show_dvd_screensaver_on_about_blank_tabs`.
 pub async fn show_dvd_screensaver_on_about_blank_tabs(
     instance: &BrowserInstance,
     net: &SessionNet,
@@ -179,7 +179,7 @@ pub async fn show_dvd_screensaver_on_about_blank_tabs(
     }
 }
 
-/// pyris engine: `AboutBlankWatchdog.on_TabClosedEvent`: with no tab left,
+/// browser-use: `AboutBlankWatchdog.on_TabClosedEvent`: with no tab left,
 /// open an `about:blank` one (browser-use `NavigateToUrlEvent(new_tab=True)`:
 /// a new focused tab, its `TabCreatedEvent`) and show the overlay.
 pub async fn on_tab_closed(

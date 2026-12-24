@@ -1,5 +1,5 @@
 //! Python conversions the stream ops run on request values, with the
-//! exception text Pyris puts into op errors (`f'{type(e).__name__}: {e}'`).
+//! exception text the contract puts into op errors (`f'{type(e).__name__}: {e}'`).
 //!
 //! `/stream` params arrive as JSON and go through `float(...)`, `int(...)`
 //! and arithmetic exactly as the Python daemon wrote them, so a bad value
@@ -163,7 +163,7 @@ pub fn get_or<'a>(p: &'a serde_json::Map<String, Value>, key: &str, default: &'a
     p.get(key).unwrap_or(default)
 }
 
-/// The Python exception class a browser failure surfaces as in Pyris
+/// The exception class name a browser failure surfaces as
 /// (cdp_use raises `RuntimeError` for protocol errors, asyncio
 /// `TimeoutError` for bounds, a closed socket `ConnectionError`;
 /// browser-use's root client assertion is `AssertionError`).
@@ -178,7 +178,7 @@ pub fn exc_name(e: &BrowserError) -> &'static str {
     }
 }
 
-/// A browser failure as the op error Pyris would show.
+/// A browser failure as the op error the contract would show.
 pub fn browser_exc(e: BrowserError) -> ActionError {
     ActionError::new(exc_name(&e), e.to_string())
 }

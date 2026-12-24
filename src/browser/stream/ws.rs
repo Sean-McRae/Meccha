@@ -1,11 +1,10 @@
-//! `GET /screencast` and `GET /stream` over WebSocket (Pyris Part C §1.9,
-//! §3.1-§3.2) for the optional loopback listener: a small RFC 6455 codec
+//! `GET /screencast` and `GET /stream` over WebSocket (§3.1-§3.2) for the optional loopback listener: a small RFC 6455 codec
 //! over any `AsyncRead + AsyncWrite` (a TCP stream, a hyper upgrade), the
 //! two socket handlers, and the route handlers that gate the upgrade.
 //!
 //! The Meccha tool does not use sockets: it calls [`super::ops`] directly
 //! through [`super::reflex`]. This module keeps the wire behaviour aiohttp
-//! gave Pyris: text frames only, JSON replies with Python separators, the
+//! gave text frames only, JSON replies with Python separators, the
 //! `request must be a JSON object` reply, `1011 no live session: <Exc>` when
 //! the cast cannot start, 4 MiB inbound messages, automatic pongs, and a
 //! close answered with a close.
@@ -431,7 +430,7 @@ pub async fn close_with<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 // ---------------------------------------------------------------------------
 // Handlers
 
-/// pyris: `stream_ws`, after the upgrade: register as a stream consumer,
+/// After the upgrade: register as a stream consumer,
 /// start the cast (waiting up to 3 s for a first frame), then answer one op
 /// per text message, strictly in order.
 pub async fn serve_stream<IO>(state: Arc<DaemonState>, io: IO, client_id: String)
@@ -476,7 +475,7 @@ where
                 let reply = match serde_json::from_str::<Value>(&t) {
                     Err(_) => json!({"ok": false, "error": "request must be a JSON object"}),
                     Ok(Value::Object(q)) => Value::Object(ops::handle_request(&state, &q, &client_id).await),
-                    // Pyris: `q.get('op')` raises outside the per-op try and
+                    // `q.get('op')` raises outside the per-op try and
                     // the handler dies; the socket closes abnormally.
                     Ok(_) => {
                         close_with(&mut reader, &mut writer, close_code::INTERNAL_ERROR, "").await;
@@ -503,7 +502,7 @@ where
     guard.release().await;
 }
 
-/// pyris: `screencast_ws`, after the upgrade: one text message per pushed
+/// After the upgrade: one text message per pushed
 /// frame (the raw base64 JPEG), nothing else; client messages are ignored
 /// until it disconnects. Teardown closes it with 1000.
 pub async fn serve_screencast<IO>(state: Arc<DaemonState>, io: IO)
@@ -651,7 +650,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gate_answers_like_pyris() {
+    async fn gate_answers_like_the_contract() {
         let st = DaemonState::for_config(crate::browser::LaunchConfig::default());
         let mut router = Router::with_stubs();
         install(&mut router);

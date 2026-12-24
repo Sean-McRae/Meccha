@@ -1,15 +1,15 @@
-//! Pyris's GET /state (spec B §2-§4): the engine fetch under
+//! The contract's GET /state: the engine fetch under
 //! `_state_fetch_lock` with its degraded fallback, the live title re-read,
 //! cross-origin frame indexing and the main-frame pointer pass under
 //! synthetic indices (>= 100000), soft-block diagnostics, and the response
-//! shape in Pyris's key order. `?lite=1` is in [`super::lite`].
+//! shape in the contract's key order. `?lite=1` is in [`super::lite`].
 //!
 //! Local ports of helpers other packages own (flagged for integration):
-//! `_frame_world` / `frame_interactive` / `_OOPIF_PROBE` (WP3
-//! `input::frames`), `_frame_tree` / `_oopif_target_frames` (WP6
+//! `_frame_world` / `frame_interactive` / `_OOPIF_PROBE` (the input package
+//! `input::frames`), `_frame_tree` / `_oopif_target_frames` (the net package
 //! `pages::frames`). `_loop_signal`, `_memory`, `_tab_lost_note`,
-//! `_best_effort_stop_loading` and `bounded_read` delegate to WP7's
-//! `control` (and WP4's `capture::shot`).
+//! `_best_effort_stop_loading` and `bounded_read` delegate to the control package's
+//! `control` (and the capture package's `capture::shot`).
 
 use super::lite::state_lite;
 use super::py;
@@ -52,27 +52,22 @@ macro_rules! env_const {
 }
 
 env_const!(
-    /// pyris: `STATE_FETCH_TIMEOUT` (`PYRIS_STATE_FETCH_TIMEOUT`, 3 s).
-    state_fetch_timeout: f64 = env_f64("PYRIS_STATE_FETCH_TIMEOUT", 3.0)
+    state_fetch_timeout: f64 = env_f64("MECCHA_BROWSER_STATE_FETCH_TIMEOUT", 3.0)
 );
 env_const!(
-    /// pyris: `STATE_SUBSTEP_TIMEOUT` (`PYRIS_STATE_SUBSTEP_TIMEOUT`, 2 s).
-    state_substep_timeout: f64 = env_f64("PYRIS_STATE_SUBSTEP_TIMEOUT", 2.0)
+    state_substep_timeout: f64 = env_f64("MECCHA_BROWSER_STATE_SUBSTEP_TIMEOUT", 2.0)
 );
 env_const!(
-    /// pyris: `FRAME_PROBE_CONCURRENCY` (`PYRIS_FRAME_PROBE_CONCURRENCY`, 16).
-    frame_probe_concurrency: usize = env_usize("PYRIS_FRAME_PROBE_CONCURRENCY", 16)
+    frame_probe_concurrency: usize = env_usize("MECCHA_BROWSER_FRAME_PROBE_CONCURRENCY", 16)
 );
 env_const!(
-    /// pyris: `FRAME_PROBE_TIMEOUT` (`PYRIS_FRAME_PROBE_TIMEOUT`, 1.5 s).
-    frame_probe_timeout: f64 = env_f64("PYRIS_FRAME_PROBE_TIMEOUT", 1.5)
+    frame_probe_timeout: f64 = env_f64("MECCHA_BROWSER_FRAME_PROBE_TIMEOUT", 1.5)
 );
 env_const!(
-    /// pyris: `DEFAULT_READ_TIMEOUT` (`PYRIS_READ_TIMEOUT`, 25 s).
-    default_read_timeout: f64 = env_f64("PYRIS_READ_TIMEOUT", 25.0)
+    default_read_timeout: f64 = env_f64("MECCHA_BROWSER_READ_TIMEOUT", 25.0)
 );
 
-/// pyris: `MAX` in `state()`: the DOM text cap in code points.
+/// `MAX` in `state()`: the DOM text cap in code points.
 pub const MAX_DOM_CHARS: usize = 22000;
 
 /// `asyncio.wait_for` timeouts as tokio durations: `None` = unbounded
@@ -140,7 +135,7 @@ impl From<CdpError> for HandlerError {
 }
 
 // ---------------------------------------------------------------------------
-// Frame enumeration (local ports of WP6's `_frame_tree` / `_oopif_target_frames`)
+// Frame enumeration (local ports of the net package's `_frame_tree` / `_oopif_target_frames`)
 
 /// One `_frame_tree` / `_oopif_target_frames` entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,7 +145,7 @@ pub struct FrameEntry {
     pub name: String,
 }
 
-/// pyris: `_frame_tree(cdp)`: every frame of the session's
+/// Every frame of the session's
 /// `Page.getFrameTree`, pre-order.
 pub async fn frame_tree(cdp: &CdpClient, sid: &str) -> Result<Vec<FrameEntry>, HandlerError> {
     let r = cdp.send("Page.getFrameTree", Value::Null, Some(sid)).await?;
@@ -183,7 +178,7 @@ pub async fn frame_tree(cdp: &CdpClient, sid: &str) -> Result<Vec<FrameEntry>, H
     Ok(out)
 }
 
-/// pyris: `_oopif_target_frames(cdp)`: `iframe` targets with a url (an
+/// `iframe` targets with a url (an
 /// OOPIF target's id is its frame id).
 pub async fn oopif_target_frames(cdp: &CdpClient, sid: &str) -> Result<Vec<FrameEntry>, HandlerError> {
     let r = cdp.send("Target.getTargets", Value::Null, Some(sid)).await?;
@@ -204,9 +199,8 @@ pub async fn oopif_target_frames(cdp: &CdpClient, sid: &str) -> Result<Vec<Frame
 }
 
 // ---------------------------------------------------------------------------
-// Isolated worlds in frames (local ports of WP3's `_frame_world` / `frame_interactive`)
+// Isolated worlds in frames (local ports of the input package's `_frame_world` / `frame_interactive`)
 
-/// pyris: `_OOPIF_PROBE` (verbatim).
 pub const OOPIF_PROBE: &str = r##"() => {
   const sel = 'a,button,input,select,textarea,' +
     '[role=button],[role=checkbox],[role=link],[role=textbox],[onclick],' +
@@ -265,15 +259,15 @@ pub const OOPIF_PROBE: &str = r##"() => {
   return JSON.stringify(out);
 }"##;
 
-/// pyris: `_frame_world(client, main_sid, frame_id, world_name)`: the
+/// The
 /// `(session_id, executionContextId)` of an isolated world in a frame.
 ///
 /// Order: the main session; a session this function attached earlier
 /// (`_OOPIF_SESSIONS`); then — the one addition — the session auto-attach
-/// already holds for an OOPIF target (Pyris attached a second session
+/// already holds for an OOPIF target (the contract attached a second session
 /// there; here an explicit attach or detach would replace or clear the
 /// target registry's session, which the DOM service builds from); then
-/// Pyris's direct attach and its detach-every-miss scan, both skipping
+/// The contract's direct attach and its detach-every-miss scan, both skipping
 /// targets the registry already holds a session for.
 pub async fn frame_world(
     inst: &Arc<BrowserInstance>,
@@ -394,15 +388,15 @@ pub async fn frame_world(
     ))
 }
 
-/// pyris: `frame_interactive(cdp_client, sid, frame_id)`: the frame's
-/// interactive elements from [`OOPIF_PROBE`] in the `pyris-index` world.
+/// The frame's
+/// interactive elements from [`OOPIF_PROBE`] in the `meccha-index` world.
 pub async fn frame_interactive(
     inst: &Arc<BrowserInstance>,
     dom: &DomState,
     sid: &str,
     frame_id: &str,
 ) -> Result<Vec<Value>, HandlerError> {
-    let (sid2, ctx) = frame_world(inst, dom, sid, frame_id, "pyris-index").await?;
+    let (sid2, ctx) = frame_world(inst, dom, sid, frame_id, "meccha-index").await?;
     let r = inst
         .cdp()
         .send(
@@ -442,7 +436,7 @@ pub fn json_loads_list(r: &Value) -> Result<Vec<Value>, HandlerError> {
 // ---------------------------------------------------------------------------
 // Synthetic indexing
 
-/// pyris: `_origin(u)`: `f'{p.scheme}://{p.netloc}'` of `urlsplit(u)`
+/// `f'{p.scheme}://{p.netloc}'` of `urlsplit(u)`
 /// (`u` itself when urlsplit raises).
 pub fn origin(u: &str) -> String {
     urlsplit_origin(u).unwrap_or_else(|| u.to_string())
@@ -516,7 +510,6 @@ fn probe_line(e: &Value, idx: u64) -> String {
     format!("\t[{idx}]<{tag}>{label} />")
 }
 
-/// pyris: `_index_cross_origin_frames(cdp, text, xorigin, engine_frame_ids,
 /// engine_target_ids)`: probe the frames the engine did not index
 /// (concurrently: 16 at once, 1.5 s each, 2 s overall, partial results
 /// kept) and append their elements under synthetic indices.
@@ -634,7 +627,6 @@ pub async fn index_cross_origin_frames(
     (format!("{text}\n{}", lines.join("\n")), frame_index)
 }
 
-/// pyris: `_POINTER_PASS_JS` (verbatim).
 pub const POINTER_PASS_JS: &str = r##"((skipKeys) => {
   const skip = new Set(skipKeys || []);
   const vw = innerWidth, vh = innerHeight;
@@ -677,7 +669,7 @@ pub const POINTER_PASS_JS: &str = r##"((skipKeys) => {
   return out;
 })"##;
 
-/// pyris: `_pointer_pass_main(cdp, skip_keys)`: the pointer pass in the
+/// The pointer pass in the
 /// main frame's main world; `[]` on any failure.
 pub async fn pointer_pass_main(cdp: &CdpClient, sid: &str, skip_keys: &[String]) -> Vec<Value> {
     let keys = Value::Array(skip_keys.iter().map(|k| Value::String(k.clone())).collect());
@@ -695,10 +687,9 @@ pub async fn pointer_pass_main(cdp: &CdpClient, sid: &str, skip_keys: &[String])
     }
 }
 
-/// pyris: `_MARKUP_TAGS`.
 pub const MARKUP_TAGS: [&str; 8] = ["a", "button", "input", "select", "textarea", "summary", "label", "option"];
 
-/// pyris: `_index_pointer_elements(cdp, text, frame_index)`: main-frame
+/// Main-frame
 /// elements clickable by cursor or handler property that the engine left
 /// out, under the next synthetic indices.
 pub async fn index_pointer_elements(
@@ -759,7 +750,7 @@ pub async fn index_pointer_elements(
     Ok((format!("{text}{}", lines.join("\n")), frame_index))
 }
 
-/// pyris: `_gather_cross_origin_frames()` (nested in `state()`).
+/// `_gather_cross_origin_frames()` (nested in `state()`).
 async fn gather_cross_origin_frames(
     st: &DaemonState,
     inst: &Arc<BrowserInstance>,
@@ -821,20 +812,20 @@ async fn gather_cross_origin_frames(
 }
 
 // ---------------------------------------------------------------------------
-// Local ports of WP7 helpers
+// Local ports of the control package helpers
 
-/// pyris: `_memory()` keys: WP7's store (`control::memory`).
+/// `_memory()` keys: the control package's store (`control::memory`).
 pub fn memory_keys(st: &DaemonState) -> Vec<String> {
     crate::browser::control::memory::memory_keys(st)
 }
 
-/// pyris: `_loop_signal(records)`: WP7's (`control::signals`).
+/// The control package's (`control::signals`).
 pub fn loop_signal(records: &[Value]) -> Value {
     let refs: Vec<&Value> = records.iter().collect();
     crate::browser::control::signals::loop_signal(&refs)
 }
 
-/// pyris: `_tab_lost_note(active)`: WP4's (`capture::shot`), which /act uses too.
+/// The capture package's (`capture::shot`), which /act uses too.
 pub fn tab_lost_note(st: &DaemonState, active: &str) -> Option<String> {
     crate::browser::capture::shot::tab_lost_note(st, active)
 }
@@ -854,9 +845,9 @@ fn opt_str(s: Option<String>) -> Value {
     s.map(Value::String).unwrap_or(Value::Null)
 }
 
-/// pyris: `_fetch_state_and_text()`, spawned so a build that outlives the 3 s
+/// Spawned so a build that outlives the 3 s
 /// wait keeps running (browser-use's event handler is not cancelled with
-/// Pyris's `wait_for`) and still updates the caches.
+/// The contract's `wait_for`) and still updates the caches.
 async fn fetch_state_and_text(st: Arc<DaemonState>, inst: Arc<BrowserInstance>) -> Result<StateSummary, HandlerError> {
     let task = tokio::spawn(async move { get_browser_state_summary(&st, &inst).await });
     match task.await {
@@ -866,7 +857,7 @@ async fn fetch_state_and_text(st: Arc<DaemonState>, inst: Arc<BrowserInstance>) 
     }
 }
 
-/// pyris: `state(req)` (GET /state), unwrapped.
+/// Unwrapped.
 pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, HandlerError> {
     let Some(inst) = st.instance() else {
         return Ok(Response::json(400, json!({"error": "no session"})));
@@ -1037,13 +1028,13 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
 }
 
 // ---------------------------------------------------------------------------
-// bounded_read (WP7's control::bounded)
+// bounded_read (the control package's control::bounded)
 
 
-/// pyris: `_best_effort_stop_loading()`: WP7's (`control::bounded`).
+/// The control package's (`control::bounded`).
 pub use crate::browser::control::bounded::best_effort_stop_loading;
 
-/// pyris: `bounded_read(handler)`: WP7's (`control::bounded`: the bound,
+/// The control package's (`control::bounded`: the bound,
 /// the 504 and the JSON 500 after a stop_loading, the latency log).
 pub async fn bounded_read<F>(st: Arc<DaemonState>, req: Request, f: F) -> Response
 where
@@ -1056,7 +1047,7 @@ where
     .await
 }
 
-/// Install GET /state (pyris: `app.router.add_get('/state', state)`).
+/// Install GET /state (`app.router.add_get('/state', state)`).
 pub fn register(router: &mut Router) {
     router.set(
         "GET",

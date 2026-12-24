@@ -18,11 +18,11 @@
   // that a bare raw mouse_drag (mousedown/mousemove/mouseup, no real DnD)
   // fires NONE of these, since it never crosses Chromium's own drag-gesture
   // threshold the way drag_native's real mousePressed+mouseMoved does.
-  window.__pyris = [];
+  window.__meccha = [];
   const log = document.getElementById('log');
   const record = (e) => {
     if (!e.isTrusted) return;
-    window.__pyris.push({ type: e.type, target: e.target.id });
+    window.__meccha.push({ type: e.type, target: e.target.id });
     log.textContent += e.type + ' on ' + e.target.id + '\n';
   };
   const src = document.getElementById('src');

@@ -1,4 +1,4 @@
-//! `search_page` (F §1.12): the grep-like page text search, run as one
+//! `search_page`: the grep-like page text search, run as one
 //! `Runtime.evaluate` of [A.1] with the parameters injected as `var` lines.
 
 use super::{bu_action, spec};
@@ -20,7 +20,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("max_results", ParamKind::Int, false, Some("25"), "Maximum matches to return"),
 ];
 
-/// pyris: SearchPageAction
+/// browser-use: SearchPageAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "SearchPageAction",
@@ -37,7 +37,7 @@ pub fn model() -> ParamModel {
 
 bu_action!(SearchPage, "search_page", DESCRIPTION, PARAMS, false, search_page);
 
-/// pyris: _build_search_page_js
+/// browser-use: _build_search_page_js
 pub fn build_search_page_js(p: &Map<String, Value>) -> String {
     let get = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
     let params_js = format!(
@@ -57,7 +57,7 @@ pub(crate) fn not_one(v: &Value) -> bool {
     v.as_f64() != Some(1.0)
 }
 
-/// pyris: _format_search_results
+/// browser-use: _format_search_results
 pub fn format_search_results(data: &Value, pattern: &str) -> String {
     let Some(d) = data.as_object() else {
         return format!("search_page returned unexpected result: {}", py_str(data));
@@ -114,7 +114,7 @@ pub(crate) async fn evaluate_tool_js(ctx: &ActionCtx, expression: String, name: 
     Ok(Ok(data))
 }
 
-/// pyris: Tools.search_page
+/// browser-use: Tools.search_page
 async fn search_page(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let pattern = p["pattern"].as_str().unwrap_or_default().to_string();
     let data = match evaluate_tool_js(ctx, build_search_page_js(&p), "search_page").await? {

@@ -1,7 +1,7 @@
-//! `search`, `navigate`, `go_back` (F §1.2-§1.4) and the handlers they
+//! `search`, `navigate`, `go_back` and the handlers they
 //! dispatch: `BrowserSession.on_NavigateToUrlEvent` / `_navigate_and_wait`
-//! (+ the SecurityWatchdog's navigate/complete handlers, F §3.5) and
-//! `DefaultActionWatchdog.on_GoBackEvent` (F §2.10).
+//! (+ the SecurityWatchdog's navigate/complete handlers) and
+//! `DefaultActionWatchdog.on_GoBackEvent`.
 
 use super::{bu_action, spec};
 use crate::browser::actions::common::{
@@ -23,13 +23,13 @@ use std::time::{Duration, Instant};
 
 /// Open item 4 (settled from source): cdp-use keeps one callback per CDP
 /// method for the whole connection. SessionManager registers its global
-/// `Page.lifecycleEvent` handler at connect; with HAR recording on (Pyris's
+/// `Page.lifecycleEvent` handler at connect; with HAR recording on (the contract's
 /// default `S['har']`) HarRecordingWatchdog registers its own on
 /// `BrowserConnectedEvent`, which replaces it. `_navigate_and_wait` then
 /// never sees a lifecycle event and every cross-document navigation waits
 /// its whole readiness budget (3 s same host, 8 s otherwise) before it
 /// returns (the timeout status goes only into `NavigationCompleteEvent.
-/// loading_status`, which nothing reads). WP6 reproduces the same rule for
+/// loading_status`, which nothing reads). the net package reproduces the same rule for
 /// `Network.responseReceived`; this reproduces it for navigation. `false`
 /// waits for `load` instead.
 ///
@@ -66,7 +66,7 @@ const NO_PARAMS: &[ParamSpec] = &[spec(
     "Optional description for the action",
 )];
 
-/// pyris: SearchAction
+/// browser-use: SearchAction
 pub fn search_model() -> ParamModel {
     ParamModel::type1(
         "SearchAction",
@@ -77,7 +77,7 @@ pub fn search_model() -> ParamModel {
     )
 }
 
-/// pyris: NavigateAction
+/// browser-use: NavigateAction
 pub fn navigate_model() -> ParamModel {
     ParamModel::type1(
         "NavigateAction",
@@ -88,7 +88,7 @@ pub fn navigate_model() -> ParamModel {
     )
 }
 
-/// pyris: NoParamsAction (`extra='ignore'`)
+/// browser-use: NoParamsAction (`extra='ignore'`)
 pub fn no_params_model() -> ParamModel {
     ParamModel::type1(
         "NoParamsAction",
@@ -135,7 +135,7 @@ pub fn py_title(s: &str) -> String {
     out
 }
 
-/// pyris: Tools.search
+/// browser-use: Tools.search
 async fn search(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let query = p["query"].as_str().unwrap_or_default().to_string();
     let engine = p["engine"].as_str().unwrap_or_default().to_string();
@@ -173,7 +173,7 @@ pub async fn navigate_to_url_event(ctx: &ActionCtx, url: &str, new_tab: bool) ->
         on_navigate_to_url(ctx, url, new_tab),
     )
     .await;
-    // pyris: SecurityWatchdog.on_NavigateToUrlEvent (runs after the session
+    // browser-use: SecurityWatchdog.on_NavigateToUrlEvent (runs after the session
     // handler; the first handler error wins in event_result).
     let security = if security::is_url_allowed(url) {
         Ok(())
@@ -183,7 +183,7 @@ pub async fn navigate_to_url_event(ctx: &ActionCtx, url: &str, new_tab: bool) ->
     session.and(security)
 }
 
-/// pyris: BrowserSession.on_NavigateToUrlEvent
+/// browser-use: BrowserSession.on_NavigateToUrlEvent
 async fn on_navigate_to_url(ctx: &ActionCtx, url: &str, new_tab: bool) -> BuResult<()> {
     let Some(current) = ctx.instance.focused_target() else {
         // 'Cannot navigate - browser not connected' (logged, no error).
@@ -225,8 +225,8 @@ async fn on_navigate_to_url(ctx: &ActionCtx, url: &str, new_tab: bool) -> BuResu
     result
 }
 
-/// browser-use `NavigationCompleteEvent` handlers (WP6's watchdogs). A
-/// session WP6 has not started still gets the security bounce.
+/// browser-use `NavigationCompleteEvent` handlers (the net package's watchdogs). A
+/// session the net package has not started still gets the security bounce.
 async fn navigation_complete(ctx: &ActionCtx, target_id: &str, url: &str) {
     if net::session_net(&ctx.state).is_some() {
         net::on_navigation_complete(&ctx.state, target_id, url).await;
@@ -235,7 +235,7 @@ async fn navigation_complete(ctx: &ActionCtx, target_id: &str, url: &str) {
     }
 }
 
-/// pyris: BrowserSession._navigate_and_wait (wait_until='load',
+/// browser-use: BrowserSession._navigate_and_wait (wait_until='load',
 /// nav_timeout = the event's 30 s).
 async fn navigate_and_wait(ctx: &ActionCtx, url: &str, target_id: &str) -> BuResult<()> {
     let page = ctx.instance.page(target_id).await?;
@@ -280,7 +280,7 @@ async fn navigate_and_wait(ctx: &ActionCtx, url: &str, target_id: &str) -> BuRes
 }
 
 /// browser-use `get_browser_state_summary(include_screenshot=False)` as the
-/// health check reads it (WP1's DOM build, which also refreshes the cached
+/// health check reads it (the dom package's DOM build, which also refreshes the cached
 /// selector map as browser-use's call does).
 async fn state_summary(ctx: &ActionCtx) -> BuResult<StateSummary> {
     let st = get_browser_state_summary(&ctx.state, &ctx.instance)
@@ -299,7 +299,7 @@ fn is_http(url: &str) -> bool {
     l.starts_with("http://") || l.starts_with("https://")
 }
 
-/// pyris: Tools.navigate
+/// browser-use: Tools.navigate
 async fn navigate(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let url = p["url"].as_str().unwrap_or_default().to_string();
     let new_tab = p["new_tab"].as_bool().unwrap_or(false);
@@ -358,7 +358,7 @@ async fn navigate(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResu
     }
 }
 
-/// pyris: DefaultActionWatchdog.on_GoBackEvent
+/// browser-use: DefaultActionWatchdog.on_GoBackEvent
 async fn on_go_back(ctx: &ActionCtx) -> BuResult<()> {
     let (_, s) = focused_session(ctx).await?;
     let history = s.send("Page.getNavigationHistory", Value::Null).await?;
@@ -377,7 +377,7 @@ async fn on_go_back(ctx: &ActionCtx) -> BuResult<()> {
     Ok(())
 }
 
-/// pyris: Tools.go_back — `await event` only, so handler errors do not
+/// browser-use: Tools.go_back — `await event` only, so handler errors do not
 /// reach the action.
 async fn go_back(ctx: &ActionCtx, _p: Map<String, Value>) -> BuResult<ActionResult> {
     let _ = with_event_timeout("GoBackEvent", "DefaultActionWatchdog.on_GoBackEvent", 15.0, on_go_back(ctx)).await;

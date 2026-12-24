@@ -12,14 +12,14 @@
   // Modifier oracle (spec #46): records shiftKey/ctrlKey/altKey/metaKey off
   // trusted mouse AND key events, so both the per-action `modifiers` param
   // and a held key_down/key_up pair can be verified the same way.
-  window.__pyris = [];
+  window.__meccha = [];
   const target = document.getElementById('target');
   const log = document.getElementById('log');
   const record = (e) => {
     if (!e.isTrusted) return;
     const row = { type: e.type, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey,
                    altKey: e.altKey, metaKey: e.metaKey };
-    window.__pyris.push(row);
+    window.__meccha.push(row);
     log.textContent += JSON.stringify(row) + '\n';
   };
   target.addEventListener('mousedown', record);

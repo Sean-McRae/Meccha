@@ -1,7 +1,7 @@
-//! Python semantics that leak into Pyris's wire text. Pyris builds many
+//! Python semantics that leak into the contract's wire text. The contract builds many
 //! strings with `repr()`, `str(float)`, `round()`, `int()` and `json.dumps`
 //! defaults, and tests compare them; use these helpers instead of Rust's
-//! formatting wherever a Pyris string or JSON body is reproduced.
+//! formatting wherever a contract string or JSON body is reproduced.
 //!
 //! - [`py_repr_str`]: `repr(str)` (quote choice and escapes).
 //! - [`py_repr`]: `repr()`/`str()` of a JSON value as Python would print the

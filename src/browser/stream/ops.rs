@@ -1,4 +1,4 @@
-//! The 11 `/stream` ops (Pyris Part C §3.3-§3.5): one request object in,
+//! The 11 `/stream` ops: one request object in,
 //! one reply object out, exactly as `stream_ws`'s per-message body builds
 //! it. Every transport calls [`handle_request`]: the WebSocket loop
 //! ([`super::ws::serve_stream`]), the in-process [`super::reflex::Stream`]
@@ -227,8 +227,8 @@ fn ms_since(t0: Instant) -> f64 {
     t0.elapsed().as_secs_f64() * 1000.0
 }
 
-/// pyris: `_log_latency(endpoint, action, total_ms, stealth_ms)` for the
-/// `/stream` act (one JSONL record; failures swallowed). WP7's
+/// `_log_latency(endpoint, action, total_ms, stealth_ms)` for the
+/// `/stream` act (one JSONL record; failures swallowed). the control package's
 /// `control::signals` owns the shared copy for /act and bounded reads.
 pub fn log_latency(state: &DaemonState, endpoint: &str, action: &Value, total_ms: f64, stealth_ms: f64) {
     let rec = json!({
@@ -247,7 +247,7 @@ pub fn log_latency(state: &DaemonState, endpoint: &str, action: &Value, total_ms
         .and_then(|mut f| f.write_all(line.as_bytes()));
 }
 
-/// pyris: `_record_history(via, action, params, ok, total_ms)`: bumps
+/// Bumps
 /// `S['visual']['acts']` and appends to the 500-entry history.
 pub fn record_history(state: &DaemonState, via: &str, action: &Value, params: &Value, ok: bool, total_ms: f64) {
     state.visual.lock().unwrap().acts += 1;
@@ -263,7 +263,7 @@ pub fn record_history(state: &DaemonState, via: &str, action: &Value, params: &V
     }));
 }
 
-/// pyris: `_params_digest(params)`: `json.dumps(params, sort_keys=True,
+/// `json.dumps(params, sort_keys=True,
 /// ensure_ascii=False)`, cut to 157 code points + `...` past 160.
 pub fn params_digest(params: &Value) -> String {
     let mut s = String::new();

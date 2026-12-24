@@ -1,14 +1,14 @@
-//! WP6 Frames, tabs, focus and page JS (spec Part C §4, F §3.4-§3.5).
+//! The net package Frames, tabs, focus and page JS.
 //!
-//! | Pyris / browser-use | Rust |
+//! | The contract / browser-use | Rust |
 //! |---|---|
 //! | `frames`, `_frame_tree`, `_oopif_target_frames`, `_frame_targets` | [`frames`] |
-//! | `js`, `_frame_world` (local copy until WP3 lands) | [`js`] |
+//! | `js`, `_frame_world` (local copy until the input package lands) | [`js`] |
 //! | `focus`, `_FOCUS_JS` | [`focus`] |
 //! | `tabs`, browser-use `get_tabs` | [`tabs`] |
 //! | `AboutBlankWatchdog` | [`aboutblank`] |
 //!
-//! The routes are installed by `net::register` with the rest of WP6.
+//! The routes are installed by `net::register` with the rest of the net package.
 
 pub mod aboutblank;
 pub mod focus;

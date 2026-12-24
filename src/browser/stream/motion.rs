@@ -1,4 +1,4 @@
-//! The frame-comparing `/stream` ops (Pyris Part C §2.11-§2.13):
+//! The frame-comparing `/stream` ops:
 //! `motion` (`_stream_motion`, `MOTION_CELL` 4), `wait_change`
 //! (`_stream_wait_change`) and `wait_stable` (`_stream_wait_stable`).
 
@@ -14,7 +14,7 @@ use std::time::Instant;
 /// The wait checks for a frame at least every `slice_s` seconds and, when
 /// none came, runs `rearm` (the pre-op freshness rule) before waiting on.
 ///
-/// Deliberate fix (not in Pyris): Pyris only re-arms before an op, so a
+/// Deliberate fix (not in the contract): the contract only re-arms before an op, so a
 /// `wait_change` on a cast Chrome stopped pushing sleeps through the very
 /// change it waits for (seen live here under load: the reaction pad turned
 /// green and no frame came for 3 s). On a static page the re-arm just
@@ -54,7 +54,7 @@ pub struct Region {
     pub area: usize,
 }
 
-/// pyris: `_connected_components(mask, min_area)`: 4-connected components
+/// 4-connected components
 /// of the true cells of a row-major `w x h` mask, keeping those with at
 /// least `min_area` cells, largest first (ties in scan order).
 pub fn connected_components(mask: &[bool], w: usize, h: usize, min_area: usize) -> Vec<Region> {
@@ -106,12 +106,12 @@ pub fn connected_components(mask: &[bool], w: usize, h: usize, min_area: usize) 
         }
     }
     // Largest first; a stable sort keeps equal areas in row-major
-    // discovery order (Pyris iterates a set there: an arbitrary order).
+    // discovery order (the contract iterates a set there: an arbitrary order).
     regions.sort_by_key(|r| std::cmp::Reverse(r.area));
     regions
 }
 
-/// pyris: `_stream_motion(p)` (op `motion`): what moved between the
+/// What moved between the
 /// previous pushed frame (or the oldest within `window_ms`) and the latest,
 /// as viewport-px boxes largest-first.
 pub fn stream_motion(store: &FrameStore, p: &Map<String, Value>) -> Result<Map<String, Value>, ActionError> {
@@ -193,7 +193,7 @@ fn err(msg: &str) -> Map<String, Value> {
     m
 }
 
-/// `_frame_image()` after a wake: a torn-down store fails where Pyris's
+/// `_frame_image()` after a wake: a torn-down store fails where the contract's
 /// `_region_box(p, None)` would.
 fn next_snap(store: &FrameStore) -> Result<Snap, ActionError> {
     store
@@ -209,7 +209,7 @@ fn elapsed_ms(t0: Instant) -> f64 {
     round1(t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// pyris: `_stream_wait_change(p)` (op `wait_change`): block until the
+/// Block until the
 /// region's hash differs from `hash` (default: the current region) or
 /// `timeout` (s, default 5.0). With a `hash` given, only frames pushed after
 /// the call starts are compared (the current one never is).
@@ -265,7 +265,7 @@ pub async fn stream_wait_change_with(
     Ok(out)
 }
 
-/// pyris: `_stream_wait_stable(p)` (op `wait_stable`): resolve once the
+/// Resolve once the
 /// region has not changed for `quiet_ms` (default 80), or at `timeout`
 /// (default 5.0 s). `frames` counts every frame observed. The stable check
 /// comes first, so both at once is `stable: true`.
@@ -365,7 +365,7 @@ mod tests {
         ];
         let r = connected_components(&m, 4, 4, 1);
         assert_eq!(r.len(), 3);
-        // Equal areas keep row-major discovery order (Pyris: set order).
+        // Equal areas keep row-major discovery order (set order).
         assert_eq!(r[0], Region { x: 0, y: 0, w: 2, h: 2, area: 3 });
         assert_eq!(r[1], Region { x: 3, y: 0, w: 1, h: 3, area: 3 });
         assert_eq!(r[2], Region { x: 0, y: 3, w: 1, h: 1, area: 1 });
@@ -442,7 +442,7 @@ mod tests {
         // Found by the re-arm, long before the timeout (a debug build under
         // load decodes the pictures slowly).
         assert!(w["elapsed_ms"].as_f64().unwrap() < 10_000.0, "{w:?}");
-        // Without a re-arm it sleeps through to the timeout (Pyris).
+        // Without a re-arm it sleeps through to the timeout (the contract).
         let q = stream_wait_change(&st, &obj(json!({"timeout": 0.2}))).await.unwrap();
         assert_eq!(q["changed"], json!(false));
         // wait_stable counts re-pushed identical frames and still settles.

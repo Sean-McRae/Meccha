@@ -1,9 +1,9 @@
-//! WP4 capture and vision: `/shot`, `/decode`, `/diff`, `/align` and the
+//! The capture package capture and vision: `/shot`, `/decode`, `/diff`, `/align` and the
 //! `screenshot` action, against real headless Chromium and a local fixture
-//! server (Pyris's own fixture pages, `tests/fixtures/browser/`). Mirrors
-//! Pyris's test_shot_blank, test_shot_frame_fed, test_shot_marks,
+//! server (the contract's own fixture pages, `tests/fixtures/browser/`). Mirrors
+//! The contract's test_shot_blank, test_shot_frame_fed, test_shot_marks,
 //! test_shot_quality, test_align and test_visual_stagnation, plus new tests
-//! for /decode and /diff (Pyris has none). Browser tests skip (pass with a
+//! for /decode and /diff (the contract has none). Browser tests skip (pass with a
 //! printed reason) when no Chrome is found; /diff and /align need no
 //! browser. Nothing here talks to anything but 127.0.0.1.
 
@@ -100,7 +100,7 @@ async fn fixture_server(extra: BTreeMap<String, String>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// The daemon under test: the WP4 routes over one live tab.
+// The daemon under test: the the capture package routes over one live tab.
 
 struct Daemon {
     browser: Arc<Browser>,
@@ -265,7 +265,7 @@ async fn shot_quality_gives_jpeg_for_direct_captures() {
     assert_eq!((st, body), (400, json!({"error": "quality must be an integer 1-100"})));
     let (st, body) = d.get("/shot", &[("clip", "1,2,3")]).await;
     assert_eq!((st, body), (400, json!({"error": "clip must be x,y,w,h"})));
-    // clip_index with no index linked: Pyris's int() error surfaces as a 500.
+    // clip_index with no index linked: the contract's int() error surfaces as a 500.
     let (st, body) = d.get("/shot", &[("clip_index", "abc")]).await;
     assert_eq!(st, 500, "{body}");
     assert_eq!(
@@ -291,7 +291,7 @@ async fn shot_reports_visual_stagnation() {
     d.goto("white.html").await;
     let first = d.shot(&[]).await;
     assert!(first.get("visual").is_some(), "{first}");
-    // Three actions ran (record_history bumps the counter; WP7 owns that).
+    // Three actions ran (record_history bumps the counter; the control package owns that).
     d.state.visual.lock().unwrap().acts += 3;
     let second = d.shot(&[]).await["visual"].clone();
     assert_eq!(second["changed_since_last_shot"], false, "{second}");
@@ -423,7 +423,7 @@ async fn shot_rides_the_live_frame_store() {
 // test_shot_marks
 
 /// An index over real DOM nodes: engine index = backend node id, page-space
-/// boxes from the live layout (what WP1's snapshot reports).
+/// boxes from the live layout (what the dom package's snapshot reports).
 async fn index_for(page: &Page, ids: &[&str]) -> (FakeIndex, BTreeMap<u64, [f64; 4]>) {
     let doc = page.send("DOM.getDocument", json!({"depth": 0})).await.unwrap();
     let root = doc["root"]["nodeId"].clone();
@@ -470,7 +470,7 @@ async fn shot_marks_match_cdp_boxes_and_offset_into_clips() {
     let d = Daemon::start(&chrome, BTreeMap::new()).await;
     d.goto("widget.html").await;
     // On-screen elements only: the calibration resolves the first index the
-    // way click does, scrolling it into view (Pyris does the same), which
+    // way click does, scrolling it into view (the contract does the same), which
     // would move everything after the capture.
     let ids = ["plain-btn", "target-btn", "disabled-btn", "aria-disabled-btn"];
     let (fake, boxes) = index_for(&d.page, &ids).await;
@@ -496,7 +496,7 @@ async fn shot_marks_match_cdp_boxes_and_offset_into_clips() {
         }
     }
     // The overlay drew the first mark's colour on its bottom outline row.
-    // Pyris scales by image width / layoutViewport.clientWidth, which
+    // The contract scales by image width / layoutViewport.clientWidth, which
     // excludes a classic scrollbar (1280 / 1265 here): ported as is.
     let client_w = d.js("document.documentElement.clientWidth").await.as_f64().unwrap();
     let k = 1280.0 / client_w;
@@ -537,7 +537,7 @@ async fn shot_marks_match_cdp_boxes_and_offset_into_clips() {
 }
 
 // ---------------------------------------------------------------------------
-// /decode (new: Pyris has no tests for it)
+// /decode (new: the contract has no tests for it)
 
 fn code_png(content: &str, format: rxing::BarcodeFormat, w: i32, h: i32) -> String {
     use rxing::Writer;
@@ -559,10 +559,10 @@ fn code_png(content: &str, format: rxing::BarcodeFormat, w: i32, h: i32) -> Stri
 async fn decode_reads_codes_in_the_viewport_and_in_clips() {
     let Some(chrome) = chrome() else { return };
     use rxing::BarcodeFormat as F;
-    let qr = code_png("https://example.test/pyris?wp=4", F::QR_CODE, 200, 200);
-    let dm = code_png("WP4-DATAMATRIX", F::DATA_MATRIX, 120, 120);
+    let qr = code_png("https://example.test/meccha?page=4", F::QR_CODE, 200, 200);
+    let dm = code_png("the capture package-DATAMATRIX", F::DATA_MATRIX, 120, 120);
     let ean = code_png("4006381333931", F::EAN_13, 300, 90);
-    let c128 = code_png("PYRIS-128", F::CODE_128, 300, 90);
+    let c128 = code_png("MECCHA-128", F::CODE_128, 300, 90);
     let page = format!(
         "<!doctype html><title>codes</title><style>body{{margin:0;background:#fff}} img{{position:absolute;image-rendering:pixelated}}</style>\
          <img id=qr style='left:40px;top:40px' src='data:image/png;base64,{qr}'>\
@@ -583,7 +583,7 @@ async fn decode_reads_codes_in_the_viewport_and_in_clips() {
     let results = body["results"].as_array().unwrap();
     let find = |fmt: &str| results.iter().find(|r| r["format"] == fmt).cloned();
     let q = find("QRCODE").unwrap_or_else(|| panic!("{body}"));
-    assert_eq!(q["payload"], "https://example.test/pyris?wp=4");
+    assert_eq!(q["payload"], "https://example.test/meccha?page=4");
     // The QR's box covers the symbol (40..240 incl. its quiet zone).
     let bx = &q["box"];
     let (x, y, w, h) = (
@@ -598,7 +598,7 @@ async fn decode_reads_codes_in_the_viewport_and_in_clips() {
     );
     assert_eq!(
         find("DATAMATRIX").map(|r| r["payload"].clone()),
-        Some(json!("WP4-DATAMATRIX")),
+        Some(json!("the capture package-DATAMATRIX")),
         "{body}"
     );
     assert_eq!(
@@ -608,7 +608,7 @@ async fn decode_reads_codes_in_the_viewport_and_in_clips() {
     );
     assert_eq!(
         find("CODE128").map(|r| r["payload"].clone()),
-        Some(json!("PYRIS-128")),
+        Some(json!("MECCHA-128")),
         "{body}"
     );
 
@@ -964,7 +964,7 @@ async fn align_finds_known_offsets() {
         (400, json!({"error": "empty search range (x_max < x_min)"}))
     );
 
-    // The real GeeTest trial images: the whole response equals Pyris's
+    // The real GeeTest trial images: the whole response equals the contract's
     // (numpy) to the last rounded digit.
     let bg_path = o.data.path().join("geetest_bg.png");
     let piece_path = o.data.path().join("geetest_piece.png");

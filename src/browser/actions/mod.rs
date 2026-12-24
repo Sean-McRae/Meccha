@@ -1,14 +1,14 @@
-//! WP2 Engine actions: browser-use 0.13.11's built-in actions and registry
-//! (spec Part F §0-§2, §4.6-§4.9, Appendices A-B). Each action is a struct
+//! The actions package Engine actions: browser-use 0.13.11's built-in actions and registry
+//! (§4.6-§4.9, Appendices A-B). Each action is a struct
 //! implementing `traits::Action`.
 //!
 //! - [`registry`]: `Registry` (registration order, exclude/override,
 //!   `execute_action` with browser-use's validation and error wrapping,
-//!   `action_docs`, Pyris `_coerce_params`).
+//!   `action_docs`, `_coerce_params`).
 //! - [`model`]: pydantic-faithful param models and `ValidationError` text.
 //! - [`builtin`]: the 24 built-ins (`extract` only as browser-use's
-//!   no-LLM failure; Pyris excludes it).
-//! - [`security`]: SecurityWatchdog URL rules (WP6 reuses them).
+//!   no-LLM failure; the contract excludes it).
+//! - [`security`]: SecurityWatchdog URL rules (the net package reuses them).
 //! - [`fs`]: browser-use's `FileSystem` (with [`pdfgen`] / [`pdfread`]).
 //! - [`hooks`]: engine state shared with other packages.
 //! - [`common`], [`js`]: CDP helpers and the verbatim JS bodies.

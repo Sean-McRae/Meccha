@@ -15,18 +15,18 @@
 // Oracle for frame-aware /act: trusted events observed INSIDE the cross-origin
 // frame. Recorded into the DOM (shared across CDP worlds) as well as a global,
 // so /js{frame_id} (isolated world) can read it back.
-window.__pyrisX = [];
+window.__mecchaX = [];
 const log = document.getElementById('xlog');
 for (const t of ['mousedown', 'mouseup', 'click', 'focus', 'input', 'keydown']) {
   window.addEventListener(t, (e) => {
-    window.__pyrisX.push({
+    window.__mecchaX.push({
       type: e.type, isTrusted: e.isTrusted,
       key: e.key === undefined ? null : e.key,
       x: e.clientX === undefined ? null : e.clientX,
       y: e.clientY === undefined ? null : e.clientY,
       value: e.target && e.target.value !== undefined ? e.target.value : null,
     });
-    log.textContent = JSON.stringify(window.__pyrisX);
+    log.textContent = JSON.stringify(window.__mecchaX);
   }, true);
 }
 </script>

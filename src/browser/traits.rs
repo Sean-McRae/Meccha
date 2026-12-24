@@ -3,16 +3,16 @@
 //!
 //! | Trait | Implemented by | Consumed by |
 //! |---|---|---|
-//! | [`IndexSource`] | WP1 `dom::selector_map` | WP2, WP3, WP4 |
-//! | [`FrameSource`] | WP5 `stream::frames` | WP3 (`wait_for_visual_change`, key hold), WP4 (`/shot`) |
-//! | [`ActDispatch`] | WP7 `control::act` | WP5 (`/stream` `act` op), WP3 (`batch`) |
-//! | [`Action`] | WP2 builtins, WP3 Pyris actions | WP7 (registry, `/act`) |
+//! | [`IndexSource`] | the dom package `dom::selector_map` | the actions package, the input package, the capture package |
+//! | [`FrameSource`] | the stream package `stream::frames` | the input package (`wait_for_visual_change`, key hold), the capture package (`/shot`) |
+//! | [`ActDispatch`] | the control package `control::act` | the stream package (`/stream` `act` op), the input package (`batch`) |
+//! | [`Action`] | the actions package builtins, the input package The contract actions | the control package (registry, `/act`) |
 //!
 //! Every method returns a boxed future so the traits are object safe
 //! (`Arc<dyn FrameSource>` etc.). The fakes at the bottom ([`FakeIndex`],
 //! [`FakeFrames`], [`FakeDispatch`], [`EchoAction`]) are for tests.
 //!
-//! Shapes that Pyris returns as Python dicts stay `serde_json::Value`
+//! Shapes that the contract returns as Python dicts stay `serde_json::Value`
 //! (with `preserve_order`, so key order survives); the parts of the spec
 //! name the keys.
 
@@ -26,10 +26,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
-// IndexSource (WP1)
+// IndexSource
 
 /// A DOM node as the index knows it: the fields consumers read from
-/// browser-use's `EnhancedDOMTreeNode`. WP1 may add fields (additive only;
+/// browser-use's `EnhancedDOMTreeNode`. the dom package may add fields (additive only;
 /// construct with `..Default::default()` in fakes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnhancedNode {
@@ -53,7 +53,7 @@ pub struct EnhancedNode {
     pub shadow_root_type: Option<String>,
     /// The serialized line text the model saw for this node, if useful.
     pub text: Option<String>,
-    // --- WP1 additions (additive): more `EnhancedDOMTreeNode` fields the
+    // --- the dom package additions (additive): more `EnhancedDOMTreeNode` fields the
     // browser-use actions read. `dom::DomState::node_for_index` gives the
     // whole tree for walks (children, siblings, ancestors).
     /// CDP `nodeName` (upper-case for HTML elements, case kept for SVG).
@@ -94,7 +94,7 @@ impl EnhancedNode {
     }
 }
 
-/// A Pyris synthetic index (>= 100000) entry: an element inside a frame the
+/// A The contract synthetic index (>= 100000) entry: an element inside a frame the
 /// engine did not index, reached by `frame_id` + `selector`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SyntheticEntry {
@@ -110,7 +110,7 @@ pub struct SyntheticEntry {
 /// Why an index lookup failed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum IndexError {
-    /// browser-use's text, matched by Pyris's stale-index translation.
+    /// browser-use's text, matched by the contract's stale-index translation.
     #[error("Element index {0} not available - page may have changed. Try refreshing browser state.")]
     NotAvailable(u64),
     /// No `/state` has been taken in this session yet.
@@ -118,23 +118,23 @@ pub enum IndexError {
     NoState,
 }
 
-/// Pyris `SYNTHETIC_BASE`.
+/// `SYNTHETIC_BASE`.
 pub const SYNTHETIC_BASE: u64 = 100_000;
 
 /// The last full `/state`'s index (engine selector map + synthetic table).
 pub trait IndexSource: Send + Sync {
-    /// pyris: `_node_for_index` / browser-use `get_element_by_index`.
+    /// `_node_for_index` / browser-use `get_element_by_index`.
     fn engine_node(&self, index: u64) -> Result<EnhancedNode, IndexError>;
-    /// pyris: `_synthetic_entry` (`session._pyris_frame_index.get(idx)`).
+    /// `_synthetic_entry` (`session._meccha_frame_index.get(idx)`).
     fn synthetic(&self, index: u64) -> Option<SyntheticEntry>;
     /// Every engine-indexed node in index order (for `_marks_overlay`).
     fn engine_items(&self) -> Vec<(u64, EnhancedNode)>;
 }
 
 // ---------------------------------------------------------------------------
-// FrameSource (WP5)
+// FrameSource
 
-/// One pushed screencast frame (Pyris `_LATEST_FRAME`).
+/// One pushed screencast frame (`_LATEST_FRAME`).
 #[derive(Debug, Clone, Default)]
 pub struct Frame {
     /// Monotonic for the process's life.
@@ -149,17 +149,14 @@ pub struct Frame {
 
 /// The latest screencast frames, kept fresh on demand.
 pub trait FrameSource: Send + Sync {
-    /// pyris: `_ensure_fresh_frame(max_age_ms)` (None = `FRAME_STALE_MS`).
     fn ensure_fresh_frame(&self, max_age_ms: Option<f64>) -> BoxFuture<'_, ()>;
     /// The latest frame, if any.
     fn latest(&self) -> Option<Frame>;
-    /// pyris: `_prev_frame_image(window_ms)`'s frame choice.
+    /// `_prev_frame_image(window_ms)`'s frame choice.
     fn prev(&self, window_ms: f64) -> Option<Frame>;
-    /// pyris: `_frame_capture()` -> `(jpeg_bytes, {'id','age_ms','source'})`.
+    /// `_frame_capture()` -> `(jpeg_bytes, {'id','age_ms','source'})`.
     fn frame_capture(&self) -> BoxFuture<'_, Option<(Vec<u8>, Value)>>;
-    /// pyris: `_frame_interval_s()` (None when unknown).
     fn frame_interval_s(&self) -> Option<f64>;
-    /// pyris: `_frame_wait_change(cx, cy, w, h, timeout_seconds, threshold)`
     /// -> `{changed, elapsed_ms, before, after, via}` or None.
     fn frame_wait_change(
         &self,
@@ -173,9 +170,9 @@ pub trait FrameSource: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// ActDispatch (WP7)
+// ActDispatch
 
-/// One action dispatch with Pyris's status and body (`_dispatch_single`).
+/// One action dispatch with the contract's status and body (`_dispatch_single`).
 pub trait ActDispatch: Send + Sync {
     /// `(status, body)`; `timeout` in seconds (None = 60.0).
     fn dispatch_single(
@@ -187,7 +184,7 @@ pub trait ActDispatch: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// Action (WP2, WP3)
+// Action
 
 /// A parameter's type in browser-use's (pydantic) param model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -259,7 +256,7 @@ impl ActionResult {
         }
     }
 
-    /// Pyris `_result_dict`: the five reported fields, `None`/`false` dropped.
+    /// `_result_dict`: the five reported fields, `None`/`false` dropped.
     pub fn result_dict(&self) -> Map<String, Value> {
         let mut m = Map::new();
         if let Some(v) = &self.extracted_content {
@@ -281,7 +278,7 @@ impl ActionResult {
     }
 }
 
-/// A Python exception as Pyris reports it: `f'{type(e).__name__}: {e}'`.
+/// A Python exception as the contract reports it: `f'{type(e).__name__}: {e}'`.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("{type_name}: {message}")]
 pub struct ActionError {
@@ -311,7 +308,7 @@ impl From<super::error::BrowserError> for ActionError {
     }
 }
 
-/// Everything an action may use. Built per dispatch by WP7.
+/// Everything an action may use. Built per dispatch by the control package.
 #[derive(Clone)]
 pub struct ActionCtx {
     pub instance: Arc<BrowserInstance>,
@@ -322,7 +319,7 @@ pub struct ActionCtx {
     pub frames: Option<Arc<dyn FrameSource>>,
     /// For `batch` steps.
     pub dispatch: Option<Arc<dyn ActDispatch>>,
-    /// Pyris's upload allowlist for this dispatch.
+    /// The contract's upload allowlist for this dispatch.
     pub available_file_paths: Vec<String>,
     /// browser-use `FileSystem` data dir (`FS_DIR/browseruse_agent_data`).
     pub file_system_dir: PathBuf,

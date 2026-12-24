@@ -1,5 +1,4 @@
-//! The documentation half of the /start contract (Part A §14, Part G Part
-//! 5): one line per endpoint and per `/stream` op, the action docs from the
+//! The documentation half of the /start contract: one line per endpoint and per `/stream` op, the action docs from the
 //! registry, the key names, the `stream_client` recipe, and the agent-facing
 //! contract text (`browse.md`, adapted to the Meccha `Browser` tool).
 
@@ -7,12 +6,11 @@ use super::super::dispatch::ROUTES;
 use super::Wiring;
 use serde_json::{Map, Value};
 
-/// The agent contract: Pyris's `.claude/commands/browse.md`, its HTTP and
+/// The agent contract: `browse.md`, its HTTP and
 /// curl wording turned into `Browser` tool calls, same content. The tool's
 /// `help` action returns it.
 pub const BROWSE_CONTRACT: &str = include_str!("browse.md");
 
-/// pyris: `_STREAM_OPS`.
 pub const STREAM_OPS: &[&str] = &[
     "ping",
     "frame",
@@ -27,7 +25,6 @@ pub const STREAM_OPS: &[&str] = &[
     "probe_stop",
 ];
 
-/// pyris: `_STREAM_OP_DOCS` (verbatim).
 pub fn stream_op_doc(op: &str) -> &'static str {
     match op {
         "ping" => "-> {ts, frame, age_ms}: round trip + latest frame stamp",
@@ -58,7 +55,7 @@ pub fn stream_op_doc(op: &str) -> &'static str {
     }
 }
 
-/// pyris: `_ENDPOINT_DOCS` (verbatim), keyed `"METHOD /path"`.
+/// Keyed `"METHOD /path"`.
 pub fn endpoint_doc(key: &str) -> &'static str {
     match key {
         "POST /start" => "launch the stealth browser (idempotent for the owning client; force:true restarts); returns this contract",
@@ -96,7 +93,7 @@ pub fn endpoint_doc(key: &str) -> &'static str {
              but not end the session ({\"to\": id, \"co\": true})"
         }
         "POST /heartbeat" => {
-            "liveness beacon for the owning client; pyris_mcp.py sends it automatically while it owns the \
+            "liveness beacon for the owning client; the `Browser` tool sends it automatically while it owns the \
              browser, so you normally never call it. Recorded only from the owner, and it is what lets a refused \
              client tell a dead owner from a busy one -- see the owner_held_for_s / owner_idle_for_s fields on a \
              423"
@@ -109,7 +106,7 @@ pub fn endpoint_doc(key: &str) -> &'static str {
     }
 }
 
-/// pyris: `_endpoint_docs`: every GET/POST route in router order.
+/// Every GET/POST route in router order.
 pub fn endpoint_docs() -> Map<String, Value> {
     ROUTES
         .iter()
@@ -130,7 +127,7 @@ pub fn stream_op_docs() -> Map<String, Value> {
         .collect()
 }
 
-/// Pyris's `KEY_MAP` names, sorted: the `keys` list until the input
+/// The contract's `KEY_MAP` names, sorted: the `keys` list until the input
 /// package's `valid_keys` is wired ([`Wiring::set_keys`]).
 const FALLBACK_KEYS: &[&str] = &[
     "alt", "arrowdown", "arrowleft", "arrowright", "arrowup", "backquote", "backslash", "backspace",
@@ -140,7 +137,6 @@ const FALLBACK_KEYS: &[&str] = &[
     "space", "tab",
 ];
 
-/// pyris: `valid_keys()`.
 pub fn valid_keys(w: &Wiring) -> Vec<String> {
     match w.keys() {
         Some(f) => f(),
@@ -148,33 +144,23 @@ pub fn valid_keys(w: &Wiring) -> Vec<String> {
     }
 }
 
-/// The `stream_client` recipe. Over the loopback listener it is Pyris's
-/// Python `SyncStream` one-liner pointed at this daemon (the Python client
-/// is not part of the Rust build: `PYRIS_REFLEX_DIR` names the directory
-/// holding `pyris_reflex.py`); in-process it is the `Browser` tool's
-/// `stream` action, the same ops over the same channel.
+/// The `stream_client` recipe: how to run the stream ops, over the loopback
+/// listener's WebSocket or in process through the `Browser` tool's `stream`
+/// action. The ops and the channel are the same.
 pub fn stream_client(w: &Wiring, host: Option<&str>, owner: &str) -> String {
     if let Some(f) = w.stream_client() {
         return f(host, owner);
     }
     match host {
-        Some(host) => {
-            let dir = std::env::var("PYRIS_REFLEX_DIR")
-                .ok()
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| "<the directory holding pyris_reflex.py>".into());
-            format!(
-                "run with python3 (any Python 3 that has aiohttp installed): import sys; sys.path.insert(0, \
-                 '{dir}'); from pyris_reflex import SyncStream; s = SyncStream('http://{host}', \
-                 client_id='{owner}')  # plain blocking calls, no asyncio. s.frame() -> {{frame, age_ms, w, h}}; \
-                 s.sample([(x, y), ...]) -> [[r, g, b], ...] at viewport px; s.region(x, y, w, h) -> {{hash, \
-                 mean}}; s.motion(window_ms=250) -> {{regions: [{{x, y, w, h, area}}], scrolling}} = what moved \
-                 in the last 250ms (the player, a falling piece, an enemy; no pixel calibration); \
-                 s.wait_change(x, y, w, h, timeout=1.0) -> {{changed, ...}}; s.wait_stable(x, y, w, h); \
-                 s.act('key_press', key='arrowleft') -> same as POST /act; s.run(policy, max_ticks=N) calls \
-                 policy(s, tick) at frame speed until it returns None; s.close()."
-            )
-        }
+        Some(host) => format!(
+            "open a WebSocket to ws://{host}/stream with the header X-Meccha-Client: {owner}, then send one JSON \
+             object per op and read one reply for each: {{\"op\": \"frame\"}} -> {{frame, age_ms, w, h}}; \"sample\" \
+             {{points: [[x, y], ...]}} -> {{rgb: [[r, g, b], ...]}} at viewport px; \"region\" {{x, y, w, h}} -> {{hash, \
+             mean}}; \"motion\" {{window_ms: 250}} -> {{regions: [{{x, y, w, h, area}}], scrolling}} = what moved in \
+             the last 250ms (no pixel calibration); \"wait_change\" {{x, y, w, h, timeout: 1.0}} -> {{changed, ...}}; \
+             \"wait_stable\" {{x, y, w, h}}; \"act\" {{action: \"key_press\", params: {{key: \"arrowleft\"}}}} -> same \
+             as POST /act."
+        ),
         None => format!(
             "in-process: call the Browser tool with action \"stream\" and params {{op, ...}} (client_id='{owner}' \
              is implied by the calling agent). op \"frame\" -> {{frame, age_ms, w, h}}; \"sample\" {{points: [[x, \
@@ -192,7 +178,6 @@ pub fn stream_client(w: &Wiring, host: Option<&str>, owner: &str) -> String {
 mod tests {
     use super::*;
 
-    // pyris: test_start_docs.py (the static half)
     #[test]
     fn every_route_and_op_is_documented() {
         let eps = endpoint_docs();
@@ -208,11 +193,9 @@ mod tests {
         sorted.sort();
         assert_eq!(keys, sorted);
         let sc = stream_client(&w, Some("127.0.0.1:8811"), "me");
-        assert!(sc.contains("from pyris_reflex import SyncStream"));
-        assert!(sc.contains("127.0.0.1:8811") && sc.contains("client_id='me'"));
-        assert!(sc.split("run with ").nth(1).unwrap().split(' ').next().unwrap().contains("python"));
-        for m in ["s.frame()", "s.sample(", "s.region(", "s.wait_change(", "s.act(", "s.run(", "s.close()"] {
-            assert!(sc.contains(m), "{m}");
+        assert!(sc.contains("ws://127.0.0.1:8811/stream") && sc.contains("X-Meccha-Client: me"));
+        for op in ["frame", "sample", "region", "motion", "wait_change", "wait_stable", "act"] {
+            assert!(sc.contains(&format!("\"{op}\"")), "{op}");
         }
     }
 }

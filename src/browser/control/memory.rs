@@ -1,5 +1,4 @@
-//! The agent's persisted key/value store (Part A §3 "Memory store", Part C
-//! §8c): `DATA_DIR/memory.json`, loaded lazily, written atomically, never
+//! The agent's persisted key/value store: `DATA_DIR/memory.json`, loaded lazily, written atomically, never
 //! interpreted by the daemon. It survives /stop, /start, a dead-browser
 //! recovery and a restart.
 
@@ -10,7 +9,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-/// pyris: `_memory`: the store, loaded from `memory.json` on first use (any
+/// The store, loaded from `memory.json` on first use (any
 /// error, or a file that is not a JSON object, is an empty store).
 pub fn memory_snapshot(state: &DaemonState) -> IndexMap<String, Value> {
     let mut m = state.memory.lock().unwrap();
@@ -81,7 +80,7 @@ fn unicode_json_str(s: &str) -> String {
     out
 }
 
-/// pyris: `_memory_save`: `memory.json.tmp` then an atomic rename; errors
+/// `memory.json.tmp` then an atomic rename; errors
 /// are swallowed.
 pub fn memory_save(state: &DaemonState) {
     let store = memory_snapshot(state);
@@ -103,7 +102,6 @@ fn sorted_keys(store: &IndexMap<String, Value>) -> Vec<String> {
     k
 }
 
-/// pyris: `memory` (GET/POST /memory).
 pub async fn memory(state: Arc<DaemonState>, req: Request) -> Response {
     let store = memory_snapshot(&state);
     if req.method == "GET" || req.method == "HEAD" {
@@ -121,7 +119,7 @@ pub async fn memory(state: Arc<DaemonState>, req: Request) -> Response {
         .and_then(|b| serde_json::from_slice::<Value>(b).ok());
     let body = match parsed {
         None => return Response::json(400, json!({"ok": false, "error": "body must be JSON"})),
-        // `body.get` on a list/str/null raises in Pyris: aiohttp's HTML 500.
+        // `body.get` on a list/str/null raises in aiohttp's HTML 500.
         Some(Value::Object(m)) => m,
         Some(_) => return Response::server_error(),
     };
@@ -175,7 +173,6 @@ mod tests {
         Request::post("/memory", body)
     }
 
-    // pyris: test_memory_history.py::test_memory_set_get_append_delete_and_state_keys
     #[tokio::test]
     async fn set_get_append_delete_and_persist() {
         let dir = tempfile::tempdir().unwrap();

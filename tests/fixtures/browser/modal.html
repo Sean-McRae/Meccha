@@ -25,8 +25,8 @@
 <script>
   // A win/loss modal that swallows keyboard input while open (the pattern an
   // unassisted run lost minutes to). Oracle: keys that reached the input.
-  window.__pyris = [];
-  document.getElementById('guess').addEventListener('keydown', e => { if (!document.getElementById('modal').style.display || document.getElementById('modal').style.display === 'none') window.__pyris.push(e.key); }, true);
+  window.__meccha = [];
+  document.getElementById('guess').addEventListener('keydown', e => { if (!document.getElementById('modal').style.display || document.getElementById('modal').style.display === 'none') window.__meccha.push(e.key); }, true);
   document.getElementById('lose').onclick = () => { document.getElementById('backdrop').style.display = 'block'; document.getElementById('modal').style.display = 'block'; document.getElementById('again').focus(); };
   document.getElementById('again').onclick = () => { document.getElementById('backdrop').style.display = 'none'; document.getElementById('modal').style.display = 'none'; document.getElementById('guess').focus(); };
 </script>

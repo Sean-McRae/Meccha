@@ -1,11 +1,11 @@
-//! The pushed-frame store (Pyris `_LATEST_FRAME`, `_FRAME_RING`,
+//! The pushed-frame store (`_LATEST_FRAME`, `_FRAME_RING`,
 //! `_FRAME_EVENT`) and the pixel helpers every frame-fed op shares
 //! (`_frame_image`, `_frame_scale`, `_region_box`, `_region_hash`,
 //! `_frame_stamp`, `_prev_frame_image`, `_frame_interval_s`).
 //!
 //! # Pulse semantics (MUST PRESERVE)
 //!
-//! Pyris pulses an `asyncio.Event` per pushed frame (`set()` then
+//! The contract pulses an `asyncio.Event` per pushed frame (`set()` then
 //! `clear()`): only coroutines already waiting wake, and a waiter that
 //! starts later does not see an old pulse. Asyncio is single threaded, so
 //! "already waiting" means "waiting since the state it last read". Here
@@ -17,7 +17,7 @@
 //!
 //! # Snapshots
 //!
-//! Pyris reads `_frame_image()` and then `_frame_stamp(img)` with no await
+//! The contract reads `_frame_image()` and then `_frame_stamp(img)` with no await
 //! in between, so the image, id and timestamp always belong together.
 //! [`FrameStore::latest`] returns a [`Snap`] holding all of them, decoded
 //! at most once per frame (the `img` cache).
@@ -79,7 +79,7 @@ pub struct Snap {
 }
 
 impl Snap {
-    /// pyris: `_frame_scale(img)`: frame pixels per viewport CSS px.
+    /// Frame pixels per viewport CSS px.
     pub fn scale(&self) -> f64 {
         frame_scale(&self.img, &self.meta)
     }
@@ -103,7 +103,7 @@ impl Default for FrameStore {
     }
 }
 
-/// pyris: `_frame_scale(img)`: `img.width / deviceWidth`, or 1.0 when the
+/// `img.width / deviceWidth`, or 1.0 when the
 /// metadata has no (or a zero) `deviceWidth`.
 pub fn frame_scale(img: &RgbImage, meta: &Value) -> f64 {
     match meta.get("deviceWidth") {
@@ -126,7 +126,7 @@ pub fn decode_frame(data: &str) -> Result<RgbImage, ActionError> {
 }
 
 impl FrameStore {
-    /// pyris: `_push_frame(data, meta)`. Keeps the previous frame (and its
+    /// Keeps the previous frame (and its
     /// decoded image, if any), appends to the ring and pulses waiters.
     pub fn push(&self, data: String, meta: Value) -> Arc<String> {
         let data = Arc::new(data);
@@ -153,7 +153,7 @@ impl FrameStore {
         data
     }
 
-    /// pyris: the `_LATEST_FRAME.update(...)` and `_FRAME_RING.clear()` of
+    /// the `_LATEST_FRAME.update(...)` and `_FRAME_RING.clear()` of
     /// `_teardown_screencast`: everything but the id (ids stay monotonic for
     /// the process's life, across /stop and /start).
     pub fn reset(&self) {
@@ -206,7 +206,7 @@ impl FrameStore {
         })
     }
 
-    /// pyris: `_frame_image()` (with its id/ts): None when there is no
+    /// None when there is no
     /// frame; the decode is cached per frame.
     pub fn latest(&self) -> Result<Option<Snap>, ActionError> {
         let cur = {
@@ -217,7 +217,7 @@ impl FrameStore {
     }
 
     /// The latest frame and the frame to diff it against, read together
-    /// (Pyris reads both with no await between; frames keep arriving here).
+    /// (the contract reads both with no await between; frames keep arriving here).
     pub fn latest_with_prev(&self, window_ms: f64) -> Result<(Option<Snap>, Option<PrevFrame>), ActionError> {
         let (cur, prev) = {
             let f = self.inner.lock().unwrap();
@@ -249,7 +249,7 @@ impl FrameStore {
         Ok(Some(Snap { id, ts, data, meta, img }))
     }
 
-    /// pyris: `_frame_stamp(img)`: `{frame, ts, age_ms}` plus `{w, h, scale}`
+    /// `{frame, ts, age_ms}` plus `{w, h, scale}`
     /// for a decoded frame. `age_ms` is null when there is no frame.
     pub fn stamp(&self, snap: Option<&Snap>) -> Map<String, Value> {
         let mut out = Map::new();
@@ -276,7 +276,7 @@ impl FrameStore {
         out
     }
 
-    /// pyris: `_prev_frame_image(window_ms)`: the frame to diff against —
+    /// The frame to diff against —
     /// the previous one, or with `window_ms` the oldest frame pushed within
     /// that window of the latest. `(image, id, ts)`.
     pub fn prev_image(&self, window_ms: f64) -> Result<Option<PrevFrame>, ActionError> {
@@ -349,7 +349,7 @@ impl FrameStore {
         })
     }
 
-    /// pyris: `_frame_interval_s()`: the median gap of the last 10 pushed
+    /// The median gap of the last 10 pushed
     /// frames, or None with fewer than 4 frames or a frame older than 0.3 s.
     pub fn interval_s(&self) -> Option<f64> {
         let f = self.inner.lock().unwrap();
@@ -397,7 +397,7 @@ impl FrameStore {
 /// A box in frame pixels, `(x0, y0, x1, y1)` with `x1 > x0`, `y1 > y0`.
 pub type FrameBox = (u32, u32, u32, u32);
 
-/// pyris: `_region_box(p, img)`: a viewport-px rect from `x, y, w, h`
+/// A viewport-px rect from `x, y, w, h`
 /// (defaults: the whole frame) mapped to frame pixels and clamped to a
 /// non-empty box inside the frame.
 pub fn region_box(p: &Map<String, Value>, img: &RgbImage, s: f64) -> Result<FrameBox, ActionError> {
@@ -429,7 +429,7 @@ pub fn crop_bytes(img: &RgbImage, b: FrameBox) -> Vec<u8> {
     out
 }
 
-/// pyris: `_region_hash(img, box)`: `blake2b(crop.tobytes(), digest_size=8)`
+/// `blake2b(crop.tobytes(), digest_size=8)`
 /// as 16 lowercase hex chars (BLAKE2b with an 8-byte output parameter, not
 /// a truncated BLAKE2b-512).
 pub fn region_hash(img: &RgbImage, b: FrameBox) -> String {

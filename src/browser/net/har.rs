@@ -1,6 +1,5 @@
-//! `HarRecorder`: browser-use 0.13.11's `HarRecordingWatchdog` as Pyris
-//! configures it (`record_har_content='omit'`, `record_har_mode='full'`),
-//! spec Part F §3.8 and Part C §6.1.
+//! `HarRecorder`: browser-use 0.13.11's `HarRecordingWatchdog`, configured with
+//! (`record_har_content='omit'`, `record_har_mode='full'`).
 //!
 //! - HTTPS only (case-insensitive `https://` prefix); `/favicon.ico` left
 //!   out; one entry per `requestId` (a redirect chain collapses into one
@@ -24,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
-/// `importlib_metadata.version('browser-use')` for the engine Pyris pins.
+/// `importlib_metadata.version('browser-use')` for the engine the contract pins.
 pub const CREATOR_VERSION: &str = "0.13.11";
 
 /// The CDP events the watchdog registers (root callbacks).
@@ -223,7 +222,7 @@ impl HarRecorder {
         }
     }
 
-    /// pyris engine: `_write_har()`.
+    /// browser-use: `_write_har()`.
     pub fn write_har(&self) -> std::io::Result<()> {
         let Some(obj) = self.har_object() else {
             return Err(std::io::Error::other(

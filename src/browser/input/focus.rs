@@ -1,4 +1,4 @@
-//! Keyboard delivery (Part D §7): `key_session` with focus-theft refocus,
+//! Keyboard delivery: `key_session` with focus-theft refocus,
 //! `focus_summary` and the key landing report.
 //!
 //! Keys go to whatever the page has focused, and a game or editor inside an
@@ -9,7 +9,7 @@
 //! nested ad iframe can keep stealing focus, so callers re-run
 //! [`KeySession::refocus`] before every down and up.
 //!
-//! Deliberate fix (not in Pyris): refocusing alone leaves a window. The key
+//! Deliberate fix (not in the contract): refocusing alone leaves a window. The key
 //! event is a separate message, so a thief whose timer fires between the
 //! refocus and the event gets the key (measured on `focus_thief.html`: the
 //! ad's focus grab less than 1 ms before the key, which went to the ad). So each
@@ -23,7 +23,7 @@ use super::frames::frame_world;
 use super::targeting::{cdp_for, send};
 use serde_json::{json, Value};
 
-/// pyris: `_FOCUS_SUMMARY_JS`, verbatim.
+/// Verbatim.
 pub const FOCUS_SUMMARY_JS: &str = r"(() => { const a = document.activeElement; if (!a || a === document.body) return 'BODY (nothing focused)';
   return a.tagName + (a.id ? '#' + a.id : '') + (a.className && typeof a.className === 'string' ? '.' + a.className.split(/\s+/)[0] : ''); })()";
 
@@ -31,7 +31,7 @@ pub const FOCUS_SUMMARY_JS: &str = r"(() => { const a = document.activeElement; 
 pub const DEFAULT_FOCUS_TARGET: &str =
     r#"document.querySelector("canvas,[tabindex],input,textarea,button,[contenteditable]")"#;
 
-/// pyris: the `(client, session_id, where, refocus)` `_key_session` returns.
+/// the `(client, session_id, where, refocus)` `_key_session` returns.
 pub struct KeySession {
     pub cdp: CdpClient,
     /// The session keys are dispatched on (the frame's own for an OOPIF).
@@ -91,15 +91,15 @@ const GUARD_REGRABS: u32 = 32;
 /// refocus and the key. Lives in the isolated world: the page cannot see it.
 pub fn guarded_refocus(refocus: &str, events: u32) -> String {
     format!(
-        "(() => {{ if (globalThis.__pyrisKeyGuardOff) globalThis.__pyrisKeyGuardOff(); \
+        "(() => {{ if (globalThis.__mecchaKeyGuardOff) globalThis.__mecchaKeyGuardOff(); \
 const grab = () => {refocus}; const r = grab(); \
 let events = {events}, regrabs = {GUARD_REGRABS}; \
 const key = (e) => {{ if (e.isTrusted && --events <= 0) off(); }}; \
 const blur = (e) => {{ if (e.target !== window) return; if (regrabs-- <= 0) return off(); \
-queueMicrotask(() => {{ if (globalThis.__pyrisKeyGuardOff === off) grab(); }}); }}; \
+queueMicrotask(() => {{ if (globalThis.__mecchaKeyGuardOff === off) grab(); }}); }}; \
 const off = () => {{ removeEventListener('keydown', key, true); removeEventListener('keyup', key, true); \
-removeEventListener('blur', blur, true); globalThis.__pyrisKeyGuardOff = null; }}; \
-globalThis.__pyrisKeyGuardOff = off; addEventListener('keydown', key, true); \
+removeEventListener('blur', blur, true); globalThis.__mecchaKeyGuardOff = null; }}; \
+globalThis.__mecchaKeyGuardOff = off; addEventListener('keydown', key, true); \
 addEventListener('keyup', key, true); addEventListener('blur', blur, true); return r; }})()"
     )
 }
@@ -110,19 +110,19 @@ addEventListener('keyup', key, true); addEventListener('blur', blur, true); retu
 /// that advances to its next box): only a loss to another frame is undone.
 /// `None` when that is not an element of this frame's document (the
 /// click focused nothing, or a nested frame): the keys then go to whatever
-/// the page has focused, as in Pyris.
+/// the page has focused, as in the contract.
 pub async fn key_session_at_caret(ctx: &ActionCtx, frame_id: &Value, selector: &Value) -> Option<KeySession> {
     let (cdp, sid) = cdp_for(ctx).await;
-    let (wsid, context_id) = frame_world(&cdp, &ctx.instance, &sid, frame_id, "pyris-keys").await.ok()?;
+    let (wsid, context_id) = frame_world(&cdp, &ctx.instance, &sid, frame_id, "meccha-keys").await.ok()?;
     let sel = py_json(selector);
     // A thief may already have the focus: then the clicked element itself.
     let remember = format!(
         "(() => {{ const el = document.querySelector({sel}); let a = document.activeElement; \
 if (a && a.tagName === 'IFRAME' && a !== el) a = el; \
 if (!a || a === document.body || a.tagName === 'IFRAME' || !a.focus) return false; \
-globalThis.__pyrisCaret = a; \
-if (!globalThis.__pyrisCaretWatch) {{ globalThis.__pyrisCaretWatch = true; \
-document.addEventListener('focusin', (e) => {{ if (e.target.tagName !== 'IFRAME') globalThis.__pyrisCaret = e.target; }}, true); }} \
+globalThis.__mecchaCaret = a; \
+if (!globalThis.__mecchaCaretWatch) {{ globalThis.__mecchaCaretWatch = true; \
+document.addEventListener('focusin', (e) => {{ if (e.target.tagName !== 'IFRAME') globalThis.__mecchaCaret = e.target; }}, true); }} \
 return true; }})()"
     );
     let r = send(
@@ -149,11 +149,11 @@ return true; }})()"
 
 /// Give the remembered element its focus back; nothing while the focus is in
 /// this document.
-const CARET_REFOCUS: &str = "(() => { const t = globalThis.__pyrisCaret; const a = document.activeElement; \
+const CARET_REFOCUS: &str = "(() => { const t = globalThis.__mecchaCaret; const a = document.activeElement; \
 if (document.hasFocus() && a && a.tagName !== 'IFRAME') return true; window.focus(); \
 if (a && a.tagName === 'IFRAME' && a.blur) a.blur(); if (t && t.isConnected) t.focus(); return true; })()";
 
-/// pyris: `_key_session(browser_session, frame_id, selector)`. Without a
+/// Without a
 /// (truthy) `frame_id`: the focused page's session, `where = "main"`. With
 /// one: an isolated world in the frame, focused once before returning. An
 /// explicit `selector` must match EXACTLY one element (0 or >1 raise, as the
@@ -168,7 +168,7 @@ pub async fn key_session(ctx: &ActionCtx, frame_id: Option<&str>, selector: Opti
             refocus: None,
         });
     };
-    let (wsid, context_id) = frame_world(&cdp, &ctx.instance, &sid, &Value::String(frame_id.into()), "pyris-keys").await?;
+    let (wsid, context_id) = frame_world(&cdp, &ctx.instance, &sid, &Value::String(frame_id.into()), "meccha-keys").await?;
     let target_expr = match selector.filter(|s| !s.is_empty()) {
         Some(sel) => {
             let probe_sel = py_json(&Value::String(sel.into()));
@@ -212,7 +212,7 @@ pub async fn key_session(ctx: &ActionCtx, frame_id: Option<&str>, selector: Opti
     Ok(ks)
 }
 
-/// pyris: `_focus_summary(client, sid)`: `TAG#id.firstClass` of the active
+/// `TAG#id.firstClass` of the active
 /// element, `BODY (nothing focused)`, or `?` on any failure.
 pub async fn focus_summary(cdp: &CdpClient, session_id: &str) -> String {
     match send(
@@ -238,7 +238,7 @@ fn count_frames(node: &Value) -> usize {
         .unwrap_or(0)
 }
 
-/// pyris: `_key_landing_report(client, sid, where)`: `focus: ... | frame:
+/// `focus: ... | frame:
 /// ...`, plus, when a key landed on an unfocused main document of a page
 /// that has other frames (same-process descendants plus `iframe` targets),
 /// a hint to pass `frame_id`.
@@ -282,7 +282,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expressions_match_pyris() {
+    fn expressions_match_the_contract() {
         assert_eq!(
             refocus_expression(DEFAULT_FOCUS_TARGET),
             "(() => { window.focus(); const a = document.activeElement; if (a && a.tagName === \"IFRAME\" && a.blur) a.blur(); const t = document.querySelector(\"canvas,[tabindex],input,textarea,button,[contenteditable]\"); if (t && t.focus) t.focus(); return true; })()"

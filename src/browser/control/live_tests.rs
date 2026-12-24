@@ -1,6 +1,5 @@
-//! The control plane against real headless Chromium (Pyris's own tests,
-//! mirrored; each `pyris:` line names the test). Stand-in actions and GET
-//! /state come from [`super::testkit`] until WP1-WP3 land. Every test skips
+//! The control plane against real headless Chromium . Stand-in actions and GET
+//! /state come from [`super::testkit`] until the other packages land. Every test skips
 //! with a printed reason when no Chrome is found; nothing here talks to
 //! anything but 127.0.0.1.
 
@@ -57,7 +56,6 @@ async fn wait_until(mut f: impl FnMut() -> bool, secs: u64) -> bool {
     f()
 }
 
-// pyris: test_start_identity, test_owner_lock_codriver,
 // test_owner_lock_dashboard_exemption, test_owner_lock_heartbeat (the
 // daemon half), test_owner_lock_liveness
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -70,7 +68,7 @@ async fn owner_lock_codriver_dashboard_heartbeat_liveness_and_identity() {
     let (st, r) = post(&d, "/start", None, json!({})).await;
     assert_eq!(st, 200, "{r}");
     assert_eq!(r["client_id"], "anonymous");
-    assert!(s(&r["warning"]).contains("X-Pyris-Client"), "{r}");
+    assert!(s(&r["warning"]).contains("X-Meccha-Client"), "{r}");
 
     // test_declared_codriver_may_drive_but_not_end_the_session
     let co = "test-codriver-admitted";
@@ -91,8 +89,8 @@ async fn owner_lock_codriver_dashboard_heartbeat_liveness_and_identity() {
 
     // test_dashboard_viewer_client_id_bypasses_the_owner_lock / _does_not_bypass_on_a_mutating_method
     assert_eq!(get(&d, "/state", Some(OTHER), &[]).await.0, 423);
-    assert_eq!(get(&d, "/state", Some("pyris-ux-dashboard"), &[]).await.0, 200);
-    assert_eq!(post(&d, "/start", Some("pyris-ux-dashboard"), json!({})).await.0, 423);
+    assert_eq!(get(&d, "/state", Some("meccha-dashboard"), &[]).await.0, 200);
+    assert_eq!(post(&d, "/start", Some("meccha-dashboard"), json!({})).await.0, 423);
 
     // test_owner_heartbeat_is_recorded
     assert_eq!(get(&d, "/state", Some("anonymous"), &[]).await.0, 200);
@@ -144,7 +142,6 @@ async fn owner_lock_codriver_dashboard_heartbeat_liveness_and_identity() {
     assert_eq!(post(&d, "/stop", me, json!({})).await.0, 200);
 }
 
-// pyris: test_start_docs (contract shape), test_start_idempotent,
 // test_contract_sync (the router half)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_contract_and_idempotent_restart() {
@@ -163,13 +160,13 @@ async fn start_contract_and_idempotent_restart() {
     );
     assert_eq!(first["har"], json!(d.state.paths.default_har.to_string_lossy()));
     assert_eq!(first["proxy"], false);
-    // browser-use's built-ins (WP2, `extract` excluded) with pyris_input's
-    // 24 actions over them (WP3, WP4's screenshot among them).
+    // browser-use's built-ins (the actions package, `extract` excluded) with the input package's
+    // 24 actions over them (the input package, the capture package's screenshot among them).
     let actions: Vec<&str> = first["actions"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     let mut sorted = actions.clone();
     sorted.sort_unstable();
     assert_eq!(actions, sorted, "actions are sorted");
-    for a in crate::browser::input::PYRIS_ACTION_NAMES.iter().chain(&["navigate", "click", "input", "wait", "done"]) {
+    for a in crate::browser::input::BROWSER_ACTION_NAMES.iter().chain(&["navigate", "click", "input", "wait", "done"]) {
         assert!(actions.contains(a), "{a} missing from {actions:?}");
     }
     assert!(!actions.contains(&"extract"));
@@ -211,7 +208,6 @@ async fn start_contract_and_idempotent_restart() {
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
 }
 
-// pyris: test_contract_sync (browse.md names exactly the router's endpoints)
 #[test]
 fn browse_md_names_every_endpoint_and_nothing_else() {
     let re = regex::Regex::new(r"\b(GET|POST) (/\w+)").unwrap();
@@ -225,7 +221,6 @@ fn browse_md_names_every_endpoint_and_nothing_else() {
     assert!(!regex::Regex::new(r"\bextract\b").unwrap().is_match(super::docs::BROWSE_CONTRACT));
 }
 
-// pyris: test_bad_body, test_memory_history, test_latency_log
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bad_bodies_memory_history_and_latency() {
     let Some(chrome) = chrome() else { return };
@@ -313,7 +308,6 @@ async fn bad_bodies_memory_history_and_latency() {
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
 }
 
-// pyris: test_profile_dir_cleanup
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_profile_dirs_are_removed_on_stop_and_replace() {
     let Some(chrome) = chrome() else { return };
@@ -348,7 +342,6 @@ async fn owned_profile_dirs_are_removed_on_stop_and_replace() {
     assert!(!udd.exists(), "{udd:?} survived /stop");
 }
 
-// pyris: test_profile_persist, test_orphan_persistent_profile
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn persistent_profile_survives_stop_start_and_boot_sweep_kills_its_orphans() {
     let Some(chrome) = chrome() else { return };
@@ -365,14 +358,14 @@ async fn persistent_profile_survives_stop_start_and_boot_sweep_kills_its_orphans
     assert_eq!(post(&d, "/start", None, json!({})).await.0, 200);
     assert_eq!(act(&d, None, "navigate", json!({"url": format!("{fx}/normal.html")})).await.0, 200);
     let page = d.state.instance().unwrap().focused_page().await.unwrap();
-    page.evaluate("localStorage.setItem('pyris_persist', 'yes'); 'ok'").await.unwrap();
+    page.evaluate("localStorage.setItem('meccha_persist', 'yes'); 'ok'").await.unwrap();
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
     assert!(std::fs::read_dir(root.path()).unwrap().next().is_some(), "profile root empty after /stop");
     assert!(persistent.is_dir(), "the persistent profile must never be removed");
     assert_eq!(post(&d, "/start", None, json!({})).await.0, 200);
     assert_eq!(act(&d, None, "navigate", json!({"url": format!("{fx}/normal.html")})).await.0, 200);
     let page = d.state.instance().unwrap().focused_page().await.unwrap();
-    assert_eq!(page.evaluate("localStorage.getItem('pyris_persist')").await.unwrap(), json!("yes"));
+    assert_eq!(page.evaluate("localStorage.getItem('meccha_persist')").await.unwrap(), json!("yes"));
     assert_eq!(post(&d, "/stop", None, json!({})).await.0, 200);
 
     // test_boot_sweep_kills_chrome_left_on_the_persistent_profile: the debris
@@ -398,7 +391,6 @@ async fn persistent_profile_survives_stop_start_and_boot_sweep_kills_its_orphans
     assert!(processes_with(&needle).is_empty());
 }
 
-// pyris: test_resilience (tab loss, action and read bounds), test_browser_dead
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resilience_bounds_tab_loss_and_dead_browser() {
     let Some(chrome) = chrome() else { return };
@@ -497,10 +489,10 @@ async fn exchange(sock: &mut tokio::net::TcpStream, raw: &str) -> (u16, String) 
     }
 }
 
-// The loopback listener: Pyris's wire format (headers, keep-alive,
+// The loopback listener: the contract's wire format (headers, keep-alive,
 // chunked bodies, 404/405) over the same daemon.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn loopback_listener_speaks_pyris_http() {
+async fn loopback_listener_speaks_meccha_http() {
     let data = tempfile::tempdir().unwrap();
     let cfg = crate::browser::LaunchConfig { data_dir: data.path().to_path_buf(), ..Default::default() };
     let d = daemon(cfg, ProfileNaming::Port(naming_port()));
@@ -512,7 +504,7 @@ async fn loopback_listener_speaks_pyris_http() {
     let body = r#"{"key": "goal", "value": "café"}"#;
     let (st, b) = exchange(
         &mut sock,
-        &format!("POST /memory HTTP/1.1\r\nHost: x\r\nX-Pyris-Client: a\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+        &format!("POST /memory HTTP/1.1\r\nHost: x\r\nX-Meccha-Client: a\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
     )
     .await;
     assert_eq!(st, 200, "{b}");
@@ -533,8 +525,8 @@ async fn loopback_listener_speaks_pyris_http() {
     assert_eq!(st, 404);
     let (st, b) = exchange(&mut sock, "POST /act HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n[1,2]").await;
     assert_eq!(st, 400, "{b}");
-    // No session: /act and WP6's /tabs refuse with Pyris's text; a package
-    // not merged yet (WP5's /stream) is a 501 stub.
+    // No session: /act and the net package's /tabs refuse with the contract's text; a package
+    // not merged yet (the stream package's /stream) is a 501 stub.
     let (st, b) = exchange(&mut sock, "POST /act HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}").await;
     assert_eq!((st, b.as_str()), (400, r#"{"error": "no session; POST /start first"}"#));
     let (st, b) = exchange(&mut sock, "GET /tabs HTTP/1.1\r\nHost: x\r\n\r\n").await;

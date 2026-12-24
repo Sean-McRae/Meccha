@@ -432,7 +432,7 @@ pub struct AppConfigFile {
     pub daemon: Option<serde_json::Value>,
     /// Native browser settings (`crate::browser::LaunchConfig::from_sources`:
     /// chrome_path, headless, profile_dir, data_dir, extra_args, ...), kept as
-    /// raw JSON. The `PYRIS_*` environment variables win over it.
+    /// raw JSON. The `MECCHA_BROWSER_*` environment variables win over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<serde_json::Value>,
     /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
@@ -860,14 +860,14 @@ mod tests {
     fn endpoints_are_built_from_base_urls() {
         let mut c = ProviderConfig {
             protocol: Protocol::Anthropic,
-            base_url: "http://192.168.68.76:8731".to_string(),
+            base_url: "http://192.168.1.20:8731".to_string(),
             ..ProviderConfig::default()
         };
-        assert_eq!(c.endpoint(), "http://192.168.68.76:8731/v1/messages");
-        assert_eq!(c.models_endpoint(), "http://192.168.68.76:8731/v1/models");
+        assert_eq!(c.endpoint(), "http://192.168.1.20:8731/v1/messages");
+        assert_eq!(c.models_endpoint(), "http://192.168.1.20:8731/v1/models");
         c.protocol = Protocol::Openai;
-        c.base_url = "http://192.168.68.76:8731/v1".to_string();
-        assert_eq!(c.endpoint(), "http://192.168.68.76:8731/v1/chat/completions");
+        c.base_url = "http://192.168.1.20:8731/v1".to_string();
+        assert_eq!(c.endpoint(), "http://192.168.1.20:8731/v1/chat/completions");
         c.base_url = "http://localhost:11434".to_string();
         assert_eq!(c.endpoint(), "http://localhost:11434/v1/chat/completions");
     }

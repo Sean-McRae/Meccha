@@ -1,16 +1,15 @@
-//! Anti-capture blank detection and the alternate capture chain (B §5.3,
-//! §5.4).
+//! Anti-capture blank detection and the alternate capture chain (§5.4).
 
 use super::img;
 use crate::browser::cdp::decode_base64_field;
 use crate::browser::session::Page;
 use serde_json::{json, Value};
 
-/// pyris: `_BLANK_SAMPLE_PX`: the blank check samples the image reduced to
+/// The blank check samples the image reduced to
 /// about this width/height.
 pub const BLANK_SAMPLE_PX: u32 = 64;
 
-/// pyris: `ALT_CAPTURE_PATHS`, tried in order after a blank primary
+/// Tried in order after a blank primary
 /// capture (anti-capture pages often blank one path but not another).
 pub fn alt_capture_paths() -> [Value; 3] {
     [
@@ -20,14 +19,13 @@ pub fn alt_capture_paths() -> [Value; 3] {
     ]
 }
 
-/// pyris: `ALT_CAPTURE_PATHS` (as JSON text, for docs and tests).
 pub const ALT_CAPTURE_PATHS: [&str; 3] = [
     r#"{"format": "png", "fromSurface": false}"#,
     r#"{"format": "png", "captureBeyondViewport": true}"#,
     r#"{"format": "png", "fromSurface": false, "captureBeyondViewport": true}"#,
 ];
 
-/// pyris: `_is_blank(data)`: every pixel one uniform colour. The flattened
+/// Every pixel one uniform colour. The flattened
 /// image is box-reduced by `max(1, min(w, h) // 64)` first (uniform input
 /// always reduces to uniform output), then each channel's spread must be
 /// exactly 0. An undecodable image is never blank.
@@ -49,7 +47,7 @@ pub fn is_blank(data: &[u8]) -> bool {
     im.extrema().iter().all(|(lo, hi)| hi - lo == 0)
 }
 
-/// pyris: `_alt_captures(data)` -> `(bytes, still_blank)`: the first
+/// The first
 /// non-blank alternate capture wins; every path blank or failing returns
 /// the original bytes with the flag set.
 pub async fn alt_captures(page: Option<&Page>, data: Vec<u8>) -> (Vec<u8>, bool) {
@@ -82,7 +80,7 @@ mod tests {
         let mut dot = white.clone();
         dot.data[(400 * 1280 + 640) * 3] = 254;
         // One changed channel in a 12x12 block shifts that block's average
-        // only below Pillow's rounding: Pyris (and this port) call it blank.
+        // only below Pillow's rounding: the contract (and this port) call it blank.
         let one = is_blank(&encode_png(&dot, PngLevel::Fast));
         assert!(one, "a 1-level change in one channel of one pixel averages away");
         let mut spot = white.clone();

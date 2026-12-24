@@ -1,5 +1,5 @@
-//! `done` (F §1.1): the plain (no `output_model`) variant browser-use
-//! registers; Pyris never wires structured output.
+//! `done`: the plain (no `output_model`) variant browser-use
+//! registers; the contract never wires structured output.
 
 use super::{bu_action, spec};
 use crate::browser::actions::common::BuResult;
@@ -16,7 +16,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("files_to_display", ParamKind::List, true, Some("[]"), ""),
 ];
 
-/// pyris: DoneAction
+/// browser-use: DoneAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "DoneAction",
@@ -37,7 +37,7 @@ bu_action!(
     done
 );
 
-/// pyris: Tools.done (display_files_in_done_text=True)
+/// browser-use: Tools.done (display_files_in_done_text=True)
 async fn done(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let text = p["text"].as_str().unwrap_or_default().to_string();
     let success = p["success"].as_bool().unwrap_or(true);

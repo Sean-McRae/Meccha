@@ -1,8 +1,8 @@
 //! WindMouse: a curved, variable-speed cursor path instead of a straight
 //! constant-velocity line, the "robotic" signature naive automation gets
-//! fingerprinted on (Part D §2). Gravity pulls toward the destination; wind
+//! fingerprinted on. Gravity pulls toward the destination; wind
 //! adds random lateral drift that damps out on approach. Reimplemented from
-//! the algorithm (Pyris ported AsfhtgkDavid/windmouse `wind_mouse()` the same
+//! the algorithm (the contract ported AsfhtgkDavid/windmouse `wind_mouse()` the same
 //! way rather than depend on the GPL package).
 //!
 //! The process-wide generator is seedable ([`seed`]) so tests can reproduce
@@ -12,15 +12,11 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::{LazyLock, Mutex};
 
-/// pyris: `_WIND_GRAVITY`.
 pub const WIND_GRAVITY: f64 = 9.0;
-/// pyris: `_WIND_WIND`.
 pub const WIND_WIND: f64 = 3.0;
-/// pyris: `_WIND_MAX_STEP`.
 pub const WIND_MAX_STEP: f64 = 15.0;
-/// pyris: `_WIND_DAMPED_DISTANCE`.
 pub const WIND_DAMPED_DISTANCE: f64 = 12.0;
-/// pyris: `_WIND_TICK_DELAY`: per-waypoint sleep range, seconds.
+/// Per-waypoint sleep range, seconds.
 pub const WIND_TICK_DELAY: (f64, f64) = (0.002, 0.006);
 
 static RNG: LazyLock<Mutex<StdRng>> = LazyLock::new(|| Mutex::new(rand::make_rng()));
@@ -50,14 +46,14 @@ pub fn tick_delay() -> f64 {
     with_rng(|r| uniform(r, WIND_TICK_DELAY.0, WIND_TICK_DELAY.1))
 }
 
-/// pyris: `_wind_mouse_path(sx, sy, ex, ey)`: integer waypoints along a
+/// Integer waypoints along a
 /// WindMouse curve, from the shared generator.
 pub fn wind_mouse_path(sx: f64, sy: f64, ex: f64, ey: f64) -> Vec<(i64, i64)> {
     with_rng(|r| wind_mouse_path_with(r, sx, sy, ex, ey))
 }
 
-/// pyris: `_wind_mouse_path` with an explicit generator. Draw order matches
-/// Pyris: the two wind draws (far branch), the max-step draw (near branch,
+/// `_wind_mouse_path` with an explicit generator. Draw order matches
+/// the two wind draws (far branch), the max-step draw (near branch,
 /// only when below 3), then the clip draw. Yields nothing when the start is
 /// within 1 px of the end; the last waypoint need not equal the end (callers
 /// finish at the exact target themselves).

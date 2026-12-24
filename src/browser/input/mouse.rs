@@ -1,4 +1,4 @@
-//! Raw mouse (Part D §1, §2, §9): `move_to`, button and modifier
+//! Raw mouse: `move_to`, button and modifier
 //! bookkeeping (`combined_mods`), and the mouse actions: move, click,
 //! down/up, drag, native HTML5 drag, hold, wheel with frame chaining.
 //!
@@ -18,9 +18,7 @@ use super::keys::MAX_HOLD_SECONDS;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-/// pyris: `MOD_BITS`.
 pub const MOD_BITS: &[(&str, i64)] = &[("alt", 1), ("ctrl", 2), ("meta", 4), ("shift", 8)];
-/// pyris: `BUTTON_BITS` (case-sensitive).
 pub const BUTTON_BITS: &[(&str, i64)] = &[("left", 1), ("right", 2), ("middle", 4)];
 
 /// `MOD_BITS.get(name)`.
@@ -49,7 +47,7 @@ pub fn mod_names(bits: i64) -> Vec<&'static str> {
 }
 
 /// `sum(MOD_BITS[m.lower()] for m in (modifiers or []))`: a SUM, so a
-/// repeated name adds its bit twice (Pyris's own behaviour; `held | extra`
+/// repeated name adds its bit twice (the contract's own behaviour; `held | extra`
 /// then folds it). Iterates like Python: a list's items, a string's
 /// characters, a dict's keys.
 pub fn modifiers_sum(modifiers: Option<&Value>) -> Result<i64, ActionError> {
@@ -81,7 +79,7 @@ pub fn modifiers_sum(modifiers: Option<&Value>) -> Result<i64, ActionError> {
     Ok(sum)
 }
 
-/// pyris: `_combined_mods(browser_session, modifiers)`: the held `key_down`
+/// The held `key_down`
 /// bits OR'd with this call's one-shot `modifiers`. Neither present is 0.
 pub fn combined_mods_value(held: i64, modifiers: Option<&Value>) -> Result<i64, ActionError> {
     Ok(held | modifiers_sum(modifiers)?)
@@ -102,13 +100,12 @@ async fn sleep_s(s: f64) {
     }
 }
 
-/// pyris: `_move_to(client, sid, browser_session, ex, ey, buttons, straight,
 /// modifiers)`: a WindMouse curve from the last known cursor position (each
 /// tick's 2-6 ms sleep reported as stealth delay), or one instant jump when
 /// `straight`, when there is no known position yet, or when the curve
 /// yields nothing (within 1 px). Always dispatches at least one
 /// `mouseMoved`; records the new position.
-#[allow(clippy::too_many_arguments)] // Pyris's `_move_to` signature, one to one
+#[allow(clippy::too_many_arguments)] // The contract's `_move_to` signature, one to one
 pub async fn move_to(
     ctx: &ActionCtx,
     cdp: &super::super::cdp::CdpClient,
@@ -171,7 +168,7 @@ impl TargetArgs {
     }
 }
 
-/// pyris: `mouse_move`: `mouseMoved to ({cx},{cy})`.
+/// `mouseMoved to ({cx},{cy})`.
 pub async fn mouse_move(ctx: &ActionCtx, t: &TargetArgs, straight: bool) -> Result<ActionResult, ActionError> {
     let (cdp, sid) = cdp_for(ctx).await;
     let tgt = t.resolve(ctx).await?;
@@ -180,7 +177,7 @@ pub async fn mouse_move(ctx: &ActionCtx, t: &TargetArgs, straight: bool) -> Resu
     Ok(ActionResult::content(format!("mouseMoved to ({cx},{cy})")))
 }
 
-/// pyris: `mouse_click`: approach, then `max(1, clicks)` press/release
+/// Approach, then `max(1, clicks)` press/release
 /// pairs with rising `clickCount`.
 pub async fn mouse_click(
     ctx: &ActionCtx,
@@ -216,7 +213,7 @@ pub async fn mouse_click(
     )))
 }
 
-/// pyris: `mouse_down`: approach, press, leave held.
+/// Approach, press, leave held.
 pub async fn mouse_down(
     ctx: &ActionCtx,
     t: &TargetArgs,
@@ -239,7 +236,7 @@ pub async fn mouse_down(
     Ok(ActionResult::content(format!("mouse {button} down at ({cx},{cy})")))
 }
 
-/// pyris: `mouse_up`: approach with the button still held, release.
+/// Approach with the button still held, release.
 pub async fn mouse_up(
     ctx: &ActionCtx,
     t: &TargetArgs,
@@ -267,10 +264,10 @@ fn lerp(a: PyNum, b: PyNum, i: i64, steps: i64) -> Result<PyNum, ActionError> {
     b.py_sub(a).py_mul(PyNum::Int(i)).py_div(PyNum::Int(steps)).map(|d| a.py_add(d))
 }
 
-/// pyris: `mouse_drag`: approach the start, press, then a WindMouse curve
+/// Approach the start, press, then a WindMouse curve
 /// to the end (each tick reported as stealth delay; at least one held move)
 /// or, with `straight`, `max(2, steps)` straight-line moves dividing by
-/// `steps` itself (Pyris's own arithmetic: `steps=1` overshoots, `steps=0`
+/// `steps` itself (the contract's own arithmetic: `steps=1` overshoots, `steps=0`
 /// raises after the press), then release. Only the curved path records the
 /// end as the new cursor position.
 pub async fn mouse_drag(
@@ -338,12 +335,12 @@ pub async fn mouse_drag(
     Ok(ActionResult::content(format!("dragged ({sx},{sy})->({ex},{ey})")))
 }
 
-/// pyris: `drag_native`'s synthesized DataTransfer.
+/// `drag_native`'s synthesized DataTransfer.
 fn drag_data() -> Value {
-    json!({"items": [{"mimeType": "text/plain", "data": "pyris-drag"}], "dragOperationsMask": 1})
+    json!({"items": [{"mimeType": "text/plain", "data": "meccha-drag"}], "dragOperationsMask": 1})
 }
 
-/// pyris: `drag_native`: a REAL HTML5 drag through Chromium's drag machinery
+/// A REAL HTML5 drag through Chromium's drag machinery
 /// (`Input.setInterceptDrags` + `Input.dispatchDragEvent`). A press plus
 /// three small held moves (carrying `button: 'left'`, 30 ms apart) cross the
 /// drag-start threshold and fire the genuine `dragstart`; then dragEnter,
@@ -429,7 +426,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
     }))))
 }
 
-/// pyris: `mouse_hold`: approach on the same curve, press, hold dead still
+/// Approach on the same curve, press, hold dead still
 /// for `min(max(seconds, 0), 30)` seconds (no jitter: a periodic jiggle is
 /// what Press & Hold challenges read as non-human), release. Reports and
 /// stealth-accounts the MEASURED hold.
@@ -472,7 +469,7 @@ pub async fn mouse_hold(
     }))))
 }
 
-/// pyris: `mouse_wheel`: a wheel event at (x,y) that scroll-chains into the
+/// A wheel event at (x,y) that scroll-chains into the
 /// innermost frame under the point first, like a real hovering mouse. A
 /// site-isolated frame (OOPIF) gets the event on its own session in its own
 /// coordinate space; a same-process frame shares the main viewport and needs
@@ -483,7 +480,7 @@ pub async fn mouse_wheel(ctx: &ActionCtx, x: PyNum, y: PyNum, dx: PyNum, dy: PyN
     let found = deepest_frame_at(&cdp, &sid, x, y).await.ok().flatten();
     if let Some((cand, is_oopif, bx)) = found {
         if is_oopif {
-            match frame_world(&cdp, &ctx.instance, &sid, &Value::String(cand.clone()), "pyris-wheel").await {
+            match frame_world(&cdp, &ctx.instance, &sid, &Value::String(cand.clone()), "meccha-wheel").await {
                 Ok((psid, _)) => {
                     if psid != sid {
                         target_sid = psid;
@@ -526,7 +523,7 @@ mod tests {
         assert_eq!(modifiers_sum(Some(&json!(null))).unwrap(), 0);
         assert_eq!(modifiers_sum(Some(&json!([]))).unwrap(), 0);
         assert_eq!(modifiers_sum(Some(&json!(["Shift", "ctrl"]))).unwrap(), 10);
-        // A sum, not an OR: Pyris's quirk survives.
+        // A sum, not an OR: the contract's quirk survives.
         assert_eq!(modifiers_sum(Some(&json!(["shift", "shift"]))).unwrap(), 16);
         assert_eq!(combined_mods_value(8, Some(&json!(["shift"]))).unwrap(), 8);
         assert_eq!(combined_mods_value(1, Some(&json!(["ctrl"]))).unwrap(), 3);

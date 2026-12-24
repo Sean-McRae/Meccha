@@ -1,4 +1,4 @@
-//! `save_as_pdf` (F §1.18): `Page.printToPDF` on the focused tab, saved
+//! `save_as_pdf`: `Page.printToPDF` on the focused tab, saved
 //! into the FileSystem's data dir with browser-use's naming rules.
 
 use super::click::splitext;
@@ -30,7 +30,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("footer_template", ParamKind::Str, true, Some("null"), FOOTER_DESC),
 ];
 
-/// pyris: SaveAsPdfAction
+/// browser-use: SaveAsPdfAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "SaveAsPdfAction",
@@ -52,9 +52,9 @@ pub fn model() -> ParamModel {
 
 bu_action!(SaveAsPdf, "save_as_pdf", DESCRIPTION, PARAMS, false, save_as_pdf);
 
-/// pyris: tools.service._DEFAULT_PDF_HEADER_TEMPLATE
+/// browser-use: tools.service._DEFAULT_PDF_HEADER_TEMPLATE
 pub const DEFAULT_PDF_HEADER_TEMPLATE: &str = "<div style=\"font-size:9px; color:#666; width:100%; padding:0 0.4in; box-sizing:border-box; text-align:right;\"><span class=\"date\"></span></div>";
-/// pyris: tools.service._DEFAULT_PDF_FOOTER_TEMPLATE
+/// browser-use: tools.service._DEFAULT_PDF_FOOTER_TEMPLATE
 pub const DEFAULT_PDF_FOOTER_TEMPLATE: &str = "<div style=\"font-size:9px; color:#666; width:100%; padding:0 0.4in; box-sizing:border-box; display:flex; justify-content:space-between;\"><span class=\"url\" style=\"min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;\"></span><span style=\"flex-shrink:0; padding-left:8px;\"><span class=\"pageNumber\"></span> / <span class=\"totalPages\"></span></span></div>";
 
 /// `(paperWidth, paperHeight)` in inches as browser-use sends them.
@@ -68,7 +68,7 @@ fn paper_size(format: &str) -> (Value, Value) {
     }
 }
 
-/// pyris: Tools.save_as_pdf
+/// browser-use: Tools.save_as_pdf
 async fn save_as_pdf(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let (w, h) = paper_size(p["paper_format"].as_str().unwrap_or("Letter"));
     let (page, s) = focused_session(ctx).await?;

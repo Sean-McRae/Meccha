@@ -1,6 +1,6 @@
-//! `scroll` (F §1.14) with `DefaultActionWatchdog.on_ScrollEvent`,
+//! `scroll` with `DefaultActionWatchdog.on_ScrollEvent`,
 //! `_scroll_element_container` ([B.6] for iframes, a mouse wheel at the
-//! content-quad centre otherwise) and `_scroll_with_cdp_gesture` (F §2.7).
+//! content-quad centre otherwise) and `_scroll_with_cdp_gesture`.
 
 use super::{bu_action, spec};
 use crate::browser::actions::common::{
@@ -23,7 +23,7 @@ const PARAMS: &[ParamSpec] = &[
     spec("index", ParamKind::Int, true, Some("null"), "Optional element index to scroll within specific element"),
 ];
 
-/// pyris: ScrollAction
+/// browser-use: ScrollAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "ScrollAction",
@@ -37,7 +37,7 @@ pub fn model() -> ParamModel {
 
 bu_action!(Scroll, "scroll", DESCRIPTION, PARAMS, false, scroll);
 
-/// pyris: DefaultActionWatchdog._scroll_element_container
+/// browser-use: DefaultActionWatchdog._scroll_element_container
 async fn scroll_element_container(ctx: &ActionCtx, node: &EnhancedNode, pixels: i64) -> bool {
     let r: BuResult<bool> = async {
         let s = session_for_node(ctx, node).await?;
@@ -79,7 +79,7 @@ async fn scroll_element_container(ctx: &ActionCtx, node: &EnhancedNode, pixels: 
     r.unwrap_or(false)
 }
 
-/// pyris: DefaultActionWatchdog._scroll_with_cdp_gesture
+/// browser-use: DefaultActionWatchdog._scroll_with_cdp_gesture
 async fn scroll_with_cdp_gesture(ctx: &ActionCtx, pixels: i64) -> bool {
     let r: BuResult<()> = async {
         let (_, s) = focused_session(ctx).await?;
@@ -98,7 +98,7 @@ async fn scroll_with_cdp_gesture(ctx: &ActionCtx, pixels: i64) -> bool {
     r.is_ok()
 }
 
-/// pyris: DefaultActionWatchdog.on_ScrollEvent
+/// browser-use: DefaultActionWatchdog.on_ScrollEvent
 pub async fn on_scroll(ctx: &ActionCtx, down: bool, amount: i64, node: Option<&EnhancedNode>) -> BuResult<()> {
     if ctx.instance.focused_target().is_none() {
         return Err(BuError::browser("No active target for scrolling"));
@@ -121,7 +121,7 @@ pub async fn scroll_event(ctx: &ActionCtx, down: bool, amount: i64, node: Option
     with_event_timeout("ScrollEvent", "DefaultActionWatchdog.on_ScrollEvent", 8.0, on_scroll(ctx, down, amount, node)).await
 }
 
-/// pyris: Tools.scroll
+/// browser-use: Tools.scroll
 async fn scroll(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let down = p["down"].as_bool().unwrap_or(true);
     let pages = param_f64(&p, "pages").unwrap_or(1.0);

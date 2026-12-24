@@ -1,5 +1,5 @@
-//! `find_text` (F §1.16) and `DefaultActionWatchdog.on_ScrollToTextEvent`
-//! (F §2.12, [B.7]).
+//! `find_text` and `DefaultActionWatchdog.on_ScrollToTextEvent`
+//! ([B.7]).
 
 use super::{bu_action, spec};
 use crate::browser::actions::common::{focused_session, memory_result, with_event_timeout, BuError, BuResult};
@@ -10,14 +10,14 @@ use serde_json::{json, Map, Value};
 
 const PARAMS: &[ParamSpec] = &[spec("text", ParamKind::Str, false, None, "")];
 
-/// pyris: find_text_Params (Type 2)
+/// browser-use: find_text_Params (Type 2)
 pub fn model() -> ParamModel {
     ParamModel::type2("find_text", vec![Field::required("text", Ty::Str)])
 }
 
 bu_action!(FindText, "find_text", "Scroll to text.", PARAMS, false, find_text);
 
-/// pyris: DefaultActionWatchdog.on_ScrollToTextEvent
+/// browser-use: DefaultActionWatchdog.on_ScrollToTextEvent
 pub async fn scroll_to_text(ctx: &ActionCtx, text: &str) -> BuResult<()> {
     let (_, s) = focused_session(ctx).await?;
     s.send("DOM.enable", Value::Null).await?;
@@ -60,7 +60,7 @@ pub async fn scroll_to_text(ctx: &ActionCtx, text: &str) -> BuResult<()> {
     Err(BuError::browser(format!("Text not found: \"{text}\"")))
 }
 
-/// pyris: Tools.find_text
+/// browser-use: Tools.find_text
 async fn find_text(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let text = p["text"].as_str().unwrap_or_default().to_string();
     let r = with_event_timeout(

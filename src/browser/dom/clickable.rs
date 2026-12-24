@@ -1,4 +1,4 @@
-//! The interactivity heuristic (spec E §6; browser-use
+//! The interactivity heuristic (browser-use
 //! `ClickableElementDetector.is_interactive`). The first matching rule wins.
 
 use super::py;
@@ -64,7 +64,7 @@ const INTERACTIVE_AX_ROLES: [&str; 17] = [
 
 const ICON_ATTRIBUTES: [&str; 5] = ["class", "role", "onclick", "data-action", "aria-label"];
 
-/// pyris: browser-use `has_form_control_descendant` (nested helper of
+/// browser-use `has_form_control_descendant` (nested helper of
 /// `is_interactive`): an `input`/`select`/`textarea`
 /// among element children and shadow roots, `max_depth` levels down.
 pub fn has_form_control_descendant(tree: &DomTree, i: NodeIdx, max_depth: usize) -> bool {
@@ -86,7 +86,7 @@ pub fn has_form_control_descendant(tree: &DomTree, i: NodeIdx, max_depth: usize)
     false
 }
 
-/// pyris: browser-use `ClickableElementDetector.is_interactive(node)`.
+/// browser-use `ClickableElementDetector.is_interactive(node)`.
 pub fn is_interactive(tree: &DomTree, i: NodeIdx) -> bool {
     let node = tree.node(i);
     if node.node_type != ELEMENT_NODE {

@@ -11,9 +11,9 @@
 <script>
   // A reaction-time oracle: after a random delay the pad turns green and the
   // page records performance.now(); a trusted click on the pad while green
-  // records the reaction time. Results land in window.__pyris AND the DOM so
+  // records the reaction time. Results land in window.__meccha AND the DOM so
   // both /js (page world) and /state (DOM text) can read them.
-  window.__pyris = { rounds: [], armedAt: null };
+  window.__meccha = { rounds: [], armedAt: null };
   const pad = document.getElementById('pad'), log = document.getElementById('log');
   let armed = false, armedAt = 0, timer = null;
   function arm(minMs, maxMs) {
@@ -21,16 +21,16 @@
     armed = false; pad.style.background = '#c0392b';
     const delay = minMs + Math.random() * (maxMs - minMs);
     timer = setTimeout(() => { armedAt = performance.now(); armed = true; pad.style.background = '#2ecc71';
-                               window.__pyris.armedAt = armedAt; }, delay);
+                               window.__meccha.armedAt = armedAt; }, delay);
     log.textContent = 'armed in ' + Math.round(delay) + 'ms';
   }
   window.arm = arm;
   pad.addEventListener('click', (e) => {
     if (!e.isTrusted) return;
-    if (!armed) { window.__pyris.rounds.push({ early: true }); log.textContent = 'EARLY'; return; }
+    if (!armed) { window.__meccha.rounds.push({ early: true }); log.textContent = 'EARLY'; return; }
     const rt = performance.now() - armedAt;
     armed = false; pad.style.background = '#2980b9';
-    window.__pyris.rounds.push({ reaction_ms: rt });
+    window.__meccha.rounds.push({ reaction_ms: rt });
     log.textContent = 'reaction ' + rt.toFixed(1) + 'ms';
   });
 </script>

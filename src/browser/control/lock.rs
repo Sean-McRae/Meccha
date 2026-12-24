@@ -1,9 +1,9 @@
-//! The owner lock (Part A §6): who may drive the browser, the co-driver
+//! The owner lock: who may drive the browser, the co-driver
 //! set, the liveness verdict a refused caller reads, and the two routes that
 //! change ownership without touching the browser, `/handoff` and
 //! `/heartbeat` (§18).
 //!
-//! Client identity is the `X-Pyris-Client` header over HTTP and the agent's
+//! Client identity is the `X-Meccha-Client` header over HTTP and the agent's
 //! own id in the Meccha tool (see `src/tools/browser.rs`): every Meccha agent
 //! and subagent is one client id, and the main agent owns the browser.
 
@@ -13,20 +13,19 @@ use super::super::pyfmt::{py_round, truthy};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, OnceLock};
 
-/// pyris: `_DASHBOARD_VIEWER_CLIENT_ID`: the read-only observer identity.
-pub const DASHBOARD_VIEWER_CLIENT_ID: &str = "pyris-ux-dashboard";
-/// pyris: `_LIFECYCLE_ROUTES`: routes a co-driver may not call.
+/// The read-only observer identity.
+pub const DASHBOARD_VIEWER_CLIENT_ID: &str = "meccha-dashboard";
+/// Routes a co-driver may not call.
 pub const LIFECYCLE_ROUTES: &[&str] = &["/start", "/stop", "/handoff"];
-/// pyris: `_HEARTBEAT_MISSED_BEATS`.
 pub const HEARTBEAT_MISSED_BEATS: u64 = 3;
 const DEFAULT_HEARTBEAT_INTERVAL_S: f64 = 30.0;
 
-/// pyris: `_HEARTBEAT_INTERVAL_S` (`PYRIS_HEARTBEAT_INTERVAL`, default 30,
-/// read once per process like Pyris's module constant; an unparseable value
+/// `_HEARTBEAT_INTERVAL_S` (`MECCHA_BROWSER_HEARTBEAT_INTERVAL`, default 30,
+/// read once per process like the contract's module constant; an unparseable value
 /// falls back to 30 instead of crashing at import).
 pub fn heartbeat_interval_s() -> f64 {
     static V: OnceLock<f64> = OnceLock::new();
-    *V.get_or_init(|| parse_interval(std::env::var("PYRIS_HEARTBEAT_INTERVAL").ok().as_deref()))
+    *V.get_or_init(|| parse_interval(std::env::var("MECCHA_BROWSER_HEARTBEAT_INTERVAL").ok().as_deref()))
 }
 
 fn parse_interval(raw: Option<&str>) -> f64 {
@@ -35,7 +34,7 @@ fn parse_interval(raw: Option<&str>) -> f64 {
         .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_S)
 }
 
-/// pyris: `_client_id`: the header (or the agent id), `anonymous` when empty.
+/// The header (or the agent id), `anonymous` when empty.
 pub fn client_id(req: &Request) -> &str {
     if req.client_id.is_empty() {
         "anonymous"
@@ -44,7 +43,7 @@ pub fn client_id(req: &Request) -> &str {
     }
 }
 
-/// pyris: `_human_delta`: `30s`, `1m35s`, `1h02m` (truncated, never negative).
+/// `30s`, `1m35s`, `1h02m` (truncated, never negative).
 pub fn human_delta(seconds: f64) -> String {
     let s = if seconds.is_finite() { seconds.trunc().max(0.0) as u64 } else { 0 };
     if s < 60 {
@@ -60,8 +59,8 @@ fn nonzero(v: Option<f64>) -> Option<f64> {
     v.filter(|t| *t != 0.0)
 }
 
-/// pyris: `_owner_liveness`: one snapshot of the owner's clocks, keys in
-/// Pyris's order (they are spread into the 423 body as is).
+/// One snapshot of the owner's clocks, keys in
+/// The contract's order (they are spread into the 423 body as is).
 pub fn owner_liveness_at(o: &OwnerState, now: f64, interval: f64) -> Map<String, Value> {
     let stale_after = interval * HEARTBEAT_MISSED_BEATS as f64;
     let ago = |t: Option<f64>| nonzero(t).map(|t| py_round(now - t, 1));
@@ -82,13 +81,13 @@ pub fn owner_liveness_at(o: &OwnerState, now: f64, interval: f64) -> Map<String,
     m
 }
 
-/// pyris: `_owner_liveness` over the live state.
+/// `_owner_liveness` over the live state.
 pub fn owner_liveness(state: &DaemonState) -> Map<String, Value> {
     let o = state.owner.lock().unwrap().clone();
     owner_liveness_at(&o, now(), heartbeat_interval_s())
 }
 
-/// pyris: `_owner_liveness_note`: the verdict as prose (each non-empty
+/// The verdict as prose (each non-empty
 /// variant starts with a space; `--` is two ASCII hyphens).
 pub fn owner_liveness_note(lv: &Map<String, Value>, interval: f64) -> String {
     let num = |k: &str| lv.get(k).and_then(Value::as_f64);
@@ -133,11 +132,11 @@ pub fn owner_liveness_note(lv: &Map<String, Value>, interval: f64) -> String {
     }
 }
 
-/// pyris: `_locked_message`. The prefix never recommends seizing; only the
+/// The prefix never recommends seizing; only the
 /// liveness note may.
 pub fn locked_message(owner: &str, lv: &Map<String, Value>, interval: f64) -> String {
     format!(
-        "browser is owned by another Pyris session (client {owner}); refusing to let a different client \
+        "browser is owned by another browser session (client {owner}); refusing to let a different client \
          touch it. your_client_id is your own id -- send it to the owner to be admitted as a co-driver that \
          may drive but not end the session. Whether to wait, to ask the owner to release, or to seize is the \
          liveness verdict's call, and that verdict is stated after this sentence.{}",
@@ -157,7 +156,7 @@ fn start_force(req: &Request) -> bool {
     }
 }
 
-/// pyris: `owner_lock_middleware`. Runs before routing on every request,
+/// Runs before routing on every request,
 /// WebSocket upgrades included; `Some` is the 423.
 pub fn owner_lock_middleware(state: &DaemonState, req: &Request) -> Option<Response> {
     let caller = client_id(req).to_string();
@@ -202,7 +201,7 @@ pub fn middleware() -> super::super::dispatch::Middleware {
     Arc::new(owner_lock_middleware)
 }
 
-/// `await req.json()` with Pyris's `except Exception: body = {}`: `None`
+/// `await req.json()` with the contract's `except Exception: body = {}`: `None`
 /// when the body parsed to a non-object (the handler's `body.get` would
 /// raise, an aiohttp HTML 500).
 pub(crate) fn lenient_json(req: &Request) -> Option<Map<String, Value>> {
@@ -216,7 +215,7 @@ pub(crate) fn lenient_json(req: &Request) -> Option<Map<String, Value>> {
     }
 }
 
-/// pyris: `handoff` (POST /handoff): transfer ownership, or admit/revoke a
+/// Transfer ownership, or admit/revoke a
 /// co-driver (`co`, `remove`). Authorisation is the middleware's.
 pub async fn handoff(state: Arc<DaemonState>, req: Request) -> Response {
     if state.session.lock().unwrap().instance.is_none() {
@@ -269,7 +268,7 @@ pub async fn handoff(state: Arc<DaemonState>, req: Request) -> Response {
     Response::ok(json!({"ok": true, "owner": to, "previous_owner": prev}))
 }
 
-/// pyris: `heartbeat` (POST /heartbeat): recorded only from the owner.
+/// Recorded only from the owner.
 pub async fn heartbeat(state: Arc<DaemonState>, req: Request) -> Response {
     let cid = client_id(&req).to_string();
     let mut o = state.owner.lock().unwrap();
@@ -312,7 +311,6 @@ mod tests {
         assert_eq!(human_delta(59.9), "59s");
     }
 
-    // pyris tests: test_owner_lock_liveness.py (unit half)
     #[test]
     fn liveness_alive_unresponsive_unknown() {
         let t = 1_000_000.0;
@@ -369,7 +367,7 @@ mod tests {
         let prefix = msg.split("that verdict is stated after this sentence.").next().unwrap();
         assert!(!prefix.contains("force"));
         assert!(msg.contains("your_client_id") && msg.contains("co-driver"));
-        assert!(msg.starts_with("browser is owned by another Pyris session (client A);"));
+        assert!(msg.starts_with("browser is owned by another browser session (client A);"));
     }
 
     #[test]

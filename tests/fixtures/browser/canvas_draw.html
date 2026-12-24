@@ -5,17 +5,17 @@
 <canvas id="canvas" width="400" height="300" style="display:block;"></canvas>
 <script>
   // Oracle: every trusted pointer event on the canvas, recorded the same way
-  // every other fixture here does (CLAUDE.md: trusted events into
-  // window.__pyris) -- a minimal model of the real canvas-painting workloads
+  // every other fixture here does (trusted events into
+  // window.__meccha) -- a minimal model of the real canvas-painting workloads
   // (games, drawing apps) that motivated this latency-instrumentation effort.
-  window.__pyris = [];
+  window.__meccha = [];
   var canvas = document.getElementById('canvas');
   var ctx = canvas.getContext('2d');
   var drawing = false;
   var strokePoints = 0;
 
   function rec(type, e) {
-    window.__pyris.push({
+    window.__meccha.push({
       target: 'canvas', type: type, timeStamp: e.timeStamp, isTrusted: e.isTrusted,
       clientX: e.clientX, clientY: e.clientY,
     });
@@ -44,7 +44,7 @@
 
   // Readback helper for tests/debugging -- how many points actually got
   // painted (vs just hovered without the button down).
-  window.__pyrisStrokePoints = function () { return strokePoints; };
+  window.__mecchaStrokePoints = function () { return strokePoints; };
 </script>
 </body>
 </html>

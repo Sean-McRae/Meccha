@@ -1,9 +1,9 @@
-//! `GET /align` (B §8.4): the horizontal offset where a template (a slider
+//! `GET /align`: the horizontal offset where a template (a slider
 //! puzzle piece) best matches inside a background image: a 1-D sliding
 //! window, weighted mean absolute difference per channel, no
 //! normalisation. Sums follow numpy's own order (pairwise summation in
 //! 8192-element blocks), so scores, their rounding and tie order match
-//! Pyris to the bit.
+//! The contract to the bit.
 
 use super::diff::safe_shot_path;
 use super::img::{self, Pixels};
@@ -95,7 +95,7 @@ pub fn scores(
     out
 }
 
-/// pyris: `align(req)`: `GET /align?img_a=&img_b=&y0=0&x_min=0&x_max=aw-bw`.
+/// `GET /align?img_a=&img_b=&y0=0&x_min=0&x_max=aw-bw`.
 /// A transparent template's alpha weights the score (cut-out pieces match
 /// on their opaque core). No session needed.
 pub async fn align(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
@@ -114,7 +114,7 @@ pub async fn align(state: std::sync::Arc<DaemonState>, req: Request) -> Result<R
     }
     let exc = |e: img::ImgError| ActionError::new(e.type_name, e.message);
     // The background is NOT flattened: transparent pixels keep their stored
-    // colour (Pyris's `convert('RGB')`).
+    // colour (the contract's `convert('RGB')`).
     let im_a = img::open_path(&path_a).map_err(exc)?.rgb();
     let b_raw = img::open_path(&path_b).map_err(exc)?;
     let has_alpha = b_raw.has_alpha();

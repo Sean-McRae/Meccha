@@ -1,6 +1,6 @@
-//! A Python number as `pyris_input.py` computes with it: `int` or `float`.
+//! A Python number as `the input package` computes with it: `int` or `float`.
 //!
-//! Pyris prints coordinates with `f'({cx},{cy})'` and `json.dumps`, so an
+//! The contract prints coordinates with `f'({cx},{cy})'` and `json.dumps`, so an
 //! `int` prints `100` and a `float` prints `100.0`; which one a value is
 //! depends on where it came from (an `int` param, a CDP JSON number that was
 //! integral, `/ 2`, a clamp to `vw - 1`). [`PyNum`] carries that type through
@@ -158,7 +158,7 @@ impl PyNum {
         Some(it.fold(first, PyNum::py_max))
     }
 
-    /// `min(max(v, 0), max(hi, 0))`: Pyris's viewport clamp.
+    /// `min(max(v, 0), max(hi, 0))`: the contract's viewport clamp.
     pub fn clamp_viewport(v: PyNum, hi: i64) -> PyNum {
         PyNum::py_min(PyNum::py_max(v, PyNum::Int(0)), PyNum::py_max(PyNum::Int(hi), PyNum::Int(0)))
     }

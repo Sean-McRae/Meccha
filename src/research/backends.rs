@@ -38,7 +38,7 @@ pub enum BackendKind {
     Arxiv,
 }
 
-/// Best measured first (docs/VERIFICATION.md).
+/// Best measured first.
 pub const KEYLESS: [BackendKind; 6] = [
     BackendKind::Exa,
     BackendKind::Parallel,

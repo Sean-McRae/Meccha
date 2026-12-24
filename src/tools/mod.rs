@@ -1689,7 +1689,7 @@ fn build_tool_defs() -> Vec<ToolDef> {
     let mut defs = core_tool_defs();
     defs.extend(crate::memory::tool::tool_defs());
     defs.push(crate::fieldnotes::tool_def());
-    // The native browser (WP7): one tool over the Pyris contract.
+    // The native browser: one tool over the whole contract.
     defs.push(browser::tool_def());
     // Offered only to unattended runs (see `Agent::tool_definitions`).
     defs.push(crate::daemon::wake::tool_def());

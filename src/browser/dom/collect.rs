@@ -1,6 +1,5 @@
-//! The CDP calls that collect one target's trees (spec E §2;
-//! browser-use `DomService._get_all_trees`) and the frame hierarchy used for
-//! the cross-origin iframe fan-out (E §5; `BrowserSession.get_all_frames`).
+//! The CDP calls that collect one target's trees (browser-use `DomService._get_all_trees`) and the frame hierarchy used for
+//! the cross-origin iframe fan-out (`BrowserSession.get_all_frames`).
 
 use super::snapshot::REQUIRED_COMPUTED_STYLES;
 use crate::browser::cdp::{CdpClient, CdpError};
@@ -76,7 +75,7 @@ pub struct TargetAllTrees {
 #[error("{0}")]
 pub struct CollectError(pub String);
 
-/// pyris: browser-use `DomService._get_viewport_ratio`. Never fails: any
+/// browser-use `DomService._get_viewport_ratio`. Never fails: any
 /// error gives 1.0.
 pub async fn get_viewport_ratio(cdp: &CdpClient, sid: &str) -> f64 {
     let Ok(metrics) = cdp.send("Page.getLayoutMetrics", Value::Null, Some(sid)).await else {
@@ -104,7 +103,7 @@ fn collect_frame_ids(node: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// pyris: browser-use `DomService._get_ax_tree_for_all_frames`: the AX trees
+/// browser-use `DomService._get_ax_tree_for_all_frames`: the AX trees
 /// of the target's root frame and every same-process child frame (pre-order),
 /// merged root first. A failed child frame is skipped; a failed root raises.
 pub async fn get_ax_tree_for_all_frames(cdp: &CdpClient, sid: &str) -> Result<Value, CdpError> {
@@ -240,7 +239,7 @@ async fn run_key(cdp: CdpClient, sid: String, key: Key) -> Result<Value, CdpErro
     }
 }
 
-/// pyris: browser-use `DomService._get_all_trees(target_id)`, on the
+/// browser-use `DomService._get_all_trees(target_id)`, on the
 /// target's own flat session `sid`.
 pub async fn get_all_trees(cdp: &CdpClient, sid: &str, max_iframes: usize) -> Result<TargetAllTrees, CollectError> {
     // 1. readyState (result ignored, errors swallowed).
@@ -330,7 +329,7 @@ pub async fn get_all_trees(cdp: &CdpClient, sid: &str, max_iframes: usize) -> Re
     })
 }
 
-/// pyris: browser-use `is_new_tab_page`.
+/// browser-use `is_new_tab_page`.
 pub fn is_new_tab_page(url: &str) -> bool {
     matches!(
         url,
@@ -338,7 +337,7 @@ pub fn is_new_tab_page(url: &str) -> bool {
     )
 }
 
-/// pyris: browser-use `BrowserSession._is_valid_target` (the flags
+/// browser-use `BrowserSession._is_valid_target` (the flags
 /// `get_all_frames` uses: http, about and pages on; iframes and chrome-error
 /// pages only with cross-origin support; workers, chrome:// and extensions
 /// off).
@@ -374,7 +373,7 @@ pub struct FrameInfo {
     pub is_cross_origin: bool,
 }
 
-/// pyris: browser-use `get_all_frames`'s nested `process_frame_tree`.
+/// browser-use `get_all_frames`'s nested `process_frame_tree`.
 #[allow(clippy::too_many_arguments)] // mirrors browser-use's closure
 fn process_frame_tree(
     node: &Value,
@@ -430,7 +429,7 @@ fn process_frame_tree(
     }
 }
 
-/// pyris: browser-use `BrowserSession.get_all_frames()`: frame id -> frame
+/// browser-use `BrowserSession.get_all_frames()`: frame id -> frame
 /// info over every known target (pages, plus iframe targets with
 /// cross-origin support), each target's `Page.getFrameTree` on its own
 /// session. browser-use's second pass (`_populate_frame_metadata`: owner

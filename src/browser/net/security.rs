@@ -1,11 +1,11 @@
-//! browser-use's `SecurityWatchdog` as Pyris runs it (spec Part F §3.7):
+//! browser-use's `SecurityWatchdog` as the contract runs it:
 //! no `allowed_domains`, no `prohibited_domains`, no IP blocking. What is
 //! left is the URL-shape rule (a URL needs a host unless it is one of the
 //! new-tab pages, `about:blank`, `data:` or `blob:`) and its two reactions:
 //! a finished navigation to such a URL is sent to `about:blank`, and an
 //! engine-created tab with one is closed. Nothing else is restricted.
 //!
-//! The URL rule itself is WP2's [`actions::security::is_url_allowed`]
+//! The URL rule itself is the actions package's [`actions::security::is_url_allowed`]
 //! (it also gates `navigate` before it starts): one implementation.
 //!
 //! [`actions::security::is_url_allowed`]: crate::browser::actions::security::is_url_allowed
@@ -37,7 +37,7 @@ async fn session_focused(instance: &Arc<BrowserInstance>, target_id: &str) -> Op
     Some(session)
 }
 
-/// pyris engine: `SecurityWatchdog.on_NavigationCompleteEvent`.
+/// browser-use: `SecurityWatchdog.on_NavigationCompleteEvent`.
 pub async fn on_navigation_complete(instance: &Arc<BrowserInstance>, target_id: &str, url: &str) {
     if is_url_allowed(url) {
         return;
@@ -60,7 +60,7 @@ pub async fn on_navigation_complete(instance: &Arc<BrowserInstance>, target_id: 
     }
 }
 
-/// pyris engine: `SecurityWatchdog.on_TabCreatedEvent`.
+/// browser-use: `SecurityWatchdog.on_TabCreatedEvent`.
 pub async fn on_tab_created(instance: &Arc<BrowserInstance>, target_id: &str, url: &str) {
     if is_url_allowed(url) {
         return;

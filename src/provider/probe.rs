@@ -186,10 +186,10 @@ mod tests {
     async fn an_unreachable_server_leaves_a_note_and_the_fallback() {
         let server = MockServer::start(vec![Reply::Status { code: 404, headers: vec![], body: "{}".into() }]).await;
         let client = client(&server.url, Protocol::Anthropic);
-        let report = client.probe_server("crucible").await;
+        let report = client.probe_server("my-model").await;
         assert!(!report.listed);
         assert!(!report.notes.is_empty());
         client.models.set_probe(report);
-        assert_eq!(client.models.window("crucible"), 32_768);
+        assert_eq!(client.models.window("my-model"), 32_768);
     }
 }

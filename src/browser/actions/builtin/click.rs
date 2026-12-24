@@ -1,7 +1,7 @@
-//! `click` (F §1.6, index-only variant) with `on_ClickElementEvent`,
+//! `click` (index-only variant) with `on_ClickElementEvent`,
 //! `_click_element_node_impl` (occlusion check [B.1], scrollIntoView, mouse
-//! sequence, JS fallbacks, checkbox verify), print-button handling (F §2.9)
-//! and download detection around the click (F §2.3).
+//! sequence, JS fallbacks, checkbox verify), print-button handling
+//! and download detection around the click.
 
 use super::dropdown;
 use super::tabs::switch_tab_event;
@@ -26,7 +26,7 @@ use tokio::sync::broadcast;
 
 const PARAMS: &[ParamSpec] = &[spec("index", ParamKind::Int, false, None, "Element index from browser_state")];
 
-/// pyris: ClickElementActionIndexOnly (schema title `ClickElementAction`)
+/// browser-use: ClickElementActionIndexOnly (schema title `ClickElementAction`)
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "ClickElementAction",
@@ -43,7 +43,7 @@ fn sleep(secs: f64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_secs_f64(secs))
 }
 
-/// pyris: Tools._detect_new_tab_opened
+/// browser-use: Tools._detect_new_tab_opened
 async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>) -> String {
     sleep(0.05).await;
     let new_tab = page_targets(ctx).into_iter().find(|t| !tabs_before.contains(&t.target_id));
@@ -56,7 +56,7 @@ async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>) -
     String::new()
 }
 
-/// pyris: Tools._click_by_index
+/// browser-use: Tools._click_by_index
 async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let index = p["index"].as_i64().unwrap_or(0);
     let r: BuResult<ActionResult> = async {
@@ -112,17 +112,17 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
     }
 }
 
-/// pyris: BrowserSession.is_file_input
+/// browser-use: BrowserSession.is_file_input
 pub fn is_file_input(node: &EnhancedNode) -> bool {
     node.tag.eq_ignore_ascii_case("input") && node.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file"))
 }
 
-/// pyris: DefaultActionWatchdog._is_print_related_element
+/// browser-use: DefaultActionWatchdog._is_print_related_element
 fn is_print_related(node: &EnhancedNode) -> bool {
     node.attr("onclick").is_some_and(|o| o.to_lowercase().contains("print"))
 }
 
-/// pyris: DefaultActionWatchdog.on_ClickElementEvent
+/// browser-use: DefaultActionWatchdog.on_ClickElementEvent
 pub async fn on_click_element(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<Option<Map<String, Value>>> {
     if ctx.instance.focused_target().is_none() {
         return Err(BuError::browser(
@@ -176,7 +176,7 @@ pub fn splitext(name: &str) -> (&str, &str) {
     }
 }
 
-/// pyris: DefaultActionWatchdog._handle_print_button_click
+/// browser-use: DefaultActionWatchdog._handle_print_button_click
 async fn handle_print_button_click(ctx: &ActionCtx) -> Option<Map<String, Value>> {
     let page = ctx.instance.focused_page().await.ok()?;
     let s = CdpSession::of_page(&page);
@@ -310,8 +310,8 @@ async fn pump(
     true
 }
 
-/// pyris: DefaultActionWatchdog._execute_click_with_download_detection
-/// (the callbacks are registered on the session's DownloadsWatchdog, WP6).
+/// browser-use: DefaultActionWatchdog._execute_click_with_download_detection
+/// (the callbacks are registered on the session's DownloadsWatchdog, the net package).
 async fn execute_click_with_download_detection<F>(ctx: &ActionCtx, click: F) -> BuResult<Option<Map<String, Value>>>
 where
     F: std::future::Future<Output = BuResult<Option<Map<String, Value>>>>,
@@ -382,7 +382,7 @@ where
 // ---------------------------------------------------------------------------
 // The click itself
 
-/// pyris: DefaultActionWatchdog._check_element_occlusion
+/// browser-use: DefaultActionWatchdog._check_element_occlusion
 pub async fn check_element_occlusion(s: &CdpSession, backend_node_id: i64, x: f64, y: f64) -> bool {
     let r: BuResult<bool> = async {
         let Some(oid) = s.resolve_node(backend_node_id).await? else {
@@ -409,7 +409,7 @@ async fn js_click(s: &CdpSession, backend_node_id: i64, assert_msg: &str) -> BuR
     Ok(())
 }
 
-/// pyris: DefaultActionWatchdog._click_element_node_impl
+/// browser-use: DefaultActionWatchdog._click_element_node_impl
 pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<Option<Map<String, Value>>> {
     let r = click_element_inner(ctx, node).await;
     match r {

@@ -1,27 +1,26 @@
-//! The native browser: Pyris Browse rebuilt in Rust, driven over the Chrome
-//! DevTools Protocol with no Python, sidecar or websocket. Design:
-//! `docs/superpowers/specs/2026-12-23-native-browser-design.md`; porting
-//! spec (every endpoint, action and constant): `pyris-inventory.md` §8.
+//! The native browser, driven over the Chrome DevTools Protocol with no
+//! sidecar process. The contract (every endpoint and action) is
+//! `control/browse.md`.
 //!
 //! # Layers
 //!
 //! ```text
-//! src/tools/browser.rs  the Meccha `Browser` tool (WP7)
+//! src/tools/browser.rs  the Meccha `Browser` tool
 //!   │
-//! control (WP7) ── /start /act /stop, owner lock, bounded_read, memory/history
-//!   │  dispatch::Router: Request -> Response, Pyris route table
+//! control ── /start /act /stop, owner lock, bounded_read, memory/history
+//!   │  dispatch::Router: Request -> Response, the contract route table
 //!   │
-//! dom (WP1) · actions (WP2) · input (WP3) · capture (WP4) · stream (WP5)
-//! net, pages (WP6)        coupled only through traits.rs:
+//! dom · actions · input · capture · stream
+//! net, pages        coupled only through traits.rs:
 //!                         IndexSource, FrameSource, ActDispatch, Action
 //!   │
-//! daemon_state ── Pyris `S`, the four locks, per-package state (`ext`)
+//! daemon_state ── `S`, the four locks, per-package state (`ext`)
 //! pyfmt ───────── Python repr/round/json.dumps semantics for wire text
 //! session ─────── Browser (lazy, one per process) -> BrowserInstance (one
 //!   │             Chrome) -> Page (one tab, one flattened CDP session);
 //!   │             target manager task: registry, per-target setup, hooks,
 //!   │             BrowserEvent bus, agent focus
-//! launch ──────── find Chrome, browser-use + Pyris flags, profile, data dir,
+//! launch ──────── find Chrome, browser-use + Meccha flags, profile, data dir,
 //!   │             extensions (extensions.rs), Chrome for Testing (cft.rs),
 //!   │             spawn on --remote-debugging-pipe
 //! cdp ─────────── CdpClient: send/timeout, sessions, filtered event streams
@@ -40,7 +39,7 @@
 //!   to `send(..).await` from there. To answer an event without waiting
 //!   (screencast acks, `Fetch.continueRequest`), use
 //!   `CdpClient::send_detached`. The reader never runs your code, so the
-//!   deadlock Pyris hit is impossible, but an unread stream does grow:
+//!   deadlock the contract hit is impossible, but an unread stream does grow:
 //!   drop streams you no longer need. Lifecycle signals (tab created/closed,
 //!   target attached, navigation complete, focus changed, browser stopped)
 //!   come from `BrowserInstance::events()`.
@@ -50,7 +49,7 @@
 //! - Already on for every page: `Page`, lifecycle events, `Network`, OOPIF
 //!   auto-attach (flattened; each OOPIF is a registry target with its own
 //!   `session_id` and `parent_session_id` = the page's), the 1280x800
-//!   viewport. On the tab focused at launch only (Pyris parity; all tabs
+//!   viewport. On the tab focused at launch only (the contract parity; all tabs
 //!   with `LaunchConfig::stealth_all_tabs`): focus emulation and the
 //!   window-geometry script. Browser-wide: downloads to `<data>/downloads`,
 //!   `clipboardReadWrite` + `notifications` granted. `Runtime` is *not*
@@ -65,14 +64,14 @@
 //!
 //! # File ownership
 //!
-//! WP0 (core) owns this file and every top-level `.rs` here. Each package
-//! owns its directory: WP1 `dom/`, WP2 `actions/`, WP3 `input/`, WP4
-//! `capture/`, WP5 `stream/`, WP6 `net/` and `pages/`, WP7 `control/` and
+//! The core owns this file and every top-level `.rs` here. Each package
+//! owns its directory: the dom package `dom/`, the actions package `actions/`, the input package `input/`, the capture package
+//! `capture/`, the stream package `stream/`, the net package `net/` and `pages/`, the control package `control/` and
 //! `src/tools/browser.rs`. Every file already exists and is declared, so a
 //! package never needs to edit a `mod.rs` it does not own; a package that
 //! adds a file declares it in its own directory's `mod.rs`.
 
-// WP0 core.
+// The core.
 pub mod cdp;
 pub mod cft;
 pub mod daemon_state;
@@ -86,14 +85,14 @@ pub mod traits;
 
 // Work packages (stubs until each lands; each package edits only its own
 // directory).
-pub mod actions; // WP2
-pub mod capture; // WP4
-pub mod control; // WP7
-pub mod dom; // WP1
-pub mod input; // WP3
-pub mod net; // WP6
-pub mod pages; // WP6
-pub mod stream; // WP5
+pub mod actions; // The actions package
+pub mod capture; // The capture package
+pub mod control; // The control package
+pub mod dom; // The dom package
+pub mod input; // The input package
+pub mod net; // The net package
+pub mod pages; // The net package
+pub mod stream; // The stream package
 
 pub use cdp::{CdpClient, CdpError, Event, EventFilter, EventStream, SessionId, SessionScope};
 pub use error::{BrowserError, Result};

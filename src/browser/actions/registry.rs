@@ -1,7 +1,7 @@
 //! `Registry` in browser-use registration order: `exclude(["extract"])`,
 //! `override(name, action)` keeping the slot, `execute_action(name, params)`
-//! with browser-use's validation and error text (F §0.4, D §9.2),
-//! `action_docs()`, Type-1/Type-2 param models (F §0.3).
+//! with browser-use's validation and error text,
+//! `action_docs()`, Type-1/Type-2 param models.
 //!
 //! Error contract for [`Action::run`] implementations: return the Python
 //! exception the action function would raise, as `ActionError{type_name,
@@ -9,7 +9,7 @@
 //! browser-use's `BrowserError` *with* `long_term_memory` is re-raised
 //! unchanged by `execute_action`; return it with type name
 //! [`BROWSER_ERROR_LTM`] (it is reported as `BrowserError`). Any other type,
-//! including a plain `BrowserError` (WP0's `From<BrowserError>`), is wrapped
+//! including a plain `BrowserError` (the core's `From<BrowserError>`), is wrapped
 //! like browser-use wraps it: `RuntimeError: Error executing action {name}: {e}`.
 
 use super::builtin;
@@ -25,7 +25,7 @@ use std::sync::Arc;
 /// `BrowserError: {message}` instead of wrapping it.
 pub const BROWSER_ERROR_LTM: &str = "BrowserError(long_term_memory)";
 
-/// pyris: browser_use RegisteredAction
+/// browser-use: browser_use RegisteredAction
 #[derive(Clone)]
 pub struct RegisteredAction {
     pub name: String,
@@ -36,7 +36,7 @@ pub struct RegisteredAction {
 }
 
 impl RegisteredAction {
-    /// pyris: RegisteredAction.prompt_description
+    /// browser-use: RegisteredAction.prompt_description
     pub fn prompt_description(&self) -> String {
         let params = self.param_model.prompt_params();
         if params.is_empty() {
@@ -47,7 +47,7 @@ impl RegisteredAction {
     }
 }
 
-/// pyris: browser_use Registry
+/// browser-use: browser_use Registry
 #[derive(Clone, Default)]
 pub struct Registry {
     actions: IndexMap<String, RegisteredAction>,
@@ -55,7 +55,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// pyris: Registry.__init__(exclude_actions)
+    /// browser-use: Registry.__init__(exclude_actions)
     pub fn new(exclude_actions: &[&str]) -> Registry {
         Registry {
             actions: IndexMap::new(),
@@ -63,7 +63,7 @@ impl Registry {
         }
     }
 
-    /// pyris: Tools(exclude_actions=...) — every built-in, in registration order.
+    /// browser-use: Tools(exclude_actions=...) — every built-in, in registration order.
     pub fn browser_use(exclude_actions: &[&str]) -> Registry {
         let mut r = Registry::new(exclude_actions);
         for (action, model) in builtin::browser_use_actions() {
@@ -72,20 +72,20 @@ impl Registry {
         r
     }
 
-    /// Pyris's engine registry before its custom actions:
+    /// The contract's engine registry before its custom actions:
     /// `Tools(exclude_actions=['extract'])`.
-    pub fn pyris_engine() -> Registry {
+    pub fn browser_engine() -> Registry {
         Registry::browser_use(&["extract"])
     }
 
-    /// pyris: Registry.action decorator with a Type-2 model built from the
+    /// browser-use: Registry.action decorator with a Type-2 model built from the
     /// function signature (`{name}_Params`, extra forbidden).
     pub fn register(&mut self, action: Arc<dyn Action>) {
         let model = ParamModel::from_specs(action.name(), action.params());
         self.register_with_model(action, model);
     }
 
-    /// pyris: Registry.action decorator with an explicit `param_model`.
+    /// browser-use: Registry.action decorator with an explicit `param_model`.
     /// Excluded names are skipped; a known name replaces its slot in place.
     pub fn register_with_model(&mut self, action: Arc<dyn Action>, model: ParamModel) {
         let name = action.name().to_string();
@@ -103,7 +103,7 @@ impl Registry {
         self.actions.insert(name, ra);
     }
 
-    /// pyris: Tools.exclude_action
+    /// browser-use: Tools.exclude_action
     pub fn exclude_action(&mut self, name: &str) {
         self.exclude_actions.push(name.to_string());
         self.actions.shift_remove(name);
@@ -118,7 +118,7 @@ impl Registry {
         self.actions.keys().cloned().collect()
     }
 
-    /// `sorted(registry.actions.keys())` (Pyris `/start` `actions`).
+    /// `sorted(registry.actions.keys())` (`/start` `actions`).
     pub fn sorted_names(&self) -> Vec<String> {
         let mut v = self.names();
         v.sort();
@@ -129,7 +129,7 @@ impl Registry {
         self.actions.values()
     }
 
-    /// Pyris `/start` `action_docs`:
+    /// `/start` `action_docs`:
     /// `{name: {'description': description.strip(), 'params': [fields]}}`
     /// in registration order.
     pub fn action_docs(&self) -> Map<String, Value> {
@@ -147,7 +147,7 @@ impl Registry {
             .collect()
     }
 
-    /// pyris: _coerce_params(name, params) — top-level exact floats for
+    /// browser-use: _coerce_params(name, params) — top-level exact floats for
     /// fields typed `int` (and not `float`) become `int(round(v))`, ties to
     /// even. Unknown actions pass through unchanged.
     pub fn coerce_params(&self, name: &str, params: &Map<String, Value>) -> Map<String, Value> {
@@ -169,7 +169,7 @@ impl Registry {
         out
     }
 
-    /// pyris: Registry.execute_action
+    /// browser-use: Registry.execute_action
     pub async fn execute_action(
         &self,
         action_name: &str,
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn registration_order_and_exclude() {
-        let r = Registry::pyris_engine();
+        let r = Registry::browser_engine();
         assert_eq!(
             r.names(),
             [
@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn override_keeps_slot_and_docs() {
-        let mut r = Registry::pyris_engine();
+        let mut r = Registry::browser_engine();
         r.register(Arc::new(Named("screenshot")));
         r.register(Arc::new(EchoAction));
         let names = r.names();
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn coerce_rounds_half_even_for_int_fields_only() {
-        let r = Registry::pyris_engine();
+        let r = Registry::browser_engine();
         let p = json!({"index": 632.5, "down": true}).as_object().unwrap().clone();
         assert_eq!(r.coerce_params("click", &p)["index"], json!(632));
         let p = json!({"index": 633.5}).as_object().unwrap().clone();

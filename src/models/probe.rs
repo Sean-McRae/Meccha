@@ -114,12 +114,22 @@ const MAX_OUTPUT_FIELDS: &[&str] = &[
     "limit.output",
 ];
 
+/// What the server calls its own version: `server_version` or `version`, or
+/// a field named after the server (`<name>_version`); never the API's.
+pub fn server_version(body: &Value) -> Option<String> {
+    let named = |k: &str| body.get(k).and_then(Value::as_str);
+    named("server_version")
+        .or_else(|| named("version"))
+        .or_else(|| {
+            let fields = body.as_object()?;
+            fields.iter().find(|(k, _)| k.ends_with("_version") && !k.contains("api")).and_then(|(_, v)| v.as_str())
+        })
+        .map(str::to_string)
+}
+
 /// The model list: one entry per model, plus the server's self-description.
 pub fn parse_model_list(body: &Value, report: &mut ProbeReport) {
-    report.server_version = ["arcane_version", "server_version", "version"]
-        .iter()
-        .find_map(|k| body.get(*k).and_then(Value::as_str))
-        .map(str::to_string);
+    report.server_version = server_version(body);
     let items = body
         .get("data")
         .or_else(|| body.get("models"))
@@ -357,10 +367,10 @@ mod tests {
         let coder = openrouter.model_entry("qwen/qwen3-coder").unwrap();
         assert_eq!((coder.served_window, coder.max_output), (Some(262_144), Some(65_536)));
         assert_eq!(openrouter.layer("qwen/qwen3-coder")["request"]["parallel_tool_calls"], Value::Null);
-        // Arcane-style self-description, empty list.
-        let empty = report(json!({"arcane_version": "1.2.3", "data": []}));
+        // A self-describing server, empty list.
+        let empty = report(json!({"engine_version": "1.2.3", "data": []}));
         assert_eq!(empty.server_version.as_deref(), Some("1.2.3"));
-        assert!(empty.models.is_empty() && empty.layer("crucible") == json!({}));
+        assert!(empty.models.is_empty() && empty.layer("my-model") == json!({}));
     }
 
     #[test]
