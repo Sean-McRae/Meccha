@@ -746,6 +746,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Read" => fs_tools::read_file(ctx, &value),
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
+        "History" => crate::memory::history::history_tool(ctx, &value),
+        "CodeMap" => crate::memory::codemap::codemap_tool(ctx, &value),
         "Write" => fs_tools::write_file(ctx, &value),
         "Edit" => fs_tools::edit_file(ctx, &value),
         "MultiEdit" => fs_tools::multi_edit_file(ctx, &value),

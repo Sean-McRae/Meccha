@@ -11,6 +11,13 @@ use crate::tools::{ToolContext, ToolOutcome};
 use serde_json::{json, Value};
 
 pub fn tool_defs() -> Vec<ToolDef> {
+    let mut defs = memory_defs();
+    defs.push(super::history::tool_def());
+    defs.push(super::codemap::tool_def());
+    defs
+}
+
+fn memory_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "MemorySearch",

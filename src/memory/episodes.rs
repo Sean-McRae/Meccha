@@ -64,7 +64,7 @@ pub fn episodes_dir(root: &Path) -> PathBuf {
     root.join("episodes")
 }
 
-fn short_session(session: &str) -> String {
+pub(crate) fn short_session(session: &str) -> String {
     let cleaned: String = session.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     if cleaned.is_empty() {
         "session".to_string()
@@ -149,11 +149,19 @@ pub fn record_user(state: &AppState, cwd: &Path, session: &str, depth: usize, te
 /// Before compaction summarizes `transcript`, keep it in the episode log
 /// so nothing summarized away is lost. Root agent only.
 pub fn record_compaction(state: &AppState, cwd: &Path, session: &str, depth: usize, number: usize, transcript: &str) -> Option<String> {
+    record_compaction_with(state, cwd, session, depth, number, transcript, Value::Null)
+}
+
+/// [`record_compaction`] with what it covers: when the session log keeps
+/// every message, `text` is a compact digest and `covers` (`{"session":
+/// <session8>, "from": a, "to": b}`) points at the exact messages, so
+/// nothing is clipped and nothing is stored twice.
+pub fn record_compaction_with(state: &AppState, cwd: &Path, session: &str, depth: usize, number: usize, text: &str, covers: Value) -> Option<String> {
     if depth > 0 {
         return None;
     }
-    let mut event = Event::new("compaction", crate::tools::truncate_text(transcript, 60_000));
-    event.data = serde_json::json!({"compaction": number});
+    let mut event = Event::new("compaction", crate::tools::truncate_text(text, 60_000));
+    event.data = if covers.is_null() { serde_json::json!({"compaction": number}) } else { serde_json::json!({"compaction": number, "covers": covers}) };
     if state.memory.tainted() {
         event.trust = Trust::Untrusted;
     }

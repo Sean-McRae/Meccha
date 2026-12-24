@@ -1766,7 +1766,14 @@ fn current_tool_loop_start(messages: &[Message]) -> usize {
         // nor is the harness's turn context.
         .rposition(|m| {
             m.role == "user"
-                && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. } | Block::Image { .. }) && !is_turn_context(b))
+                && m.content.iter().any(|b| {
+                    // Nor is the compaction instruction appended to the
+                    // history: the summary request must replay exactly what
+                    // the turns before it sent.
+                    !matches!(b, Block::ToolResult { .. } | Block::Image { .. })
+                        && !is_turn_context(b)
+                        && !matches!(b, Block::Text { text } if crate::compaction::is_compaction_instruction(text))
+                })
         })
         .map_or(0, |i| i + 1)
 }

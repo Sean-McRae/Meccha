@@ -506,6 +506,8 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
             | "Glob"
             | "Grep"
             | "MemorySearch"
+            | "History"
+            | "CodeMap"
             | "WebFetch"
             | "WebSearch"
             | "ToolSearch"
@@ -1039,8 +1041,9 @@ impl Agent {
     }
 
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
-        let estimated = self.estimate_request_tokens();
         let context_window = self.runtime.context_window.max(8_000);
+        self.mask_if_cache_cold(tx, context_window);
+        let estimated = self.estimate_request_tokens();
         let threshold = context_window * 4 / 5;
         // When the system prompt and tool schemas alone nearly fill the
         // window, compacting a short history frees nothing: only compact
@@ -1050,21 +1053,17 @@ impl Agent {
             // Cheapest first: clear old tool outputs the model can re-run or
             // re-read. Only when that leaves too little headroom is the
             // history summarized (from the unmasked messages, so the summary
-            // still sees them).
-            let keep_from = crate::compaction::tail_start(&self.messages, context_window / 5);
+            // still sees them). A pass must free enough to pay for the cache
+            // it invalidates.
+            let limits = self.runtime.loaded.settings.memory.limits();
+            let keep_from = self.mask_keep_from(context_window);
             let mut masked = self.messages.clone();
-            let (cleared, _) = crate::compaction::mask_old_observations(&mut masked, keep_from);
-            if cleared > 0 {
+            let (cleared, freed) = crate::compaction::mask_old_observations_with(&mut masked, keep_from, self.history_log().is_some());
+            let min_free = crate::compaction::mask_min_free_tokens(context_window, limits.mask_min_free_tokens) * 4;
+            if cleared > 0 && freed >= min_free {
                 let unmasked = std::mem::replace(&mut self.messages, masked);
                 if self.estimate_request_tokens() <= context_window * MASK_TARGET_PERCENT / 100 {
-                    if let Some(session) = &mut self.session {
-                        let _ = session.save_snapshot(&self.messages);
-                    } else if self.depth > 0 {
-                        let _ = crate::sessions::append_log_record(
-                            &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                            &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
-                        );
-                    }
+                    self.save_rewritten_history();
                     self.emit_tx(
                         tx,
                         AgentEvent::Notice(format!(
@@ -1097,6 +1096,71 @@ impl Agent {
             }
         }
         Ok(())
+    }
+
+    /// Where observation masking stops: before the verbatim tail (a fifth
+    /// of the window) and before the newest `memory.maskKeepToolUses`
+    /// tool calls, whichever keeps more.
+    fn mask_keep_from(&self, context_window: usize) -> usize {
+        let keep = self.runtime.loaded.settings.memory.limits().mask_keep_tool_uses;
+        crate::compaction::tail_start(&self.messages, context_window / 5).min(crate::compaction::keep_from_tool_uses(&self.messages, keep))
+    }
+
+    /// The session log holding every message this agent appended (`None`
+    /// when nothing is persisted).
+    fn history_log(&self) -> Option<PathBuf> {
+        let path = match &self.session {
+            Some(session) => session.path.clone(),
+            None if self.depth > 0 => self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+            None => return None,
+        };
+        path.is_file().then_some(path)
+    }
+
+    /// Save a rewritten history (masking, compaction) as a snapshot.
+    fn save_rewritten_history(&mut self) {
+        if let Some(session) = &mut self.session {
+            let _ = session.save_snapshot(&self.messages);
+        } else if self.depth > 0 {
+            let _ = crate::sessions::append_log_record(
+                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
+            );
+        }
+    }
+
+    /// When the server's prompt cache has expired anyway (no request for
+    /// `memory.cacheColdAfterSecs`, or a resumed session's first request),
+    /// clearing old tool outputs invalidates nothing: do it before the next
+    /// request, whatever the threshold says.
+    fn mask_if_cache_cold(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, context_window: usize) {
+        if self.messages.len() <= 2 {
+            return;
+        }
+        let limits = self.runtime.loaded.settings.memory.limits();
+        let cold_after = limits.cache_cold_after(swarm::is_local_endpoint(&self.runtime.provider.config.base_url));
+        let cold = match self.state.memory.since_last_request() {
+            Some(idle) => idle >= cold_after,
+            // Nothing sent yet by this process: a resumed session's cache
+            // is as cold as it gets.
+            None => self.session.is_some(),
+        };
+        if !cold {
+            return;
+        }
+        let keep_from = self.mask_keep_from(context_window);
+        let history = self.history_log().is_some();
+        let (cleared, _) = crate::compaction::mask_old_observations_with(&mut self.messages, keep_from, history);
+        if cleared > 0 {
+            self.save_rewritten_history();
+            self.emit_tx(
+                tx,
+                AgentEvent::Notice(format!(
+                    "Context trimmed · the prompt cache had expired, so {cleared} old tool output{} cleared for free",
+                    if cleared == 1 { " was" } else { "s were" }
+                )),
+            );
+        }
     }
 
     pub async fn compact_now(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<String> {
@@ -1147,48 +1211,36 @@ impl Agent {
         let prefix: Vec<Message> = self.messages[..split].to_vec();
         let tail: Vec<Message> = self.messages[split..].to_vec();
 
+        let number = cmp::next_compaction_number(&prefix);
+        // What the summarized part is in the session log, which keeps every
+        // message verbatim: the summary and the episode cite it by id.
+        let log = self.history_log();
+        let coverage = log.as_ref().and_then(|log| crate::memory::history::coverage_of(log, &prefix));
+        let session8 = crate::memory::history::session8(&self.session_id);
         let max_chars = (context_window * 3).min(600_000);
         let transcript = cmp::transcript(&prefix, max_chars);
-        // Keep what is about to be summarized in the episode log first.
-        crate::memory::episodes::record_compaction(
-            &self.state,
-            &self.runtime.cwd,
-            &self.session_id,
-            self.depth,
-            cmp::next_compaction_number(&prefix),
-            &transcript,
-        );
-        let state_block = self.harness_state().prompt_block();
-        let mut compact_system = cmp::SUMMARIZER_SYSTEM.to_string();
-        compact_system.push_str("\n\n");
-        compact_system.push_str(crate::shift::HANDOFF_RULES);
-        if !state_block.trim().is_empty() {
-            compact_system.push_str("\n\nPersisted state to carry forward:\n");
-            compact_system.push_str(state_block.trim());
-        }
-        let request = ChatRequest {
-            model: self.model.clone(),
-            system: compact_system,
-            messages: vec![Message::user_text(format!(
-                "Summarize this conversation for continuity so the work can continue without the full transcript:\n\n{transcript}"
-            ))],
-            tools: vec![],
-            max_tokens: self.runtime.max_tokens.min(4096),
-            temperature: None,
-        };
-        let summary = match self.runtime.provider.complete(&request).await {
-            Ok(response) => {
-                self.state.add_usage(&response.usage);
-                let text = response.text().trim().to_string();
-                if text.is_empty() {
-                    Err("the summary came back empty".to_string())
-                } else {
-                    Ok(text)
-                }
+        // Keep what is about to be summarized in the episode log first: a
+        // pointer and a digest when the log holds the bytes, else the text.
+        match &coverage {
+            Some(c) => {
+                let digest = crate::memory::history::compaction_digest(number, &session8, c, &prefix);
+                crate::memory::episodes::record_compaction_with(
+                    &self.state,
+                    &self.runtime.cwd,
+                    &self.session_id,
+                    self.depth,
+                    number,
+                    &digest,
+                    json!({"session": session8, "from": c.from, "to": c.to}),
+                );
             }
-            Err(err) => Err(format!("{:#}", err)),
-        };
-        let (summary, fell_back) = match summary {
+            None => {
+                crate::memory::episodes::record_compaction(&self.state, &self.runtime.cwd, &self.session_id, self.depth, number, &transcript);
+            }
+        }
+        let state_block = self.harness_state().prompt_block();
+        let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
+        let (summary, fell_back) = match self.summarize_prefix(split, &transcript, &state_block, budget).await {
             Ok(text) => (text, false),
             Err(reason) if auto => {
                 self.emit_tx(
@@ -1203,7 +1255,6 @@ impl Agent {
             Err(reason) => return Err(anyhow!("Compaction failed: {reason}")),
         };
 
-        let number = cmp::next_compaction_number(&prefix);
         let requests = cmp::user_requests(&prefix);
         let mut files: Vec<String> = self
             .state
@@ -1214,12 +1265,25 @@ impl Agent {
             .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
             .collect();
         files.sort();
-        let mut summary_message = cmp::summary_message(number, &requests, &files, &summary);
+        let mut history = cmp::history_lines(&prefix);
+        if let Some(c) = &coverage {
+            history.push(cmp::history_line(number, &session8, (c.from, c.to), &c.failures, &c.user));
+        }
+        let mut summary_message = cmp::summary_message_with(number, &requests, &files, &history, &summary);
         // A compaction is a shift: the new context starts from ground truth,
         // and the handoff just written is read after it, mismatches listed.
         if let Some(ground) = self.begin_shift(&summary) {
             if let Some(Block::Text { text }) = summary_message.content.first_mut() {
                 *text = crate::shift::place_before_handoff(text, &ground, cmp::SUMMARY_HEADING);
+            }
+        }
+        // Put back, once, what the summarized part was working with: the
+        // files it read or edited, skills it invoked, instructions loaded on
+        // demand, and a small code map of them.
+        if let Some(block) = self.rehydration(&prefix, &tail, &files, context_window) {
+            if let Some(Block::Text { text }) = summary_message.content.first_mut() {
+                text.push_str("\n\n");
+                text.push_str(&block);
             }
         }
         let mut new_messages = vec![summary_message];
@@ -1269,6 +1333,137 @@ impl Agent {
             prefix.len(),
             self.messages.len() - 1
         ))
+    }
+
+    /// Summarize `self.messages[..split]` in terminating tiers. First the
+    /// history exactly as normal turns send it (same system prompt, tools
+    /// and messages) with the instruction appended, so the server reads the
+    /// prefix from its prompt cache; when that reply calls a tool or the
+    /// request fails, the flattened `transcript` instead. A reply that is
+    /// empty or longer than `budget` characters is retried once as terse
+    /// bullets at half the length; if that is still too long it is cut
+    /// deterministically. `Err` only when no model text came back at all.
+    async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize) -> std::result::Result<String, String> {
+        use crate::compaction as cmp;
+        let max_tokens = self.runtime.max_tokens.min(4096);
+        // The shared request is the history before the tail plus the
+        // instruction: send it only when it and the summary fit the window
+        // (a large tool result can push the history past it).
+        let prefix = &self.messages[..split.min(self.messages.len())];
+        let tools = serde_json::to_string(&self.tool_definitions()).map(|t| t.len() / 4).unwrap_or(0);
+        let size = estimate_tokens(&self.effective_system_prompt(), prefix) + tools + (state_block.len() + 3_000) / 4;
+        let reserve = (budget / 4 + 256).min(max_tokens as usize);
+        let mut shared = size + size / 10 + reserve <= self.runtime.context_window.max(8_000);
+        let mut reason = String::from("no summary");
+        let mut too_long: Option<String> = None;
+        for tier in [cmp::Tier::Detailed, cmp::Tier::Bullets] {
+            loop {
+                let request = if shared {
+                    let mut messages = self.messages[..split.min(self.messages.len())].to_vec();
+                    let instruction = cmp::compaction_instruction(state_block, tier, budget);
+                    match messages.last_mut() {
+                        Some(last) if last.role == "user" => last.content.push(Block::Text { text: instruction }),
+                        _ => messages.push(Message::user_text(instruction)),
+                    }
+                    ChatRequest {
+                        model: self.model.clone(),
+                        system: self.effective_system_prompt(),
+                        messages,
+                        tools: self.tool_definitions(),
+                        max_tokens,
+                        temperature: None,
+                    }
+                } else {
+                    let mut system = cmp::SUMMARIZER_SYSTEM.to_string();
+                    system.push_str("\n\n");
+                    system.push_str(crate::shift::HANDOFF_RULES);
+                    if !state_block.trim().is_empty() {
+                        system.push_str("\n\nPersisted state to carry forward:\n");
+                        system.push_str(state_block.trim());
+                    }
+                    ChatRequest {
+                        model: self.model.clone(),
+                        system,
+                        messages: vec![Message::user_text(cmp::transcript_instruction(transcript, tier, budget))],
+                        tools: vec![],
+                        max_tokens,
+                        temperature: None,
+                    }
+                };
+                match self.runtime.provider.complete(&request).await {
+                    Ok(response) => {
+                        self.state.add_usage(&response.usage);
+                        self.state.memory.note_request();
+                        let called = response.content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
+                        if called && shared {
+                            // It took the instruction as a turn: ask again
+                            // without the history's tools.
+                            shared = false;
+                            continue;
+                        }
+                        let text = response.text().trim().to_string();
+                        if text.is_empty() {
+                            reason = "the summary came back empty".to_string();
+                        } else if text.chars().count() > budget {
+                            reason = "the summary was longer than its budget".to_string();
+                            too_long = Some(text);
+                        } else {
+                            return Ok(text);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        reason = format!("{err:#}");
+                        if shared {
+                            shared = false;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        match too_long {
+            Some(text) => Ok(cmp::clip_summary(&text, budget)),
+            None => Err(reason),
+        }
+    }
+
+    /// The harness block re-attached after a compaction (see
+    /// `compaction::rehydration`): at most a tenth of the window.
+    fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
+        let budget_chars = (context_window * 4 / 10).min(100_000);
+        let runtime = self.runtime.clone();
+        let skill_body = move |name: &str| runtime.skill(name).map(|s| s.body.clone());
+        let mut focus = crate::memory::codemap::Focus { files: crate::compaction::recent_files(prefix), idents: Vec::new() };
+        for file in edited {
+            if !focus.files.contains(file) {
+                focus.files.push(file.clone());
+            }
+        }
+        let code_map = if focus.files.is_empty() {
+            None
+        } else {
+            let files = crate::memory::codemap::scan(&self.runtime.cwd);
+            focus.files = focus
+                .files
+                .iter()
+                .map(|f| crate::tools::fs_tools::rel_display(&self.runtime.cwd, &crate::config::resolve_user_path(f, &self.runtime.cwd)))
+                .filter(|f| files.contains_key(f))
+                .collect();
+            (!focus.files.is_empty()).then(|| crate::memory::codemap::map_of(&files, &focus, (budget_chars / 16).clamp(128, 1_024)))
+        };
+        crate::compaction::rehydration(
+            prefix,
+            tail,
+            &crate::compaction::Rehydrate {
+                cwd: &self.runtime.cwd,
+                budget_chars,
+                skill_body: &skill_body,
+                instructions: self.state.memory.loaded_instructions(&self.session_id),
+                code_map,
+            },
+        )
     }
 
     /// Start a shift for the root agent: re-check the ledger against the
@@ -2398,6 +2593,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             // its next step, like Claude Code.
             let response = self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry).await;
             api_ms += api_started.elapsed().as_millis() as u64;
+            self.state.memory.note_request();
             let held = markup_filter.lock().unwrap().finish();
             let response = response.map(|mut r| {
                 // Held text that was not a call after all is shown now.
@@ -4746,6 +4942,8 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 mod mission_tests;
 #[cfg(test)]
 mod org_tests;
+#[cfg(test)]
+mod memory_tests;
 
 #[cfg(test)]
 mod tests {
