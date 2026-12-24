@@ -242,7 +242,9 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
             with("Fetching", host)
         }
         "WebSearch" => with("Searching the web for", target),
-        "Browser" => with("Browsing", target),
+        "Browser" if target.is_empty() => "Using the browser".to_string(),
+        // `Click "Save"` says it already.
+        "Browser" => target,
         "Agent" | "Task" => with("Delegating", target),
         "TodoWrite" => "Planning".to_string(),
         "MemorySearch" => with("Recalling", target),

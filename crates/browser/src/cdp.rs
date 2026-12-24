@@ -35,12 +35,13 @@
 //! session id to `send` to address a target, `None` for the browser itself;
 //! filter event streams by session with [`EventFilter::session`].
 
+use super::cursor::Cursor;
 use futures_util::Stream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -204,6 +205,7 @@ struct Inner {
     /// Extra words about why the connection ended (e.g. the exit status),
     /// added by whoever watches the process.
     exit_note: Mutex<Option<String>>,
+    cursor: OnceLock<Weak<Cursor>>,
 }
 
 impl Inner {
@@ -298,15 +300,35 @@ impl std::fmt::Debug for CdpClient {
 }
 
 /// Removes a pending entry if the send future is dropped or times out.
-struct PendingGuard<'a> {
-    inner: &'a Inner,
+struct PendingGuard {
+    inner: Arc<Inner>,
     id: u64,
 }
 
-impl Drop for PendingGuard<'_> {
+impl Drop for PendingGuard {
     fn drop(&mut self) {
         if let Ok(mut st) = self.inner.state.lock() {
             st.pending.remove(&self.id);
+        }
+    }
+}
+
+/// A command on its way: written, not yet answered. Dropping it forgets the
+/// answer, not the command.
+pub(crate) struct Sent {
+    guard: PendingGuard,
+    rx: oneshot::Receiver<Result<Value, CdpError>>,
+}
+
+impl Sent {
+    pub(crate) async fn answer(self, method: &str, timeout: Duration) -> Result<Value, CdpError> {
+        match tokio::time::timeout(timeout, self.rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(CdpError::Closed(CdpClient { inner: self.guard.inner.clone() }.closed_text())),
+            Err(_) => Err(CdpError::Timeout {
+                method: method.to_string(),
+                timeout,
+            }),
         }
     }
 }
@@ -340,6 +362,7 @@ impl CdpClient {
             default_timeout,
             tasks: Mutex::new(Vec::new()),
             exit_note: Mutex::new(None),
+            cursor: OnceLock::new(),
         });
         let reader_task = tokio::spawn(read_loop(reader, Arc::downgrade(&inner)));
         let writer_task = tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
@@ -377,6 +400,17 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        // A visible window's cursor follows the input and is not in pictures.
+        let _covered = match self.cursor() {
+            Some(c) => c.before(method, &params, session_id).await,
+            None => None,
+        };
+        self.begin(method, params, session_id)?.answer(method, timeout).await
+    }
+
+    /// Write a command now; its answer is awaited apart. Commands reach a
+    /// session in the order they were begun. The cursor is not told.
+    pub(crate) fn begin(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Sent, CdpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -392,8 +426,8 @@ impl CdpClient {
                 },
             );
         }
-        let _guard = PendingGuard {
-            inner: &self.inner,
+        let guard = PendingGuard {
+            inner: self.inner.clone(),
             id,
         };
         let params = if params.is_null() { json!({}) } else { params };
@@ -406,14 +440,16 @@ impl CdpClient {
         if self.inner.outgoing.send(bytes).is_err() {
             return Err(CdpError::Closed(self.closed_text()));
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(CdpError::Closed(self.closed_text())),
-            Err(_) => Err(CdpError::Timeout {
-                method: method.to_string(),
-                timeout,
-            }),
-        }
+        Ok(Sent { guard, rx })
+    }
+
+    /// The cursor drawn in this browser's window, if there is one.
+    pub(crate) fn cursor(&self) -> Option<Arc<Cursor>> {
+        self.inner.cursor.get()?.upgrade()
+    }
+
+    pub(crate) fn set_cursor(&self, cursor: &Arc<Cursor>) {
+        let _ = self.inner.cursor.set(Arc::downgrade(cursor));
     }
 
     /// Fire and forget: send a command on a spawned task and ignore its

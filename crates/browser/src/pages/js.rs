@@ -180,6 +180,15 @@ pub async fn frame_world(
     )))
 }
 
+/// Code written as a function's body (`const n = …; return n`) as an
+/// expression with that value, when that is why it was refused. The page
+/// refused it before any of it ran, so it can be sent again.
+pub fn as_body(code: &str, refused: &Value) -> Option<String> {
+    let said = refused.pointer("/exception/description").and_then(Value::as_str)?;
+    (said.starts_with("SyntaxError: Illegal return statement") && refused.get("stackTrace").is_none())
+        .then(|| format!("(async () => {{\n{code}\n}})()"))
+}
+
 pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
     let body = match req.json_body() {
         Ok(b) => b,
@@ -239,10 +248,14 @@ pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
         sid = s;
         params["contextId"] = ctx;
     }
-    let r = client
-        .send("Runtime.evaluate", params, Some(&sid))
+    let mut r = client
+        .send("Runtime.evaluate", params.clone(), Some(&sid))
         .await
         .map_err(PyException::from)?;
+    if let Some(body) = r.get("exceptionDetails").and_then(|e| as_body(code, e)) {
+        params["expression"] = json!(body);
+        r = client.send("Runtime.evaluate", params, Some(&sid)).await.map_err(PyException::from)?;
+    }
     report_provenance(&state, "POST /js", vec![source]);
     if let Some(details) = r.get("exceptionDetails") {
         return Ok(Response::ok(json!({

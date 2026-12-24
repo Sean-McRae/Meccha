@@ -374,8 +374,31 @@ const SPECIAL: &[&str] = &[
     "F6", "F7", "F8", "F9", "F10", "F11", "F12",
 ];
 
-/// browser-use: DefaultActionWatchdog.on_SendKeysEvent
+/// Between the keys of a sequence: long enough for a page that reads the
+/// keyboard once per frame.
+const BETWEEN_KEYS: Duration = Duration::from_millis(60);
+
+/// `Tab Tab Enter`: named keys and combinations one after another. Anything
+/// else with spaces in it is text to type.
+fn sequence(keys: &str) -> Option<Vec<&str>> {
+    let all: Vec<&str> = keys.split_whitespace().collect();
+    let named = |k: &&str| SPECIAL.contains(k) || k.len() > 1 && parse_combination(k).is_some_and(|(m, _)| m.iter().all(|m| modifier_bit(m).is_some()));
+    (all.len() > 1 && all.iter().all(named)).then_some(all)
+}
+
+/// browser-use: DefaultActionWatchdog.on_SendKeysEvent, and sequences.
 pub async fn on_send_keys(s: &CdpSession, keys: &str) -> BuResult<()> {
+    let Some(all) = sequence(keys) else { return send_one(s, keys).await };
+    for (i, k) in all.into_iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(BETWEEN_KEYS).await;
+        }
+        send_one(s, k).await?;
+    }
+    Ok(())
+}
+
+async fn send_one(s: &CdpSession, keys: &str) -> BuResult<()> {
     if let Some((mods, main)) = parse_combination(keys) {
         let bits = mods.iter().filter_map(|m| modifier_bit(m)).fold(0, |a, b| a | b);
         for m in &mods {
@@ -439,6 +462,15 @@ async fn send_keys(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_keys_in_a_row_are_pressed_and_words_are_typed() {
+        assert_eq!(sequence("Tab Tab Enter"), Some(vec!["Tab", "Tab", "Enter"]));
+        assert_eq!(sequence("ArrowLeft Control+a"), Some(vec!["ArrowLeft", "Control+a"]));
+        for typed in ["Tab", "Home sweet Home", "press Enter", "1+1 2+2", "a b", ""] {
+            assert_eq!(sequence(typed), None, "{typed}");
+        }
+    }
 
     #[test]
     fn key_info_and_chars() {

@@ -27,6 +27,9 @@
 //!   it each launch gets its own temporary profile, removed at shutdown; ones
 //!   left behind by a Meccha process that no longer exists are swept on the
 //!   next launch.
+//! - **Cursor**: a visible window shows where the agent points and types
+//!   ([`super::cursor`]); `MECCHA_BROWSER_CURSOR=0` or `browser.cursor: false`
+//!   turns it off.
 //! - **Data dir**: `MECCHA_BROWSER_DATA_DIR` (or `browser.data_dir`), default
 //!   `<tmp>/meccha-browser`: downloads, HAR, screenshots, uploads.
 //!
@@ -278,6 +281,8 @@ pub struct LaunchConfig {
     /// The contract installs the window-geometry script and focus emulation on the
     /// tab focused at start only; `true` applies them to every tab.
     pub stealth_all_tabs: bool,
+    /// The cursor drawn over a visible window (see [`super::cursor`]).
+    pub cursor: super::cursor::Show,
 }
 
 impl Default for LaunchConfig {
@@ -298,6 +303,7 @@ impl Default for LaunchConfig {
             extensions: true,
             extension_cache: super::extensions::cache_dir(),
             stealth_all_tabs: false,
+            cursor: super::cursor::Show::Visible,
         }
     }
 }
@@ -340,7 +346,7 @@ impl LaunchConfig {
     /// config file's `browser` object:
     /// `{chrome_path, headless, profile_dir, data_dir, extra_args,
     ///   user_agent, proxy, viewport: {width, height}, command_timeout_secs,
-    ///   launch_timeout_secs}`.
+    ///   launch_timeout_secs, cursor}`.
     #[allow(clippy::field_reassign_with_default)] // reads top to bottom as precedence
     pub fn from_sources(env: impl Fn(&str) -> Option<String>, browser: Option<&Value>) -> Self {
         let raw_env = &env;
@@ -408,6 +414,12 @@ impl LaunchConfig {
         }
         if let Some(e) = file.get("stealth_all_tabs").and_then(Value::as_bool) {
             cfg.stealth_all_tabs = e;
+        }
+        let cursor = env("MECCHA_BROWSER_CURSOR")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .or_else(|| file.get("cursor").and_then(Value::as_bool));
+        if cursor == Some(false) {
+            cfg.cursor = super::cursor::Show::Off;
         }
         if let Some(t) = secs("command_timeout_secs") {
             cfg.command_timeout = t;

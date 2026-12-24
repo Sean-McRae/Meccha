@@ -10,6 +10,7 @@
 use crate::browser::dom::clickable::is_interactive;
 use crate::browser::dom::filter::{SimpIdx, SimplifiedTree};
 use crate::browser::dom::selector_map::SelectorMap;
+use crate::browser::dom::snapshot::DomRect;
 use crate::browser::dom::tree::{DomTree, NodeIdx, DOCUMENT_FRAGMENT_NODE, ELEMENT_NODE, TEXT_NODE};
 use crate::browser::pyfmt::py_str;
 use std::collections::HashMap;
@@ -22,6 +23,10 @@ const TEXT_CAP: usize = 1_500;
 const COVERED_SHOWN: usize = 20;
 /// Options of a select printed in the page (dropdown_options has all).
 const OPTIONS_SHOWN: usize = 12;
+/// Elements looked at to read one part of the page as a grid.
+const GRID_SEARCH: usize = 1_500;
+/// What a line that holds a whole grid calls itself.
+const GRID: &str = "grid";
 
 /// One line of the view.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -52,7 +57,7 @@ impl Line {
         let focused = if self.focused { " focused" } else { "" };
         match self.index {
             Some(i) => format!("{pad}[{i}] {}{focused}", self.text),
-            None => format!("{pad}{}", self.text),
+            None => format!("{pad}{}", self.text.replace('\n', &format!("\n{pad}"))),
         }
     }
 
@@ -82,6 +87,8 @@ pub struct View {
     pub lines: Vec<Line>,
     pub pages_above: f64,
     pub pages_below: f64,
+    /// The page itself listens to the keyboard.
+    pub takes_keys: bool,
     /// Controls something opaque is painted over.
     pub covered: Vec<Line>,
     /// There is a canvas or video: what it shows is not in the lines.
@@ -412,6 +419,50 @@ impl Render<'_> {
         }
     }
 
+    /// The texts under `s` with where they stand, or `None` when it holds a
+    /// control: that keeps its own line and number.
+    fn placed_texts(&self, s: SimpIdx, out: &mut Vec<(DomRect, String)>) -> Option<()> {
+        for &c in &self.simp.nodes[s].children {
+            if let Some(t) = self.shown_text(c) {
+                let n = self.tree.node(self.simp.nodes[c].original);
+                out.push((n.snapshot.as_ref()?.bounds?, squash(t)));
+                continue;
+            }
+            let i = self.simp.nodes[c].original;
+            if self.simp.nodes[c].selector_index.is_some() && !self.merges(c) && !self.layout(c) || matches!(self.tree.node(i).tag.as_str(), "iframe" | "frame") {
+                return None;
+            }
+            self.placed_texts(c, out)?;
+        }
+        Some(())
+    }
+
+    /// What `s` holds, read as a grid, when it is laid out as one.
+    fn grid(&self, s: SimpIdx) -> Option<String> {
+        if self.simp.nodes[s].children.is_empty() {
+            return None;
+        }
+        let mut texts = Vec::new();
+        self.placed_texts(s, &mut texts)?;
+        let (mut boxes, mut todo) = (Vec::new(), vec![self.simp.nodes[s].original]);
+        let mut seen = 0;
+        while let Some(i) = todo.pop() {
+            seen += 1;
+            if seen > GRID_SEARCH {
+                return None;
+            }
+            // The empty ones too, which the simplified tree leaves out.
+            for &c in self.tree.children(i).iter().rev() {
+                todo.push(c);
+            }
+            let n = self.tree.node(i);
+            if n.node_type == ELEMENT_NODE && n.is_visible == Some(true) {
+                boxes.extend(n.snapshot.as_ref().and_then(|s| s.bounds));
+            }
+        }
+        super::board::read(&boxes, &texts)
+    }
+
     fn children(&mut self, s: SimpIdx, depth: usize, prefix: &str) {
         for c in self.simp.nodes[s].children.clone() {
             self.node(c, depth, prefix);
@@ -534,6 +585,10 @@ impl Render<'_> {
             return;
         }
         self.flush(depth, prefix);
+        if let Some(text) = heading.is_empty().then(|| self.grid(s)).flatten() {
+            self.out.push(Line { depth, text, role: GRID.into(), ..Line::default() });
+            return;
+        }
         self.children(s, depth, heading);
         self.flush(depth, heading);
         if self.tree.should_show_scroll_info(i) && !matches!(n.tag.as_str(), "html" | "body") {
@@ -602,6 +657,9 @@ impl View {
     /// Where on the page this is, and what is hidden behind what.
     fn footer(&self) -> String {
         let mut out = String::new();
+        if self.takes_keys {
+            out.push_str("(the page takes the keyboard: send_keys)\n");
+        }
         if self.pages_above > 0.05 || self.pages_below > 0.05 {
             out.push_str(&format!("({:.1} pages above, {:.1} below)\n", self.pages_above, self.pages_below));
         }
@@ -701,7 +759,12 @@ impl Change {
         for l in &out.lines {
             *again.entry(l.text.as_str()).or_default() += 1;
         }
+        // A grid is shown whole as it now is, which says what left it.
+        let grid = out.lines.iter().any(|l| l.role == GRID);
         for l in &old.lines {
+            if grid && l.role == GRID {
+                continue;
+            }
             let Some(n) = had.get_mut(&key(l)).filter(|n| **n > 0) else { continue };
             *n -= 1;
             if l.index.is_some_and(|i| still.contains(&i)) {

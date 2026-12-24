@@ -181,6 +181,10 @@ pub async fn state_lite(st: &Arc<DaemonState>, inst: &Arc<BrowserInstance>) -> R
         Ok(_) => return Err(HandlerError::exception("TypeError", "list indices must be integers or slices, not str")),
         Err(e) => return Err(HandlerError::exception("JSONDecodeError", e.to_string())),
     };
+    let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("");
+    if crate::pages::start::is_title(text("url"), text("title")) {
+        d.insert("title".into(), json!(""));
+    }
     let page = inst
         .focused_page()
         .await

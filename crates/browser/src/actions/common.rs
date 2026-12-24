@@ -752,7 +752,11 @@ async fn click_description_live(s: &CdpSession, node: &EnhancedNode) -> String {
 }
 
 /// browser-use: BrowserSession.highlight_interaction_element — fire and forget.
+/// Where the cursor shows what is being used, nothing is put into the page.
 pub fn spawn_highlight(s: CdpSession, backend_node_id: i64) {
+    if s.cdp.cursor().is_some() {
+        return;
+    }
     tokio::spawn(async move {
         let Some(rect) = element_coordinates(&s, backend_node_id).await else {
             return;

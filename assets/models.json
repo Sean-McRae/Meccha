@@ -244,7 +244,7 @@
         "Automatic review"
       ],
       "condense_sections": [
-        "Research like a scientist"
+        "You are the capability", "Research like a scientist"
       ],
       "short_descriptions": true,
       "bare_schemas": false,
@@ -281,7 +281,7 @@
         "Project commands"
       ],
       "condense_sections": [
-        "Research like a scientist"
+        "You are the capability", "Research like a scientist"
       ],
       "short_descriptions": true,
       "bare_schemas": true,

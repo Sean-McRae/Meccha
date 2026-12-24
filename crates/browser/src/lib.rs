@@ -23,6 +23,7 @@
 //! launch ──────── find Chrome, browser-use + Meccha flags, profile, data dir,
 //!   │             extensions (extensions.rs), Chrome for Testing (cft.rs),
 //!   │             spawn on --remote-debugging-pipe
+//! cursor ──────── what a visible window shows of the agent's input
 //! cdp ─────────── CdpClient: send/timeout, sessions, filtered event streams
 //! ```
 //!
@@ -74,6 +75,7 @@
 pub mod cdp;
 pub mod host;
 pub mod cft;
+pub mod cursor;
 pub mod daemon_state;
 pub mod dispatch;
 pub mod error;

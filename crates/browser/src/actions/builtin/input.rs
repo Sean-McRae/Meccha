@@ -327,7 +327,7 @@ pub async fn input_text_element_node_impl(
     clear: bool,
 ) -> BuResult<Option<Map<String, Value>>> {
     let s = session_for_node(ctx, node).await?;
-    match input_inner(&s, node, text, clear).await {
+    match input_inner(ctx, &s, node, text, clear).await {
         Ok(m) => Ok(m),
         Err(_) => Err(BuError::browser(format!(
             "Failed to input text into element: {}",
@@ -336,7 +336,7 @@ pub async fn input_text_element_node_impl(
     }
 }
 
-async fn input_inner(s: &CdpSession, node: &EnhancedNode, text: &str, clear: bool) -> BuResult<Option<Map<String, Value>>> {
+async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text: &str, clear: bool) -> BuResult<Option<Map<String, Value>>> {
     let backend = node.backend_node_id;
     if s.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend})).await.is_ok() {
         sleep(0.01).await;
@@ -349,8 +349,12 @@ async fn input_inner(s: &CdpSession, node: &EnhancedNode, text: &str, clear: boo
     })?;
     let mut coords: Option<Map<String, Value>> = None;
     let mut focus_at = None;
+    let mut lands = tokio::time::Instant::now();
     if let Some(r) = element_coordinates(s, backend).await {
         let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
+        // Typing begins as the cursor lands, and it slows down on the way:
+        // two thirds of the time bring it all but there.
+        lands = tokio::time::Instant::now() + crate::cursor::set_off(ctx, s, cx, cy, Duration::ZERO).await * 2 / 3;
         if !check_element_occlusion(s, backend, cx, cy).await {
             let mut m = Map::new();
             m.insert("input_x".into(), json!(cx));
@@ -361,6 +365,7 @@ async fn input_inner(s: &CdpSession, node: &EnhancedNode, text: &str, clear: boo
     }
     focus_element_simple(s, backend, focus_at).await;
     if requires_direct_value_assignment(node) {
+        tokio::time::sleep_until(lands).await;
         let decl = js::DIRECT_VALUE_SET.replace("__JSON_DUMPS_TEXT__", &py_json(&json!(text)));
         s.send(
             "Runtime.callFunctionOn",
@@ -376,6 +381,7 @@ async fn input_inner(s: &CdpSession, node: &EnhancedNode, text: &str, clear: boo
         || (node.attr("role") == Some("textbox") && node.tag != "input" && node.tag != "textarea");
     let check_first = contenteditable && !text.is_empty() && clear;
     let first_char = if check_first { text.chars().next() } else { None };
+    tokio::time::sleep_until(lands).await;
     for (i, c) in text.chars().enumerate() {
         if c == '\n' {
             s.send(

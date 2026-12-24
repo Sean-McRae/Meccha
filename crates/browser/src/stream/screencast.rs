@@ -27,6 +27,7 @@
 //!
 //! [`CdpClient::send_detached`]: crate::CdpClient::send_detached
 
+use crate::cursor::Covered;
 use super::frames::{mean_box, region_box, round1};
 use super::pyval::{browser_exc, no_root_client};
 use super::{stream_state, StreamState};
@@ -241,17 +242,26 @@ impl Cast {
     }
 }
 
+/// Take the window's cursor away while the agent looks, and whether there was
+/// one to see.
+async fn cover(state: &DaemonState) -> Option<(Covered, bool)> {
+    let instance = state.instance()?;
+    Some(instance.cursor()?.cover().await)
+}
+
 /// Removes a consumer token when dropped and releases the cast, so a
 /// cancelled caller still runs the contract's `finally: discard; release`.
 pub struct ConsumerGuard {
     state: Arc<DaemonState>,
     token: u64,
     done: bool,
+    /// The agent looks at these frames: without the window's cursor.
+    covered: Option<Covered>,
 }
 
 impl ConsumerGuard {
     /// Register a new consumer (`_STREAM_CLIENTS.add(token)`).
-    pub fn new(state: &Arc<DaemonState>) -> Self {
+    pub async fn new(state: &Arc<DaemonState>) -> Self {
         let ss = stream_state(state);
         let token = ss.cast.new_token();
         ss.cast.add_client(token);
@@ -259,7 +269,19 @@ impl ConsumerGuard {
             state: state.clone(),
             token,
             done: false,
+            covered: cover(state).await.map(|(c, _)| c),
         }
+    }
+    /// [`screencast_acquire_watched`], and no older frame with the cursor
+    /// in it is left to read.
+    pub async fn acquire(&self) -> Result<(), ActionError> {
+        screencast_acquire_watched(&self.state).await?;
+        if self.covered.is_some() {
+            if let Some(painted) = painted_at(&self.state).await {
+                frame_painted_after(&self.state, painted, false).await;
+            }
+        }
+        Ok(())
     }
     pub fn token(&self) -> u64 {
         self.token
@@ -687,6 +709,7 @@ async fn capture_into_store(ss: &StreamState, page: &Page) -> bool {
 /// directly). Keeps the cast armed for `SHOT_CAST_IDLE_S`.
 pub async fn frame_capture(state: &Arc<DaemonState>) -> Option<(Vec<u8>, Value)> {
     state.instance()?;
+    let covered = cover(state).await;
     shot_cast_touch(state);
     if screencast_acquire_watched(state).await.is_err() {
         return None;
@@ -703,6 +726,7 @@ pub async fn frame_capture(state: &Arc<DaemonState>) -> Option<(Vec<u8>, Value)>
         }
         // The page cannot repaint now (a dialog blocks it, it is hidden or
         // its script hangs), so what is on screen is current: the contract's rule.
+        None if covered.as_ref().is_some_and(|(_, drawn)| *drawn) => return None,
         None => {
             let live = ss.frames.has_data() && ss.frames.age_ms() <= SHOT_FRAME_LIVE_MS;
             if !live {
@@ -744,14 +768,16 @@ pub async fn frame_wait_change(
     timeout_s: f64,
     threshold: f64,
 ) -> Option<Value> {
-    let guard = ConsumerGuard::new(state);
-    let out = frame_wait_change_inner(state, cx, cy, w, h, timeout_s, threshold).await;
+    let guard = ConsumerGuard::new(state).await;
+    let out = frame_wait_change_inner(state, &guard, cx, cy, w, h, timeout_s, threshold).await;
     guard.release().await;
     out
 }
 
+#[allow(clippy::too_many_arguments)] // `frame_wait_change`'s, and its guard
 async fn frame_wait_change_inner(
     state: &Arc<DaemonState>,
+    guard: &ConsumerGuard,
     cx: f64,
     cy: f64,
     w: f64,
@@ -759,7 +785,7 @@ async fn frame_wait_change_inner(
     timeout_s: f64,
     threshold: f64,
 ) -> Option<Value> {
-    screencast_acquire_watched(state).await.ok()?;
+    guard.acquire().await.ok()?;
     ensure_fresh_frame(state, None).await;
     let ss = stream_state(state);
     let first = ss.frames.latest().ok()??;

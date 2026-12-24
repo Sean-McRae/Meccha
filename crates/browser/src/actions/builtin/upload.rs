@@ -268,6 +268,7 @@ pub async fn on_upload_file(ctx: &ActionCtx, node: &EnhancedNode, file_path: &st
             return Err(BuError::browser_ltm(msg.clone(), msg));
         }
     }
+    crate::cursor::approach_node(ctx, &s, node.backend_node_id).await;
     s.send(
         "DOM.setFileInputFiles",
         json!({"files": [file_path], "backendNodeId": node.backend_node_id}),

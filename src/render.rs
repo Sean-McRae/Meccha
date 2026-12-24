@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
+pub mod browser;
 pub mod screen;
 #[cfg(test)]
 mod perf;
@@ -1022,7 +1023,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "Glob" => ("Find".into(), search_target(input, cwd)),
         "WebFetch" => ("Fetch".into(), input_str(input, "url").to_string()),
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
-        "Browser" => ("Browser".into(), crate::tools::browser::call_label(input)),
+        "Browser" => ("Browser".into(), browser::action_phrase(input)),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         // Its result shows the mission; raw criteria JSON says nothing here.
@@ -1198,7 +1199,7 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
             }
         }
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
-        "FieldNotes" => tool_label(name, input, Path::new(""), false).1,
+        "FieldNotes" | "Browser" => tool_label(name, input, Path::new(""), false).1,
         _ => permission_target(name, input),
     }
 }
@@ -1406,7 +1407,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "GoalUpdate" => goal_rows(ctx),
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
-        "Browser" => vec![theme::paint_hex(theme::TEXT, &clip(&crate::tools::browser::result_summary(out), ctx.width), ctx.color)],
+        "Browser" => browser::result_rows(out, ctx.width.max(12), ctx.verbose, ctx.color),
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
         "AskUserQuestion" if out.starts_with(crate::mission::QUESTIONS_RECORDED) => question_rows(ctx, out),
         // These outputs are instructions to the model; the user sees what changed.

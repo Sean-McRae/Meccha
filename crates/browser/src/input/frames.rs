@@ -18,6 +18,7 @@
 //! target never attached) is the contract's.
 
 use super::super::cdp::CdpClient;
+use super::super::actions::common::CdpSession;
 use super::super::pyfmt::{py_json, py_repr, py_str, truthy};
 use super::super::session::{BrowserInstance, Page};
 use super::super::traits::{ActionCtx, ActionError, ActionResult, IndexSource, SyntheticEntry};
@@ -486,6 +487,7 @@ pub async fn frame_act(ctx: &ActionCtx, name: &str, params: &Map<String, Value>)
     let (cx, cy) = (t.cx, t.cy);
     let mods = combined_mods_value(held_mods(ctx), params.get("modifiers"))?;
     let (x, y) = (cx.to_json(), cy.to_json());
+    crate::cursor::approach(ctx, &CdpSession::of_page(&ctx.page), cx.f(), cy.f(), std::time::Duration::ZERO).await;
     send(
         &cdp,
         "Input.dispatchMouseEvent",

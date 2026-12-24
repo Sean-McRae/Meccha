@@ -18,6 +18,7 @@
 //! Every action still goes through `POST /act` (locks, history, provenance).
 
 pub mod aim;
+mod board;
 pub mod page;
 pub mod steps;
 pub mod watch;
@@ -40,6 +41,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use watch::Watch;
+
+/// Whether the page as a whole, not one field in it, listens to the
+/// keyboard: a person finds that out by trying, the agent is told.
+const TAKES_KEYS_JS: &str = "typeof getEventListeners === 'function' && [window, document, document.documentElement, document.body]\
+    .some(t => t && ['keydown', 'keyup', 'keypress'].some(k => (getEventListeners(t)[k] || []).length > 0))";
 
 /// Characters of a whole page (`state`) and of a page an action opened.
 const STATE_BUDGET: usize = 22_000;
@@ -277,7 +283,10 @@ impl Drive<'_> {
                 self.dom().adopt(*i, n.clone());
             }
         }
-        let (tree, metrics) = tokio::join!(page.frame_tree(), page.send("Page.getLayoutMetrics", Value::Null));
+        let listens = json!({"expression": TAKES_KEYS_JS, "includeCommandLineAPI": true, "returnByValue": true});
+        let (tree, metrics, keys) =
+            tokio::join!(page.frame_tree(), page.send("Page.getLayoutMetrics", Value::Null), page.send("Runtime.evaluate", listens));
+        v.takes_keys = keys.is_ok_and(|k| k.pointer("/result/value") == Some(&Value::Bool(true)));
         let tree = tree.unwrap_or(Value::Null);
         if let Ok(m) = metrics {
             let f = |p: &str| m.pointer(p).and_then(Value::as_f64).unwrap_or(0.0);
