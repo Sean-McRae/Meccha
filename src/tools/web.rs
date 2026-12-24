@@ -36,7 +36,7 @@ fn meccha_ua() -> String {
 }
 
 fn search_client(kind: Option<BackendKind>) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(6)).timeout(Duration::from_secs(12)).user_agent(meccha_ua());
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).user_agent(meccha_ua());
     if kind == Some(BackendKind::Exa) {
         // Its keyless access is documented for IPv4 connections only.
         builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
