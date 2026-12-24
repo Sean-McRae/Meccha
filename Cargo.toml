@@ -43,7 +43,9 @@ rustyline = { version = "=14.0.0", default-features = false, features = ["with-f
 # 0.8.0: the last release whose regex requirement fits the regex pin above.
 rxing = { version = "=0.8.0", default-features = false }
 serde = { version = "=1.0.217", features = ["derive"] }
-serde_json = { version = "=1.0.134", features = ["preserve_order"] }
+# unbounded_depth: CDP frames for deep documents (DOM.getDocument) nest past
+# serde_json's default 128 levels; cdp.rs bounds depth itself (WP1).
+serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
 # Browser GET /fetch: an aiohttp-shaped HTTP/1.1 client. All but
 # encoding_rs (Python's charset decoding) were already in the tree via reqwest.
 encoding_rs = "=0.8.35"

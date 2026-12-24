@@ -30,7 +30,7 @@
 //! | [`Wiring::add_teardown`] | `_teardown_screencast` | WP5 |
 //! | [`Wiring::add_on_stop`] | browser-use `BrowserStopEvent` inside `session.kill()` (HAR write) | WP6 |
 //! | [`Wiring::add_on_start`] | console capture, `install_dialog_handler`, HAR | WP6, WP3 |
-//! | [`Wiring::set_state_build`] | `get_browser_state_summary` (what `/tabs` runs first) | WP1 |
+//! | [`Wiring::set_state_build`] | `get_browser_state_summary` (what `/tabs` runs first) | WP1, WP6 |
 //! | [`Wiring::set_dialog`] | `_pyris_pending_dialog` | WP3 |
 //! | [`Wiring::set_keys`] | `valid_keys` | WP3 |
 //! | [`Wiring::set_stream_client`] | the `stream_client` recipe | WP5 |
@@ -54,6 +54,7 @@ mod live_tests;
 pub(crate) mod testkit;
 
 use super::capture::{self, BoxResolver, CaptureLinks};
+use super::dom::DomState;
 use super::net;
 use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router, ROUTES};
@@ -267,13 +268,47 @@ pub fn register_packages(r: &mut Router) {
     // WP6: /apis /downloads /console /fetch and /js /tabs /frames /focus;
     // `wrap_routes` puts bounded_read around them with the rest.
     net::register_with(r, |_route, h| bounded::raising(h));
+    // WP1: GET /state (and ?lite=1).
+    r.set("GET", "/state", handler(state_route));
     // The other packages' routes plug in here as they merge, e.g.:
-    //   crate::browser::dom::install(r);      // WP1: GET /state
     //   crate::browser::stream::install(r);   // WP5: /screencast /stream
+}
+
+/// WP1's GET /state, after browser-use's BrowserStateRequestEvent has
+/// reached WP6's downloads watchdog (the PDF check and security bounce
+/// every full state build triggers; not for `?lite=1`, nor while a JS
+/// dialog blocks the page and the build is skipped).
+async fn state_route(st: Arc<DaemonState>, req: Request) -> Response {
+    let lite = req
+        .query_get("lite")
+        .is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"));
+    let blocked = st
+        .ext::<DomState>()
+        .dialog_source()
+        .is_some_and(|d| super::pyfmt::truthy(&d.pending()));
+    if st.instance().is_some() && !lite && !blocked {
+        net::on_browser_state_request(&st).await;
+    }
+    bounded::from_dom(super::dom::pyris_index::state(st, req).await)
 }
 
 /// The merged packages' actions and hooks on a daemon's [`Wiring`].
 pub fn wire_packages(w: &Wiring) {
+    // WP1: the selector map of the last /state (`ActionCtx.index`, WP4's
+    // marks and clip_index), and browser-use's state build for WP6's /tabs
+    // (which fires the downloads watchdog, as browser-use's does).
+    w.set_index(Arc::new(|st: &Arc<DaemonState>| super::dom::index_source(st)));
+    w.set_state_build(Arc::new(|st: Arc<DaemonState>| {
+        Box::pin(async move {
+            if let Some(inst) = st.instance() {
+                super::dom::selector_map::get_browser_state_summary(&st, &inst)
+                    .await
+                    .map_err(net::PyException::runtime_error)?;
+            }
+            net::on_browser_state_request(&st).await;
+            Ok(())
+        })
+    }));
     // WP4: pyris_input's `screenshot`, replacing browser-use's.
     w.add_action_source(Arc::new(|| vec![Arc::new(capture::shot::ScreenshotAction) as Arc<dyn Action>]));
     // WP6: the watchdogs, HAR and console capture of a new session, and

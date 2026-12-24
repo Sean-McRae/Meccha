@@ -4,9 +4,9 @@
 //! headless Chromium. Every live test skips with a printed reason when no
 //! Chrome is found.
 
-use super::{install, lock, memory, wrap_routes, ControlState, Daemon, ProfileNaming, Wiring};
+use super::{install, lock, wrap_routes, ControlState, Daemon, ProfileNaming, Wiring};
 use crate::browser::daemon_state::DaemonState;
-use crate::browser::dispatch::{handler, Request, Response, Router};
+use crate::browser::dispatch::{Request, Router};
 use crate::browser::session::Browser;
 use crate::browser::traits::{Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec};
 use crate::browser::LaunchConfig;
@@ -190,30 +190,8 @@ pub fn actions() -> Vec<Arc<dyn Action>> {
     vec![Arc::new(Navigate), Arc::new(KeyPress), Arc::new(ViewportSize), Arc::new(Wait)]
 }
 
-/// Stand-in GET /state (WP1's real one builds the indexed DOM): url,
-/// title, browser_dead and memory_keys of the focused tab.
-pub async fn scaffold_state(st: Arc<DaemonState>, _req: Request) -> Response {
-    let Some(inst) = st.instance() else {
-        return Response::json(400, json!({"error": "no session; POST /start first"}));
-    };
-    let dead = st.session.lock().unwrap().browser_dead || !inst.is_alive();
-    let page = match inst.focused_page().await {
-        Ok(p) => p,
-        Err(e) => return Response::ok(json!({"ok": false, "browser_dead": dead, "error": e.to_string()})),
-    };
-    // The real build walks the whole DOM (tens of ms at least); a bound
-    // under that must be able to fire.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let url = page.evaluate("location.href").await.unwrap_or(Value::Null);
-    let title = page.evaluate("document.title").await.unwrap_or(Value::Null);
-    Response::ok(json!({
-        "ok": true, "url": url, "title": title, "browser_dead": dead,
-        "memory_keys": memory::memory_keys(&st), "state": "[1]<button>PLAIN BUTTON</button>"
-    }))
-}
-
-/// A daemon over `cfg` with the stand-in actions and GET /state, wrapped
-/// and locked exactly like [`super::compose`].
+/// A daemon over `cfg` with the stand-in actions (until WP2/WP3 land) and
+/// every merged package, wrapped and locked exactly like [`super::compose`].
 pub fn daemon(cfg: LaunchConfig, naming: ProfileNaming) -> Daemon {
     let state = DaemonState::new(Browser::new(cfg));
     *state.ext::<ControlState>().naming.lock().unwrap() = naming;
@@ -223,7 +201,6 @@ pub fn daemon(cfg: LaunchConfig, naming: ProfileNaming) -> Daemon {
     let mut r = Router::with_stubs();
     install(&mut r);
     super::register_packages(&mut r);
-    r.set("GET", "/state", handler(scaffold_state));
     wrap_routes(&mut r);
     r.set_middleware(lock::middleware());
     Daemon { state, router: r }

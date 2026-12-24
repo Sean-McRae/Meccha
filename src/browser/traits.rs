@@ -53,6 +53,36 @@ pub struct EnhancedNode {
     pub shadow_root_type: Option<String>,
     /// The serialized line text the model saw for this node, if useful.
     pub text: Option<String>,
+    // --- WP1 additions (additive): more `EnhancedDOMTreeNode` fields the
+    // browser-use actions read. `dom::DomState::node_for_index` gives the
+    // whole tree for walks (children, siblings, ancestors).
+    /// CDP `nodeName` (upper-case for HTML elements, case kept for SVG).
+    #[serde(default)]
+    pub node_name: String,
+    /// `snapshot_node.bounds` `[x, y, w, h]`: frame-local document
+    /// coordinates at capture time (dpr-scaled).
+    #[serde(default)]
+    pub snapshot_bounds: Option<[f64; 4]>,
+    /// `snapshot_node.computed_styles` (display, visibility, opacity, ...).
+    #[serde(default)]
+    pub computed_styles: Vec<(String, String)>,
+    /// `ax_node.role` / `ax_node.name`.
+    #[serde(default)]
+    pub ax_role: Option<String>,
+    #[serde(default)]
+    pub ax_name: Option<String>,
+    /// `ax_node.properties` in AX order (`null` value = Python None).
+    #[serde(default)]
+    pub ax_properties: Vec<(String, Value)>,
+    /// `get_all_children_text()`.
+    #[serde(default)]
+    pub children_text: String,
+    /// `xpath`.
+    #[serde(default)]
+    pub xpath: String,
+    /// `is_actually_scrollable`.
+    #[serde(default)]
+    pub is_actually_scrollable: bool,
 }
 
 impl EnhancedNode {

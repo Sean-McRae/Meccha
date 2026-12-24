@@ -92,6 +92,18 @@ pub fn raising(h: crate::browser::net::ReadHandler) -> Handler {
     })
 }
 
+/// WP1's handler result (`Result<Response, HandlerError>`) as a plain
+/// response for [`super::wrap_routes`]: its timeout is a raised
+/// `TimeoutError` (504), any other exception a raised one (500).
+pub fn from_dom(r: Result<Response, crate::browser::dom::pyris_index::HandlerError>) -> Response {
+    use crate::browser::dom::pyris_index::HandlerError;
+    match r {
+        Ok(resp) => resp,
+        Err(HandlerError::Timeout) => raised(ActionError::new("TimeoutError", "")),
+        Err(HandlerError::Exception { type_name, message }) => raised(ActionError::new(type_name, message)),
+    }
+}
+
 /// [`bounded_read`] around a package route on its own (outside
 /// [`super::wrap_routes`]), for a package that installs itself.
 pub fn bounded_route(h: crate::browser::net::ReadHandler) -> Handler {
@@ -203,6 +215,13 @@ where
     let resp = match outcome {
         Ok(resp) => match raised_parts(&resp) {
             None => resp,
+            // `except asyncio.TimeoutError` (the builtin TimeoutError since
+            // Python 3.11): a step inside the handler that timed out is a
+            // 504 like the bound itself.
+            Some((e, _)) if e.type_name == "TimeoutError" => {
+                best_effort_stop_loading(&state).await;
+                Response::json(504, timeout_body(&method, &path, t))
+            }
             Some((e, dead)) => {
                 best_effort_stop_loading(&state).await;
                 Response::json(500, failure_body(&state, &method, &path, &e, dead))
