@@ -543,7 +543,7 @@ async fn dispatch_inner(
     let coerced = coerce_params(reg.as_ref(), &name, &params);
     let ctx = match action_ctx(&state, inst, allowed).await {
         Ok(c) => c,
-        Err(e) if reg.names().iter().any(|n| *n == name) => return Err(wrap_action_error(&name, e)),
+        Err(e) if reg.names().contains(&name) => return Err(wrap_action_error(&name, e)),
         Err(_) => return Err(ActionError::value(format!("Action {name} not found"))),
     };
     reg.execute(&name, coerced, &ctx).await

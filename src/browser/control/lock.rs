@@ -168,16 +168,13 @@ pub fn owner_lock_middleware(state: &DaemonState, req: &Request) -> Option<Respo
     {
         return None;
     }
-    let Some(owner) = owner else {
-        return None;
-    };
+    let owner = owner?;
     if caller == owner {
         state.owner.lock().unwrap().owner_last_seen = Some(now());
         return None;
     }
-    if state.session.lock().unwrap().instance.is_none() {
-        return None;
-    }
+    // No session: nothing to protect yet.
+    state.session.lock().unwrap().instance.as_ref()?;
     let co_driver = state.owner.lock().unwrap().co_drivers.contains(&caller);
     if co_driver && !LIFECYCLE_ROUTES.contains(&req.path.as_str()) {
         return None;

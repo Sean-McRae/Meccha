@@ -729,27 +729,25 @@ fn sig((name, params): &(String, String)) -> String {
     }
 }
 
-/// The tool description: browse.md's opening in brief, every endpoint,
-/// every action with its params, the stream ops; `help` has the rest.
+/// The tool description: browse.md's opening in brief, every endpoint
+/// with its fields, every action and stream op by name. It goes out with
+/// every request, so it stays small; `help` has the parameters and the rest.
 pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut d = String::from(
-        "Drive a real Chrome browser (stealth context, trusted CDP mouse/keyboard/touch input) to accomplish a goal on the web \
-         end to end. `action` is an endpoint or an action name; `params` holds that endpoint's fields or that action's \
-         parameters; optional top-level `timeout` (seconds) bounds the call. The browser starts on first use and is shared by \
-         every agent in this process; each subagent gets its own tab. Read the page with state (act on [index]), look with shot \
-         (the image is shown to you), then act. Call action \"help\" first for the full contract: every parameter, the gotchas \
-         (stale indices, cross-origin frames, timed challenges) and recovery.\n\nEndpoints:\n",
+        "Drive a real Chrome (stealth, trusted CDP mouse/keyboard/touch input) to do a task on the web end to end. \
+         `action` is an endpoint or an action name, `params` its fields; top-level `timeout` (seconds) bounds the call. \
+         Starts on first use, shared by this process; each subagent gets its own tab. Read the page with state, act on \
+         its [index] numbers, look with shot (the image is shown to you). Call action \"help\" first: every action's \
+         parameters, the gotchas (stale indices, cross-origin frames, timed challenges) and recovery.\n\nEndpoints: ",
     );
-    for (name, params, what) in ENDPOINTS {
-        if params.is_empty() {
-            d.push_str(&format!("- {name}: {what}\n"));
-        } else {
-            d.push_str(&format!("- {name} {{{params}}}: {what}\n"));
-        }
-    }
-    let sigs: Vec<String> = action_signatures(reg).iter().map(sig).collect();
-    d.push_str(&format!("\nActions (any other action name): {}\n", sigs.join(", ")));
-    d.push_str(&format!("\nStream ops (action \"stream\", params {{op, ...}}): {}", STREAM_OPS.join(", ")));
+    let eps: Vec<String> = ENDPOINTS
+        .iter()
+        .map(|(name, params, _)| if params.is_empty() { name.to_string() } else { format!("{name}{{{params}}}") })
+        .collect();
+    d.push_str(&eps.join(", "));
+    let names: Vec<String> = action_signatures(reg).into_iter().map(|(name, _)| name).collect();
+    d.push_str(&format!("\n\nActions: {}", names.join(", ")));
+    d.push_str(&format!("\n\nStream ops (stream{{op,...}}): {}", STREAM_OPS.join(", ")));
     d
 }
 
@@ -799,9 +797,9 @@ pub fn tool_def() -> ToolDef {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "An endpoint (state, shot, js, tabs, ...) or an action name (navigate, click, key_press, ...); \"help\" returns the full contract."},
-                "params": {"type": "object", "description": "That endpoint's fields or that action's parameters, e.g. {\"url\": \"https://example.com\"} for navigate, {\"index\": 12} for click, {\"lite\": 1} for state."},
-                "timeout": {"type": "number", "description": "Seconds: an action's time limit (default 60) or a read's bound (default 25)."}
+                "action": {"type": "string", "description": "An endpoint (state, shot, js, ...) or action name (navigate, click, ...); \"help\" returns the full contract."},
+                "params": {"type": "object", "description": "Its fields or parameters, e.g. {\"url\": \"https://example.com\"} for navigate, {\"index\": 12} for click."},
+                "timeout": {"type": "number", "description": "Seconds: an action's limit (default 60) or a read's bound (default 25)."}
             },
             "required": ["action"]
         }),
@@ -997,7 +995,7 @@ mod tests {
         for op in STREAM_OPS {
             assert!(word(&d, op) && word(&h, op), "{op}");
         }
-        assert!(d.len() < 6000, "description is {} chars", d.len());
+        assert!(d.len() < 2000, "description is {} chars", d.len());
     }
 
     #[test]

@@ -201,6 +201,9 @@ pub async fn scaffold_state(st: Arc<DaemonState>, _req: Request) -> Response {
         Ok(p) => p,
         Err(e) => return Response::ok(json!({"ok": false, "browser_dead": dead, "error": e.to_string()})),
     };
+    // The real build walks the whole DOM (tens of ms at least); a bound
+    // under that must be able to fire.
+    tokio::time::sleep(Duration::from_millis(30)).await;
     let url = page.evaluate("location.href").await.unwrap_or(Value::Null);
     let title = page.evaluate("document.title").await.unwrap_or(Value::Null);
     Response::ok(json!({
