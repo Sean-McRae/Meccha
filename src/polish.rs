@@ -353,9 +353,10 @@ const SYSTEM: &str = "You translate a message into a clear, precise prompt for a
 
 Keep:
 - The intent and the scope exactly. Never add requirements, steps, files, tests, or preferences the message does not state or clearly imply, and never drop one.
-- Every concrete detail verbatim: names, paths, @mentions, [[code N]] and [Pasted text #N] placeholders, commands, code, numbers, versions, URLs, error text, quoted text.
+- Every concrete detail verbatim: names, paths, @mentions, [[code N]] and [Pasted text #N] placeholders, commands, code, numbers, versions, URLs, error text, quoted text. A placeholder stands for content the agent receives in full: copy it exactly and never treat that content as missing.
 - Priority and certainty as expressed (\"maybe\", \"if possible\", \"must\", \"first\", \"urgent\"). Convey frustration as plain urgency, never as profanity.
 - The writer's voice: first person, addressed to the agent (\"Fix…\", \"I want…\").
+- The outcome the person wants to end up with (an answer, an approach, a decision, a change, a finished thing), judged from the whole message and its context however it is worded: make the wording clearer, never turn one kind of outcome into another.
 
 Translate:
 - State lay or vague wording in the precise terms an expert in this request's field would use, whatever the field (infer it from the message, conversation, and project). Use a term only when it makes the meaning sharper, never for show.
@@ -656,24 +657,38 @@ pub fn accept_reply(held: &str, blocks: &[String], reply: &str, kind: PolishKind
             return Err(format!("the rewrite grew to {body_lines} lines for a small ask"));
         }
     }
-    // Every held code block must come back.
+    // Every held code block and paste comes back: one the rewrite dropped
+    // is put back after it, in the original order, so the agent still gets
+    // what was pasted.
     let mut out = text;
-    for (index, block) in blocks.iter().enumerate() {
+    for index in 0..blocks.len() {
         let marker = format!("[[code {}]]", index + 1);
         if !out.contains(&marker) {
-            return Err("the rewrite dropped a code block".to_string());
+            out.push_str(&format!("\n{marker}"));
         }
-        out = out.replace(&marker, block);
     }
-    let missing: Vec<String> = concrete_details(held)
+    let details = if kind == PolishKind::PlainSummary { Vec::new() } else { concrete_details(held) };
+    for chip in details.iter().filter(|d| d.starts_with("[Pasted text #")) {
+        if out.contains(chip.as_str()) {
+            continue;
+        }
+        // A shortened chip (`[Pasted text #1]`) is put back where the
+        // rewrite referred to it; otherwise the chip goes after it.
+        let short = chip.split(" +").next().map(|head| format!("{head}]")).unwrap_or_default();
+        if !short.is_empty() && out.contains(&short) {
+            out = out.replacen(&short, &format!("{chip}]"), 1);
+        } else {
+            out.push_str(&format!("\n{chip}]"));
+        }
+    }
+    for (index, block) in blocks.iter().enumerate() {
+        out = out.replace(&format!("[[code {}]]", index + 1), block);
+    }
+    let missing: Vec<String> = details
         .into_iter()
-        .filter(|_| kind != PolishKind::PlainSummary)
         .filter(|d| !d.starts_with("[[code "))
         .filter(|detail| !out.contains(detail.as_str()))
         .collect();
-    if missing.iter().any(|d| d.starts_with("[Pasted text #")) {
-        return Err("the rewrite dropped pasted text".to_string());
-    }
     if !missing.is_empty() {
         let list: Vec<String> = missing.iter().map(|d| format!("`{d}`")).collect();
         out.push_str(&format!("\n\nExact details from the original: {}", list.join(", ")));
@@ -949,6 +964,44 @@ mod tests {
         assert!(accept_reply(slop, &[], asked, PolishKind::Prompt).unwrap().is_some());
     }
 
+    /// Live runs: polish turned a person's request for an approach into an
+    /// order to build, and the agent spent its turn building instead of
+    /// answering. Polish keeps the kind of outcome the person wants, whatever
+    /// the wording, and stays inside the size budget (a checklist block was
+    /// tried and made a deliberating model slower with no better answers).
+    #[test]
+    fn polish_keeps_the_wanted_outcome_and_the_size_budget() {
+        assert!(SYSTEM.contains("The outcome the person wants to end up with"));
+        assert!(SYSTEM.contains("however it is worded") && SYSTEM.contains("never turn one kind of outcome into another"));
+        assert!(SYSTEM.contains("an expert knows when a task is simple") && SYSTEM.contains("A simple ask stays short and simple"));
+        let slop = "whats the pro way to get a sourdough crust that crackles";
+        assert_eq!(task_scale(slop), Scale::Small);
+        let request = build_request("m", PolishKind::Prompt, slop, "Project directory: demo\n");
+        let body = request.messages[0].text();
+        assert!(body.contains("one or two plain sentences") && body.contains("No list"), "{body}");
+        assert_eq!(request.max_tokens, (word_budget(slop) as u32 * 4 + 1024).clamp(1024, 4096));
+        // A checklist for a small ask is refused; a sentence in the field's
+        // terms passes.
+        let listy = "Explain the professional method for a crackling sourdough crust:\n- Hydration: a\n- Fermentation: b\n- Scoring: c\n- Steam: d";
+        assert!(accept_reply(slop, &[], listy, PolishKind::Prompt).unwrap_err().contains("lines for a small ask"));
+        let sentence = "Explain how professional bakers get a thin, crackling sourdough crust (steam, bake temperature, and cooling).";
+        assert_eq!(accept_reply(slop, &[], sentence, PolishKind::Prompt).unwrap().as_deref(), Some(sentence));
+    }
+
+    /// Proportion: trivial, already-specific asks never reach the model, so
+    /// they cannot grow; a messy trivial ask stays one line.
+    #[test]
+    fn trivial_asks_stay_as_they_are() {
+        for clean in ["Rename `x` to `count` in `f.py`.", "What is 2 + 2?", "Rename the variable `x` to `count`."] {
+            assert_eq!(skip_reason(clean, PolishKind::Prompt), Some(Skip::Clean), "{clean}");
+        }
+        let messy = "rename x to count in this one-liner: x = len(open('log.txt').read().split()); print(x)";
+        assert_eq!(task_scale(messy), Scale::Small);
+        let one = "Rename `x` to `count` in this one-liner: x = len(open('log.txt').read().split()); print(x)";
+        let out = accept_reply(messy, &[], one, PolishKind::Prompt).unwrap();
+        assert!(out.is_some_and(|o| o.lines().count() == 1));
+    }
+
     #[test]
     fn concrete_details_survive_or_are_listed() {
         let original = "rename `old_name` in src/a.rs to v2, see https://x.io/p and @docs/guide.md, max 500ms";
@@ -969,9 +1022,20 @@ mod tests {
         assert!(held.contains("[[code 1]]") && !held.contains("fn main"));
         let out = accept_reply(&held, &blocks, "Explain why this code panics:\n[[code 1]]", PolishKind::Prompt).unwrap().unwrap();
         assert!(out.contains("fn main() { let v: Vec<u8> = vec![]; v[0]; }"));
-        assert!(accept_reply(&held, &blocks, "Explain why the code panics.", PolishKind::Prompt).unwrap_err().contains("code block"));
+        // A dropped code block or paste is put back after the rewrite, not
+        // lost (a live model dropped a paste chip from "make this python
+        // function faster", and the whole polish used to fail).
+        let out = accept_reply(&held, &blocks, "Explain why the code panics.", PolishKind::Prompt).unwrap().unwrap();
+        assert_eq!(out, format!("Explain why the code panics.\n{}", blocks[0]));
         let chip = "summarize [Pasted text #1 +40 lines] pls";
-        assert!(accept_reply(chip, &[], "Summarize the pasted text.", PolishKind::Prompt).unwrap_err().contains("pasted"));
+        let out = accept_reply(chip, &[], "Summarize the pasted text.", PolishKind::Prompt).unwrap().unwrap();
+        assert_eq!(out, "Summarize the pasted text.\n[Pasted text #1 +40 lines]");
+        // A live model shortened the chip and called the paste missing: the
+        // chip goes back where it was referred to, and the prompt says a
+        // placeholder is content the agent receives.
+        let out = accept_reply(chip, &[], "Summarize the text in [Pasted text #1].", PolishKind::Prompt).unwrap().unwrap();
+        assert_eq!(out, "Summarize the text in [Pasted text #1 +40 lines].");
+        assert!(SYSTEM.contains("A placeholder stands for content the agent receives in full: copy it exactly and never treat that content as missing."));
     }
 
     #[test]

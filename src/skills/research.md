@@ -112,22 +112,22 @@ hypotheses for the failure and test each.
 - If it exists, cite it and build on it. If you found nothing, say what you
   searched ("no match in N searches of X, Y, Z"), not that it is new.
 
-## 7. Domain starting points (examples, not limits)
+## 7. Find the field's starting points
 
-- Security: advisories and CVEs for the target, recent fix commits and their
-  diffs, the project's bug tracker and fuzzers, write-ups of past bugs in the
-  same component. Build with sanitizers and assertions, reproduce a known bug,
-  then hunt its variants. Stay within the authorized scope.
-- Games, 3D, media: the engine's docs, samples and scripting API, talks and
-  post-mortems from people who shipped similar work, technique breakdowns
-  (sculpting, retopology, shaders, animation). Prototype the core loop or one
-  asset before scaling.
-- ML and data: the paper, its official code and its baselines; reproduce the
-  baseline metric on a small subset, then vary one factor.
-- Systems and performance: the spec, the source, existing benchmarks; measure
-  before and after every change.
-- Math and science: a survey or textbook for definitions, then recent papers;
-  check results with code, a solver or a proof checker.
+Every field has its own front door; find it instead of assuming it. Ask what
+an experienced practitioner of this field opens first, and look for:
+
+- its authoritative references: specifications, standards, official
+  documentation, the canonical textbook or survey;
+- its record of what went wrong: bug trackers, advisories, errata,
+  post-mortems, failed attempts and why they failed;
+- its reference work: reference implementations, official samples,
+  benchmarks, finished work its practitioners hold up as excellent;
+- its instruments: the tools the field checks results with. Set them up and
+  reproduce one known result before scaling;
+- its people: talks and write-ups by those who do this work best.
+
+Stay within the scope you are authorized for.
 
 ## 8. Record what you learned
 

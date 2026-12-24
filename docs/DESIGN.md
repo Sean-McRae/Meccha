@@ -600,6 +600,17 @@ never a guess.
   inflated, and so is one that adds headings or turns a small ask into a
   list. "Better" means better at what already exists: a vague ask never
   becomes licence for new features.
+- The outcome the person wants to end up with (an answer, an approach, a
+  decision, a change, a finished thing) is kept, read from the whole
+  message and its context however it is worded: polish only makes the
+  wording clearer. Two live runs had turned a request for an approach into
+  an order to build ("Design and build…", "Redesign the landing page…"), and
+  the agent spent its turn building or hunting for files instead of
+  answering. Supplying the field's standards is the agent's job (the expert
+  stance below), not polish's: an experiment that added a per-stage
+  checklist block to polished prompts made a deliberating model 3–15×
+  slower (a two-paragraph story went from 11 s to 157 s) without better
+  answers, and was removed.
 - Skipped without a model call: slash commands, `!` and `#` lines, short
   replies (`yes`, `continue`, `2`), messages that are already well formed
   and specific (`looks_clean`), and messages over 12,000 characters. Vague
@@ -619,8 +630,10 @@ never a guess.
   typed. The transcript viewer shows both.
 - Fenced code is held out of the translation (`[[code N]]`) and put back
   verbatim; paste chips stay collapsed while it runs and are expanded
-  after. A reply that drops a code block or a paste is rejected. Any other
-  missing detail is appended as `Exact details from the original: …`.
+  after. A code block or paste the reply dropped is put back after it, in
+  the original order (a live model dropped the chip of a pasted function,
+  and the whole polish used to fail). Any other missing detail is appended
+  as `Exact details from the original: …`.
 - Steers typed during a turn, `/quick` requests and messages to a sleeping
   daemon mission are polished the same way when they are delivered. The
   translation has a 10-second budget there, and there is no preview. Under the
@@ -1266,15 +1279,43 @@ research in Rust so every model, however slow, gets the same help
 (`src/research/`). Research runs inline by default; each research step names
 the plan step it changes or says "no change".
 
-### Researcher stance
+### Expert and researcher stance
 
-The system prompt's `# Research like a scientist` section (about 2 KB, in
-the cached prefix; `context::tests` holds it to 2,200 bytes and the bare
-default prompt to 16,500) makes research the agent's normal way of closing
-gaps, in proportion:
+The system prompt's `# Research like a scientist` section (about 3.2 KB,
+in the cached prefix; `context::tests` holds it to 3,250 bytes and the bare
+default prompt to 17,500) makes being the field's expert the agent's
+identity on every request, and research its normal way of closing gaps, in
+proportion. Its first bullet alone carries the expert identity, the whole-pipeline
+walk, proportion and the research stance, because small model tiers
+condense the section to that bullet (`models::tier::apply_to_prompt`); the
+heading is unchanged so the tier table still finds it:
 
-- Gaps are normal; the internet, the machine and subagents close them. Never
-  guess or settle for a shallower approach because something is unfamiliar.
+- On every request the agent is the expert in the room: it brings the
+  judgment, standards and vocabulary of the field's best practitioners, so
+  the person never needs to know them. There is no gate on "craft" work, no
+  list of fields and no trigger phrasing; the model infers the field.
+- Completeness before depth (step-back prompting, generated knowledge,
+  Plan-and-Solve): first walk the field's whole pipeline from preparation to
+  finishing, name each stage's fundamentals even when they seem obvious, and
+  spread depth evenly before going deep on one part. The owner's trigger
+  was an answer that opened with one clever insight and skipped whole
+  stages.
+- Proportion is explicit, thinking included: small work gets that judgment
+  silently, a short answer and no checklist deliberation; the plan is
+  settled quickly and a real check, not longer deliberation, confirms it
+  (reasoning models overthink easy work, 2412.21187; a live python ask
+  spent 19k thinking tokens without a tool call).
+- An expert knows the limits of what they know, which ties the identity to
+  research: gaps are normal; the internet, the machine and subagents close
+  them. Never guess or settle for a shallower approach because something is
+  unfamiliar.
+- The second bullet: supply the field's standards and terms wherever the
+  person has not, in proportion, and check the plan or result against the field's checklist before
+  presenting it (TICK/STICK, Self-Refine). Deliver what the person wants to
+  end up with (an answer, an approach, a decision, a change, a finished
+  thing), read from the whole message however it is worded. No persona
+  block: expert personas alone do not raise accuracy; the generated,
+  task-specific pipeline and checklist do.
 - Decide fast. Familiar, small or local work needs no research. Triggers are
   observable signals, not felt confidence: an unfamiliar domain, API, tool or
   version; exact numbers, dates or niche facts; the same error after one
@@ -1296,15 +1337,60 @@ gaps, in proportion:
 
 No gate enforces any of this: the harness adds no research triggers,
 detectors or nudges. Every subagent's prompt gets one line of the same
-stance (`context::SUBAGENT_RESEARCH_NOTE`: research instead of guessing,
-build on prior work, report sources and where it left off), which reaches
+stance (`context::SUBAGENT_RESEARCH_NOTE`: work as the field's expert, in
+proportion, fundamentals before clever moves, in the field's terms; research
+instead of guessing, build on prior work, report sources and where it left
+off), which reaches
 org workers, brainstorm generators and investigators. The researcher
 subagent runs the loop on one question and returns the answer, the plan step
 it changes, findings as `claim — "quote" — URL`, where prior work left off
 and the most promising extensions, caveats and open questions; it has
 FieldNotes. The security auditor starts from seeds: advisories, past bugs
 and their fix commits, sibling code paths. Sources and ranking:
-`~/src-ref/wave3/researcher.md`.
+`~/src-ref/wave3/researcher.md`; for the expert stance,
+`~/src-ref/wave3/expert-craft.md`. The hidden mission rubric
+(`autonomy::rubric`) checks each criterion the way a demanding
+professional of its field would, supplying the field's standards where the
+criterion states none: the stages of its pipeline that the result involves,
+fundamentals first, each checkable in the artifact.
+
+### Refusals
+
+Every refusal of a tool call ends with one shared sentence
+(`ui::DENIAL_GUIDANCE`): it is the user's decision about the action, not
+about the tool, the same check applies whichever tool, script or agent
+attempts it (true by construction: Script and BestOf go through
+`guarded_call`, Terminal is checked as Bash, subagents never widen the
+parent's mode), so the agent does not probe for another route; it continues with what is allowed, delivers
+the result, and says plainly what could not be run or checked. That covers
+a deny rule or `dontAsk` (`ui::rule_denial_message`), a session that cannot
+ask (`ui::unattended_denial_message`, still naming what runs without
+approval), the user's no in the dialog (`ui::denial_message`), the same
+paths inside Script and BestOf (`tools::registry::guarded_call`), and held
+actions the user denies or that fail their re-check (daemon and talk). It
+is text only: no gate, detector or retry limit was added, and what is
+permitted is unchanged. Live trigger: a run refused Bash tried Terminal,
+Script and a subagent for the same command and used up its turn.
+
+### Expert playbook
+
+The `expert` skill ships in the binary (`src/skills/expert.md`, listed as
+`- expert (built in): …`, replaced by any skill file named `expert`) and
+holds the fuller method so the system prompt stays small: read the ask as
+the expert would (field, deliverable, likeliest reading, the field's
+standards supplied where none are stated, the outcome the person wants
+however it is worded), walk the field's whole pipeline (preparation to
+finishing; fundamentals, then advanced moves; every stage's fundamentals
+named, depth spread evenly before going deep), write the professional checklist
+(yes/no checks a demanding reviewer would apply, plus the field's known
+failure modes; a few for a small job, GoalUpdate criteria for long work),
+close the gaps (research the stages that depend on current tools or
+practice, find reference work and what makes it good, FieldNotes), build
+stage by stage from a cheap version, check against the checklist and once
+as the field's harshest critic, and present like an expert (result first,
+techniques by their field terms, one line per stage when the person wants
+an approach, what would raise the bar further). Small work gets the
+judgment silently. It names no field.
 
 ### Research playbook
 
@@ -1322,8 +1408,10 @@ iterations, where prior work stops, extension and combination, the model
 writing inputs for classical tools), a hypothesis log on the Memory
 question and dead-end registers (checks the agent did not write for the
 occasion, never weakened; three hypotheses when stuck), novelty checks by
-purpose, mechanism and evaluation, domain starting points (security, games
-and 3D, ML, systems, math), field notes, building missing capabilities
+purpose, mechanism and evaluation, the field's starting points (what a
+practitioner opens first: authoritative references, the record of what went
+wrong, reference work, the field's instruments, its best people; no list of
+fields), field notes, building missing capabilities
 (`{skills_dir}` is filled with the user's skills directory), and reporting.
 
 ### Field notes

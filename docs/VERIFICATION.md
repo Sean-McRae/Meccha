@@ -19,6 +19,61 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — expert by default
+
+The trigger: the owner asked mech how to build a hyper realistic snow globe. The answer had clever late-stage tricks (glass IOR and fake dispersion, subsurface snow, caustics, negative fill, AgX, OptiX) but skipped what any 3D artist covers first: bevels and subdivision, procedural modeling, a PBR workflow, glass transmission, emissive lighting and soft shadows, a particle system, depth of field, bloom and grading. The person should never need those words. Research notes and sources: `~/src-ref/wave3/expert-craft.md`. In short, expert personas alone do not raise accuracy (Zheng et al.; Wharton "Playing Pretend"). What helps is stepping back to principles first (Step-Back, generated knowledge, Plan-and-Solve) and checking against a task-specific checklist (TICK/STICK, RLCF, Rubrics as Rewards, Self-Refine). Overthinking work (2412.21187) shows reasoning models spend far more tokens than easy work needs.
+
+Nothing keys on a phrasing, a quality word or a field: no keyword lists, no per-domain tables, no classifier.
+
+- **Stance** (`src/context.rs`). The `# Research like a scientist` heading is unchanged, so the model tiers that condense it to its first bullet still find it. That bullet carries the whole stance on its own: on every request the agent is the expert in the room, scaled to the work; small work gets that judgment silently (a short answer, no deliberating over checklists); work with stages gets the field's whole pipeline walked first, preparation to finishing, each stage's fundamentals named even when they seem obvious, depth spread evenly before going deep; the plan is settled quickly and a real check, not longer deliberation, confirms it; an expert knows the limits of what they know, so the research stance follows. The second bullet: supply the field's standards and terms wherever the person has not, in proportion, check against the field's checklist before presenting, and deliver what the person wants to end up with (an answer, an approach, a decision, a change, a finished thing) however it is worded. The stance is 3,222 bytes (2,373 before this work; budget 3,250); the bare prompt is 17.3k (budget 17,500).
+- **Expert playbook** (`src/skills/expert.md`, built in, `Skill expert`): size it first; read the ask as the expert would; walk the field's whole pipeline; write the professional checklist; close gaps from current sources; build stage by stage; check before presenting; present in the field's terms. Subagents get the stance in their one-line note (`SUBAGENT_RESEARCH_NOTE`). The hidden mission rubric checks each criterion the way a demanding professional of its field would. The research playbook's per-domain starting points became field-agnostic ones.
+- **Polish** (`src/polish.rs`) keeps the outcome the person wants, judged from the whole message however it is worded, and only makes the wording clearer. A dropped or shortened paste chip or code block is put back instead of failing the polish, and the prompt says a placeholder is content the agent receives. A first version also wrote a per-stage "quality bar" block into polished prompts; it was removed (see round 1).
+- **Refusals** (`src/ui.rs` `DENIAL_GUIDANCE`): every refusal path (deny rule or `dontAsk`, a session that cannot ask, the user's no, the same inside Script and BestOf, held actions denied or refused on re-check) ends with one sentence: the decision is about the action, not the tool; the same check applies whichever tool, script or agent attempts it; continue with what is allowed, deliver, and say what could not be run or checked. Text only: no gate, detector or retry limit, and nothing permitted changed.
+
+### Live runs on Arcane (`crucible`), interactive TUI in tmux, polish on, `--permission-mode dontAsk`
+
+Each run had a 200-second cap and ran in its own empty scratch directory. Run outputs, reference checklists and research notes were kept out of the agent's reach, and each run's session was removed before the next. (The first landing-page "before" run found and read the checklist while hunting the machine; it was discarded and re-run isolated.) Coverage is scored against checklists written before the runs (1 = named in the field's terms, 0.5 = vague): F = fundamentals, A = advanced moves.
+
+Round 1 (12 runs) compared the 0.9.0 baseline with the first version, which had the quality bar:
+
+| Prompt | Before | Round 1 (with quality bar) |
+|---|---|---|
+| snow globe, "hyper realistic", asked as a question | Polish turned the question into "Design and build…"; the agent researched glycerin viscosity: no answer in 200 s | 85 s, `Skill expert`, both pipelines: digital 11.5/18 |
+| landing page "look professional", asked as a question | Polish: "Redesign the landing page…"; the agent hunted the disk: no answer | 61 s, 12/17 |
+| "make this python function faster" + pasted O(n²) duplicate finder | Polish failed (dropped paste); 31 s, 7/11, claimed a test "verified" that never ran | Two runs, no answer in 200 s: 16k tokens of deliberation, then Bash, Terminal, Script and a subagent tried after a denial |
+| "write a scary short story opening, 2 paragraphs" | 11 s, 11.5/13 | 157 s (55k characters of thinking), 13/13 |
+| "rename x to count in this one-liner: …" | 13 s, 5/5 | 11 s, 5/5 |
+
+The quality bar raised polish latency from 3–5 s to 7–13 s and made a deliberating model several times slower, so it was removed; the stance was tightened and the refusal sentence added.
+
+Round 2 (6 runs) is what ships, except where noted. Polish took 3 s in every run.
+
+| Prompt | Result |
+|---|---|
+| "write a scary short story opening, 2 paragraphs" | **35 s**, F 8/8, A 4.5/5 = **12.5/13**, exactly two paragraphs (with a title). Before: 11 s, 11.5/13; round 1: 157 s. |
+| "make this python function faster" + the same paste (two runs; the second after the proportion reorder) | **No answer in 200 s, both runs**: 17–19k tokens of thinking, no tool call. A regression against the 31 s baseline. The second polish also wrote "the pasted text was not included" as an open question; the placeholder rule and shortened-chip restore were added after it. The "settle the plan quickly; a real check, not longer deliberation, confirms it" clause was added after both runs and is **not live-verified**. |
+| "rename x to count in this one-liner: …" | **11 s**, sent as typed, code plus one sentence: **5/5**. |
+| "i want a snow globe render that looks totally real, whats the plan" (new wording) | Polish kept it a plan request. A six-stage plan came first (Cycles, glass IOR 1.45 with liquid volume, flakes and settled snow, HDRI with soft key/fill/rim and caustics, 85 mm with shallow DOF, test-render loop, denoised final with bloom and grain): F 5.5/11, A 3/7 = **8.5/18**, still missing bevels/subdivision, a PBR set, imperfections and grading. The agent then set out to render; after the Bash denial (this run had the first refusal wording) it tried Terminal, Script and Browser: **timed out at 200 s**. The "same check applies whichever tool" wording was written after this run and is not live-verified. |
+| "my podcast sounds kinda amateur compared to the big ones, what should i be doing" (new field, new wording) | Polish kept the question and named the stages (recording, editing, mixing, mastering). The agent went to the platform loudness specifications (Apple, Spotify) first, then stopped at 39 s on the exfiltration guard's approval prompt for its WebFetch (merged security work; nobody answered in `dontAsk`). **No answer to score.** |
+
+Takeaways:
+- Both quality-word asks asked as questions went from no answer to stage-by-stage answers in round 1, mostly from keeping the outcome the person wanted. The reworded snow globe kept its outcome too, but its plan scored lower than round 1's and the agent chose to build rather than stop at the plan.
+- The story is 4.5× faster than round 1 with no loss of craft. The trivial ask stayed trivial. Polish is back to 3 s.
+- Not yet solved: the python ask (deliberation with no tool call), and a model that keeps looking for another route after a refusal. The fixes for both are untested live; the budget of 6 runs was spent.
+
+Tests: `polish::tests::polish_keeps_the_wanted_outcome_and_the_size_budget`, `trivial_asks_stay_as_they_are`, `code_blocks_are_held_out_of_the_translation_and_restored` (dropped and shortened pastes restored), `context::tests::the_research_stance_is_in_the_prompt_and_both_stay_within_budget`, `the_expert_playbook_ships_in_the_binary_and_works_for_any_field`, `autonomy::rubric`, and one per refusal path: `agent::tests::every_refusal_in_the_loop_says_it_is_about_the_action_not_the_tool` (mock model; deny rule and unattended Ask; the file is still not written), `tools::registry::tests::nested_refusals_say_it_is_about_the_action_not_the_tool`, `ui::denial_tests::the_users_no_says_it_is_about_the_action_and_to_deliver_what_is_allowed`, `daemon::server::attend::held_note_tests::a_denied_held_action_says_the_decision_is_about_the_action`, `agent::talk_tests::a_held_action_the_user_denies_tells_the_agent_not_to_seek_it_another_way`, `an_approval_from_the_inbox_is_checked_again_before_it_runs`.
+
+**Final wording, live** (merged tree with the egress fix, debug build, Arcane `crucible`, one run each unless noted, `dontAsk`, so shell commands were refused). The two rounds above were run before the last wording change ("settle the plan quickly and let a real check, not longer deliberation, confirm it"):
+
+| Prompt | Result |
+|---|---|
+| "make this python function faster" + pasted code | Without this change, headless: 23 s, but the order of the result changed (`[a, b, b, a]` gave `[b, a]`) while the answer said it had not. With it: 45 s headless and 93 s in the TUI, order kept, unhashable items handled, and both said what could not be run. After a refusal it did not try another tool for the same command. |
+| "need a snow globe scene in 3d that people would swear is a photo. give me the plan, dont make it yet" (new wording) | 79 s, about 15/18 on the checklist written before any run (the original answer: 5.5). Missing: bevels, subsurface scattering in the snow. |
+| "my podcast sounds kinda amateur compared to the big ones, what should i be doing" (a field and wording no change was tuned on) | 67 s, room to loudness in order of impact, sources checked, no approval prompt. |
+| "write a scary short story opening, 2 paragraphs" | 9 s, two paragraphs. |
+
+Single runs on one model: they show the regressions are gone, not an average.
+
 ## Unreleased — code intelligence tools
 
 Branch `code-tools` (on ux-overhaul; `models` 4328ef2 and ux-overhaul 27e0d08, with security, merged in). Design: `docs/DESIGN.md` → Code intelligence; research: `/home/wsl/src-ref/wave3/tools.md` items #1, #2, #4, #8, #11–#13, #18 and the checkpoint and dependency-source extras. No model API or shared server was used: every test runs against fakes, local tools or the mock provider.
