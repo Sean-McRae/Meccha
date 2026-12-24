@@ -147,6 +147,12 @@ pub struct Settings {
     /// Missions and the absent human (`"missions": {"questionDeadlineSecs": 300, ...}`).
     #[serde(default)]
     pub missions: crate::mission::MissionSettings,
+    /// Notifications (`"notify": {"channel": "auto", "when": "away", …}`).
+    #[serde(default)]
+    pub notify: crate::alerts::NotifyPrefs,
+    /// Window title and taskbar progress (`"terminal": {"title": true, "progress": "auto"}`).
+    #[serde(default)]
+    pub terminal: crate::term_status::TerminalSettings,
     /// Talk, the message store (`"talk": {"nudgeAfterMinutes": 30}`).
     #[serde(default)]
     pub talk: crate::talk::TalkSettings,
@@ -193,6 +199,8 @@ impl Settings {
         self.memory.merge(other.memory);
         self.missions.merge(other.missions);
         self.org.merge(other.org);
+        self.notify.merge(other.notify);
+        self.terminal.merge(other.terminal);
         self.talk.merge(other.talk);
         self.tools.merge(other.tools);
         self.sandbox.merge(other.sandbox);

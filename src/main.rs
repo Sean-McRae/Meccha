@@ -1766,11 +1766,10 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
             print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission stopped", None, &id.chars().take(8).collect::<String>(), color));
             Ok(0)
         }
-        DaemonAction::Freeze => {
-            let answer = client::request(&state_dir, &json!({"op": "freeze"})).map_err(|_| not_running())?;
-            let stopped = answer.get("stopped").and_then(Value::as_u64).unwrap_or(0);
-            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Missions frozen", None, &format!("{stopped} stopped"), color));
-            println!("{}", cli_out::muted("  Each stays stopped until you resume it · meccha daemon resume <id>", color));
+        DaemonAction::Resume { id } if id == "all" => {
+            let count = client::all_missions(&state_dir, false).map_err(|_| not_running())?;
+            let line = if count == 0 { "Nothing was paused".to_string() } else { format!("Resumed {count} mission{}", if count == 1 { "" } else { "s" }) };
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
             Ok(0)
         }
         DaemonAction::Resume { id } => {
@@ -1779,7 +1778,124 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
             print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission resumed", None, &id.chars().take(8).collect::<String>(), color));
             Ok(0)
         }
+        // `freeze` is `pause` for every mission, under the name people reach
+        // for in a hurry.
+        DaemonAction::Freeze => Box::pin(run_daemon(DaemonAction::Pause { id: None }, color)).await,
+        DaemonAction::Pause { id } => match id.filter(|id| id != "all") {
+            None => {
+                let count = client::all_missions(&state_dir, true).map_err(|_| not_running())?;
+                let line = if count == 0 { "Nothing to pause".to_string() } else { format!("Paused {count} mission{}", if count == 1 { "" } else { "s" }) };
+                print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
+                if count > 0 {
+                    println!("{}", cli_out::muted("  meccha daemon resume all", color));
+                }
+                Ok(0)
+            }
+            Some(id) => {
+                let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
+                client::request(&state_dir, &json!({"op": "pause", "id": id}))?;
+                print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission paused", None, &id.chars().take(8).collect::<String>(), color));
+                println!("{}", cli_out::muted("  meccha daemon resume all", color));
+                Ok(0)
+            }
+        },
     }
+}
+
+/// `meccha inbox | answer | approve | deny`: what needs you, answered from
+/// any shell (or a phone running one).
+fn run_inbox(command: CliCommand, color: bool) -> Result<i32> {
+    use meccha::daemon::client;
+    let state_dir = meccha::daemon::state_dir();
+    let not_running = || anyhow!("the daemon is not running · start it with `meccha daemon start`");
+    let short = |id: &str| id.chars().take(8).collect::<String>();
+    match command {
+        CliCommand::Inbox { json } => {
+            let items = match client::attention(&state_dir) {
+                Ok(items) => items,
+                Err(_) if json => {
+                    print_json(&json!({"running": false, "items": []}));
+                    return Ok(1);
+                }
+                Err(_) => {
+                    print!("{}", cli_out::check_row(cli_out::Check::Info, "Daemon not running", None, "", color));
+                    println!("{}", cli_out::muted("  Nothing can need you · start missions with `meccha mission \"<goal>\"`", color));
+                    return Ok(1);
+                }
+            };
+            if json {
+                print_json(&json!({"running": true, "items": items}));
+                return Ok(0);
+            }
+            print!("{}", inbox_text(&items, chrono::Utc::now(), color));
+            Ok(0)
+        }
+        CliCommand::Answer { mission, question, answer } => {
+            let id = resolve_mission_id(&state_dir, &mission).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
+            let text = answer.join(" ");
+            client::request(&state_dir, &json!({"op": "answer", "id": id, "q": question, "text": text}))?;
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Answered {}", question.to_uppercase()), None, &format!("{} · {text}", short(&id)), color));
+            Ok(0)
+        }
+        CliCommand::Approve { mission, held } => decide_held(&state_dir, &mission, &held, true, color),
+        CliCommand::Deny { mission, held } => decide_held(&state_dir, &mission, &held, false, color),
+        _ => Ok(0),
+    }
+}
+
+fn decide_held(state_dir: &Path, mission: &str, held: &str, approve: bool, color: bool) -> Result<i32> {
+    use meccha::daemon::client;
+    let id = resolve_mission_id(state_dir, mission)
+        .map_err(|e| if client::running(state_dir) { e } else { anyhow!("the daemon is not running · start it with `meccha daemon start`") })?;
+    let decision = if approve { "approve" } else { "deny" };
+    client::request(state_dir, &json!({"op": "held", "id": id, "h": held, "decision": decision}))?;
+    let line = if approve { format!("Approved {}", held.to_uppercase()) } else { format!("Denied {}", held.to_uppercase()) };
+    let detail = if approve { "it runs once" } else { "it will not run" };
+    print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, &format!("{} · {detail}", id.chars().take(8).collect::<String>()), color));
+    Ok(0)
+}
+
+/// `meccha inbox` in the command-line grammar: one row per item, the
+/// command that answers it under it.
+fn inbox_text(items: &[meccha::attention::Item], now: chrono::DateTime<chrono::Utc>, color: bool) -> String {
+    let needing: Vec<&meccha::attention::Item> = items.iter().filter(|i| i.needs_you()).collect();
+    let review: Vec<&meccha::attention::Item> = items.iter().filter(|i| i.kind == meccha::attention::Kind::Review).collect();
+    if needing.is_empty() && review.is_empty() {
+        return cli_out::check_row(cli_out::Check::Ok, "Nothing needs you", None, "", color);
+    }
+    let mut parts = Vec::new();
+    if !needing.is_empty() {
+        parts.push(format!("{} need{} you", needing.len(), if needing.len() == 1 { "s" } else { "" }));
+    }
+    if !review.is_empty() {
+        parts.push(format!("{} ready for review", review.len()));
+    }
+    let mut out = cli_out::title(&format!("Inbox · {}", parts.join(" · ")), color);
+    let name_w = needing.iter().chain(&review).map(|i| meccha::theme::str_width(&i.agent)).max().unwrap_or(0).min(16);
+    let width = cli_out::layout_width().unwrap_or(100);
+    for item in needing.iter().chain(&review) {
+        let name = meccha::theme::pad_visible(&meccha::theme::truncate_visible(&item.agent, name_w), name_w);
+        let mut text = item.headline(now);
+        if let Some(since) = item.since_time() {
+            let waited = (now - since).num_seconds();
+            if waited >= 60 && item.needs_you() {
+                text.push_str(&format!(" · waiting {}", meccha::mission::short_duration(waited)));
+            }
+        }
+        let glyph = meccha::theme::paint_hex(if item.needs_you() { meccha::theme::LAVENDER } else { meccha::theme::SUCCESS }, item.glyph(), color);
+        let room = width.saturating_sub(4 + name_w + 2);
+        out.push_str(&format!("  {glyph} {name}  {}\n", meccha::theme::truncate_visible(&text, room)));
+        let reply = match item.kind {
+            meccha::attention::Kind::Question => item.reply_command().map(|r| format!("{r} <answer>")),
+            meccha::attention::Kind::Held => item.reply_command().map(|r| format!("{r} · or deny")),
+            meccha::attention::Kind::Review => Some("open `meccha` here, then /diff mission".to_string()),
+            _ => item.reply_command(),
+        };
+        if let Some(reply) = reply {
+            out.push_str(&format!("    {}{}\n", " ".repeat(name_w + 2), cli_out::muted(&reply, color)));
+        }
+    }
+    out
 }
 
 fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, json_out: bool, color: bool) -> Result<i32> {
@@ -2113,6 +2229,10 @@ async fn run(mut cli: Cli) -> Result<i32> {
             run_init(&resolve_cwd(&cli)?, color)?;
             return Ok(0);
         }
+        Some(CliCommand::Inbox { .. }) | Some(CliCommand::Answer { .. }) | Some(CliCommand::Approve { .. }) | Some(CliCommand::Deny { .. }) => {
+            quiet_broken_pipes();
+            return run_inbox(command.unwrap(), color);
+        }
         Some(CliCommand::Bench { action }) => {
             return meccha::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone()).await;
         }
@@ -2269,6 +2389,10 @@ async fn run(mut cli: Cli) -> Result<i32> {
             CliCommand::Update { .. }
             | CliCommand::Daemon { .. }
             | CliCommand::Mission { .. }
+            | CliCommand::Inbox { .. }
+            | CliCommand::Answer { .. }
+            | CliCommand::Approve { .. }
+            | CliCommand::Deny { .. }
             | CliCommand::Talk(_)
             | CliCommand::Trust { .. }
             | CliCommand::Audit { .. }
@@ -2423,6 +2547,45 @@ fn _event_type(_: AgentEvent, _: AppState, _: BTreeMap<String, Value>, _: Atomic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_inbox_lists_what_needs_you_with_the_command_that_answers_it() {
+        use meccha::attention::{Item, Kind, Opt};
+        let now = chrono::Utc::now();
+        let question = Item {
+            id: "q:3f2a9c01:Q3".into(),
+            kind: Kind::Question,
+            mission: "3f2a9c01aa".into(),
+            agent_id: "3f2a9c01aa".into(),
+            agent: "perf".into(),
+            title: "Q3 Store: SQLite or Postgres".into(),
+            options: vec![Opt { label: "SQLite".into(), description: String::new() }],
+            local_id: "Q3".into(),
+            since: (now - chrono::Duration::hours(3)).to_rfc3339(),
+            critical: true,
+            ..Default::default()
+        };
+        let held = Item {
+            id: "h:a81b77:H1".into(),
+            kind: Kind::Held,
+            mission: "a81b7700".into(),
+            agent: "release".into(),
+            title: "git push origin meccha/perf".into(),
+            local_id: "H1".into(),
+            since: now.to_rfc3339(),
+            ..Default::default()
+        };
+        let text = meccha::viewer::lines::strip_ansi(&inbox_text(&[question, held], now, false));
+        assert!(text.trim_start().starts_with("Inbox · 2 need you"), "{text}");
+        assert!(text.contains("? perf     Q3 Store: SQLite or Postgres · waits for you · waiting 3h"), "{text}");
+        assert!(text.contains("meccha answer 3f2a9c01 Q3 <answer>"), "{text}");
+        assert!(text.contains("meccha approve a81b7700 H1 · or deny"), "{text}");
+        assert!(strip(&inbox_text(&[], now, false)).contains("Nothing needs you"));
+    }
+
+    fn strip(text: &str) -> String {
+        meccha::viewer::lines::strip_ansi(text)
+    }
 
     #[test]
     fn piped_input_follows_the_prompt_argument() {

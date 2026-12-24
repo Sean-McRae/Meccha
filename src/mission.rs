@@ -112,6 +112,10 @@ pub struct MissionSettings {
     /// ending its turn (default 3600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inline_wait_secs: Option<u64>,
+    /// Seconds without focus or a key after which the user counts as away:
+    /// questions then follow the unattended rule (default 600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away_after_secs: Option<u64>,
     /// Blind agents asked for a distinguishing command when the checks
     /// cannot tell prepared options apart (default 2; 0 turns it off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +143,9 @@ impl MissionSettings {
         if other.max_inline_wait_secs.is_some() {
             self.max_inline_wait_secs = other.max_inline_wait_secs;
         }
+        if other.away_after_secs.is_some() {
+            self.away_after_secs = other.away_after_secs;
+        }
         if other.distinguishers.is_some() {
             self.distinguishers = other.distinguishers;
         }
@@ -146,6 +153,10 @@ impl MissionSettings {
             self.aggregate_ties = other.aggregate_ties;
         }
     }
+    pub fn away_after(&self) -> u64 {
+        self.away_after_secs.unwrap_or(600)
+    }
+    /// `unattended`: no one is present (see `presence::attended_for_question`).
     pub fn deadline_secs(&self, unattended: bool) -> u64 {
         if unattended {
             self.unattended_deadline_secs.unwrap_or(0)
@@ -1533,6 +1544,12 @@ pub fn live_command(message: &str) -> Option<Result<(), String>> {
             control_main(control);
             Some(Ok(()))
         }
+        // Mid-turn `/pause all` pauses this session's mission too (the
+        // daemon's are paused when the turn ends).
+        "/pause" | "/resume" if words.next().is_some_and(|w| w.eq_ignore_ascii_case("all")) => {
+            control_main(if head == "/pause" { Control::Pause } else { Control::Resume });
+            None
+        }
         "/answer" => {
             let rest: Vec<&str> = words.collect();
             match rest.as_slice() {
@@ -1780,6 +1797,10 @@ mod tests {
         assert_eq!(drain_controls(&[MAIN]), vec![Control::Tighten]);
         // An answer is a reply on Talk (an error when no mission is bound).
         assert!(live_command("/answer Q1 Postgres").is_some());
+        // `/pause all` pauses this session's mission now and still runs
+        // after the turn (for the daemon's missions).
+        assert!(live_command("/pause all").is_none());
+        assert!(live_command("/pause").is_none());
         assert!(matches!(live_command("/answer Q1"), Some(Err(_))));
     }
 

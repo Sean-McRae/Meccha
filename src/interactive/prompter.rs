@@ -547,6 +547,11 @@ impl InteractivePrompter {
             return fallback_permission(tool, input, reason, &view, &grant, color);
         };
         let approvals = view.approvals(&grant);
+        // While the dialog waits it is something that needs the user (a
+        // notification after 6 s when they are away).
+        let target = crate::permissions::permission_target(tool, input);
+        let label = if target.is_empty() { tool.to_string() } else { format!("{tool}({target})") };
+        let _waiting = crate::attention::permission_waiting(&label, agent.unwrap_or(""));
         let mut choices: Vec<Choice> = approvals.iter().map(|(label, _)| Choice::new(label.clone())).collect();
         let deny_index = choices.len();
         choices.push(Choice::new(view.no_label.clone()).editable(NOTE_PLACEHOLDER));
@@ -559,6 +564,9 @@ impl InteractivePrompter {
         // note row is focused.
         let _ = deny_index;
         spec.type_to_edit = false;
+        // `tab` on an approval attaches a note: `Yes · "and use --release"`
+        // (the dialog looks the same until then).
+        spec.note_on_tab = tool != "ExitPlanMode";
         spec.body_limit = if tool == "ExitPlanMode" { usize::MAX } else { PREVIEW_LINES };
         let tool_owned = tool.to_string();
         let input_owned = input.clone();
@@ -572,6 +580,10 @@ impl InteractivePrompter {
         // because the turn's own `Interrupted · What should Meccha do
         // instead?` line follows.
         let choice = match outcome {
+            SelectOutcome::Chosen { index, text } if index < approvals.len() && !text.trim().is_empty() => PermissionChoice::AllowWithNote {
+                note: text.trim().to_string(),
+                always: approvals[index].1 == PermissionChoice::AllowAlways,
+            },
             SelectOutcome::Chosen { index, .. } if index < approvals.len() => approvals[index].1.clone(),
             SelectOutcome::Chosen { text, .. } if !text.trim().is_empty() => {
                 PermissionChoice::DenyWithFeedback(text.trim().to_string())
@@ -585,6 +597,11 @@ impl InteractivePrompter {
                 if choice == PermissionChoice::Interrupt {
                     dialog.interrupt_turn();
                 }
+            }
+            PermissionChoice::AllowWithNote { note, .. } => {
+                let shown = theme::truncate_visible(note, theme::content_width().saturating_sub(20).max(20));
+                let approved = theme::paint_hex(theme::SUCCESS, "Approved", color);
+                dialog.print(&outcome_line(&format!("{approved}{}", muted(&format!(" · \"{shown}\""))), color));
             }
             PermissionChoice::DenyWithFeedback(note) => {
                 let shown = theme::truncate_visible(note, theme::content_width().saturating_sub(20).max(20));
@@ -606,6 +623,8 @@ impl InteractivePrompter {
             }
             _ => {}
         }
+        let approved = matches!(choice, PermissionChoice::Allow | PermissionChoice::AllowAlways | PermissionChoice::AllowWithNote { .. });
+        crate::approvals::record(&grant.rule_text(), approved);
         choice
     }
 }

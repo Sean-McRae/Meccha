@@ -6,6 +6,7 @@
 //! exactly on exit.
 
 pub mod lines;
+pub use live::set_since_note;
 mod live;
 pub mod pager;
 pub mod term;
@@ -156,6 +157,8 @@ struct DocView {
     sel: Option<usize>,
     toggled: HashSet<usize>,
     search: Search,
+    /// A title and right-hand note in place of `Transcript` (a review).
+    heading: Option<(String, String)>,
 }
 
 impl DocView {
@@ -173,6 +176,7 @@ impl DocView {
             sel: None,
             toggled: HashSet::new(),
             search: Search::default(),
+            heading: None,
         }
     }
 
@@ -464,6 +468,10 @@ impl App {
     fn doc_frame(&self, view: &DocView, cols: usize, body_h: usize) -> Frame {
         let color = self.color;
         let (title, right) = match view.kind {
+            DocKind::Transcript if view.heading.is_some() => {
+                let (title, right) = view.heading.clone().unwrap_or_default();
+                (theme::paint_bold(theme::TEXT, &title, color), theme::paint_hex(theme::MUTED, &right, color))
+            }
             DocKind::Transcript => {
                 let tools = view.events.iter().filter(|e| matches!(e, Event::Tool(_))).count();
                 let turns = view.events.iter().filter(|e| matches!(e, Event::User(_))).count();
@@ -1097,6 +1105,36 @@ pub fn open_transcript(
     let mut view = DocView::new(DocKind::Transcript, events);
     // Start with the last selectable block so Enter works right away.
     view.sel = view.events.iter().rposition(|e| matches!(e, Event::Tool(_) | Event::Meta(_)));
+    app.stack.push(View::Doc(view));
+    run(app);
+    true
+}
+
+/// `/diff mission`: the review's files as collapsible blocks grouped by
+/// directory (enter expands a file). False when the terminal cannot host it.
+pub fn open_review(review: &crate::review::Review, cwd: &Path, color: bool) -> bool {
+    if !available() || review.files.iter().all(|f| f.body.is_empty()) {
+        return false;
+    }
+    let mut events = Vec::new();
+    for (dir, files) in crate::review::groups(&review.files) {
+        events.push(Event::Notice(format!("{dir}/ · {} file{}", files.len(), if files.len() == 1 { "" } else { "s" })));
+        for file in files.into_iter().filter(|f| !f.body.is_empty() && !f.noise) {
+            let flag = file.protected.map(|k| format!(" · {k} file, guarded by the tamper diff")).unwrap_or_default();
+            events.push(Event::Tool(lines::ToolCall {
+                name: "Edit".into(),
+                input: serde_json::json!({"file_path": cwd.join(&file.path).to_string_lossy()}),
+                result: Some(format!("Updated {}{flag}\n{}", file.path, file.body)),
+                ..Default::default()
+            }));
+        }
+    }
+    let mut app = App::new(Vec::new(), cwd, color);
+    let mut view = DocView::new(DocKind::Transcript, events);
+    view.sel = view.events.iter().position(|e| matches!(e, Event::Tool(_)));
+    // A review reads from the top, under its own heading.
+    view.pin_end = false;
+    view.heading = Some(("Review".into(), crate::review::summary(review)));
     app.stack.push(View::Doc(view));
     run(app);
     true

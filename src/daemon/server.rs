@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
+mod attend;
+
 pub type RuntimeFuture = Pin<Box<dyn Future<Output = Result<Arc<Runtime>>> + Send>>;
 /// Builds the runtime a mission's agent runs on (provider, context, tools,
 /// permissions) for its working directory and pinned model.
@@ -736,7 +738,7 @@ impl Daemon {
         let live = self.live.lock().unwrap();
         let mut out = Vec::new();
         for record in self.missions() {
-            if record.status.is_finished() && !live.contains_key(&record.id) {
+            if record.status.is_finished() && !live.contains_key(&record.id) && !attend::paused_by_you(&record) {
                 // Finished missions stay listed for a day.
                 let recent = chrono::DateTime::parse_from_rfc3339(&record.updated_at)
                     .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() < 24)
@@ -749,6 +751,8 @@ impl Daemon {
                 Some(l) => {
                     let mut root = l.root.lock().unwrap().clone();
                     root.duration_ms = record.spend.wall_ms;
+                    let ledger = l.state.lock().unwrap().as_ref().and_then(|s| s.mission.lock().unwrap().clone());
+                    root.entries.extend(Self::progress_notice(ledger));
                     out.push(root);
                     let session = l.session_id.lock().unwrap().clone().unwrap_or_default();
                     if let Some(state) = l.state.lock().unwrap().as_ref() {
@@ -762,12 +766,16 @@ impl Daemon {
                 }
                 None => {
                     let mut root = root_record(&record);
+                    if attend::paused_by_you(&record) {
+                        root.entries.push(SubagentEntry::new("notice", None, "Paused by you · /resume all".to_string(), false));
+                    }
                     if let Some(why) = &record.attention {
                         root.entries.push(SubagentEntry::new("notice", None, format!("Needs you: {why}"), false));
                     }
                     for wait in &record.waits {
                         root.entries.push(SubagentEntry::new("notice", None, format!("Asleep · wakes {}", wait.condition.describe()), false));
                     }
+                    root.entries.extend(Self::progress_notice(record.session_dir.as_deref().and_then(attend::saved_ledger)));
                     out.push(root);
                 }
             }
@@ -888,6 +896,9 @@ impl Daemon {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
+        if let Some(answer) = self.handle_attend(op, &id, &request) {
+            return answer;
+        }
         match op {
             "ping" => json!({"ok": true, "pid": std::process::id(), "version": crate::config::VERSION}),
             "status" => self.status_json(),
@@ -917,13 +928,12 @@ impl Daemon {
                 let text = crate::security::daemon_guard::tag_steer(text, peer);
                 self.steer(&id, &text).map(|_| json!({"ok": true})).unwrap_or_else(err)
             }
-            "freeze" => {
-                let ids: Vec<String> = self.missions().into_iter().filter(|m| !matches!(m.status, Status::Done | Status::Stopped)).map(|m| m.id).collect();
-                for id in &ids {
-                    let _ = self.stop(id);
-                }
-                crate::security::audit::record("daemon-freeze", "freeze", &peer.describe(), &format!("{} missions stopped", ids.len()));
-                json!({"ok": true, "stopped": ids.len()})
+            // One stop for every mission, under two names; `resume_all`
+            // brings back exactly what it paused.
+            "freeze" | "pause_all" => {
+                let count = self.pause_all();
+                crate::security::audit::record("daemon-freeze", op, &peer.describe(), &format!("{count} missions paused"));
+                json!({"ok": true, "count": count})
             }
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
@@ -979,14 +989,31 @@ impl Daemon {
             };
             if request.get("op").and_then(Value::as_str) == Some("subscribe") {
                 let (tx, mut rx) = unbounded_channel::<String>();
-                let first = json!({"type": "records", "records": self.records()}).to_string();
+                let first = json!({"type": "records", "records": self.records(), "attention": self.attention()}).to_string();
                 let _ = tx.send(first);
                 self.subscribers.lock().unwrap().push(tx);
-                while let Some(line) = rx.recv().await {
-                    if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                        break;
+                // The client reports whether its user is present.
+                let client = attend::connection_id();
+                loop {
+                    tokio::select! {
+                        line = rx.recv() => {
+                            let Some(line) = line else { break };
+                            if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = lines.next_line() => {
+                            let Ok(Some(incoming)) = incoming else { break };
+                            if let Ok(report) = serde_json::from_str::<Value>(incoming.trim()) {
+                                if report.get("op").and_then(Value::as_str) == Some("presence") {
+                                    let state = report.get("state").and_then(Value::as_str).and_then(crate::presence::Presence::parse);
+                                    crate::presence::set_remote(client, state);
+                                }
+                            }
+                        }
                     }
                 }
+                crate::presence::set_remote(client, None);
                 return;
             }
             let shutdown = request.get("op").and_then(Value::as_str) == Some("shutdown");
@@ -1010,12 +1037,26 @@ impl Daemon {
     /// Push record snapshots to subscribers when anything changed.
     async fn broadcaster(self: Arc<Self>) {
         let mut seen = 0u64;
+        let mut ticks = 0u64;
+        let mut attention = String::new();
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
+            ticks += 1;
+            if self.subscribers.lock().unwrap().is_empty() {
+                continue;
+            }
             let now = self.version.load(Ordering::SeqCst);
-            if now != seen && !self.subscribers.lock().unwrap().is_empty() {
+            // Questions and held actions live in the ledgers: look about
+            // once a second even when no record changed.
+            if now == seen && ticks % 3 != 0 {
+                continue;
+            }
+            let items = serde_json::to_value(self.attention()).unwrap_or(Value::Null);
+            let text = items.to_string();
+            if now != seen || text != attention {
                 seen = now;
-                self.broadcast(json!({"type": "records", "records": self.records()}).to_string());
+                attention = text;
+                self.broadcast(json!({"type": "records", "records": self.records(), "attention": items}).to_string());
             }
         }
     }
@@ -1418,6 +1459,82 @@ mod tests {
         let woke = server.bodies.lock().unwrap().last().unwrap().to_string();
         assert!(woke.contains("also update the changelog"), "{woke}");
         assert!(daemon.records().iter().any(|r| r.id == record.id && r.agent_type == "mission"));
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn questions_and_held_actions_are_answered_from_any_client_and_pause_all_pauses() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let ask = json!({"questions": [{"question": "Which store?", "header": "Store", "options": [{"label": "SQLite", "description": "one file"}, {"label": "Postgres", "description": "a server"}], "default": "SQLite", "impact": "divergent"}]});
+        let push = json!({"command": "git push origin main", "description": "Publish"});
+        let wait = json!({"condition": {"type": "time", "after_secs": 3600}, "reason": "waiting for the answer"});
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "AskUserQuestion".into(), input: ask },
+            Reply::Tool { name: "Bash".into(), input: push.clone() },
+            Reply::Tool { name: "Wait".into(), input: wait.clone() },
+            // Woken by the approval: the same call runs once, then sleeps again.
+            Reply::Tool { name: "Bash".into(), input: push },
+            Reply::Tool { name: "Wait".into(), input: wait },
+        ])
+        .await;
+        let url = server.url.clone();
+        let factory: RuntimeFactory = Arc::new(move |cwd: PathBuf, _record: MissionRecord| {
+            let url = url.clone();
+            Box::pin(async move {
+                let runtime = crate::tools::tests::test_runtime(&cwd, &url, 100_000, usize::MAX);
+                let mut runtime = Arc::try_unwrap(runtime).ok().expect("fresh runtime");
+                runtime.unattended = true;
+                runtime.provider.retry.max_retries = Some(1);
+                // Questions wait for the human instead of going to advisers.
+                runtime.loaded.settings.missions.unattended_deadline_secs = Some(3600);
+                Ok(Arc::new(runtime))
+            }) as RuntimeFuture
+        });
+        let daemon = Daemon::new(state.path().into(), test_config(), factory, crate::swarm::Pool::new(1));
+        let mut wanted = spec(work.path());
+        wanted.ledger = true;
+        let record = daemon.submit(wanted).unwrap();
+        // The records snapshot never blocks while the mission is live.
+        for _ in 0..20 {
+            let records = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking({
+                let daemon = daemon.clone();
+                move || daemon.records().len()
+            }))
+            .await;
+            assert!(records.is_ok(), "records() blocked while a mission was live");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        let items = daemon.attention();
+        let question = items.iter().find(|i| i.kind == crate::attention::Kind::Question).expect("the question");
+        let held = items.iter().find(|i| i.kind == crate::attention::Kind::Held).expect("the held push");
+        assert_eq!(question.mission, record.id);
+        assert!(held.title.contains("git push origin main"), "{held:?}");
+        assert!(held.reply_command().unwrap().starts_with(&format!("meccha approve {}", &record.id[..8])));
+        // Approve from a shell: allowed once, the mission wakes and runs it.
+        let handled = daemon.handle_attend("held", &record.id, &json!({"h": held.local_id, "decision": "approve"})).unwrap();
+        assert_eq!(handled["ok"], json!(true), "{handled}");
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        let session_dir = daemon.mission(&record.id).unwrap().session_dir.unwrap();
+        let list = super::super::held::list(&session_dir);
+        assert!(list.iter().any(|a| a.status == "approved"), "the allowance was used: {list:?}");
+        assert!(!daemon.attention().iter().any(|i| i.kind == crate::attention::Kind::Held && i.local_id == held.local_id));
+        // Answer the question from a shell.
+        let answered = daemon.handle_attend("answer", &record.id, &json!({"q": question.local_id, "text": "Postgres"})).unwrap();
+        assert_eq!(answered["ok"], json!(true), "{answered}");
+        // Pause everything, then resume what was paused.
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        // (`freeze` and `pause_all` are one operation, so either comes back.)
+        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        assert_eq!(daemon.handle(json!({"op": "freeze"}), &me).await["count"], json!(1));
+        let paused = daemon.mission(&record.id).unwrap();
+        assert_eq!(paused.status, Status::Stopped);
+        assert!(attend::paused_by_you(&paused));
+        assert!(daemon.records().iter().any(|r| r.id == record.id && r.entries.iter().any(|e| e.text.starts_with("Paused by you"))));
+        assert_eq!(daemon.handle(json!({"op": "resume_all"}), &me).await["count"], json!(1));
+        assert_ne!(daemon.mission(&record.id).unwrap().status, Status::Stopped);
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 }

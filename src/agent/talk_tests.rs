@@ -370,3 +370,44 @@ async fn an_approval_from_the_inbox_is_checked_again_before_it_runs() {
     let thread = talk::inbox::thread_lines(&store, m.thread, talk::YOU, &[]).unwrap();
     assert!(thread.iter().any(|(_, l)| l.contains("not run")), "{thread:?}");
 }
+
+#[tokio::test]
+async fn an_approval_from_another_terminal_is_checked_again_before_it_runs() {
+    // `ctrl+g`, a panel peek or `meccha approve` mark the held call
+    // `allowed`; the mission consumes it on its retry, after the same
+    // re-check as /inbox: a deny rule added since refuses it.
+    let dir = repo();
+    let root = dir.path();
+    let input = json!({"command": "git push origin main", "description": "Publish"});
+    let server = MockServer::start(vec![tool("Bash", input.clone()), text("Stopped there.")]).await;
+    let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    agent.set_mission_goal("Ship it").unwrap();
+    let session = agent.root_session_dir();
+    std::fs::create_dir_all(&session).unwrap();
+    crate::daemon::held::hold(&session, "s1", None, "Bash", &input, "pushing is an external action");
+    let id = crate::daemon::held::pending(&session)[0].id.clone();
+    assert!(crate::daemon::held::resolve(&session, &id, "allowed"));
+    let settings = crate::context::PermissionsSettings { deny: vec!["Bash(git push:*)".into()], ..Default::default() };
+    agent.permissions = Arc::new(crate::permissions::PermissionEngine::new(root.to_path_buf(), vec![], crate::config::PermissionMode::BypassPermissions, false, &settings, &[], &[]));
+    let _ = agent.run_turn("Go.", &None).await;
+    let sent = server.bodies.lock().unwrap().last().unwrap().to_string();
+    assert!(sent.contains("Not run:") && sent.contains("refused"), "{sent}");
+    let last = crate::daemon::held::list(&session).into_iter().filter(|a| a.id == id).last().unwrap();
+    assert_eq!(last.status, "rejected", "a refused allowance never counts as run: {last:?}");
+
+    // Without the rule, the allowance runs the call once instead of holding it again.
+    let dir = repo();
+    let root = dir.path();
+    let server = MockServer::start(vec![tool("Bash", input.clone()), text("Pushed.")]).await;
+    let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    agent.set_mission_goal("Ship it").unwrap();
+    let session = agent.root_session_dir();
+    std::fs::create_dir_all(&session).unwrap();
+    crate::daemon::held::hold(&session, "s1", None, "Bash", &input, "pushing is an external action");
+    let id = crate::daemon::held::pending(&session)[0].id.clone();
+    assert!(crate::daemon::held::resolve(&session, &id, "allowed"));
+    let _ = agent.run_turn("Go.", &None).await;
+    let last = crate::daemon::held::list(&session).into_iter().filter(|a| a.id == id).last().unwrap();
+    assert_eq!(last.status, "approved", "{last:?}");
+    assert!(crate::daemon::held::pending(&session).is_empty(), "not held a second time");
+}

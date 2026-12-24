@@ -1,5 +1,9 @@
 pub mod agent;
 pub mod agent_control;
+pub mod alerts;
+pub mod approvals;
+pub mod attention;
+pub mod catchup;
 pub mod browser;
 pub mod autonomy;
 pub mod bench;
@@ -28,12 +32,14 @@ pub mod org;
 pub mod mock_server;
 pub mod textcalls;
 pub mod panel;
+pub mod presence;
 #[cfg(test)]
 mod perf_tests;
 pub mod permissions;
 pub mod polish;
 pub mod provider;
 pub mod render;
+pub mod review;
 pub mod research;
 #[cfg(test)]
 mod robustness;
@@ -49,6 +55,7 @@ pub mod setup;
 pub mod swarm;
 pub mod talk;
 pub mod theme;
+pub mod term_status;
 pub mod tools;
 pub mod ui;
 pub mod update;

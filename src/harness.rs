@@ -27,6 +27,34 @@ fn default_criterion_status() -> String {
     "pending".to_string()
 }
 
+/// The number of passing tests a test run reports (`test result: ok. 41
+/// passed`, `41 passed`, `Tests: 41 passed`), summed over every summary
+/// line in the output.
+fn passed_count(output: &str) -> Option<u64> {
+    let mut total = None;
+    for line in output.lines() {
+        let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|w| !w.is_empty()).collect();
+        for pair in words.windows(2) {
+            if pair[1].trim_end_matches('.') == "passed" {
+                if let Ok(n) = pair[0].parse::<u64>() {
+                    total = Some(total.unwrap_or(0) + n);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// `git commit …` (not `--dry-run`).
+fn is_commit(command: &str) -> bool {
+    command.split(['&', ';', '|']).any(|part| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let at = words.iter().position(|w| *w == "git");
+        at.is_some_and(|i| words.get(i + 1..).is_some_and(|rest| rest.iter().find(|w| !w.starts_with('-')) == Some(&"commit")))
+            && !part.contains("--dry-run")
+    })
+}
+
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -236,6 +264,32 @@ pub struct MeasuredRecord {
     pub untrusted_sources: Vec<String>,
     #[serde(default)]
     pub shifts: u64,
+    /// The last observed progress (a test passing more, a failing check now
+    /// passing, a commit, a criterion met). Display only: shown to the
+    /// human beside the agent, never a stop rule or a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<Progress>,
+    /// Criteria met when progress was last noted (to see new ones).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met_seen: Vec<String>,
+    /// The highest pass count seen per test command (a rising count is
+    /// progress). Display accounting only, never in a prompt.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub best_passed: std::collections::BTreeMap<String, u64>,
+}
+
+/// One observed progress event.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub at: String,
+    pub what: String,
+}
+
+/// `progress 12m ago`, `C2 met 2h ago`: how long since `progress`.
+pub fn progress_age(progress: &Progress, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(&progress.at).ok()?.with_timezone(&chrono::Utc);
+    let secs = (now - at).num_seconds().max(0);
+    Some(if secs < 60 { "just now".to_string() } else { format!("{} ago", crate::mission::short_duration(secs)) })
 }
 
 const RECENT_COMMANDS: usize = 30;
@@ -282,11 +336,25 @@ impl MeasuredRecord {
                     }
                 };
                 entry.runs += 1;
+                let was_failing = entry.last_exit.is_some_and(|e| e != 0);
                 if observation.exit_code == Some(0) {
                     entry.passes += 1;
                 }
                 entry.last_exit = observation.exit_code;
                 entry.at = observation.at.clone();
+                let passing = observation.exit_code == Some(0);
+                let more = passing
+                    && passed_count(&observation.excerpt).zip(self.best_passed(command)).is_some_and(|(now, best)| now > best);
+                if passing && (was_failing || more) {
+                    let short = truncate_chars(command, 60);
+                    self.progress(&observation.at, &format!("{short} passing"));
+                }
+                if let Some(n) = passed_count(&observation.excerpt).filter(|_| passing) {
+                    self.note_passed(command, n);
+                }
+            }
+            if !failed && observation.exit_code.is_some() && is_commit(command) {
+                self.progress(&observation.at, "commit");
             }
         }
         if observation.untrusted && !observation.source.is_empty() && !self.untrusted_sources.contains(&observation.source) {
@@ -313,8 +381,33 @@ impl MeasuredRecord {
         }
     }
 
+    /// Note observed progress (display only).
+    pub fn progress(&mut self, at: &str, what: &str) {
+        let at = if at.is_empty() { now_iso() } else { at.to_string() };
+        self.last_progress = Some(Progress { at, what: what.to_string() });
+    }
+
+    fn best_passed(&self, command: &str) -> Option<u64> {
+        self.best_passed.get(&truncate_chars(command, 300)).copied()
+    }
+
+    /// The highest pass count seen for a test command.
+    fn note_passed(&mut self, command: &str, n: u64) {
+        if self.best_passed(command).is_some_and(|best| best >= n) {
+            return;
+        }
+        if self.best_passed.len() >= MAX_TEST_COMMANDS && !self.best_passed.contains_key(&truncate_chars(command, 300)) {
+            return;
+        }
+        self.best_passed.insert(truncate_chars(command, 300), n);
+    }
+
     /// Keep the latest run of each check.
     pub fn record_check(&mut self, run: CheckRun) {
+        if run.passed && self.checks.iter().any(|c| c.label == run.label && !c.passed && c.skipped.is_empty()) {
+            let label: String = run.label.chars().take(60).collect();
+            self.progress(&run.at, &format!("{label} now passes"));
+        }
         self.checks.retain(|c| c.label != run.label);
         self.checks.push(run);
         cap_front(&mut self.checks, MAX_CHECKS);
@@ -470,6 +563,16 @@ impl Mission {
     pub fn touch(&mut self) {
         self.updated_at = now_iso();
         self.revisions += 1;
+    }
+
+    /// A criterion newly met is observed progress (display only).
+    pub fn note_progress(&mut self) {
+        let met: Vec<String> = self.criteria.iter().filter(|c| c.is_met()).map(|c| if c.id.is_empty() { truncate_chars(&c.text, 40) } else { c.id.clone() }).collect();
+        if let Some(first) = met.iter().find(|m| !self.measured.met_seen.contains(m)) {
+            let what = format!("{first} met");
+            self.measured.progress("", &what);
+        }
+        self.measured.met_seen = met;
     }
 
     pub fn take_id(&mut self, prefix: &str) -> String {
@@ -1814,6 +1917,22 @@ pub fn audit_feedback_prompt(report: &str) -> String {
 pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>, inputs: &AuditInputs) -> String {
     let mut out = format!("Mission report · {verdict}\n");
     let (met, unmet): (Vec<&Criterion>, Vec<&Criterion>) = mission.criteria.iter().partition(|c| c.is_met());
+    let more = audit_report
+        .and_then(|r| report_section(r, &["What more effort would buy", "More effort would buy", "What more effort", "More effort"]));
+    // The header a reviewer reads first; the sections below keep the detail.
+    if !mission.criteria.is_empty() {
+        out.push_str(&format!("Summary: {} of {} criteria verified (observed)\n", met.len(), mission.criteria.len()));
+    }
+    let decided = mission.ext.decisions.iter().filter(|d| d.overruled.is_empty()).count();
+    if decided > 0 {
+        out.push_str(&format!("Decided: {decided} without the human · /mission decisions\n"));
+    }
+    if let Some(next) = more.as_deref().and_then(|m| m.lines().map(|l| l.trim().trim_start_matches(['-', '*', ' '])).find(|l| !l.is_empty())) {
+        out.push_str(&format!("Next: {}\n", truncate_chars(next, 200)));
+    }
+    if !mission.base_commit.is_empty() {
+        out.push_str(&format!("Review: changes since base {} · /diff mission\n", mission.base_commit.chars().take(12).collect::<String>()));
+    }
     if !met.is_empty() {
         out.push_str("Verified (observed evidence):\n");
         for criterion in met {
@@ -1846,8 +1965,6 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
         out.push_str(&format!("Checks re-run at the audit: {passed}/{ran} passed\n"));
     }
     out.push_str(&format!("Measured: {}\n", mission.measured.summary_line(mission)));
-    let more = audit_report
-        .and_then(|r| report_section(r, &["What more effort would buy", "More effort would buy", "What more effort", "More effort"]));
     out.push_str("What more effort would buy: ");
     match more {
         Some(text) => {
@@ -2323,5 +2440,35 @@ mod tests {
         assert!(report.contains("auditor: speed on large inputs"), "{report}");
         assert!(report.contains("profiling the parser could reach 2x"), "{report}");
         assert!(!report.contains("Residual"), "{report}");
+        // The header comes first: the bottom line, then the next step.
+        let head: Vec<&str> = report.lines().take(3).collect();
+        assert_eq!(head[0], "Mission report · not met");
+        assert!(head[1].starts_with("Summary: 1 of 2 criteria verified"), "{report}");
+        assert_eq!(head[2], "Next: profiling the parser could reach 2x");
+    }
+
+    fn ran(command: &str, exit: i32, excerpt: &str, at: &str) -> Observation {
+        Observation { tool: "Bash".into(), command: Some(command.into()), exit_code: Some(exit), excerpt: excerpt.into(), at: at.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn progress_is_a_passing_test_a_rising_pass_count_a_commit_or_a_check() {
+        let mut m = MeasuredRecord::default();
+        m.record(&ran("cargo test", 0, "test result: ok. 3 passed; 0 failed", "2026-12-23T10:00:00Z"), None);
+        assert!(m.last_progress.is_none(), "a first passing run is not progress");
+        m.record(&ran("cargo test", 101, "test result: FAILED. 2 passed; 1 failed", "2026-12-23T10:05:00Z"), None);
+        assert!(m.last_progress.is_none());
+        m.record(&ran("cargo test", 0, "test result: ok. 3 passed; 0 failed", "2026-12-23T10:10:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().map(|p| (p.at.as_str(), p.what.as_str())), Some(("2026-12-23T10:10:00Z", "cargo test passing")));
+        m.record(&ran("cargo test", 0, "test result: ok. 5 passed; 0 failed", "2026-12-23T10:20:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().unwrap().at, "2026-12-23T10:20:00Z", "more tests passing");
+        m.record(&ran("git commit -m wip", 0, "", "2026-12-23T10:30:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().unwrap().what, "commit");
+        m.record(&ran("git commit -m wip", 1, "nothing to commit", "2026-12-23T10:40:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().unwrap().at, "2026-12-23T10:30:00Z", "a failed commit is not progress");
+        // Accounting stays out of the commands the handoff reads.
+        assert!(m.recent_commands.iter().all(|c| !c.command.starts_with("passed:")));
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:30:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(progress_age(m.last_progress.as_ref().unwrap(), at).as_deref(), Some("2h ago"));
     }
 }

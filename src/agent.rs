@@ -180,6 +180,9 @@ impl TurnResult {
     }
 }
 
+/// Marks the user's approval note among a call's context lines.
+const APPROVAL_NOTE: &str = "\u{1}approval-note:";
+
 #[derive(Clone)]
 struct PreparedCall {
     id: String,
@@ -712,6 +715,9 @@ impl Agent {
     }
 
     pub fn persist_harness_state(&self) -> Result<()> {
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+            mission.note_progress();
+        }
         self.harness_state().save(&self.session_dir)
     }
 
@@ -1709,6 +1715,30 @@ impl Agent {
             }
             _ => {}
         }
+        // The human approved this exact call from another terminal (`ctrl+g`,
+        // a peek, `meccha approve`): the same re-check as any approval of a
+        // held action, then it runs once without asking or holding again.
+        let mut allowed_once = false;
+        let supervised = self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+        if supervised {
+            if let Some((dir, action)) = self.allowance(name, &input) {
+                let refused = crate::daemon::held::recheck(&self.permissions, &self.runtime.hooks, &self.session_id, &action).await.err();
+                crate::daemon::held::resolve(&dir, &action.id, if refused.is_none() { "approved" } else { "rejected" });
+                if let Some(reason) = refused {
+                    return PreparedCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input,
+                        pre_outcome: Some(ToolOutcome::err(format!("Not run: the human approved it, but Meccha checked it again before running it and refused ({reason}). Do not retry it."))),
+                        context: pre_context,
+                        announced: false,
+                        stops_turn: false,
+                    };
+                }
+                allowed_once = true;
+                decision = Decision::Allow;
+            }
+        }
         // The security layer (src/security): a changed MCP tool definition
         // and provenance-aware egress turn an allowed call into a question
         // (or, with nobody there, a held step while the mission goes on).
@@ -1719,7 +1749,7 @@ impl Agent {
             self.state.memory.taint();
             self.state.security.note_untrusted(&format!("repo:{}", self.runtime.cwd.display()), "");
         }
-        if !matches!(decision, Decision::Deny(_)) {
+        if !matches!(decision, Decision::Deny(_)) && !allowed_once {
             if let Some(reason) = crate::security::mcp_pin::changed(name).filter(|_| self.permissions.current_mode() != PermissionMode::BypassPermissions) {
                 pin_changed = true;
                 decision = Decision::Ask(reason);
@@ -1753,7 +1783,7 @@ impl Agent {
                 }
             }
         }
-        if !matches!(decision, Decision::Deny(_)) {
+        if !matches!(decision, Decision::Deny(_)) && !allowed_once {
             if let Some(text) = self.hold_if_beyond_authority(name, &input, &decision) {
                 return PreparedCall {
                     id: id.to_string(),
@@ -1881,6 +1911,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         self.permissions.remember_session(name, &input);
                         call(None, input, pre_context)
                     }
+                    PermissionChoice::AllowWithNote { note, always } => {
+                        if always && name != "ExitPlanMode" {
+                            self.permissions.remember_session(name, &input);
+                        }
+                        let mut context = pre_context;
+                        context.push(format!("{APPROVAL_NOTE}{note}"));
+                        call(None, input, context)
+                    }
                     PermissionChoice::Deny => {
                         call(Some(ToolOutcome::err(crate::ui::denial_message(name, None))), input, pre_context)
                     }
@@ -1971,6 +2009,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let verdict = crate::security::reviewer::review(&self.runtime.provider, &model, &self.state.security.user_text(), &goal, &proposal).await;
         crate::security::audit::record(if verdict.release { "reviewer-released" } else { "reviewer-held" }, name, &proposal.target, &verdict.why);
         verdict.release
+    }
+
+    /// An allowance the human gave this exact call from another terminal,
+    /// in this session's held queue or the root session's.
+    fn allowance(&self, name: &str, input: &Value) -> Option<(PathBuf, crate::daemon::held::HeldAction)> {
+        let root = self.root_session_dir();
+        [self.session_dir.clone(), root]
+            .into_iter()
+            .find_map(|dir| crate::daemon::held::find_allowed(&dir, name, input).map(|a| (dir, a)))
     }
 
     /// Queue a call for the user during a live mission (the held-actions
@@ -2118,6 +2165,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
         }
         for context in &prepared.context {
+            // The user's note on their approval leads the result.
+            if let Some(note) = context.strip_prefix(APPROVAL_NOTE) {
+                outcome.output = format!("{} {note}\n\n{}", crate::ui::USER_APPROVED_NOTE_PREFIX, outcome.output);
+                continue;
+            }
             outcome
                 .output
                 .push_str(&format!("\n\nHook context: {context}"));

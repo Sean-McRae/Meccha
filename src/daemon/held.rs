@@ -106,6 +106,13 @@ pub fn pending(session_dir: &Path) -> Vec<HeldAction> {
     list(session_dir).into_iter().filter(|a| a.status == "held").collect()
 }
 
+/// The human allowed this exact call once from another terminal (`meccha
+/// approve`, the panel's peek, `ctrl+g`): the allowance, not yet used. The
+/// caller runs [`recheck`] and records `approved` or `rejected`.
+pub fn find_allowed(session_dir: &Path, tool: &str, input: &serde_json::Value) -> Option<HeldAction> {
+    list(session_dir).into_iter().find(|a| a.status == "allowed" && a.tool == tool && a.input == *input)
+}
+
 /// Before an approved action runs (V10): the approval answers the question
 /// it was held for, nothing more, so deny rules and PreToolUse hooks are
 /// checked again now (a rule added since, a hook that blocks it).

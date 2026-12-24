@@ -71,6 +71,23 @@ pub fn stop_agent(state_dir: &Path, id: &str) -> Result<()> {
     request(state_dir, &json!({"op": "stop", "id": id})).map(|_| ())
 }
 
+/// Pause (or resume) every daemon mission. Returns how many changed; 0
+/// when no daemon is running.
+pub fn all_missions(state_dir: &Path, pause: bool) -> Result<usize> {
+    if !super::socket_path(state_dir).exists() {
+        return Ok(0);
+    }
+    let op = if pause { "pause_all" } else { "resume_all" };
+    let answer = request(state_dir, &json!({"op": op}))?;
+    Ok(answer["count"].as_u64().unwrap_or(0) as usize)
+}
+
+/// What needs the human across the daemon's missions (`meccha inbox`).
+pub fn attention(state_dir: &Path) -> Result<Vec<crate::attention::Item>> {
+    let answer = request(state_dir, &json!({"op": "attention"}))?;
+    Ok(serde_json::from_value(answer["items"].clone()).unwrap_or_default())
+}
+
 // ── Process management ─────────────────────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -262,6 +279,21 @@ pub async fn supervise() -> Result<i32> {
 
 /// Ids of agents that live in the daemon (shown in this session's views).
 static REMOTE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Lines to send on the attached connection (presence reports).
+static OUTBOX: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> = std::sync::Mutex::new(None);
+
+/// This session is attached to a running daemon.
+pub fn attached() -> bool {
+    OUTBOX.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+}
+
+/// Tell the daemon whether the user is at this terminal: a daemon mission
+/// that asks while someone is present gets the attended deadline.
+pub fn report_presence(presence: crate::presence::Presence) {
+    if let Some(tx) = OUTBOX.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        let _ = tx.send(json!({"op": "presence", "state": presence.as_str()}).to_string());
+    }
+}
 
 pub fn is_remote(id: &str) -> bool {
     REMOTE.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|r| r == id)
@@ -313,6 +345,16 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
     if stream.write_all(b"{\"op\":\"subscribe\"}\n").await.is_err() {
         return;
     }
+    let (read, mut write) = stream.into_split();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *OUTBOX.lock().unwrap_or_else(|p| p.into_inner()) = Some(out_tx);
+    let writer = tokio::spawn(async move {
+        while let Some(line) = out_rx.recv().await {
+            if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
     // Forward what the user types into a daemon agent's view, and stops.
     let forward_dir = state_dir.clone();
     let forwarder = tokio::spawn(async move {
@@ -334,7 +376,7 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
             }
         }
     });
-    let mut lines = tokio::io::BufReader::new(stream).lines();
+    let mut lines = tokio::io::BufReader::new(read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
         match value.get("type").and_then(Value::as_str) {
@@ -342,9 +384,21 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
                 if let Ok(records) = serde_json::from_value(value["records"].clone()) {
                     merge(&state, records);
                 }
+                // What needs the human there joins this session's model.
+                if let Some(items) = value.get("attention") {
+                    crate::attention::set_remote(serde_json::from_value(items.clone()).unwrap_or_default());
+                }
             }
             Some("notify") => {
-                if value["bell"].as_bool().unwrap_or(true) {
+                // The REPL notifies through the terminal, presence-aware,
+                // from the attention items; a mission's end comes here.
+                if crate::alerts::configured() {
+                    if value["kind"].as_str() == Some("mission_done") {
+                        let goal = value["body"].as_str().unwrap_or("");
+                        let first = goal.lines().next().unwrap_or("");
+                        crate::alerts::mission_finished(goal, &crate::attention::short_goal(goal), &format!("Done · {first}"));
+                    }
+                } else if value["bell"].as_bool().unwrap_or(true) {
                     super::notify::ring_bell();
                 }
             }
@@ -352,6 +406,9 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
         }
     }
     forwarder.abort();
+    writer.abort();
+    *OUTBOX.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    crate::attention::set_remote(Vec::new());
     // The daemon went away: its agents leave the views.
     merge(&state, Vec::new());
 }

@@ -117,6 +117,12 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         if mission.sealed_checks > 0 {
             dot_row(&format!("{} sealed check{} · run by Meccha at the audit", mission.sealed_checks, if mission.sealed_checks == 1 { "" } else { "s" }), color);
         }
+        // The last harness-observed progress (accounting, never a stop rule).
+        if let Some(progress) = mission.measured.last_progress.as_ref() {
+            if let Some(age) = crate::harness::progress_age(progress, chrono::Utc::now()) {
+                dot_row(&format!("Last progress  {age} · {}", progress.what), color);
+            }
+        }
     }
     let pending = mission.ext.pending_questions();
     if !pending.is_empty() {
@@ -358,6 +364,7 @@ fn print_mission_settings(agent: &Agent, color: bool) {
         &[
             ("questions", if attended == 0 { "decided at once".to_string() } else { format!("wait {} for you", m::short_duration(attended as i64)) }),
             ("unattended", if unattended == 0 { "decided at once".to_string() } else { format!("wait {}", m::short_duration(unattended as i64)) }),
+            ("away after", format!("{} without focus or a key · then unattended", m::short_duration(s.away_after() as i64))),
             ("advisers", format!("{} independent, then a judge", s.collective())),
             ("models", models),
             ("this run", if agent.runtime.unattended { "unattended".to_string() } else { "attended".to_string() }),
@@ -365,14 +372,14 @@ fn print_mission_settings(agent: &Agent, color: bool) {
         color,
     );
     write_out("\n");
-    out_note("settings.json \"missions\": questionDeadlineSecs, unattendedDeadlineSecs, collectiveSize (3–5), collectiveModels", color);
+    out_note("settings.json \"missions\": questionDeadlineSecs, unattendedDeadlineSecs, awayAfterSecs, collectiveSize (3–5), collectiveModels", color);
 }
 
 /// The settings row `/config` shows.
 pub(crate) fn mission_settings_line(agent: &Agent) -> String {
     let s = &agent.runtime.loaded.settings.missions;
     let attended = s.deadline_secs(false);
-    let wait = if attended == 0 { "decided at once".to_string() } else { format!("wait {}", m::short_duration(attended as i64)) };
+    let wait = if attended == 0 { "decided at once".to_string() } else { format!("wait {} while you're here", m::short_duration(attended as i64)) };
     format!("{wait}, then {} advisers decide", s.collective())
 }
 

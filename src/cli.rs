@@ -304,6 +304,13 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// What needs you across the daemon's missions
+    #[command(after_help = INBOX_EXAMPLES)]
+    Inbox {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Read and write Talk, the project's message store (for you and for outside agents)
     #[command(after_help = TALK_EXAMPLES)]
     Talk(crate::talk::cli::TalkArgs),
@@ -330,6 +337,33 @@ pub enum CliCommand {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Answer a mission's question (an option label or your own words)
+    #[command(after_help = INBOX_EXAMPLES)]
+    Answer {
+        /// Mission id (or prefix)
+        mission: String,
+        /// Question id (Q3)
+        question: String,
+        /// The answer
+        #[arg(required = true, num_args = 1..)]
+        answer: Vec<String>,
+    },
+    /// Approve an action a mission held for you (it runs once)
+    #[command(after_help = INBOX_EXAMPLES)]
+    Approve {
+        /// Mission id (or prefix)
+        mission: String,
+        /// Held action id (H1)
+        held: String,
+    },
+    /// Deny an action a mission held for you
+    #[command(after_help = INBOX_EXAMPLES)]
+    Deny {
+        /// Mission id (or prefix)
+        mission: String,
+        /// Held action id (H1)
+        held: String,
     },
     /// Measure the harness offline: mined, curated and canary tasks
     #[command(after_help = BENCH_EXAMPLES)]
@@ -366,12 +400,17 @@ pub enum DaemonAction {
         /// Mission id (or prefix)
         id: String,
     },
-    /// Resume a mission that needs you
+    /// Resume a mission that needs you, or `all` the missions you paused
     Resume {
-        /// Mission id (or prefix)
+        /// Mission id (or prefix), or `all`
         id: String,
     },
-    /// Stop every mission at once (they stay stopped until you resume them)
+    /// Pause one mission, or every one (`all`, the default)
+    Pause {
+        /// Mission id (or prefix), or `all`
+        id: Option<String>,
+    },
+    /// Pause every mission at once (the same as `pause`; undo with `resume all`)
     Freeze,
     /// Watchdog process (started by `daemon start`)
     #[command(hide = true)]
@@ -518,7 +557,15 @@ Examples:
   meccha daemon start                     Start it; it keeps running after the terminal closes
   meccha daemon status                    Missions, what they wait on, what they spent
   meccha daemon steer 3f2a \"also cover Windows\"
+  meccha daemon pause                     Pause every mission (meccha daemon resume all)
   meccha daemon stop                      Stop it; running missions resume on the next start";
+
+const INBOX_EXAMPLES: &str = "\
+Examples:
+  meccha inbox                            What needs you across missions
+  meccha answer 3f2a Q3 SQLite            Answer a question (an option or your own words)
+  meccha approve a81b H1                  Run a held action once
+  meccha deny a81b H1                     Refuse it";
 
 const BENCH_EXAMPLES: &str = "\
 Examples:
@@ -565,7 +612,7 @@ const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp 
 const PROVIDER_ARGS: &[&str] = &["model", "protocol", "base_url", "api_key", "small_model", "max_tokens"];
 const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
 /// Subcommands that never look at the working directory.
-const NO_CWD: &[&str] = &["update", "version", "daemon"];
+const NO_CWD: &[&str] = &["update", "version", "daemon", "inbox", "answer", "approve", "deny"];
 
 fn rgb(hex: &str) -> Color {
     let v = u32::from_str_radix(hex, 16).unwrap_or(0xffffff);
