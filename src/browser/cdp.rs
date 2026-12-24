@@ -517,6 +517,56 @@ pub fn decode_base64_field(result: &Value, field: &str) -> Result<Vec<u8>, Strin
         .map_err(|e| format!("CDP field {field:?} is not base64: {e}"))
 }
 
+/// The deepest JSON nesting accepted from the browser (WP1 addition).
+/// serde_json's default limit (128) drops the `DOM.getDocument` reply of any
+/// document more than ~60 elements deep, so the DOM build timed out on such
+/// pages; Python's `json` (browser-use's CDP client) recurses to about
+/// 1000 levels. The pre-scan keeps the unbounded parser off the stack-overflow
+/// path for anything deeper.
+const MAX_FRAME_DEPTH: usize = 1000;
+
+/// Whether `frame`'s `[`/`{` nesting stays within `max` (strings skipped).
+fn nesting_within(frame: &[u8], max: usize) -> bool {
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for &b in frame {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > max {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Parse one CDP frame (see [`MAX_FRAME_DEPTH`]).
+fn parse_frame(frame: &[u8]) -> Result<Value, String> {
+    use serde::Deserialize as _;
+    if !nesting_within(frame, MAX_FRAME_DEPTH) {
+        return Err(format!("JSON nested deeper than {MAX_FRAME_DEPTH} levels"));
+    }
+    let mut de = serde_json::Deserializer::from_slice(frame);
+    de.disable_recursion_limit();
+    let v = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Weak<Inner>) {
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk = vec![0u8; 64 * 1024];
@@ -538,7 +588,7 @@ async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Weak<Inner>) {
             let end = scan + pos;
             let frame = &buf[start..end];
             if !frame.is_empty() {
-                match serde_json::from_slice::<Value>(frame) {
+                match parse_frame(frame) {
                     Ok(message) => inner.dispatch(message),
                     Err(e) => log::warn!("browser: unparseable CDP frame: {e}"),
                 }
@@ -644,6 +694,18 @@ impl Drop for EventStream {
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncBufReadExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+
+    #[test]
+    fn deep_frames_parse_within_the_bound() {
+        let deep = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        assert!(serde_json::from_str::<Value>(&deep(200)).is_err(), "serde's default limit");
+        assert!(parse_frame(deep(900).as_bytes()).is_ok());
+        assert!(parse_frame(deep(1001).as_bytes()).is_err());
+        // Brackets inside strings do not count.
+        let s = format!("{{\"a\": \"{}\\\"\"}}", "[".repeat(5000));
+        assert!(parse_frame(s.as_bytes()).is_ok());
+        assert!(parse_frame(b"{} x").is_err());
+    }
 
     /// A scripted fake browser on the other end of in-memory pipes.
     struct Fake {
