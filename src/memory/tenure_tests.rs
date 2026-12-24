@@ -16,7 +16,8 @@ fn day(week: usize, offset: usize) -> String {
     format!("{}T10:{:02}:00Z", date.format("%Y-%m-%d"), offset * 3)
 }
 
-fn append(root: &Path, session: &str, mem: &SessionMemory, kind: &str, text: &str, ts: &str, data: serde_json::Value, derived: &[String]) -> String {
+/// One event as the harness writes it: (kind, text, timestamp).
+fn append(root: &Path, session: &str, mem: &SessionMemory, (kind, text, ts): (&str, &str, &str), data: serde_json::Value, derived: &[String]) -> String {
     let mut event = Event::new(kind, text);
     event.ts = ts.to_string();
     event.data = data;
@@ -28,19 +29,17 @@ fn append(root: &Path, session: &str, mem: &SessionMemory, kind: &str, text: &st
 fn failed(root: &Path, session: &str, mem: &SessionMemory, command: &str, output: &str, ts: &str) -> String {
     let (sig, sig_text) = super::recall::episode_fields(output).unwrap();
     let data = serde_json::json!({"command": command, "exit": 1, "ok": false, "sig": sig, "sig_text": sig_text});
-    append(root, session, mem, "command", &format!("$ {command}\n{output}"), ts, data, &[])
+    append(root, session, mem, ("command", &format!("$ {command}\n{output}"), ts), data, &[])
 }
 
 /// A command that passed after failing, and its fail→pass transition.
 fn fixed(root: &Path, session: &str, mem: &SessionMemory, command: &str, failed_id: &str, ts: &str) -> String {
-    let passed = append(root, session, mem, "command", &format!("$ {command}\nok"), ts, serde_json::json!({"command": command, "exit": 0, "ok": true}), &[]);
+    let passed = append(root, session, mem, ("command", &format!("$ {command}\nok"), ts), serde_json::json!({"command": command, "exit": 0, "ok": true}), &[]);
     append(
         root,
         session,
         mem,
-        "fail_to_pass",
-        &format!("now passes: $ {command}"),
-        ts,
+        ("fail_to_pass", &format!("now passes: $ {command}"), ts),
         serde_json::json!({"command": command, "failed": failed_id, "passed": passed}),
         &[format!("ep:{failed_id}"), format!("ep:{passed}")],
     )
@@ -63,10 +62,10 @@ fn noise(root: &Path) {
                     failed(root, &session, &mem, &command, &errors[n % errors.len()].replace("{n}", &n.to_string()), &ts);
                 } else {
                     let out = outputs[n % outputs.len()].replace("{n}", &n.to_string());
-                    append(root, &session, &mem, "command", &format!("$ {command}\n{out}"), &ts, serde_json::json!({"command": command, "exit": 0, "ok": true}), &[]);
+                    append(root, &session, &mem, ("command", &format!("$ {command}\n{out}"), &ts), serde_json::json!({"command": command, "exit": 0, "ok": true}), &[]);
                 }
             }
-            append(root, &session, &mem, "user", &format!("tidy module {} and keep the tests green", week * 10 + s), &day(week, s), serde_json::Value::Null, &[]);
+            append(root, &session, &mem, ("user", &format!("tidy module {} and keep the tests green", week * 10 + s), &day(week, s)), serde_json::Value::Null, &[]);
         }
     }
 }
@@ -99,12 +98,12 @@ fn eight_weeks_on_the_answers_are_still_cited() {
     // Week 2: the GPU tests fail on a missing symbol, then pass.
     let mem = SessionMemory::default();
     let gpu_fail = failed(&root, "w2-gpu", &mem, "cargo test --features gpu", "error: undefined symbol: cuInit (libcuda.so.1 not on the loader path)", &day(2, 3));
-    append(&root, "w2-gpu", &mem, "command", "$ export LD_LIBRARY_PATH=/opt/cuda/lib64\n", &day(2, 3), serde_json::json!({"command": "export LD_LIBRARY_PATH=/opt/cuda/lib64", "exit": 0, "ok": true}), &[]);
+    append(&root, "w2-gpu", &mem, ("command", "$ export LD_LIBRARY_PATH=/opt/cuda/lib64\n", &day(2, 3)), serde_json::json!({"command": "export LD_LIBRARY_PATH=/opt/cuda/lib64", "exit": 0, "ok": true}), &[]);
     let gpu_fix = fixed(&root, "w2-gpu", &mem, "cargo test --features gpu", &gpu_fail, &day(2, 3));
 
     // Week 3: parallel parsing is tried and rejected, with the benchmark.
     let mem = SessionMemory::default();
-    let bench = append(&root, "w3-perf", &mem, "command", "$ cargo bench parse\nparse/large  time: [412 ms] change: +31% (regressed)", &day(3, 4), serde_json::json!({"command": "cargo bench parse", "exit": 0, "ok": true}), &[]);
+    let bench = append(&root, "w3-perf", &mem, ("command", "$ cargo bench parse\nparse/large  time: [412 ms] change: +31% (regressed)", &day(3, 4)), serde_json::json!({"command": "cargo bench parse", "exit": 0, "ok": true}), &[]);
     let dead = registers::dead_end(&root, "parallelizing the parser with rayon", "lock contention on the shared symbol table made parsing 31% slower", &[format!("ep:{bench}")], "main", Trust::Trusted).unwrap();
 
     // Week 4 decides the job queue store; week 6 replaces the decision.

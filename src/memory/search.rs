@@ -385,7 +385,10 @@ struct Cached {
 }
 
 static CACHE: Mutex<Option<HashMap<PathBuf, Cached>>> = Mutex::new(None);
-static EPISODES: Mutex<Option<HashMap<PathBuf, (Vec<(PathBuf, u64)>, Arc<EpisodeText>)>>> = Mutex::new(None);
+/// Per store: the episode files (path, length) a text map was built from,
+/// and the map.
+type EpisodeCache = HashMap<PathBuf, (Vec<(PathBuf, u64)>, Arc<EpisodeText>)>;
+static EPISODES: Mutex<Option<EpisodeCache>> = Mutex::new(None);
 
 /// Event id → text for a store, cached until its episode files change.
 fn episode_text(root: &Path) -> Arc<EpisodeText> {

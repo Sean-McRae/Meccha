@@ -267,7 +267,7 @@ pub fn claim_history(root: &Path) -> Vec<ClaimLine> {
 fn observed_time(root: &Path, sources: &[String]) -> Option<String> {
     let base = super::store_base(root, super::Scope::Project);
     let mut times: Vec<String> = Vec::new();
-    let episodes = sources.iter().any(|s| s.starts_with("ep:")).then(|| super::episodes::read_all(root)).unwrap_or_default();
+    let episodes = if sources.iter().any(|s| s.starts_with("ep:")) { super::episodes::read_all(root) } else { Vec::new() };
     for source in sources {
         match super::EvidenceRef::parse(source) {
             super::EvidenceRef::Episode(id) => times.extend(episodes.iter().find(|e| e.id == id).map(|e| e.ts.clone())),

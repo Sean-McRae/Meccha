@@ -21,7 +21,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
 
 ## Unreleased — memory overhaul (branch `memory-overhaul`)
 
-Fourteen upgrades from the memory research (`/home/wsl/src-ref/wave3/memory.md`), all against the mock model server; no real model API was contacted. Final state: see the last bullet.
+Fourteen upgrades from the memory research (`/home/wsl/src-ref/wave3/memory.md`), all tested against the mock model server; no real model API was contacted.
 
 1. **Cache-sharing compaction** (`src/compaction.rs` instruction/tiers/clip, `src/agent.rs` `summarize_prefix`, `src/provider.rs`, `src/mock_server.rs`). The summary request is the normal request (same system prompt, tools, messages up to the cut) plus `<compaction_request>`; flattened fallback when it would not fit or the reply calls tools; bullets retry; deterministic cut. Tests: `agent::memory_tests::compaction_shares_the_cached_prefix_of_normal_turns` (system, tools and model equal to the previous normal request; every message byte-identical except the appended instruction), `summary_tiers_always_terminate`, and the existing `a_long_run_in_a_tiny_window_compacts_many_times_and_finishes`.
 2. **Lossless citable history** (`src/memory/history.rs` new: incremental log index, `h:<s8>:<n>` and `call:<id>` ids, `History` tool; `src/compaction.rs` History section and citing stubs; `src/memory/episodes.rs` compaction pointers). Tests: `summaries_and_cleared_outputs_cite_exact_history` (every marker of a 30-step run found by History grep after compaction, `show` returns the bytes, the episode stores `covers` and a digest under 10k), `cleared_outputs_point_at_their_exact_bytes`, `memory::history::tests::ids_resolve_to_exact_bytes_incrementally`.
@@ -39,6 +39,8 @@ Fourteen upgrades from the memory research (`/home/wsl/src-ref/wave3/memory.md`)
 14. **Tenure test** (`src/memory/tenure_tests.rs` new). Eight weeks of fixed-timestamp history with ~450 events of generated noise; at week eight: which command fixed a failure (rank 2), a value before it changed (as of week 3: the old value only, rank 1), why an approach was rejected (rank 1), the current decision with the superseded one still shown and flagged (rank 1), a week's benchmark by date window (rank 1): 5/5 in the top 3; error recall cites the week-2 failure and fix; a 120-message session loses 0 messages to compaction (each found by id at rank 1). The test first scored 4/5 and lost 111/120: rank fusion let weaker recent hits overtake exact ones, and a superseded decision folded into its replacement. Both fixed (fusion only within half the best score; folding only within the same kind and standing).
 
 Also: the tool schemas were kept short so a full tool list still fits an 8k window with history (the tiny-window test measures every request).
+
+Final state: `cargo test` 598 lib + 6 bin + 1 daemon process test passed, 2 ignored; `cargo build --release` warning-free; `cargo clippy --all-targets` reports no warning on any line this branch changed (the 79 it reports are in code it did not touch).
 
 ## v0.7.0 (2026-12-23)
 

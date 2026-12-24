@@ -259,9 +259,12 @@ fn is_compound(name: &str) -> bool {
     name.len() >= 8 && (name.contains('_') || name.contains('-') || name.chars().skip(1).any(|c| c.is_uppercase()) && name.chars().any(|c| c.is_lowercase()))
 }
 
+/// Definitions with their file and score, best first.
+pub type RankedDefs = Vec<(String, Def, f64)>;
+
 /// Ranked definitions: `(file, def, score)`, best first, plus files ranked
 /// with no definitions.
-pub fn rank(files: &BTreeMap<String, FileTags>, focus: &Focus) -> (Vec<(String, Def, f64)>, Vec<(String, f64)>) {
+pub fn rank(files: &BTreeMap<String, FileTags>, focus: &Focus) -> (RankedDefs, Vec<(String, f64)>) {
     let names: Vec<&String> = files.keys().collect();
     let index: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let mut definers: HashMap<&str, Vec<usize>> = HashMap::new();

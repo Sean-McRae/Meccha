@@ -308,7 +308,7 @@ pub fn project_logs(session_dir: &Path, session_id: &str) -> Vec<Log> {
                 .collect()
         })
         .unwrap_or_default();
-    mains.sort_by(|a, b| b.0.cmp(&a.0));
+    mains.sort_by_key(|m| std::cmp::Reverse(m.0));
     for (_, path) in mains {
         let session = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         if path != own {
