@@ -2073,13 +2073,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_port_retries_then_recovers_when_a_server_comes_back() {
-        // Reserve a port, close it so connections are refused, then start
-        // a server on it after a few failed attempts. No other test may bind
-        // a port meanwhile: the OS could hand it this one.
-        let _ports = crate::mock_server::PORT_LOCK.write().await;
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        // Nothing listens at first; a server starts there after a few failed
+        // attempts.
+        let port = crate::mock_server::DeadPort::reserve();
+        let addr = port.addr;
         let client = mock_client(&format!("http://{addr}"));
         // Revive only after the client has really retried twice, so the test
         // does not depend on how fast a loaded machine schedules the retries.
@@ -2088,7 +2085,7 @@ mod tests {
         let revive_signal = attempts.clone();
         let revive = tokio::spawn(async move {
             revive_signal.notified().await;
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let listener = port.revive();
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 65536];
             let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
@@ -2120,10 +2117,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_provider_never_reached_gives_up_after_the_grace_period() {
-        let _ports = crate::mock_server::PORT_LOCK.write().await;
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        let port = crate::mock_server::DeadPort::reserve();
+        let addr = port.addr;
         let mut client = mock_client(&format!("http://{addr}"));
         client.retry.unreached_grace = Duration::from_millis(150);
         let (result, retries, _) = run(&client).await;
@@ -2141,10 +2136,8 @@ mod tests {
     async fn a_provider_that_answered_before_keeps_retrying_an_outage() {
         // It answered once (an error status counts), then went away: the
         // grace period no longer applies.
-        let _ports = crate::mock_server::PORT_LOCK.write().await;
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        let port = crate::mock_server::DeadPort::reserve();
+        let addr = port.addr;
         mark_reached(&format!("http://{addr}"));
         let mut client = mock_client(&format!("http://{addr}"));
         client.retry.unreached_grace = Duration::from_millis(1);

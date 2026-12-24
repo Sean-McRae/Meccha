@@ -5570,7 +5570,6 @@ pub(crate) mod tests {
             Reply::Text(format!("Rust 1.100.0 is the latest stable release.\n- Let chains: \"{quote}\" — {right}")),
         ])
         .await;
-        let _bind = crate::mock_server::PORT_LOCK.read().await;
         let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
         let session_id = format!("cite-trial-{}", uuid::Uuid::new_v4().simple());
         let mut agent = Agent::build(
@@ -6103,7 +6102,6 @@ pub(crate) mod tests {
         for tool in ["Browser", "Bash"] {
             let input = if tool == "Browser" { json!({"action": "navigate", "params": {"url": "https://a.example/"}}) } else { json!({"command": "curl https://a.example/"}) };
             let server = MockServer::start(vec![Reply::Tool { name: tool.into(), input }, Reply::Text("Not allowed here.".into())]).await;
-            let _bind = crate::mock_server::PORT_LOCK.read().await;
             let dir = tempfile::tempdir().unwrap();
             let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
             runtime.permissions.set_mode(PermissionMode::DontAsk);
@@ -6124,7 +6122,6 @@ pub(crate) mod tests {
                 Reply::Text("Done.".into()),
             ])
             .await;
-            let _bind = crate::mock_server::PORT_LOCK.read().await;
             let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
             runtime.permissions.set_mode(mode);
             let mut agent = test_agent(runtime.clone(), dir.path(), &format!("refusal-{}", uuid::Uuid::new_v4().simple()));
@@ -6592,7 +6589,6 @@ pub(crate) mod tests {
             Reply::Text("Recorded what I learned.".into()),
         ])
         .await;
-        let _bind = crate::mock_server::PORT_LOCK.read().await;
         let mut first = mock_agent(dir.path(), &server.url, 100_000);
         let result = first.run_turn("learn variant analysis", &None).await;
         assert_eq!(result.subtype, "success", "{}", result.result);
