@@ -1,6 +1,8 @@
 pub mod agent;
 pub mod agent_control;
 pub mod browser;
+pub mod autonomy;
+pub mod bench;
 pub mod cli;
 pub mod clipboard;
 pub mod compaction;

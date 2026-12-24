@@ -1133,9 +1133,22 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     mission.sealed_checks = harness::load_sealed(&ctx.session_dir).len();
                 }
             }
+            let mut checked = Vec::new();
             for (run, text) in runs.iter().zip(&ran_for) {
                 let id = mission.criteria.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.id.clone()).unwrap_or_default();
-                mission.measured.record_check(harness::CheckRun::from_observation(&format!("{id} {text}").trim().to_string(), run, false));
+                let check = harness::CheckRun::from_observation(format!("{id} {text}").trim(), run, false);
+                mission.measured.record_check(check.clone());
+                checked.push((id, check));
+            }
+            // A check failed after the agent said the criterion was done:
+            // the attempt closes with a summary (`autonomy::attempts`).
+            if result.is_err() && ctx.depth == 0 {
+                let ids: Vec<String> = checked.iter().filter(|(_, c)| !c.passed).map(|(id, _)| id.clone()).filter(|id| !id.is_empty()).collect();
+                let runs: Vec<harness::CheckRun> = checked.into_iter().map(|(_, c)| c).collect();
+                let tokens = mission.ext.tokens_used;
+                if crate::autonomy::attempts::close(mission, &runs, ids, "", "check", tokens).is_some() {
+                    mission.autonomy.retry_pending = true;
+                }
             }
         }
         result
@@ -1725,7 +1738,9 @@ fn core_tool_defs() -> Vec<ToolDef> {
                                 },
                                 "check": {"type": "string", "description": "Optional command whose exit 0 shows the criterion holds. Meccha runs it to verify the criterion and again at the audit."},
                                 "evidence": {"type": "string", "description": "Optional note on how it was verified (shown beside the proof)."},
-                                "derivedFrom": {"type": "array", "items": {"type": "string"}, "description": "Ids of facts this conclusion rests on (F3); if one turns out wrong, this becomes suspect."}
+                                "derivedFrom": {"type": "array", "items": {"type": "string"}, "description": "Ids of facts this conclusion rests on (F3); if one turns out wrong, this becomes suspect."},
+                                "dependsOn": {"type": "array", "items": {"type": "string"}, "description": "Criteria (ids or texts) this one waits on; the open ones whose dependencies are met form the frontier."},
+                                "milestone": {"type": "string", "description": "Milestone label (M1). A met milestone whose check later fails is reopened."}
                             },
                             "required": ["text"]
                         }
@@ -1751,7 +1766,10 @@ fn core_tool_defs() -> Vec<ToolDef> {
                         }
                     },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},
-                    "best": {"type": "string", "description": "The best result so far (open-ended goals): what it is and where, with its measured value."}
+                    "best": {"type": "string", "description": "The best result so far (open-ended goals): what it is and where, with its measured value."},
+                    "replanReason": {"type": "string", "description": "Why the criteria's dependencies changed (recorded in the decision log)."},
+                    "oracles": {"type": "array", "items": {"type": "object"}, "description": "Known-good oracles, named once at charter time ([] if none): {\"kind\": \"differential\" (the pre-mission code vs now on the same command) | \"reference\" (an external tool, exit 0 passes) | \"golden\" (output must match a file), \"command\", \"golden\": \"<file>\"}. Meccha validates each by running it."},
+                    "attempt": {"type": "object", "description": "Your current attempt, for its summary if a check later fails: {\"hypothesis\", \"approach\", \"untried\": [...]}."}
                 }
             }),
         ),

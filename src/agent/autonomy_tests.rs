@@ -1,0 +1,358 @@
+//! The autonomy layer end to end: a root agent on the mock model server in
+//! a local git fixture repository.
+
+use super::*;
+use crate::mock_server::{MockServer, Reply};
+
+fn tool(name: &str, input: Value) -> Reply {
+    Reply::Tool { name: name.into(), input }
+}
+
+fn text(t: &str) -> Reply {
+    Reply::Text(t.into())
+}
+
+/// A git repository with `files`, committed (the mission's base).
+fn repo(dir: &Path, files: &[(&str, &str)]) {
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    for (path, content) in files {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"]);
+}
+
+/// A root agent in `dir` with these settings changes.
+fn agent_in(dir: &Path, url: &str, configure: impl FnOnce(&mut Runtime)) -> Agent {
+    crate::daemon::notify::silence_for_tests();
+    let mut runtime = crate::tools::tests::test_runtime(dir, url, 200_000, usize::MAX);
+    {
+        let rt = Arc::get_mut(&mut runtime).expect("fresh runtime");
+        rt.unattended = true;
+        configure(rt);
+    }
+    let mut agent = Agent::build(
+        runtime.clone(),
+        runtime.permissions.clone(),
+        Arc::new(AppState::default()),
+        None,
+        format!("autonomy-test-{}", uuid::Uuid::new_v4().simple()),
+        dir.join(".meccha-test/session"),
+        Vec::new(),
+        Arc::new(crate::ui::DenyPrompter),
+        false,
+        0,
+        usize::MAX,
+        "You are a test agent.".to_string(),
+        "test".to_string(),
+        None,
+        Vec::new(),
+    );
+    agent.max_turns = 60;
+    agent
+}
+
+fn audit_body(server: &MockServer) -> String {
+    server.bodies.lock().unwrap().iter().map(|b| b.to_string()).find(|b| b.contains("Executor's last message")).unwrap_or_default()
+}
+
+fn mission(agent: &Agent) -> harness::Mission {
+    agent.state.mission.lock().unwrap().clone().unwrap()
+}
+
+#[tokio::test]
+async fn differential_proof_tells_the_auditor_which_checks_show_the_change() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("greeting.txt", "hello\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [
+            {"text": "greeting says hello", "check": "grep -q hello greeting.txt"},
+            {"text": "farewell file says bye", "check": "bash tests/farewell_test.sh"}
+        ]})),
+        tool("Bash", json!({"command": "mkdir -p tests && echo 'grep -q bye farewell.txt' > tests/farewell_test.sh && echo bye > farewell.txt"})),
+        tool("GoalUpdate", json!({"criteria": [
+            {"text": "greeting says hello", "status": "done", "check": "grep -q hello greeting.txt", "proof": [{"command": "grep -q hello greeting.txt"}]},
+            {"text": "farewell file says bye", "status": "done", "check": "bash tests/farewell_test.sh", "proof": [{"command": "bash tests/farewell_test.sh"}]}
+        ], "status": "done"})),
+        tool("Bash", json!({"command": "grep -q hello greeting.txt && bash tests/farewell_test.sh"})),
+        text("Done."),
+        text("AUDIT: MET\nVerified: both files"),
+    ])
+    .await;
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.set_mission_goal("Write the greeting and farewell files").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let m = mission(&agent);
+    let strength = |label: &str| m.autonomy.proofs.iter().find(|p| p.label.starts_with(label)).map(|p| p.strength);
+    assert_eq!(strength("C1"), Some(crate::autonomy::proof::Strength::PassToPass), "{:?}", m.autonomy.proofs);
+    assert_eq!(strength("C2"), Some(crate::autonomy::proof::Strength::FailToPass), "{:?}", m.autonomy.proofs);
+    let body = audit_body(&server);
+    assert!(body.contains("Check strength") && body.contains("pass-to-pass") && body.contains("fail-to-pass"), "{body}");
+    assert_eq!(m.status, "done");
+    // The pre-mission baseline worktree is gone once the mission settled.
+    assert!(!crate::autonomy::proof::baseline_dir(&agent.session_dir).exists());
+    // One audit, recorded with its timing and verdict.
+    assert_eq!(m.autonomy.audits.len(), 1);
+    assert_eq!((m.autonomy.audits[0].verdict.as_str(), m.autonomy.audits[0].auditor_verdict.as_str()), ("met", "met"));
+}
+
+#[tokio::test]
+async fn an_untested_pre_registered_expectation_overrides_the_auditors_met_and_the_audit_model_differs() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("a.txt", "a\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [{"text": "b.txt exists", "check": "test -f b.txt"}]})),
+        tool("Bash", json!({"command": "touch b.txt"})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "b.txt exists", "status": "done", "check": "test -f b.txt", "proof": [{"command": "test -f b.txt"}]}], "status": "done"})),
+        text("Done."),
+        text("AUDIT: MET\nVerified: b.txt\nASSERTIONS:\n- E1 | untested | did not look\nOmitted requirements: none"),
+    ])
+    .await;
+    server.side.lock().unwrap().insert(0, ("pre-registered audit plan".into(), text("PLAN:\n- E1 | expect: b.txt is listed by `ls` | how: run ls")));
+    let mut agent = agent_in(dir.path(), &server.url, |rt| {
+        rt.loaded.settings.autonomy.audit_models = vec!["test".into(), "auditor-model".into()];
+        rt.loaded.settings.autonomy.knobs.insert("auditRounds".into(), json!(1));
+    });
+    agent.set_mission_goal("Create b.txt").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let m = mission(&agent);
+    let a = &m.autonomy.audits[0];
+    assert_eq!((a.auditor_verdict.as_str(), a.verdict.as_str()), ("met", "not_met"), "{a:?}");
+    assert_eq!(a.model, "auditor-model", "a model other than the session's");
+    assert!(a.assertions.iter().any(|x| x.id == "E1"));
+    assert_ne!(m.status, "done");
+    assert_eq!(m.autonomy.plan[0].id, "E1");
+    let body = audit_body(&server);
+    assert!(body.contains("Pre-registered expectations") && body.contains("b.txt is listed by `ls`"), "{body}");
+    assert!(body.contains("\"model\":\"auditor-model\""), "{body}");
+    // The planner saw no workspace and no account of the work.
+    let plan_body = server.side_bodies.lock().unwrap().iter().map(|b| b.to_string()).find(|b| b.contains("pre-registered audit plan")).unwrap();
+    assert!(!plan_body.contains("Done.") && plan_body.contains("\"tools\":[]") || !plan_body.contains("\"tools\""), "{plan_body}");
+}
+
+#[tokio::test]
+async fn a_hidden_rubric_is_sealed_from_the_worker_and_given_to_the_auditor() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("README.md", "# tool\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [{"text": "the README explains the --fast flag"}]})),
+        tool("Bash", json!({"command": "echo 'Use --fast to skip checks.' >> README.md"})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "the README explains the --fast flag", "status": "done", "proof": [{"file": "README.md", "quote": "Use --fast to skip checks."}]}], "status": "done"})),
+        text("Done."),
+        text("AUDIT: MET\nVerified: README\nASSERTIONS:\n- R1 | passed | README.md line 2"),
+    ])
+    .await;
+    server.side.lock().unwrap().insert(0, (crate::autonomy::rubric::MARKER.into(), text("Looked at README.md.\nRUBRIC:\n- C1 | README.md mentions that --fast skips checks | README.md")));
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.set_mission_goal("Document the --fast flag").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let rubric = crate::autonomy::rubric::load(&agent.session_dir);
+    assert_eq!(rubric.len(), 1);
+    // Never in a worker request; in the audit prompt.
+    let bodies = server.bodies.lock().unwrap().clone();
+    let leaked = bodies.iter().map(|b| b.to_string()).filter(|b| !b.contains("Executor's last message")).any(|b| b.contains("mentions that --fast skips checks"));
+    assert!(!leaked, "the rubric reached the worker");
+    assert!(audit_body(&server).contains("mentions that --fast skips checks"));
+    let m = mission(&agent);
+    assert_eq!(m.status, "done");
+    assert_eq!(m.autonomy.rubric.as_ref().map(|r| r.count), Some(1));
+}
+
+#[tokio::test]
+async fn a_met_milestone_whose_check_fails_later_is_reopened_and_its_dependents_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("x.txt", "x\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [
+            {"text": "a.txt exists", "check": "test -f a.txt", "milestone": "M1"},
+            {"text": "b.txt exists", "check": "test -f b.txt", "dependsOn": ["C1"], "milestone": "M2"}
+        ]})),
+        tool("Bash", json!({"command": "touch a.txt"})),
+        tool("GoalUpdate", json!({"criteria": [
+            {"text": "a.txt exists", "status": "done", "check": "test -f a.txt", "milestone": "M1", "proof": [{"command": "test -f a.txt"}]},
+            {"text": "b.txt exists", "check": "test -f b.txt", "dependsOn": ["C1"], "milestone": "M2"}
+        ]})),
+        // Breaks milestone 1 while doing milestone 2.
+        tool("Bash", json!({"command": "rm a.txt && touch b.txt"})),
+        tool("GoalUpdate", json!({"criteria": [
+            {"text": "a.txt exists", "status": "done", "check": "test -f a.txt", "milestone": "M1", "proof": [{"command": "test -f a.txt"}]},
+            {"text": "b.txt exists", "status": "done", "check": "test -f b.txt", "dependsOn": ["C1"], "milestone": "M2", "proof": [{"command": "test -f b.txt"}]}
+        ]})),
+        text("Stopping here."),
+    ])
+    .await;
+    let mut agent = agent_in(dir.path(), &server.url, |rt| {
+        rt.loaded.settings.autonomy.knobs.insert("continuations".into(), json!(1));
+    });
+    agent.set_mission_goal("Create a.txt then b.txt").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let m = mission(&agent);
+    assert!(m.ext.log.iter().any(|e| e.kind == "reopen"), "{:?}", m.ext.log);
+    let c1 = m.criteria.iter().find(|c| c.id == "C1").unwrap();
+    assert!(!c1.is_met(), "C1 reopened: {c1:?}");
+    assert_eq!(m.criteria[1].depends_on, vec!["C1".to_string()]);
+    // The open-work line says what waits on what.
+    let state = agent.harness_state();
+    assert!(state.open_work_lines().iter().any(|l| l.contains("C1")), "{:?}", state.open_work_lines());
+}
+
+#[tokio::test]
+async fn oracles_named_at_charter_time_are_validated_by_running_them_and_run_at_the_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("prog.sh", "echo 1\n"), ("expected.txt", "2\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [{"text": "prog prints 2", "check": "test \"$(bash prog.sh)\" = 2"}], "oracles": [
+            {"kind": "golden", "command": "bash prog.sh", "golden": "expected.txt"},
+            {"kind": "reference", "command": "definitely-not-a-command-xyz"}
+        ]})),
+        tool("Bash", json!({"command": "echo 'echo 2' > prog.sh"})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "prog prints 2", "status": "done", "check": "test \"$(bash prog.sh)\" = 2", "proof": [{"command": "bash prog.sh"}]}], "status": "done"})),
+        text("Done."),
+        text("AUDIT: MET\nVerified: prog prints 2"),
+    ])
+    .await;
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.set_mission_goal("Make prog print 2").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let m = mission(&agent);
+    assert!(m.autonomy.oracles_declared);
+    let status: Vec<&str> = m.autonomy.oracles.iter().map(|o| o.status.as_str()).collect();
+    assert_eq!(status, vec!["valid", "valid"], "{:?}", m.autonomy.oracles);
+    // The golden oracle disagreed before the change and agrees at the audit.
+    assert!(m.measured.checks.iter().any(|c| c.label.contains("oracle") && c.passed), "{:?}", m.measured.checks);
+    // The failing reference oracle is a check the audit saw fail.
+    assert!(audit_body(&server).contains("definitely-not-a-command-xyz"));
+    assert_ne!(m.status, "done", "a failing oracle is a gap");
+}
+
+#[tokio::test]
+async fn a_failing_check_after_a_done_claim_closes_the_attempt_with_its_summary_for_the_next_shift() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("greeting.txt", "hi\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [{"text": "greeting says hello", "check": "grep -q hello greeting.txt"}], "attempt": {"hypothesis": "the file only needs a rewrite", "approach": "sed in place", "untried": ["regenerate it from the template"]}})),
+        tool("Bash", json!({"command": "sed -i 's/hi/hey/' greeting.txt"})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "greeting says hello", "status": "done", "check": "grep -q hello greeting.txt", "proof": [{"command": "cat greeting.txt"}]}]})),
+        tool("Bash", json!({"command": "echo hello > greeting.txt"})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "greeting says hello", "status": "done", "check": "grep -q hello greeting.txt", "proof": [{"command": "grep -q hello greeting.txt"}]}], "status": "done"})),
+        text("Done."),
+        text("AUDIT: MET\nVerified: greeting"),
+    ])
+    .await;
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.set_mission_goal("Make the greeting say hello").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let m = mission(&agent);
+    assert_eq!(m.autonomy.attempts.len(), 1, "{:?}", m.autonomy.attempts);
+    let a = &m.autonomy.attempts[0];
+    assert_eq!((a.trigger.as_str(), a.hypothesis.as_str()), ("check", "the file only needs a rewrite"));
+    assert_eq!(a.untried, vec!["regenerate it from the template".to_string()]);
+    assert!(a.failure.contains("grep -q hello greeting.txt") || a.checks.iter().any(|c| !c.passed), "{a:?}");
+    assert_eq!(m.status, "done");
+    // A shift's ground truth carries it.
+    let ground = crate::shift::render(&crate::shift::gather(&agent.harness_state(), &agent.runtime.cwd));
+    assert!(ground.contains("Attempt summaries") && ground.contains("the file only needs a rewrite"), "{ground}");
+}
+
+#[tokio::test]
+async fn an_audit_that_finds_a_failing_sealed_check_opens_the_next_attempt_with_the_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("v.txt", "1\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [{"text": "v.txt holds 2"}]})),
+        tool("Bash", json!({"command": "echo 2 > v.txt"})),
+        tool("Bash", json!({"command": "cat v.txt"})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "v.txt holds 2", "status": "done", "proof": [{"command": "cat v.txt"}]}], "status": "done"})),
+        text("Done."),
+        text("AUDIT: MET\nVerified: v.txt"),
+        text("Retrying."),
+    ])
+    .await;
+    let mut agent = agent_in(dir.path(), &server.url, |rt| {
+        rt.loaded.settings.autonomy.knobs.insert("continuations".into(), json!(1));
+    });
+    agent.set_mission_goal("Set v.txt to 2").unwrap();
+    agent.add_sealed_check("grep -qx 3 v.txt").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let bodies = server.bodies.lock().unwrap().clone();
+    let retry = bodies.iter().map(|b| b.to_string()).find(|b| b.contains("<attempt_closed>")).unwrap_or_default();
+    assert!(retry.contains("Attempt A1 ended"), "the next request opens the new attempt");
+    assert!(!retry.contains("grep -qx 3"), "the sealed command stays hidden");
+    let m = mission(&agent);
+    assert_eq!(m.autonomy.attempts[0].trigger, "audit");
+}
+
+#[tokio::test]
+async fn slack_with_weak_verification_buys_one_strengthening_round_before_the_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("ok.txt", "ok\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [{"text": "ok.txt says ok", "check": "grep -q ok ok.txt"}], "charter": {"estimate": "~1h", "budgetMinutes": 600}})),
+        tool("GoalUpdate", json!({"criteria": [{"text": "ok.txt says ok", "status": "done", "check": "grep -q ok ok.txt", "proof": [{"command": "grep -q ok ok.txt"}]}], "status": "done"})),
+        text("Done."),
+        text("Strengthened: nothing more to add."),
+        text("AUDIT: MET\nVerified: ok"),
+    ])
+    .await;
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.set_mission_goal("Make sure ok.txt says ok").unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    agent.run_turn("Go.", &Some(tx)).await;
+    let mut notices = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if let AgentEvent::Notice(n) = e {
+            notices.push(n);
+        }
+    }
+    assert!(notices.iter().any(|n| n.contains("strengthening weak verification")), "{notices:?}");
+    let bodies = server.bodies.lock().unwrap().clone();
+    let slack = bodies.iter().map(|b| b.to_string()).find(|b| b.contains("<verification_slack>")).unwrap_or_default();
+    assert!(slack.contains("passes on the pre-mission code too"), "{slack}");
+    let m = mission(&agent);
+    assert!(m.autonomy.strengthened && m.autonomy.reserve_secs > 0);
+    assert_eq!(m.autonomy.audits.len(), 1);
+    // The calibration history got this mission once it ended.
+    let records = crate::autonomy::calibration::load(&agent.runtime.config_dir);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].estimate, "~1h");
+    assert_eq!(records[0].first_audit, "met");
+}
+
+#[tokio::test]
+async fn when_the_working_budget_is_spent_the_reserve_still_pays_for_one_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("a.txt", "a\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"criteria": [{"text": "a.txt exists", "check": "test -f a.txt"}, {"text": "z.txt exists", "check": "test -f z.txt"}], "charter": {"budgetMinutes": 4}})),
+        text("Out of time."),
+        text("AUDIT: NOT MET\nGaps: z.txt is missing"),
+    ])
+    .await;
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.set_mission_goal("Create the files").unwrap();
+    // The mission began three and a half minutes ago: past the working
+    // budget (4 min less the 1 min reserve), inside the whole budget.
+    if let Some(m) = agent.state.mission.lock().unwrap().as_mut() {
+        m.created_at = (chrono::Utc::now() - chrono::Duration::seconds(210)).to_rfc3339();
+    }
+    let (tx, mut rx) = unbounded_channel();
+    let result = agent.run_turn("Go.", &Some(tx)).await;
+    let mut notices = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if let AgentEvent::Notice(n) = e {
+            notices.push(n);
+        }
+    }
+    let m = mission(&agent);
+    assert_eq!(m.status, "stopped");
+    assert_eq!(m.autonomy.audits.len(), 1, "one audit inside the reserve");
+    assert!(notices.iter().any(|n| n.contains("the reserved time goes to the independent audit")), "{notices:?}");
+    assert_eq!(m.autonomy.audits[0].auditor_verdict, "not_met");
+    assert!(result.result.contains("Mission report") && result.result.contains("Checks re-run at the audit"), "{}", result.result);
+}

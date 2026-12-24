@@ -46,6 +46,20 @@ pub struct MockServer {
     /// When set, picks the reply for a request from its body (None falls
     /// through to the script), so concurrent agents can each get their own.
     pub router: Router,
+    /// Harness side calls (the auditor's pre-registered plan, the hidden
+    /// rubric writer) are answered by the reply whose marker appears in the
+    /// request's system prompt or first message, so scripts only describe
+    /// the agents' own turns. Defaults: an empty plan and an empty rubric.
+    pub side: Arc<Mutex<Vec<(String, Reply)>>>,
+    /// Side calls received (kept out of `bodies`).
+    pub side_hits: Arc<AtomicUsize>,
+    pub side_bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+fn side_reply(body: &Value, side: &Mutex<Vec<(String, Reply)>>) -> Option<Reply> {
+    let system = body.get("system").map(|s| s.to_string()).unwrap_or_default();
+    let first = body.get("messages").and_then(|m| m.get(0)).map(|m| m.to_string()).unwrap_or_default();
+    side.lock().unwrap().iter().find(|(marker, _)| system.contains(marker.as_str()) || first.contains(marker.as_str())).map(|(_, r)| r.clone())
 }
 
 pub type Router = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Reply> + Send>>>>;
@@ -145,17 +159,33 @@ impl MockServer {
         let summary = Arc::new(Mutex::new(Reply::Text("## Goal\nMock summary of earlier work.".to_string())));
         let summaries = Arc::new(AtomicUsize::new(0));
         let router: Router = Arc::new(Mutex::new(None));
+        let side = Arc::new(Mutex::new(vec![
+            ("pre-registered audit plan".to_string(), Reply::Text("PLAN:\n- none | expect: nothing pre-registered".to_string())),
+            (crate::autonomy::rubric::MARKER.to_string(), Reply::Text("RUBRIC:\n".to_string())),
+        ]));
+        let side_hits = Arc::new(AtomicUsize::new(0));
+        let side_bodies = Arc::new(Mutex::new(Vec::new()));
         let (h, b, sm, sc, rt) = (hits.clone(), bodies.clone(), summary.clone(), summaries.clone(), router.clone());
+        let (sd, sh, sb) = (side.clone(), side_hits.clone(), side_bodies.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else { break };
                 let (h, b, queue, sm, sc, rt) = (h.clone(), b.clone(), queue.clone(), sm.clone(), sc.clone(), rt.clone());
+                let (sd, sh, sb) = (sd.clone(), sh.clone(), sb.clone());
                 tokio::spawn(async move {
                     let Some(body) = read_request(&mut stream).await else { return };
-                    let n = h.fetch_add(1, Ordering::SeqCst) + 1;
                     let summarize = is_summary_request(&body);
-                    let routed = if summarize { None } else { rt.lock().unwrap().as_mut().and_then(|route| route(&body)) };
-                    b.lock().unwrap().push(body);
+                    let sided = if summarize { None } else { side_reply(&body, &sd) };
+                    let n = if sided.is_some() {
+                        sb.lock().unwrap().push(body.clone());
+                        sh.fetch_add(1, Ordering::SeqCst) + 1_000_000
+                    } else {
+                        h.fetch_add(1, Ordering::SeqCst) + 1
+                    };
+                    let routed = if summarize || sided.is_some() { sided } else { rt.lock().unwrap().as_mut().and_then(|route| route(&body)) };
+                    if n < 1_000_000 {
+                        b.lock().unwrap().push(body);
+                    }
                     let reply = if summarize {
                         sc.fetch_add(1, Ordering::SeqCst);
                         Some(sm.lock().unwrap().clone())
@@ -220,6 +250,6 @@ impl MockServer {
                 });
             }
         });
-        Self { url, hits, bodies, summary, summaries, router }
+        Self { url, hits, bodies, summary, summaries, router, side, side_hits, side_bodies }
     }
 }

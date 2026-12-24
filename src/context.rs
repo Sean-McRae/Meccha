@@ -146,6 +146,9 @@ pub struct Settings {
     /// Extra models by purpose (`"models": {"consult": "…"}`).
     #[serde(default)]
     pub models: crate::org::consult::ModelSettings,
+    /// Audit models, harness knobs and practice (`"autonomy": {"auditModels": [...], ...}`).
+    #[serde(default)]
+    pub autonomy: crate::autonomy::AutonomySettings,
 }
 
 impl Settings {
@@ -178,6 +181,7 @@ impl Settings {
         self.missions.merge(other.missions);
         self.org.merge(other.org);
         self.models.merge(other.models);
+        self.autonomy.merge(other.autonomy);
     }
 }
 
