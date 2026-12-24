@@ -22,6 +22,8 @@ pub mod org;
 pub mod mock_server;
 pub mod textcalls;
 pub mod panel;
+#[cfg(test)]
+mod perf_tests;
 pub mod permissions;
 pub mod provider;
 pub mod render;

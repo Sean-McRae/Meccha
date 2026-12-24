@@ -1764,12 +1764,18 @@ struct LiveRegion {
     show_cursor: bool,
     /// Visible widths of the rows currently on screen; empty when not drawn.
     drawn: Vec<usize>,
+    /// The rows `drawn` measures, as written (canvas colors applied), and
+    /// the terminal width then: a redraw rewrites only the rows that changed.
+    painted: Vec<String>,
+    painted_width: usize,
 }
 
 static LIVE: Mutex<LiveRegion> = Mutex::new(LiveRegion {
     lines: Vec::new(),
     show_cursor: false,
     drawn: Vec::new(),
+    painted: Vec::new(),
+    painted_width: 0,
 });
 /// True when the last scrollback write ended with a newline, so the region can
 /// be drawn on a fresh row without clobbering a half-written line.
@@ -1971,22 +1977,82 @@ fn paint_region(live: &mut LiveRegion, width: usize, buf: &mut String) {
     if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
         buf.push_str("\x1b[?25l");
     }
+    live.painted.clear();
     for (index, row) in rows.iter().enumerate() {
         // Erase the whole row before drawing it. Some terminals (tmux among
         // them) remember the widest text a row ever held when `\x1b[K` runs
         // mid-row, and reflow the row by that width after a resize; a row
         // erased from column 0 reflows by its visible text only.
         buf.push_str("\x1b[2K");
-        buf.push_str(&crate::theme::paint_canvas(row, true));
+        let painted = crate::theme::paint_canvas(row, true);
+        buf.push_str(&painted);
         if index + 1 < rows.len() {
             buf.push_str("\r\n");
         }
         live.drawn.push(crate::theme::visible_width(row));
+        live.painted.push(painted);
     }
     buf.push_str("\x1b[J");
     if live.show_cursor && CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
         buf.push_str("\x1b[?25h");
     }
+    live.painted_width = width;
+}
+
+/// Redraw the region where it stands, rewriting only the rows that differ
+/// from the ones on screen (while a reply streams, the text being written
+/// and the status line change on every frame; the composer and the agent
+/// panel rarely do). The last row is always rewritten, so the cursor rests
+/// at its end as after a full paint. False, with nothing written, when the
+/// region must be painted in full: nothing is on screen, the width changed
+/// since, or a row wraps.
+fn repaint_changed(live: &mut LiveRegion, width: usize, buf: &mut String) -> bool {
+    let on_screen = live.drawn.len();
+    if on_screen == 0
+        || live.painted.len() != on_screen
+        || live.painted_width != width
+        || drawn_rows(&live.drawn, width) != on_screen
+    {
+        return false;
+    }
+    let rows = region_rows(live, width);
+    if rows.is_empty() {
+        return false;
+    }
+    let painted: Vec<String> = rows.iter().map(|row| crate::theme::paint_canvas(row, true)).collect();
+    if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25l");
+    }
+    // The cursor is at the end of the last row on screen.
+    let mut at = on_screen - 1;
+    for (index, row) in painted.iter().enumerate() {
+        if index + 1 < rows.len() && live.painted.get(index) == Some(row) {
+            continue;
+        }
+        if index < at {
+            buf.push_str(&format!("\r\x1b[{}A", at - index));
+        } else if index > at {
+            // Down over rows already on screen, then onto new ones.
+            let over = if at < on_screen - 1 { (on_screen - 1).min(index) - at } else { 0 };
+            if over > 0 {
+                buf.push_str(&format!("\x1b[{over}B"));
+            }
+            for _ in at + over..index {
+                buf.push_str("\r\n");
+            }
+        }
+        buf.push_str("\r\x1b[2K");
+        buf.push_str(row);
+        at = index;
+    }
+    buf.push_str("\x1b[J");
+    if live.show_cursor && CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25h");
+    }
+    live.drawn = rows.iter().map(|row| crate::theme::visible_width(row)).collect();
+    live.painted = painted;
+    live.painted_width = width;
+    true
 }
 
 fn can_draw() -> bool {
@@ -2074,15 +2140,161 @@ pub fn draw_bottom_line() {
     }
     let width = screen_width();
     let mut buf = String::from(SYNC_BEGIN);
-    if !live.drawn.is_empty() {
-        buf.push_str(&to_region_top(&live, width));
-    } else {
-        buf.push('\r');
+    if !repaint_changed(&mut live, width, &mut buf) {
+        if !live.drawn.is_empty() {
+            buf.push_str(&to_region_top(&live, width));
+        } else {
+            buf.push('\r');
+        }
+        paint_region(&mut live, width, &mut buf);
     }
-    paint_region(&mut live, width, &mut buf);
     buf.push_str(SYNC_END);
     let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+
+    /// Just enough of a terminal for the live region's output: printable
+    /// text, CR/LF (scrolling at the bottom), cursor up/down, erase row and
+    /// erase below; other sequences are ignored.
+    struct Term {
+        rows: Vec<Vec<char>>,
+        at: (usize, usize),
+    }
+
+    impl Term {
+        fn new(height: usize) -> Self {
+            Self { rows: vec![Vec::new(); height], at: (0, 0) }
+        }
+
+        fn feed(&mut self, text: &str) {
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\r' => self.at.1 = 0,
+                    '\n' => {
+                        if self.at.0 + 1 == self.rows.len() {
+                            self.rows.remove(0);
+                            self.rows.push(Vec::new());
+                        } else {
+                            self.at.0 += 1;
+                        }
+                    }
+                    '\x1b' => {
+                        if chars.next() != Some('[') {
+                            continue;
+                        }
+                        let mut params = String::new();
+                        let mut last = ' ';
+                        for next in chars.by_ref() {
+                            if next.is_ascii_alphabetic() {
+                                last = next;
+                                break;
+                            }
+                            params.push(next);
+                        }
+                        let n = params.parse::<usize>().unwrap_or(1).max(1);
+                        match (last, params.as_str()) {
+                            ('A', _) => self.at.0 = self.at.0.saturating_sub(n),
+                            ('B', _) => self.at.0 = (self.at.0 + n).min(self.rows.len() - 1),
+                            ('K', "2") => self.rows[self.at.0].clear(),
+                            ('J', "") => {
+                                self.rows[self.at.0].truncate(self.at.1);
+                                for row in &mut self.rows[self.at.0 + 1..] {
+                                    row.clear();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ch => {
+                        let row = &mut self.rows[self.at.0];
+                        if row.len() <= self.at.1 {
+                            row.resize(self.at.1 + 1, ' ');
+                        }
+                        row[self.at.1] = ch;
+                        self.at.1 += 1;
+                    }
+                }
+            }
+        }
+
+        fn text(&self) -> Vec<String> {
+            self.rows.iter().map(|r| r.iter().collect::<String>().trim_end().to_string()).collect()
+        }
+    }
+
+    fn region(lines: &[&str]) -> LiveRegion {
+        LiveRegion {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            show_cursor: false,
+            drawn: Vec::new(),
+            painted: Vec::new(),
+            painted_width: 0,
+        }
+    }
+
+    fn rows(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    /// Paint `before` in full, then `after` by changed rows only: the screen
+    /// must read exactly as a full paint of `after` does, cursor included.
+    fn check(before: &[&str], after: &[&str]) -> String {
+        let width = 40;
+        let mut term = Term::new(12);
+        term.feed("scrollback\r\n");
+        let mut full = Term::new(12);
+        full.feed("scrollback\r\n");
+        let mut live = region(before);
+        let mut buf = String::new();
+        paint_region(&mut live, width, &mut buf);
+        term.feed(&buf);
+        live.lines = rows(after);
+        let mut diff = String::new();
+        assert!(repaint_changed(&mut live, width, &mut diff));
+        term.feed(&diff);
+        let mut fresh = region(after);
+        let mut buf = String::new();
+        paint_region(&mut fresh, width, &mut buf);
+        full.feed(&buf);
+        assert_eq!(term.text(), full.text(), "after {diff:?}");
+        assert_eq!(term.at, full.at, "the cursor rests at the end of the last row");
+        assert_eq!(live.drawn, fresh.drawn);
+        diff
+    }
+
+    #[test]
+    fn only_changed_rows_are_rewritten() {
+        let diff = check(
+            &["streamed text", "", "✻ Working… (1s)", "────", "❯ draft", "────", "  footer"],
+            &["streamed text and more", "", "✻ Working… (2s)", "────", "❯ draft", "────", "  footer"],
+        );
+        assert!(diff.contains("and more") && diff.contains("(2s)"));
+        assert!(!diff.contains("❯ draft"), "an unchanged row is not written again: {diff:?}");
+    }
+
+    #[test]
+    fn rows_added_and_removed_land_where_a_full_paint_puts_them() {
+        check(&["a", "b"], &["a", "b changed", "c", "d"]);
+        check(&["a", "b", "c", "d", "e"], &["a", "x"]);
+        check(&["a", "b", "c"], &["a", "b", "c"]);
+        check(&["one"], &["two", "three"]);
+    }
+
+    #[test]
+    fn a_new_width_or_nothing_on_screen_paints_in_full() {
+        let mut live = region(&["a", "b"]);
+        let mut buf = String::new();
+        assert!(!repaint_changed(&mut live, 40, &mut buf), "nothing on screen yet");
+        paint_region(&mut live, 40, &mut buf);
+        assert!(!repaint_changed(&mut live, 30, &mut String::new()), "the width changed");
+        live.drawn.clear();
+        assert!(!repaint_changed(&mut live, 40, &mut String::new()), "the region was erased");
+    }
 }
 
 /// Erase the live region and forget its rows. Dialogs call this before they

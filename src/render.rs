@@ -11,6 +11,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::MissedTickBehavior;
 
 pub mod screen;
+#[cfg(test)]
+mod perf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -2898,6 +2900,7 @@ fn close_inline(partial: &str) -> String {
 
 /// Streaming markdown renderer for one assistant message. Lines go in, styled
 /// rows (each with its 2-column prefix) come out.
+#[derive(Clone, PartialEq)]
 struct Markdown {
     width: usize,
     color: bool,
@@ -3096,6 +3099,17 @@ impl Markdown {
 
     /// Rows previewing a partial line (and any buffered table) without
     /// changing state, for the live region.
+    /// True when [`Markdown::preview`] of `partial` is that of an empty line
+    /// (the buffered table, if any).
+    fn preview_ignores(&self, partial: &str) -> bool {
+        let trimmed = partial.trim_start();
+        partial.trim().is_empty()
+            || (self.code_lang.is_none()
+                && !trimmed.starts_with("```")
+                && !trimmed.starts_with("~~~")
+                && (trimmed.starts_with('|') || is_bare_marker(trimmed)))
+    }
+
     fn preview(&self, partial: &str) -> Vec<String> {
         let mut probe = Markdown {
             width: self.width,
@@ -3472,6 +3486,30 @@ struct InteractiveUi {
     /// The last printed block is a call still waiting for its result (or
     /// nothing was printed): a closing line hangs under it.
     hangs: bool,
+    /// The live preview of the partial line, kept until its input changes:
+    /// the live region is redrawn on every tick, and a long line or a
+    /// buffered table is expensive to lay out again.
+    preview_cache: Option<PreviewCache>,
+}
+
+/// A laid-out preview and exactly what it was laid out from.
+struct PreviewCache {
+    md: Markdown,
+    partial: String,
+    rows: Vec<String>,
+}
+
+/// The preview of `partial` under `md`, laid out again only when either
+/// changed since the last call.
+fn cached_preview<'a>(cache: &'a mut Option<PreviewCache>, md: &Markdown, partial: &str) -> &'a [String] {
+    // A blank partial line or an unfinished table row shows the buffered
+    // table alone, whatever its text: one layout serves every token of it.
+    let partial = if md.preview_ignores(partial) { "" } else { partial };
+    let fresh = cache.as_ref().is_some_and(|c| c.partial == partial && c.md == *md);
+    if !fresh {
+        *cache = Some(PreviewCache { md: md.clone(), partial: partial.to_string(), rows: md.preview(partial) });
+    }
+    &cache.as_ref().expect("filled above").rows
 }
 
 /// Where an [`InteractiveUi`] prints finished blocks. The main view writes
@@ -3518,6 +3556,7 @@ impl InteractiveUi {
             stop_hint: "esc to interrupt",
             verb_override: None,
             hangs: true,
+            preview_cache: None,
         }
     }
 
@@ -4717,7 +4756,7 @@ impl InteractiveUi {
         self.queued_steers = queued.len();
         let mut rows: Vec<String> = Vec::new();
         if let Some(md) = self.md.as_ref() {
-            let preview = md.preview(&self.text_buf);
+            let preview = cached_preview(&mut self.preview_cache, md, &self.text_buf);
             let max = (height / 3).max(3);
             let skip = preview.len().saturating_sub(max);
             if !preview.is_empty() && md.bullet_pending {
@@ -4725,7 +4764,7 @@ impl InteractiveUi {
             } else if !preview.is_empty() && md.pending_blank {
                 rows.push(String::new());
             }
-            rows.extend(preview.into_iter().skip(skip));
+            rows.extend(preview.iter().skip(skip).cloned());
         }
         rows.extend(self.running_tool_rows(width));
         rows.push(String::new());
@@ -4856,17 +4895,35 @@ impl InteractiveUi {
     }
 }
 
+/// The live region is redrawn at most this often while events stream in
+/// (about 30 frames a second): a fast model sends hundreds of tokens a
+/// second, and redrawing the whole region for each one costs CPU here and
+/// in the terminal for no visible gain. Anything printed to scrollback is
+/// drawn under at once.
+const FRAME: Duration = Duration::from_millis(33);
+
 async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOptions) {
     crate::input::begin_live_region();
     screen::configure(&opts);
     let mut ui = InteractiveUi::new(opts);
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // When the live region was last drawn, whether events since then still
+    // wait to be drawn, and when the last event came.
+    let mut drawn_at = tokio::time::Instant::now();
+    let mut pending = false;
+    let mut event_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
             maybe = rx.recv() => {
                 match maybe {
                     Some(event) => {
+                        let seq = ui.seq();
+                        // The first event after a quiet spell (the reply's
+                        // first token, a tool starting) shows at once; only a
+                        // sustained stream waits for frames.
+                        let quiet = event_at.elapsed() >= FRAME;
+                        event_at = tokio::time::Instant::now();
                         if ui.handle_event(event) {
                             break;
                         }
@@ -4881,13 +4938,33 @@ async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: 
                         if done {
                             break;
                         }
-                        ui.refresh_live();
+                        // Scrollback changed: the region under it shows what
+                        // was just printed, so draw it now. Otherwise wait for
+                        // the next frame.
+                        if quiet || ui.seq() != seq || drawn_at.elapsed() >= FRAME {
+                            ui.refresh_live();
+                            drawn_at = tokio::time::Instant::now();
+                            pending = false;
+                        } else {
+                            pending = true;
+                        }
                     }
                     None => break,
                 }
             }
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(drawn_at + FRAME), if pending => {
                 ui.refresh_live();
+                drawn_at = tokio::time::Instant::now();
+                pending = false;
+            }
+            // The spinner and timers move on their own (skipped when a frame
+            // was just drawn).
+            _ = ticker.tick() => {
+                if drawn_at.elapsed() >= FRAME {
+                    ui.refresh_live();
+                    drawn_at = tokio::time::Instant::now();
+                    pending = false;
+                }
             }
         }
     }
@@ -5500,6 +5577,42 @@ mod tests {
             color: false,
             cwd: PathBuf::from("/w"),
         })
+    }
+
+    /// The live preview is laid out once per change of its input, and what
+    /// it shows is what a fresh layout shows, at every streamed character.
+    #[test]
+    fn cached_preview_matches_a_fresh_layout_at_every_step() {
+        let doc = "Intro with **bold**, `code` and a [link](http://x.y) that runs long enough to wrap.\n\n\
+                   | name | value |\n|------|-------|\n| one | 1 |\n| two | 2 |\n\n\
+                   After the table.\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\
+                   - item one\n  - nested *item*\n1. first\n\n> quoted\n";
+        for color in [false, true] {
+            let opts = RenderOptions {
+                format: OutputFormat::Text,
+                include_partial: false,
+                verbose: false,
+                interactive: true,
+                color,
+                cwd: PathBuf::from("/w"),
+            };
+            let mut ui = InteractiveUi::with_sink(opts, Sink::Buffer { rows: Vec::new(), seq: 0, width: 40 });
+            let mut table_rows_seen = false;
+            for ch in doc.chars() {
+                ui.handle_event(AgentEvent::TextDelta(ch.to_string()));
+                let Some(md) = ui.md.as_ref() else { continue };
+                for _ in 0..2 {
+                    let cached = cached_preview(&mut ui.preview_cache, md, &ui.text_buf).to_vec();
+                    assert_eq!(cached, md.preview(&ui.text_buf), "after {:?}", ui.text_buf);
+                }
+                if ui.text_buf.starts_with("| t") {
+                    // Every token of an unfinished table row shares one layout.
+                    table_rows_seen = true;
+                    assert_eq!(ui.preview_cache.as_ref().unwrap().partial, "");
+                }
+            }
+            assert!(table_rows_seen);
+        }
     }
 
     /// An interrupted subagent whose Task row went to scrollback above its
