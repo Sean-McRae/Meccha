@@ -26,6 +26,8 @@ pub enum Op {
     Redeliver { who: String },
     Press { who: String, msg: MsgId, action: String },
     Subscribe { who: String, channel: String, on: bool },
+    /// The user vouches for the unverified records now in the log.
+    Adopt { who: String },
 }
 
 /// The text of a refused reply, with the replies the poster missed.
@@ -67,6 +69,12 @@ pub fn apply(store: &Store, op: Op) -> Result<Value> {
             json!({"joined": name})
         }
         Op::Redeliver { who } => json!({"redelivered": store.redeliver(&who)?}),
+        Op::Adopt { who } => {
+            if who != YOU {
+                bail!("only @{YOU} vouches for records (got @{who})");
+            }
+            json!({"adopted": store.adopt(&who)?})
+        }
         Op::Press { who, msg, action } => {
             let m = store.press(msg, &action, &who)?;
             json!({"pressed": action, "msg": m.id, "thread": m.thread})
@@ -88,6 +96,7 @@ pub fn acts_as(op: &Op) -> &str {
         | Op::Close { who, .. }
         | Op::Reopen { who, .. }
         | Op::Redeliver { who }
+        | Op::Adopt { who }
         | Op::Press { who, .. }
         | Op::Subscribe { who, .. } => who,
     }
@@ -216,13 +225,21 @@ pub enum TalkAction {
     },
     /// Press an action on a message (approve, deny, keep, an option…)
     Press { msg: String, action: String },
+    /// Vouch for records that are not signed on this machine (written
+    /// before Talk signed its records, or before the repository moved);
+    /// until then they are shown and never acted on
+    Adopt {
+        /// Without asking (otherwise lists them and asks)
+        #[arg(long)]
+        yes: bool,
+    },
     /// Who is on the store, and their presence
     Who,
 }
 
 /// The inbox's `/inbox …` hints, as the commands of this CLI.
 fn for_cli(lines: Vec<super::inbox::Line>) -> Vec<super::inbox::Line> {
-    let hints = [("/inbox reply ", "meccha talk post --reply-to "), ("/inbox press ", "meccha talk press "), ("/inbox redeliver", "meccha talk redeliver")];
+    let hints = [("/inbox reply ", "meccha talk post --reply-to "), ("/inbox press ", "meccha talk press "), ("/inbox redeliver", "meccha talk redeliver"), ("/inbox adopt", "meccha talk adopt")];
     lines.into_iter().map(|(tone, text)| (tone, hints.iter().fold(text, |t, (from, to)| t.replace(from, to)))).collect()
 }
 
@@ -262,7 +279,7 @@ pub async fn run_with(store: &Store, args: TalkArgs, json: bool, color: bool, st
             if who == YOU {
                 let o = super::inbox::overview(store, YOU, &[]);
                 let items = store.read(|f| f.inbox(YOU, all));
-                emit(out, json!({"for_you": items.iter().filter(|i| i.for_you()).count(), "items": items, "agents": o.agents.iter().map(|(n, p, w)| json!({"name": n, "presence": p, "waiting": w})).collect::<Vec<_>>()}), super::inbox::paint(&for_cli(super::inbox::overview_lines(&o)), width, color))?;
+                emit(out, json!({"for_you": items.iter().filter(|i| i.for_you()).count(), "unverified": o.unverified.len(), "items": items, "agents": o.agents.iter().map(|(n, p, w)| json!({"name": n, "presence": p, "waiting": w})).collect::<Vec<_>>()}), super::inbox::paint(&for_cli(super::inbox::overview_lines(&o)), width, color))?;
             } else {
                 let items = store.read(|f| f.inbox(&who, all));
                 let lines: Vec<String> = store.read(|f| items.iter().map(|i| super::deliver::item_line(f, i)).collect());
@@ -334,6 +351,37 @@ pub async fn run_with(store: &Store, args: TalkArgs, json: bool, color: bool, st
             identity.scope = scope;
             let value = call(store, Op::Join { identity }, state)?;
             emit(out, value, format!("@{who} is on the store · `meccha talk inbox --as {who}` shows what is for it"))?;
+        }
+        TalkAction::Adopt { yes } => {
+            let records = store.unverified();
+            if records.is_empty() {
+                emit(out, json!({"adopted": 0}), "Every record on this store is signed on this machine · nothing to adopt".to_string())?;
+                return Ok(0);
+            }
+            if !yes {
+                let mut text = format!("{} record{} on this store {} not signed on this machine. Adopt them only if you or your agents wrote them here:\n", records.len(), if records.len() == 1 { "" } else { "s" }, if records.len() == 1 { "is" } else { "are" });
+                for r in records.iter().take(40) {
+                    text.push_str(&format!("  {}\n", super::inbox::unverified_line(r)));
+                }
+                if records.len() > 40 {
+                    text.push_str(&format!("  … and {} more\n", records.len() - 40));
+                }
+                write!(out, "{}", crate::security::secrets::redact(&text))?;
+                if !std::io::stdin().is_terminal() {
+                    bail!("`meccha talk adopt` asks first; run it in your terminal, or pass --yes");
+                }
+                write!(out, "Adopt them? [y/N] ")?;
+                out.flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    writeln!(out, "Left as they are · they stay unverified and are never acted on")?;
+                    return Ok(1);
+                }
+            }
+            let value = call(store, Op::Adopt { who: YOU.to_string() }, state)?;
+            let n = value.get("adopted").and_then(Value::as_u64).unwrap_or(0);
+            emit(out, value, format!("Adopted {n} record{} · they count as written here", if n == 1 { "" } else { "s" }))?;
         }
         TalkAction::Redeliver { name } => {
             let name = name.trim_start_matches('@').to_string();
