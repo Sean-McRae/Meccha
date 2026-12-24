@@ -222,6 +222,11 @@ answer: `⚠ Connection lost mid-reply · the partial reply above was discarded
 and will be regenerated`. Headless text mode prints each retry as a dim
 `· Connection lost · retrying in 4s (attempt 3)` line on stderr.
 
+A reply is over at its last event (`message_stop`, `[DONE]`), not when the
+server closes the connection: a server that keeps it open delays nothing.
+What is left of the body is read in the background for at most 5 s, so the
+connection can be used again.
+
 The composer never disappears: while a turn runs it stays at the bottom of
 the live region, framed by the same rules as the idle composer, with a drawn
 (inverse) cursor and a footer that shows the permission mode on the right:
@@ -2338,7 +2343,8 @@ the project). Conversation (asks, handoffs, proposals) is on
    next `Board run` collects them. Runs in flight count against the
    planner's span; against the slots only while they hold one, so a run
    waiting on Talk (its slot lent) lets a peer it waits for start, and
-   `Board run` looks again when a slot comes free that way.
+   `Board run` looks again when a slot comes free that way. A finished run
+   or a new message wakes it at once.
 4. Each worker ends with its handoff in its task thread (`Talk post
    handoff={did, concerns, deviations, findings, proof, commits}`), pointing
    to its commits. The handoff file is the full account; the run result is
@@ -2853,6 +2859,9 @@ first use per (server, project root), at most three tries, exit with
 Meccha's stdin, and are reconfigured through `code.lsp.<name>` (command,
 args, extensions, rootMarkers, initialization, settings, env, disabled).
 Open documents changed on disk by anything else are re-sent before a query.
+The reader hands over each message with the connection it came from (the
+debug adapters use the same transport), so a request sent the moment the
+server starts is answered.
 
 `Lsp` actions: definition (with `include_body`), references (grouped by
 file), hover, symbols, workspace_symbols, implementations, type_definition,
