@@ -26,6 +26,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
 - A refused, held or invalid call is Meccha's own words: it is no longer tagged as third-party content and no longer taints the session (`agent::tests::a_refused_call_is_not_third_party_content`).
 - WebFetch says when a page with little text also runs scripts it did not run (`tools::web::tests::a_sparse_page_built_by_scripts_says_what_is_missing`); the live run had searched proxy sites for a link that example.com adds with a script.
 - Each release platform now builds and uploads on its own (`release-platform.yml`); for 0.10.0 the finished Linux builds waited for a queued Apple silicon machine and were uploaded by hand from the run's artifacts. Not run yet: the next release is its first use.
+- GitHub had no Apple silicon machine for the 0.10.0 build (cancelled after 15 minutes without starting). The next release cross-compiles it on an Intel machine, so that binary is not started before upload; `platforms.yml` checks that target on every push.
 
 ## v0.10.0 (2026-12-24)
 

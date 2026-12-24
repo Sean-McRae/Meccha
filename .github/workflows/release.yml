@@ -78,9 +78,11 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, smoke: true, optional: false }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-22.04, smoke: true, optional: true }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, smoke: true, optional: false }
-          # Each macOS build on its own architecture, so both are run before upload.
+          # Both macOS builds run on Intel machines: Apple silicon runners are
+          # often unavailable for hours. The arm64 build is cross-compiled, so
+          # it cannot be started there before upload.
           - { target: x86_64-apple-darwin, os: macos-26-intel, smoke: true, optional: false }
-          - { target: aarch64-apple-darwin, os: macos-latest, smoke: true, optional: false }
+          - { target: aarch64-apple-darwin, os: macos-26-intel, smoke: false, optional: false }
           # No native Windows build: the terminal, signal and socket code is Unix
           # only. Windows runs the Linux binary under WSL.
     uses: ./.github/workflows/release-platform.yml

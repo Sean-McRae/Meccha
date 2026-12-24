@@ -944,7 +944,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
 - Plugin loading reads `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from explicit `--plugin-dir` roots. It does not install marketplaces, namespace plugin skills/commands automatically, or hot-reload plugins mid-session.
 - Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
-- There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds are compiled and started in CI but have had no hands-on testing.
+- There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Verification
