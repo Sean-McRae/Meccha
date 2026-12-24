@@ -4233,6 +4233,12 @@ impl InteractiveUi {
             self.print_block(&rows);
             return;
         }
+        if let Some(text) = message.strip_prefix(crate::polish::POLISHED_NOTICE) {
+            // Under the steer it polished, as part of that block.
+            let rows = crate::polish::polished_rows(text, self.width(), color);
+            self.print_rows(&rows);
+            return;
+        }
         if let Some(rest) = message.strip_prefix("Steering applied") {
             // The `> steer` echo already shows what changed; just settle state.
             self.end_thinking();

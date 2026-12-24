@@ -1277,6 +1277,7 @@ pub(crate) async fn handle_slash(
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
+        "polish" => polish_command(agent, args, color).await?,
         "swarm" | "parallel" => swarm_command(agent, args, color).await?,
         "theme" | "appearance" | "background" | "bg" => {
             let trimmed = args.trim();
@@ -2072,7 +2073,7 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
 }
 
 /// The text of the last answer: the newest assistant message with text.
-fn last_answer(agent: &Agent) -> Option<String> {
+pub(crate) fn last_answer(agent: &Agent) -> Option<String> {
     agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
         let text: Vec<&str> = message
             .content

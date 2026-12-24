@@ -19,6 +19,40 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — prompt polish
+
+- New `src/polish.rs` translates what is typed into a clear, proportionate prompt. It handles the mode, the skip rules, a word budget that scales with the task, the translator request, and reply checks. Those checks unwrap the reply, accept `UNCHANGED`, put held code back, reject inflated replies, headings, or a list for a small ask, and list any detail the rewrite dropped. It also builds the original block and the hook for other agents, `polish::polish_message`. `src/interactive/polish_ui.rs` adds the `Polishing…` row with Esc to send as typed, the `⎿  Polished · …` row, the preview dialog and `/polish [on|preview|off|plain]`. Wiring: `Agent::polish_original` adds the original as a second block of the prompt; steers and `/quick` requests are polished when they are delivered, and their original rides in its own block; daemon mission wake-up steers are polished too; there is a `/config` row and a `polish` config key. Research notes: `~/src-ref/wave3/prompt-polish.md`.
+- Unit tests (`polish::tests`, 14):
+  - Skip rules: commands, short replies, clean prompts and oversized messages are skipped, while vague or messy messages are polished however short (`make it better`, `try harder`).
+  - Proportion: a tiny fix scales Small with a one-sentence rule, and a big vague ask scales Large with a compact list. The budget grows tiny < medium < big < long brief. An inflated spec for a tiny ask is rejected and the one-sentence reply accepted.
+  - Live-trial regression fixture: `make the stats thing better its kinda bad` in a repo with stats.py. The context names stats.py and the rule is one or two sentences; the scoped reply is accepted. The mode/variance/stdev/doctests scope creep is rejected, a reply with headings is rejected, and an open question is allowed.
+  - Request construction: the context holds the conversation tail and tool targets, and the original is inside `<message>`. Steer and agent-ask framing are covered, and `for_agent` keeps the original verbatim.
+  - Concrete details (backtick code, paths, URLs, mentions, numbers) are kept or appended. Fenced code is held out and restored, and a dropped code block or paste chip is rejected.
+  - Reply unwrapping: think blocks, fences and lead-in lines are stripped; `UNCHANGED` and an echo of the original both count as unchanged.
+  - Settings, and collapsed rows.
+  - Mock server: a polish reply comes back with the original in the request. A 401 and a server that never answers (300 ms timeout) both fall back to the original, with the note `Sent as typed · polish failed`. Off and clean messages make no model call, and `steers: false` is honored.
+- Integration tests against the mock server (`agent::polish_tests`, 4):
+  - A polished prompt reaches the agent with `<original_message>` verbatim, and `prompt_text` is the polished text.
+  - A steer is polished: the router answers only translator requests, the translator saw the conversation, and the agent got `<steer>polished</steer>` plus the original block.
+  - When the translator fails (HTTP 400), the steer is sent as typed.
+  - With `polish: off`, no translator request is made.
+- In unit tests polish is off unless a test sets it, so existing scripted mock conversations keep their replies. `cargo test -j 4`: 588 + 6 + 1 passed. `cargo build --release -j 4`: no warnings.
+- tmux check. Sessions `meccha-polish-a701` (100 columns) and `meccha-polish-a701b` (80 columns) ran the release build against a local Python SSE mock on a free port, which I started and later stopped by PID. The translator replies were delayed 2 to 2.5 s. `MECCHA_CONFIG_DIR` pointed at a temp directory and the project was a temp git repo with stats.py.
+  - `make it better` showed `✻ Polishing prompt… (1s · esc to send as typed)`, then `⎿  Polished · Improve the error messages in src/cli.rs: …`. The mock agent reported receiving the polished text with the original attached.
+  - `make the stats thing better its kinda bad` became the scoped one-sentence prompt.
+  - A clean prompt (`Refactor the config loader slowly.`) went straight through with no polish row.
+  - Esc while polishing showed `⎿  Sent as typed`, and the agent got the text as typed.
+  - `/polish` opened a picker (On ✓ / Preview / Off) and saved `"polish": "preview"` to the temp config.
+  - In preview, a big vague ask showed its whole polished text: four bullets and `Open question: Which area comes first?`. Then came `Send polished / Edit polished / Send as typed`.
+  - Edit put the text in the composer, and it was sent as edited with the original attached and no second polish.
+  - Esc in the preview dialog printed `Not sent · the prompt is back in the composer` and restored the typed text.
+  - `/polish off` sent `make it better` as typed.
+  - A steer typed mid-turn (`also do the docs thing pls`) was queued, delivered as `> also do the docs thing pls` / `⎿  Polished · Also update the README's install section …`, and the agent received the polished steer with the original.
+  - The transcript viewer (ctrl+o) showed each polished prompt and steer, each followed by `· Original message: <typed text>`.
+  - `/config` lists `Prompt polish · on`, and `/polish plain` printed a `Plain summary` block.
+  - Fixed from the check: a polished steer's original moved from inside `<steer>` to its own block, so the viewer labels it instead of showing raw tags. Cancelling the preview now says the prompt is back.
+- No live model was contacted. The coordinator offered one short live playtest against the owner's local server; I skipped it, because the brief forbids contacting that host or any real model API.
+
 ## v0.7.0 (2026-12-23)
 
 Long-horizon autonomy (design: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`; research: `docs/superpowers/research/2026-12-23-next-level-research.md`). Final state: `cargo test` 563 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; `cargo build --release` warning-free. Interactive smoke with no provider configured: `/mission`, `/org`, `/memory open`, `/digest` render their empty states.
