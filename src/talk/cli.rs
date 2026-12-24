@@ -430,6 +430,7 @@ async fn watch(store: &Store, who: &str, until_mention: bool, timeout: Option<u6
     let started = std::time::Instant::now();
     let mut shown: std::collections::BTreeSet<MsgId> = Default::default();
     loop {
+        let changes = super::Changes::since_now(store);
         let items = store.read(|f| f.inbox(who, false));
         let mut hit = false;
         for item in items.iter() {
@@ -451,6 +452,6 @@ async fn watch(store: &Store, who: &str, until_mention: bool, timeout: Option<u6
         if timeout.is_some_and(|t| started.elapsed().as_secs() >= t) {
             return Ok(2);
         }
-        super::wait_change(store, std::time::Duration::from_millis(1000)).await;
+        changes.wait(std::time::Duration::from_millis(1000)).await;
     }
 }

@@ -45,7 +45,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // ───────────────────────────── settings ─────────────────────────────
@@ -89,30 +88,49 @@ pub fn store_for(cwd: &Path) -> Store {
 
 // ───────────────────────────── change notification ─────────────────────────────
 
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+fn writes() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
 
 /// A write happened in this process.
 pub fn changed() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    writes().send_modify(|n| *n = n.wrapping_add(1));
 }
 
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::SeqCst)
+/// Writes to a store from the moment this is made. Make it before reading
+/// the store, so a write that lands between the read and the wait still ends
+/// the wait.
+pub struct Changes {
+    rx: tokio::sync::watch::Receiver<u64>,
+    log: PathBuf,
+    len: u64,
 }
 
-/// Wait until something may have changed: a write in this process, or
-/// another process appending (polled), at most `max`.
-pub async fn wait_change(store: &Store, max: std::time::Duration) {
-    let start_gen = generation();
-    let len = |s: &Store| std::fs::metadata(s.dir.join(store::LOG)).map(|m| m.len()).unwrap_or(0);
-    let start_len = len(store);
-    let started = std::time::Instant::now();
-    while started.elapsed() < max {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        if generation() != start_gen || len(store) != start_len {
-            return;
+impl Changes {
+    pub fn since_now(store: &Store) -> Changes {
+        let log = store.dir.join(store::LOG);
+        Changes { rx: writes().subscribe(), len: log_len(&log), log }
+    }
+
+    /// Wait until something may have changed, at most `max`: at once for a
+    /// write in this process, within moments for another process's (polled).
+    pub async fn wait(mut self, max: std::time::Duration) {
+        let polled = async {
+            while log_len(&self.log) == self.len {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        };
+        tokio::select! {
+            _ = self.rx.changed() => {}
+            _ = polled => {}
+            _ = tokio::time::sleep(max) => {}
         }
     }
+}
+
+fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|m| m.len()).unwrap_or(0)
 }
 
 // ───────────────────────────── bindings: session → identity ─────────────────────────────

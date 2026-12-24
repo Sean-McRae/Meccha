@@ -815,18 +815,22 @@ async fn wait_flight(ctx: &ToolContext, flight: &mut Vec<Flight>, out: &mut Vec<
         let stats = crate::swarm::pool().stats();
         stats.capacity.max(1).saturating_sub(stats.in_use + stats.queued)
     };
+    let ended = |id: String, run: Result<Outcome, tokio::task::JoinError>| match run {
+        Ok(outcome) => outcome,
+        Err(err) => Outcome { line: format!("{id} ended abnormally: {err}"), id },
+    };
     let mut progressed = false;
-    // Runs just started take their slots before the first look.
-    let mut first = true;
+    // Runs just started take their slots before the first look for a free
+    // one.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+    let started = std::time::Instant::now();
     loop {
+        let changes = store.as_ref().map(crate::talk::Changes::since_now);
         let mut i = 0;
         while i < flight.len() {
             if flight[i].1.is_finished() {
                 let (id, handle) = flight.remove(i);
-                match handle.await {
-                    Ok(outcome) => out.push(outcome),
-                    Err(err) => out.push(Outcome { line: format!("{id} ended abnormally: {err}"), id }),
-                }
+                out.push(ended(id, handle.await));
                 progressed = true;
             } else {
                 i += 1;
@@ -838,16 +842,30 @@ async fn wait_flight(ctx: &ToolContext, flight: &mut Vec<Flight>, out: &mut Vec<
         if steward_addressed(ctx) {
             return Woke::Addressed;
         }
-        if !first && (slot_wake || progressed) && free() > 0 && has_ready() {
+        let unsettled = SETTLE.saturating_sub(started.elapsed());
+        if unsettled.is_zero() && (slot_wake || progressed) && free() > 0 && has_ready() {
             return Woke::Slot;
         }
-        first = false;
-        match &store {
-            Some(store) => {
-                crate::talk::deliver::spawn_wanted(ctx, store);
-                crate::talk::wait_change(store, std::time::Duration::from_secs(1)).await;
+        if let Some(store) = &store {
+            crate::talk::deliver::spawn_wanted(ctx, store);
+        }
+        // Until a run ends, Talk changes, or it is time to look at the
+        // slots again.
+        let look_again = if unsettled.is_zero() { std::time::Duration::from_secs(1) } else { unsettled };
+        let changed = async {
+            match changes {
+                Some(changes) => changes.wait(look_again).await,
+                None => tokio::time::sleep(look_again).await,
             }
-            None => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        };
+        let finished = tokio::select! {
+            (run, at, _) = futures_util::future::select_all(flight.iter_mut().map(|(_, handle)| handle)) => Some((at, run)),
+            _ = changed => None,
+        };
+        if let Some((at, run)) = finished {
+            let (id, _) = flight.remove(at);
+            out.push(ended(id, run));
+            progressed = true;
         }
     }
 }
