@@ -374,6 +374,10 @@ pub struct ClaimAudit {
     pub assertion: Option<AuditAssertion>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// The evidence the auditor cites (`path:line "quote"`, a command, a
+    /// URL and quote), for re-checking.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
 }
 
 pub fn claim_plan_prompt(claim: &DisputedClaim) -> String {
@@ -401,7 +405,7 @@ pub fn claim_audit_prompt(claim: &DisputedClaim, expectation: Option<&Expectatio
         out.push_str(&format!("\nPre-registered expectation (written before anyone looked; fixed): K | expect: {}{}\n", e.expect, if e.how.is_empty() { String::new() } else { format!(" | how: {}", e.how) }));
         out.push_str("Report it as `ASSERTIONS:` then `- K | passed|failed|untested | <what you observed>`.\n");
     }
-    out.push_str("\nFirst line exactly one of `CLAIM: SUPPORTED`, `CLAIM: REFUTED` or `CLAIM: UNVERIFIED`, then `Reason:` with what you observed and how.\n");
+    out.push_str("\nFirst line exactly one of `CLAIM: SUPPORTED`, `CLAIM: REFUTED` or `CLAIM: UNVERIFIED`, then `Reason:` with what you observed and how, then `Evidence:` with one pointer Meccha can re-check: `path:line \"quote\"`, a `command`, or a url and \"quote\".\n");
     out
 }
 
@@ -424,6 +428,13 @@ pub fn parse_claim_verdict(report: &str, expectation: Option<&Expectation>, mode
             break;
         }
     }
+    let evidence = report
+        .lines()
+        .find_map(|l| {
+            let t = l.trim().trim_start_matches(['-', '*', ' ']);
+            t.split_once(':').filter(|(k, _)| k.trim().trim_matches('*').eq_ignore_ascii_case("evidence")).map(|(_, v)| v.trim().to_string())
+        })
+        .unwrap_or_default();
     let reason = crate::harness::report_section(report, &["Reason"]).unwrap_or_else(|| clip(report, 400));
     let mut assertion = None;
     if let Some(e) = expectation {
@@ -437,7 +448,7 @@ pub fn parse_claim_verdict(report: &str, expectation: Option<&Expectation>, mode
         }
         assertion = a;
     }
-    ClaimAudit { verdict, reason: clip(&reason, 800), expectation: expectation.cloned(), assertion, model: model.to_string() }
+    ClaimAudit { verdict, reason: clip(&reason, 800), expectation: expectation.cloned(), assertion, model: model.to_string(), evidence: clip(&evidence, 400) }
 }
 
 /// Audit one disputed claim against the environment: pre-register the
@@ -483,7 +494,7 @@ pub async fn audit_claim(ctx: &crate::tools::ToolContext, claim: &DisputedClaim)
         Ok((report, true)) => report,
         Err(err) => format!("{err:#}"),
     };
-    ClaimAudit { verdict: ClaimVerdict::Unverified, reason: format!("the auditor could not run: {}", clip(&why, 300)), expectation, assertion: None, model: used }
+    ClaimAudit { verdict: ClaimVerdict::Unverified, reason: format!("the auditor could not run: {}", clip(&why, 300)), expectation, assertion: None, model: used, evidence: String::new() }
 }
 
 #[cfg(test)]
@@ -559,6 +570,10 @@ mod tests {
         assert_eq!(failed.verdict, ClaimVerdict::Refuted);
         assert_eq!(parse_claim_verdict("CLAIM: REFUTED\nReason: no", None, "m").verdict, ClaimVerdict::Refuted);
         let prompt = claim_audit_prompt(&DisputedClaim { claim: "the lock file pins 1.2".into(), evidence: vec!["toolu_3".into()], context: "which version to ship".into() }, Some(&e));
-        assert!(prompt.contains("Pre-registered expectation") && prompt.contains("CLAIM: SUPPORTED"), "{prompt}");
+        assert!(prompt.contains("Pre-registered expectation") && prompt.contains("CLAIM: SUPPORTED") && prompt.contains("Evidence:"), "{prompt}");
+        // The cited evidence comes back for re-checking.
+        let cited = parse_claim_verdict("CLAIM: REFUTED\nReason: it pins 1.1\nEvidence: Cargo.lock:40 \"version = \\\"1.1\\\"\"", None, "m");
+        assert_eq!(cited.evidence, "Cargo.lock:40 \"version = \\\"1.1\\\"\"");
+        assert_eq!(cited.reason, "it pins 1.1");
     }
 }
