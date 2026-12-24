@@ -243,6 +243,106 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 /// `/tasks` subcommands.
 pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a background command")];
 
+pub(crate) const SECURITY_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("trust", "Trust this folder: its settings, hooks and MCP servers load next session"),
+    ("secrets", "Secrets the agent can use as stand-ins (names only)"),
+    ("audit", "Recent security events and whether the log is intact"),
+];
+
+/// `/security [trust|secrets|audit]`: the session's security state.
+fn security_subcommand(agent: &Agent, args: &str, color: bool) {
+    use crate::security;
+    let config = crate::config::config_dir();
+    let cwd = agent.runtime.cwd.clone();
+    match args.trim() {
+        "" => {
+            out_heading("Security", color);
+            let folder = match security::trust::state(&config, &cwd) {
+                security::trust::TrustState::NotNeeded => "no Meccha files to trust".to_string(),
+                security::trust::TrustState::Trusted => "trusted".to_string(),
+                _ if agent.runtime.loaded.restricted.is_empty() => "trusted for this session".to_string(),
+                _ => format!("restricted · its {} are ignored · /security trust", agent.runtime.loaded.restricted.join(", ")),
+            };
+            let sources = agent.state.security.sources();
+            let session = if !agent.runtime.loaded.restricted.is_empty() && sources.is_empty() {
+                "counts as untrusted: the folder is not trusted".to_string()
+            } else if sources.is_empty() && !agent.state.memory.tainted() {
+                "no untrusted content read".to_string()
+            } else {
+                let mut shown: Vec<String> = sources.iter().rev().take(3).cloned().collect();
+                if sources.len() > 3 {
+                    shown.push(format!("{} more", sources.len() - 3));
+                }
+                format!("read untrusted content · {}", if shown.is_empty() { "this folder".to_string() } else { shown.join(", ") })
+            };
+            let hosts: Vec<String> = agent
+                .permissions
+                .session_grants()
+                .into_iter()
+                .filter_map(|g| match g {
+                    crate::permissions::SessionGrant::Domain(host) => Some(host),
+                    _ => None,
+                })
+                .collect();
+            let secrets = security::secrets::list().into_iter().filter(|s| !s.canary).count();
+            let settings = security::settings();
+            let rows: Vec<(&str, String)> = vec![
+                ("folder", folder),
+                ("session", session),
+                ("egress", if settings.egress_on() { "asks before untrusted content can send data".to_string() } else { "off".to_string() }),
+                ("hosts", if hosts.is_empty() { "none granted".to_string() } else { hosts.join(", ") }),
+                ("secrets", format!("{secrets} as stand-ins{}", if settings.redact_on() { "" } else { " · redaction off" })),
+                ("rewind", if settings.rewind_bash_on() { "covers shell commands".to_string() } else { "edits only".to_string() }),
+            ];
+            out_kv(&rows, color);
+            write_out("\n");
+            out_note("Audit log: meccha audit · settings under security in your settings.json", color);
+        }
+        "trust" => match security::trust::trust(&config, &cwd) {
+            Ok(()) => out_note("Trusted this folder · its settings, hooks and MCP servers load from the next session", color),
+            Err(err) => out_err(&format!("Cannot trust this folder: {err}"), color),
+        },
+        "secrets" => {
+            let secrets: Vec<_> = security::secrets::list().into_iter().filter(|s| !s.canary).collect();
+            if secrets.is_empty() {
+                out_note("No secrets registered · values from the environment, .env files and known token formats appear here", color);
+                return;
+            }
+            out_heading("Secrets", color);
+            let rows: Vec<(String, String, String)> = secrets
+                .iter()
+                .map(|s| {
+                    let hosts = if s.hosts.is_empty() { "asks for any host".to_string() } else { s.hosts.join(", ") };
+                    (theme::paint_hex(theme::MUTED, theme::glyph::BULLET, color), s.name.clone(), format!("{} · {hosts}", s.source))
+                })
+                .collect();
+            out_list(&rows, color);
+            write_out("\n");
+            out_note("The model sees stand-ins; tools that act get the real value", color);
+        }
+        "audit" => {
+            let dir = config.join("audit");
+            let events = security::audit::recent(&dir, 10);
+            if events.is_empty() {
+                out_note("No security events yet", color);
+                return;
+            }
+            out_heading("Security events", color);
+            for event in &events {
+                let field = |k: &str| event.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                let line = format!("{}  {} {} {}", field("ts").get(..16).unwrap_or(""), field("kind"), field("subject"), field("target"));
+                write_out(&format!("  {}\n", theme::truncate_visible(line.trim_end(), out_width().saturating_sub(4))));
+            }
+            write_out("\n");
+            match security::audit::verify(&dir) {
+                Ok(n) => out_note(&format!("{n} events · chain intact"), color),
+                Err(err) => out_err(&format!("Audit log altered · {err}"), color),
+            }
+        }
+        _ => out_usage(&subcommand_usage("/security", SECURITY_SUBCOMMANDS), color),
+    }
+}
+
 /// `/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
@@ -1047,7 +1147,7 @@ pub(crate) async fn handle_slash(
         }
         "status" => {
             let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
-            let window = agent.runtime.context_window.max(1);
+            let window = agent.runtime.window().max(1);
             let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
             let mode = agent.permissions.current_mode();
             let sub_count = agent.state.subagents.lock().unwrap().len();
@@ -1103,6 +1203,7 @@ pub(crate) async fn handle_slash(
             if sub_count > 0 {
                 rows.push(("subagents", format!("{sub_count} · /subagents to browse")));
             }
+            rows.push(("adaptivity", model_adaptivity_line(agent)));
             if theme::active_theme_name() != "default" {
                 rows.push(("theme", theme::theme_display()));
             }
@@ -1303,6 +1404,7 @@ pub(crate) async fn handle_slash(
         "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
         "org" => org::org_command(agent, args, color)?,
         "answer" => answer_command(agent, args, verbose, color).await?,
+        "inbox" | "talk" => super::inbox::inbox_command(agent, args, verbose, color).await?,
         "quick" | "btw" => {
             if args.trim().is_empty() {
                 out_usage("/quick <request> · a side request; a running mission resumes after it", color);
@@ -1336,7 +1438,15 @@ pub(crate) async fn handle_slash(
                 apply_theme(agent, trimmed, line.trim(), color)?;
             }
         }
+        "diff" if args.trim() == "mission" || args.trim() == "since" || args.trim().starts_with("since ") => {
+            supervise::diff_review(agent, args.trim(), color)
+        }
         "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
+        "catchup" => supervise::catchup_command(agent, args, color),
+        "notify" | "notifications" => supervise::notify_command(args, color),
+        "pause" if args.trim() == "all" => supervise::all_missions(agent, true, verbose, color).await?,
+        "pause" => out_err_hint("Usage: /pause all", "/mission pause pauses this session's mission", color),
+        "resume" if args.trim() == "all" => supervise::all_missions(agent, false, verbose, color).await?,
         "doctor" => print_doctor(agent, color).await,
         "ux" => {
             let focus = if args.is_empty() {
@@ -1352,7 +1462,7 @@ pub(crate) async fn handle_slash(
         "context" => {
             let system_prompt = agent.effective_system_prompt();
             let estimate = estimate_tokens(&system_prompt, &agent.messages);
-            let window = agent.runtime.context_window.max(1);
+            let window = agent.runtime.window().max(1);
             let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
             out_heading("Context", color);
             let mut rows: Vec<(&str, String)> = vec![
@@ -1473,27 +1583,7 @@ pub(crate) async fn handle_slash(
                 }
             }
         }
-        "digest" => {
-            let state_dir = crate::daemon::state_dir();
-            match crate::daemon::digest::latest(&state_dir) {
-                Some(path) => {
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    crate::daemon::digest::mark_seen(&state_dir, &path);
-                    for line in text.lines() {
-                        let shown = if let Some(h) = line.strip_prefix("## ") {
-                            theme::paint_bold(theme::TEXT, h, color)
-                        } else if let Some(h) = line.strip_prefix("# ") {
-                            theme::paint_bold(theme::TEXT, h, color)
-                        } else {
-                            line.to_string()
-                        };
-                        write_out(&format!("  {shown}\n"));
-                    }
-                    out_note(&format!("Saved at {}", path.display()), color);
-                }
-                None => out_note("No digest yet · the daemon writes one each day its missions changed (meccha daemon start)", color),
-            }
-        }
+        "digest" => supervise::digest_command(args, color),
         "transcript" => {
             let records = agent.state.subagents.lock().unwrap().clone();
             let log = agent.session.as_ref().map(|s| s.path.as_path());
@@ -1541,6 +1631,7 @@ pub(crate) async fn handle_slash(
                 out_list(&rows, color);
             }
         }
+        "security" => security_subcommand(agent, args, color),
         "hooks" => {
             if agent.runtime.hooks.hooks.is_empty() {
                 out_note("No hooks · add them under hooks in .meccha/settings.json", color);
@@ -1950,6 +2041,33 @@ pub(crate) async fn handle_slash(
 }
 
 
+/// `/status`'s model line: the profile's server and window basis, the
+/// prompt tier, effort, and prompt-cache health.
+fn model_adaptivity_line(agent: &crate::agent::Agent) -> String {
+    let models = &agent.runtime.provider.models;
+    let resolved = models.resolve(&agent.model);
+    let p = &resolved.profile;
+    let plan = &agent.runtime.plan;
+    let mut parts = vec![p.server.clone().unwrap_or_else(|| "server not recognized".to_string())];
+    parts.push(format!("window {}", p.limits.window_basis()));
+    if !plan.tier.name().is_empty() {
+        parts.push(format!("tier {}", plan.tier.name()));
+    }
+    if let Some(effort) = plan.effort {
+        parts.push(format!("effort {}", effort.as_str()));
+    }
+    if let Some(cache) = models.cache_status(&agent.model).filter(|c| c.reports_cache && c.last_expected > 0) {
+        let share = (cache.last_reported as f64 / cache.last_expected as f64 * 100.0).round().min(100.0);
+        parts.push(format!("cache {share}% of expected"));
+    }
+    let rejected = models.rejected();
+    if !rejected.is_empty() {
+        parts.push(format!("refused {}", rejected.join(", ")));
+    }
+    parts.push("meccha doctor --model for details".to_string());
+    parts.join(" · ")
+}
+
 /// The turn `/research <question>` runs: the research playbook (built in,
 /// or a `research` skill file that replaces it) applied to the question.
 pub(crate) fn research_command_prompt(skill: Option<&crate::context::Skill>, question: &str) -> String {
@@ -2070,8 +2188,30 @@ fn permissions_menu(agent: &Agent, color: bool) {
         },
     )];
     rows.extend(entries.iter().map(|e| (e.rule.clone(), e.detail.clone())));
+    // What you approved most this session, not yet a rule: one key to make
+    // it a project rule.
+    let habits: Vec<crate::approvals::Habit> =
+        crate::approvals::approved_most().into_iter().filter(|h| !entries.iter().any(|e| e.rule == h.rule)).take(5).collect();
+    rows.extend(habits.iter().map(|h| (format!("Approved most: {}", h.rule), format!("{} · enter to allow in this project", crate::approvals::describe(h)))));
     match pick("Permissions", &rows, None, color) {
         Picked::Chosen(0) => pick_permission_mode(agent, color),
+        Picked::Chosen(index) if index > entries.len() => {
+            let habit = &habits[index - 1 - entries.len()];
+            let question = format!("Allow {} in this project?", habit.rule);
+            let options = vec![
+                ("Yes, allow it in this project".to_string(), "Saved to .meccha/settings.local.json".to_string()),
+                ("No".to_string(), String::new()),
+            ];
+            if let Picked::Chosen(0) = pick_with("Allow rule", Some(&question), &options, None, color) {
+                match crate::approvals::allow_in_project(&agent.runtime.cwd, &habit.rule) {
+                    Ok(path) => {
+                        agent.permissions.add_rule(crate::permissions::RuleKind::Allow, &habit.rule);
+                        out_ok(&format!("Allowed {} · saved to {}", habit.rule, theme::display_path(&path.to_string_lossy(), &agent.runtime.cwd)), color);
+                    }
+                    Err(err) => out_err(&format!("Could not save the rule: {err:#}"), color),
+                }
+            }
+        }
         Picked::Chosen(index) => {
             let entry = &entries[index - 1];
             let question = format!("Remove {}?", entry.rule);

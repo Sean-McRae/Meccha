@@ -221,7 +221,10 @@ fn append_line(path: &Path, record: &impl Serialize) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::durable::append_line(path, &serde_json::to_string(record)?, false)
+    // Private to the user, with secrets as stand-ins (security, V7/U5).
+    ensure_private(path);
+    let text = serde_json::to_string(record)?;
+    crate::durable::append_line(path, &crate::security::secrets::redact_persisted(&text), false)
         .with_context(|| format!("appending to {}", path.display()))
 }
 
@@ -233,8 +236,55 @@ pub const SUBAGENT_LOG: &str = "transcript.jsonl";
 /// full disk is left on its own line, so the next record is never glued to
 /// it and lost (`durable::append_line`).
 pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
-    crate::durable::append_line(path, &serde_json::to_string(record)?, false)
+    ensure_private(path);
+    crate::durable::append_line(path, &record_line(record)?, false)
         .with_context(|| format!("appending to {}", path.display()))
+}
+
+/// A transcript is readable by this user only (V7): a new one is created
+/// `0600`, and Meccha's own folders above it up to its config dir are made
+/// private (never a workspace a log happens to sit in).
+fn ensure_private(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    if options.open(path).is_err() {
+        return;
+    }
+    crate::security::paths::make_private(path);
+    let config = crate::config::config_dir();
+    for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&config) && *d != config.as_path()) {
+        crate::security::paths::make_private(dir);
+    }
+}
+
+/// One transcript line, with secrets replaced by their stand-ins (U5).
+fn record_line(record: &SessionRecord) -> Result<String> {
+    let line = serde_json::to_string(record)?;
+    if !crate::security::settings().redact_on() {
+        return Ok(line);
+    }
+    if matches!(crate::security::secrets::redact_persisted(&line), std::borrow::Cow::Borrowed(_)) {
+        return Ok(line);
+    }
+    let value: serde_json::Value = serde_json::from_str(&line)?;
+    let redacted = crate::security::secrets::redact_value(&value);
+    // Back through the type, so the line keeps its field order (readers
+    // scan for `{"type":"message"` prefixes).
+    Ok(serde_json::from_value::<SessionRecord>(redacted.clone())
+        .ok()
+        .and_then(|r| serde_json::to_string(&r).ok())
+        .unwrap_or_else(|| redacted.to_string()))
 }
 
 /// The live history in a message log (streamed; a snapshot resets it), with
@@ -901,6 +951,21 @@ pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn v7_transcripts_are_private_and_keep_stand_ins_not_secrets() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().unwrap();
+        let value = crate::security::secrets::unique("v7log");
+        crate::security::secrets::register("V7_LOG_TOKEN", &value, "environment");
+        let path = dir.path().join("transcript.jsonl");
+        let record = SessionRecord::Message { message: Message::user_text(format!("the token is {value}")), timestamp: "t".into() };
+        append_log_record(&path, &record).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&value) && text.contains("‹secret:V7_LOG_TOKEN"), "{text}");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn round_trip_session_and_fork() {

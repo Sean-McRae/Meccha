@@ -1285,10 +1285,15 @@ fn git_output(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> 
 /// `path`, and how many untracked files were left out (see
 /// [`hidden_untracked`]).
 pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<(Vec<FileDiff>, usize), String> {
-    let has_head = git_output(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+    working_tree_diff_since(cwd, "HEAD", path)
+}
+
+/// [`working_tree_diff`] against `base` (a mission's base commit).
+pub(crate) fn working_tree_diff_since(cwd: &Path, base: &str, path: &str) -> std::result::Result<(Vec<FileDiff>, usize), String> {
+    let has_head = git_output(cwd, &["rev-parse", "--verify", "--quiet", base]).is_ok();
     let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
     if has_head {
-        args.push("HEAD");
+        args.push(base);
     }
     if !path.is_empty() {
         args.extend(["--", path]);
@@ -1314,7 +1319,7 @@ pub(crate) fn working_tree_diff(cwd: &Path, path: &str) -> std::result::Result<(
 /// Diffs longer than this many rows print the summary only.
 const DIFF_INLINE_ROWS: usize = 120;
 
-fn diff_counts(adds: usize, dels: usize, binary: bool, color: bool) -> String {
+pub(crate) fn diff_counts(adds: usize, dels: usize, binary: bool, color: bool) -> String {
     if binary {
         return theme::paint_hex(theme::MUTED, "binary", color);
     }
@@ -1454,7 +1459,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
     let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
-    let window = agent.runtime.context_window.max(1);
+    let window = agent.runtime.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);
     let model_listed = models

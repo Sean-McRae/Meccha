@@ -1,0 +1,114 @@
+{
+  "model": "/models/Qwen3-30B-A3B-Q4_K_M.gguf",
+  "max_tokens": 4096,
+  "stream": true,
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are Meccha."
+    },
+    {
+      "role": "user",
+      "content": "first task"
+    },
+    {
+      "role": "assistant",
+      "content": "done",
+      "reasoning_content": "old reasoning"
+    },
+    {
+      "role": "user",
+      "content": "second task"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "nfMYw5KVK",
+          "type": "function",
+          "function": {
+            "name": "Read",
+            "arguments": "{\"file_path\":\"a.rs\"}"
+          }
+        }
+      ],
+      "reasoning_content": "current reasoning"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "nfMYw5KVK",
+      "content": "fn main() {}"
+    },
+    {
+      "role": "assistant",
+      "content": "<think>\nrun it\n</think>\n\nRunning it.",
+      "tool_calls": [
+        {
+          "id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
+          "type": "function",
+          "function": {
+            "name": "Bash",
+            "arguments": "{\"command\":\"cargo run\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
+      "content": "ok"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "Read",
+        "description": "Read a file. Returns its lines.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Bash",
+        "description": "Run a shell command.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "command"
+          ]
+        }
+      }
+    }
+  ],
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "min_p": 0.0,
+  "parallel_tool_calls": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "id_slot": 0,
+  "cache_prompt": true
+}

@@ -69,7 +69,7 @@ async fn a_steer_is_polished_and_keeps_the_original() {
         is_translation(body).then(|| Reply::Text("Stop editing the parser and run the test suite first.".into()))
     }));
     let mut agent = agent_on(dir.path(), &server.url, json!("on"));
-    crate::mission::steer(&agent.session_id, "wait stop doing the parser thing run the tests first");
+    crate::agent_control::steer(&agent.session_id, "wait stop doing the parser thing run the tests first");
     agent.run_turn("Refactor the parser.", &None).await;
     let sent = agent_user_texts(&server).join("\n");
     assert!(sent.contains("<steer>\\nStop editing the parser and run the test suite first.\\n</steer>"), "{sent}");
@@ -88,7 +88,7 @@ async fn a_failing_translator_sends_the_steer_as_typed() {
         is_translation(body).then(|| Reply::Status { code: 400, headers: vec![], body: "{\"error\":{\"message\":\"bad\"}}".into() })
     }));
     let mut agent = agent_on(dir.path(), &server.url, json!("on"));
-    crate::mission::steer(&agent.session_id, "also do the docs thing pls");
+    crate::agent_control::steer(&agent.session_id, "also do the docs thing pls");
     agent.run_turn("Refactor the parser.", &None).await;
     let sent = agent_user_texts(&server).join("\n");
     assert!(sent.contains("<steer>\\nalso do the docs thing pls\\n</steer>"), "{sent}");
@@ -100,7 +100,7 @@ async fn polish_off_sends_steers_untouched_without_a_model_call() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Ok.".into())]).await;
     let mut agent = agent_on(dir.path(), &server.url, json!("off"));
-    crate::mission::steer(&agent.session_id, "also do the docs thing pls");
+    crate::agent_control::steer(&agent.session_id, "also do the docs thing pls");
     agent.run_turn("Refactor the parser.", &None).await;
     assert!(server.bodies.lock().unwrap().iter().all(|b| !is_translation(b)));
     assert!(agent_user_texts(&server).join("\n").contains("<steer>\\nalso do the docs thing pls\\n</steer>"));

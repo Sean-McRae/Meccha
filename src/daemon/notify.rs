@@ -96,12 +96,8 @@ pub fn notify(kind: Kind, title: &str, body: &str) {
     if SILENT.load(Ordering::SeqCst) {
         return;
     }
-    if settings.desktop.unwrap_or(false) {
-        desktop(title, body);
-    }
-    if let Some(command) = settings.command.as_deref().filter(|c| !c.trim().is_empty()) {
-        run_hook(command, &note);
-    }
+    let payload = Payload { id: format!("{}:{}", kind.as_str(), note.at), kind: kind.as_str().to_string(), title: title.to_string(), body: body.to_string(), ..Default::default() };
+    external(settings.desktop.unwrap_or(false), settings.command.as_deref(), &payload);
 }
 
 /// Ring the bell on this process's terminal (attached clients call this).
@@ -166,19 +162,74 @@ fn desktop(title: &str, body: &str) {
     }
 }
 
-fn run_hook(command: &str, note: &Notification) {
-    let child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .env("MECCHA_NOTIFY_KIND", note.kind.as_str())
-        .env("MECCHA_NOTIFY_TITLE", clip(&note.title, 200))
-        .env("MECCHA_NOTIFY_BODY", clip(&note.body, 2000))
-        .stdin(std::process::Stdio::null())
+/// What a hook command receives about one notification: environment
+/// variables (`MECCHA_NOTIFY_ID`, `_KIND`, `_TITLE`, `_BODY`, `_MISSION`,
+/// `_CWD`, `_OPTIONS` as JSON, `_REPLY`: the exact command that answers it)
+/// and the same fields as one JSON object on stdin. No text is ever
+/// spliced into the command line.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Payload {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub mission: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub reply: String,
+}
+
+/// Desktop toast and hook command for one notification (the REPL's
+/// presence-gated alerts use this; the daemon calls it from [`notify`]).
+pub fn external(desktop_on: bool, command: Option<&str>, payload: &Payload) {
+    if SILENT.load(Ordering::SeqCst) {
+        return;
+    }
+    if desktop_on {
+        desktop(&payload.title, &payload.body);
+    }
+    if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
+        run_hook(command, payload);
+    }
+}
+
+/// The environment a hook command runs with (see [`Payload`]).
+pub fn hook_env(payload: &Payload) -> Vec<(&'static str, String)> {
+    vec![
+        ("MECCHA_NOTIFY_ID", clip(&payload.id, 200)),
+        ("MECCHA_NOTIFY_KIND", clip(&payload.kind, 40)),
+        ("MECCHA_NOTIFY_TITLE", clip(&payload.title, 200)),
+        ("MECCHA_NOTIFY_BODY", clip(&payload.body, 2000)),
+        ("MECCHA_NOTIFY_MISSION", clip(&payload.mission, 64)),
+        ("MECCHA_NOTIFY_CWD", clip(&payload.cwd, 1000)),
+        ("MECCHA_NOTIFY_OPTIONS", serde_json::to_string(&payload.options).unwrap_or_else(|_| "[]".into())),
+        ("MECCHA_NOTIFY_REPLY", clip(&payload.reply, 400)),
+    ]
+}
+
+fn run_hook(command: &str, payload: &Payload) {
+    use std::io::Write as _;
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(command);
+    for (key, value) in hook_env(payload) {
+        cmd.env(key, value);
+    }
+    let child = cmd
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
     if let Ok(mut child) = child {
+        let json = serde_json::to_string(payload).unwrap_or_default();
         std::thread::spawn(move || {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(json.as_bytes());
+                let _ = stdin.write_all(b"\n");
+            }
             let _ = child.wait();
         });
     }
@@ -193,5 +244,27 @@ mod tests {
         assert!(!TOAST_SCRIPT.contains("{}"));
         assert!(TOAST_SCRIPT.contains("$env:MECCHA_NOTIFY_TITLE") && TOAST_SCRIPT.contains("$env:MECCHA_NOTIFY_BODY"));
         assert_eq!(clip("a\u{1b}[31mb", 10), "a[31mb");
+    }
+
+    #[test]
+    fn the_hook_gets_the_reply_command_and_options_without_interpolation() {
+        let payload = Payload {
+            id: "q:m1:Q3".into(),
+            kind: "question".into(),
+            title: "Meccha · perf".into(),
+            body: "Q3 Store: SQLite or Postgres? $(rm -rf /)".into(),
+            mission: "3f2a9c1e".into(),
+            cwd: "/w".into(),
+            options: vec!["SQLite".into(), "Postgres".into()],
+            reply: "meccha answer 3f2a9c1e Q3".into(),
+        };
+        let env: std::collections::HashMap<&str, String> = hook_env(&payload).into_iter().collect();
+        assert_eq!(env["MECCHA_NOTIFY_REPLY"], "meccha answer 3f2a9c1e Q3");
+        assert_eq!(env["MECCHA_NOTIFY_OPTIONS"], "[\"SQLite\",\"Postgres\"]");
+        assert_eq!(env["MECCHA_NOTIFY_MISSION"], "3f2a9c1e");
+        // The body travels as data, never as part of the command.
+        assert!(env["MECCHA_NOTIFY_BODY"].contains("$(rm -rf /)"));
+        let back: Payload = serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap();
+        assert_eq!(back, payload);
     }
 }

@@ -1,13 +1,21 @@
 //! LLM provider client. Supports Anthropic-style and OpenAI-style chat APIs,
 //! streaming SSE, tool calls, and model discovery. Provider-agnostic by design.
 
+#[cfg(test)]
+mod golden;
+pub mod probe;
+pub mod shape;
+pub mod think;
+
 use crate::config::{Protocol, ProviderConfig};
+use crate::models::{CallOptions, Lane};
 use anyhow::{anyhow, Context as _, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -150,6 +158,15 @@ pub enum Block {
         thinking: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
+        /// The response field it arrived in (`reasoning_content`,
+        /// `reasoning`, `thinking`, `reasoning_details`, or `content` when
+        /// written inline): it is replayed in that same field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        /// The exact bytes to replay when they are not `thinking` itself:
+        /// inline tags with their whitespace, a `reasoning_details` array.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<Value>,
     },
     #[serde(rename = "tool_use")]
     ToolUse {
@@ -254,6 +271,38 @@ pub struct LlmResponse {
     pub stop_reason: String,
     pub usage: Usage,
     pub model: String,
+    /// Measured speed of this reply (the server's own timings when it
+    /// sends them, else the clock).
+    pub timings: Option<Timings>,
+}
+
+/// Tokens a second for one reply.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timings {
+    pub generation_tps: Option<f64>,
+    pub prefill_tps: Option<f64>,
+    /// From the server (llama.cpp `timings`), not the clock.
+    pub from_server: bool,
+}
+
+impl Timings {
+    /// llama.cpp's `timings` object.
+    pub fn from_llama(value: &Value) -> Option<Timings> {
+        let t = value.get("timings")?;
+        let rate = |per_second: &str, n: &str, ms: &str| {
+            t.get(per_second).and_then(Value::as_f64).filter(|v| *v > 0.0).or_else(|| {
+                let n = t.get(n).and_then(Value::as_f64)?;
+                let ms = t.get(ms).and_then(Value::as_f64).filter(|v| *v > 0.0)?;
+                Some(n * 1000.0 / ms)
+            })
+        };
+        let timings = Timings {
+            generation_tps: rate("predicted_per_second", "predicted_n", "predicted_ms"),
+            prefill_tps: rate("prompt_per_second", "prompt_n", "prompt_ms"),
+            from_server: true,
+        };
+        (timings.generation_tps.is_some() || timings.prefill_tps.is_some()).then_some(timings)
+    }
 }
 
 impl LlmResponse {
@@ -317,6 +366,17 @@ pub enum ProviderError {
     Invalid(String),
     #[error("provider stream error: {0}")]
     Stream(String),
+    /// The prompt does not fit the model's context window.
+    #[error("the prompt does not fit the model's context window{}: {body}", window_text(*limit, *used))]
+    Overflow { limit: Option<usize>, used: Option<usize>, body: String },
+}
+
+fn window_text(limit: Option<usize>, used: Option<usize>) -> String {
+    match (limit, used) {
+        (Some(l), Some(u)) => format!(" ({u} tokens > {l})"),
+        (Some(l), None) => format!(" ({l} tokens)"),
+        _ => String::new(),
+    }
 }
 
 /// reqwest hides the root cause ("Connection refused", "dns error") behind
@@ -345,6 +405,8 @@ pub enum RetryClass {
     Resample,
     /// Auth, missing model, malformed request: retrying cannot help.
     Fatal,
+    /// The prompt is larger than the window: compact, then send again.
+    Overflow,
 }
 
 impl ProviderError {
@@ -354,6 +416,7 @@ impl ProviderError {
             ProviderError::Http { .. } => RetryClass::Fatal,
             ProviderError::Network(_) | ProviderError::Connect(_) | ProviderError::Stream(_) => RetryClass::Transient,
             ProviderError::Invalid(_) => RetryClass::Resample,
+            ProviderError::Overflow { .. } => RetryClass::Overflow,
         }
     }
 
@@ -398,6 +461,7 @@ impl ProviderError {
             }
             ProviderError::Stream(_) => "Connection lost".to_string(),
             ProviderError::Invalid(_) => "Malformed response".to_string(),
+            ProviderError::Overflow { .. } => "Context window exceeded".to_string(),
         }
     }
 }
@@ -575,10 +639,11 @@ pub struct ProviderClient {
     pub config: ProviderConfig,
     pub retry: RetryPolicy,
     client: Client,
-    /// Set once the server refuses a request with images in it: from then
-    /// on images are sent as text naming them, so a text-only model keeps
-    /// working after a tool showed it a picture.
-    images_refused: AtomicBool,
+    /// Model profiles for this endpoint and what this session learned
+    /// about it (fields it refuses, including images: once refused they
+    /// are sent as text naming them, so a text-only model keeps working
+    /// after a tool showed it a picture). Shared by every copy.
+    pub models: std::sync::Arc<crate::models::Registry>,
 }
 
 impl ProviderClient {
@@ -594,7 +659,8 @@ impl ProviderClient {
             .build()
             .context("building HTTP client")?;
         let retry = RetryPolicy::from_config(&config);
-        Ok(Self { config, retry, client, images_refused: AtomicBool::new(false) })
+        let models = std::sync::Arc::new(crate::models::Registry::new(&config));
+        Ok(Self { config, retry, client, models })
     }
 
     pub fn endpoint(&self) -> String {
@@ -608,7 +674,7 @@ impl ProviderClient {
             config: self.config.clone(),
             retry: self.retry.clone(),
             client: self.client.clone(),
-            images_refused: AtomicBool::new(self.images_refused.load(std::sync::atomic::Ordering::Relaxed)),
+            models: self.models.clone(),
         }
     }
 
@@ -685,25 +751,64 @@ impl ProviderClient {
         on_delta: DeltaCallback<'_>,
         on_retry: RetryCallback<'_>,
     ) -> Result<LlmResponse> {
+        self.stream_with_options(req, CallOptions::default(), on_delta, on_retry).await
+    }
+
+    /// The resolved profile for this request's model.
+    pub fn profile(&self, model: &str) -> std::sync::Arc<crate::models::Resolved> {
+        self.models.resolve(model)
+    }
+
+    /// `stream_with_retry` for a lane (slot pinning, the cache monitor,
+    /// side-call effort). A field Meccha added on its own that the server
+    /// refuses is dropped and the request sent again at once (and the
+    /// ledger remembers it); a prompt larger than the window comes back as
+    /// [`ProviderError::Overflow`] for the caller to compact.
+    pub async fn stream_with_options(
+        &self,
+        req: &ChatRequest,
+        opts: CallOptions,
+        on_delta: DeltaCallback<'_>,
+        on_retry: RetryCallback<'_>,
+    ) -> Result<LlmResponse> {
         let policy = self.retry;
         let mut retries = 0u32;
         let mut resamples = 0u32;
+        let mut refusals = 0u32;
         // When connecting first failed, while this provider has never answered.
         let mut unreached_since: Option<std::time::Instant> = None;
+        let resolved = self.profile(&req.model);
         loop {
             let emitted = AtomicBool::new(false);
+            let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let inline = std::sync::Mutex::new(think::InlineThink::new(&resolved.profile.reasoning.inline_tags));
             let wrapped = |delta: Delta| {
                 emitted.store(true, Ordering::SeqCst);
-                on_delta(delta);
+                first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                match delta {
+                    Delta::Text(text) => {
+                        let parts = inline.lock().unwrap().push(&text);
+                        for part in parts {
+                            on_delta(part);
+                        }
+                    }
+                    other => on_delta(other),
+                }
             };
+            let added: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let started = std::time::Instant::now();
             let result = match self.config.protocol {
-                Protocol::Anthropic => self.stream_anthropic(req, &wrapped).await,
-                Protocol::Openai => self.stream_openai(req, &wrapped).await,
+                Protocol::Anthropic => self.stream_anthropic(req, opts, &added, &wrapped).await,
+                Protocol::Openai => self.stream_openai(req, opts, &added, &wrapped).await,
             };
+            for part in inline.lock().unwrap().finish() {
+                on_delta(part);
+            }
             let err = match result {
                 Ok(response) => {
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
-                    return Ok(response);
+                    let first = *first_token.lock().unwrap();
+                    return Ok(self.finish_response(req, opts, &resolved, response, started, first));
                 }
                 Err(err) => err,
             };
@@ -721,10 +826,36 @@ impl ProviderClient {
                 && self.images_allowed()
                 && sends_images(&req.messages)
             {
-                self.images_refused.store(true, Ordering::SeqCst);
+                self.models.reject("images", &req.model);
                 continue;
             }
+            if let ProviderError::Http { status, body, .. } = perr {
+                if *status >= 400 && *status != 429 && *status != 401 && *status != 403 {
+                    let errors = &resolved.profile.errors;
+                    if let Some((limit, used)) = shape::overflow(body, &errors.overflow, &errors.overflow_numbers) {
+                        self.models.observe(&req.model, |e| e.overflows += 1);
+                        return Err(anyhow::Error::new(ProviderError::Overflow { limit, used, body: body.clone() }));
+                    }
+                }
+                // A field Meccha added that this server does not take: drop
+                // it for the rest of the session and send again.
+                if matches!(status, 400 | 422) && refusals < 8 {
+                    let candidates = added.lock().unwrap().clone();
+                    if let Some(field) = shape::refused_field(body, &candidates) {
+                        refusals += 1;
+                        self.models.reject(&field, &req.model);
+                        self.models.notice_once(
+                            &format!("refused:{field}"),
+                            format!("The server does not take `{field}`; it is left out from now on."),
+                        );
+                        continue;
+                    }
+                }
+            }
             let class = perr.retry_class();
+            if class == RetryClass::Overflow {
+                return Err(err);
+            }
             // A provider that has never answered in this process and still
             // cannot be connected to is most likely down or misconfigured:
             // keep trying for a bounded grace period, then say so. One that
@@ -741,7 +872,7 @@ impl ProviderClient {
                 unreached_since = None;
             }
             let allowed = match class {
-                RetryClass::Fatal => false,
+                RetryClass::Fatal | RetryClass::Overflow => false,
                 RetryClass::Resample => resamples < policy.max_resamples,
                 RetryClass::Transient => policy.max_retries.map(|max| retries < max).unwrap_or(true),
             };
@@ -758,7 +889,10 @@ impl ProviderClient {
                 return Err(err);
             }
             match class {
-                RetryClass::Resample => resamples += 1,
+                RetryClass::Resample => {
+                    resamples += 1;
+                    self.models.observe(&req.model, |e| e.malformed += 1);
+                }
                 _ => retries += 1,
             }
             let attempt = retries + resamples;
@@ -782,8 +916,57 @@ impl ProviderClient {
         }
     }
 
+    /// After a reply: inline reasoning split off (raw bytes kept), the
+    /// cache monitor fed, and the measured speed recorded.
+    fn finish_response(
+        &self,
+        req: &ChatRequest,
+        opts: CallOptions,
+        resolved: &crate::models::Resolved,
+        mut response: LlmResponse,
+        started: std::time::Instant,
+        first_token: Option<std::time::Instant>,
+    ) -> LlmResponse {
+        let tags = &resolved.profile.reasoning.inline_tags;
+        if !tags.is_empty() {
+            response.content = think::split_inline(std::mem::take(&mut response.content), tags);
+        }
+        if opts.lane == Lane::Main {
+            self.models.cache_after(&req.model, response.usage.cache_read_input_tokens as usize);
+        }
+        if response.timings.is_none() {
+            let end = std::time::Instant::now();
+            let generation = first_token.and_then(|first| {
+                let secs = end.duration_since(first).as_secs_f64();
+                (response.usage.output_tokens >= 16 && secs >= 0.3).then(|| response.usage.output_tokens as f64 / secs)
+            });
+            let prefill = first_token.and_then(|first| {
+                let secs = first.duration_since(started).as_secs_f64();
+                (response.usage.input_tokens >= 256 && secs >= 0.05).then(|| response.usage.input_tokens as f64 / secs)
+            });
+            if generation.is_some() || prefill.is_some() {
+                response.timings = Some(Timings { generation_tps: generation, prefill_tps: prefill, from_server: false });
+            }
+        }
+        if let Some(t) = &response.timings {
+            if matches!(opts.lane, Lane::Main | Lane::Agent) {
+                let (g, p) = (t.generation_tps, t.prefill_tps);
+                self.models.observe(&req.model, |e| e.record_rate(g, p));
+            }
+        }
+        response
+    }
+
     fn images_allowed(&self) -> bool {
-        !self.images_refused.load(Ordering::SeqCst)
+        !self.models.is_rejected("images")
+    }
+
+    /// Just before a request goes out: the cache monitor learns its prefix
+    /// (main lane only), and `MECCHA_DEBUG_REQUESTS` gets a copy.
+    fn before_send(&self, model: &str, opts: CallOptions, body: &Value) {
+        if opts.lane == Lane::Main {
+            self.models.cache_before(model, shape::prefix_units(body));
+        }
     }
 
     pub async fn complete(&self, req: &ChatRequest) -> Result<LlmResponse> {
@@ -793,27 +976,34 @@ impl ProviderClient {
     /// The JSON body of a streaming request in the configured protocol.
     #[cfg(test)]
     pub(crate) fn request_body(&self, req: &ChatRequest) -> Value {
+        let resolved = self.profile(&req.model);
         match self.config.protocol {
-            Protocol::Anthropic => self.anthropic_body(req),
-            Protocol::Openai => self.openai_body(req),
+            Protocol::Anthropic => self.anthropic_body(req, CallOptions::default(), &resolved).0,
+            Protocol::Openai => self.openai_body(req, CallOptions::default(), &resolved).0,
         }
     }
 
-    fn anthropic_body(&self, req: &ChatRequest) -> Value {
+    /// The Anthropic body for `req` as the model's profile shapes it, and
+    /// the fields Meccha added on its own (dropped again if refused).
+    fn anthropic_body(&self, req: &ChatRequest, opts: CallOptions, resolved: &crate::models::Resolved) -> (Value, Vec<String>) {
+        let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
+        let mut message_fields = Vec::new();
+        let messages = if self.config.prompt_cache() {
+            anthropic_messages_with(&req.messages, &render, &mut message_fields)
+        } else {
+            anthropic_messages_with(&fold_turn_context(&req.messages), &render, &mut message_fields)
+        };
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
             "stream": true,
-            "messages": if self.config.prompt_cache() {
-                anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed())
-            } else {
-                anthropic_messages(&fold_turn_context(&req.messages), self.config.is_first_party(), self.images_allowed())
-            },
+            "messages": messages,
         });
-        if !req.system.trim().is_empty() {
-            body["system"] = json!(req.system);
+        let (system, native_tools) = shape::system_and_tools(req, &render);
+        if !system.trim().is_empty() {
+            body["system"] = json!(system);
         }
-        if !req.tools.is_empty() {
+        if native_tools {
             body["tools"] = Value::Array(
                 req.tools
                     .iter()
@@ -830,22 +1020,22 @@ impl ProviderClient {
         if self.config.prompt_cache() {
             add_cache_breakpoints(&mut body);
         }
-        let (temperature, top_p) = self.config.sampling();
-        if let Some(temp) = req.temperature.or(temperature) {
-            body["temperature"] = json!(temp);
-        }
-        if let Some(p) = top_p {
-            body["top_p"] = json!(p);
-        }
-        body
+        let effort = resolved.profile.effort.default;
+        let mut fields = shape::shape_body(&mut body, Protocol::Anthropic, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
+        fields.extend(message_fields);
+        (body, fields)
     }
 
-    fn openai_body(&self, req: &ChatRequest) -> Value {
+    /// The OpenAI-compatible body for `req`; see [`Self::anthropic_body`].
+    fn openai_body(&self, req: &ChatRequest, opts: CallOptions, resolved: &crate::models::Resolved) -> (Value, Vec<String>) {
+        let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
+        let (system, native_tools) = shape::system_and_tools(req, &render);
+        let mut message_fields = Vec::new();
         let mut converted_messages: Vec<Value> = Vec::new();
-        if !req.system.trim().is_empty() {
-            converted_messages.push(json!({"role": "system", "content": req.system}));
+        if !system.trim().is_empty() {
+            converted_messages.push(json!({"role": "system", "content": system}));
         }
-        converted_messages.extend(openai_messages(&fold_turn_context(&req.messages), self.images_allowed()));
+        converted_messages.extend(openai_messages_with(&fold_turn_context(&req.messages), &render, &mut message_fields));
 
         let mut body = json!({
             "model": req.model,
@@ -853,7 +1043,7 @@ impl ProviderClient {
             "stream": true,
             "messages": converted_messages,
         });
-        if !req.tools.is_empty() {
+        if native_tools {
             body["tools"] = Value::Array(
                 req.tools
                     .iter()
@@ -870,14 +1060,10 @@ impl ProviderClient {
                     .collect(),
             );
         }
-        let (temperature, top_p) = self.config.sampling();
-        if let Some(temp) = req.temperature.or(temperature) {
-            body["temperature"] = json!(temp);
-        }
-        if let Some(p) = top_p {
-            body["top_p"] = json!(p);
-        }
-        body
+        let effort = resolved.profile.effort.default;
+        let mut fields = shape::shape_body(&mut body, Protocol::Openai, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
+        fields.extend(message_fields);
+        (body, fields)
     }
 
     async fn send_stream_request(
@@ -921,25 +1107,33 @@ impl ProviderClient {
     async fn stream_anthropic(
         &self,
         req: &ChatRequest,
-        on_delta_cb: DeltaCallback<'_>,
+        opts: CallOptions,
+        added: &std::sync::Mutex<Vec<String>>,
+        on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
-        let on_delta: DeltaCallback<'_> = on_delta_cb;
-        let body = self.anthropic_body(req);
+        let resolved = self.profile(&req.model);
+        let (body, fields) = self.anthropic_body(req, opts, &resolved);
+        *added.lock().unwrap() = fields;
+        self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
-        self.read_reply(response, AnthropicReply::new(&req.model), on_delta).await
+        self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), on_delta).await
     }
 
     async fn stream_openai(
         &self,
         req: &ChatRequest,
-        on_delta_cb: DeltaCallback<'_>,
+        opts: CallOptions,
+        added: &std::sync::Mutex<Vec<String>>,
+        on_delta: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
-        let on_delta: DeltaCallback<'_> = on_delta_cb;
-        let body = self.openai_body(req);
+        let resolved = self.profile(&req.model);
+        let (body, fields) = self.openai_body(req, opts, &resolved);
+        *added.lock().unwrap() = fields;
+        self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
-        self.read_reply(response, OpenAiReply::new(&req.model), on_delta).await
+        self.read_reply(response, OpenAiReply::new(&req.model, resolved.profile.calls.repair), on_delta).await
     }
 
     /// Read a reply body to its end. A server that keeps the connection
@@ -1179,11 +1373,11 @@ fn parse_anthropic_message(value: &Value) -> Result<LlmResponse> {
                         .to_string();
                     let signature = block.get("signature").and_then(|v| v.as_str()).map(str::to_string);
                     if !thinking.is_empty() {
-                        content.push(Block::Thinking { thinking, signature });
+                        content.push(Block::Thinking { thinking, signature, field: None, raw: None });
                     }
                 }
                 "tool_use" => {
-                    let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("toolu_0").to_string();
+                    let id = block.get("id").and_then(|v| v.as_str()).filter(|id| !id.is_empty()).map(str::to_string).unwrap_or_else(crate::models::ids::mint);
                     let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
                     content.push(Block::ToolUse { id, name, input });
@@ -1210,27 +1404,25 @@ fn parse_anthropic_message(value: &Value) -> Result<LlmResponse> {
         stop_reason,
         usage,
         model: String::new(),
+        timings: None,
     })
 }
 
+#[cfg(test)]
 fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
+    parse_openai_completion_with(value, true)
+}
+
+fn parse_openai_completion_with(value: &Value, repair: bool) -> Result<LlmResponse> {
     let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
         return Err(ProviderError::Invalid("response has no choices".to_string()).into());
     };
     let message = choice.get("message").cloned().unwrap_or(Value::Null);
     let mut content = Vec::new();
-    if let Some(reasoning) = message
-        .get("reasoning_content")
-        .or_else(|| message.get("reasoning"))
-        .and_then(|v| v.as_str())
-    {
-        if !reasoning.is_empty() {
-            content.push(Block::Thinking {
-                thinking: reasoning.to_string(),
-                signature: None,
-            });
-        }
-    }
+    let mut reasoning = Reasoning::default();
+    reasoning.absorb(&message);
+    content.extend(reasoning.into_blocks());
+    let cut_off = choice.get("finish_reason").and_then(|v| v.as_str()) == Some("length");
     if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
         if !text.is_empty() {
             content.push(Block::Text {
@@ -1240,11 +1432,13 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
     }
     if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
         for (i, call) in calls.iter().enumerate() {
+            let _ = i;
             let id = call
                 .get("id")
                 .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("call_{i}"));
+                .unwrap_or_else(crate::models::ids::mint);
             let function = call.get("function").cloned().unwrap_or(Value::Null);
             let name = function
                 .get("name")
@@ -1254,9 +1448,7 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
             let raw_args = function.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let input = match raw_args {
                 Value::String(s) if s.trim().is_empty() => json!({}),
-                Value::String(s) => serde_json::from_str(&s).map_err(|e| {
-                    ProviderError::Invalid(format!("tool '{name}' returned invalid JSON arguments: {e}"))
-                })?,
+                Value::String(s) => tool_arguments(s.trim(), cut_off, repair),
                 other => other,
             };
             content.push(Block::ToolUse { id, name, input });
@@ -1283,6 +1475,7 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
         stop_reason,
         usage,
         model: String::new(),
+        timings: None,
     })
 }
 
@@ -1292,11 +1485,106 @@ fn parse_openai_completion(value: &Value) -> Result<LlmResponse> {
 /// reply would be cut off again.
 pub const INCOMPLETE_ARGS_KEY: &str = "__meccha_incomplete_arguments";
 
-fn incomplete_arguments(raw: &str) -> Value {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(value) => value,
-        Err(err) => json!({ INCOMPLETE_ARGS_KEY: format!("{err} (after {} characters)", raw.chars().count()) }),
+/// A tool call's arguments: parsed as sent; else repaired from the common
+/// slips (invalid escapes, fences, trailing commas…, marked so the agent
+/// can count them); else, never run, a precise account of where the JSON
+/// broke under [`INCOMPLETE_ARGS_KEY`] (or of the cut-off, when the output
+/// limit ended it).
+fn tool_arguments(raw: &str, cut_off: bool, repair: bool) -> Value {
+    crate::models::repair::parse_arguments(raw, cut_off, repair, INCOMPLETE_ARGS_KEY)
+}
+
+/// Reasoning deltas of an OpenAI-style reply, by the field they came in:
+/// a text field (`reasoning_content`, `reasoning`, `thinking`) and the
+/// structured `reasoning_details` array, kept exactly as received.
+#[derive(Default)]
+struct Reasoning {
+    text: String,
+    field: Option<String>,
+    details: Vec<Value>,
+}
+
+const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "thinking"];
+
+impl Reasoning {
+    /// Take a delta (or a whole message); returns the text to show.
+    fn absorb(&mut self, delta: &Value) -> Vec<String> {
+        let mut shown = Vec::new();
+        // One text field per reply: servers that send two (OpenRouter's
+        // `reasoning` beside `reasoning_details`) repeat the same text.
+        let field = self.field.clone().filter(|f| delta.get(f).and_then(Value::as_str).is_some()).or_else(|| {
+            REASONING_FIELDS.iter().find(|f| delta.get(**f).and_then(Value::as_str).is_some_and(|s| !s.is_empty())).map(|f| f.to_string())
+        });
+        if let Some(field) = field {
+            let part = delta.get(&field).and_then(Value::as_str).unwrap_or("");
+            if !part.is_empty() {
+                shown.push(part.to_string());
+                self.text.push_str(part);
+                self.field.get_or_insert(field);
+            }
+        }
+        if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+            for detail in details {
+                if self.field.is_none() {
+                    if let Some(t) = detail.get("text").or_else(|| detail.get("summary")).and_then(Value::as_str) {
+                        if !t.is_empty() {
+                            shown.push(t.to_string());
+                        }
+                    }
+                }
+                self.details.push(detail.clone());
+            }
+        }
+        shown
     }
+
+    fn into_blocks(self) -> Vec<Block> {
+        if !self.details.is_empty() {
+            let thinking = if self.text.is_empty() {
+                self.details.iter().filter_map(|d| d.get("text").or_else(|| d.get("summary")).and_then(Value::as_str)).collect::<Vec<_>>().join("")
+            } else {
+                self.text
+            };
+            return vec![Block::Thinking {
+                thinking,
+                signature: None,
+                field: Some("reasoning_details".to_string()),
+                raw: Some(Value::Array(merge_details(self.details))),
+            }];
+        }
+        if self.text.is_empty() {
+            return Vec::new();
+        }
+        vec![Block::Thinking { thinking: self.text, signature: None, field: self.field, raw: None }]
+    }
+}
+
+/// Streamed `reasoning_details` arrive as fragments of the same entries
+/// (by `index`): join their text fields so the replay is the whole entry.
+fn merge_details(details: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for detail in details {
+        let index = detail.get("index").cloned();
+        let same = index.is_some() && out.last().is_some_and(|last| last.get("index") == index.as_ref() && last.get("type") == detail.get("type"));
+        if !same {
+            out.push(detail);
+            continue;
+        }
+        let last = out.last_mut().unwrap();
+        if let (Some(last), Some(next)) = (last.as_object_mut(), detail.as_object()) {
+            for (key, value) in next {
+                match (last.get_mut(key), value) {
+                    (Some(Value::String(a)), Value::String(b)) if key != "type" && key != "format" && key != "id" => a.push_str(b),
+                    (None, v) => {
+                        last.insert(key.clone(), v.clone());
+                    }
+                    (Some(slot), v) if slot.is_null() => *slot = v.clone(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 fn is_turn_context(block: &Block) -> bool {
@@ -1353,36 +1641,84 @@ fn current_tool_loop_start(messages: &[Message]) -> usize {
 /// thinking of the current tool loop, as open models' chat templates expect:
 /// they paste replayed thinking into the context as plain text, so a long
 /// history of old reasoning crowds the window and invites imitation.
+#[cfg(test)]
 fn anthropic_messages(messages: &[Message], replay_all_thinking: bool, images: bool) -> Vec<Value> {
+    anthropic_messages_with(messages, &shape::Render::plain(replay_all_thinking, images), &mut Vec::new())
+}
+
+/// The names of the tools called in `messages`, by call id (text-mode
+/// results name the tool they answer).
+fn call_names(messages: &[Message]) -> HashMap<&str, &str> {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolUse { id, name, .. } => Some((id.as_str(), name.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`anthropic_messages`] as the profile renders it: the replay policy,
+/// unsigned and inline reasoning, tool-call ids, text-mode calls.
+fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields: &mut Vec<String>) -> Vec<Value> {
     let loop_start = current_tool_loop_start(messages);
-    let mut attach = attached_images(messages, images).into_iter();
+    let mut attach = attached_images(messages, render.images).into_iter();
+    let names = if render.text_calls { call_names(messages) } else { HashMap::new() };
     let mut out = Vec::new();
     for (index, message) in messages.iter().enumerate() {
-        let keep_thinking = replay_all_thinking || index >= loop_start;
+        let keep_thinking = render.keeps_reasoning(index, loop_start);
         let mut content: Vec<Value> = Vec::new();
+        // Inline reasoning goes back as the text it came in, joined to the
+        // text after it.
+        let mut inline = String::new();
+        let flush = |inline: &mut String, content: &mut Vec<Value>| {
+            if !inline.is_empty() {
+                content.push(json!({"type": "text", "text": std::mem::take(inline)}));
+            }
+        };
         for block in &message.content {
             match block {
                 Block::Text { text } => {
-                    if message.role == "assistant" || !text.is_empty() {
+                    if !inline.is_empty() {
+                        content.push(json!({"type": "text", "text": std::mem::take(&mut inline) + text}));
+                    } else if message.role == "assistant" || !text.is_empty() {
                         content.push(json!({"type": "text", "text": text}));
                     }
                 }
-                Block::Thinking { signature: Some(sig), thinking } if keep_thinking => {
-                    // Only signed thinking blocks are replayed to Anthropic-style APIs.
+                Block::Thinking { field: Some(field), raw: Some(Value::String(raw)), .. } if field == think::INLINE_FIELD => {
+                    inline.push_str(raw);
+                }
+                Block::Thinking { signature: Some(sig), thinking, .. } if keep_thinking => {
+                    flush(&mut inline, &mut content);
                     content.push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
+                }
+                Block::Thinking { signature: None, thinking, .. } if keep_thinking && render.replay_unsigned => {
+                    flush(&mut inline, &mut content);
+                    content.push(json!({"type": "thinking", "thinking": thinking}));
                 }
                 Block::Thinking { .. } => {}
                 Block::ToolUse { id, name, input } => {
-                    content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                    flush(&mut inline, &mut content);
+                    if render.text_calls {
+                        content.push(json!({"type": "text", "text": crate::models::textmode::call_text(name, input)}));
+                    } else {
+                        content.push(json!({"type": "tool_use", "id": render.id(id), "name": name, "input": input}));
+                    }
                 }
                 Block::ToolResult {
                     tool_use_id,
                     content: result,
                     is_error,
                 } => {
+                    if render.text_calls {
+                        let name = names.get(tool_use_id.as_str()).copied();
+                        content.push(json!({"type": "text", "text": crate::models::textmode::result_text(name, result, *is_error)}));
+                        continue;
+                    }
                     content.push(json!({
                         "type": "tool_result",
-                        "tool_use_id": tool_use_id,
+                        "tool_use_id": render.id(tool_use_id),
                         "content": result,
                         "is_error": is_error,
                     }));
@@ -1391,7 +1727,7 @@ fn anthropic_messages(messages: &[Message], replay_all_thinking: bool, images: b
                     let part = if attach.next().unwrap_or(false) {
                         json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
                     } else {
-                        json!({"type": "text", "text": image_placeholder(source, images)})
+                        json!({"type": "text", "text": image_placeholder(source, render.images)})
                     };
                     // An image shown by a tool goes inside that tool's
                     // result, where every Anthropic-style server takes it.
@@ -1409,6 +1745,7 @@ fn anthropic_messages(messages: &[Message], replay_all_thinking: bool, images: b
                 }
             }
         }
+        flush(&mut inline, &mut content);
         if content.is_empty() {
             continue;
         }
@@ -1417,24 +1754,54 @@ fn anthropic_messages(messages: &[Message], replay_all_thinking: bool, images: b
     out
 }
 
+#[cfg(test)]
 fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
-    let mut attach = attached_images(messages, images).into_iter();
+    openai_messages_with(messages, &shape::Render { replay: crate::models::Replay::None, ..shape::Render::plain(false, images) }, &mut Vec::new())
+}
+
+/// Messages in OpenAI form, as the profile renders them. Reasoning goes
+/// back in the field it arrived in (`reasoning_details` as the exact array
+/// received, inline reasoning as the content bytes it came in), so the
+/// server's chat template sees what it produced and its cache matches.
+/// `fields` collects the message-level fields added (`message.<name>`), so
+/// a server that refuses one can be retried without it.
+fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &mut Vec<String>) -> Vec<Value> {
+    let loop_start = current_tool_loop_start(messages);
+    let mut attach = attached_images(messages, render.images).into_iter();
+    let names = if render.text_calls { call_names(messages) } else { HashMap::new() };
     let mut out = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         if message.role == "assistant" {
-            let mut text = String::new();
             let mut tool_calls = Vec::new();
+            let mut call_texts: Vec<String> = Vec::new();
+            let mut reasoning: Vec<(String, Value)> = Vec::new();
+            let keep = render.keeps_reasoning(index, loop_start);
             for block in &message.content {
                 match block {
-                    Block::Text { text: t } => {
-                        if !text.is_empty() {
-                            text.push('\n');
+                    Block::Thinking { field, raw, thinking, .. } if keep => {
+                        let field = field.clone().or_else(|| render.default_field.clone()).unwrap_or_else(|| "reasoning_content".to_string());
+                        if field == think::INLINE_FIELD || render.blocked_fields.contains(&field) {
+                            continue;
                         }
-                        text.push_str(t);
+                        let value = match (field.as_str(), raw) {
+                            ("reasoning_details", Some(raw)) => raw.clone(),
+                            ("reasoning_details", None) => continue,
+                            _ => json!(thinking),
+                        };
+                        match reasoning.iter_mut().find(|(f, _)| *f == field) {
+                            Some((_, Value::String(existing))) => existing.push_str(value.as_str().unwrap_or("")),
+                            Some((_, Value::Array(existing))) => existing.extend(value.as_array().cloned().unwrap_or_default()),
+                            Some(_) => {}
+                            None => reasoning.push((field, value)),
+                        }
                     }
                     Block::ToolUse { id, name, input } => {
+                        if render.text_calls {
+                            call_texts.push(crate::models::textmode::call_text(name, input));
+                            continue;
+                        }
                         tool_calls.push(json!({
-                            "id": id,
+                            "id": render.id(id),
                             "type": "function",
                             "function": {
                                 "name": name,
@@ -1445,15 +1812,34 @@ fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
                     _ => {}
                 }
             }
-            if !tool_calls.is_empty() {
-                out.push(json!({
+            let mut text = think::replay_content(&message.content);
+            for call in call_texts {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&call);
+            }
+            let mut rendered = if !tool_calls.is_empty() {
+                json!({
                     "role": "assistant",
                     "content": if text.is_empty() { Value::Null } else { json!(text) },
                     "tool_calls": tool_calls,
-                }));
+                })
             } else if !text.is_empty() {
-                out.push(json!({"role": "assistant", "content": text}));
+                json!({"role": "assistant", "content": text})
+            } else if !reasoning.is_empty() {
+                json!({"role": "assistant", "content": ""})
+            } else {
+                continue;
+            };
+            for (field, value) in reasoning {
+                let key = format!("message.{field}");
+                if !fields.contains(&key) {
+                    fields.push(key);
+                }
+                rendered[field.as_str()] = value;
             }
+            out.push(rendered);
         } else {
             let mut text_parts = Vec::new();
             let mut tool_results = Vec::new();
@@ -1472,6 +1858,11 @@ fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
                         content,
                         is_error,
                     } => {
+                        if render.text_calls {
+                            let name = names.get(tool_use_id.as_str()).copied();
+                            text_parts.push(crate::models::textmode::result_text(name, content, *is_error));
+                            continue;
+                        }
                         let content = if *is_error {
                             format!("ERROR: {content}")
                         } else {
@@ -1479,7 +1870,7 @@ fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
                         };
                         tool_results.push(json!({
                             "role": "tool",
-                            "tool_call_id": tool_use_id,
+                            "tool_call_id": render.id(tool_use_id),
                             "content": content,
                         }));
                     }
@@ -1491,7 +1882,7 @@ fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
                                 "image_url": {"url": format!("data:{media_type};base64,{data}")},
                             }));
                         } else {
-                            image_parts.push(json!({"type": "text", "text": image_placeholder(source, images)}));
+                            image_parts.push(json!({"type": "text", "text": image_placeholder(source, render.images)}));
                         }
                     }
                     _ => {}
@@ -1506,7 +1897,7 @@ fn openai_messages(messages: &[Message], images: bool) -> Vec<Value> {
             }
         }
     }
-    out
+    shape::normalize_turns(out, render)
 }
 
 pub fn content_blocks_to_json(content: &[Block]) -> Vec<Value> {
@@ -1587,7 +1978,7 @@ mod tests {
 
     #[test]
     fn only_the_current_tool_loop_replays_thinking_to_other_servers() {
-        let think = |t: &str| Block::Thinking { thinking: t.into(), signature: Some("sig".into()) };
+        let think = |t: &str| Block::Thinking { thinking: t.into(), signature: Some("sig".into()), field: None, raw: None };
         let messages = vec![
             Message::user_text("first task"),
             Message::assistant_blocks(vec![think("old reasoning"), Block::Text { text: "done".into() }]),
@@ -1853,7 +2244,7 @@ mod tests {
         let mut messages = vec![
             Message::user_text("render a tower"),
             Message::assistant_blocks(vec![
-                Block::Thinking { thinking: "plan the render".into(), signature: Some("s".into()) },
+                Block::Thinking { thinking: "plan the render".into(), signature: Some("s".into()), field: None, raw: None },
                 Block::ToolUse { id: "t0".into(), name: "Bash".into(), input: json!({"command": "blender -b"}) },
             ]),
             Message::user_blocks(vec![Block::ToolResult { tool_use_id: "t0".into(), content: "done".into(), is_error: false }]),

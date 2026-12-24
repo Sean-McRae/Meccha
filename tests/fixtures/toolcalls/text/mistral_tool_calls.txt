@@ -1,0 +1,4 @@
+# name: Grep
+# args: {"pattern": "fn main"}
+---
+[TOOL_CALLS][{"name": "Grep", "arguments": {"pattern": "fn main"}}]

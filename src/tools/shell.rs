@@ -226,7 +226,7 @@ fn save_full_output(ctx: &ToolContext, output: &str) -> Option<std::path::PathBu
 /// Most characters of command output returned inline: what the agent keeps
 /// inline for this context window, at most 30,000.
 fn inline_budget(ctx: &ToolContext) -> usize {
-    crate::compaction::inline_output_limit(ctx.runtime.context_window).min(30_000).saturating_sub(600).max(2_000)
+    ctx.runtime.inline_output_limit().min(30_000).saturating_sub(600).max(2_000)
 }
 
 /// The signal that ended a process, if one did.
@@ -466,6 +466,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
                 .current_dir(dir)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
+                .envs(crate::security::shell_env(command, &ctx.cwd))
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log_file))
                 .stderr(Stdio::from(stderr_file))
@@ -581,6 +582,9 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         .current_dir(dir)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
+        // Read-only runs neutralize repository config that runs programs;
+        // the canary rides along (security::shell_env).
+        .envs(crate::security::shell_env(command, &ctx.cwd))
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))

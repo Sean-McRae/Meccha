@@ -1,0 +1,45 @@
+{
+  "model": "my-model",
+  "max_tokens": 4096,
+  "stream": true,
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are Meccha.\n\n# Tool calls\nCall a tool by writing exactly this, and nothing after it until the result arrives:\n<tool_call>\n{\"name\": \"ToolName\", \"arguments\": {\"param\": \"value\"}}\n</tool_call>\nSeveral independent calls may follow one another. Tools (required parameters first, optional ones marked ?):\n- Read(file_path: string): Read a file.\n- Bash(command: string, timeout?: integer): Run a shell command.\n"
+    },
+    {
+      "role": "user",
+      "content": "first task"
+    },
+    {
+      "role": "assistant",
+      "content": "done"
+    },
+    {
+      "role": "user",
+      "content": "second task"
+    },
+    {
+      "role": "assistant",
+      "content": "<tool_call>\n{\"name\":\"Read\",\"arguments\":{\"file_path\":\"a.rs\"}}\n</tool_call>",
+      "reasoning_content": "current reasoning"
+    },
+    {
+      "role": "user",
+      "content": "<tool_result name=\"Read\">\nfn main() {}\n</tool_result>"
+    },
+    {
+      "role": "assistant",
+      "content": "<think>\nrun it\n</think>\n\nRunning it.\n<tool_call>\n{\"name\":\"Bash\",\"arguments\":{\"command\":\"cargo run\"}}\n</tool_call>"
+    },
+    {
+      "role": "user",
+      "content": "<tool_result name=\"Bash\">\nok\n</tool_result>"
+    }
+  ],
+  "temperature": 0.7,
+  "top_p": 0.95,
+  "stream_options": {
+    "include_usage": true
+  }
+}

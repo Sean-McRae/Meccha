@@ -251,7 +251,7 @@ pub fn parallel_safe(tool: &str) -> bool {
 pub struct ToolProfile {
     /// `lean` (a small core; the rest deferred), `standard` (the default:
     /// the usual tools, newer ones deferred) or `full` (everything loaded).
-    #[serde(default, alias = "profile", alias = "default_set", skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "profile", alias = "default_set", alias = "tier", skip_serializing_if = "Option::is_none")]
     pub default_set: Option<String>,
     /// Tools loaded up front whatever the set (e.g. `["Terminal"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -322,7 +322,7 @@ impl ToolSettings {
 
     /// The profile in force for `model`; see [`resolve_profile`].
     pub fn resolve(&self, model: &str) -> Profile {
-        resolve_profile(self, model)
+        resolve_profile(self, model, None)
     }
 }
 
@@ -356,16 +356,19 @@ fn model_matches(pattern: &str, model: &str) -> bool {
     crate::permissions::wildcard_match(&pattern.to_ascii_lowercase(), &model.to_ascii_lowercase())
 }
 
-/// The profile for `model`, lowest precedence first: the built-in
-/// `standard` set and tools registered as deferred, the model table's
-/// matching profiles, the user's `"tools"` settings, then the user's
-/// matching `"tools.models"` entries.
-pub fn resolve_profile(settings: &ToolSettings, model: &str) -> Profile {
+/// The profile for `model`, lowest precedence first: tools registered as
+/// deferred, model-table profiles registered by pattern, the `tools`
+/// section of the model's resolved profile (`table`), the user's `"tools"`
+/// settings, then the user's matching `"tools.models"` entries.
+pub fn resolve_profile(settings: &ToolSettings, model: &str, table: Option<&ToolProfile>) -> Profile {
     let mut merged = ToolProfile { deferred: DEFERRED.read().unwrap().iter().map(|(n, _)| n.clone()).collect(), ..ToolProfile::default() };
     for (pattern, profile) in MODEL_PROFILES.read().unwrap().iter() {
         if model_matches(pattern, model) {
             merged.merge(profile);
         }
+    }
+    if let Some(table) = table {
+        merged.merge(table);
     }
     merged.merge(&settings.base);
     for (pattern, profile) in &settings.models {
@@ -374,8 +377,7 @@ pub fn resolve_profile(settings: &ToolSettings, model: &str) -> Profile {
         }
     }
     Profile {
-        kind: ProfileKind::parse(merged.default_set.as_deref()),
-        chosen: merged.default_set.is_some(),
+        set: merged.default_set.as_deref().and_then(tier_name),
         load: merged.load,
         defer: merged.deferred,
         enable: settings.enable.clone(),
@@ -383,59 +385,42 @@ pub fn resolve_profile(settings: &ToolSettings, model: &str) -> Profile {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileKind {
-    Lean,
-    Standard,
-    Full,
-}
-
-impl ProfileKind {
-    fn parse(raw: Option<&str>) -> Self {
-        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("lean") | Some("small") | Some("minimal") => ProfileKind::Lean,
-            Some("full") | Some("all") => ProfileKind::Full,
-            _ => ProfileKind::Standard,
+/// The tools profile for `model` with its model-table section: what the
+/// agent and ToolSearch both use.
+pub fn profile_for(settings: &ToolSettings, models: &crate::models::Registry, model: &str) -> Profile {
+    let mut table = serde_json::from_value::<ToolProfile>(models.resolve(model).profile.extension("tools")).ok();
+    // `auto` chooses nothing: it must not override a set chosen below it.
+    if let Some(table) = table.as_mut() {
+        if table.default_set.as_deref().is_some_and(|set| tier_name(set).is_none()) {
+            table.default_set = None;
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ProfileKind::Lean => "lean",
-            ProfileKind::Standard => "standard",
-            ProfileKind::Full => "full",
-        }
-    }
+    resolve_profile(settings, model, table.as_ref())
 }
 
-/// The tools loaded up front by the lean profile; everything else waits
-/// for ToolSearch.
-const LEAN_CORE: &[&str] = &[
-    "Read", "Write", "Edit", "Bash", "BashOutput", "TaskStop", "Glob", "Grep", "WebFetch", "WebSearch",
-    "Agent", "AgentWait", "TodoWrite", "GoalUpdate", "AskUserQuestion", "Skill", "ToolSearch",
-    "EnterPlanMode", "ExitPlanMode", "Wait", "Board",
-];
-
-/// Most of the context window the up-front tool schemas may take, in
-/// percent, before an unchosen `standard` set gives way to `lean` (the
-/// share at which Claude Code starts deferring tools to its tool search).
-const TOOL_BUDGET_PERCENT: usize = 10;
-
-/// Rough token count of a tool's schema as the model receives it.
-fn schema_tokens(def: &ToolDef) -> usize {
-    (def.name.len() + def.description.len() + def.input_schema.to_string().len()) / 4
+/// The tier a chosen set names (`auto` or unset chooses by window). The
+/// set names are the tier names of the model table (`full` loads
+/// everything; `standard` defers the extension tools; `compact`, `lean`
+/// and `minimal` keep less up front).
+fn tier_name(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => None,
+        "all" => Some("full".to_string()),
+        "small" => Some("minimal".to_string()),
+        other => Some(other.to_string()),
+    }
 }
 
 /// Never deferred: without them nothing else can be found or used.
 const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
 
-/// A resolved profile: answers "is this tool offered" and "is it deferred".
+/// A resolved profile: answers "is this tool offered", what the user or a
+/// model table chose, and (with the session's tier) "is it deferred".
 #[derive(Clone, Debug)]
 pub struct Profile {
-    pub kind: ProfileKind,
-    /// Whether a model table or the user named the set (`defaultSet`); if
-    /// not, a small window may switch `standard` to `lean`.
-    pub chosen: bool,
+    /// The tier a model table or the user chose (`defaultSet`); `None`
+    /// lets the window choose.
+    pub set: Option<String>,
     pub load: Vec<String>,
     pub defer: Vec<String>,
     pub enable: Vec<String>,
@@ -459,8 +444,13 @@ impl Profile {
         }
     }
 
-    /// Whether `name` is deferred (left out of the tool list until loaded).
-    pub fn deferred(&self, name: &str) -> bool {
+    /// Whether `def` waits behind ToolSearch: the one deferral rule. What
+    /// the user or a model table lists wins (`load`, `defer`, code mode);
+    /// otherwise the session's tier decides (extension tools, a large MCP
+    /// catalog, named, heavy, or all but its core). `mcp_tools` counts the
+    /// MCP tools connected.
+    pub fn deferred(&self, def: &ToolDef, tier: &crate::models::tier::TierSpec, mcp_tools: usize) -> bool {
+        let name = def.name.as_str();
         if ALWAYS.contains(&name) {
             return false;
         }
@@ -470,15 +460,13 @@ impl Profile {
         if Self::listed(&self.defer, name) {
             return true;
         }
-        if name.starts_with("mcp__") {
-            return false; // MCP keeps its own size rule (see Agent::tool_definitions)
+        if name.starts_with("mcp__") && tier.mcp_catalog_over.is_some_and(|max| mcp_tools > max) {
+            return true;
         }
-        let ext = find(name).is_some();
-        match self.kind {
-            ProfileKind::Full => false,
-            ProfileKind::Standard => ext,
-            ProfileKind::Lean => ext || !LEAN_CORE.contains(&name),
+        if tier.defer_extensions && find(name).is_some() {
+            return true;
         }
+        tier.defers(def)
     }
 }
 
@@ -496,36 +484,34 @@ fn catalog_line(def: &ToolDef) -> String {
     first_sentence(&def.description)
 }
 
-/// The tool list for one model request: every tool the profile loads up
-/// front plus the deferred ones ToolSearch loaded, with the deferred
-/// catalog appended to ToolSearch's description (fixed for the profile, so
-/// the cached prompt never changes because of it). When nobody chose the
-/// set and the standard one would take more than [`TOOL_BUDGET_PERCENT`]
-/// of `context_window`, the lean set is used instead.
-pub fn offered_defs(all: Vec<ToolDef>, tools: &ToolSettings, model: &str, loaded: &HashSet<String>, sandboxed: bool, context_window: usize) -> Vec<ToolDef> {
-    let mut profile = tools.resolve(model);
-    if !profile.chosen && profile.kind == ProfileKind::Standard && context_window > 0 {
-        let up_front: usize = all.iter().filter(|d| profile.offered(&d.name) && !profile.deferred(&d.name)).map(schema_tokens).sum();
-        if up_front * 100 > context_window * TOOL_BUDGET_PERCENT {
-            profile.kind = ProfileKind::Lean;
-        }
-    }
+/// The tool list for one model request: every tool the session's tier
+/// (under the profile) sends up front, shaped by the tier, plus the
+/// deferred ones ToolSearch loaded, with the deferred catalog appended to
+/// ToolSearch's description (fixed for the session, so the cached prompt
+/// never changes because of it). Without ToolSearch (`can_search` false)
+/// nothing is deferred: there would be no way to load it.
+pub fn offered_defs(
+    all: Vec<ToolDef>,
+    profile: &Profile,
+    tier: &crate::models::tier::TierSpec,
+    loaded: &HashSet<String>,
+    sandboxed: bool,
+    can_search: bool,
+) -> Vec<ToolDef> {
+    let mcp_tools = all.iter().filter(|d| d.name.starts_with("mcp__")).count();
     let mut catalog: Vec<String> = Vec::new();
     let mut out = Vec::new();
-    // Browser's contract is large and optional: unless someone chose the
-    // set, a small context window keeps it behind ToolSearch, listed in the
-    // deferred catalog like the others.
-    let small_window = !profile.chosen && context_window > 0 && context_window < crate::agent::BROWSER_TOOL_MIN_WINDOW;
-    for mut def in all {
+    for def in all {
         if !profile.offered(&def.name) {
             continue;
         }
-        if profile.deferred(&def.name) || (def.name == "Browser" && small_window) {
-            catalog.push(format!("{} — {}", def.name, catalog_line(&def)));
+        if can_search && profile.deferred(&def, tier, mcp_tools) {
+            catalog.push(if tier.catalog_names_only { def.name.clone() } else { format!("{} — {}", def.name, catalog_line(&def)) });
             if !loaded.contains(&def.name) {
                 continue;
             }
         }
+        let mut def = tier.shape(def);
         if def.name == "Bash" && sandboxed {
             super::sandbox::add_bash_parameter(&mut def);
         }
@@ -533,8 +519,13 @@ pub fn offered_defs(all: Vec<ToolDef>, tools: &ToolSettings, model: &str, loaded
     }
     if !catalog.is_empty() {
         if let Some(search) = out.iter_mut().find(|d| d.name == "ToolSearch") {
-            search.description.push_str("\n\nDeferred tools (not in your tool list until loaded; load with select:Name, then call them):\n- ");
-            search.description.push_str(&catalog.join("\n- "));
+            if tier.catalog_names_only {
+                search.description.push_str("\n\nDeferred tools (load with select:Name, then call them): ");
+                search.description.push_str(&catalog.join(", "));
+            } else {
+                search.description.push_str("\n\nDeferred tools (not in your tool list until loaded; load with select:Name, then call them):\n- ");
+                search.description.push_str(&catalog.join("\n- "));
+            }
         }
     }
     out
@@ -543,7 +534,7 @@ pub fn offered_defs(all: Vec<ToolDef>, tools: &ToolSettings, model: &str, loaded
 /// Everything ToolSearch can find for this agent: the native tools its
 /// profile offers and the MCP tools.
 pub fn catalog(ctx: &ToolContext) -> Vec<ToolDef> {
-    let profile = settings(ctx).resolve(&ctx.runtime.model);
+    let profile = profile_for(settings(ctx), &ctx.runtime.provider.models, &ctx.runtime.model);
     let mut all: Vec<ToolDef> = super::builtin_tool_defs().into_iter().filter(|d| profile.offered(&d.name)).collect();
     all.extend(ctx.runtime.mcp.tool_defs());
     all
@@ -735,10 +726,22 @@ mod tests {
         super::super::builtin_tool_defs()
     }
 
+    fn tier(name: &str) -> crate::models::tier::TierSpec {
+        crate::models::table::builtin().tiers.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no tier {name}")).clone()
+    }
+
+    /// The list for `model` at the tier its profile chose, else `standard`
+    /// (the largest tier a roomy window picks).
+    fn offer(all: Vec<ToolDef>, settings: &ToolSettings, model: &str, loaded: &HashSet<String>) -> Vec<ToolDef> {
+        let profile = settings.resolve(model);
+        let tier = tier(profile.set.as_deref().unwrap_or("standard"));
+        offered_defs(all, &profile, &tier, loaded, false, true)
+    }
+
     #[test]
     fn standard_profile_keeps_the_usual_tools_and_defers_the_new_ones() {
         let settings = ToolSettings::default();
-        let offered = offered_defs(defs(), &settings, "any-model", &HashSet::new(), false, 200_000);
+        let offered = offer(defs(), &settings, "any-model", &HashSet::new());
         let names: Vec<&str> = offered.iter().map(|d| d.name.as_str()).collect();
         for core in ["Read", "Edit", "Bash", "MultiEdit", "NotebookEdit", "TaskCreate", "ToolSearch"] {
             assert!(names.contains(&core), "{core} missing from {names:?}");
@@ -750,14 +753,17 @@ mod tests {
         assert!(search.description.contains("Terminal — interactive PTY"), "{}", search.description);
         // Opt-in tools are not even listed until turned on.
         assert!(!search.description.contains("Computer"), "{}", search.description);
+        // Without ToolSearch nothing can be loaded, so nothing is deferred.
+        let blind = offered_defs(defs(), &settings.resolve("any-model"), &tier("minimal"), &HashSet::new(), false, false);
+        assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
     }
 
     #[test]
     fn loading_a_deferred_tool_adds_it_and_keeps_the_catalog_stable() {
         let settings = ToolSettings::default();
-        let before = offered_defs(defs(), &settings, "m", &HashSet::new(), false, 200_000);
+        let before = offer(defs(), &settings, "m", &HashSet::new());
         let loaded: HashSet<String> = ["Terminal".to_string()].into();
-        let after = offered_defs(defs(), &settings, "m", &loaded, false, 200_000);
+        let after = offer(defs(), &settings, "m", &loaded);
         assert!(after.iter().any(|d| d.name == "Terminal"));
         let desc = |v: &[ToolDef]| v.iter().find(|d| d.name == "ToolSearch").unwrap().description.clone();
         assert_eq!(desc(&before), desc(&after), "the catalog must not change when a tool loads");
@@ -775,7 +781,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let names = |model: &str| -> Vec<String> { offered_defs(defs(), &settings, model, &HashSet::new(), false, 200_000).into_iter().map(|d| d.name).collect() };
+        let names = |model: &str| -> Vec<String> { offer(defs(), &settings, model, &HashSet::new()).into_iter().map(|d| d.name).collect() };
         let lean = names("my-TINY-model");
         assert!(lean.contains(&"Read".to_string()) && lean.contains(&"Bash".to_string()));
         assert!(!lean.contains(&"MultiEdit".to_string()) && !lean.contains(&"TaskCreate".to_string()), "{lean:?}");
@@ -785,7 +791,7 @@ mod tests {
         let coder = names("coder-7b");
         assert!(coder.contains(&"Script".to_string()) && !coder.contains(&"Terminal".to_string()), "{coder:?}");
         // Computer is enabled, so it is in the catalog.
-        let all = offered_defs(defs(), &settings, "other", &HashSet::new(), false, 200_000);
+        let all = offer(defs(), &settings, "other", &HashSet::new());
         assert!(all.iter().find(|d| d.name == "ToolSearch").unwrap().description.contains("Computer — desktop"));
     }
 
@@ -794,7 +800,7 @@ mod tests {
         // A model table says code mode for one family and lean for another.
         register_model_profile("registry-test-coder-*", ToolProfile { script_mode: Some(true), ..ToolProfile::default() });
         register_model_profile("registry-test-small-*", ToolProfile { default_set: Some("lean".into()), deferred: vec!["Edit".into()], ..ToolProfile::default() });
-        let names = |settings: &ToolSettings, model: &str| -> Vec<String> { offered_defs(defs(), settings, model, &HashSet::new(), false, 200_000).into_iter().map(|d| d.name).collect() };
+        let names = |settings: &ToolSettings, model: &str| -> Vec<String> { offer(defs(), settings, model, &HashSet::new()).into_iter().map(|d| d.name).collect() };
         let none = ToolSettings::default();
         assert!(names(&none, "registry-test-coder-1").contains(&"Script".to_string()));
         assert!(!names(&none, "other-model").contains(&"Script".to_string()), "deferred elsewhere");
@@ -803,12 +809,21 @@ mod tests {
         // The user's settings win over the table.
         let user: ToolSettings = serde_json::from_value(json!({"scriptMode": false, "models": {"registry-test-small-*": {"load": ["Edit"]}}})).unwrap();
         assert!(!names(&user, "registry-test-coder-1").contains(&"Script".to_string()), "code mode off hides Script");
-        let search = offered_defs(defs(), &user, "registry-test-coder-1", &HashSet::new(), false, 200_000).into_iter().find(|d| d.name == "ToolSearch").unwrap();
+        let search = offer(defs(), &user, "registry-test-coder-1", &HashSet::new()).into_iter().find(|d| d.name == "ToolSearch").unwrap();
         assert!(!search.description.contains("Script —"), "and drops it from the catalog");
         assert!(names(&user, "registry-test-small-3b").contains(&"Edit".to_string()));
         // The settings shape round-trips with the same keys.
         let back = serde_json::to_value(&user).unwrap();
         assert_eq!(back["scriptMode"], false);
+        // The model table's own `tools` section sits between the two, and
+        // its `tier` names the set.
+        let table = ToolProfile { default_set: Some("minimal".into()), load: vec!["Terminal".into()], ..ToolProfile::default() };
+        let profile = resolve_profile(&none, "registry-test-table", Some(&table));
+        assert_eq!(profile.set.as_deref(), Some("minimal"));
+        let terminal = (find("Terminal").unwrap().def)();
+        assert!(!profile.deferred(&terminal, &tier("minimal"), 0), "the table loads it");
+        let parsed: ToolProfile = serde_json::from_value(json!({"tier": "auto", "load": ["Repl"]})).unwrap();
+        assert_eq!(resolve_profile(&none, "m", Some(&parsed)).set, None, "auto lets the window choose");
     }
 
     #[test]
@@ -819,15 +834,15 @@ mod tests {
         let mut all = defs();
         all.push(heavy.clone());
         let settings = ToolSettings::default();
-        let offered = offered_defs(all.clone(), &settings, "m", &HashSet::new(), false, 200_000);
+        let offered = offer(all.clone(), &settings, "m", &HashSet::new());
         assert!(!offered.iter().any(|d| d.name == "RegistryTestHeavy"));
         let search_desc = &offered.iter().find(|d| d.name == "ToolSearch").unwrap().description;
         assert_eq!(search_desc.matches("RegistryTestHeavy — A heavy tool for tests.").count(), 1, "{search_desc}");
         let loaded: HashSet<String> = ["RegistryTestHeavy".to_string()].into();
-        assert!(offered_defs(all.clone(), &settings, "m", &loaded, false, 200_000).iter().any(|d| d.name == "RegistryTestHeavy"));
+        assert!(offer(all.clone(), &settings, "m", &loaded).iter().any(|d| d.name == "RegistryTestHeavy"));
         // A profile's load wins over the registration.
         let load: ToolSettings = serde_json::from_value(json!({"load": ["RegistryTestHeavy"]})).unwrap();
-        assert!(offered_defs(all.clone(), &load, "m", &HashSet::new(), false, 200_000).iter().any(|d| d.name == "RegistryTestHeavy"));
+        assert!(offer(all.clone(), &load, "m", &HashSet::new()).iter().any(|d| d.name == "RegistryTestHeavy"));
         // ToolSearch ranking: exact select first, then name and description words.
         let found = search(all.clone(), "select:RegistryTestHeavy,Terminal", 5);
         let mut top: Vec<&str> = found.iter().take(2).map(|d| d.name.as_str()).collect();
@@ -861,18 +876,29 @@ mod tests {
     }
 
     #[test]
-    fn a_small_window_gets_the_lean_set_unless_a_set_was_chosen() {
-        let names = |settings: &ToolSettings, window: usize| -> Vec<String> { offered_defs(defs(), settings, "registry-window-model", &HashSet::new(), false, window).into_iter().map(|d| d.name).collect() };
+    fn a_small_window_gets_a_smaller_tier_unless_a_set_was_chosen() {
+        let client = crate::provider::ProviderClient::new(crate::config::ProviderConfig {
+            protocol: crate::config::Protocol::Openai,
+            base_url: "http://10.0.0.9:8080".into(),
+            auth: Some("none".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let resolved = client.models.resolve("registry-window-model");
+        let names = |settings: &ToolSettings, window: usize| -> (String, Vec<String>) {
+            let profile = settings.resolve("registry-window-model");
+            let (plan, _) = crate::models::session::fit(resolved.clone(), window, 1.0, "test", &defs(), &profile);
+            let names = offered_defs(defs(), &profile, &plan.tier.spec, &HashSet::new(), false, true).into_iter().map(|d| d.name).collect();
+            (plan.tier.name().to_string(), names)
+        };
         let default = ToolSettings::default();
-        let roomy = names(&default, 200_000);
-        let tiny = names(&default, 8_000);
+        let (roomy_tier, roomy) = names(&default, 400_000);
+        let (tiny_tier, tiny) = names(&default, 8_000);
+        assert_eq!((roomy_tier.as_str(), tiny_tier.as_str()), ("standard", "minimal"));
         assert!(roomy.iter().any(|n| n == "TaskCreate") && !tiny.iter().any(|n| n == "TaskCreate"), "{tiny:?}");
         assert!(["Read", "Bash", "Edit", "ToolSearch"].iter().all(|n| tiny.iter().any(|t| t == n)), "{tiny:?}");
         let chosen = ToolSettings { base: ToolProfile { default_set: Some("standard".into()), ..ToolProfile::default() }, ..ToolSettings::default() };
-        assert_eq!(names(&chosen, 8_000), roomy);
-        assert_eq!(names(&default, 0), roomy, "an unknown window changes nothing");
-        let size = |window: usize| -> usize { offered_defs(defs(), &default, "registry-window-model", &HashSet::new(), false, window).iter().map(schema_tokens).sum() };
-        eprintln!("tool list: standard ~{} tokens, lean ~{} tokens", size(200_000), size(8_000));
+        assert_eq!(names(&chosen, 8_000), ("standard".to_string(), roomy));
     }
 
     /// Browser is offered up front in a roomy window, and ToolSearch does
@@ -880,18 +906,31 @@ mod tests {
     /// in a small window it is deferred and listed in the catalog.
     #[test]
     fn browser_is_up_front_in_a_roomy_window_and_in_the_catalog_in_a_small_one() {
-        let all = crate::tools::builtin_tool_defs();
-        let default = ToolSettings::default();
-        let roomy = offered_defs(all.clone(), &default, "registry-browser-model", &HashSet::new(), false, 200_000);
-        assert!(roomy.iter().any(|d| d.name == "Browser"));
-        let search = roomy.iter().find(|d| d.name == "ToolSearch").unwrap();
-        assert!(!search.description.contains("Browser"), "{}", search.description);
-        let small = offered_defs(all.clone(), &default, "registry-browser-model", &HashSet::new(), false, 16_000);
-        assert!(!small.iter().any(|d| d.name == "Browser"));
-        let search = small.iter().find(|d| d.name == "ToolSearch").unwrap();
-        assert!(search.description.contains("\n- Browser — "), "{}", search.description);
-        let loaded: HashSet<String> = ["Browser".to_string()].into();
-        assert!(offered_defs(all, &default, "registry-browser-model", &loaded, false, 16_000).iter().any(|d| d.name == "Browser"));
+        let client = crate::provider::ProviderClient::new(crate::config::ProviderConfig {
+            protocol: crate::config::Protocol::Openai,
+            base_url: "http://10.0.0.9:8080".into(),
+            auth: Some("none".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let resolved = client.models.resolve("registry-browser-model");
+        let profile = ToolSettings::default().resolve("registry-browser-model");
+        let offered = |window: usize, loaded: &HashSet<String>| -> (String, bool, String) {
+            let (plan, _) = crate::models::session::fit(resolved.clone(), window, 1.0, "test", &defs(), &profile);
+            let list = offered_defs(defs(), &profile, &plan.tier.spec, loaded, false, true);
+            let search = list.iter().find(|d| d.name == "ToolSearch").unwrap().description.clone();
+            (plan.tier.name().to_string(), list.iter().any(|d| d.name == "Browser"), search)
+        };
+        let none = HashSet::new();
+        for window in [16_000, 32_000, 64_000, 128_000, 200_000, 524_288] {
+            let (tier, up_front, _) = offered(window, &none);
+            eprintln!("window {window}: tier {tier}, Browser up front: {up_front}");
+        }
+        let (_, up_front, search) = offered(524_288, &none);
+        assert!(up_front && !search.contains("Browser"), "{search}");
+        let (tier, up_front, search) = offered(16_000, &none);
+        assert!(!up_front && search.contains("Browser"), "{tier}: {search}");
+        assert!(offered(16_000, &["Browser".to_string()].into()).1, "loading it offers it");
     }
 
     #[test]

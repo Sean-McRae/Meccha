@@ -612,7 +612,7 @@ pub fn history_tool(ctx: &crate::tools::ToolContext, input: &serde_json::Value) 
             let Some(id) = parse_id(&raw) else {
                 return ToolOutcome::err("History show needs an id: h:<session>:<n>, h:<session>:<a>-<b>, or call:<tool_use_id> (as cited in summaries and cleared outputs).");
             };
-            let limit = n("limit").unwrap_or_else(|| crate::compaction::inline_output_limit(ctx.runtime.context_window)).max(200);
+            let limit = n("limit").unwrap_or_else(|| ctx.runtime.inline_output_limit()).max(200);
             let offset = n("offset").unwrap_or(0);
             let found = match &id {
                 Id::Call(call) => logs.iter().find_map(|log| find_call(&log.path, call).and_then(|(n, _)| show(log, n, Some(call), offset, limit))),

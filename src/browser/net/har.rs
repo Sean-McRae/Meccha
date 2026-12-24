@@ -230,6 +230,10 @@ impl HarRecorder {
                 "'HarRecordingWatchdog' object has no attribute '_browser_name'",
             ));
         };
+        // Meccha's security layer learns the credentials this capture holds
+        // (headers, cookies), so transcripts show stand-ins wherever the
+        // file is later read; the file is written exactly as recorded.
+        crate::security::browser_capture(&obj);
         let text = py_json_indent(&obj, 2);
         let tmp = tmp_path(&self.path);
         std::fs::write(&tmp, text.as_bytes())?;

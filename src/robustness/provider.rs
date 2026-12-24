@@ -103,11 +103,11 @@ fn parse<G: ReplyGrammar>(grammar: G, content_type: &str, chunks: &[Vec<u8>]) ->
 }
 
 fn anthropic(content_type: &str, chunks: &[Vec<u8>]) -> anyhow::Result<Seen> {
-    parse(AnthropicReply::new("asked"), content_type, chunks)
+    parse(AnthropicReply::new("asked", true), content_type, chunks)
 }
 
 fn openai(content_type: &str, chunks: &[Vec<u8>]) -> anyhow::Result<Seen> {
-    parse(OpenAiReply::new("asked"), content_type, chunks)
+    parse(OpenAiReply::new("asked", true), content_type, chunks)
 }
 
 fn provider_error(err: &anyhow::Error) -> &ProviderError {

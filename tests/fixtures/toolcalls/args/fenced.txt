@@ -1,0 +1,6 @@
+# args: {"command": "ls"}
+# repaired: fence
+---
+```json
+{"command": "ls"}
+```

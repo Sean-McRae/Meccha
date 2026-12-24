@@ -1,0 +1,5 @@
+# name: Read
+# args: {"file_path": "README.md"}
+---
+Let me look.
+<function_calls><invoke name="Read"><parameter name="file_path">README.md</parameter></invoke></function_calls>

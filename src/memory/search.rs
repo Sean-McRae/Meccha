@@ -63,7 +63,7 @@ pub struct Doc {
 }
 
 impl Doc {
-    fn new(id: String, kind: &'static str, text: String, ts: String, trust: Trust) -> Self {
+    pub fn new(id: String, kind: &'static str, text: String, ts: String, trust: Trust) -> Self {
         Self { id, kind, text, ts, trust, flags: String::new(), superseded: false, valid: None, note: None, len: 0 }
     }
 }

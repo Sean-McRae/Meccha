@@ -206,10 +206,10 @@ async fn a_reviewers_confirmed_finding_sends_the_task_back_and_the_next_attempt_
                 "Assigned task: T1 ",
                 vec![
                     tool("Write", json!({"file_path": "alpha.txt", "content": "alpah\n"})),
-                    tool("Board", json!({"action": "handoff", "did": "wrote alpha.txt"})),
+                    tool("Talk", json!({"action": "post", "handoff": {"did": "wrote alpha.txt"}})),
                     text("T1 done."),
                     tool("Write", json!({"file_path": "alpha.txt", "content": "alpha\n"})),
-                    tool("Board", json!({"action": "handoff", "did": "fixed the spelling"})),
+                    tool("Talk", json!({"action": "post", "handoff": {"did": "fixed the spelling"}})),
                     text("T1 fixed."),
                 ],
             ),
@@ -236,8 +236,11 @@ async fn a_reviewers_confirmed_finding_sends_the_task_back_and_the_next_attempt_
     // The second worker was told what the reviewer found, with Meccha's
     // confirmation; the opinion-only finding stayed advisory.
     let worker = bodies_for(&seen, "Assigned task: T1 ");
-    assert!(worker.iter().any(|b| b.contains("reviewer found these") && b.contains("misspells")), "the next attempt saw the finding");
-    assert!(!worker.iter().any(|b| b.contains("reviewer found these") && b.contains("could use a header")));
+    let blocking: Vec<&str> = worker.iter().filter_map(|b| b.split("reviewer found these").nth(1)).map(|rest| rest.split("\\n\\n").next().unwrap_or(rest)).collect();
+    assert!(blocking.iter().any(|s| s.contains("misspells")), "the next attempt saw the finding");
+    assert!(!blocking.iter().any(|s| s.contains("could use a header")), "the opinion-only finding stayed advisory");
+    // The advisory one reached the next attempt as a finding on Talk.
+    assert!(worker.iter().any(|b| b.contains("<findings>") && b.contains("could use a header")), "advisory findings go to the findings board");
     // The reviewer never had write tools.
     for b in bodies_for(&seen, "Assigned task: Reviewer of T1") {
         let v: Value = serde_json::from_str(&b).unwrap();

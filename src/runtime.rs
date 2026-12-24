@@ -41,6 +41,9 @@ pub struct Runtime {
     pub session_start_context: Option<String>,
     pub add_dirs: Vec<PathBuf>,
     pub initial_permission_mode: crate::config::PermissionMode,
+    /// The model adaptivity fixed at session start: profile, tier, window,
+    /// effort (see `crate::models`).
+    pub plan: Arc<crate::models::SessionPlan>,
 }
 
 impl Runtime {
@@ -56,11 +59,38 @@ impl Runtime {
         }
     }
 
+    /// The context window now: the session's, lowered by what an overflow
+    /// or a silently truncated prompt showed the server really holds.
+    pub fn window(&self) -> usize {
+        match self.provider.models.learned_window(&self.model) {
+            Some(learned) => self.context_window.min(learned).max(1_024),
+            None => self.context_window.max(1_024),
+        }
+    }
+
+    /// How much tool output goes into the conversation inline: a share of
+    /// the window, smaller on a slow model (each token costs it time).
+    pub fn inline_output_limit(&self) -> usize {
+        let limit = crate::compaction::inline_output_limit(self.window());
+        ((limit as f64) * self.plan.inline_output_factor.clamp(0.1, 1.0)) as usize
+    }
+
     /// A copy of this runtime talking to another provider (`/provider`).
     /// Everything else (context, hooks, MCP, permissions) is shared; running
     /// subagents keep the runtime they started with.
     pub fn with_provider(&self, config: ProviderConfig, source: &str) -> anyhow::Result<Runtime> {
         let provider = ProviderClient::new(config.clone())?;
+        // No probe here (this is synchronous): the profile from the table
+        // and the config; the tier stays the session's.
+        let resolved = provider.models.resolve(&config.model);
+        let window = provider.models.window(&config.model);
+        let max_tokens = if config.max_tokens > 0 { config.max_tokens } else { resolved.profile.limits.output_budget() };
+        let plan = crate::models::SessionPlan {
+            profile: resolved.clone(),
+            window,
+            effort: resolved.profile.effort.default,
+            ..(*self.plan).clone()
+        };
         Ok(Runtime {
             provider,
             provider_source: source.to_string(),
@@ -68,8 +98,8 @@ impl Runtime {
             model: config.model.clone(),
             small_model: config.small_model.clone(),
             fallback_model: self.fallback_model.clone(),
-            max_tokens: config.max_tokens.max(1),
-            context_window: config.context_window,
+            max_tokens: max_tokens.max(1),
+            context_window: window,
             cwd: self.cwd.clone(),
             config_dir: self.config_dir.clone(),
             loaded: self.loaded.clone(),
@@ -89,6 +119,7 @@ impl Runtime {
             session_start_context: self.session_start_context.clone(),
             add_dirs: self.add_dirs.clone(),
             initial_permission_mode: self.initial_permission_mode,
+            plan: Arc::new(plan),
         })
     }
 
@@ -127,6 +158,7 @@ impl Runtime {
             session_start_context: self.session_start_context.clone(),
             add_dirs: self.add_dirs.clone(),
             initial_permission_mode: self.initial_permission_mode,
+            plan: self.plan.clone(),
         }
     }
 

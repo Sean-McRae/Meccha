@@ -46,6 +46,12 @@ fn session_agent_with(dir: &Path, url: &str, context_window: usize, memory: crat
     )
 }
 
+/// Memory settings under which clearing old outputs never frees enough, so
+/// a full window is summarized (what the summary tests are about).
+fn no_masking() -> crate::memory::MemorySettings {
+    crate::memory::MemorySettings { mask_min_free_tokens: Some(usize::MAX / 8), ..Default::default() }
+}
+
 fn bash(step: usize, chars: usize) -> Reply {
     Reply::Tool {
         name: "Bash".into(),
@@ -120,11 +126,15 @@ async fn compaction_shares_the_cached_prefix_of_normal_turns() {
 #[tokio::test]
 async fn summaries_and_cleared_outputs_cite_exact_history() {
     let dir = tempfile::tempdir().unwrap();
-    let mut script: Vec<Reply> = (0..30).map(|i| bash(i, 5_000)).collect();
+    // Enough steps for two summaries: a 12k window gets a small tier (a
+    // prefix under 1k tokens), each step adds about 450 tokens, and
+    // clearing old outputs carries the run some 45 steps before the first.
+    let steps = 120;
+    let mut script: Vec<Reply> = (0..steps).map(|i| bash(i, 5_000)).collect();
     script.push(Reply::Text("all steps done".into()));
     let server = MockServer::start(script).await;
     let mut agent = session_agent(dir.path(), &server.url, 12_000);
-    let result = agent.run_turn("Run the 30 steps. Keep going until done.", &None).await;
+    let result = agent.run_turn("Run the 120 steps. Keep going until done.", &None).await;
     assert_eq!(result.subtype, "success", "{}", result.result);
     assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     let session8 = crate::memory::history::session8(&agent.session_id);
@@ -134,7 +144,7 @@ async fn summaries_and_cleared_outputs_cite_exact_history() {
     // Every number any step printed is still recoverable from the log,
     // however many compactions ran: nothing was summarized away.
     let ctx = agent.tool_context();
-    for step in 0..30 {
+    for step in 0..steps {
         let marker = format!("marker-{step}-{}", 7919 * (step + 1));
         let found = crate::memory::history::history_tool(&ctx, &json!({"action": "grep", "pattern": marker}));
         assert!(!found.is_error && found.output.contains(&format!("h:{session8}:")), "{marker}: {}", found.output);
@@ -176,10 +186,13 @@ async fn files_read_before_the_cut_are_put_back_after_it() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("lib.rs"), "pub fn answer() -> u32 {\n    42\n}\n").unwrap();
     let mut script = vec![Reply::Tool { name: "Read".into(), input: json!({"file_path": "lib.rs"}) }];
-    script.extend((0..16).map(|i| bash(i, 5_000)));
+    // About 20 steps fill a 12k window at its small tier.
+    script.extend((0..30).map(|i| bash(i, 5_000)));
     script.push(Reply::Text("done".into()));
     let server = MockServer::start(script).await;
-    let mut agent = session_agent(dir.path(), &server.url, 12_000);
+    // Masking off (it would free enough on its own), so the history is
+    // summarized.
+    let mut agent = session_agent_with(dir.path(), &server.url, 12_000, no_masking());
     let result = agent.run_turn("Read lib.rs, then run the steps.", &None).await;
     assert_eq!(result.subtype, "success", "{}", result.result);
     // The request right after the first compaction carries the file again.
@@ -198,11 +211,12 @@ async fn files_read_before_the_cut_are_put_back_after_it() {
 async fn summary_tiers_always_terminate() {
     // Too long twice: the bullet tier runs, then the summary is cut.
     let dir = tempfile::tempdir().unwrap();
-    let mut script: Vec<Reply> = (0..10).map(|i| bash(i, 5_000)).collect();
+    // About 20 steps fill a 12k window at its small tier.
+    let mut script: Vec<Reply> = (0..30).map(|i| bash(i, 5_000)).collect();
     script.push(Reply::Text("done".into()));
     let server = MockServer::start(script).await;
     *server.summary.lock().unwrap() = Reply::Text("long line of summary text\n".repeat(4_000));
-    let mut agent = mock_agent(dir.path(), &server.url, 12_000);
+    let mut agent = session_agent_with(dir.path(), &server.url, 12_000, no_masking());
     let result = agent.run_turn("Run the steps.", &None).await;
     assert_eq!(result.subtype, "success", "{}", result.result);
     let bullets = server.bodies.lock().unwrap().iter().any(|b| b.to_string().contains("terse bullet points only"));
@@ -212,11 +226,11 @@ async fn summary_tiers_always_terminate() {
     // A summary reply that keeps calling tools ends in the deterministic
     // fallback after a bounded number of requests.
     let dir = tempfile::tempdir().unwrap();
-    let mut script: Vec<Reply> = (0..10).map(|i| bash(i, 5_000)).collect();
+    let mut script: Vec<Reply> = (0..30).map(|i| bash(i, 5_000)).collect();
     script.push(Reply::Text("done".into()));
     let server = MockServer::start(script).await;
     *server.summary.lock().unwrap() = Reply::Tool { name: "Bash".into(), input: json!({"command": "ls"}) };
-    let mut agent = mock_agent(dir.path(), &server.url, 12_000);
+    let mut agent = session_agent_with(dir.path(), &server.url, 12_000, no_masking());
     let result = agent.run_turn("Run the steps.", &None).await;
     assert_eq!(result.subtype, "success", "{}", result.result);
     let summaries = server.summaries.load(std::sync::atomic::Ordering::SeqCst);
@@ -296,3 +310,4 @@ async fn fresh_subagents_get_memory_and_code_pointers_with_their_brief() {
         assert!(!body.to_string().contains(crate::memory::pointers::HEADING));
     }
 }
+

@@ -108,7 +108,7 @@ fn eight_weeks_on_the_answers_are_still_cited() {
 
     // Week 4 decides the job queue store; week 6 replaces the decision.
     let decide = |title: &str, decision: &str, supersedes: Option<u32>| {
-        registers::decide(&root, NewDecision { title, context: "the job queue needs durable storage", decision, consequences: "", supersedes, status: "accepted", by: "main", trust: Trust::Trusted }).unwrap()
+        registers::decide(&root, NewDecision { title, context: "the job queue needs durable storage", decision, consequences: "", supersedes, status: "accepted", by: "main", trust: Trust::Trusted, door: "", blast_radius: "", rejected: &[] }).unwrap()
     };
     let first = decide("Use SQLite for the job queue", "SQLite in WAL mode, one file per worker", None);
     let second = decide("Use Postgres for the job queue", "Postgres with SKIP LOCKED; SQLite locked under 8 workers", Some(first.number));

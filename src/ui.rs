@@ -9,6 +9,9 @@ pub enum PermissionChoice {
     Allow,
     /// Allow and remember the scope from `permissions::session_grant`.
     AllowAlways,
+    /// Allow (and remember, when `always`) with the user's note for the
+    /// model (`tab` on an approval row).
+    AllowWithNote { note: String, always: bool },
     Deny,
     /// Deny, with the user's note on what to do instead.
     DenyWithFeedback(String),
@@ -16,6 +19,9 @@ pub enum PermissionChoice {
     /// instead (Esc, Ctrl+C, or the deny row with no note).
     Interrupt,
 }
+
+/// Prefix of a tool result the user approved with a note.
+pub const USER_APPROVED_NOTE_PREFIX: &str = "User approved with a note:";
 
 /// Prefix of every tool result produced by a user's denial. The renderer
 /// relies on it to avoid repeating the dialog's own outcome line.

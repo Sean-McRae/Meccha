@@ -180,6 +180,9 @@ impl TurnResult {
     }
 }
 
+/// Marks the user's approval note among a call's context lines.
+const APPROVAL_NOTE: &str = "\u{1}approval-note:";
+
 #[derive(Clone)]
 struct PreparedCall {
     id: String,
@@ -356,6 +359,18 @@ fn invalid_tool_input(name: &str, input: &Value) -> Option<String> {
 
 /// Empty replies in a row before a turn stops (state saved).
 const MAX_EMPTY_RESPONSES: usize = 4;
+
+/// Where tool calls written as text were found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recovered {
+    None,
+    Text,
+    Reasoning,
+}
+
+/// Prompt-overflow recoveries (compact, send again) in a row before the
+/// error is reported.
+const MAX_OVERFLOW_RECOVERIES: usize = 2;
 /// Longest auto-review report handed back to the model.
 const AUTO_REVIEW_REPORT_CHARS: usize = 3_000;
 
@@ -422,7 +437,7 @@ fn incomplete_call_message(cut_off: bool, max_tokens: u32, detail: &str) -> Stri
         )
     } else {
         format!(
-            "Not run: this call's arguments were not valid JSON{detail}, which usually means they were cut off. Nothing was executed or written. Send the call again; split large content into several smaller calls."
+            "Not run: this call's arguments were not valid JSON{detail}. Nothing was executed or written. Send the call again with valid JSON arguments: inside strings, write a quote as \\\" and a backslash as \\\\, and a newline as \\n; split very large content into several smaller calls."
         )
     }
 }
@@ -445,10 +460,6 @@ fn truncate_title(prompt: &str) -> String {
         title
     }
 }
-
-/// Below this context window (tokens) the Browser tool is deferred behind
-/// ToolSearch instead of offered with every request.
-pub const BROWSER_TOOL_MIN_WINDOW: usize = 32_000;
 
 pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
     let mut chars = system.len();
@@ -587,40 +598,46 @@ impl Agent {
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolDef> {
-        // The profile's up-front tools plus deferred ones ToolSearch loaded.
-        let mut defs = crate::tools::registry::offered_defs(
-            builtin_tool_defs(),
-            &self.runtime.loaded.settings.tools,
-            &self.model,
+        // One path for every tool: those this agent can use at all, then
+        // the session's tier (under the user's and the model table's tool
+        // profile) decides what waits behind ToolSearch; the registry builds
+        // the list, shaped by the tier, with ToolSearch's catalog.
+        let mut all = builtin_tool_defs();
+        all.extend(self.runtime.mcp.tool_defs());
+        all.retain(|def| {
+            let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
+            // Wait is for unattended runs only: an attended session never
+            // sees it, so its tool list is unchanged.
+            (name != "Wait" || self.runtime.unattended)
+                // Board exists only while an organization runs, so other
+                // turns' tool lists are unchanged.
+                && (name != "Board" || crate::org::active(&self.state).is_some())
+                // Consult exists only when a different consult model is
+                // configured.
+                && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
+                // Agent is not available to read-only built-in subagents
+                // because their allow-lists do not include it; AgentWait goes
+                // wherever Agent goes.
+                //
+                // Talk exists only for an agent with someone to talk to (it is
+                // part of being one, so allow-lists keep it).
+                && if name == "Talk" {
+                    self.talk_offered() && tool_is_available(&None, &self.disallowed_tools, name)
+                } else {
+                    tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
+                }
+        });
+        let profile = crate::tools::registry::profile_for(&self.runtime.loaded.settings.tools, &self.runtime.provider.models, &self.model);
+        let can_search = all.iter().any(|def| def.name == "ToolSearch");
+        let defs = crate::tools::registry::offered_defs(
+            all,
+            &profile,
+            &self.runtime.plan.tier.spec,
             &self.state.loaded_tools.lock().unwrap(),
             self.permissions.sandbox().is_some(),
-            self.runtime.context_window,
+            can_search,
         );
-        let mcp_defs = self.runtime.mcp.tool_defs();
-        // Defer MCP schemas when the catalog grows large (or the tool profile
-        // defers them); ToolSearch loads them on demand.
-        let defer = mcp_defs.len() > 12;
-        let profile = self.runtime.loaded.settings.tools.resolve(&self.model);
-        let loaded = self.state.loaded_tools.lock().unwrap();
-        defs.extend(mcp_defs.into_iter().filter(|def| loaded.contains(&def.name) || !(defer || profile.deferred(&def.name))));
-        drop(loaded);
-        // Agent is not available to read-only built-in subagents because their
-        // allow-lists do not include it.
-        // AgentWait goes wherever Agent goes.
         defs.into_iter()
-            .filter(|def| {
-                let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
-                // Wait is for unattended runs only: an attended session
-                // never sees it, so its tool list is unchanged.
-                (name != "Wait" || self.runtime.unattended)
-                    // Board exists only while an organization runs, so
-                    // other turns' tool lists are unchanged.
-                    && (name != "Board" || crate::org::active(&self.state).is_some())
-                    // Consult exists only when a different consult model is
-                    // configured.
-                    && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
-                    && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
-            })
             .map(|mut def| {
                 if def.name == "Agent" {
                     // Fixed for this agent's life: a description that changed
@@ -690,10 +707,17 @@ impl Agent {
             body.push_str("\n\n");
             body.push_str(&pace);
         }
+        if let Some(talk) = self.talk_context_lines() {
+            body.push_str("\n\n");
+            body.push_str(&talk);
+        }
         format!("{}\n{body}\n{}", crate::provider::TURN_CONTEXT_OPEN, crate::provider::TURN_CONTEXT_CLOSE)
     }
 
     pub fn persist_harness_state(&self) -> Result<()> {
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+            mission.note_progress();
+        }
         self.harness_state().save(&self.session_dir)
     }
 
@@ -776,10 +800,12 @@ impl Agent {
     }
 
     /// Turn tool calls a model wrote as text (any dialect, see `textcalls`)
-    /// into real calls. Returns whether any were found.
-    fn recover_text_tool_calls(response: &mut crate::provider::LlmResponse, tools: &[crate::provider::ToolDef]) -> bool {
+    /// into real calls, and, when `from_reasoning`, calls written only
+    /// inside the reasoning (a server whose parser missed them there) when
+    /// the reply has nothing else to act on.
+    fn recover_tool_calls(response: &mut crate::provider::LlmResponse, tools: &[crate::provider::ToolDef], from_reasoning: bool) -> Recovered {
         if response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
-            return false;
+            return Recovered::None;
         }
         let mut recovered = Vec::new();
         let mut content = Vec::with_capacity(response.content.len());
@@ -797,19 +823,89 @@ impl Agent {
                 other => content.push(other),
             }
         }
+        let mut kind = if recovered.is_empty() { Recovered::None } else { Recovered::Text };
+        let has_text = content.iter().any(|b| matches!(b, Block::Text { text } if !text.trim().is_empty()));
+        if recovered.is_empty() && from_reasoning && !has_text {
+            // The reasoning stays as it was (it is replayed as received);
+            // only the calls in it are taken.
+            for block in &content {
+                if let Block::Thinking { thinking, .. } = block {
+                    if let Some((_, calls)) = crate::textcalls::extract(thinking, tools) {
+                        recovered.extend(calls);
+                    }
+                }
+            }
+            if !recovered.is_empty() {
+                kind = Recovered::Reasoning;
+            }
+        }
         for call in recovered {
-            content.push(Block::ToolUse {
-                id: format!("toolu_text_{}", uuid::Uuid::new_v4().simple()),
-                name: call.name,
-                input: call.input,
-            });
+            content.push(Block::ToolUse { id: crate::models::ids::mint(), name: call.name, input: call.input });
         }
         let found = content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
         if found && response.stop_reason != "max_tokens" {
             response.stop_reason = "tool_use".to_string();
         }
         response.content = content;
-        found
+        if found { kind } else { Recovered::None }
+    }
+
+    /// What one reply says about the model: counts for the ledger (calls
+    /// native, as text or inside reasoning; cut-offs) and, on the main lane,
+    /// whether the server's prompt count shows it dropped part of the
+    /// prompt (a window smaller than planned) or calibrates the estimate.
+    fn observe_reply(
+        &self,
+        tx: &Option<UnboundedSender<AgentEvent>>,
+        request: &ChatRequest,
+        response: &crate::provider::LlmResponse,
+        recovered: Recovered,
+        lane: crate::models::Lane,
+    ) {
+        let models = &self.runtime.provider.models;
+        let calls = response.content.iter().filter(|b| matches!(b, Block::ToolUse { .. })).count() as u64;
+        let cut_off = response.stop_reason == "max_tokens";
+        models.observe(&self.model, |e| {
+            e.turns += 1;
+            match recovered {
+                Recovered::None => e.native_calls += calls,
+                Recovered::Text => e.text_calls += calls,
+                Recovered::Reasoning => e.reasoning_calls += calls,
+            }
+            if cut_off {
+                e.cut_offs += 1;
+            }
+        });
+        if lane == crate::models::Lane::Main {
+            let usage = &response.usage;
+            let reported = (usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens) as usize;
+            let tools = serde_json::to_string(&request.tools).map(|t| t.len() / 4).unwrap_or(0);
+            let estimated = estimate_tokens(&request.system, &request.messages) + tools;
+            let monitor = models.cache_status(&self.model).unwrap_or_default();
+            let profile = models.resolve(&self.model);
+            let ratio = models.token_ratio(&self.model);
+            match crate::models::check_prompt(reported, estimated, ratio, monitor.last_expected, monitor.reports_cache, profile.profile.errors.truncation_ratio) {
+                crate::models::PromptCheck::Ratio(r) => models.record_ratio(&self.model, r),
+                crate::models::PromptCheck::Truncated { reported, expected } => {
+                    models.observe(&self.model, |e| e.truncations += 1);
+                    if models.learn_window(&self.model, reported) {
+                        models.notice_once(
+                            "truncated",
+                            format!(
+                                "The server counted {reported} prompt tokens for about {expected} sent: it is probably cutting the prompt to fit a smaller context window than planned. Planning for {reported} tokens from now on. To give it more room: {}.",
+                                profile.profile.errors.window_fix_hint
+                            ),
+                        );
+                    }
+                }
+                crate::models::PromptCheck::Skip => {}
+            }
+        }
+        if self.depth == 0 {
+            for notice in models.take_notices() {
+                self.emit_tx(tx, AgentEvent::Notice(notice));
+            }
+        }
     }
 
     fn persist_message(&mut self, message: &Message) {
@@ -824,75 +920,85 @@ impl Agent {
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
     async fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
-        let mut messages = if self.depth == 0 {
-            crate::input::drain_steers()
-        } else {
-            // Paste chips typed in its session view expand on delivery.
-            crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)).collect()
-        };
-        // Steers from the daemon's attach path (or tests), by session id.
-        messages.extend(crate::mission::drain_steers(&self.steer_keys()));
+        let mut messages = if self.depth == 0 { crate::input::drain_steers() } else { Vec::new() };
+        // Steers queued for this agent by id: its session view's (a
+        // subagent), or a caller's without a terminal (any agent). Paste
+        // chips expand on delivery.
+        messages.extend(crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)));
+        // During a mission, `@name …` goes to that identity on Talk, and
+        // every steer is recorded in its thread.
+        let messages = self.route_talk_steers(messages, tx);
         if messages.is_empty() {
             return false;
         }
         for text in messages {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, trimmed, true);
-            // During a mission a steer goes in the decision log, so every
-            // agent (subagents included, through the turn context) sees it;
-            // a forced quick request runs first and changes nothing.
-            let quick = crate::mission::quick_request(trimmed).map(str::to_string);
-            // Steers are polished like prompts (`crate::polish`); the
-            // original rides along verbatim.
-            let typed = quick.clone().unwrap_or_else(|| trimmed.to_string());
-            let outcome = crate::polish::polish_message(&self.runtime, &self.model, crate::polish::PolishKind::Steer, &typed, &self.messages).await;
-            let polished = outcome.polished().map(str::to_string);
-            let sent = polished.clone().unwrap_or_else(|| typed.clone());
-            let logged = sent.clone();
-            let in_mission = {
-                let mut guard = self.state.mission.lock().unwrap();
-                match guard.as_mut().filter(|m| m.is_live()) {
-                    Some(mission) => {
-                        match &quick {
-                            Some(_) => mission.ext.record("quick", "user", &logged),
-                            None => mission.ext.record("steer", "user", &logged),
-                        }
-                        true
-                    }
-                    None => false,
-                }
-            };
-            if in_mission && self.depth == 0 {
-                let _ = self.persist_harness_state();
-            }
-            let body = match (&quick, in_mission) {
-                (Some(_), true) => format!(
-                    "<quick_request>\n{sent}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
-                ),
-                (_, _) => format!("<steer>\n{sent}\n</steer>"),
-            };
-            // The original rides in its own block, as with a prompt.
-            let message = match &polished {
-                Some(_) => Message::user_blocks(vec![
-                    Block::Text { text: body },
-                    Block::Text { text: crate::polish::original_block(&typed) },
-                ]),
-                None => Message::user_text(body),
-            };
-            self.messages.push(message.clone());
-            self.persist_message(&message);
-            self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {typed}")));
-            if let Some(polished) = &polished {
-                self.emit_tx(tx, AgentEvent::Notice(format!("{}{polished}", crate::polish::POLISHED_NOTICE)));
-            } else if let Some(note) = crate::polish::sent_as_typed_note(&outcome) {
-                self.emit_tx(tx, AgentEvent::Notice(note));
-            }
-            self.emit_tx(tx, AgentEvent::UserMessage(message));
+            self.apply_steer(tx, &text).await;
         }
         true
+    }
+
+    /// Deliver one steer: the episode log, the mission's decision log (so
+    /// every agent sees it), then the conversation.
+    pub(crate) async fn apply_steer(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, trimmed, true);
+        // During a mission a steer goes in the decision log, so every
+        // agent (subagents included, through the turn context) sees it;
+        // a forced quick request runs first and changes nothing.
+        let quick = crate::mission::quick_request(trimmed).map(str::to_string);
+        // Steers are polished like prompts (`crate::polish`); the
+        // original rides along verbatim.
+        let typed = quick.clone().unwrap_or_else(|| trimmed.to_string());
+        let outcome = crate::polish::polish_message(&self.runtime, &self.model, crate::polish::PolishKind::Steer, &typed, &self.messages).await;
+        let polished = outcome.polished().map(str::to_string);
+        let sent = polished.clone().unwrap_or_else(|| typed.clone());
+        let in_mission = {
+            let mut guard = self.state.mission.lock().unwrap();
+            match guard.as_mut().filter(|m| m.is_live()) {
+                Some(mission) => {
+                    match &quick {
+                        Some(_) => mission.ext.record("quick", "user", &sent),
+                        None => mission.ext.record("steer", "user", &sent),
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if in_mission && self.depth == 0 {
+            let _ = self.persist_harness_state();
+        }
+        let body = match (&quick, in_mission) {
+            (Some(_), true) => format!(
+                "<quick_request>\n{sent}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
+            ),
+            (_, _) => format!("<steer>\n{sent}\n</steer>"),
+        };
+        // The original rides in its own block, as with a prompt.
+        let message = match &polished {
+            Some(_) => Message::user_blocks(vec![
+                Block::Text { text: body },
+                Block::Text { text: crate::polish::original_block(&typed) },
+            ]),
+            None => Message::user_text(body),
+        };
+        // What the user typed counts as theirs for the egress gate (a steer
+        // from Talk reaches here only when the human wrote it).
+        if self.depth == 0 {
+            self.state.security.note_user(&typed);
+        }
+        self.messages.push(message.clone());
+        self.persist_message(&message);
+        self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {typed}")));
+        if let Some(polished) = &polished {
+            self.emit_tx(tx, AgentEvent::Notice(format!("{}{polished}", crate::polish::POLISHED_NOTICE)));
+        } else if let Some(note) = crate::polish::sent_as_typed_note(&outcome) {
+            self.emit_tx(tx, AgentEvent::Notice(note));
+        }
+        self.emit_tx(tx, AgentEvent::UserMessage(message));
     }
 
     /// Keys of the live-control queues this agent reads (`mission::steer`,
@@ -1052,12 +1158,18 @@ impl Agent {
     /// is exactly what the previous request sent plus the messages appended
     /// since; only the trailing turn context differs.
     pub fn build_request(&self) -> ChatRequest {
+        // After the server showed a smaller window than planned, the reply
+        // budget must leave the prompt room in it.
+        let max_tokens = match self.runtime.provider.models.learned_window(&self.model) {
+            Some(window) => self.runtime.max_tokens.min((window / 2).max(256) as u32),
+            None => self.runtime.max_tokens,
+        };
         ChatRequest {
             model: self.model.clone(),
             system: self.effective_system_prompt(),
             messages: crate::provider::with_turn_context(&self.messages, &self.turn_context()),
             tools: self.tool_definitions(),
-            max_tokens: self.runtime.max_tokens,
+            max_tokens,
             temperature: None,
         }
     }
@@ -1070,7 +1182,7 @@ impl Agent {
     }
 
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
-        let context_window = self.runtime.context_window.max(8_000);
+        let context_window = self.runtime.window().max(8_000);
         self.mask_if_cache_cold(tx, context_window);
         let estimated = self.estimate_request_tokens();
         let threshold = context_window * 4 / 5;
@@ -1229,7 +1341,7 @@ impl Agent {
 
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
-        let context_window = self.runtime.context_window.max(8_000);
+        let context_window = self.runtime.window().max(8_000);
         let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff") { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
         if split <= 1 {
             split = self.messages.len();
@@ -1270,7 +1382,7 @@ impl Agent {
         let provided = if trigger == "handoff" { crate::tools::context_tools::take_handoff(&self.session_id) } else { None };
         let summary = match provided {
             Some(text) => Ok(text),
-            None => self.summarize_prefix(split, &transcript, &state_block, budget).await,
+            None => self.summarize_prefix(split, &transcript, &state_block, budget, trigger == "overflow").await,
         };
         let (summary, fell_back) = match summary {
             Ok(text) => (text, false),
@@ -1366,15 +1478,20 @@ impl Agent {
 
     /// Summarize `self.messages[..split]` in terminating tiers. First the
     /// history exactly as normal turns send it (same system prompt, tools
-    /// and messages) with the instruction appended, so the server reads the
-    /// prefix from its prompt cache; when that reply calls a tool or the
-    /// request fails, the flattened `transcript` instead. A reply that is
-    /// empty or longer than `budget` characters is retried once as terse
-    /// bullets at half the length; if that is still too long it is cut
-    /// deterministically. `Err` only when no model text came back at all.
-    async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize) -> std::result::Result<String, String> {
+    /// and messages) with the instruction appended, on the main slot, so
+    /// the server reads the prefix from its prompt cache; when that reply
+    /// calls a tool or the request fails, the flattened `transcript`
+    /// instead, on a side slot (to the small model when one is configured,
+    /// which then takes every summary). A reply that is empty or longer
+    /// than `budget` characters is retried once as terse bullets at half
+    /// the length; if that is still too long it is cut deterministically.
+    /// After an overflow the oversized history is not sent again. `Err`
+    /// only when no model text came back at all.
+    async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize, overflow: bool) -> std::result::Result<String, String> {
         use crate::compaction as cmp;
         let max_tokens = self.runtime.max_tokens.min(4096);
+        let window = self.runtime.window().max(8_000);
+        let small = crate::models::side::small_model(&self.model, self.runtime.small_model.as_deref()).map(str::to_string);
         // The shared request is the history before the tail plus the
         // instruction: send it only when it and the summary fit the window
         // (a large tool result can push the history past it).
@@ -1382,7 +1499,7 @@ impl Agent {
         let tools = serde_json::to_string(&self.tool_definitions()).map(|t| t.len() / 4).unwrap_or(0);
         let size = estimate_tokens(&self.effective_system_prompt(), prefix) + tools + (state_block.len() + 3_000) / 4;
         let reserve = (budget / 4 + 256).min(max_tokens as usize);
-        let mut shared = size + size / 10 + reserve <= self.runtime.context_window.max(8_000);
+        let mut shared = small.is_none() && !overflow && size + size / 10 + reserve <= window;
         let mut reason = String::from("no summary");
         let mut too_long: Option<String> = None;
         for tier in [cmp::Tier::Detailed, cmp::Tier::Bullets] {
@@ -1410,16 +1527,21 @@ impl Agent {
                         system.push_str("\n\nPersisted state to carry forward:\n");
                         system.push_str(state_block.trim());
                     }
+                    // No more transcript than fits the window with room for
+                    // the answer.
+                    let room = (window * 9 / 10).saturating_sub(max_tokens as usize + 512 + system.len().div_ceil(4)) * 4;
+                    let fitted = if transcript.len() > room { crate::tools::truncate_text(transcript, room.max(2_000)) } else { transcript.to_string() };
                     ChatRequest {
-                        model: self.model.clone(),
+                        model: small.clone().unwrap_or_else(|| self.model.clone()),
                         system,
-                        messages: vec![Message::user_text(cmp::transcript_instruction(transcript, tier, budget))],
+                        messages: vec![Message::user_text(cmp::transcript_instruction(&fitted, tier, budget))],
                         tools: vec![],
                         max_tokens,
                         temperature: None,
                     }
                 };
-                match self.runtime.provider.complete(&request).await {
+                let options = if shared { crate::models::side::shared_options() } else { crate::models::side::separate_options(None) };
+                match self.runtime.provider.stream_with_options(&request, options, &|_| {}, &|_| {}).await {
                     Ok(response) => {
                         self.state.add_usage(&response.usage);
                         self.state.memory.note_request();
@@ -1593,7 +1715,75 @@ impl Agent {
             }
             _ => {}
         }
-        if !matches!(decision, Decision::Deny(_)) {
+        // The human approved this exact call from another terminal (`ctrl+g`,
+        // a peek, `meccha approve`): the same re-check as any approval of a
+        // held action, then it runs once without asking or holding again.
+        let mut allowed_once = false;
+        let supervised = self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+        if supervised {
+            if let Some((dir, action)) = self.allowance(name, &input) {
+                let refused = crate::daemon::held::recheck(&self.permissions, &self.runtime.hooks, &self.session_id, &action).await.err();
+                crate::daemon::held::resolve(&dir, &action.id, if refused.is_none() { "approved" } else { "rejected" });
+                if let Some(reason) = refused {
+                    return PreparedCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input,
+                        pre_outcome: Some(ToolOutcome::err(format!("Not run: the human approved it, but Meccha checked it again before running it and refused ({reason}). Do not retry it."))),
+                        context: pre_context,
+                        announced: false,
+                        stops_turn: false,
+                    };
+                }
+                allowed_once = true;
+                decision = Decision::Allow;
+            }
+        }
+        // The security layer (src/security): a changed MCP tool definition
+        // and provenance-aware egress turn an allowed call into a question
+        // (or, with nobody there, a held step while the mission goes on).
+        let mut egress_ask: Option<crate::security::EgressAsk> = None;
+        let mut pin_changed = false;
+        // A folder the user has not trusted is untrusted content itself.
+        if !self.runtime.loaded.restricted.is_empty() && !self.state.memory.tainted() {
+            self.state.memory.taint();
+            self.state.security.note_untrusted(&format!("repo:{}", self.runtime.cwd.display()), "");
+        }
+        if !matches!(decision, Decision::Deny(_)) && !allowed_once {
+            if let Some(reason) = crate::security::mcp_pin::changed(name).filter(|_| self.permissions.current_mode() != PermissionMode::BypassPermissions) {
+                pin_changed = true;
+                decision = Decision::Ask(reason);
+            }
+            let unattended = self.unattended_mission();
+            if let Some(ask) = crate::security::egress_gate(&self.permissions, &self.state, name, &input, unattended).await {
+                crate::security::prepare_grant(name, &input, &ask);
+                crate::security::audit::record("egress-ask", name, &ask.host, &ask.reason);
+                decision = match decision {
+                    Decision::Ask(reason) if !reason.ends_with("requires approval") => Decision::Ask(format!("{reason}; {}", ask.reason)),
+                    _ => Decision::Ask(ask.reason.clone()),
+                };
+                if unattended {
+                    if self.reviewer_releases(name, &input, &ask.reason, false).await {
+                        crate::security::approved(&self.permissions, name, &input, &ask, false);
+                        decision = Decision::Allow;
+                    } else if let Some(text) = self.hold_for_user(name, &input, &ask.reason) {
+                        return PreparedCall {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            input,
+                            pre_outcome: Some(ToolOutcome::err(text)),
+                            context: pre_context,
+                            announced: false,
+                            stops_turn: false,
+                        };
+                    }
+                }
+                if matches!(decision, Decision::Ask(_)) {
+                    egress_ask = Some(ask);
+                }
+            }
+        }
+        if !matches!(decision, Decision::Deny(_)) && !allowed_once {
             if let Some(text) = self.hold_if_beyond_authority(name, &input, &decision) {
                 return PreparedCall {
                     id: id.to_string(),
@@ -1636,9 +1826,18 @@ impl Agent {
                     stops_turn: false,
                 };
                 if !self.interactive && self.state.daemon.in_daemon() {
+                    // The optional quarantined reviewer may release a
+                    // low-risk step (security::reviewer).
+                    if self.reviewer_releases(name, &input, &reason, false).await {
+                        if let Some(ask) = &egress_ask {
+                            crate::security::approved(&self.permissions, name, &input, ask, false);
+                        }
+                        return call(None, input, pre_context);
+                    }
                     // Unattended daemon agent: hold it for the human.
                     let mission = self.state.daemon.mission_id.lock().unwrap().clone();
-                    let text = crate::daemon::held::hold(&self.session_dir, &self.session_id, mission.as_deref(), name, &input, &reason);
+                    let sources = self.state.security.sources();
+                    let text = crate::daemon::held::hold_with_sources(&self.session_dir, &self.session_id, mission.as_deref(), name, &input, &reason, &sources);
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
                 if !self.interactive {
@@ -1697,6 +1896,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     _ => self.prompter.ask_permission(name, &input, &reason),
                 };
                 event_tx(tx, AgentEvent::PromptActive(false));
+                let choice_always = matches!(choice, PermissionChoice::AllowAlways);
                 let mut prepared = match choice {
                     PermissionChoice::Allow => call(None, input, pre_context),
                     PermissionChoice::AllowAlways if name == "ExitPlanMode" => {
@@ -1710,6 +1910,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     PermissionChoice::AllowAlways => {
                         self.permissions.remember_session(name, &input);
                         call(None, input, pre_context)
+                    }
+                    PermissionChoice::AllowWithNote { note, always } => {
+                        if always && name != "ExitPlanMode" {
+                            self.permissions.remember_session(name, &input);
+                        }
+                        let mut context = pre_context;
+                        context.push(format!("{APPROVAL_NOTE}{note}"));
+                        call(None, input, context)
                     }
                     PermissionChoice::Deny => {
                         call(Some(ToolOutcome::err(crate::ui::denial_message(name, None))), input, pre_context)
@@ -1729,6 +1937,17 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         stopped
                     }
                 };
+                // An approved egress ask lets the fetch through (and with
+                // "don't ask again", grants the host); an approved changed
+                // MCP tool is pinned as it is now.
+                if prepared.pre_outcome.is_none() {
+                    if let Some(ask) = &egress_ask {
+                        crate::security::approved(&self.permissions, name, &prepared.input, ask, choice_always);
+                    }
+                    if pin_changed {
+                        crate::security::mcp_pin::accept(name, None);
+                    }
+                }
                 prepared.announced = true;
                 prepared
             }
@@ -1763,6 +1982,49 @@ Do not retry this call or a variant that changes the same things; use an allowed
         }
         let permissions = self.permissions.clone();
         let reason = crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p))?;
+        self.hold_for_user(name, input, &reason)
+    }
+
+    /// A live mission nobody is attending.
+    fn unattended_mission(&self) -> bool {
+        let guard = self.state.mission.lock().unwrap();
+        guard.as_ref().filter(|m| m.is_live()).is_some_and(|mission| self.runtime.unattended || mission.ext.unattended)
+    }
+
+    /// The optional quarantined reviewer (U12) releases a low-risk held
+    /// step: it sees only the user's messages, the mission goal and the
+    /// action, never what the agent read. Off unless the user enabled it.
+    async fn reviewer_releases(&self, name: &str, input: &Value, reason: &str, external: bool) -> bool {
+        let config = crate::security::settings().reviewer;
+        if !config.enabled || !crate::security::reviewer::may_review(external, reason) {
+            return false;
+        }
+        let goal = self.state.mission.lock().unwrap().as_ref().map(|m| m.goal.clone()).unwrap_or_default();
+        let proposal = crate::security::reviewer::Proposal {
+            tool: name.to_string(),
+            target: crate::permissions::permission_target_full(name, input),
+            reason: reason.to_string(),
+        };
+        let model = config.model.clone().or_else(|| self.runtime.small_model.clone()).unwrap_or_else(|| self.model.clone());
+        let verdict = crate::security::reviewer::review(&self.runtime.provider, &model, &self.state.security.user_text(), &goal, &proposal).await;
+        crate::security::audit::record(if verdict.release { "reviewer-released" } else { "reviewer-held" }, name, &proposal.target, &verdict.why);
+        verdict.release
+    }
+
+    /// An allowance the human gave this exact call from another terminal,
+    /// in this session's held queue or the root session's.
+    fn allowance(&self, name: &str, input: &Value) -> Option<(PathBuf, crate::daemon::held::HeldAction)> {
+        let root = self.root_session_dir();
+        [self.session_dir.clone(), root]
+            .into_iter()
+            .find_map(|dir| crate::daemon::held::find_allowed(&dir, name, input).map(|a| (dir, a)))
+    }
+
+    /// Queue a call for the user during a live mission (the held-actions
+    /// queue and the ledger) and return the tool result the agent sees.
+    fn hold_for_user(&self, name: &str, input: &Value, reason: &str) -> Option<String> {
+        self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live())?;
+        let reason = reason.to_string();
         let root = self.root_session_dir();
         let already = self
             .state
@@ -1776,7 +2038,8 @@ Do not retry this call or a variant that changes the same things; use an allowed
             None => {
                 let mission_id = self.state.daemon.mission_id.lock().unwrap().clone();
                 let before: Vec<String> = crate::daemon::held::pending(&root).into_iter().map(|h| h.id).collect();
-                let _ = crate::daemon::held::hold(&root, &self.session_id, mission_id.as_deref(), name, input, &reason);
+                let sources = self.state.security.sources();
+                let _ = crate::daemon::held::hold_with_sources(&root, &self.session_id, mission_id.as_deref(), name, input, &reason, &sources);
                 crate::daemon::held::pending(&root).into_iter().map(|h| h.id).find(|id| !before.contains(id)).unwrap_or_else(|| "held".to_string())
             }
         };
@@ -1787,6 +2050,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
             crate::mission::publish_view(Some(mission));
             text
         };
+        // The held action is a thread for the user, approve/deny on it.
+        let held = self.state.mission.lock().unwrap().as_ref().and_then(|m| m.ext.held.iter().find(|h| h.id == id).cloned());
+        if let (Some(held), Some(me)) = (held, self.talk_binding()) {
+            let _ = crate::talk::post_held(&me.store, &me.name, &held);
+        }
         // The root saves the ledger after every batch; a subagent's hold is
         // in the shared state already.
         if self.depth == 0 {
@@ -1897,14 +2165,25 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
         }
         for context in &prepared.context {
+            // The user's note on their approval leads the result.
+            if let Some(note) = context.strip_prefix(APPROVAL_NOTE) {
+                outcome.output = format!("{} {note}\n\n{}", crate::ui::USER_APPROVED_NOTE_PREFIX, outcome.output);
+                continue;
+            }
             outcome
                 .output
                 .push_str(&format!("\n\nHook context: {context}"));
         }
-        self.observe_call(prepared, &outcome);
+        // Third-party content reaches the model tagged with where it came
+        // from (U14, advisory; enforcement is the egress gate's).
+        if let Some(source) = self.observe_call(prepared, &outcome) {
+            if crate::security::settings().tags_on() && crate::security::provenance::tags(&prepared.name) && !outcome.output.is_empty() {
+                outcome.output = crate::security::provenance::envelope(&source, &prepared.id, &outcome.output);
+            }
+        }
         // One giant output must not blow the window: keep a preview inline
         // and the full text in a file the model can page through.
-        let limit = crate::compaction::inline_output_limit(self.runtime.context_window);
+        let limit = self.runtime.inline_output_limit();
         if outcome.output.len() > limit {
             match crate::compaction::spill_tool_output(&self.session_dir, &prepared.name, &outcome.output, limit) {
                 Some((preview, _)) => outcome.output = preview,
@@ -1930,7 +2209,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
     /// be confirmed, and during a live mission account for it in the
     /// measured-progress record. Content from outside the workspace (other
     /// than Meccha's own scratch and session files) is untrusted.
-    fn observe_call(&self, prepared: &PreparedCall, outcome: &ToolOutcome) {
+    fn observe_call(&self, prepared: &PreparedCall, outcome: &ToolOutcome) -> Option<String> {
         let cwd = &self.runtime.cwd;
         let permissions = self.permissions.clone();
         let session_dir = self.session_dir.clone();
@@ -1951,11 +2230,21 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 }
             }
         }
-        // One taint for the session, shared with the memory layer.
-        if observation.untrusted {
-            self.state.memory.taint();
+        // One taint for the session, shared with the memory layer; what the
+        // source said is what the egress gate counts as "shown".
+        let source = observation.untrusted.then(|| crate::security::source_label(&prepared.name, &prepared.input, &observation.source));
+        if let Some(source) = &source {
+            if prepared.name == "Browser" {
+                // What the browser showed is third-party content like a
+                // fetched page; browsing itself is never restricted.
+                crate::security::taint_from_browser(&self.state, &crate::security::egress::browser_url(&prepared.input), &outcome.output);
+            } else {
+                self.state.memory.taint();
+                self.state.security.note_untrusted(source, &outcome.output);
+            }
         }
         self.state.observations.lock().unwrap().record(observation);
+        source
     }
 
     /// Check the URLs and quotes a final answer cites against everything
@@ -2030,7 +2319,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.state.org.set_fork(&self.session_id, crate::org::consult::Fork { system: self.effective_system_prompt(), messages: self.messages.clone() });
         }
         let waits_on_children = tool_uses.iter().any(|(_, name, input)| {
-            (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input))
+            (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input))
         });
         // The throughput governor of an organization: an agent that only
         // waits on commands or the network does not hold a generation slot.
@@ -2460,6 +2749,23 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.event_tx = None;
             return result;
         }
+        // What the user typed is what the egress gate counts as theirs
+        // (a URL they gave may be fetched; their words are the charter the
+        // quarantined reviewer sees). A resumed session's earlier prompts too.
+        if self.depth == 0 {
+            if self.state.security.user_text().is_empty() {
+                for message in self.messages.iter().filter(|m| m.role == "user") {
+                    for block in &message.content {
+                        if let Block::Text { text } = block {
+                            if !text.trim_start().starts_with('<') {
+                                self.state.security.note_user(text);
+                            }
+                        }
+                    }
+                }
+            }
+            self.state.security.note_user(prompt);
+        }
         let mut effective_prompt = prompt.to_string();
         for context in &prompt_hook.additional_context {
             effective_prompt.push_str(&format!("\n\n<hook_context>\n{context}\n</hook_context>"));
@@ -2541,6 +2847,8 @@ Do not retry this call or a variant that changes the same things; use an allowed
             .unwrap_or(false);
         let mut criteria_met = self.criteria_met();
         let mut empty_response_retries = 0usize;
+        let mut overflow_recoveries = 0usize;
+        let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
 
         loop {
             if turns >= max_turns {
@@ -2574,6 +2882,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
             if self.inject_agent_reports(tx) {
             }
+            self.inject_talk(tx).await;
             // A steer can cut a lend short; take the slot back before the
             // next model call (a no-op while it is held).
             if let Some(slot) = &self.slot {
@@ -2661,20 +2970,61 @@ Do not retry this call or a variant that changes the same things; use an allowed
             // Messages the user sends mid-turn never cut a response or a tool
             // short: they wait (shown as queued) and reach the model before
             // its next step, like Claude Code.
-            let response = self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry).await;
+            let options = crate::models::CallOptions::lane(lane);
+            let response = self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await;
             api_ms += api_started.elapsed().as_millis() as u64;
             self.state.memory.note_request();
             let held = markup_filter.lock().unwrap().finish();
+            let profile = self.runtime.provider.profile(&self.model);
+            let calls = &profile.profile.calls;
+            let mut recovered = Recovered::None;
             let response = response.map(|mut r| {
+                recovered = Self::recover_tool_calls(&mut r, &request.tools, calls.recover_from_reasoning);
                 // Held text that was not a call after all is shown now.
-                if !Self::recover_text_tool_calls(&mut r, &request.tools) && !held.is_empty() {
+                if recovered == Recovered::None && !held.is_empty() {
                     self.emit_tx(tx, AgentEvent::TextDelta(held.clone()));
                 }
                 r
             });
             let response = match response {
-                Ok(r) => r,
+                Ok(r) => {
+                    overflow_recoveries = 0;
+                    r
+                }
                 Err(err) => {
+                    // The prompt did not fit: the server's window is smaller
+                    // than planned. Plan for the size it gave, compact, and
+                    // send again.
+                    if let Some(crate::provider::ProviderError::Overflow { limit, used, .. }) = err.downcast_ref::<crate::provider::ProviderError>() {
+                        if overflow_recoveries < MAX_OVERFLOW_RECOVERIES {
+                            overflow_recoveries += 1;
+                            let models = &self.runtime.provider.models;
+                            let ratio = models.token_ratio(&self.model);
+                            let sent = used.unwrap_or_else(|| (self.estimate_request_tokens() as f64 * ratio) as usize);
+                            let window = limit.unwrap_or(sent * 9 / 10);
+                            models.learn_window(&self.model, window);
+                            let hint = &profile.profile.errors.window_fix_hint;
+                            self.emit_tx(
+                                tx,
+                                AgentEvent::Notice(format!(
+                                    "The prompt did not fit the model's context window ({window} tokens) · compacting and sending again. To give it more room: {hint}."
+                                )),
+                            );
+                            self.emit_tx(tx, AgentEvent::Compacting);
+                            let outcome = self.compact_internal("overflow", tx, true).await;
+                            let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+                            self.emit_tx(tx, AgentEvent::Compacted { summarized });
+                            if self.estimate_request_tokens() as f64 * ratio > window as f64 * 0.9 {
+                                let cut = crate::compaction::trim_tool_results(&mut self.messages, 2_000);
+                                if cut > 0 {
+                                    if let Some(session) = &mut self.session {
+                                        let _ = session.save_snapshot(&self.messages);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     if !fallback_used {
                         if let Some(fallback) = self.runtime.fallback_model.clone() {
                             if fallback != self.model {
@@ -2701,6 +3051,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             turns += 1;
             self.record_usage(&response.usage, &response.model, &mut model_usage);
             crate::daemon::journal::record_turn(&self.state, &self.session_dir, &response.model, &response.usage);
+            self.observe_reply(tx, &request, &response, recovered, lane);
             let has_actionable = response.content.iter().any(|block| match block {
                 Block::Text { text } => !text.trim().is_empty(),
                 Block::ToolUse { .. } => true,
@@ -2711,6 +3062,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 // A fresh sample (sampling is never greedy, so it differs);
                 // after several, stop with state saved.
                 empty_response_retries += 1;
+                self.runtime.provider.models.observe(&self.model, |e| e.empty_replies += 1);
                 if empty_response_retries <= MAX_EMPTY_RESPONSES {
                     self.emit_tx(
                         tx,
@@ -2728,15 +3080,36 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
             empty_response_retries = 0;
 
-            // Arguments follow each tool's schema ("True" → true, "30" → 30),
-            // so a call never silently does something other than intended.
+            // A name slightly off (case, a namespace, a leaked template
+            // token, a common alias) is the tool it plainly means; arguments
+            // that needed JSON repair are counted. Then arguments follow each
+            // tool's schema ("True" → true, "30" → 30), so a call never
+            // silently does something other than intended.
             let mut response = response;
+            let available: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
+            let mut repairs: Vec<String> = Vec::new();
             for block in response.content.iter_mut() {
                 if let Block::ToolUse { name, input, .. } = block {
+                    if calls.repair {
+                        if let Some(fixed) = crate::models::repair::repair_name(name, &available, &calls.aliases) {
+                            *name = fixed;
+                            repairs.push("name".to_string());
+                        }
+                    }
+                    if let Some(kinds) = crate::models::repair::take_marker(input) {
+                        repairs.extend(kinds.split(',').map(str::to_string));
+                    }
                     if let Some(def) = request.tools.iter().find(|t| &t.name == name) {
                         crate::tools::coerce_to_schema(input, &def.input_schema);
                     }
                 }
+            }
+            if !repairs.is_empty() {
+                self.runtime.provider.models.observe(&self.model, |e| {
+                    for kind in &repairs {
+                        *e.repaired.entry(kind.clone()).or_insert(0) += 1;
+                    }
+                });
             }
             let tool_uses: Vec<(String, String, Value)> = response
                 .content
@@ -2768,7 +3141,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
 
             if tool_uses.is_empty() {
-                if self.inject_steered_messages(tx).await {
+                if self.inject_steered_messages(tx).await || self.talk_has_new() {
                     continue;
                 }
                 // A daemon agent done for now with waits registered sleeps
@@ -2980,7 +3353,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
         self.state.clear_edited_this_turn();
         if self.depth == 0 {
             let _ = self.persist_harness_state();
+            // What this session observed about the model, for the next one.
+            self.runtime.provider.models.flush_ledger();
         }
+        self.talk_turn_end(&subtype);
         if subtype == "error_max_turns" {
             final_text = format!(
                 "Stopped after {max_turns} model calls: the --max-turns limit. Work so far is kept; continue the session (another prompt, or `meccha -c`) to pick up from here, or raise the limit.{}",
@@ -3038,7 +3414,6 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         let has_mission = self.state.mission.lock().unwrap().is_some();
         let controls = crate::mission::drain_controls(&keys);
-        let answers = crate::mission::drain_answers(&keys);
         if !has_mission {
             return None;
         }
@@ -3050,12 +3425,6 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         return Some(end);
                     }
                 }
-            }
-        }
-        for (id, answer) in answers {
-            match self.deliver_answer(&id, &answer) {
-                Ok(text) => self.push_harness_message(tx, text),
-                Err(err) => self.emit_tx(tx, AgentEvent::Notice(format!("Answer not applied: {err:#}"))),
             }
         }
         self.resolve_due_questions(tx).await;
@@ -3258,6 +3627,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 Ok(commit) => record.checkpoint = commit,
                 Err(err) => record.checkpoint_note = format!("{err:#}"),
             }
+            record.complete_from(&q);
             let mut context = format!("{}\n\nOptions: {}\n", record.question, record.options.join(" · "));
             for row in &record.readout {
                 context.push_str(&format!("\nCheck: {row}"));
@@ -3284,6 +3654,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     status: "accepted",
                     by: "collective",
                     trust: crate::evidence::Trust::Trusted,
+                    door: &record.door,
+                    blast_radius: &record.blast_radius,
+                    rejected: &record.rejected,
                 },
             ) {
                 record.register = reg.rel;
@@ -3292,13 +3665,19 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 crate::mission::remove_unchosen_worktrees(&self.runtime.cwd, &q.worktrees, &record.decision);
             }
             let decision = record.decision.clone();
-            let text = {
+            let (text, posted) = {
                 let mut guard = self.state.mission.lock().unwrap();
                 match guard.as_mut() {
-                    Some(mission) => crate::mission::record_decision(mission, record),
+                    Some(mission) => {
+                        let text = crate::mission::record_decision(mission, record);
+                        (text, mission.ext.decisions.last().cloned())
+                    }
                     None => continue,
                 }
             };
+            if let (Some(record), Some(me)) = (posted, self.talk_binding()) {
+                let _ = crate::talk::post_decision(&me.store, &record, &q.asked_at);
+            }
             let _ = self.persist_harness_state();
             self.emit_tx(
                 tx,
@@ -3737,7 +4116,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             crate::mission::set_waiting_for_answer(true);
         }
         while Instant::now() < until {
-            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() {
+            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() || self.talk_has_new() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -5064,12 +5443,15 @@ impl StreamedTokens {
 #[allow(dead_code)]
 fn _keep(_: &ProviderClient, _: &ToolDef) {}
 
+mod talk_hook;
 #[cfg(test)]
 mod mission_tests;
 mod autonomy;
 #[cfg(test)]
 mod autonomy_tests;
 pub use autonomy::bench_agent;
+#[cfg(test)]
+mod talk_tests;
 #[cfg(test)]
 mod org_tests;
 #[cfg(test)]
@@ -5227,6 +5609,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_an_8k_agent_sends_as_its_prefix_fits_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = mock_agent(dir.path(), "http://127.0.0.1:9", 8_000);
+        let tier = &agent.runtime.plan.tier;
+        assert_eq!(tier.name(), "minimal");
+        let tools = agent.tool_definitions();
+        assert!(tools.iter().all(|t| tier.spec.keep_tools.contains(&t.name)), "{:?}", tools.iter().map(|t| &t.name).collect::<Vec<_>>());
+        assert!(tools.iter().any(|t| t.name == "Bash") && tools.iter().any(|t| t.name == "ToolSearch"));
+        let sent = (serde_json::to_string(&tools).unwrap().len() + agent.effective_system_prompt().len()) / 4;
+        assert!(sent <= tier.budget_tokens, "{sent} tokens sent, budget {}", tier.budget_tokens);
+        // With the real system prompt the smallest tier still leaves most of
+        // the window to the work.
+        let loaded = &agent.runtime.loaded;
+        let real = crate::context::build_system_prompt(&crate::context::PromptContext {
+            loaded,
+            cwd: dir.path(),
+            model: "test",
+            base_system_prompt: None,
+            append_system_prompt: None,
+            auto_verify: true,
+            memory_extra: None,
+        });
+        let (plan, prompt) = crate::models::session::fit(agent.runtime.plan.profile.clone(), 8_000, 1.0, &real, &crate::tools::builtin_tool_defs(), &crate::tools::registry::ToolSettings::default().resolve("test"));
+        assert_eq!(plan.tier.name(), "minimal");
+        assert!(plan.tier.prefix_tokens <= 8_000 / 4, "{:?}", plan.tier.measured);
+        assert!(prompt.contains("# How to work") && !prompt.contains("# Durable memory") && !prompt.contains("# Automatic review"));
+    }
+
+    /// The Browser is heavy: the tiers a small window gets leave it to
+    /// ToolSearch, by size, like any other heavy tool.
+    #[test]
     fn a_small_window_defers_the_browser_tool_until_tool_search_loads_it() {
         let dir = tempfile::tempdir().unwrap();
         let has = |agent: &Agent| agent.tool_definitions().iter().any(|d| d.name == "Browser");
@@ -5244,14 +5657,31 @@ pub(crate) mod tests {
         script.push(Reply::Text("all 40 steps done".into()));
         let server = MockServer::start(script).await;
         let mut agent = mock_agent(dir.path(), &server.url, 8_000);
-        let result = agent.run_turn("Run the 40-step migration. Keep going until done.", &None).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = agent.run_turn("Run the 40-step migration. Keep going until done.", &Some(tx)).await;
         assert_eq!(result.subtype, "success", "{}", result.result);
         assert_eq!(result.result.trim(), "all 40 steps done");
+        let mut trims = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(&event, AgentEvent::Notice(n) if n.starts_with("Context trimmed")) {
+                trims += 1;
+            }
+        }
         let compactions = server.summaries.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(compactions >= 5, "only {compactions} compactions");
-        // History stays bounded and starts with a summary that still holds
-        // the original request verbatim.
-        assert!(agent.messages.len() < 20, "{}", agent.messages.len());
+        let peak = server.bodies.lock().unwrap().iter().map(|b| b.to_string().len() / 4).max().unwrap_or(0);
+        let tail = agent.estimate_request_tokens();
+        // The context was cut down several times, cheapest first (old tool
+        // output cleared, then a summary): the 8k session prefix (tier
+        // `minimal`, ~650 tokens of tools) leaves the window to the work,
+        // so clearing old output usually frees enough.
+        assert!(compactions >= 1 && compactions + trims >= 3, "{compactions} compactions, {trims} trims");
+        assert!(tail <= 8_000 * 4 / 5, "{tail}");
+        for body in server.bodies.lock().unwrap().iter() {
+            let tools = body["tools"].to_string().len() / 4;
+            assert!(tools <= 8_000 * 15 / 100, "tools of ~{tools} tokens");
+        }
+        // History starts with a summary that still holds the original
+        // request verbatim.
         let summary = agent.messages[0].text();
         assert!(summary.contains(&format!("(compaction {compactions})")), "{summary}");
         assert!(summary.contains("- Run the 40-step migration. Keep going until done."), "{summary}");
@@ -5259,16 +5689,8 @@ pub(crate) mod tests {
         let episodes = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path()));
         assert_eq!(episodes.iter().filter(|e| e.kind == "compaction").count(), compactions, "{episodes:?}");
         assert!(episodes.iter().any(|e| e.kind == "user" && e.text.contains("40-step migration")));
-        // Every request the model saw fit the window (headroom shows with
-        // `--nocapture`).
-        let bodies = server.bodies.lock().unwrap();
-        let largest = bodies.iter().map(|b| b.to_string().len() / 4).max().unwrap_or(0);
-        let tools = bodies.first().map(|b| b["tools"].to_string().len() / 4).unwrap_or(0);
-        eprintln!("largest request ~{largest} tokens of 8000; tool list ~{tools} tokens");
-        for body in bodies.iter() {
-            let tokens = body.to_string().len() / 4;
-            assert!(tokens < 8_000, "request of ~{tokens} tokens");
-        }
+        // Every request the model saw fit the window.
+        assert!(peak < 8_000, "request of ~{peak} tokens");
     }
 
     #[test]
@@ -5440,14 +5862,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_failing_summary_falls_back_instead_of_killing_the_run() {
         let dir = tempfile::tempdir().unwrap();
-        let mut script: Vec<Reply> = (0..15).map(big_output_call).collect();
+        // Enough steps that clearing old output stops being enough (the
+        // 8k prefix is small, so that takes a while).
+        let mut script: Vec<Reply> = (0..45).map(big_output_call).collect();
         script.push(Reply::Text("finished anyway".into()));
         let server = MockServer::start(script).await;
         *server.summary.lock().unwrap() = Reply::Status { code: 400, headers: vec![], body: "{}".into() };
         let mut agent = mock_agent(dir.path(), &server.url, 8_000);
         let result = agent.run_turn("Do the 15 steps.", &None).await;
         assert_eq!(result.subtype, "success", "{}", result.result);
-        assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         let summary = agent.messages[0].text();
         assert!(summary.contains("automatic summary was unavailable"), "{summary}");
         assert!(summary.contains("- Do the 15 steps."));
@@ -5578,7 +6002,8 @@ pub(crate) mod tests {
             name: "GoalUpdate".into(),
             input: json!({"goal": "Run the 12-step migration", "criteria": [{"text": "All 12 steps ran"}]}),
         }];
-        script.extend((0..12).map(big_output_call));
+        // Enough steps that clearing old output stops being enough.
+        script.extend((0..40).map(big_output_call));
         script.push(Reply::Text("Paused here.".into()));
         let server = MockServer::start(script).await;
         // The summarizer claims more than the ledger shows.
@@ -5909,6 +6334,185 @@ pub(crate) mod tests {
         assert!(tool_is_available(&Some(vec!["Read".into(), "Grep".into()]), &[], "Grep"));
         assert!(!tool_is_available(&Some(vec!["Read".into()]), &[], "Write"));
         assert!(!tool_is_available(&None, &["Write".into(), "Edit".into()], "Edit"));
+    }
+
+    /// A runtime like `test_runtime`'s, changed by `edit` (another
+    /// provider, a small model, a session plan).
+    fn agent_with(dir: &Path, url: &str, context_window: usize, edit: impl FnOnce(&mut crate::runtime::Runtime)) -> Agent {
+        let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
+        let mut runtime = Arc::try_unwrap(runtime).ok().expect("unshared test runtime");
+        edit(&mut runtime);
+        let runtime = Arc::new(runtime);
+        Agent::build(
+            runtime.clone(),
+            runtime.permissions.clone(),
+            Arc::new(AppState::default()),
+            None,
+            "mock-session".to_string(),
+            dir.join(".meccha-test/session"),
+            Vec::new(),
+            Arc::new(crate::ui::DenyPrompter),
+            false,
+            0,
+            usize::MAX,
+            "You are a test agent.".to_string(),
+            "test".to_string(),
+            None,
+            Vec::new(),
+        )
+    }
+
+    fn openai_provider(url: &str) -> crate::provider::ProviderClient {
+        let mut provider = crate::provider::ProviderClient::new(crate::config::ProviderConfig {
+            protocol: crate::config::Protocol::Openai,
+            base_url: url.to_string(),
+            model: "test".to_string(),
+            auth: Some("none".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        provider.retry.base_delay = std::time::Duration::from_millis(5);
+        provider.retry.max_delay = std::time::Duration::from_millis(20);
+        provider
+    }
+
+    fn earlier_work(rounds: usize) -> Vec<Message> {
+        let mut messages = vec![Message::user_text("Survey the repository.")];
+        for i in 0..rounds {
+            let id = format!("t{i}");
+            messages.push(Message::assistant_blocks(vec![Block::ToolUse { id: id.clone(), name: "Bash".into(), input: json!({"command": format!("cat part{i}")}) }]));
+            messages.push(Message::user_blocks(vec![Block::ToolResult { tool_use_id: id, content: format!("part {i}: {}", "data ".repeat(1_000)), is_error: false }]));
+        }
+        messages
+    }
+
+    #[tokio::test]
+    async fn a_prompt_too_large_for_the_server_is_compacted_and_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let overflow = Reply::Status {
+            code: 400,
+            headers: vec![],
+            body: r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error","n_prompt_tokens":20512,"n_ctx":16384}}"#.into(),
+        };
+        let server = MockServer::start(vec![overflow, Reply::Text("done after compacting".into())]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        agent.messages = earlier_work(12);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = agent.run_turn("continue", &Some(tx)).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        assert_eq!(result.result, "done after compacting");
+        assert_eq!(server.summaries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(agent.runtime.window(), 16_384, "the served window is planned for from now on");
+        let mut notices = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::Notice(n) = event {
+                notices.push_str(&n);
+            }
+        }
+        assert!(notices.contains("did not fit the model's context window (16384 tokens)"), "{notices}");
+        // The summary after an overflow is not asked on the oversized prefix.
+        let bodies = server.bodies.lock().unwrap().clone();
+        assert!(bodies.iter().any(|b| b.get("tools").is_none() && b["system"].as_str().unwrap_or("").contains("handoff notes")));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_the_server_silently_cut_lowers_the_window_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = crate::mock_server::OpenAiReply::text("done").usage(2_048, 5);
+        let server = MockServer::start(vec![Reply::OpenAi(reply)]).await;
+        let url = server.url.clone();
+        let mut agent = agent_with(dir.path(), &url, 100_000, |rt| rt.provider = openai_provider(&url));
+        agent.messages = earlier_work(12);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = agent.run_turn("continue", &Some(tx)).await;
+        assert_eq!(result.result, "done");
+        assert_eq!(agent.runtime.window(), 2_048);
+        let mut notices = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::Notice(n) = event {
+                notices.push_str(&n);
+            }
+        }
+        assert!(notices.contains("probably cutting the prompt"), "{notices}");
+        assert_eq!(agent.runtime.provider.models.pending("test").unwrap().truncations, 1);
+    }
+
+    #[tokio::test]
+    async fn a_tool_name_slightly_off_runs_the_tool_it_means() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "hello there\n").unwrap();
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "functions.read_file".into(), input: json!({"file_path": file.display().to_string()}) },
+            Reply::Text("read it".into()),
+        ])
+        .await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("read notes.txt", &None).await;
+        assert_eq!(result.result, "read it");
+        let results = tool_results(&agent);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].1 && results[0].0.contains("hello there"), "{results:?}");
+        assert!(agent.messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::ToolUse { name, .. } if name == "Read")));
+        assert_eq!(agent.runtime.provider.models.pending("test").unwrap().repaired.get("name"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn with_one_model_the_summary_reuses_the_main_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 1_000_000);
+        agent.messages = earlier_work(6);
+        agent.compact_now(&None).await.unwrap();
+        assert_eq!(server.summaries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let body = server.bodies.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(body["system"].as_str(), Some(agent.effective_system_prompt().as_str()));
+        assert!(body.get("tools").is_some(), "the same tools as the main requests");
+        assert!(body["messages"][0].to_string().contains("Survey the repository."));
+        assert!(body["messages"].as_array().unwrap().last().unwrap().to_string().contains(crate::compaction::COMPACTION_OPEN));
+    }
+
+    #[tokio::test]
+    async fn a_small_model_takes_the_summary_on_its_own_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        let mut agent = agent_with(dir.path(), &server.url, 1_000_000, |rt| rt.small_model = Some("tiny".into()));
+        agent.messages = earlier_work(6);
+        agent.compact_now(&None).await.unwrap();
+        let body = server.bodies.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(body["model"], json!("tiny"));
+        assert!(body.get("tools").is_none());
+        assert!(body["system"].as_str().unwrap().contains("handoff notes"));
+    }
+
+    #[test]
+    fn a_lean_tier_leaves_heavy_tools_to_toolsearch_until_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiers = &crate::models::table::builtin().tiers;
+        let lean = tiers.iter().find(|t| t.name == "lean").unwrap().clone();
+        let mut agent = agent_with(dir.path(), "http://127.0.0.1:9", 100_000, |rt| {
+            let plan = crate::models::SessionPlan {
+                tier: crate::models::tier::TierChoice { spec: lean, ..Default::default() },
+                ..crate::models::SessionPlan::fixed(100_000)
+            };
+            rt.plan = Arc::new(plan);
+        });
+        let names = |agent: &Agent| agent.tool_definitions().into_iter().map(|d| d.name).collect::<Vec<_>>();
+        let before = names(&agent);
+        assert!(before.contains(&"ToolSearch".to_string()) && before.contains(&"Read".to_string()) && before.contains(&"WebFetch".to_string()));
+        for deferred in ["NotebookEdit", "TaskCreate", "Browser", "Terminal"] {
+            assert!(!before.contains(&deferred.to_string()), "{deferred}: {before:?}");
+        }
+        let search = agent.tool_definitions().into_iter().find(|d| d.name == "ToolSearch").unwrap();
+        assert!(search.description.contains("NotebookEdit —") && search.description.contains("Terminal —"), "{}", search.description);
+        let read = agent.tool_definitions().into_iter().find(|d| d.name == "Read").unwrap();
+        assert!(!read.description.contains('\n'), "short descriptions: {}", read.description);
+        agent.state.loaded_tools.lock().unwrap().insert("NotebookEdit".to_string());
+        assert!(names(&agent).contains(&"NotebookEdit".to_string()));
+        // An agent without ToolSearch keeps its tools.
+        agent.allowed_tools = Some(vec!["Read".into(), "WebFetch".into(), "NotebookEdit".into(), "TaskCreate".into()]);
+        let kept: std::collections::BTreeSet<String> = names(&agent).into_iter().collect();
+        assert_eq!(kept, ["NotebookEdit", "Read", "TaskCreate", "WebFetch"].into_iter().map(String::from).collect());
     }
 
     #[test]
