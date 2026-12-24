@@ -789,7 +789,7 @@ fn remember(agent: &mut Agent, lesson: &str, color: bool) {
                 &[format!(
                     "{} {}",
                     theme::paint_hex(theme::TEXT, "Remembered", color),
-                    theme::paint_hex(theme::MUTED, "· saved to .meccha/lessons.jsonl", color)
+                    theme::paint_hex(theme::MUTED, "· saved to .meccha/memory/notes/feedback.md", color)
                 )],
                 color,
             ));

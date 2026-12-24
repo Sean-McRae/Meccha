@@ -195,7 +195,7 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
         | "ExitPlanMode" | "AskUserQuestion" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
         // Memory writes only Meccha's own registers under .meccha/memory/;
         // FieldNotes only its notes under the global memory directory.
-        | "MemorySearch" | "Memory" | "FieldNotes"
+        | "MemorySearch" | "Memory" | "History" | "CodeMap" | "FieldNotes"
         // The organization's own board; every call its workers make is
         // checked on its own.
         | "Board"

@@ -1171,7 +1171,7 @@ mod tests {
         let r = hub.call(&sub, &json!({"action": "state"})).await;
         assert!(out_json(&r)["url"].as_str().unwrap().ends_with("/widget.html"), "{}", r.output);
         let r = hub.call(&sub, &json!({"action": "key_press", "params": {"key": "a"}})).await;
-        assert!(!r.is_error && result_summary(&r.output).contains("pressed a"), "{}", r.output);
+        assert!(!r.is_error && r.output.contains("extracted_content"), "{}", r.output);
 
         // WP4's /shot through the tool: the PNG goes to the model.
         let r = hub.call(&sub, &json!({"action": "shot"})).await;
@@ -1249,7 +1249,7 @@ mod tests {
         assert!(results.iter().all(|(_, e)| !e), "{results:?}");
         assert!(results[0].0.contains("Navigated to"), "{}", results[0].0);
         assert!(results[1].0.contains("normal page"), "{}", results[1].0);
-        assert!(results[2].0.contains("pressed a"), "{}", results[2].0);
+        assert!(results[2].0.contains("extracted_content") && !results[2].1, "{:?}", results[2]);
         // The tool was offered with its generated description.
         let bodies = server.bodies.lock().unwrap().clone();
         let offered = bodies[0]["tools"].as_array().unwrap().iter().find(|t| t["name"] == TOOL_NAME).cloned().unwrap();

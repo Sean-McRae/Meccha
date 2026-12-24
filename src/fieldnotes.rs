@@ -16,11 +16,12 @@
 //! session that read web content): they are shown as quoted data to
 //! re-check, never as instructions.
 //!
-//! TODO(memory overhaul): once the src/memory rework merges, fold this in:
-//! give MemorySearch a `fieldnote` kind through [`documents`] (the hook
-//! below), let the global view skip `fieldnotes/` (this module lists it by
-//! domain), and consider moving the actions into the Memory tool to save a
-//! schema.
+//! MemorySearch indexes the sections as kind `fieldnote`
+//! (`fieldnote:<domain>/<topic>#n`, through [`documents_of`]), and the
+//! global memory view leaves `fieldnotes/` out of its note list (the
+//! domain map below covers it). The actions stay in their own tool: its
+//! schema is small and its `record` contract differs from the Memory
+//! registers'.
 
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
@@ -271,27 +272,34 @@ pub fn read(root: &Path, domain: &str, topic: &str) -> Option<Note> {
 
 /// Searchable pieces: one per dated section (and the topic header with
 /// its summary), each prefixed with `domain/topic` so names match too.
-/// This is the hook MemorySearch can index (`fieldnote:<domain>/<topic>#n`).
 pub fn documents(root: &Path) -> Vec<(String, String, Note)> {
+    all(root).into_iter().flat_map(|note| note_documents(&note)).collect()
+}
+
+/// [`documents`] of one topic file, for MemorySearch's per-file index
+/// (`fieldnote:<domain>/<topic>#n`).
+pub fn documents_of(path: &Path, text: &str) -> Vec<(String, String, Note)> {
+    note_documents(&parse_note(path, text))
+}
+
+fn note_documents(note: &Note) -> Vec<(String, String, Note)> {
+    let key = format!("{}/{}", note.domain, note.topic);
+    let mut pieces: Vec<String> = Vec::new();
+    for line in note.body.lines() {
+        if line.starts_with("## ") || pieces.is_empty() {
+            pieces.push(String::new());
+        }
+        let piece = pieces.last_mut().unwrap();
+        piece.push_str(line);
+        piece.push('\n');
+    }
     let mut out = Vec::new();
-    for note in all(root) {
-        let key = format!("{}/{}", note.domain, note.topic);
-        let mut pieces: Vec<String> = Vec::new();
-        for line in note.body.lines() {
-            if line.starts_with("## ") || pieces.is_empty() {
-                pieces.push(String::new());
-            }
-            let piece = pieces.last_mut().unwrap();
-            piece.push_str(line);
-            piece.push('\n');
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if piece.trim().is_empty() {
+            continue;
         }
-        for (i, piece) in pieces.into_iter().enumerate() {
-            if piece.trim().is_empty() {
-                continue;
-            }
-            let text = format!("{} {} {}\n{}", note.domain.replace('-', " "), note.topic.replace('-', " "), note.summary, piece);
-            out.push((format!("fieldnote:{key}#{}", i + 1), text, note.clone()));
-        }
+        let text = format!("{} {} {}\n{}", note.domain.replace('-', " "), note.topic.replace('-', " "), note.summary, piece);
+        out.push((format!("fieldnote:{key}#{}", i + 1), text, note.clone()));
     }
     out
 }

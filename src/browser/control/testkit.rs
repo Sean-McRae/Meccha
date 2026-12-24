@@ -116,53 +116,6 @@ impl Action for Navigate {
     }
 }
 
-/// Stand-in `key_press{key}` (trusted CDP key events).
-pub struct KeyPress;
-static KEY_PARAMS: &[ParamSpec] = &[ParamSpec { name: "key", kind: ParamKind::Str, optional: false, default: None, description: "" }];
-impl Action for KeyPress {
-    fn name(&self) -> &'static str {
-        "key_press"
-    }
-    fn description(&self) -> &'static str {
-        "Press one key"
-    }
-    fn params(&self) -> &'static [ParamSpec] {
-        KEY_PARAMS
-    }
-    fn run<'a>(&'a self, ctx: &'a ActionCtx, p: Map<String, Value>) -> BoxFuture<'a, Result<ActionResult, ActionError>> {
-        Box::pin(async move {
-            let key = str_param(&p, "key");
-            for kind in ["keyDown", "keyUp"] {
-                ctx.page
-                    .send("Input.dispatchKeyEvent", json!({"type": kind, "key": key, "text": key}))
-                    .await
-                    .map_err(ActionError::from)?;
-            }
-            Ok(ActionResult::content(format!("pressed {key}")))
-        })
-    }
-}
-
-/// Stand-in `viewport_size`.
-pub struct ViewportSize;
-impl Action for ViewportSize {
-    fn name(&self) -> &'static str {
-        "viewport_size"
-    }
-    fn description(&self) -> &'static str {
-        "Viewport size"
-    }
-    fn params(&self) -> &'static [ParamSpec] {
-        &[]
-    }
-    fn run<'a>(&'a self, ctx: &'a ActionCtx, _p: Map<String, Value>) -> BoxFuture<'a, Result<ActionResult, ActionError>> {
-        Box::pin(async move {
-            let v = ctx.page.evaluate("JSON.stringify({width: innerWidth, height: innerHeight})").await.map_err(ActionError::from)?;
-            Ok(ActionResult::content(v.as_str().unwrap_or("").to_string()))
-        })
-    }
-}
-
 /// Stand-in `wait{seconds}`.
 pub struct Wait;
 static WAIT_PARAMS: &[ParamSpec] = &[ParamSpec { name: "seconds", kind: ParamKind::Float, optional: false, default: Some("3"), description: "" }];
@@ -187,7 +140,7 @@ impl Action for Wait {
 
 /// The stand-in actions.
 pub fn actions() -> Vec<Arc<dyn Action>> {
-    vec![Arc::new(Navigate), Arc::new(KeyPress), Arc::new(ViewportSize), Arc::new(Wait)]
+    vec![Arc::new(Navigate), Arc::new(Wait)]
 }
 
 /// A daemon over `cfg` with the stand-in actions (until WP2/WP3 land) and

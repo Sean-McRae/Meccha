@@ -21,11 +21,20 @@
 //! Everything here is deterministic and needs no model call, except
 //! consolidation (`consolidate`), which is gated on verified outcomes.
 
+pub mod codemap;
 pub mod consolidate;
 pub mod episodes;
+pub mod history;
+pub mod jit;
+pub mod maintain;
 pub mod notes;
+pub mod pointers;
+pub mod recall;
 pub mod registers;
 pub mod search;
+pub mod skills;
+#[cfg(test)]
+mod tenure_tests;
 pub mod tool;
 pub mod usage;
 pub mod view;
@@ -98,6 +107,40 @@ pub struct MemorySettings {
     /// (default 12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_pinned: Option<usize>,
+    /// Lessons (`notes/feedback.md`) shown in the loaded view, newest
+    /// first (default 30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_feedback: Option<usize>,
+    /// Tool results always kept unmasked, counted back from the newest
+    /// call (default 3, at least 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_keep_tool_uses: Option<usize>,
+    /// Fewest tokens an observation-masking pass must free (default
+    /// max(5% of the window, min(4000, 10% of the window))).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_min_free_tokens: Option<usize>,
+    /// Seconds without a model request after which the server's prompt
+    /// cache is taken as gone and old outputs are cleared for free (default
+    /// 300 for hosted APIs, 3600 for local servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_cold_after_secs: Option<u64>,
+    /// Shingle similarity (0–1) at which two failures count as the same
+    /// error for recall when their normalized signatures differ (default
+    /// 0.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_similarity: Option<f64>,
+    /// When web or third-party content entered the session, consolidation
+    /// writes nothing (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_on_external_context: Option<bool>,
+    /// Learned skills unused for this many sessions leave the skill list
+    /// (they stay on disk; default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_dormant_sessions: Option<usize>,
+    /// Idle upkeep marks notes dormant after this many days unread and
+    /// unchanged (default 45).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_after_days: Option<i64>,
 }
 
 impl MemorySettings {
@@ -109,7 +152,22 @@ impl MemorySettings {
                 }
             )*};
         }
-        take!(index_max_lines, index_max_bytes, shrink_guard, consolidate_at_compaction, view_notes, view_pinned);
+        take!(
+            index_max_lines,
+            index_max_bytes,
+            shrink_guard,
+            consolidate_at_compaction,
+            view_notes,
+            view_pinned,
+            view_feedback,
+            mask_keep_tool_uses,
+            mask_min_free_tokens,
+            cache_cold_after_secs,
+            recall_similarity,
+            disable_on_external_context,
+            skill_dormant_sessions,
+            dormant_after_days
+        );
     }
 
     pub fn limits(&self) -> Limits {
@@ -121,6 +179,14 @@ impl MemorySettings {
             consolidate_at_compaction: self.consolidate_at_compaction.unwrap_or(d.consolidate_at_compaction),
             view_notes: self.view_notes.unwrap_or(d.view_notes),
             view_pinned: self.view_pinned.unwrap_or(d.view_pinned),
+            view_feedback: self.view_feedback.unwrap_or(d.view_feedback),
+            mask_keep_tool_uses: self.mask_keep_tool_uses.unwrap_or(d.mask_keep_tool_uses).max(1),
+            mask_min_free_tokens: self.mask_min_free_tokens,
+            cache_cold_after_secs: self.cache_cold_after_secs,
+            recall_similarity: self.recall_similarity.filter(|f| *f > 0.0 && *f <= 1.0).unwrap_or(d.recall_similarity),
+            disable_on_external_context: self.disable_on_external_context.unwrap_or(d.disable_on_external_context),
+            skill_dormant_sessions: self.skill_dormant_sessions.unwrap_or(d.skill_dormant_sessions),
+            dormant_after_days: self.dormant_after_days.filter(|d| *d > 0).unwrap_or(d.dormant_after_days),
         }
     }
 }
@@ -133,6 +199,22 @@ pub struct Limits {
     pub consolidate_at_compaction: bool,
     pub view_notes: usize,
     pub view_pinned: usize,
+    pub view_feedback: usize,
+    pub mask_keep_tool_uses: usize,
+    pub mask_min_free_tokens: Option<usize>,
+    pub cache_cold_after_secs: Option<u64>,
+    pub recall_similarity: f64,
+    pub disable_on_external_context: bool,
+    pub skill_dormant_sessions: usize,
+    pub dormant_after_days: i64,
+}
+
+impl Limits {
+    /// Idle time after which the prompt cache counts as expired: hosted
+    /// caches live minutes, a local server's until it needs the memory.
+    pub fn cache_cold_after(&self, local_server: bool) -> std::time::Duration {
+        std::time::Duration::from_secs(self.cache_cold_after_secs.unwrap_or(if local_server { 3_600 } else { 300 }))
+    }
 }
 
 impl Default for Limits {
@@ -144,6 +226,14 @@ impl Default for Limits {
             consolidate_at_compaction: true,
             view_notes: 8,
             view_pinned: 12,
+            view_feedback: 30,
+            mask_keep_tool_uses: 3,
+            mask_min_free_tokens: None,
+            cache_cold_after_secs: None,
+            recall_similarity: 0.8,
+            disable_on_external_context: false,
+            skill_dormant_sessions: 10,
+            dormant_after_days: 45,
         }
     }
 }
@@ -354,6 +444,14 @@ struct SessionInner {
     /// The agent has acted (used a tool) since the session began, so a
     /// further user message reacts to its work.
     acted: bool,
+    /// When the last model request of this process finished.
+    last_request: Option<std::time::Instant>,
+    /// Just-in-time deliveries already made, per agent session:
+    /// instruction files and note pointers (`recall`).
+    pub(crate) delivered: HashSet<(String, String)>,
+    /// Instructions loaded on demand: (session, label, text), oldest first,
+    /// for re-attachment after compaction.
+    pub(crate) instructions: Vec<(String, String, String)>,
 }
 
 impl SessionMemory {
@@ -379,6 +477,42 @@ impl SessionMemory {
 
     pub fn acted(&self) -> bool {
         self.inner.lock().unwrap().acted
+    }
+
+    /// A model request just finished (for cache-cold masking).
+    pub fn note_request(&self) {
+        self.inner.lock().unwrap().last_request = Some(std::time::Instant::now());
+    }
+
+    /// Time since the last model request of this process, if any.
+    pub fn since_last_request(&self) -> Option<std::time::Duration> {
+        self.inner.lock().unwrap().last_request.map(|t| t.elapsed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_request(&self, at: std::time::Instant) {
+        self.inner.lock().unwrap().last_request = Some(at);
+    }
+
+    /// Record a just-in-time delivery; false when it was already made.
+    pub(crate) fn deliver_once(&self, session: &str, key: &str) -> bool {
+        self.inner.lock().unwrap().delivered.insert((session.to_string(), key.to_string()))
+    }
+
+    /// Instructions this agent loaded on demand: (label, current text).
+    pub fn loaded_instructions(&self, session: &str) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .instructions
+            .iter()
+            .filter(|(s, _, _)| s == session)
+            .map(|(_, label, text)| (label.clone(), text.clone()))
+            .collect()
+    }
+
+    pub(crate) fn remember_instructions(&self, session: &str, label: &str, text: &str) {
+        self.inner.lock().unwrap().instructions.push((session.to_string(), label.to_string(), text.to_string()));
     }
 }
 
@@ -474,6 +608,15 @@ pub fn observe_tool(ctx: &crate::tools::ToolContext, name: &str, input: &serde_j
             event.data = serde_json::json!({"subagent_type": str_arg("subagent_type")});
             episodes::append(ctx, event);
         }
+        // Skill use, for learned skills' usage and dormancy.
+        "Skill" if ok => {
+            let skill = str_arg("skill");
+            if !skill.is_empty() {
+                let mut event = episodes::Event::new("skill", format!("used skill {skill}"));
+                event.data = serde_json::json!({"skill": skill});
+                episodes::append(ctx, event);
+            }
+        }
         "GoalUpdate" if ok && root_agent => {
             let compact = crate::tools::truncate_text(&input.to_string(), 800);
             episodes::append(ctx, episodes::Event::new("ledger", compact));
@@ -495,6 +638,13 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
     }
     let mut event = episodes::Event::new("command", format!("$ {}\n{}", crate::tools::truncate_text(command.trim(), 600), tail_chars(output, 400)));
     event.data = serde_json::json!({"command": crate::tools::truncate_text(command.trim(), 600), "exit": exit, "ok": ok});
+    // A failure's signature, so the same error can be recalled later.
+    if !ok {
+        if let Some((sig, text)) = recall::episode_fields(output) {
+            event.data["sig"] = serde_json::json!(sig);
+            event.data["sig_text"] = serde_json::json!(text);
+        }
+    }
     let Some(id) = episodes::append(ctx, event) else { return };
     if ok {
         if let Some((false, failed_id)) = &previous {

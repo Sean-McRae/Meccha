@@ -55,6 +55,7 @@ pub(crate) mod testkit;
 
 use super::capture::{self, BoxResolver, CaptureLinks};
 use super::dom::DomState;
+use super::input;
 use super::net;
 use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router, ROUTES};
@@ -294,6 +295,7 @@ async fn state_route(st: Arc<DaemonState>, req: Request) -> Response {
 
 /// The merged packages' actions and hooks on a daemon's [`Wiring`].
 pub fn wire_packages(w: &Wiring) {
+    wire_input(w);
     // WP1: the selector map of the last /state (`ActionCtx.index`, WP4's
     // marks and clip_index), and browser-use's state build for WP6's /tabs
     // (which fires the downloads watchdog, as browser-use's does).
@@ -309,8 +311,6 @@ pub fn wire_packages(w: &Wiring) {
             Ok(())
         })
     }));
-    // WP4: pyris_input's `screenshot`, replacing browser-use's.
-    w.add_action_source(Arc::new(|| vec![Arc::new(capture::shot::ScreenshotAction) as Arc<dyn Action>]));
     // WP6: the watchdogs, HAR and console capture of a new session, and
     // browser-use's BrowserStopEvent (the HAR write) inside the kill.
     w.add_on_start(Arc::new(|st, inst, har| {
@@ -330,7 +330,9 @@ pub fn link_packages(state: &Arc<DaemonState>) {
     // until WP1 sets one).
     net::set_state_hook(state, w.state_build());
     let project_dir = state.ext::<ControlState>().project_dir.lock().unwrap().clone();
-    capture::link(
+    // WP3's link_capture adds its resolver (synthetic indices for /shot's
+    // clip_index and marks) unless one is wired.
+    input::link_capture(
         state,
         CaptureLinks {
             index: Some(w.index(state)),
@@ -339,6 +341,78 @@ pub fn link_packages(state: &Arc<DaemonState>) {
             project_dir,
         },
     );
+}
+
+/// WP3's part of [`wire_packages`]: pyris_input's 24 registry actions
+/// (WP4's `screenshot` among them; after WP2's builtins, which they replace
+/// by name), `frame_act`, the stealth accumulator, `ensure_foreground`
+/// before every dispatch, its dialog handler and state, and `valid_keys`.
+fn wire_input(w: &Wiring) {
+    w.add_action_source(Arc::new(input::pyris_actions));
+    w.set_frame_act(Arc::new(|ctx: ActionCtx, name: String, params: Map<String, Value>| {
+        Box::pin(async move { input::frame_act(&ctx, &name, &params).await })
+    }));
+    w.set_stealth_scope(Arc::new(|fut: BoxFuture<'static, ()>| {
+        Box::pin(async move {
+            let acc = input::reset_stealth_timer();
+            acc.scope(fut).await;
+            acc.seconds()
+        })
+    }));
+    w.add_before_dispatch(Arc::new(|st: Arc<DaemonState>| {
+        Box::pin(async move {
+            if let Some(inst) = st.instance() {
+                if let Ok(page) = inst.focused_page().await {
+                    input::ensure_foreground(&page).await;
+                }
+            }
+        })
+    }));
+    w.add_on_start(Arc::new(|st: Arc<DaemonState>, inst: Arc<BrowserInstance>, _har| {
+        Box::pin(async move {
+            input::install_dialog_handler(&st, &inst);
+            // WP1's /state reports (and re-arms) WP3's dialog state.
+            st.ext::<DomState>().set_dialog_source(Arc::new(InputDialogs(Arc::downgrade(&st))));
+        })
+    }));
+    w.set_dialog(DialogHooks {
+        pending: Arc::new(|st: &DaemonState| {
+            st.instance().is_some_and(|inst| input::pending_dialog(st, &inst).is_some())
+        }),
+        clear: Arc::new(|st: &DaemonState| {
+            if let Some(inst) = st.instance() {
+                input::clear_pending_dialog(st, &inst);
+            }
+        }),
+    });
+    w.set_keys(Arc::new(|| input::valid_keys().into_iter().map(str::to_string).collect()));
+}
+
+/// WP3's dialog state as WP1's [`super::dom::selector_map::DialogSource`].
+struct InputDialogs(std::sync::Weak<DaemonState>);
+
+impl super::dom::selector_map::DialogSource for InputDialogs {
+    fn reassert(&self, st: Arc<DaemonState>) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            if let Some(inst) = st.instance() {
+                input::reassert_dialog_handler(&st, &inst);
+            }
+        })
+    }
+    fn pending(&self) -> Value {
+        self.read(input::pending_dialog)
+    }
+    fn last(&self) -> Value {
+        self.read(input::last_dialog)
+    }
+}
+
+impl InputDialogs {
+    fn read(&self, f: fn(&DaemonState, &Arc<BrowserInstance>) -> Option<Value>) -> Value {
+        let Some(st) = self.0.upgrade() else { return Value::Null };
+        let Some(inst) = st.instance() else { return Value::Null };
+        f(&st, &inst).unwrap_or(Value::Null)
+    }
 }
 
 /// The full daemon router: WP7's routes, every package's routes as they

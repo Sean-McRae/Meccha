@@ -35,7 +35,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),
     ("Context & memory", "/compact", "Summarize history to free context"),
-    ("Context & memory", "/memory [index|open|search|consolidate|inbox]", "Memory files, index, registers, and search"),
+    ("Context & memory", "/memory [index|open|search|consolidate|inbox|adopt]", "Memory files, index, registers, and search"),
     ("Context & memory", "/cost", "Show token usage for this session"),
     ("Code", "/diff [path]", "Show the working-tree diff"),
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
@@ -2188,7 +2188,7 @@ mod tests {
     fn subcommand_tables_match_usage_and_signatures() {
         assert_eq!(
             subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
-            "/memory [index|open|search <words>|consolidate|inbox]"
+            "/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]"
         );
         // Every literal in a registry signature's `a|b|c` list has a row in
         // the dispatcher's table, so the two cannot drift apart.

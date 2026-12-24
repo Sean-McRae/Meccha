@@ -93,7 +93,7 @@ fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
 /// open in `$VISUAL`/`$EDITOR`; lessons can be removed.
 fn memory_command(agent: &mut Agent, color: bool) {
     let cwd = agent.runtime.cwd.clone();
-    let lessons_file = evolve::lessons_path(&cwd);
+    let lessons_file = evolve::feedback_path(&cwd);
     let lessons = evolve::load_lessons(&cwd);
     // What loaded at startup, plus project files created since (by /init or
     // the model); those load from the next session.
@@ -150,7 +150,7 @@ fn memory_command(agent: &mut Agent, color: bool) {
         MemoryEntry::Lesson(lesson) => {
             let text = lesson.lesson.trim().to_string();
             let confirm = vec![
-                ("Yes, forget it".to_string(), "Removed from .meccha/lessons.jsonl".to_string()),
+                ("Yes, forget it".to_string(), "Removed from .meccha/memory/notes/feedback.md".to_string()),
                 ("No, keep it".to_string(), String::new()),
             ];
             let question = format!("Forget \"{}\"?", shorten(&text, 60));
@@ -163,7 +163,9 @@ fn memory_command(agent: &mut Agent, color: bool) {
                     // loaded at start are `- text` rows under "Learned
                     // lessons"; ones added since are `- Learned lesson: text`.
                     let added = format!("\n- Learned lesson: {text}\n");
-                    let loaded = format!("\n- {text}\n");
+                    let day = lesson.created_at.get(..10).unwrap_or("");
+                    let dated = format!("\n- {text} ({day})\n");
+                    let loaded = if agent.system_prompt.contains(&dated) { dated } else { format!("\n- {text}\n") };
                     agent.system_prompt = if agent.system_prompt.contains(&added) {
                         agent.system_prompt.replacen(&added, "\n", 1)
                     } else {
@@ -235,12 +237,13 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("search <words>", "Search notes and registers"),
     ("consolidate", "Merge learnings from this session"),
     ("inbox", "Memory proposals from subagents"),
+    ("adopt <skill>", "Adopt a learned-skill proposal"),
 ];
 
 /// `/tasks` subcommands.
 pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a background command")];
 
-/// `/memory [index|open|search <words>|consolidate|inbox]`.
+/// `/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
@@ -299,6 +302,21 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_note("The inbox is empty · subagents' memory proposals land here", color);
             } else {
                 out_memory_text(&text, color);
+            }
+        }
+        "adopt" => {
+            if rest.is_empty() {
+                let pending = memory::skills::pending_lines(&cwd);
+                if pending.is_empty() {
+                    out_note("No learned-skill proposals · /evolve proposes one after a fixed failure", color);
+                } else {
+                    out_memory_text(&format!("Learned-skill proposals:\n{}", pending.join("\n")), color);
+                }
+                return;
+            }
+            match memory::skills::adopt(&cwd, rest, true) {
+                Ok(path) => out_ok(&format!("Adopted {} · loads next session", nice_path(&path, &cwd)), color),
+                Err(err) => out_err(&format!("Could not adopt it: {err:#}"), color),
             }
         }
         _ => out_usage(&subcommand_usage("/memory", MEMORY_SUBCOMMANDS), color),
@@ -1830,26 +1848,35 @@ pub(crate) async fn handle_slash(
                 agent
                     .system_prompt
                     .push_str(&format!("\n- Learned lesson: {}\n", args.trim()));
-                out_ok("Remembered · saved to .meccha/lessons.jsonl", color);
+                out_ok("Remembered · saved to .meccha/memory/notes/feedback.md", color);
             }
         }
         "evolve" => {
+            // A learned skill rests on verified outcomes of this session: a
+            // failing command that later passed, or a verified criterion.
+            let mut evidence = crate::memory::skills::session_evidence(&agent.runtime.cwd, &agent.session_id);
+            if let Some(mission) = agent.state.mission.lock().unwrap().as_ref() {
+                evidence.extend(mission.criteria.iter().filter(|c| c.is_met()).map(|c| format!("criterion:{}", c.id)));
+            }
             if agent.messages.len() < 2 {
                 out_note("Nothing to learn from yet · finish a task first", color);
+            } else if evidence.is_empty() {
+                out_note("Nothing verified to learn from yet · a skill needs a failing command that later passed, or a verified criterion", color);
             } else {
                 out_note("Deriving a reusable skill from this session…", color);
                 let name = if args.trim().is_empty() { None } else { Some(args.trim()) };
                 match evolve::propose_skill(&agent.runtime, &agent.messages, name).await {
                     Ok((skill_name, markdown)) => {
-                        match evolve::save_skill(&agent.runtime.cwd, &skill_name, &markdown) {
+                        let trust = agent.state.memory.trust();
+                        match crate::memory::skills::propose(&agent.runtime.cwd, &skill_name, &markdown, &evidence, trust) {
                             Ok(path) => out_ok(
                                 &format!(
-                                    "Saved skill {skill_name} to {} · loads next session",
+                                    "Proposed skill {skill_name} in {} · /memory adopt {skill_name} to use it",
                                     nice_path(&path, &agent.runtime.cwd)
                                 ),
                                 color,
                             ),
-                            Err(err) => out_err(&format!("Could not save skill: {err:#}"), color),
+                            Err(err) => out_err(&format!("Could not save the skill proposal: {err:#}"), color),
                         }
                     }
                     Err(err) => out_err(&format!("Could not generate skill: {err:#}"), color),
