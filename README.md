@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.8.0-a78bfa?style=for-the-badge" alt="Version 0.8.0" />
+  <img src="https://img.shields.io/badge/version-v0.9.0-a78bfa?style=for-the-badge" alt="Version 0.9.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -50,7 +50,8 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 
 - **One native binary.** No runtime and no package manager at run time; the background daemon for unattended missions is the same binary and entirely optional. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
-- **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 26 built-in tools, plus MCP tools with deferred `ToolSearch` loading.
+- **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints, plus heavier tools (PTY terminals, monitors, a JavaScript tool runner, Python/Node REPLs, worktree isolation, best-of-N, desktop control) that wait behind `ToolSearch` until the model needs them, and MCP tools with the same deferred loading.
+- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as an indexed element list, click, type, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), stream the live page, and run a reflex loop that reacts to it. Logins persist in its profile. It is the Pyris-Browse contract ported to Rust, every endpoint and action as is, with no site or login restrictions; it finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. `help` returns the full contract.
 - **Interactive terminal UX.** A calm inline UI in the spirit of Claude Code: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
 - **Prompt polish.** Type however you like: before your message reaches the agent, Meccha restates it in the precise, field-expert terms of what you are asking, resolves "it" and "better" from the conversation, keeps every concrete detail, and turns anything it cannot resolve into an open question instead of a guess. Small asks stay small; your original goes along word for word. `/polish on|preview|off`; Esc sends as typed. See [Prompt polish](#prompt-polish).
 - **A researcher, not an oracle.** Agents never assume they know the latest technique: whenever the work depends on technique, tools, versions or the state of the art they research it (the whole internet, the machine, the swarm), build on the best prior work, reproduce before extending, and record sourced field notes that later sessions start from. Purely mechanical local work stays fast.
@@ -519,11 +520,11 @@ Meccha matches effort to the task: simple questions get a direct answer, and com
 
 ## Built-in tools
 
-Meccha exposes 29 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
+Meccha's built-in tools are listed below. The core set is always offered; the heavier tools further down are deferred and loaded through `ToolSearch` when the model asks for them (and on small context windows more of the set is deferred so the prompt stays small). MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred the same way; `ToolSearch` searches the full catalog.
 
 | Tool | Behavior |
 | --- | --- |
-| `Read` | Read text files with line numbers; supports `offset`/`limit`; refuses binary files and secret `.env` files |
+| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary and secret `.env` files), PDF pages, notebooks, images (crop, zoom, downscale) and docx/pptx/xlsx/odf |
 | `Write` | Create/overwrite files; stores a checkpoint; parent directories are created |
 | `Edit` | Exact string replacement with uniqueness checks and a diff; requires a prior `Read` of that file |
 | `MultiEdit` | Apply ordered exact edits to one file in one call; atomic on failure, one checkpoint, unified diff |
@@ -545,11 +546,21 @@ Meccha exposes 29 built-in tools. MCP tools are exposed alongside them as `mcp__
 | `ListMcpResourcesTool`, `ReadMcpResourceTool` | List/read resources across connected MCP servers |
 | `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
 | `Consult` | Ask a stronger configured model with the current context (present only when a different model is configured) |
-| `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred MCP tool schemas into context |
+| `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred tool schemas (built-in or MCP) into context |
+| `Browser` | A real Chrome over CDP with every Pyris-Browse endpoint and action: `navigate`, `state` (indexed elements), `click`, `input`, `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; `help` gives the full contract |
+| `History` | Search and quote the whole session log by citable id (`h:<session>:<n>`, `call:<id>`), including what compaction summarized |
+| `CodeMap` | A ranked map of a repository's definitions, for orientation in unfamiliar code |
+| `Terminal` (deferred) | Persistent PTY sessions; hand the keyboard to the user and back (Ctrl+]) |
+| `Monitor` (deferred) | Watch a command, file, glob, socket or background task, optionally until a line appears |
+| `Script` (deferred) | Run JavaScript (QuickJS) that calls the agent's tools through the permission engine |
+| `Repl` (deferred) | Persistent Python and Node sessions |
+| `Worktree`, `BestOf` (deferred) | Isolated git worktrees for subagents, with diff and checked merge; run N attempts and keep the one that passes |
+| `ContextStatus`, `Handoff` (deferred) | How full the context is; hand off to a fresh context with a written summary |
+| `Computer` (opt-in) | Desktop screenshots, mouse and keyboard (X11, Wayland, WSL/Windows, macOS) |
 
 Safety behavior:
 
-- `.env` files and binary files are refused by `Read`.
+- `.env` files and binary files are refused by `Read`; `Read` also handles PDFs, notebooks, images (crop, zoom) and office documents.
 - `Edit` and `MultiEdit` require the file to have been read in the session. `MultiEdit` writes nothing if any edit fails.
 - Large tool outputs are saved under the session `.files/` directory instead of flooding context.
 - `Bash` sets `MECCHA=1` and `MECCHA_SESSION_ID` for child processes.
