@@ -552,7 +552,7 @@ pub fn rehydrate_value(value: &Value) -> Value {
 /// world. Memory, the ledger, subagent prompts and questions never get a
 /// real value (the model would see it, or it would be stored).
 pub fn acts_on_world(tool: &str) -> bool {
-    matches!(tool, "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "WebFetch" | "Browser") || tool.starts_with("mcp__")
+    matches!(tool, "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "WebFetch" | "Browser" | "Terminal" | "Repl" | "Monitor") || tool.starts_with("mcp__")
 }
 
 #[cfg(test)]

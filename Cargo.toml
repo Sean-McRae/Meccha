@@ -27,9 +27,9 @@ futures-util = "=0.3.31"
 flate2 = "=1.1.11"
 globset = "=0.4.15"
 ignore = "=0.4.23"
-# Browser capture (WP4): JPEG decode of screencast frames; GIF/WebP/BMP so
-# /diff and /align read the files PIL would. Browser stream (WP5): PNG
-# encode of region crops.
+# Read: crop/zoom images; Computer: screenshots as PNG. Browser capture (WP4):
+# JPEG decode of screencast frames; GIF/WebP/BMP so /diff and /align read the
+# files PIL would. Browser stream (WP5): PNG encode of region crops.
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # Ordered maps: Pyris JSON key order is part of its contract.
 indexmap = { version = "=2.7.0", features = ["serde"] }
@@ -40,6 +40,8 @@ miniz_oxide = "=0.9.1"
 # Browser capture (WP4): PNG decode with the source colour type and tRNS kept
 # (PIL mode semantics), PNG encode.
 png = "=0.18.1"
+# Terminal: PTY sessions (Unix PTYs and Windows ConPTY) and their screens.
+portable-pty = "=0.9.0"
 # Browser randomness: profile dir suffixes, WindMouse jitter (seedable in tests).
 rand = "=0.10.5"
 regex = "=1.11.1"
@@ -47,8 +49,9 @@ regex = "=1.11.1"
 # tree via rustls.
 ring = { version = "=0.17.14", default-features = false }
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-# Browser reflex (WP5): sandboxed JavaScript (QuickJS) for the frame-speed policy a model writes.
-rquickjs = "=0.15.0"
+# Browser reflex (WP5): sandboxed JavaScript (QuickJS) for the frame-speed
+# policy a model writes. Script: the same engine calling Meccha tools.
+rquickjs = { version = "=0.15.0", features = ["std"] }
 rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }
 # Browser /decode (WP4): pure-Rust ZXing port (QR, DataMatrix, Aztec, PDF417, 1D).
 # 0.8.0: the last release whose regex requirement fits the regex pin above.
@@ -70,6 +73,7 @@ similar = "=2.6.0"
 thiserror = "=2.0.9"
 unicode-width = "=0.1.14"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "io-std", "signal", "time", "sync", "net"] }
+vt100 = "=0.18.1"
 uuid = { version = "=1.11.0", features = ["v4", "serde"] }
 walkdir = "=2.5.0"
 

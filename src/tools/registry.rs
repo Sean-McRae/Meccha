@@ -1,0 +1,883 @@
+//! Which tools a model sees up front, and the native tools that are loaded
+//! on demand.
+//!
+//! Every tool schema sent costs context on every request, and many visible
+//! tools make a model pick worse. So the core set stays small and the rest
+//! are *deferred*: ToolSearch's description lists them by name with one
+//! line each, and `ToolSearch(select:Name)` loads a schema for the rest of
+//! the session. A [`ToolProfile`] per model (from a model table via
+//! [`register_model_profile`], then `"tools"` in settings, optionally per
+//! model pattern) picks how much is loaded up front and whether code mode
+//! is on; [`resolve_profile`] layers them.
+//!
+//! A new native tool registers in one place: an [`ExtTool`] entry in
+//! [`EXT_TOOLS`] (schema, handler, permission access, catalog line). It is
+//! deferred by default; dispatch, input validation, the permission engine,
+//! ToolSearch and the tool list all pick it up from there. Any other tool
+//! (built-in or MCP) is moved out of the prompt with [`register_deferred`];
+//! [`search`] is ToolSearch's ranking.
+
+use super::{ToolContext, ToolOutcome};
+use crate::provider::ToolDef;
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
+
+/// What a call may do without asking, for the permission engine.
+pub enum Access {
+    /// Only reads (or only affects the agent's own context): never asks.
+    ReadOnly,
+    /// Decided exactly as this other call would be (e.g. a PTY that starts
+    /// a command is checked as `Bash` with that command).
+    Like(String, Value),
+    /// Needs approval as itself (allowed in bypass mode, asked otherwise).
+    Ask,
+}
+
+pub type Handler = for<'a> fn(&'a ToolContext, &'a Value) -> BoxFuture<'a, ToolOutcome>;
+
+/// A native tool outside the core set.
+pub struct ExtTool {
+    pub name: &'static str,
+    /// One line for the deferred catalog in ToolSearch's description.
+    pub summary: &'static str,
+    pub def: fn() -> ToolDef,
+    pub run: Handler,
+    pub access: fn(&Value) -> Access,
+    /// Safe to run concurrently with other read-only calls of one batch.
+    pub parallel: bool,
+    /// Offered only when the user turned it on (`"tools": {"enable": [...]}`).
+    pub opt_in: bool,
+    /// The transcript's verb and target for a call: `("Terminal", "start · python3")`.
+    pub label: fn(&Value) -> (String, String),
+}
+
+fn field(input: &Value, key: &str) -> String {
+    input.get(key).and_then(|v| v.as_str()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() > 60 {
+        format!("{}…", line.chars().take(59).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+/// `description`, else the first line of `code`.
+fn described(input: &Value, code: &str) -> String {
+    let d = field(input, "description");
+    if d.is_empty() { first_line(input.get(code).and_then(|v| v.as_str()).unwrap_or("")) } else { d }
+}
+
+fn joined(parts: &[String]) -> String {
+    parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" · ")
+}
+
+/// The transcript's verb and target for an extension tool call.
+pub fn label(name: &str, input: &Value) -> Option<(String, String)> {
+    find(name).map(|t| (t.label)(input))
+}
+
+macro_rules! handler {
+    ($path:path) => {{
+        fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+            Box::pin($path(ctx, input))
+        }
+        run as Handler
+    }};
+}
+
+/// Every native tool outside the core set. Add new tools here.
+pub static EXT_TOOLS: &[ExtTool] = &[
+    ExtTool {
+        name: "Terminal",
+        summary: "interactive PTY sessions (REPLs, TUIs, git rebase -i, prompts) with keys, screens and handover to the user",
+        def: super::terminal::tool_def,
+        run: handler!(super::terminal::run),
+        access: super::terminal::access,
+        parallel: false,
+        opt_in: false,
+        label: |i| {
+            let action = field(i, "action");
+            let target = match action.as_str() {
+                "start" => { let c = field(i, "command"); if c.is_empty() { "shell".into() } else { c } }
+                "write" | "paste" => { let keys: Vec<String> = i.get("keys").and_then(|k| k.as_array()).map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default(); joined(&[field(i, "id"), first_line(i.get("text").and_then(|v| v.as_str()).unwrap_or("")), keys.join(" ")]) }
+                _ => field(i, "id"),
+            };
+            ("Terminal".into(), joined(&[action, target]))
+        },
+    },
+    ExtTool {
+        name: "Monitor",
+        summary: "stream lines from a command, a log file, file changes or a socket to you as events instead of polling",
+        def: super::monitor::tool_def,
+        run: handler!(super::monitor::run),
+        access: super::monitor::access,
+        parallel: false,
+        opt_in: false,
+        label: |i| ("Monitor".into(), ["command", "file", "watch", "socket", "task_id"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()),
+    },
+    ExtTool {
+        name: "Script",
+        summary: "run JavaScript that calls Meccha tools (read, grep, bash, edit, ...) and returns only the part you need",
+        def: super::script::tool_def,
+        run: handler!(super::script::run),
+        access: |_| Access::ReadOnly,
+        parallel: false,
+        opt_in: false,
+        label: |i| ("Script".into(), described(i, "code")),
+    },
+    ExtTool {
+        name: "Repl",
+        summary: "persistent Python and Node sessions whose variables and imports survive between calls",
+        def: super::repl::tool_def,
+        run: handler!(super::repl::run),
+        access: super::repl::access,
+        parallel: false,
+        opt_in: false,
+        label: |i| {
+            let lang = if field(i, "language").starts_with('n') || field(i, "language").starts_with('j') { "Node" } else { "Python" };
+            let action = field(i, "action");
+            (lang.into(), if action.is_empty() || action == "exec" { described(i, "code") } else { action })
+        },
+    },
+    ExtTool {
+        name: "Worktree",
+        summary: "list, diff, merge or discard the git worktrees of isolated subagents (Agent isolation=worktree)",
+        def: super::worktree::worktree_tool_def,
+        run: handler!(super::worktree::worktree_tool),
+        access: super::worktree::worktree_access,
+        parallel: false,
+        opt_in: false,
+        label: |i| ("Worktree".into(), joined(&[field(i, "action"), field(i, "id")])),
+    },
+    ExtTool {
+        name: "BestOf",
+        summary: "run n isolated attempts at one task in parallel, check each with a command, keep the best",
+        def: super::worktree::best_of_def,
+        run: handler!(super::worktree::best_of),
+        access: |_| Access::Ask,
+        parallel: false,
+        opt_in: false,
+        label: |i| (format!("Best of {}", i.get("n").and_then(|n| n.as_u64()).unwrap_or(2).clamp(2, 4)), described(i, "prompt")),
+    },
+    ExtTool {
+        name: "ContextStatus",
+        summary: "tokens used and left in your context window, the biggest tool results, and clearing them",
+        def: super::context_tools::status_def,
+        run: handler!(super::context_tools::status),
+        access: |_| Access::ReadOnly,
+        parallel: true,
+        opt_in: false,
+        label: |_| ("Context".into(), String::new()),
+    },
+    ExtTool {
+        name: "Handoff",
+        summary: "end this context window on purpose with your own summary and continue in a fresh one",
+        def: super::context_tools::handoff_def,
+        run: handler!(super::context_tools::handoff),
+        access: |_| Access::ReadOnly,
+        parallel: false,
+        opt_in: false,
+        label: |_| ("Handoff".into(), String::new()),
+    },
+    ExtTool {
+        name: "Computer",
+        summary: "desktop control: screenshots, mouse and keyboard (X11, Wayland, WSL, macOS)",
+        def: super::computer::tool_def,
+        run: handler!(super::computer::run),
+        access: super::computer::access,
+        parallel: false,
+        opt_in: true,
+        label: |i| {
+            let action = field(i, "action");
+            let at = match (i.get("x").and_then(|v| v.as_i64()), i.get("y").and_then(|v| v.as_i64())) {
+                (Some(x), Some(y)) => format!("{x}, {y}"),
+                _ => String::new(),
+            };
+            ("Computer".into(), joined(&[action, at, first_line(&field(i, "text")), field(i, "keys")]))
+        },
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static ExtTool> {
+    EXT_TOOLS.iter().find(|t| t.name == name)
+}
+
+/// Every extension tool's schema (for the catalog and input validation).
+pub fn ext_defs() -> Vec<ToolDef> {
+    EXT_TOOLS.iter().map(|t| (t.def)()).collect()
+}
+
+pub async fn dispatch(ctx: &ToolContext, tool: &ExtTool, input: &Value) -> ToolOutcome {
+    if tool.opt_in && !settings(ctx).enabled(tool.name) {
+        return ToolOutcome::err(format!(
+            "{} is off. It is opt-in: the user turns it on with \"tools\": {{\"enable\": [\"{}\"]}} in settings.json. Continue without it.",
+            tool.name, tool.name
+        ));
+    }
+    (tool.run)(ctx, input).await
+}
+
+/// The call the permission engine should decide instead of this one.
+pub fn permission_alias(tool: &str, input: &Value) -> Option<(String, Value)> {
+    match (find(tool)?.access)(input) {
+        Access::Like(name, value) => Some((name, value)),
+        _ => None,
+    }
+}
+
+/// Extension calls that only read.
+pub fn is_read_only(tool: &str, input: &Value) -> bool {
+    find(tool).is_some_and(|t| matches!((t.access)(input), Access::ReadOnly))
+}
+
+pub fn parallel_safe(tool: &str) -> bool {
+    find(tool).is_some_and(|t| t.parallel)
+}
+
+// ───────────────────────────── Profiles ─────────────────────────────
+
+/// One model's tool profile: how much is loaded up front, what is loaded
+/// or deferred on top, and whether code mode (Script) is on. The same shape
+/// serves `"tools"` in settings.json, each `"tools.models"` entry, and the
+/// `tools` section of a model table ([`register_model_profile`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolProfile {
+    /// `lean` (a small core; the rest deferred), `standard` (the default:
+    /// the usual tools, newer ones deferred) or `full` (everything loaded).
+    #[serde(default, alias = "profile", alias = "default_set", skip_serializing_if = "Option::is_none")]
+    pub default_set: Option<String>,
+    /// Tools loaded up front whatever the set (e.g. `["Terminal"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub load: Vec<String>,
+    /// Tools kept out of the prompt until ToolSearch loads them.
+    #[serde(default, alias = "defer", skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<String>,
+    /// Code mode: `true` loads Script up front, `false` hides it, unset
+    /// leaves it deferred like the other extension tools.
+    #[serde(default, alias = "script", alias = "script_mode", skip_serializing_if = "Option::is_none")]
+    pub script_mode: Option<bool>,
+}
+
+impl ToolProfile {
+    /// `other` over `self`: its set and script mode win when given, and a
+    /// tool it loads (defers) stops being deferred (loaded).
+    pub fn merge(&mut self, other: &ToolProfile) {
+        if other.default_set.is_some() {
+            self.default_set = other.default_set.clone();
+        }
+        if other.script_mode.is_some() {
+            self.script_mode = other.script_mode;
+        }
+        let has = |list: &[String], name: &str| list.iter().any(|t| t.eq_ignore_ascii_case(name));
+        self.deferred.retain(|t| !has(&other.load, t));
+        self.load.retain(|t| !has(&other.deferred, t));
+        for t in &other.load {
+            if !has(&self.load, t) {
+                self.load.push(t.clone());
+            }
+        }
+        for t in &other.deferred {
+            if !has(&self.deferred, t) {
+                self.deferred.push(t.clone());
+            }
+        }
+    }
+}
+
+/// `"tools": {…}` in settings.json: a profile for every model, opt-in
+/// tools turned on, and per-model-pattern profiles over it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSettings {
+    #[serde(flatten)]
+    pub base: ToolProfile,
+    /// Opt-in tools turned on (e.g. `["Computer"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enable: Vec<String>,
+    /// A model-name pattern (`*` wildcards, case-insensitive) → its profile,
+    /// applied over `base`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ToolProfile>,
+}
+
+impl ToolSettings {
+    pub fn merge(&mut self, other: ToolSettings) {
+        self.base.merge(&other.base);
+        self.enable.extend(other.enable);
+        for (pattern, profile) in other.models {
+            self.models.entry(pattern).or_default().merge(&profile);
+        }
+    }
+
+    pub fn enabled(&self, tool: &str) -> bool {
+        self.enable.iter().any(|t| t.eq_ignore_ascii_case(tool))
+    }
+
+    /// The profile in force for `model`; see [`resolve_profile`].
+    pub fn resolve(&self, model: &str) -> Profile {
+        resolve_profile(self, model)
+    }
+}
+
+/// Tools deferred for every model by other parts of Meccha, with their
+/// catalog lines.
+static DEFERRED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+/// Per-model profiles from a model table: (name pattern, profile).
+static MODEL_PROFILES: std::sync::RwLock<Vec<(String, ToolProfile)>> = std::sync::RwLock::new(Vec::new());
+
+/// Keep a tool (built-in, extension or MCP) out of every model's prompt
+/// until ToolSearch loads it, listed in the catalog by its description's
+/// first sentence. Call at startup: the tool list should not change while a
+/// conversation's prompt is cached. A profile's `load` still wins.
+pub fn register_deferred(def: &ToolDef) {
+    let mut list = DEFERRED.write().unwrap();
+    if !list.iter().any(|(name, _)| name == &def.name) {
+        list.push((def.name.clone(), first_sentence(&def.description)));
+    }
+}
+
+/// A model table's tool profile for models matching `pattern` (`*`
+/// wildcards, case-insensitive). Settings from the user apply over it.
+/// Registering a pattern again replaces its profile.
+pub fn register_model_profile(pattern: &str, profile: ToolProfile) {
+    let mut list = MODEL_PROFILES.write().unwrap();
+    list.retain(|(p, _)| !p.eq_ignore_ascii_case(pattern));
+    list.push((pattern.to_string(), profile));
+}
+
+fn model_matches(pattern: &str, model: &str) -> bool {
+    crate::permissions::wildcard_match(&pattern.to_ascii_lowercase(), &model.to_ascii_lowercase())
+}
+
+/// The profile for `model`, lowest precedence first: the built-in
+/// `standard` set and tools registered as deferred, the model table's
+/// matching profiles, the user's `"tools"` settings, then the user's
+/// matching `"tools.models"` entries.
+pub fn resolve_profile(settings: &ToolSettings, model: &str) -> Profile {
+    let mut merged = ToolProfile { deferred: DEFERRED.read().unwrap().iter().map(|(n, _)| n.clone()).collect(), ..ToolProfile::default() };
+    for (pattern, profile) in MODEL_PROFILES.read().unwrap().iter() {
+        if model_matches(pattern, model) {
+            merged.merge(profile);
+        }
+    }
+    merged.merge(&settings.base);
+    for (pattern, profile) in &settings.models {
+        if model_matches(pattern, model) {
+            merged.merge(profile);
+        }
+    }
+    Profile {
+        kind: ProfileKind::parse(merged.default_set.as_deref()),
+        chosen: merged.default_set.is_some(),
+        load: merged.load,
+        defer: merged.deferred,
+        enable: settings.enable.clone(),
+        script_mode: merged.script_mode,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileKind {
+    Lean,
+    Standard,
+    Full,
+}
+
+impl ProfileKind {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("lean") | Some("small") | Some("minimal") => ProfileKind::Lean,
+            Some("full") | Some("all") => ProfileKind::Full,
+            _ => ProfileKind::Standard,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProfileKind::Lean => "lean",
+            ProfileKind::Standard => "standard",
+            ProfileKind::Full => "full",
+        }
+    }
+}
+
+/// The tools loaded up front by the lean profile; everything else waits
+/// for ToolSearch.
+const LEAN_CORE: &[&str] = &[
+    "Read", "Write", "Edit", "Bash", "BashOutput", "TaskStop", "Glob", "Grep", "WebFetch", "WebSearch",
+    "Agent", "AgentWait", "TodoWrite", "GoalUpdate", "AskUserQuestion", "Skill", "ToolSearch",
+    "EnterPlanMode", "ExitPlanMode", "Wait", "Board",
+];
+
+/// Most of the context window the up-front tool schemas may take, in
+/// percent, before an unchosen `standard` set gives way to `lean` (the
+/// share at which Claude Code starts deferring tools to its tool search).
+const TOOL_BUDGET_PERCENT: usize = 10;
+
+/// Rough token count of a tool's schema as the model receives it.
+fn schema_tokens(def: &ToolDef) -> usize {
+    (def.name.len() + def.description.len() + def.input_schema.to_string().len()) / 4
+}
+
+/// Never deferred: without them nothing else can be found or used.
+const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
+
+/// A resolved profile: answers "is this tool offered" and "is it deferred".
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub kind: ProfileKind,
+    /// Whether a model table or the user named the set (`defaultSet`); if
+    /// not, a small window may switch `standard` to `lean`.
+    pub chosen: bool,
+    pub load: Vec<String>,
+    pub defer: Vec<String>,
+    pub enable: Vec<String>,
+    pub script_mode: Option<bool>,
+}
+
+impl Profile {
+    fn listed(list: &[String], name: &str) -> bool {
+        list.iter().any(|t| t.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether `name` is offered at all (opt-in tools need turning on;
+    /// code mode off hides Script).
+    pub fn offered(&self, name: &str) -> bool {
+        if name == "Script" && self.script_mode == Some(false) {
+            return false;
+        }
+        match find(name) {
+            Some(tool) if tool.opt_in => Self::listed(&self.enable, name) || Self::listed(&self.load, name),
+            _ => true,
+        }
+    }
+
+    /// Whether `name` is deferred (left out of the tool list until loaded).
+    pub fn deferred(&self, name: &str) -> bool {
+        if ALWAYS.contains(&name) {
+            return false;
+        }
+        if Self::listed(&self.load, name) || (name == "Script" && self.script_mode == Some(true)) {
+            return false;
+        }
+        if Self::listed(&self.defer, name) {
+            return true;
+        }
+        if name.starts_with("mcp__") {
+            return false; // MCP keeps its own size rule (see Agent::tool_definitions)
+        }
+        let ext = find(name).is_some();
+        match self.kind {
+            ProfileKind::Full => false,
+            ProfileKind::Standard => ext,
+            ProfileKind::Lean => ext || !LEAN_CORE.contains(&name),
+        }
+    }
+}
+
+pub fn settings(ctx: &ToolContext) -> &ToolSettings {
+    &ctx.runtime.loaded.settings.tools
+}
+
+fn catalog_line(def: &ToolDef) -> String {
+    if let Some(tool) = find(&def.name) {
+        return tool.summary.to_string();
+    }
+    if let Some((_, line)) = DEFERRED.read().unwrap().iter().find(|(n, _)| n == &def.name) {
+        return line.clone();
+    }
+    first_sentence(&def.description)
+}
+
+/// The tool list for one model request: every tool the profile loads up
+/// front plus the deferred ones ToolSearch loaded, with the deferred
+/// catalog appended to ToolSearch's description (fixed for the profile, so
+/// the cached prompt never changes because of it). When nobody chose the
+/// set and the standard one would take more than [`TOOL_BUDGET_PERCENT`]
+/// of `context_window`, the lean set is used instead.
+pub fn offered_defs(all: Vec<ToolDef>, tools: &ToolSettings, model: &str, loaded: &HashSet<String>, sandboxed: bool, context_window: usize) -> Vec<ToolDef> {
+    let mut profile = tools.resolve(model);
+    if !profile.chosen && profile.kind == ProfileKind::Standard && context_window > 0 {
+        let up_front: usize = all.iter().filter(|d| profile.offered(&d.name) && !profile.deferred(&d.name)).map(schema_tokens).sum();
+        if up_front * 100 > context_window * TOOL_BUDGET_PERCENT {
+            profile.kind = ProfileKind::Lean;
+        }
+    }
+    let mut catalog: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for mut def in all {
+        if !profile.offered(&def.name) {
+            continue;
+        }
+        if profile.deferred(&def.name) {
+            catalog.push(format!("{} — {}", def.name, catalog_line(&def)));
+            if !loaded.contains(&def.name) {
+                continue;
+            }
+        }
+        if def.name == "Bash" && sandboxed {
+            super::sandbox::add_bash_parameter(&mut def);
+        }
+        out.push(def);
+    }
+    if !catalog.is_empty() {
+        if let Some(search) = out.iter_mut().find(|d| d.name == "ToolSearch") {
+            search.description.push_str("\n\nDeferred tools (not in your tool list until loaded; load with select:Name, then call them):\n- ");
+            search.description.push_str(&catalog.join("\n- "));
+        }
+    }
+    out
+}
+
+/// Everything ToolSearch can find for this agent: the native tools its
+/// profile offers and the MCP tools.
+pub fn catalog(ctx: &ToolContext) -> Vec<ToolDef> {
+    let profile = settings(ctx).resolve(&ctx.runtime.model);
+    let mut all: Vec<ToolDef> = super::builtin_tool_defs().into_iter().filter(|d| profile.offered(&d.name)).collect();
+    all.extend(ctx.runtime.mcp.tool_defs());
+    all
+}
+
+/// Rank `catalog` against a ToolSearch query: `select:A,B` picks by exact
+/// name; other words score by name (high) and description (low) matches.
+/// Returns at most `max_results`, best first.
+pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<ToolDef> {
+    let query = query.trim();
+    let lower = query.to_ascii_lowercase();
+    let direct: Vec<&str> = query.strip_prefix("select:").map(|rest| rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    let terms: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|s| !s.is_empty()).collect();
+    let mut scored: Vec<(usize, ToolDef)> = Vec::new();
+    for def in catalog {
+        let name = def.name.to_ascii_lowercase();
+        let description = def.description.to_ascii_lowercase();
+        let mut score = 0usize;
+        if direct.iter().any(|want| *want == def.name || want.eq_ignore_ascii_case(&def.name)) {
+            score += 1000;
+        }
+        if name == lower {
+            score += 500;
+        }
+        if name.contains(&lower) {
+            score += 100;
+        }
+        for term in &terms {
+            if name.contains(term) {
+                score += 12;
+            }
+            if description.contains(term) {
+                score += 3;
+            }
+        }
+        if score > 0 {
+            scored.push((score, def));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.into_iter().take(max_results).map(|(_, def)| def).collect()
+}
+
+fn first_sentence(text: &str) -> String {
+    let end = text.find(". ").map(|i| i + 1).unwrap_or(text.len());
+    let sentence = &text[..end];
+    if sentence.chars().count() > 120 {
+        format!("{}…", sentence.chars().take(119).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
+}
+
+// ───────────────────────────── Notices ─────────────────────────────
+
+/// Messages for an agent from things running on its behalf (monitor
+/// events, a terminal program that exited), delivered before its next
+/// model call the way `<agent-report>` messages are.
+static NOTICES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn changed() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+/// Wake whoever waits on [`wait_for`] (a notice arrived or a blocker ended).
+pub fn bump() {
+    changed().send_modify(|n| *n = n.wrapping_add(1));
+}
+
+pub fn post_notice(session: &str, text: String) {
+    NOTICES.lock().unwrap().push((session.to_string(), text));
+    bump();
+}
+
+pub fn has_notices(session: &str) -> bool {
+    NOTICES.lock().unwrap().iter().any(|(s, _)| s == session)
+}
+
+pub fn take_notices(session: &str) -> Vec<String> {
+    let mut guard = NOTICES.lock().unwrap();
+    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *guard).into_iter().partition(|(s, _)| s == session);
+    *guard = kept;
+    taken.into_iter().map(|(_, text)| text).collect()
+}
+
+/// True while something the agent asked to hear back from is pending (a
+/// monitor with `until`): its turn does not end yet.
+pub fn blocking(session: &str) -> bool {
+    super::monitor::pending_until(session)
+}
+
+/// Wait until `session` has a notice or nothing blocks its turn any more.
+pub async fn wait_for(session: &str) {
+    let mut rx = changed().subscribe();
+    loop {
+        if has_notices(session) || !blocking(session) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// TaskStop for ids owned by extension tools (monitors, terminals, REPLs).
+pub fn stop_task(id: &str) -> Option<String> {
+    super::monitor::stop(id)
+        .or_else(|| super::terminal::stop(id))
+        .or_else(|| super::repl::stop(id))
+}
+
+/// Per-session counters for ids such as `term_1`, `mon_2`.
+pub fn next_id(prefix: &str) -> String {
+    static COUNTERS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+    let mut guard = COUNTERS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    let n = map.entry(prefix.to_string()).or_insert(0);
+    *n += 1;
+    format!("{prefix}_{n}")
+}
+
+/// Run one tool call with the same checks the agent loop applies (the
+/// PreToolUse hook, the permission engine and, when someone can answer, a
+/// permission dialog), then the PostToolUse hook. For tools that call
+/// other tools (Script, BestOf).
+pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
+    use crate::permissions::Decision;
+    use crate::ui::PermissionChoice;
+    let mode = ctx.permissions.current_mode().to_string();
+    let id = format!("toolu_nested_{}", uuid::Uuid::new_v4().simple());
+    let mut input = input.clone();
+    let pre = ctx
+        .runtime
+        .hooks
+        .run("PreToolUse", &ctx.session_id, &mode, &crate::hooks::tool_payload(name, &input, &id), Some(name))
+        .await;
+    if pre.denied() {
+        return ToolOutcome::err(format!("Blocked by PreToolUse hook: {}", pre.denial_reason()));
+    }
+    if let Some(updated) = &pre.updated_input {
+        input = updated.clone();
+    }
+    let mut decision = ctx.permissions.check(name, &input);
+    if pre.permission_decision.as_deref() == Some("allow") && matches!(decision, Decision::Ask(_)) {
+        decision = Decision::Allow;
+    }
+    match decision {
+        Decision::Allow => {}
+        Decision::Deny(reason) => return ToolOutcome::err(format!("Permission denied: {reason}")),
+        Decision::Ask(reason) => {
+            if !ctx.interactive {
+                return ToolOutcome::err(format!(
+                    "Permission denied for {name} ({reason}): this session cannot ask the user for approval. Do not retry it; continue without it."
+                ));
+            }
+            if let Some(tx) = &ctx.event_tx {
+                let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
+            }
+            let choice = ctx.prompter.ask_permission(name, &input, &reason);
+            if let Some(tx) = &ctx.event_tx {
+                let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
+            }
+            match choice {
+                PermissionChoice::Allow => {}
+                PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &input),
+                PermissionChoice::DenyWithFeedback(feedback) => return ToolOutcome::err(crate::ui::denial_message(name, Some(&feedback))),
+                _ => return ToolOutcome::err(crate::ui::denial_message(name, None)),
+            }
+        }
+    }
+    let outcome = super::execute_tool(ctx, name, &input).await;
+    let event = if outcome.is_error { "PostToolUseFailure" } else { "PostToolUse" };
+    let payload = json!({
+        "tool_name": name,
+        "tool_input": input,
+        "tool_use_id": id,
+        "tool_response": {"output": outcome.output, "is_error": outcome.is_error},
+    });
+    let _ = ctx.runtime.hooks.run(event, &ctx.session_id, &mode, &payload, Some(name)).await;
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defs() -> Vec<ToolDef> {
+        super::super::builtin_tool_defs()
+    }
+
+    #[test]
+    fn standard_profile_keeps_the_usual_tools_and_defers_the_new_ones() {
+        let settings = ToolSettings::default();
+        let offered = offered_defs(defs(), &settings, "any-model", &HashSet::new(), false, 200_000);
+        let names: Vec<&str> = offered.iter().map(|d| d.name.as_str()).collect();
+        for core in ["Read", "Edit", "Bash", "MultiEdit", "NotebookEdit", "TaskCreate", "ToolSearch"] {
+            assert!(names.contains(&core), "{core} missing from {names:?}");
+        }
+        for ext in ["Terminal", "Monitor", "Script", "Repl", "ContextStatus", "Computer"] {
+            assert!(!names.contains(&ext), "{ext} should be deferred");
+        }
+        let search = offered.iter().find(|d| d.name == "ToolSearch").unwrap();
+        assert!(search.description.contains("Terminal — interactive PTY"), "{}", search.description);
+        // Opt-in tools are not even listed until turned on.
+        assert!(!search.description.contains("Computer"), "{}", search.description);
+    }
+
+    #[test]
+    fn loading_a_deferred_tool_adds_it_and_keeps_the_catalog_stable() {
+        let settings = ToolSettings::default();
+        let before = offered_defs(defs(), &settings, "m", &HashSet::new(), false, 200_000);
+        let loaded: HashSet<String> = ["Terminal".to_string()].into();
+        let after = offered_defs(defs(), &settings, "m", &loaded, false, 200_000);
+        assert!(after.iter().any(|d| d.name == "Terminal"));
+        let desc = |v: &[ToolDef]| v.iter().find(|d| d.name == "ToolSearch").unwrap().description.clone();
+        assert_eq!(desc(&before), desc(&after), "the catalog must not change when a tool loads");
+    }
+
+    #[test]
+    fn lean_and_full_profiles_and_per_model_overrides() {
+        let settings: ToolSettings = serde_json::from_value(json!({
+            "profile": "standard",
+            "enable": ["Computer"],
+            "models": {
+                "*tiny*": {"profile": "lean"},
+                "big-*": {"profile": "full", "defer": ["Computer"]},
+                "coder-*": {"load": ["Script"]}
+            }
+        }))
+        .unwrap();
+        let names = |model: &str| -> Vec<String> { offered_defs(defs(), &settings, model, &HashSet::new(), false, 200_000).into_iter().map(|d| d.name).collect() };
+        let lean = names("my-TINY-model");
+        assert!(lean.contains(&"Read".to_string()) && lean.contains(&"Bash".to_string()));
+        assert!(!lean.contains(&"MultiEdit".to_string()) && !lean.contains(&"TaskCreate".to_string()), "{lean:?}");
+        let full = names("big-1");
+        assert!(full.contains(&"Terminal".to_string()) && full.contains(&"Repl".to_string()));
+        assert!(!full.contains(&"Computer".to_string()), "defer wins for this model");
+        let coder = names("coder-7b");
+        assert!(coder.contains(&"Script".to_string()) && !coder.contains(&"Terminal".to_string()), "{coder:?}");
+        // Computer is enabled, so it is in the catalog.
+        let all = offered_defs(defs(), &settings, "other", &HashSet::new(), false, 200_000);
+        assert!(all.iter().find(|d| d.name == "ToolSearch").unwrap().description.contains("Computer — desktop"));
+    }
+
+    #[test]
+    fn script_mode_is_per_model_and_table_profiles_sit_under_user_settings() {
+        // A model table says code mode for one family and lean for another.
+        register_model_profile("registry-test-coder-*", ToolProfile { script_mode: Some(true), ..ToolProfile::default() });
+        register_model_profile("registry-test-small-*", ToolProfile { default_set: Some("lean".into()), deferred: vec!["Edit".into()], ..ToolProfile::default() });
+        let names = |settings: &ToolSettings, model: &str| -> Vec<String> { offered_defs(defs(), settings, model, &HashSet::new(), false, 200_000).into_iter().map(|d| d.name).collect() };
+        let none = ToolSettings::default();
+        assert!(names(&none, "registry-test-coder-1").contains(&"Script".to_string()));
+        assert!(!names(&none, "other-model").contains(&"Script".to_string()), "deferred elsewhere");
+        let small = names(&none, "registry-test-small-3b");
+        assert!(!small.contains(&"Edit".to_string()) && !small.contains(&"MultiEdit".to_string()), "{small:?}");
+        // The user's settings win over the table.
+        let user: ToolSettings = serde_json::from_value(json!({"scriptMode": false, "models": {"registry-test-small-*": {"load": ["Edit"]}}})).unwrap();
+        assert!(!names(&user, "registry-test-coder-1").contains(&"Script".to_string()), "code mode off hides Script");
+        let search = offered_defs(defs(), &user, "registry-test-coder-1", &HashSet::new(), false, 200_000).into_iter().find(|d| d.name == "ToolSearch").unwrap();
+        assert!(!search.description.contains("Script —"), "and drops it from the catalog");
+        assert!(names(&user, "registry-test-small-3b").contains(&"Edit".to_string()));
+        // The settings shape round-trips with the same keys.
+        let back = serde_json::to_value(&user).unwrap();
+        assert_eq!(back["scriptMode"], false);
+    }
+
+    #[test]
+    fn registered_deferred_tools_leave_the_prompt_and_stay_searchable() {
+        let heavy = ToolDef::new("RegistryTestHeavy", "A heavy tool for tests. It has a long schema.", json!({"type": "object", "properties": {}}));
+        register_deferred(&heavy);
+        register_deferred(&heavy); // idempotent
+        let mut all = defs();
+        all.push(heavy.clone());
+        let settings = ToolSettings::default();
+        let offered = offered_defs(all.clone(), &settings, "m", &HashSet::new(), false, 200_000);
+        assert!(!offered.iter().any(|d| d.name == "RegistryTestHeavy"));
+        let search_desc = &offered.iter().find(|d| d.name == "ToolSearch").unwrap().description;
+        assert_eq!(search_desc.matches("RegistryTestHeavy — A heavy tool for tests.").count(), 1, "{search_desc}");
+        let loaded: HashSet<String> = ["RegistryTestHeavy".to_string()].into();
+        assert!(offered_defs(all.clone(), &settings, "m", &loaded, false, 200_000).iter().any(|d| d.name == "RegistryTestHeavy"));
+        // A profile's load wins over the registration.
+        let load: ToolSettings = serde_json::from_value(json!({"load": ["RegistryTestHeavy"]})).unwrap();
+        assert!(offered_defs(all.clone(), &load, "m", &HashSet::new(), false, 200_000).iter().any(|d| d.name == "RegistryTestHeavy"));
+        // ToolSearch ranking: exact select first, then name and description words.
+        let found = search(all.clone(), "select:RegistryTestHeavy,Terminal", 5);
+        let mut top: Vec<&str> = found.iter().take(2).map(|d| d.name.as_str()).collect();
+        top.sort();
+        assert_eq!(top, ["RegistryTestHeavy", "Terminal"]);
+        let pty = search(all, "pty session interactive", 3);
+        assert_eq!(pty.first().map(|d| d.name.as_str()), Some("Terminal"));
+    }
+
+    #[test]
+    fn every_extension_tool_has_a_valid_schema_and_access() {
+        for tool in EXT_TOOLS {
+            let def = (tool.def)();
+            assert_eq!(def.name, tool.name);
+            assert_eq!(def.input_schema["type"], "object", "{}", tool.name);
+            assert!(!tool.summary.is_empty());
+            let _ = (tool.access)(&json!({}));
+        }
+    }
+
+    #[test]
+    fn transcript_labels_name_the_action_and_target() {
+        let l = |name: &str, input: Value| label(name, &input).unwrap();
+        assert_eq!(l("Terminal", json!({"action": "start", "command": "python3 -i"})), ("Terminal".into(), "start · python3 -i".into()));
+        assert_eq!(l("Terminal", json!({"action": "write", "id": "term_1", "text": "x = 1\n", "keys": ["enter"]})), ("Terminal".into(), "write · term_1 · x = 1 · enter".into()));
+        assert_eq!(l("Repl", json!({"code": "import pandas as pd\ndf = pd.read_csv('a')"})), ("Python".into(), "import pandas as pd".into()));
+        assert_eq!(l("Monitor", json!({"command": "npm run dev", "until": "ready"})).1, "npm run dev");
+        assert_eq!(l("BestOf", json!({"n": 3, "prompt": "fix the flaky test"})), ("Best of 3".into(), "fix the flaky test".into()));
+        assert_eq!(l("Computer", json!({"action": "click", "x": 10, "y": 20})).1, "click · 10, 20");
+        assert!(label("Read", &json!({})).is_none());
+    }
+
+    #[test]
+    fn a_small_window_gets_the_lean_set_unless_a_set_was_chosen() {
+        let names = |settings: &ToolSettings, window: usize| -> Vec<String> { offered_defs(defs(), settings, "registry-window-model", &HashSet::new(), false, window).into_iter().map(|d| d.name).collect() };
+        let default = ToolSettings::default();
+        let roomy = names(&default, 200_000);
+        let tiny = names(&default, 8_000);
+        assert!(roomy.iter().any(|n| n == "TaskCreate") && !tiny.iter().any(|n| n == "TaskCreate"), "{tiny:?}");
+        assert!(["Read", "Bash", "Edit", "ToolSearch"].iter().all(|n| tiny.iter().any(|t| t == n)), "{tiny:?}");
+        let chosen = ToolSettings { base: ToolProfile { default_set: Some("standard".into()), ..ToolProfile::default() }, ..ToolSettings::default() };
+        assert_eq!(names(&chosen, 8_000), roomy);
+        assert_eq!(names(&default, 0), roomy, "an unknown window changes nothing");
+        let size = |window: usize| -> usize { offered_defs(defs(), &default, "registry-window-model", &HashSet::new(), false, window).iter().map(schema_tokens).sum() };
+        eprintln!("tool list: standard ~{} tokens, lean ~{} tokens", size(200_000), size(8_000));
+    }
+
+    #[test]
+    fn notices_are_per_session() {
+        post_notice("reg-a", "one".into());
+        post_notice("reg-b", "two".into());
+        assert!(has_notices("reg-a"));
+        assert_eq!(take_notices("reg-a"), vec!["one".to_string()]);
+        assert!(!has_notices("reg-a"));
+        assert_eq!(take_notices("reg-b"), vec!["two".to_string()]);
+    }
+}

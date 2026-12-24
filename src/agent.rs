@@ -446,6 +446,10 @@ fn truncate_title(prompt: &str) -> String {
     }
 }
 
+/// Below this context window (tokens) the Browser tool is deferred behind
+/// ToolSearch instead of offered with every request.
+pub const BROWSER_TOOL_MIN_WINDOW: usize = 32_000;
+
 pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
     let mut chars = system.len();
     for message in messages {
@@ -519,7 +523,7 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
             | "TaskGet"
             | "TaskList"
             | "BashOutput"
-    )
+    ) || crate::tools::registry::parallel_safe(name)
 }
 
 impl Agent {
@@ -583,20 +587,23 @@ impl Agent {
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolDef> {
-        let mut defs = builtin_tool_defs();
+        // The profile's up-front tools plus deferred ones ToolSearch loaded.
+        let mut defs = crate::tools::registry::offered_defs(
+            builtin_tool_defs(),
+            &self.runtime.loaded.settings.tools,
+            &self.model,
+            &self.state.loaded_tools.lock().unwrap(),
+            self.permissions.sandbox().is_some(),
+            self.runtime.context_window,
+        );
         let mcp_defs = self.runtime.mcp.tool_defs();
-        // Defer MCP schemas when the catalog grows large; ToolSearch loads them on demand.
+        // Defer MCP schemas when the catalog grows large (or the tool profile
+        // defers them); ToolSearch loads them on demand.
         let defer = mcp_defs.len() > 12;
-        if defer {
-            let loaded = self.state.loaded_tools.lock().unwrap();
-            defs.extend(
-                mcp_defs
-                    .into_iter()
-                    .filter(|def| loaded.contains(&def.name)),
-            );
-        } else {
-            defs.extend(mcp_defs);
-        }
+        let profile = self.runtime.loaded.settings.tools.resolve(&self.model);
+        let loaded = self.state.loaded_tools.lock().unwrap();
+        defs.extend(mcp_defs.into_iter().filter(|def| loaded.contains(&def.name) || !(defer || profile.deferred(&def.name))));
+        drop(loaded);
         // Agent is not available to read-only built-in subagents because their
         // allow-lists do not include it.
         // AgentWait goes wherever Agent goes.
@@ -612,6 +619,12 @@ impl Agent {
                     // Consult exists only when a different consult model is
                     // configured.
                     && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
+                    // Browser's contract is large and optional: a small
+                    // context window keeps it behind ToolSearch (like a large
+                    // MCP catalog) until it is loaded.
+                    && (name != "Browser"
+                        || self.runtime.context_window >= BROWSER_TOOL_MIN_WINDOW
+                        || self.state.loaded_tools.lock().unwrap().contains(name))
                     && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
             })
             .map(|mut def| {
@@ -906,12 +919,15 @@ impl Agent {
     /// Deliver finished background agents' reports as user-side messages.
     fn inject_agent_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let reports = self.state.background_agents.take_reports(&self.session_id, None);
-        if reports.is_empty() {
+        // Monitor events and other notices from tools running for this agent.
+        let notices = crate::tools::registry::take_notices(&self.session_id);
+        if reports.is_empty() && notices.is_empty() {
             return false;
         }
         let text = reports
             .iter()
             .map(AgentReport::to_message_text)
+            .chain(notices)
             .collect::<Vec<_>>()
             .join("\n\n");
         let message = Message::user_text(text);
@@ -1224,7 +1240,7 @@ impl Agent {
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
         let context_window = self.runtime.context_window.max(8_000);
-        let mut split = if matches!(trigger, "cycle" | "attempt") { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
+        let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff") { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
         if split <= 1 {
             split = self.messages.len();
         }
@@ -1260,7 +1276,13 @@ impl Agent {
         }
         let state_block = self.harness_state().prompt_block();
         let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
-        let (summary, fell_back) = match self.summarize_prefix(split, &transcript, &state_block, budget).await {
+        // A Handoff brings its own summary: no model call.
+        let provided = if trigger == "handoff" { crate::tools::context_tools::take_handoff(&self.session_id) } else { None };
+        let summary = match provided {
+            Some(text) => Ok(text),
+            None => self.summarize_prefix(split, &transcript, &state_block, budget).await,
+        };
+        let (summary, fell_back) = match summary {
             Ok(text) => (text, false),
             Err(reason) if auto => {
                 self.emit_tx(
@@ -2047,18 +2069,16 @@ Do not retry this call or a variant that changes the same things; use an allowed
         }
         // One taint for the session, shared with the memory layer; what the
         // source said is what the egress gate counts as "shown".
-        let mut source = observation.untrusted.then(|| crate::security::source_label(&prepared.name, &prepared.input, &observation.source));
+        let source = observation.untrusted.then(|| crate::security::source_label(&prepared.name, &prepared.input, &observation.source));
         if let Some(source) = &source {
-            self.state.memory.taint();
-            self.state.security.note_untrusted(source, &outcome.output);
-        }
-        // What the browser showed is third-party content like a fetched
-        // page (`security::taint_from_browser`); browsing itself is never
-        // restricted.
-        if prepared.name == "Browser" && !outcome.is_error && source.is_none() {
-            let url = prepared.input.get("url").and_then(Value::as_str).unwrap_or("");
-            crate::security::taint_from_browser(&self.state, url, &outcome.output);
-            source = Some(crate::security::source_label(&prepared.name, &prepared.input, url));
+            if prepared.name == "Browser" {
+                // What the browser showed is third-party content like a
+                // fetched page; browsing itself is never restricted.
+                crate::security::taint_from_browser(&self.state, &crate::security::egress::browser_url(&prepared.input), &outcome.output);
+            } else {
+                self.state.memory.taint();
+                self.state.security.note_untrusted(source, &outcome.output);
+            }
         }
         self.state.observations.lock().unwrap().record(observation);
         source
@@ -2206,12 +2226,29 @@ Do not retry this call or a variant that changes the same things; use an allowed
     async fn await_background_reports(&mut self, _tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let background_state = self.state.clone();
         let parent = self.session_id.clone();
-        if background_state.background_agents.running(&parent).is_empty() {
+        if crate::tools::registry::has_notices(&parent) {
+            return true;
+        }
+        // A monitor waiting for its `until` line keeps the turn open too.
+        let monitors = crate::tools::registry::blocking(&parent);
+        let agents = !background_state.background_agents.running(&parent).is_empty();
+        if !agents && !monitors {
             return background_state.background_agents.has_reports(&parent);
         }
         let slot = self.slot.clone();
         let wait = async {
-            let wait = background_state.background_agents.wait_any(&parent);
+            let wait = async {
+                let reports = background_state.background_agents.wait_any(&parent);
+                let notices = crate::tools::registry::wait_for(&parent);
+                match (agents, monitors) {
+                    (true, true) => tokio::select! {
+                        _ = reports => {}
+                        _ = notices => {}
+                    },
+                    (true, false) => reports.await,
+                    _ => notices.await,
+                }
+            };
             match &slot {
                 Some(slot) => slot.lend(wait).await,
                 None => wait.await,
@@ -2707,6 +2744,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.milestone_shift(tx).await;
             }
             criteria_met = met_now;
+            // ContextStatus clears and Handoff (see `tools::context_tools`).
+            if crate::tools::context_tools::apply_clears(&self.session_id, &mut self.messages) > 0 {
+                if let Some(session) = &mut self.session {
+                    let _ = session.save_snapshot(&self.messages);
+                }
+            }
+            if crate::tools::context_tools::handoff_pending(&self.session_id) {
+                self.emit_tx(tx, AgentEvent::Compacting);
+                let outcome = self.compact_internal("handoff", tx, true).await;
+                let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+                self.emit_tx(tx, AgentEvent::Compacted { summarized });
+            }
             if let Err(err) = self.maybe_compact(tx).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
             }
@@ -2854,6 +2903,12 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 },
             );
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
+            if tool_uses.iter().any(|(_, name, _)| name == "ContextStatus") {
+                let usage = &response.usage;
+                let measured = (usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens + usage.output_tokens) as usize;
+                let used = if measured > 0 { measured } else { self.estimate_request_tokens() };
+                crate::tools::context_tools::publish(&self.session_id, &self.messages, used, self.runtime.context_window, turns);
+            }
 
             if tool_uses.is_empty() {
                 if self.inject_steered_messages(tx).await {
@@ -3911,6 +3966,29 @@ Do not retry this call or a variant that changes the same things; use an allowed
 
 /// Build the public main-agent constructor without forcing callers to know all
 /// internal fields. This is the only supported way to create a root agent.
+/// A root agent on a mock runtime with its own session id (tests of tools
+/// that keep per-session state).
+#[cfg(test)]
+pub(crate) fn test_agent(runtime: Arc<Runtime>, dir: &Path, session_id: &str) -> Agent {
+    Agent::build(
+        runtime.clone(),
+        runtime.permissions.clone(),
+        Arc::new(AppState::default()),
+        None,
+        session_id.to_string(),
+        dir.join(".meccha-test/session"),
+        Vec::new(),
+        Arc::new(crate::ui::DenyPrompter),
+        false,
+        0,
+        usize::MAX,
+        "You are a test agent.".to_string(),
+        "test".to_string(),
+        None,
+        Vec::new(),
+    )
+}
+
 pub fn create_main_agent(
     runtime: Arc<Runtime>,
     session: Option<SessionStore>,
@@ -5291,6 +5369,17 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_small_window_defers_the_browser_tool_until_tool_search_loads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let has = |agent: &Agent| agent.tool_definitions().iter().any(|d| d.name == "Browser");
+        assert!(has(&mock_agent(dir.path(), "http://127.0.0.1:9", 200_000)));
+        let small = mock_agent(dir.path(), "http://127.0.0.1:9", 8_000);
+        assert!(!has(&small));
+        small.state.loaded_tools.lock().unwrap().insert("Browser".into());
+        assert!(has(&small));
+    }
+
     #[tokio::test]
     async fn a_long_run_in_a_tiny_window_compacts_many_times_and_finishes() {
         let dir = tempfile::tempdir().unwrap();
@@ -5313,8 +5402,13 @@ pub(crate) mod tests {
         let episodes = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path()));
         assert_eq!(episodes.iter().filter(|e| e.kind == "compaction").count(), compactions, "{episodes:?}");
         assert!(episodes.iter().any(|e| e.kind == "user" && e.text.contains("40-step migration")));
-        // Every request the model saw fit the window.
-        for body in server.bodies.lock().unwrap().iter() {
+        // Every request the model saw fit the window (headroom shows with
+        // `--nocapture`).
+        let bodies = server.bodies.lock().unwrap();
+        let largest = bodies.iter().map(|b| b.to_string().len() / 4).max().unwrap_or(0);
+        let tools = bodies.first().map(|b| b["tools"].to_string().len() / 4).unwrap_or(0);
+        eprintln!("largest request ~{largest} tokens of 8000; tool list ~{tools} tokens");
+        for body in bodies.iter() {
             let tokens = body.to_string().len() / 4;
             assert!(tokens < 8_000, "request of ~{tokens} tokens");
         }
