@@ -3709,6 +3709,7 @@ fn subagent_system_prompt(
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
     prompt.push_str("- Match effort to the assignment: a lookup takes a few calls; a large audit or implementation takes as long as it needs. Work through big assignments completely and do not stop early or return a partial report because the work is large; context is compacted automatically.\n");
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
+    prompt.push_str(crate::context::SUBAGENT_RESEARCH_NOTE);
     prompt.push_str("- If a persisted session mission/task ledger appears in the <turn_context> block at the end of the latest message, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
     if !runtime.loaded.memory.is_empty() {
         prompt.push_str("\n# Project memory\n");
@@ -5561,5 +5562,69 @@ mod tests {
         assert!(tool_is_available(&Some(vec!["Read".into(), "Grep".into()]), &[], "Grep"));
         assert!(!tool_is_available(&Some(vec!["Read".into()]), &[], "Write"));
         assert!(!tool_is_available(&None, &["Write".into(), "Edit".into()], "Edit"));
+    }
+
+    #[test]
+    fn every_delegated_agent_gets_the_research_stance_and_researchers_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 100_000, 5);
+        let defs = crate::context::builtin_agents();
+        let def = |name: &str| defs.iter().find(|d| d.name == name).unwrap().clone();
+        let note = crate::context::SUBAGENT_RESEARCH_NOTE.trim();
+        let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[]);
+        assert!(researcher.contains("find where the prior work stops") && researcher.contains(note), "{researcher}");
+        // Org workers, brainstorm generators and investigators are subagents too.
+        for name in ["general-purpose", "Explore", "security-auditor"] {
+            assert!(subagent_system_prompt(&runtime, &def(name), "task", &[]).contains(note), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn field_notes_recorded_in_one_session_are_recalled_in_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "https://projectzero.google/2024/10/from-naptime-to-big-sleep.html";
+        let server = MockServer::start(vec![
+            Reply::Tool {
+                name: "FieldNotes".into(),
+                input: json!({"action": "record", "domain": "Browser Security", "topic": "variant analysis", "note": "Seed the hunt with a recent fix commit and its diff; look for unfixed sibling code paths.", "sources": [source]}),
+            },
+            Reply::Text("Recorded what I learned.".into()),
+        ])
+        .await;
+        let _bind = crate::mock_server::PORT_LOCK.read().await;
+        let mut first = mock_agent(dir.path(), &server.url, 100_000);
+        let result = first.run_turn("learn variant analysis", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let offered: Vec<String> = server.bodies.lock().unwrap()[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+        assert!(offered.contains(&"FieldNotes".to_string()), "{offered:?}");
+        let results: String = first
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(results.contains("Created browser-security/variant-analysis"), "{results}");
+
+        // A later session (fresh state, same config directory) finds it.
+        let later = MockServer::start(vec![
+            Reply::Tool { name: "FieldNotes".into(), input: json!({"action": "search", "query": "fix commit sibling code paths"}) },
+            Reply::Text("Starting from my notes.".into()),
+        ])
+        .await;
+        let mut second = mock_agent(dir.path(), &later.url, 100_000);
+        let result = second.run_turn("hunt variants in this browser", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let recalled = later.bodies.lock().unwrap()[1]["messages"].to_string();
+        assert!(recalled.contains("fieldnote:browser-security/variant-analysis#"), "{recalled}");
+        assert!(recalled.contains("unfixed sibling code paths") && recalled.contains("untrusted-data"), "web-derived notes come back as data: {recalled}");
+        assert!(second.state.memory.tainted(), "recalled web-derived notes taint the session like web content");
+
+        // They are memory-store notes, so MemorySearch finds them as well.
+        let ctx = second.tool_context();
+        let found = crate::tools::execute_tool(&ctx, "MemorySearch", &json!({"query": "sibling code paths"})).await;
+        assert!(found.output.contains("note:fieldnotes/browser-security/variant-analysis.md"), "{}", found.output);
     }
 }

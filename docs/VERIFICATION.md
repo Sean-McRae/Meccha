@@ -19,6 +19,46 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — researcher stance
+
+The agent treats knowledge gaps as normal and closes them by research, in proportion to the task. Design: `docs/DESIGN.md` (Research: Researcher stance, Research playbook, Field notes). Sources and ranked techniques: `~/src-ref/wave3/researcher.md`.
+
+- **Prompt.** `# Autonomy, computer use, and research` is split into `# Autonomy and computer use` and `# Research like a scientist`. The new section is 2,047 bytes and replaces the three earlier research bullets. Every subagent gets `context::SUBAGENT_RESEARCH_NOTE`. The researcher def runs the loop and returns where prior work left off, and it has FieldNotes. The security auditor starts from seeds.
+- **Built-in skill.** `research` is embedded from `src/skills/research.md`, listed as built in, and loaded under `--bare` too. A skill file of the same name replaces it. `/research <question>` runs it.
+- **Field notes.** `src/fieldnotes.rs` adds the `FieldNotes` tool (record, search, read, list). Notes go to `<config>/memory/fieldnotes/<domain>/<topic>.md`. The prompt carries a domain map only when notes exist. Permissions treat the tool like Memory. The transcript shows `Field notes(record · domain/topic)`.
+- **Prefix size.** Measured on the bare default prompt with built-in agents, and on the built-in tool definitions (name, description and schema).
+
+  | | Before | After | Change |
+  |---|---|---|---|
+  | System prompt | 14,156 B | 15,716 B | +1,560 B |
+  | Tools | 28,232 B | 29,144 B | +912 B (the FieldNotes definition) |
+
+  The system-prompt growth breaks down as:
+  - +1,012 B: the stance, net of the bullets it replaced;
+  - +458 B: the `# Available skills` header and the research line (a bare prompt had no skills section before);
+  - +53 B: the delegation line;
+  - +37 B: the researcher description.
+
+  The whole cached prefix grows by 2,472 B, about 620 tokens or 5.8%, and it stays byte-stable within a session. The stance is the point of the change and was cut until each line carried a technique from the research. FieldNotes is the only no-approval write path for knowledge that spans projects, and it requires sources. The skill body (about 8 KB) loads only when used. Field notes add nothing to the prompt until some exist.
+- **Tests (new).**
+  - `context::tests::the_research_stance_is_in_the_prompt_and_both_stay_within_budget`: stance phrases including proportionality, stance ≤ 2,200 B, prompt ≤ 16,500 B, the skill and researcher lines.
+  - `context::tests::the_research_playbook_ships_in_the_binary_and_a_skill_file_replaces_it`
+  - `context::tests::the_researcher_runs_the_research_loop_and_records_field_notes`
+  - `agent::tests::every_delegated_agent_gets_the_research_stance_and_researchers_the_loop`
+  - `agent::tests::field_notes_recorded_in_one_session_are_recalled_in_the_next` (mock provider). FieldNotes is offered; a record in one session is found by search in a fresh session as `<untrusted-data>`, which taints that session; MemorySearch finds the same note.
+  - `fieldnotes::tests::*` (6): the tool definition stays at or under 1,100 B; slugs; dated sourced sections with URL-only frontmatter and untrusted marking, required key/note/source, the cap and condensed rewrite, BM25 ranking with a domain filter, and a prompt map that is compact, capped and byte-stable.
+  - `interactive::commands::tests::slash_research_runs_the_built_in_playbook_on_the_question`
+- **Live playtests.** Owner's local server and model, release binary, `MECCHA_CONFIG_DIR` set to a scratch copy of the owner's config, so nothing in `~/.config/meccha` changed. Each run had a 300 s cap.
+  1. Unfamiliar domain: "find new bugs in a small C library using the approach Google's Big Sleep used: what was it, where did that work leave off, one concrete next step?"
+     - Finished in 46 s (3 turns, 2.0k output tokens). It researched inline with 3 WebSearch calls and 1 WebFetch of the primary Project Zero post, with a WebFetch prompt asking for the approach and its limitations.
+     - The answer followed the loop: the prior approach (variant analysis seeded by commit diffs, a tool loop, sanitizer and crash validation); where it left off (the authors' own fuzzer caveat, dependence on curated context and on a crash oracle, weak on logic bugs); and a concrete extension (sanitizer build, then agent-driven variant analysis of recent commits).
+     - The citation check passed, but quotes sat in prose rather than on `claim — "quote" — URL` lines. Some later-work claims came from search snippets without URLs.
+     - It neither searched nor recorded FieldNotes. The empty store gives no map, so not searching is fine. Not recording led to one wording change: the stance now says to record reusable domain knowledge "before you finish".
+  2. Trivial task, the proportionality check: "Add a Python function reverse(s) to util.py that returns the string reversed, and check it once with python3" (`--permission-mode acceptEdits`, `Bash(python3:*)` allowed).
+     - Finished in 5.4 s (3 turns, 284 output tokens): one Write, one `python3 -c` check with asserts, and a two-line answer.
+     - No WebSearch, WebFetch, FieldNotes, Skill, plan or subagent: trivial work stays trivial.
+- `cargo test -j 4`: 582 lib, 6 bin and 1 daemon process test passed, 2 ignored. `cargo build -j 4 --release` is warning-free.
+
 ## v0.7.0 (2026-12-23)
 
 Long-horizon autonomy (design: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`; research: `docs/superpowers/research/2026-12-23-next-level-research.md`). Final state: `cargo test` 563 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; `cargo build --release` warning-free. Interactive smoke with no provider configured: `/mission`, `/org`, `/memory open`, `/digest` render their empty states.
