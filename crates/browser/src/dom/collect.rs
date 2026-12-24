@@ -117,6 +117,12 @@ pub async fn get_ax_tree_for_all_frames(cdp: &CdpClient, sid: &str) -> Result<Va
     });
     let results = futures_util::future::join_all(requests).await;
     let mut it = results.into_iter();
+    // Moved, not copied: on a page of a few thousand elements the trees are
+    // several megabytes.
+    let nodes = |mut r: Value| match r.get_mut("nodes").map(Value::take) {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
     let root = match it.next() {
         Some(r) => r?,
         None => {
@@ -128,15 +134,9 @@ pub async fn get_ax_tree_for_all_frames(cdp: &CdpClient, sid: &str) -> Result<Va
             })
         }
     };
-    let mut merged: Vec<Value> = root
-        .get("nodes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut merged = nodes(root);
     for r in it.flatten() {
-        if let Some(nodes) = r.get("nodes").and_then(Value::as_array) {
-            merged.extend(nodes.iter().cloned());
-        }
+        merged.extend(nodes(r));
     }
     Ok(json!({ "nodes": merged }))
 }

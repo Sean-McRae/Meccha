@@ -2,6 +2,27 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.11.0 (2026-12-24)
+
+### Voice
+- `/voice` or `Ctrl+T` starts dictation in any text field, with the words appearing as you speak and a live waveform. Nothing is sent until you press Enter, and speech never approves anything.
+- Speech is recognised on your machine, in 14 languages. The first use offers a 546 MB model download. Sound is never written to disk.
+- It picks up names and terms from your project, so they are spelled right.
+
+### Browser
+- Agents can name what they act on ("Delete Invoice 47") as well as use its number, and fill a whole form in one call.
+- Every action answers with what changed on the page. A click on something covered or disabled is refused with the reason instead of reported as done.
+- `help` is a one-page guide; `help {about}` explains any part.
+
+### Security
+- Text typed through a browser form, dropdown or nested action is checked like any other typing.
+- More spellings of `curl` upload options are recognised.
+
+### Known limits
+- Voice was tested with recordings on Linux. Capture on macOS has not been tried yet, and results with your own microphone and room will vary.
+- On a machine that is busy with other work, the final text can take several seconds after you stop.
+- Languages outside the 14 need a transcription server, which you set up yourself.
+
 ## v0.10.1 (2026-12-24)
 
 ### Security

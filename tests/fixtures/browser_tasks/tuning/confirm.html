@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Files</title><script src=/task.js></script>
+</head><body data-site="Files"><main><h1>Files</h1><ul><li>notes.txt <button id=d>Delete notes.txt</button></li></ul><p id=out></p></main>
+<script>$('#d').onclick=()=>{const y=confirm('Delete notes.txt for all 12 members?');report(y?'deleted':'kept');$('#out').textContent=y?'File deleted':'File kept'};</script></body>
+</html>

@@ -23,8 +23,8 @@ pub async fn scroll_to_text(ctx: &ActionCtx, text: &str) -> BuResult<()> {
     s.send("DOM.enable", Value::Null).await?;
     s.send("DOM.getDocument", json!({"depth": -1})).await?;
     let queries = [
-        format!("//*[contains(text(), \"{text}\")]"),
-        format!("//*[contains(., \"{text}\")]"),
+        // Text a reader can see: not a script's or a style sheet's.
+        format!("//body//*[not(self::script or self::style or self::noscript or self::template)][contains(text(), \"{text}\")]"),
         format!("//*[@*[contains(., \"{text}\")]]"),
     ];
     for q in queries {

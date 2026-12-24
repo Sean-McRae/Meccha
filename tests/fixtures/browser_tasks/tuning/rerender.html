@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Live list</title><script src=/task.js></script>
+</head><body data-site="Queue"><main><h1>Queue</h1><p id=c></p><ul id=l></ul><p id=out></p></main>
+<script>let t=0;const names=['Invoice 31','Invoice 47','Invoice 52'];function draw(){t++;$('#c').textContent='Refreshed '+t+' times';$('#l').innerHTML='';for(const n of names){const li=document.createElement('li');li.innerHTML=`<span>${n}</span> <button aria-label="Approve ${n}">Approve</button>`;li.querySelector('button').onclick=()=>{report('approved '+n);$('#out').textContent=n+' approved'};$('#l').append(li)}}draw();setInterval(draw,400);</script></body>
+</html>

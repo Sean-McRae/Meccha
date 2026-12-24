@@ -1,0 +1,18 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Choose a site</title><style>body{font:14px system-ui}label{display:block;margin:10px 0}</style></head>
+<body><p>All sites have step-free access.</p>
+<p>Opening hours differ between sites. Harbour Street is open late on Wednesdays, Mill Lane on Fridays, and Station Road opens on Saturday mornings.</p>
+<label>Site <select id=s><option value="">Select a site</option><optgroup label="North"><option value=mill>Mill Lane</option><option value=stat>Station Road</option></optgroup><optgroup label="South"><option value=harb>Harbour Street</option></optgroup></select></label>
+<label>Reason <select id=r disabled><option value="">Select a reason</option></select></label>
+<p>You can change the site until the day before.</p><button id=b>Confirm site</button><p id=o role=status></p>
+<script>
+$('#s').addEventListener('change', () => {
+  const r = $('#r');
+  r.replaceChildren(new Option('Select a reason', ''), ...($('#s').value === 'harb' ? ['Check-up', 'Vaccination', 'Blood test'] : ['Check-up']).map((n) => new Option(n)));
+  r.disabled = !$('#s').value;
+});
+$('#b').addEventListener('click', () => {
+  if (!$('#s').value || !$('#r').value) { report('incomplete'); $('#o').textContent = 'Select a site and a reason.'; return; }
+  report('site ' + $('#s').value + ' for ' + $('#r').value);
+  $('#o').textContent = 'Site confirmed';
+});
+</script></body></html>

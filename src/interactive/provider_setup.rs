@@ -481,7 +481,7 @@ pub(crate) fn provider_line(agent: &Agent) -> String {
 /// Without a terminal it prints the same rows.
 pub(crate) async fn config_menu(agent: &mut Agent, color: bool) -> Result<()> {
     let model = crate::setup::shown_model(&agent.model).unwrap_or("not set").to_string();
-    let rows: Vec<(&str, String, &str)> = vec![
+    let mut rows: Vec<(&str, String, &str)> = vec![
         ("Provider", provider_line(agent), "/provider"),
         ("Model", model, "/model"),
         ("Permissions", mode_name(agent.permissions.current_mode()).to_string(), "/permissions"),
@@ -491,6 +491,9 @@ pub(crate) async fn config_menu(agent: &mut Agent, color: bool) -> Result<()> {
         ("Questions", mission_settings_line(agent), "/mission config"),
         ("Notifications", crate::alerts::describe().unwrap_or_else(|| "off".to_string()), "/notify"),
     ];
+    if crate::dictate::settings().on {
+        rows.push(("Voice", voice_setting_line(), "/voice settings"));
+    }
     let file = theme::fit_path(&theme::short_path(&config_file()), out_width().saturating_sub(24).max(20));
     let picked: Vec<(String, String)> = rows
         .iter()

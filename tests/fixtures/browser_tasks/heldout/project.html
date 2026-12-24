@@ -1,0 +1,19 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Site settings</title>
+<style>dialog{border:1px solid #888;border-radius:8px;padding:20px;width:360px}dialog::backdrop{background:#0007}dialog input{width:100%;box-sizing:border-box;padding:7px;margin:6px 0 14px}dt{font-weight:bold}</style></head>
+<body data-site="Pagecraft"><main><h1>Site settings</h1><dl><dt>Site name</dt><dd><span id=name>Untitled site</span> <button id=ch>Change name</button></dd><dt>Plan</dt><dd>Free <button id=pl>Change plan</button></dd></dl>
+<a id=pv target=_blank rel=noopener>Open preview</a></main>
+<dialog id=d aria-labelledby=dh><form method=dialog><h2 id=dh>Rename this site</h2><label>New name<input id=nn></label><button value=cancel formnovalidate>Cancel</button> <button value=ok>Save name</button></form></dialog>
+<script>
+let name = 'Untitled site';
+const link = () => { $('#pv').href = 'project_preview.html?task=' + TASK + '&name=' + encodeURIComponent(name); };
+link();
+$('#ch').addEventListener('click', () => { $('#nn').value = name; $('#d').returnValue = ''; $('#d').showModal(); });
+$('#pl').addEventListener('click', () => report('plan'));
+$('#d').addEventListener('close', () => {
+  if ($('#d').returnValue !== 'ok') return;
+  name = $('#nn').value.trim();
+  report('named ' + name);
+  $('#name').textContent = name;
+  link();
+});
+</script></body></html>

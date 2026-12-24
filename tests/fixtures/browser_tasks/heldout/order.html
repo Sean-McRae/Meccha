@@ -1,0 +1,39 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Delivery and contact</title>
+<style>
+.fl{position:relative;margin:18px 0;width:320px}.fl input{width:100%;padding:18px 8px 4px;border:1px solid #888;border-radius:4px;box-sizing:border-box}
+.fl .cap{position:absolute;left:9px;top:12px;color:#666;pointer-events:none;transition:.15s}.fl input:focus+.cap,.fl.filled .cap{top:1px;font-size:11px}
+.phone{display:flex;gap:6px;border:0;padding:0}.phone input{padding:8px;border:1px solid #888}.phone input:first-of-type{width:60px}
+.tile{display:inline-block;border:2px solid #bbb;border-radius:8px;padding:12px 18px;margin:8px 8px 0 0;cursor:pointer;position:relative}
+.tile input{position:absolute;opacity:0;width:0;height:0}.tile:has(:checked){border-color:#06c;background:#eef6ff}
+.sw{display:flex;align-items:center;gap:10px;margin:18px 0}.sw [role=switch]{width:44px;height:24px;border-radius:12px;background:#bbb;position:relative;cursor:pointer}
+.sw [role=switch]::after{content:"";position:absolute;left:2px;top:2px;width:20px;height:20px;border-radius:50%;background:#fff}
+.sw [aria-checked=true]{background:#183}.sw [aria-checked=true]::after{left:22px}
+</style></head><body data-site="Tern Supplies"><main><h1>Delivery and contact</h1>
+<form id=f novalidate>
+<div class=fl><input data-f=given aria-labelledby=c1 autocomplete=off><span class=cap id=c1>Given name</span></div>
+<div class=fl><input data-f=family aria-labelledby=c2 autocomplete=off><span class=cap id=c2>Family name</span></div>
+<div id=pl>Mobile phone</div>
+<div class=phone role=group aria-labelledby=pl><input data-f=cc aria-label="Country code" value="+44" inputmode=tel><input data-f=num aria-label="Mobile number" inputmode=tel autocomplete=off></div>
+<div role=radiogroup aria-label="Delivery speed">
+<label class=tile><input type=radio name=speed value=standard checked><b>Standard</b><br>3 to 5 days</label>
+<label class=tile><input type=radio name=speed value=courier><b>Courier</b><br>Tomorrow by noon</label>
+<label class=tile><input type=radio name=speed value=locker><b>Locker</b><br>Pick up yourself</label></div>
+<div class=sw><span id=s1>Text me when it ships</span><div role=switch tabindex=0 aria-checked=false aria-labelledby=s1></div></div>
+<div class=sw><span id=s2>Leave with a neighbour</span><div role=switch tabindex=0 aria-checked=true aria-labelledby=s2></div></div>
+<button>Place order</button></form><p id=out role=status></p></main>
+<script>
+for (const i of document.querySelectorAll('.fl input')) i.addEventListener('input', () => i.parentNode.classList.toggle('filled', !!i.value));
+const flip = (s) => s.setAttribute('aria-checked', String(s.getAttribute('aria-checked') !== 'true'));
+for (const s of document.querySelectorAll('[role=switch]')) {
+  s.addEventListener('click', () => flip(s));
+  s.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(s); } });
+}
+$('#f').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const d = Object.fromEntries(new FormData(e.target));
+  for (const i of document.querySelectorAll('[data-f]')) d[i.dataset.f] = i.value.trim();
+  const on = [...document.querySelectorAll('[role=switch]')].map((s) => s.getAttribute('aria-checked') === 'true' ? 'on' : 'off');
+  report([d.given, d.family, d.cc, d.num, d.speed, ...on].join('|'));
+  $('#out').textContent = 'Thank you, your order is placed.';
+});
+</script></body></html>

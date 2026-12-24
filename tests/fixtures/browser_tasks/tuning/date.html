@@ -1,0 +1,6 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Trip</title><script src=/task.js></script>
+<style>#cal button{width:38px}#cal{width:300px;border:1px solid #999}</style></head><body data-site="Trips"><main><h1>Book a trip</h1><label for=d>Departure</label><input id=d readonly placeholder="Pick a day"><div id=cal hidden></div><button id=go>Book trip</button><p id=out></p></main>
+<script>let m=2;const names=['January','February','March','April','May','June','July'];function draw(){const c=$('#cal');c.innerHTML=`<button aria-label="Previous month">‹</button> <span>${names[m]} 2027</span> <button aria-label="Next month">›</button><div></div>`;
+const [a,b]=c.querySelectorAll('button');a.onclick=()=>{m--;draw()};b.onclick=()=>{m++;draw()};for(let i=1;i<=30;i++){const x=document.createElement('button');x.textContent=i;x.setAttribute('aria-label',`${i} ${names[m]} 2027`);x.onclick=()=>{$('#d').value=`${i} ${names[m]} 2027`;c.hidden=true};c.lastChild.append(x)}}
+$('#d').onclick=()=>{$('#cal').hidden=false;draw()};$('#go').onclick=()=>{report($('#d').value);$('#out').textContent='Trip booked'};</script></body>
+</html>

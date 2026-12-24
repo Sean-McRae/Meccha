@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Board</title><script src=/task.js></script>
+<style>.col{display:inline-block;width:240px;min-height:160px;border:1px solid #888;vertical-align:top;margin:8px}.card{background:#ffd;padding:10px;margin:8px;cursor:grab}</style></head><body data-site="Board"><main><h1>Board</h1><div class=col id=todo role=button aria-label="To do column"><h2>To do</h2><div class=card id=c1 draggable=true role=button>Write release notes</div></div><div class=col id=done role=button aria-label="Done column"><h2>Done</h2></div><p id=out></p></main>
+<script>$('#c1').ondragstart=(e)=>e.dataTransfer.setData('text/plain','c1');$('#done').ondragover=(e)=>e.preventDefault();$('#done').ondrop=(e)=>{e.preventDefault();$('#done').append($('#c1'));report('dropped '+e.dataTransfer.getData('text/plain'));$('#out').textContent='Moved to Done'};</script></body>
+</html>

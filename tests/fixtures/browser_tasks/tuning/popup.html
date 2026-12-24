@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Sign-in</title><script src=/task.js></script>
+</head><body data-site="Portal"><main><h1>Connect storage</h1><button id=b>Connect account</button><p id=out>Not connected</p><button id=f>Finish setup</button></main>
+<script>let ok=false;$('#b').onclick=()=>window.open('popup_child.html?task='+TASK,'_blank');addEventListener('message',()=>{ok=true;$('#out').textContent='Connected as sam'});$('#f').onclick=()=>report(ok?'finished connected':'finished alone');</script></body>
+</html>

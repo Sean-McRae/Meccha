@@ -115,6 +115,7 @@ mod tests {
             )
         };
         let mut t = DomTree {
+            list_disabled: false,
             nodes: vec![html, at(10.0, 1700.0, 10.0), at(10.0, 1900.0, 10.0), at(1300.0, 10.0, 10.0), at(0.0, 10.0, 0.0)],
             root: Some(0),
         };

@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Backup</title><script src=/task.js></script>
+</head><body data-site="Backup"><main><h1>Backup</h1><button id=g>Back up now</button><p id=o></p></main>
+<script>$('#g').onclick=async()=>{const r=await fetch('/fail?code=507&body='+encodeURIComponent('{"error":"quota exceeded"}'));$('#o').textContent=r.ok?'Done':'Something went wrong';};</script></body>
+</html>

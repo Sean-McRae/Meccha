@@ -258,6 +258,9 @@ pub fn enhanced_node(tree: &DomTree, i: NodeIdx) -> EnhancedNode {
 #[derive(Debug, Clone, Default)]
 pub struct SelectorMap {
     pub tree: Arc<DomTree>,
+    /// The simplified tree the index was assigned on (what the page view
+    /// renders).
+    pub simp: Arc<SimplifiedTree>,
     pub by_index: BTreeMap<u64, NodeIdx>,
     pub nodes: BTreeMap<u64, EnhancedNode>,
 }
@@ -266,6 +269,7 @@ impl SelectorMap {
     fn from_state(s: &SerializedDomState) -> Self {
         SelectorMap {
             tree: s.tree.clone(),
+            simp: Arc::new(s.simp.clone()),
             by_index: s.selector_map.clone(),
             nodes: s
                 .selector_map
@@ -304,6 +308,8 @@ struct Inner {
     summary: Option<CachedSummary>,
     /// `session._meccha_frame_index`.
     frame_index: BTreeMap<u64, SyntheticEntry>,
+    /// What the last /state added to the DOM text beyond the engine's own.
+    tail: String,
 }
 
 /// Dialog state supplied by the input package (pending and last dialog, and
@@ -322,6 +328,7 @@ pub struct DomState {
     /// that outlives the contract's 3 s wait keeps running and the next one queues.
     build_lock: tokio::sync::Mutex<()>,
     dialogs: Mutex<Option<Arc<dyn DialogSource>>>,
+    settled: std::sync::atomic::AtomicBool,
     /// `_OOPIF_SESSIONS`: frame id -> a session `_frame_world`
     /// attached itself (process-wide in the contract, so not reset per browser;
     /// stale entries self-heal).
@@ -393,6 +400,31 @@ impl DomState {
     /// `session._meccha_frame_index = frame_index` (replaced wholesale).
     pub fn publish_frame_index(&self, index: BTreeMap<u64, SyntheticEntry>) {
         self.inner.lock().unwrap().frame_index = index;
+    }
+
+    /// The sections the last /state appended to the engine's text (frames it
+    /// did not enter, elements clickable by cursor only).
+    pub fn publish_tail(&self, tail: String) {
+        self.inner.lock().unwrap().tail = tail;
+    }
+
+    pub fn tail(&self) -> String {
+        self.inner.lock().unwrap().tail.clone()
+    }
+
+    /// The next build need not wait for the page to load: the caller has
+    /// just seen it come to rest.
+    pub fn set_settled(&self) {
+        self.settled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make an element the index left out addressable by `index` until the
+    /// next build.
+    pub fn adopt(&self, index: u64, node: EnhancedNode) {
+        let mut g = self.inner.lock().unwrap();
+        let mut m = g.selector_map.as_deref().cloned().unwrap_or_default();
+        m.nodes.insert(index, node);
+        g.selector_map = Some(Arc::new(m));
     }
 
     /// The published synthetic table.
@@ -606,6 +638,7 @@ pub struct StateSummary {
 pub fn dom_config(st: &DaemonState) -> DomConfig {
     DomConfig {
         cross_origin_iframes: st.browser.config().engine_cross_origin,
+        list_disabled: true,
         ..DomConfig::default()
     }
 }
@@ -687,14 +720,18 @@ async fn on_browser_state_request(
     let page_url = page.info().map(|t| t.url).unwrap_or_default();
     let scheme = page_url.to_lowercase();
     let scheme = scheme.split(':').next().unwrap_or("");
-    if scheme != "http" && scheme != "https" {
+    // Local files and data: pages are pages; the browser's own are not.
+    if matches!(scheme, "" | "about" | "chrome" | "chrome-extension" | "chrome-error" | "devtools") {
         return Ok(StateSummary {
             url: page_url,
             title: "Empty Tab".into(),
             text: EMPTY_DOM_TEXT.into(),
         });
     }
-    if let Ok(n) = tokio::time::timeout(Duration::from_secs(2), pending_network_requests(inst, page.session_id())).await {
+    let settled = dom.settled.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if settled {
+        // Seen to be at rest a moment ago.
+    } else if let Ok(n) = tokio::time::timeout(Duration::from_secs(2), pending_network_requests(inst, page.session_id())).await {
         if n > 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
@@ -704,7 +741,7 @@ async fn on_browser_state_request(
     let session_uuid = dom.session_uuid();
     let built = match build_enhanced_tree(inst, cfg, &target_id).await {
         Ok(tree) => Some(serialize_accessible_elements(
-            tree,
+            DomTree { list_disabled: cfg.list_disabled, ..tree },
             &previous,
             cfg.paint_order_filtering,
             Some(&session_uuid),
@@ -772,6 +809,7 @@ mod tests {
     fn indices_are_backend_ids_with_collision_fallback_and_new_marks() {
         // Two buttons with the same backend id from different sessions.
         let tree = DomTree {
+            list_disabled: false,
             nodes: vec![
                 el("div", 1, "A", vec![1, 2, 3]),
                 el("button", 7, "A", vec![]),

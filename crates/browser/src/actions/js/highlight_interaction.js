@@ -15,17 +15,16 @@
 				const startOffset = 10; // Starting offset in pixels
 				const finalOffset = -3; // Final position slightly outside the element
 
-				// Get current scroll position
-				const scrollX = window.pageXOffset || document.documentElement.scrollLeft || 0;
-				const scrollY = window.pageYOffset || document.documentElement.scrollTop || 0;
+				// Fixed to the viewport: placed in the document it would keep a page
+				// that shrinks after the click as tall as it was.
 
 				// Create container for all corners
 				const container = document.createElement('div');
 				container.setAttribute('data-browser-use-interaction-highlight', 'true');
 				container.style.cssText = `
-					position: absolute;
-					left: ${rect.x + scrollX}px;
-					top: ${rect.y + scrollY}px;
+					position: fixed;
+					left: ${rect.x}px;
+					top: ${rect.y}px;
 					width: ${rect.width}px;
 					height: ${rect.height}px;
 					pointer-events: none;

@@ -22,6 +22,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/rename <name>", "Rename the current session"),
     ("Session", "/sessions", "List recent sessions in this directory"),
     ("Session", "/resume [id]", "Pick a saved session to resume"),
+    ("Session", "/voice [settings|off]", "Speak instead of typing; recognized on this machine"),
     ("Session", "/copy [n|all]", "Copy the last answer or one of its code blocks"),
     ("Session", "/export [path]", "Save this session as Markdown"),
     ("Session", "/theme [name|bg #hex]", "Pick a theme or set a background color"),
@@ -101,6 +102,7 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
         "/org" => super::org::SUBCOMMANDS,
         "/inbox" | "/talk" => super::inbox::SUBCOMMANDS,
         "/polish" => super::polish_ui::SUBCOMMANDS,
+        "/voice" => super::voice_ui::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
         "/tasks" => super::commands::TASKS_SUBCOMMANDS,
         "/security" => super::commands::SECURITY_SUBCOMMANDS,
@@ -531,7 +533,7 @@ pub(crate) fn next_mode(mode: PermissionMode, bypass_allowed: bool) -> Permissio
     mode.next(bypass_allowed)
 }
 
-const TAB_STOP: usize = 8;
+pub(crate) const TAB_STOP: usize = 8;
 
 /// Where `text` leaves the cursor when written from column 0 of a
 /// `cols`-wide terminal, mirroring rustyline's own layout: ANSI escapes are
@@ -567,6 +569,12 @@ pub(crate) fn layout_end_row(text: &str, cols: usize) -> usize {
     } else {
         row
     }
+}
+
+/// Rows `text` takes when the terminal wraps it at `cols`; a text that ends
+/// exactly at the edge does not take the next one.
+pub(crate) fn layout_rows(text: &str, cols: usize) -> usize {
+    layout_raw(text, cols).0 + 1
 }
 
 /// True when `text` ends exactly at the right edge. The terminal then sits in
@@ -662,13 +670,17 @@ pub(crate) enum ComposerAction {
     /// ↓ on an empty composer while agents run in the background.
     Agents,
     /// Redraw the composer with `saved_input` (used for `\`+Enter newlines,
-    /// which rustyline cannot express as a single command).
+    /// which rustyline cannot express as a single command). Returned with
+    /// `Cmd::AcceptLine`, never `Interrupt`: rustyline drops the keys it has
+    /// read ahead on an interrupt, and a fast typist loses letters.
     Reenter,
     /// Esc twice: the draft in `saved_input` goes to history (so ↑ brings it
     /// back) and the composer comes back empty.
     ClearDraft,
     /// Ctrl+Z: stop until `fg`, then bring the draft back.
     Suspend,
+    /// Ctrl+T: speak into the prompt.
+    Voice,
     /// Ctrl+G: open the oldest thing that needs the user.
     Attention,
     /// The user came back and things changed: print the catch-up above the
@@ -729,6 +741,8 @@ pub(crate) struct ComposerState {
     /// wrap plus hint, footer, and menus). The welcome fox uses it to know
     /// how far the screen can have scrolled.
     pub(crate) drawn_below: usize,
+    /// Spoken words of the draft the engine was unsure of.
+    pub(crate) doubts: crate::dictate::words::Doubts,
 }
 
 impl Default for ComposerState {
@@ -762,6 +776,7 @@ impl Default for ComposerState {
             seq_tail: None,
             rule_drawn: 0,
             drawn_below: 0,
+            doubts: Default::default(),
         }
     }
 }
@@ -894,7 +909,7 @@ impl Shared {
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
-fn rule(width: usize, hex: &str, color: bool) -> String {
+pub(crate) fn rule(width: usize, hex: &str, color: bool) -> String {
     theme::paint_hex(hex, &"─".repeat(width), color)
 }
 
@@ -1008,7 +1023,7 @@ pub(crate) fn mode_indicator(mode: PermissionMode, compact: bool) -> Option<(Str
     }
 }
 
-fn footer(state: &ComposerState, line: &str, color: bool) -> String {
+pub(crate) fn footer(state: &ComposerState, line: &str, color: bool) -> String {
     let width = state.width;
     let left = if state.exit_armed {
         theme::paint_hex(theme::MUTED, "Press ctrl+c again to exit", color)
@@ -1076,7 +1091,7 @@ fn footer(state: &ComposerState, line: &str, color: bool) -> String {
 }
 
 pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
-    let left: &[(&str, &str)] = &[
+    let mut left = vec![
         ("/", "for commands"),
         ("@", "for file paths"),
         ("!", "for shell mode"),
@@ -1086,7 +1101,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("ctrl+z", "to suspend"),
         ("ctrl+g", "for what needs you"),
     ];
-    let right: &[(&str, &str)] = &[
+    let mut right = vec![
         ("shift+tab", "to cycle modes"),
         ("ctrl+o", "for transcript"),
         ("ctrl+r", "to search history"),
@@ -1096,6 +1111,10 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("/copy", "to copy an answer"),
         ("↓", "for running agents"),
     ];
+    if crate::dictate::settings().on {
+        left.push(("ctrl+t", "to talk"));
+        right.push(("/voice settings", "for voice"));
+    }
     let cell = |(key, action): &(&str, &str)| {
         format!(
             "{} {}",
@@ -1218,6 +1237,7 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
         state.exit_armed = false;
     }
     state.nav.follow(line, menu.as_ref());
+    state.doubts.follow(line);
     if state.last_line != line {
         state.esc_armed = false;
     }
@@ -1254,11 +1274,13 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
         vec![usage]
     } else if let Some(guess) = unknown_command(&shared.commands, line) {
         vec![no_command_row(guess.as_deref(), width, color)]
+    } else if let Some(rows) = after_voice(&state, line, color) {
+        rows
     } else {
         vec![footer(&state, line, color)]
     };
     state.footer_row = match below.as_slice() {
-        [row] if line.is_empty() && menu.is_none() && !state.show_shortcuts => row.clone(),
+        [row] if line.is_empty() && menu.is_none() && !state.show_shortcuts && *row == footer(&state, line, color) => row.clone(),
         _ => String::new(),
     };
     for row in below {
@@ -1272,6 +1294,15 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     let out = theme::paint_prompt_canvas(out, color);
     state.last_hint = out.clone();
     out
+}
+
+/// What a dictation left to say, in place of the footer.
+fn after_voice(state: &ComposerState, line: &str, color: bool) -> Option<Vec<String>> {
+    if state.exit_armed || state.esc_armed || state.searching {
+        return None;
+    }
+    let mode = mode_indicator(state.mode, false).map(|(text, hex)| theme::paint_hex(hex, &text, color));
+    crate::dictate::status::after_rows(line, &state.doubts, mode.as_deref(), state.width, color)
 }
 
 /// `No matching commands · did you mean /help? tab to use it`.
@@ -1378,6 +1409,16 @@ impl Hinter for MecchaHelper {
 
 impl Highlighter for MecchaHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        // Words to check are marked in any theme, and without colour.
+        let marks = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.doubts.follow(line);
+            crate::dictate::words::marks(&state.doubts)
+        };
+        if !marks.is_empty() {
+            let plain = |text: &str| if self.color { highlight_chips(&highlight_mentions(text)) } else { text.to_string() };
+            return Cow::Owned(theme::paint_prompt_canvas(crate::dictate::words::paint(line, 0, &marks, self.color, &plain), self.color));
+        }
         if !self.color {
             return Cow::Borrowed(line);
         }
@@ -1447,7 +1488,7 @@ fn highlight_chips(text: &str) -> String {
 }
 
 /// Tint `@path` mentions.
-fn highlight_mentions(text: &str) -> String {
+pub(crate) fn highlight_mentions(text: &str) -> String {
     if !text.contains('@') {
         return text.to_string();
     }
@@ -1493,6 +1534,8 @@ enum Key {
     CtrlR,
     CtrlZ,
     CtrlG,
+    CtrlT,
+    CtrlY,
     Backspace,
     PasteStart,
     PasteEnd,
@@ -1504,6 +1547,30 @@ enum Key {
 struct KeyHandler {
     key: Key,
     shared: Arc<Shared>,
+}
+
+/// A key while Tab rests on a doubtful word: text replaces the word,
+/// Backspace removes it, anything else leaves it alone.
+fn replace_doubt(shared: &Shared, evt: &Event, line: &str, pos: usize) -> Option<Cmd> {
+    let mut state = shared.state.lock().unwrap();
+    let range = state.doubts.picked()?;
+    let typed = match evt.get(0)? {
+        KeyEvent(KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT) => c.to_string(),
+        KeyEvent(KeyCode::Backspace, _) | KeyEvent(KeyCode::Delete, _) => String::new(),
+        KeyEvent(KeyCode::Tab, _) => return None,
+        _ => {
+            state.doubts.unpick();
+            return None;
+        }
+    };
+    state.doubts.unpick();
+    if range.end != pos || range.end > line.len() {
+        return None;
+    }
+    let at = range.start + typed.len();
+    state.saved_input = Some((format!("{}{typed}{}", &line[..range.start], &line[range.end..]), at));
+    state.action = Some(ComposerAction::Reenter);
+    Some(Cmd::AcceptLine)
 }
 
 /// The text a key stands for inside a bracketed paste. Escape sequences
@@ -1608,8 +1675,30 @@ impl ConditionalEventHandler for KeyHandler {
         if let Some(cmd) = swallow_sequence_tail(shared, evt) {
             return Some(cmd);
         }
+        if let Some(cmd) = replace_doubt(shared, evt, line, pos) {
+            return Some(cmd);
+        }
         match self.key {
-            Key::Other => None,
+            Key::Other => {
+                // Something newer to paste back than a dictation's words.
+                if matches!(evt.get(0), Some(KeyEvent(KeyCode::Char('W' | 'U' | 'K'), Modifiers::CTRL))) {
+                    crate::dictate::forget_cut();
+                }
+                None
+            }
+            Key::CtrlY => crate::dictate::cut_words(&line[..pos], &line[pos..]).map(|text| Cmd::Insert(1, text)),
+            Key::CtrlT => {
+                if !crate::dictate::settings().on {
+                    return None;
+                }
+                if !crate::dictate::may_start(std::time::Instant::now()) {
+                    return Some(Cmd::Noop);
+                }
+                let mut state = shared.state.lock().unwrap();
+                state.action = Some(ComposerAction::Voice);
+                state.saved_input = Some((line.to_string(), pos));
+                Some(Cmd::Interrupt)
+            }
             Key::PasteStart => {
                 shared.state.lock().unwrap().paste = Some(String::new());
                 Some(Cmd::Noop)
@@ -1626,6 +1715,7 @@ impl ConditionalEventHandler for KeyHandler {
                 state.esc_armed = false;
                 if !line.is_empty() {
                     state.exit_armed = false;
+                    crate::dictate::forget_cut();
                     return Some(Cmd::Kill(Movement::WholeBuffer));
                 }
                 if state.exit_armed {
@@ -1685,7 +1775,13 @@ impl ConditionalEventHandler for KeyHandler {
                         let mut state = shared.state.lock().unwrap();
                         state.saved_input = Some((text.clone(), text.len()));
                         state.action = Some(ComposerAction::Reenter);
-                        return Some(Cmd::Interrupt);
+                        return Some(Cmd::AcceptLine);
+                    }
+                    let mut state = shared.state.lock().unwrap();
+                    if let Some(at) = state.doubts.pick_next(line, pos) {
+                        state.saved_input = Some((line.to_string(), at));
+                        state.action = Some(ComposerAction::Reenter);
+                        return Some(Cmd::AcceptLine);
                     }
                     return Some(Cmd::Noop);
                 };
@@ -1699,7 +1795,7 @@ impl ConditionalEventHandler for KeyHandler {
                         pos,
                     ));
                     state.action = Some(ComposerAction::Reenter);
-                    return Some(Cmd::Interrupt);
+                    return Some(Cmd::AcceptLine);
                 }
                 // An unknown `/command` stays in the composer (the footer
                 // already says so) instead of vanishing into an error.
@@ -1729,7 +1825,7 @@ impl ConditionalEventHandler for KeyHandler {
                 let mut state = shared.state.lock().unwrap();
                 state.saved_input = Some((format!("{}{}", &line[..start], &line[pos..]), start));
                 state.action = Some(ComposerAction::Reenter);
-                Some(Cmd::Interrupt)
+                Some(Cmd::AcceptLine)
             }
             Key::Question => {
                 if !line.is_empty() {
@@ -2136,7 +2232,7 @@ fn complete_cmd(shared: &Shared, line: &str, pos: usize, menu: &Menu, selected: 
     let mut state = shared.state.lock().unwrap();
     state.saved_input = Some(apply_completion(line, pos, menu, selected));
     state.action = Some(ComposerAction::Reenter);
-    Cmd::Interrupt
+    Cmd::AcceptLine
 }
 
 /// Install the composer key bindings on the editor.
@@ -2167,6 +2263,8 @@ pub(crate) fn bind_composer_keys(
     bind(KeyEvent::ctrl('R'), Key::CtrlR);
     bind(KeyEvent::ctrl('Z'), Key::CtrlZ);
     bind(KeyEvent::ctrl('G'), Key::CtrlG);
+    bind(KeyEvent::ctrl('T'), Key::CtrlT);
+    bind(KeyEvent::ctrl('Y'), Key::CtrlY);
     bind(KeyEvent(KeyCode::Backspace, Modifiers::NONE), Key::Backspace);
     bind(KeyEvent(KeyCode::BracketedPasteStart, Modifiers::NONE), Key::PasteStart);
     bind(KeyEvent(KeyCode::BracketedPasteEnd, Modifiers::NONE), Key::PasteEnd);

@@ -82,6 +82,42 @@ pub fn upscale(data: Vec<u8>, scale: f64) -> Vec<u8> {
     img::encode_png(&img::resize_nearest(&px, w, h), PngLevel::Default)
 }
 
+/// A picture of the whole viewport in CSS pixels, the ones the mouse
+/// actions take: a dense screen captures two or three to each.
+pub fn to_css_size(data: Vec<u8>, w: f64, h: f64) -> Vec<u8> {
+    let Ok(o) = img::open(&data) else { return data };
+    let ratio = o.width as f64 / w.max(1.0);
+    if !(1.02..=8.0).contains(&ratio) || (o.height as f64 / h.max(1.0) - ratio).abs() > 0.05 {
+        return data;
+    }
+    let px = if o.needs_flatten() { o.rgba() } else { o.rgb() };
+    img::encode_png(&img::resample(&px, w.round() as u32, h.round() as u32, Filter::Bilinear), PngLevel::Default)
+}
+
+/// How a pixel of the returned picture maps to a viewport coordinate; `None`
+/// when they are the same.
+fn mapping(data: &[u8], clip: Option<[f64; 4]>, css: Option<(f64, f64)>) -> Option<String> {
+    let (w, _) = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    let (x, y, cw) = match clip {
+        Some([x, y, w, _]) => (x, y, w),
+        None => (0.0, 0.0, css?.0),
+    };
+    let s = w as f64 / cw.max(1.0);
+    if x == 0.0 && y == 0.0 && (s - 1.0).abs() < 0.01 {
+        return None;
+    }
+    let n = |v: f64| format!("{}", (v * 100.0).round() / 100.0);
+    Some(format!("viewport x = {} + px/{s}, y = {} + py/{s}", n(x), n(y), s = n(s)))
+}
+
+/// The viewport's size in CSS pixels, scroll bars included: the picture's
+/// own frame, and the mouse's.
+async fn css_viewport(page: &Page) -> Option<(f64, f64)> {
+    let v = page.evaluate("[innerWidth, innerHeight]").await.ok()?;
+    let f = |i: usize| v.get(i).and_then(Value::as_f64).filter(|v| *v > 0.0);
+    Some((f(0)?, f(1)?))
+}
+
 fn hex(bytes: &[u8]) -> String {
     const D: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -235,9 +271,19 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
         (None, None) => visual_track(&state, &data),
     };
     drop(opened);
-    if scale != 1.0 {
-        data = upscale(data, scale);
+    let mut css = None;
+    if clip.is_none() {
+        if let Ok(p) = &page {
+            css = css_viewport(p).await;
+        }
+        if let Some((w, h)) = css {
+            data = to_css_size(data, w, h);
+        }
+        if scale != 1.0 {
+            data = upscale(data, scale);
+        }
     }
+    let maps = mapping(&data, clip, css);
     let mut marks_out = None;
     if query_flag(&req, "marks") {
         let p = page.as_ref().map_err(Clone::clone)?;
@@ -273,6 +319,9 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
     }
     if scale != 1.0 {
         out.insert("scale".into(), json!(scale));
+    }
+    if let Some(m) = maps {
+        out.insert("coordinates".into(), Value::String(m));
     }
     let active = active_url(page.as_ref().ok()).await;
     if active.starts_with("http") {
@@ -429,6 +478,25 @@ impl Action for ScreenshotAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_agree_with_mouse_coordinates_at_any_pixel_ratio() {
+        let px = img::Pixels { width: 200, height: 100, channels: 3, data: vec![90; 200 * 100 * 3] };
+        let dense = img::encode_png(&px, PngLevel::Default);
+        // Two device pixels to a CSS pixel: brought to the viewport's size.
+        let fit = to_css_size(dense.clone(), 100.0, 50.0);
+        assert_eq!(img::open(&fit).map(|o| (o.width, o.height)).ok(), Some((100, 50)));
+        assert_eq!(mapping(&fit, None, Some((100.0, 50.0))), None);
+        // Already the same, or not a picture of this viewport: untouched.
+        assert_eq!(to_css_size(dense.clone(), 200.0, 100.0), dense);
+        assert_eq!(to_css_size(dense.clone(), 100.0, 90.0), dense);
+        // A zoomed region says how to get back.
+        assert_eq!(
+            mapping(&dense, Some([30.0, 40.5, 50.0, 25.0]), None).as_deref(),
+            Some("viewport x = 30 + px/4, y = 40.5 + py/4")
+        );
+    }
+
     use crate::launch::LaunchConfig;
     use img::{encode_png, Pixels};
 

@@ -1,0 +1,9 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Delivery</title><script src=/task.js></script>
+</head><body data-site="Parcel"><main><h1>Delivery details</h1><form id=f novalidate>
+<label for=z>Postcode</label><input id=z name=z aria-describedby=ze><div id=ze class=err></div>
+<label for=t>Phone</label><input id=t name=t><div id=te class=err></div><button>Continue</button></form><p id=out></p></main>
+<style>.err{color:#b00}</style>
+<script>$('#f').addEventListener('submit',(ev)=>{ev.preventDefault();const z=$('#z').value;
+if(!/^\d{5}$/.test(z)){$('#z').setAttribute('aria-invalid','true');$('#ze').textContent='Enter a 5-digit postcode';report('rejected');return;}
+$('#ze').textContent='';report('ok '+z+' '+$('#t').value);$('#out').textContent='Delivery on Tuesday';});</script></body>
+</html>

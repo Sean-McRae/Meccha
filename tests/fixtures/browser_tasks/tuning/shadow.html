@@ -1,0 +1,5 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Components</title><script src=/task.js></script>
+</head><body data-site="Components"><main><h1>Profile</h1><x-open></x-open><x-closed></x-closed><p id=out></p></main>
+<script>customElements.define('x-open',class extends HTMLElement{connectedCallback(){const r=this.attachShadow({mode:'open'});r.innerHTML='<label for=n>Nickname</label><input id=n aria-label="Nickname"><slot></slot>';window._n=r.querySelector('input')}});
+customElements.define('x-closed',class extends HTMLElement{connectedCallback(){const r=this.attachShadow({mode:'closed'});r.innerHTML='<button>Store profile</button>';r.querySelector('button').onclick=()=>{report('stored '+_n.value);$('#out').textContent='Profile stored'}}});</script></body>
+</html>

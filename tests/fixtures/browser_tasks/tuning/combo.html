@@ -1,0 +1,7 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Assignee</title><script src=/task.js></script>
+<style>#pop{position:absolute;border:1px solid #888;background:#fff;width:240px}#pop div{padding:6px;cursor:pointer}</style></head><body data-site="Tracker"><main><h1>Ticket 118</h1>
+<div id=v tabindex=0 role=combobox aria-expanded=false aria-label="Assignee" style="border:1px solid #888;width:220px;padding:6px;cursor:pointer">Nobody</div><button id=s style="margin-top:220px">Save ticket</button><p id=out></p></main>
+<script>let val='';$('#v').onclick=()=>{if($('#pop'))return;const p=document.createElement('div');p.id='pop';p.setAttribute('role','listbox');const b=$('#v').getBoundingClientRect();p.style.left=b.left+'px';p.style.top=(b.bottom+scrollY)+'px';
+document.body.append(p);p.textContent='Loading people…';setTimeout(()=>{p.textContent='';for(const n of ['Ada Byron','Grace Hopper','Linus Pauling','Marie Curie']){const o=document.createElement('div');o.setAttribute('role','option');o.textContent=n;o.onclick=()=>{val=n;$('#v').textContent=n;p.remove()};p.append(o)}},350)};
+$('#s').onclick=()=>{report('assigned '+val);$('#out').textContent='Ticket saved'};</script></body>
+</html>

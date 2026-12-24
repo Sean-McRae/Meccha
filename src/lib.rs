@@ -7,6 +7,8 @@ pub mod attention;
 pub mod catchup;
 /// The browser is its own crate, so editing the rest does not rebuild it.
 pub use meccha_browser as browser;
+/// Voice input is its own crate for the same reason.
+pub use meccha_voice as voice;
 pub mod autonomy;
 pub mod bench;
 pub mod cli;
@@ -17,6 +19,7 @@ pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod daemon;
+pub mod dictate;
 pub mod durable;
 pub mod envsnap;
 pub mod evolve;
@@ -40,6 +43,7 @@ pub mod presence;
 #[cfg(test)]
 mod perf_tests;
 pub mod permissions;
+pub mod pilot;
 pub mod polish;
 pub mod provider;
 pub mod render;

@@ -4612,7 +4612,10 @@ impl InteractiveUi {
             // token count that looks frozen.
             hints.push((2, "waiting for model".to_string()));
         }
-        hints.push((1, self.stop_hint.to_string()));
+        // While someone speaks those keys are for their dictation.
+        if !crate::dictate::running() {
+            hints.push((1, self.stop_hint.to_string()));
+        }
         let paren_w = |hints: &[(u8, String)]| {
             theme::str_width(&hints.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(" · ")) + 3
         };
@@ -4841,8 +4844,8 @@ impl InteractiveUi {
         let width = crate::input::screen_cols().saturating_sub(1).clamp(20, theme::MAX_CONTENT_WIDTH);
         let height = crate::input::terminal_height();
         let color = self.color;
-        let steer = crate::input::steer_snapshot();
-        self.composing = steer.as_ref().map(|(b, _, _)| !b.is_empty()).unwrap_or(false);
+        let steer = crate::input::steer_snapshot(width, color);
+        self.composing = steer.as_ref().map(|s| !s.shown.text.is_empty()).unwrap_or(false);
         let mut rows = self.live_rows(width, height, &crate::input::queued_steers());
         // `/commands` typed mid-turn run when it ends.
         for queued in crate::input::queued_commands() {
@@ -4859,14 +4862,16 @@ impl InteractiveUi {
         // The agent panel sits under the composer and gets what is left of
         // the screen, up to two fifths of it.
         let menu = if steer.is_some() && !crate::panel::focused() { crate::input::steer_menu_rows(width, color) } else { None };
-        let composer_rows = if steer.is_some() { 5 + menu.as_ref().map_or(0, |rows| rows.len().saturating_sub(1)) } else { 0 };
+        let below = menu.as_ref().or(steer.as_ref().and_then(|s| s.voice.as_ref())).map_or(0, |rows| rows.len().saturating_sub(1));
+        let composer_rows = if steer.is_some() { 5 + below } else { 0 };
         let room = height.saturating_sub(2 + rows.len() + composer_rows + 1);
         let budget = room.min((height * 2 / 5).max(4)).max(2);
         let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
         let (focused, _) = crate::panel::focus_state();
-        if let Some((buffer, cursor_at, queued)) = steer {
+        if let Some(steer) = steer {
+            let queued = steer.queued;
             let armed = crate::panel::stop_armed().map(|id| format!("Press ctrl+x again to stop {}", crate::panel::name_of(&id)));
-            let idle = buffer.is_empty() && queued == 0;
+            let idle = steer.shown.text.is_empty() && queued == 0;
             let hint = if focused {
                 armed.as_deref().or(Some("↑↓ select · space to peek · enter to view · esc to go back"))
             } else if panel.rows.len() > 2 && idle {
@@ -4876,10 +4881,12 @@ impl InteractiveUi {
             };
             // Same width as the idle composer (`composer_width`).
             let rule_width = crate::input::screen_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH);
-            let mut composer = turn_composer(&buffer, queued, width, rule_width, color, hint, !focused, cursor_at);
+            let draft = Draft { shown: &steer.shown, listening: steer.open, least_rows: steer.least_rows };
+            let mut composer = turn_composer(TURN_PLACEHOLDER, draft, queued, width, rule_width, color, hint, !focused);
             // `/` opens the command menu in place of the footer, as in the
-            // idle composer.
-            if let Some(menu) = menu {
+            // idle composer; a dictation has its status there.
+            let voice = steer.voice.filter(|_| !focused || steer.speaking);
+            if let Some(menu) = if steer.speaking { voice.or(menu) } else { menu.or(voice) } {
                 composer.pop();
                 composer.extend(menu);
             }
@@ -5233,42 +5240,50 @@ fn wrap_draft(text: &str, cursor: usize, room: usize) -> (Vec<(usize, usize)>, (
     (rows, (cursor_row, cursor))
 }
 
+/// Rows of a draft shown at once while a turn runs.
+const MAX_DRAFT_ROWS: usize = 4;
+
+/// Columns a draft's text gets in a composer `width` wide.
+fn draft_room(width: usize) -> usize {
+    width.saturating_sub(3).max(10)
+}
+
+/// Rows the live composer shows of this draft.
+pub(crate) fn draft_rows(text: &str, cursor: usize, width: usize) -> usize {
+    wrap_draft(text, cursor.min(text.len()), draft_room(width)).0.len().min(MAX_DRAFT_ROWS)
+}
+
+/// What the live composer holds.
+#[derive(Clone, Copy)]
+pub(crate) struct Draft<'a> {
+    pub shown: &'a crate::dictate::words::Shown,
+    /// The microphone is open: the rules say so.
+    pub listening: bool,
+    /// Rows the text takes at least (blank ones below it).
+    pub least_rows: usize,
+}
+
 /// Rows of the composer kept on screen while a turn runs, so the user can
 /// always type, steer, or queue a follow-up: a blank line, a rule, the `❯`
 /// draft (wrapped, newest rows kept) with a drawn cursor, a rule, and a footer.
 /// The real cursor stays hidden; the live region owns the cursor position.
-/// `hint` replaces the footer's left side (the agent panel's keys);
-/// `cursor` is false while focus is in the agent panel.
+/// `placeholder` shows in an empty one. `hint` replaces the footer's left
+/// side (the agent panel's keys); `cursor` is false while focus is in the agent panel.
 /// The rules span `rule_width` columns, the idle composer's width, so the
 /// frame does not change size when a turn starts or ends.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn turn_composer(
-    buffer: &str,
-    queued: usize,
-    width: usize,
-    rule_width: usize,
-    color: bool,
-    hint: Option<&str>,
-    cursor: bool,
-    cursor_at: usize,
-) -> Vec<String> {
-    turn_composer_with(TURN_PLACEHOLDER, buffer, queued, width, rule_width, color, hint, cursor, cursor_at)
-}
-
-/// [`turn_composer`] with its own placeholder (a subagent's session view).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn turn_composer_with(
     placeholder: &str,
-    buffer: &str,
+    draft: Draft,
     queued: usize,
     width: usize,
     rule_width: usize,
     color: bool,
     hint: Option<&str>,
     cursor: bool,
-    cursor_at: usize,
 ) -> Vec<String> {
-    const MAX_DRAFT_ROWS: usize = 4;
+    let Draft { shown: draft, listening, least_rows } = draft;
+    let (buffer, cursor_at, marks) = (draft.text.as_str(), draft.cursor, draft.marks.as_slice());
     let draw_cursor = cursor;
     let cursor = |ch: &str| {
         if !draw_cursor {
@@ -5280,15 +5295,17 @@ pub(crate) fn turn_composer_with(
         }
     };
     let pointer = theme::paint_bold(theme::BRAND, theme::glyph::POINTER, color);
-    let rule = theme::paint_hex(theme::SUBTLE, &"─".repeat(rule_width.max(width)), color);
+    let tint = if listening { theme::MODE_VOICE } else { theme::SUBTLE };
+    let rule = theme::paint_hex(tint, &"─".repeat(rule_width.max(width)), color);
     let mut rows = vec![String::new(), rule.clone()];
-    if buffer.is_empty() {
+    if buffer.is_empty() && listening {
+        rows.push(format!("{pointer} {}", cursor(" ")));
+    } else if buffer.is_empty() {
         let mut chars = placeholder.chars();
         let first = chars.next().map(String::from).unwrap_or_else(|| " ".into());
         rows.push(format!("{pointer} {}{}", cursor(&first), theme::paint_hex(theme::SUBTLE, chars.as_str(), color)));
     } else {
-        let room = width.saturating_sub(3).max(10);
-        let (lines, (cursor_row, cursor_at)) = wrap_draft(buffer, cursor_at.min(buffer.len()), room);
+        let (lines, (cursor_row, cursor_at)) = wrap_draft(buffer, cursor_at.min(buffer.len()), draft_room(width));
         let skip = lines.len().saturating_sub(MAX_DRAFT_ROWS).min(cursor_row);
         for (index, (start, end)) in lines.iter().copied().enumerate().skip(skip).take(MAX_DRAFT_ROWS) {
             let lead = if index == 0 {
@@ -5299,24 +5316,24 @@ pub(crate) fn turn_composer_with(
                 "  ".to_string()
             };
             let shown = |text: &str| text.replace(['\n', '\t', '\r'], " ");
+            let paint = |from: usize, to: usize| {
+                crate::dictate::words::paint(&shown(&buffer[from..to]), from, marks, color, &|text| theme::paint_hex(theme::TEXT, text, color))
+            };
             let line = if index == cursor_row {
                 let at = cursor_at.clamp(start, end);
-                let before = shown(&buffer[start..at]);
                 let (under, after) = match buffer[at..end].chars().next() {
-                    Some(ch) if ch != '\n' => (shown(&ch.to_string()), shown(&buffer[at + ch.len_utf8()..end])),
-                    _ => (" ".to_string(), String::new()),
+                    Some(ch) if ch != '\n' => (shown(&ch.to_string()), at + ch.len_utf8()),
+                    _ => (" ".to_string(), end),
                 };
-                format!(
-                    "{}{}{}",
-                    theme::paint_hex(theme::TEXT, &before, color),
-                    cursor(&under),
-                    theme::paint_hex(theme::TEXT, &after, color)
-                )
+                format!("{}{}{}", paint(start, at), cursor(&under), paint(after, end))
             } else {
-                theme::paint_hex(theme::TEXT, &shown(&buffer[start..end]), color)
+                paint(start, end)
             };
             rows.push(format!("{lead}{line}"));
         }
+    }
+    while rows.len() < 2 + least_rows {
+        rows.push(String::new());
     }
     rows.push(rule);
     let left = if let Some(hint) = hint {
@@ -5346,22 +5363,28 @@ pub(crate) fn turn_composer_with(
 
 #[cfg(test)]
 mod tests {
+    fn composer(text: &str, cursor: usize, queued: usize, width: usize, color: bool) -> Vec<String> {
+        let shown = crate::dictate::words::Shown { text: text.into(), cursor, marks: Vec::new() };
+        let draft = super::Draft { shown: &shown, listening: false, least_rows: 0 };
+        super::turn_composer(super::TURN_PLACEHOLDER, draft, queued, width, width, color, None, true)
+    }
+
     #[test]
     fn turn_composer_is_always_drawn() {
-        let empty = super::turn_composer("", 0, 60, 60, false, None, true, 0);
+        let empty = composer("", 0, 0, 60, false);
         assert_eq!(empty.len(), 5, "{empty:#?}");
         assert!(empty[2].contains("Message Meccha while it works") || empty[2].contains("essage Meccha"));
-        let typed = super::turn_composer("fix the test", 0, 60, 60, false, None, true, 12);
+        let typed = composer("fix the test", 12, 0, 60, false);
         assert!(typed[2].starts_with("❯ fix the test"), "{typed:#?}");
         assert!(typed[4].contains("enter to send"));
-        let queued = super::turn_composer("", 2, 60, 60, false, None, true, 0);
+        let queued = composer("", 0, 2, 60, false);
         assert!(queued[4].contains("↑ to edit queued"));
     }
 
     #[test]
     fn turn_composer_keeps_the_newest_rows_of_a_long_draft() {
         let long = "word ".repeat(200);
-        let rows = super::turn_composer(&long, 0, 40, 40, false, None, true, long.len());
+        let rows = composer(&long, long.len(), 0, 40, false);
         // blank, rule, at most 4 draft rows, rule, footer
         assert!(rows.len() <= 8, "{rows:#?}");
         assert!(rows[2].starts_with("… "), "{rows:#?}");
@@ -5388,7 +5411,7 @@ mod tests {
 
     #[test]
     fn mid_turn_cursor_is_drawn_where_it_is() {
-        let rows = super::turn_composer("fix teh typo", 0, 60, 60, true, None, true, 5);
+        let rows = composer("fix teh typo", 5, 0, 60, true);
         assert!(rows[2].contains("\x1b[7me\x1b[27m"), "{rows:#?}");
     }
 

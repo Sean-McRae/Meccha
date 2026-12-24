@@ -49,7 +49,7 @@ use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router};
 use super::error::BrowserError;
 use super::session::Page;
-use super::traits::{ActionError, FrameSource, IndexSource, SYNTHETIC_BASE};
+use super::traits::{ActionError, FrameSource, IndexSource};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -209,7 +209,7 @@ impl BoxResolver for EngineResolver {
                     "stale index {index}: not in the current selector map. Call /state to refresh the index, then retry."
                 ))
             };
-            if index >= SYNTHETIC_BASE as i64 {
+            if index >= 0 && self.index.is_synthetic(index as u64) {
                 if self.index.synthetic(index as u64).is_none() {
                     return Err(ActionError::value(format!(
                         "stale synthetic index {index}: cross-origin frames were re-indexed since that /state (or the frame is gone). Call /state to refresh -- do NOT just retry this same integer, since a fresh /state can reassign it to a DIFFERENT element. If the page re-renders too fast for /state to keep up, target the element directly instead: frame_id+selector, or an evaluate/`/js` click."

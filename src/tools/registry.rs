@@ -784,6 +784,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 return ToolOutcome::err(crate::ui::unattended_denial_message(name, &reason, ""));
             }
             if let Some(tx) = &ctx.event_tx {
+                crate::dictate::wait_until_finished();
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
             let choice = ctx.prompter.ask_permission(name, &input, &reason);

@@ -1620,6 +1620,7 @@ fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err("AskUserQuestion requires 'questions'.");
     };
     if let Some(tx) = &ctx.event_tx {
+        crate::dictate::wait_until_finished();
         let _ = tx.send(AgentEvent::PromptActive(true));
     }
     let outcome = match ctx.prompter.ask_question(questions) {

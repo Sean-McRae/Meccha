@@ -35,6 +35,8 @@ pub const MODE_BYPASS: &str = "ff6b80";
 /// Composer border for `!` shell mode and `#` memory mode.
 pub const MODE_SHELL: &str = "fd5db1";
 pub const MODE_MEMORY: &str = "b1b9f9";
+/// The microphone is open.
+pub const MODE_VOICE: &str = "ff9e64";
 
 fn hex_rgb(hex: &str) -> (u8, u8, u8) {
     let hex = hex.trim_start_matches('#');
@@ -90,6 +92,7 @@ const LIGHT_PALETTE: &[(&str, &str)] = &[
     (DIFF_DEL_DIM, "fbf0ef"),
     (MODE_PLAN, "0f766e"),
     (MODE_ACCEPT, "8250df"),
+    (MODE_VOICE, "bc4c00"),
     (CODE_KEYWORD, "8250df"),
     (CODE_STRING, "116329"),
     (CODE_NUMBER, "953800"),

@@ -24,13 +24,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-const PARAMS: &[ParamSpec] = &[spec("index", ParamKind::Int, false, None, "Element index from browser_state")];
+const PARAMS: &[ParamSpec] = &[
+    spec("index", ParamKind::Int, false, None, "Element index from browser_state"),
+    spec("force", ParamKind::Bool, false, Some("false"), "Click by script even if covered or disabled"),
+];
 
 /// browser-use: ClickElementActionIndexOnly (schema title `ClickElementAction`)
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "ClickElementAction",
-        vec![Field::required("index", Ty::Int).ge(1.0, "1").desc("Element index from browser_state")],
+        vec![
+            Field::required("index", Ty::Int).ge(1.0, "1").desc("Element index from browser_state"),
+            Field::with_default("force", Ty::Bool, json!(false)).desc(PARAMS[1].description),
+        ],
     )
 }
 
@@ -77,7 +83,7 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
             "ClickElementEvent",
             "DefaultActionWatchdog.on_ClickElementEvent",
             15.0,
-            on_click_element(ctx, &node),
+            FORCE.scope(p.get("force").and_then(Value::as_bool).unwrap_or(false), on_click_element(ctx, &node)),
         )
         .await?;
         if let Some(err) = metadata.as_ref().and_then(|m| m.get("validation_error")) {
@@ -310,13 +316,19 @@ async fn pump(
     true
 }
 
+/// Set while the caller watches what an action does and so sees a download
+/// start: the action itself need not wait to find out.
+#[derive(Default)]
+pub struct Watched(pub std::sync::atomic::AtomicBool);
+
 /// browser-use: DefaultActionWatchdog._execute_click_with_download_detection
 /// (the callbacks are registered on the session's DownloadsWatchdog, the net package).
 async fn execute_click_with_download_detection<F>(ctx: &ActionCtx, click: F) -> BuResult<Option<Map<String, Value>>>
 where
     F: std::future::Future<Output = BuResult<Option<Map<String, Value>>>>,
 {
-    const START_TIMEOUT: f64 = 0.5;
+    // Under a watch the caller sees a download start, whenever it does.
+    let start_timeout = if ctx.state.ext::<Watched>().0.load(std::sync::atomic::Ordering::Relaxed) { 0.0 } else { 0.5 };
     const COMPLETE_TIMEOUT: f64 = 30.0;
     let mut rx = net::session_net(&ctx.state).map(|n| n.downloads.subscribe());
     if rx.is_none() {
@@ -327,7 +339,7 @@ where
         return Ok(metadata);
     }
     let mut st = DownloadState::default();
-    let started = pump(&mut rx, &mut st, Duration::from_secs_f64(START_TIMEOUT), |s| s.started).await;
+    let started = pump(&mut rx, &mut st, Duration::from_secs_f64(start_timeout), |s| s.started).await;
     if started {
         let completed = pump(&mut rx, &mut st, Duration::from_secs_f64(COMPLETE_TIMEOUT), |s| s.completed).await;
         let m = metadata.get_or_insert_with(Map::new);
@@ -409,6 +421,66 @@ async fn js_click(s: &CdpSession, backend_node_id: i64, assert_msg: &str) -> BuR
     Ok(())
 }
 
+tokio::task_local! {
+    /// `click {force: true}`.
+    static FORCE: bool;
+}
+
+/// Bring the element into view and wait (up to 2 s) until a click on it
+/// lands; the point to click in the coordinates of its session. When it
+/// never would, an error that says why, and nothing is clicked: a script
+/// click on a covered or disabled control does what no user of the page
+/// could, and reports a success that did not happen.
+async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<(f64, f64)> {
+    let oid = s
+        .resolve_node(node.backend_node_id)
+        .await?
+        .ok_or_else(|| BuError::exception("Element with given id not found"))?;
+    let r = s
+        .send_timeout(
+            "Runtime.callFunctionOn",
+            json!({
+                "functionDeclaration": crate::actions::js::READY,
+                "objectId": oid,
+                "arguments": [{"value": {"timeout": 2000, "enabled": true}}],
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+            6.0,
+        )
+        .await?;
+    let v = r.pointer("/result/value").cloned().unwrap_or(Value::Null);
+    let num = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let text = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
+    let refuse = |why: String| Err(BuError::browser_ltm(why.clone(), why));
+    match text("/state").as_str() {
+        "ready" if v.get("cross").is_some_and(truthy) => {
+            // In a frame whose parents a script may not read: the renderer
+            // knows where the element is on the session's own surface.
+            let rect = crate::actions::common::element_coordinates(s, node.backend_node_id).await;
+            Ok(rect.map_or((num("lx"), num("ly")), |r| (r.x + r.width / 2.0, r.y + r.height / 2.0)))
+        }
+        "ready" => Ok((num("x"), num("y"))),
+        "gone" => Err(BuError::exception("Element with given id not found")),
+        "disabled" => refuse("The element is disabled; not clicked. Something else on the page has to enable it first.".into()),
+        "covered" => {
+            let mut by = text("/by/kind");
+            let name = text("/by/text");
+            if !name.is_empty() {
+                by.push_str(&format!(" \"{name}\""));
+            } else if !text("/by/id").is_empty() {
+                by.push_str(&format!(" #{}", text("/by/id")));
+            }
+            let buttons: Vec<&str> =
+                v.pointer("/by/buttons").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            let buttons = if buttons.is_empty() { String::new() } else { format!(" It has: {}.", buttons.join(", ")) };
+            refuse(format!("The element is covered by {by}; not clicked.{buttons} Close or move what covers it, or click{{force:true}} to click by script."))
+        }
+        "offscreen" | "hidden" => refuse("The element has no visible place on the page; not clicked. click{force:true} clicks it by script.".into()),
+        other => Err(BuError::exception(format!("no place to click ({other})"))),
+    }
+}
+
 /// browser-use: DefaultActionWatchdog._click_element_node_impl
 pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<Option<Map<String, Value>>> {
     let r = click_element_inner(ctx, node).await;
@@ -463,27 +535,11 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             checkbox_oid = Some(oid);
         }
     }
-    let m = s.send("Page.getLayoutMetrics", Value::Null).await?;
-    let vw = m
-        .pointer("/layoutViewport/clientWidth")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| BuError::py("KeyError", "'layoutViewport'"))?;
-    let vh = m
-        .pointer("/layoutViewport/clientHeight")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| BuError::py("KeyError", "'layoutViewport'"))?;
-    if s.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend})).await.is_ok() {
-        sleep(0.05).await;
-    }
-    let rect = crate::actions::common::element_coordinates(&s, backend).await;
-    let Some(rect) = rect else {
-        let r = async {
-            js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await?;
-            sleep(0.05).await;
-            Ok::<(), BuError>(())
-        }
-        .await;
-        return match r {
+    let force = FORCE.try_with(|f| *f).unwrap_or(false);
+    let at = if force { None } else { Some(ready(&s, node).await?) };
+    let Some((cx, cy)) = at else {
+        // Asked for: a click by script, which nothing on top can stop.
+        return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {
             Ok(()) => Ok(None),
             Err(e) if e.message().contains("No node with given id found") => {
                 Err(BuError::exception("Element with given id not found"))
@@ -491,27 +547,6 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             Err(e) => Err(BuError::exception(format!("Failed to click element: {}", e.message()))),
         };
     };
-    let (x, y, w, h) = (rect.x, rect.y, rect.width, rect.height);
-    let quad = [x, y, x + w, y, x + w, y + h, x, y + h];
-    // Best visible quad (one quad here, as in browser-use).
-    let xs = [quad[0], quad[2], quad[4], quad[6]];
-    let ys = [quad[1], quad[3], quad[5], quad[7]];
-    let cx = xs.iter().sum::<f64>() / 4.0;
-    let cy = ys.iter().sum::<f64>() / 4.0;
-    let cx = 0f64.max((vw - 1.0).min(cx));
-    let cy = 0f64.max((vh - 1.0).min(cy));
-    if check_element_occlusion(&s, backend, cx, cy).await {
-        let r = async {
-            js_click(&s, backend, "Failed to find DOM element based on backendNodeId").await?;
-            sleep(0.05).await;
-            Ok::<(), BuError>(())
-        }
-        .await;
-        return match r {
-            Ok(()) => Ok(None),
-            Err(e) => Err(BuError::exception(format!("Failed to click occluded element: {}", e.message()))),
-        };
-    }
     let result: BuResult<Option<Map<String, Value>>> = async {
         s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": cx, "y": cy})).await?;
         sleep(0.05).await;

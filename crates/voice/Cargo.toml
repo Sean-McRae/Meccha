@@ -1,0 +1,23 @@
+[package]
+name = "meccha-voice"
+description = "Meccha's voice input: capture, transcription and vocabulary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc = "=0.2.192"
+reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ring = { version = "=0.17.14", default-features = false }
+# Runs the speech model's ONNX files on the CPU, in plain Rust.
+rten = "=0.28.0"
+rten-tensor = "=0.28.0"
+serde = { version = "=1.0.217", features = ["derive"] }
+serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
+tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "sync", "net"] }
+url = "=2.5.9"
+uuid = { version = "=1.11.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "=3.15.0"

@@ -43,6 +43,8 @@ pub struct AxNode {
     pub role: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// The chosen option of a select, a slider's position, a field's text.
+    pub value: Option<String>,
     pub properties: Option<Vec<AxProperty>>,
     pub child_ids: Option<Vec<String>>,
 }
@@ -87,6 +89,7 @@ impl AxNode {
             role: text_of("role"),
             name: text_of("name"),
             description: text_of("description"),
+            value: text_of("value"),
             properties,
             child_ids,
         }
@@ -219,6 +222,9 @@ pub struct ScrollInfo {
 pub struct DomTree {
     pub nodes: Vec<DomNode>,
     pub root: Option<NodeIdx>,
+    /// Disabled controls count as interactive, so they are listed (marked
+    /// `disabled`) instead of silently missing ([`DomConfig::list_disabled`]).
+    pub list_disabled: bool,
 }
 
 /// Python `max(0, x)`: the int 0 unless `x > 0`.
@@ -575,6 +581,8 @@ pub struct DomConfig {
     pub max_iframes: usize,
     pub max_iframe_depth: usize,
     pub viewport_threshold: Option<f64>,
+    /// Not in browser-use, which leaves disabled controls out of the index.
+    pub list_disabled: bool,
 }
 
 impl Default for DomConfig {
@@ -585,6 +593,7 @@ impl Default for DomConfig {
             max_iframes: 100,
             max_iframe_depth: 5,
             viewport_threshold: Some(1000.0),
+            list_disabled: false,
         }
     }
 }
@@ -811,15 +820,13 @@ pub fn get_dom_tree<'a>(
         let Some(sid) = session_id.clone() else {
             return Err(format!("ValueError: no CDP session for target {target_id}"));
         };
-        let trees = get_all_trees(req.inst.cdp(), &sid, req.cfg.max_iframes)
+        let mut trees = get_all_trees(req.inst.cdp(), &sid, req.cfg.max_iframes)
             .await
             .map_err(|e| format!("TimeoutError: {e}"))?;
-        let ax_nodes: Vec<Value> = trees
-            .ax_tree
-            .get("nodes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let ax_nodes: Vec<Value> = match trees.ax_tree.get_mut("nodes").map(Value::take) {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
         let mut ax_lookup = HashMap::new();
         for (i, ax) in ax_nodes.iter().enumerate() {
             if let Some(b) = ax.get("backendDOMNodeId").and_then(Value::as_i64) {
@@ -832,7 +839,7 @@ pub fn get_dom_tree<'a>(
             ax_nodes,
             ax_lookup,
             snapshot_lookup: build_snapshot_lookup(&trees.snapshot, trees.device_pixel_ratio),
-            js_ids: trees.js_click_listener_backend_ids.clone(),
+            js_ids: std::mem::take(&mut trees.js_click_listener_backend_ids),
             memo: HashMap::new(),
             oopifs: Vec::new(),
             cfg: req.cfg,

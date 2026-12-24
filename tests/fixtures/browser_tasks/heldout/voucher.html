@@ -1,0 +1,38 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Redeem</title></head>
+<body data-site="Kite Store"><main><h1>Redeem a voucher</h1><ds-card heading="Voucher details"><redeem-form></redeem-form></ds-card><p id=out role=status></p></main>
+<script>
+const css = '<style>:host{display:block;font:15px system-ui}.c{border:1px solid #bbb;border-radius:8px;padding:16px;width:420px}.f{margin:10px 0}.l{display:block;font-size:13px}input{padding:7px;width:220px}.seg{display:flex}.seg div{border:1px solid #888;padding:8px 14px;cursor:pointer}.seg div[aria-checked=true]{background:#cde}button{padding:8px 16px}</style>';
+class El extends HTMLElement { draw(html) { const r = this.shadowRoot || this.attachShadow({mode: 'open'}); r.innerHTML = css + html; return r; } }
+customElements.define('ds-card', class extends El { connectedCallback() { this.draw('<section class=c><h2></h2><slot></slot></section>').querySelector('h2').textContent = this.getAttribute('heading'); } });
+customElements.define('ds-field', class extends El {
+  connectedCallback() { const r = this.draw('<div class=f><span class=l id=l></span><input aria-labelledby=l></div>'); r.querySelector('.l').textContent = this.getAttribute('label'); }
+  get value() { return this.shadowRoot.querySelector('input').value; }
+});
+customElements.define('ds-segment', class extends El {
+  connectedCallback() {
+    const r = this.draw('<div class=seg role=radiogroup></div>');
+    const g = r.querySelector('.seg');
+    g.setAttribute('aria-label', this.getAttribute('label'));
+    this.getAttribute('options').split(',').forEach((n, i) => {
+      const d = document.createElement('div');
+      d.setAttribute('role', 'radio');
+      d.tabIndex = i ? -1 : 0;
+      d.textContent = n;
+      d.setAttribute('aria-checked', String(!i));
+      if (!i) this.value = n;
+      d.addEventListener('click', () => { this.value = n; for (const o of g.children) o.setAttribute('aria-checked', String(o === d)); });
+      g.append(d);
+    });
+  }
+});
+customElements.define('ds-button', class extends El { connectedCallback() { this.draw('<button type=button><slot></slot></button>'); } });
+customElements.define('redeem-form', class extends El {
+  connectedCallback() {
+    const r = this.draw('<ds-field label="Voucher code"></ds-field><ds-segment label="Pay out as" options="Gift card,Store credit,Bank transfer"></ds-segment><div class=f><ds-button>Redeem voucher</ds-button></div>');
+    r.querySelector('ds-button').addEventListener('click', () => {
+      report('redeem ' + r.querySelector('ds-field').value + ' as ' + r.querySelector('ds-segment').value);
+      $('#out').textContent = 'Voucher accepted';
+    });
+  }
+});
+</script></body></html>

@@ -42,6 +42,7 @@ mod prompter;
 mod views;
 mod missions;
 mod inbox;
+mod voice_ui;
 mod org;
 mod supervise;
 pub(crate) use supervise::{attend_live as supervise_attend_live, peek_answer as supervise_peek_answer, peek_decide as supervise_peek_decide};
@@ -61,6 +62,7 @@ use complete::*;
 use views::*;
 use missions::*;
 use polish_ui::*;
+use voice_ui::*;
 
 /// Run one model turn with the live renderer. Returns true when the user
 /// interrupted it.
@@ -421,6 +423,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
         saved.background.as_deref().and_then(theme::normalize_hex)
     };
     theme::set_theme(&theme_name, theme_bg.as_deref());
+    crate::dictate::configure(saved);
     if color && theme_bg.is_some() {
         theme::clear_screen(color);
     }
@@ -455,7 +458,26 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     // Background commands running when the composer last opened: one that
     // ends before the next model turn is announced in one quiet line.
     let mut watched: Vec<String> = Vec::new();
+    // Speak into the prompt next: `/voice`, or ctrl+t (`true`).
+    let mut talk_next: Option<bool> = None;
+    // What was said last, still on screen until the line editor draws.
+    let mut spoken: Option<Spoken>;
+    let mut vocabulary_due = true;
     loop {
+        // Someone speaks, or is still speaking since the turn ended.
+        let handed_over = crate::input::take_dictation();
+        spoken = (handed_over.is_some() || talk_next.is_some()).then(|| {
+            let pressed = talk_next.take().unwrap_or(false);
+            speak(&shared, handed_over, pending.take(), pressed)
+        });
+        if let Some(said) = &mut spoken {
+            let text = std::mem::take(&mut said.text);
+            if said.send && said.action.is_none() {
+                initial_prompt = Some(text);
+            } else {
+                pending = Some((text, said.cursor));
+            }
+        }
         // A signal (terminal closed, `kill`) exits from another thread; it
         // prints the same resume hint as a normal exit.
         crate::input::set_exit_note(session_saved_line(&agent, false, color));
@@ -525,6 +547,10 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
             state.history_len = rustyline::history::History::len(editor.history());
             state.last_line = pending.as_ref().map(|(l, _)| l.clone()).unwrap_or_default();
         }
+        if vocabulary_due && crate::dictate::settings().on {
+            vocabulary_due = false;
+            refresh_vocabulary(&agent, &files);
+        }
         *shared.files.lock().unwrap() = files;
         // Spacer row, then the row the top rule is painted on; the prompt
         // itself is only the chevron (see `RAW_PROMPT`).
@@ -537,7 +563,21 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
         let submitted = initial_prompt.take().filter(|p| !p.trim().is_empty());
         let injected = submitted.is_some();
         fox.before_prompt(&shared);
+        // A key pressed while speaking asked for more than editing.
+        let asked = spoken.as_mut().and_then(|said| said.action.take());
+        // Out of quiet mode only as the next reader takes over.
+        drop(spoken.take());
         let result = match submitted {
+            _ if asked.is_some() => {
+                let mut state = shared.state.lock().unwrap();
+                state.action = asked;
+                state.saved_input = Some((initial, cursor));
+                state.last_line = String::new();
+                state.last_hint = String::new();
+                drop(state);
+                write_out("\n");
+                Err(ReadlineError::Interrupted)
+            }
             Some(line) => {
                 fox.settle(0);
                 erase_up(1);
@@ -567,6 +607,15 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 // Rows from the cursor (after rustyline's final newline) back
                 // up to the prompt row, plus the rule row above it.
                 let rows = layout_end_row(&format!("{RAW_PROMPT}{line}"), cols) + 2;
+                let again = {
+                    let mut state = shared.state.lock().unwrap();
+                    (state.action == Some(ComposerAction::Reenter)).then(|| state.saved_input.take()).flatten()
+                };
+                if again.is_some() {
+                    erase_up(rows + 1);
+                    pending = again;
+                    continue;
+                }
                 let override_line = shared.state.lock().unwrap().accept_override.take();
                 let trimmed_raw = line.trim().to_string();
                 if trimmed_raw.is_empty() {
@@ -579,6 +628,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 }
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
                 keep_history(&mut editor, &history_path);
+                crate::dictate::clear_note();
+                if starts_at_once(&trimmed_raw) {
+                    // The spacer row too: the prompt opens in its place.
+                    erase_up(1);
+                    talk_next = Some(false);
+                    continue;
+                }
                 let shown = override_line.unwrap_or(trimmed_raw);
                 let expanded = expand_pastes(&shown);
                 let trimmed = expanded.as_str();
@@ -620,6 +676,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                         Ok(false) => {}
                         Err(err) => out_failure(&err, color),
                     }
+                    if take_talk_request() {
+                        talk_next = Some(false);
+                    }
                     // A rewound prompt comes back for editing.
                     if let Some(draft) = take_composer_draft() {
                         pending = Some((draft.clone(), draft.len()));
@@ -659,11 +718,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 agent.polish_original = None;
                 turn += 1;
                 strip_due = true;
+                vocabulary_due = true;
                 // Messages queued after the model's last step run next, as
                 // their own turn. After an interrupt they
                 // return to the composer with any unsent draft instead.
                 loop {
                     let (queued, draft) = crate::input::take_leftover();
+                    shared.state.lock().unwrap().doubts = crate::input::take_leftover_doubts();
                     let mut restore: Vec<String> = Vec::new();
                     if interrupted {
                         restore.extend(queued);
@@ -671,6 +732,11 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                         let next = queued.join("\n\n");
                         if !draft.trim().is_empty() {
                             pending = Some((draft.clone(), draft.len()));
+                        }
+                        // The next turn takes over a dictation as it starts, but
+                        // while the message is polished nothing would show it.
+                        if crate::polish::settings(&agent.runtime.app_config).mode != crate::polish::PolishMode::Off {
+                            finish_speaking(&shared, &mut pending);
                         }
                         write_out(&user_echo(&next, theme::glyph::USER, theme::MUTED, color));
                         let prompt = match polish_prompt(&agent, &next, None, false, color).await {
@@ -696,7 +762,11 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 }
                 // `/commands` typed while the turn ran execute now, in order.
                 let mut quit = false;
-                for queued in crate::input::take_queued_commands() {
+                let commands = crate::input::take_queued_commands();
+                if !commands.is_empty() {
+                    finish_speaking(&shared, &mut pending);
+                }
+                for queued in commands {
                     // A blank row after the turn's last output, like a typed command.
                     write_out("\n");
                     write_out(&user_echo(&queued, theme::glyph::USER, theme::MUTED, color));
@@ -757,6 +827,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                     Some(ComposerAction::Suspend) => {
                         crate::input::suspend();
                     }
+                    Some(ComposerAction::Voice) => talk_next = Some(true),
                     Some(ComposerAction::Attention) => match supervise::attend(&mut agent, verbose, color).await {
                         Ok(true) => break,
                         Ok(false) => {}
@@ -780,6 +851,8 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
         }
     }
     keep_history(&mut editor, &history_path);
+    // Leaving closes the microphone, whoever was speaking.
+    drop(crate::input::take_dictation());
     let end = agent
         .runtime
         .hooks

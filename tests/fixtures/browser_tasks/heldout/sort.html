@@ -1,0 +1,37 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Running order</title>
+<style>#l{list-style:none;padding:0;width:460px;user-select:none}#l li{display:flex;gap:12px;align-items:center;border:1px solid #bbb;background:#fff;padding:12px;margin:6px 0;position:relative}
+.h{cursor:grab;border:0;background:#eee;padding:4px 8px}li.lift{box-shadow:0 6px 18px #0004;z-index:3}</style></head>
+<body data-site="Stage Desk"><main><h1>Running order</h1><p>Drag an act by its handle to change when it plays.</p><ol id=l></ol><p id=out role=status></p></main>
+<script>
+let acts = ['Brass quintet', 'Shadow puppets', 'Tap duo', 'Choir', 'Magician'];
+const draw = () => $('#l').replaceChildren(...acts.map((n) => {
+  const li = document.createElement('li');
+  li.innerHTML = '<button class=h type=button>⠿</button><span></span>';
+  li.lastChild.textContent = n;
+  li.firstChild.setAttribute('aria-label', 'Move ' + n);
+  li.firstChild.addEventListener('mousedown', (e) => lift(e, li, n));
+  return li;
+}));
+function lift(e, li, n) {
+  if (e.button) return;
+  e.preventDefault();
+  const y0 = e.clientY, mids = [...$('#l').children].map((x) => { const b = x.getBoundingClientRect(); return b.top + b.height / 2; });
+  let active = false;
+  const move = (m) => { if (!active && Math.abs(m.clientY - y0) < 6) return; active = true; li.classList.add('lift'); li.style.transform = 'translateY(' + (m.clientY - y0) + 'px)'; };
+  const drop = (m) => {
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', drop);
+    if (!active) return;
+    const from = acts.indexOf(n);
+    let to = 0;
+    mids.forEach((y, i) => { if (Math.abs(y - m.clientY) < Math.abs(mids[to] - m.clientY)) to = i; });
+    acts.splice(to, 0, acts.splice(from, 1)[0]);
+    draw();
+    report('order ' + acts.join(','));
+    $('#out').textContent = n + ' now plays at number ' + (to + 1);
+  };
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', drop);
+}
+draw();
+</script></body></html>

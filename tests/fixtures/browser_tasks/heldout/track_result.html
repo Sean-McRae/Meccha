@@ -1,0 +1,33 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Shipment</title>
+<style>[role=tab]{padding:8px 16px;border:1px solid #888;background:#eee}[aria-selected=true]{background:#fff;font-weight:bold}td,th{border:1px solid #ccc;padding:3px 8px;text-align:left;font-size:13px}table{border-collapse:collapse}</style></head>
+<body data-site="Meridian Freight"><main><h1 id=h></h1>
+<div role=tablist aria-label="Shipment"><button role=tab id=t0 aria-controls=p aria-selected=true>Overview</button><button role=tab id=t1 aria-controls=p aria-selected=false tabindex=-1>Handling log</button><button role=tab id=t2 aria-controls=p aria-selected=false tabindex=-1>Documents</button></div>
+<div role=tabpanel id=p></div></main>
+<script>
+const no = new URLSearchParams(location.search).get('no');
+$('#h').textContent = 'Shipment ' + no;
+report('tracked ' + no);
+const ports = ['Gdynia','Aarhus','Bremerhaven','Rotterdam','Antwerp','Le Havre','Bilbao','Leixoes','Algeciras','Valencia','Genoa','Piraeus'];
+const acts = ['Unloaded','Weighed','Seal checked','Stored in bay','Inspected','Loaded'];
+const rows = [];
+for (let i = 0; i < 72; i++) {
+  const p = ports[Math.floor(i / 6)];
+  rows.push('<tr><td>' + (i + 1) + '</td><td>' + p + '</td><td>' + acts[i % 6] + '</td><td>' + (18 + i * 7 % 13) + '.' + (i * 3 % 10) + ' C</td><td>Operator ' + (400 + i * 17 % 97) + '</td><td>' + (i === 52 ? 'Seal replaced, new number KX-90417' : 'No remarks') + '</td></tr>');
+}
+const panes = {
+  t0: async () => '<p>In transit. Expected at the consignee on Thursday.</p>',
+  t1: async () => { await fetch('/slow?ms=900&body={}'); return '<table><tr><th>#</th><th>Port</th><th>Action</th><th>Hold</th><th>By</th><th>Remarks</th></tr>' + rows.join('') + '</table>'; },
+  t2: async () => { await fetch('/slow?ms=600&body={}'); return '<p>Commercial invoice, packing list.</p>'; },
+};
+let cur;
+async function show(id) {
+  if (cur === id) return;
+  cur = id;
+  for (const t of document.querySelectorAll('[role=tab]')) { t.setAttribute('aria-selected', String(t.id === id)); t.tabIndex = t.id === id ? 0 : -1; }
+  $('#p').innerHTML = '<p>Loading…</p>';
+  const html = await panes[id]();
+  if (cur === id) $('#p').innerHTML = html;
+}
+for (const t of document.querySelectorAll('[role=tab]')) t.addEventListener('click', () => { if (t.id !== 't0') report('opened ' + t.textContent); show(t.id); });
+show('t0');
+</script></body></html>

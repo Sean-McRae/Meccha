@@ -13,7 +13,7 @@ use super::super::dispatch::{Request, Response};
 use super::super::pyfmt::{py_float, py_float_str, py_repr, py_round_int, py_str, truthy};
 use super::super::session::BrowserInstance;
 use super::super::traits::{
-    ActDispatch, ActionCtx, ActionError, ActionResult, IndexSource, ParamKind, ParamSpec, SYNTHETIC_BASE,
+    ActDispatch, ActionCtx, ActionError, ActionResult, IndexSource, ParamKind, ParamSpec,
 };
 use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded};
 use super::lock::lenient_json;
@@ -542,8 +542,10 @@ async fn dispatch_inner(
             Value::Number(n) if !n.is_f64() => n.as_u64(),
             _ => None,
         });
-        if let Some(idx) = idx.filter(|i| *i >= SYNTHETIC_BASE) {
-            let entry = state.ext::<Wiring>().index(&state).synthetic(idx);
+        // A long session's own node numbers pass the synthetic base too.
+        let index = state.ext::<Wiring>().index(&state);
+        if let Some(idx) = idx.filter(|i| index.is_synthetic(*i)) {
+            let entry = index.synthetic(idx);
             let Some(entry) = entry else {
                 return Err(ActionError::value(format!(
                     "stale synthetic index {idx}: cross-origin frames were re-indexed since that /state. Call \

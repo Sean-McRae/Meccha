@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Checkout</title><script src=/task.js></script>
+</head><body data-site="Shop"><main><h1>Checkout</h1><p>Total: 42.00</p><button id=b disabled>Pay now</button><p id=out></p></main>
+<script>setTimeout(()=>{$('#b').disabled=false},1800);$('#b').onclick=()=>{report('paid');$('#out').textContent='Payment received'};</script></body>
+</html>

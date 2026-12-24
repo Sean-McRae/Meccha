@@ -13,3 +13,15 @@ cargo clippy --all-targets
 - **Interactive work** is also checked by hand in a real terminal, at several widths, before a release.
 
 Tests must not depend on the speed of the machine: wait for the event itself, and use a time limit only to catch a hang.
+
+## Voice without a microphone
+
+`serve_a_clip` is a stand-in sound server that plays a recording as if it were
+spoken. No test opens a real microphone.
+
+```bash
+ffmpeg -i clip.wav -ar 48000 -ac 1 -f f32le /tmp/clip.f32
+MECCHA_TEST_CLIP=/tmp/clip.f32 MECCHA_TEST_CLIP_ADDRESS=/tmp/address \
+  cargo test -p meccha-voice serve_a_clip -- --ignored &
+PULSE_SERVER=$(cat /tmp/address) meccha     # then /voice
+```

@@ -1,0 +1,12 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Tide tables</title></head>
+<body data-site="Harbour Office"><main><h1>Tide tables</h1><p>Heights are given above chart datum.</p><button id=b>Show this week</button><div id=o role=status></div></main>
+<script>
+$('#b').addEventListener('click', async () => {
+  report('asked');
+  $('#b').disabled = true;
+  $('#o').textContent = 'Fetching the tide tables…';
+  const r = await fetch('/slow?ms=300&body=' + encodeURIComponent('<html><body>Scheduled maintenance</body></html>'));
+  const week = await r.json();
+  $('#o').textContent = week.days.map((d) => d.high).join(', ');
+});
+</script></body></html>

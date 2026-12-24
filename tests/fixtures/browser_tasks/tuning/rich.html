@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Editor</title><script src=/task.js></script>
+</head><body data-site="Docs"><main><h1>Post</h1><div role=toolbar><button id=b>Bold</button></div><div id=e contenteditable=true role=textbox aria-label="Post body" style="border:1px solid #888;min-height:120px"><p>Old draft</p></div><button id=s>Publish post</button><p id=out></p></main>
+<script>let typed=0;$('#e').addEventListener('beforeinput',()=>typed++);$('#s').onclick=()=>{report((typed>3?'typed ':'injected ')+$('#e').innerText.trim());$('#out').textContent='Published'};</script></body>
+</html>
