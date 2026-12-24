@@ -43,7 +43,16 @@ rustyline = { version = "=14.0.0", default-features = false, features = ["with-f
 # 0.8.0: the last release whose regex requirement fits the regex pin above.
 rxing = { version = "=0.8.0", default-features = false }
 serde = { version = "=1.0.217", features = ["derive"] }
-serde_json = { version = "=1.0.134", features = ["preserve_order"] }
+# unbounded_depth: CDP frames for deep documents (DOM.getDocument) nest past
+# serde_json's default 128 levels; cdp.rs bounds depth itself (WP1).
+serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
+# Browser GET /fetch: an aiohttp-shaped HTTP/1.1 client. All but
+# encoding_rs (Python's charset decoding) were already in the tree via reqwest.
+encoding_rs = "=0.8.35"
+httparse = "=1.10.1"
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+url = "=2.5.9"
+webpki-roots = "=0.26.11"
 similar = "=2.6.0"
 thiserror = "=2.0.9"
 unicode-width = "=0.1.14"
@@ -53,6 +62,8 @@ walkdir = "=2.5.0"
 
 [dev-dependencies]
 tempfile = "=3.15.0"
+# Browser tests: the self-signed HTTPS fixture server (Pyris https_fixture_server).
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
 
 [profile.release]
 lto = "thin"
