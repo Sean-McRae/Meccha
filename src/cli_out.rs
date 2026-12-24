@@ -314,6 +314,61 @@ impl Drop for Spinner {
     }
 }
 
+/// A one-line progress readout (`  ✻ Downloading meccha 0.9.0… 3.1 / 8.4 MB
+/// (37%)`) redrawn in place, at most every 80 ms. Like `Spinner`, it draws
+/// only on a color TTY and erases itself when cleared.
+pub struct ProgressLine {
+    enabled: bool,
+    frame: usize,
+    last: Option<std::time::Instant>,
+    drawn: bool,
+}
+
+impl ProgressLine {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, frame: 0, last: None, drawn: false }
+    }
+
+    /// Redraws with `label` and `detail`; `force` skips the rate limit (the
+    /// final update).
+    pub fn draw(&mut self, label: &str, detail: &str, force: bool) {
+        if !self.enabled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force && self.last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(80)) {
+            return;
+        }
+        self.last = Some(now);
+        let g = glyph::SPINNER[self.frame % glyph::SPINNER.len()];
+        self.frame += 1;
+        let line = format!(
+            "\r\x1b[2K  {} {}",
+            paint_hex(theme::BRAND, g, true),
+            paint_hex(MUTED, &format!("{label}… {detail}"), true)
+        );
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.flush();
+        self.drawn = true;
+    }
+
+    pub fn clear(&mut self) {
+        if self.drawn {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b"\r\x1b[2K");
+            let _ = out.flush();
+            self.drawn = false;
+        }
+    }
+}
+
+impl Drop for ProgressLine {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// A thin rule used to frame previews (e.g. a proposed skill).
 pub fn rule(color: bool) -> String {
     let width = theme::content_width().saturating_sub(4).clamp(10, 76);

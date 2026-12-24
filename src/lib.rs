@@ -43,4 +43,5 @@ pub mod swarm;
 pub mod theme;
 pub mod tools;
 pub mod ui;
+pub mod update;
 pub mod viewer;

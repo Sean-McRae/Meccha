@@ -1267,16 +1267,124 @@ fn find_update_source(explicit: Option<PathBuf>) -> Result<PathBuf> {
     ))
 }
 
-fn binary_version(path: &Path) -> Option<String> {
-    let out = std::process::Command::new(path).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
+/// What a source update is about to build: `branch ux-overhaul @ 1c4563a`,
+/// plus the tag when HEAD is on one and a note for uncommitted changes.
+/// `None` when the directory is not a git checkout.
+fn git_checkout_summary(dir: &Path) -> Option<String> {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "--short", "HEAD"])?;
+    let branch = git(&["symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty());
+    let tag = git(&["describe", "--tags", "--exact-match", "HEAD"]).filter(|t| !t.is_empty());
+    let mut text = match (branch, tag) {
+        (Some(branch), Some(tag)) => format!("branch {branch} @ {commit}, tag {tag}"),
+        (Some(branch), None) => format!("branch {branch} @ {commit}"),
+        (None, Some(tag)) => format!("tag {tag} @ {commit}"),
+        (None, None) => format!("detached HEAD @ {commit}"),
+    };
+    if git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty()) {
+        text.push_str(" + uncommitted changes");
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace().nth(1).map(|v| v.to_string())
+    Some(text)
 }
 
-async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
+/// `meccha update`: download the latest release, or with `--source [DIR]`
+/// build a checkout.
+async fn run_update(source: Option<Option<PathBuf>>, no_color: bool, color: bool) -> Result<i32> {
+    match source {
+        Some(dir) => run_source_update(dir, color).await,
+        None => run_download_update(no_color, color).await,
+    }
+}
+
+async fn run_download_update(no_color: bool, color: bool) -> Result<i32> {
+    use meccha::update::{format_bytes, update_from_release, Outcome, UpdateError, UpdateEvent, UpdateRequest};
+    let started = Instant::now();
+    let request = UpdateRequest::for_running_binary()?;
+    let mut spin = Some(cli_out::Spinner::start("Checking for updates", color));
+    let mut line = cli_out::ProgressLine::new(color);
+    let mut label = String::new();
+    let result = update_from_release(&request, &mut |event| {
+        if let Some(spin) = spin.take() {
+            spin.stop();
+        }
+        match event {
+            UpdateEvent::Downloading { version, asset, size } => {
+                label = format!("Downloading meccha {version}");
+                if !color {
+                    let size = size.map(|s| format!(" ({})", format_bytes(s))).unwrap_or_default();
+                    println!("  Downloading {asset}{size}");
+                }
+            }
+            UpdateEvent::Progress { done, total } => {
+                let amount = match total {
+                    Some(total) if total > 0 => format!(
+                        "{} / {} ({}%)",
+                        format_bytes(done),
+                        format_bytes(total),
+                        (done.min(total) * 100 / total)
+                    ),
+                    _ => format_bytes(done),
+                };
+                line.draw(&label, &amount, total == Some(done));
+            }
+            UpdateEvent::Fallback { asset, reason } => {
+                line.clear();
+                print!("{}", theme::status_warn(&format!("{asset} can't be used here: {reason}; trying the next build"), color));
+            }
+        }
+    })
+    .await;
+    if let Some(spin) = spin.take() {
+        spin.stop();
+    }
+    line.clear();
+    let took = cli_out::muted(&format!("(downloaded in {})", theme::format_duration(started.elapsed().as_millis() as u64)), color);
+    match result {
+        Ok(Outcome::UpToDate { current }) => {
+            print!("{}", theme::status_ok(&format!("meccha {current} is already the latest release"), color));
+            Ok(0)
+        }
+        Ok(Outcome::Ahead { current, latest }) => {
+            print!(
+                "{}",
+                theme::status_ok(&format!("meccha {current} is newer than the latest release ({latest}); nothing to update"), color)
+            );
+            Ok(0)
+        }
+        Ok(Outcome::Installed { from, to, installed, .. }) => {
+            let change = format!("Updated meccha {from} {} {to}", theme::glyph::ARROW);
+            print!(
+                "{}",
+                theme::status_ok(&format!("{change} {took} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color)
+            );
+            Ok(0)
+        }
+        Err(err) => {
+            let source_helps = !matches!(&err, UpdateError::Failed(_));
+            let mut text = match &err {
+                UpdateError::Failed(_) => format!("Update failed: {err}"),
+                _ => err.to_string(),
+            };
+            if source_helps {
+                text.push_str(" · build from source with `meccha update --source`");
+            }
+            eprint!("{}", theme::status_err(&text, meccha::render::stderr_color_enabled(no_color)));
+            Ok(1)
+        }
+    }
+}
+
+async fn run_source_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     let src = find_update_source(source)?;
     let manifest = src.join("Cargo.toml");
     if !is_meccha_source(&src) {
@@ -1285,6 +1393,13 @@ async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
             src.display()
         ));
     }
+    // Say exactly what is being built: the checkout as it is, whatever
+    // branch it is on, not necessarily a release.
+    let checkout = git_checkout_summary(&src).map(|c| format!(" · {c}")).unwrap_or_default();
+    print!(
+        "{}",
+        theme::status_note(&format!("Building meccha from {}{checkout}", theme::short_path(&src)), color)
+    );
     // With a terminal, cargo runs quietly under a spinner (errors still
     // print); without one, cargo's own progress lines pass through.
     let t = Instant::now();
@@ -1292,16 +1407,14 @@ async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     cargo.arg("build").arg("--release").arg("--manifest-path").arg(&manifest);
     if color {
         cargo.arg("--quiet");
-    } else {
-        println!("  Building meccha from {}", theme::short_path(&src));
     }
-    let spin = cli_out::Spinner::start_timed(&format!("Building meccha from {}", theme::short_path(&src)), color);
+    let spin = cli_out::Spinner::start_timed("Building with cargo build --release", color);
     let status = tokio::task::block_in_place(|| cargo.status());
     spin.stop();
     let status = status.context("running cargo (is the Rust toolchain installed?)")?;
     if !status.success() {
         return Err(anyhow!(
-            "cargo build --release failed ({status}); fix the errors above and run `meccha update` again"
+            "cargo build --release failed ({status}); fix the errors above and run `meccha update --source` again"
         ));
     }
     let built_name = if cfg!(windows) { "meccha.exe" } else { "meccha" };
@@ -1316,32 +1429,27 @@ async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
         "{}",
         theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color)
     );
-    let installed = std::env::current_exe().context("locating the running Meccha binary")?;
-    let new_version = binary_version(&built).unwrap_or_else(|| "?".to_string());
-    if installed == built {
+    let installed = meccha::update::installed_binary()?;
+    let new_version = meccha::update::probe_version(&built).await.unwrap_or_else(|_| "?".to_string());
+    if std::fs::canonicalize(&built).unwrap_or_else(|_| built.clone()) == installed {
         print!(
             "{}",
             theme::status_ok(&format!("meccha {new_version} is running from the build output {}", cli_out::muted(&theme::short_path(&built), color)), color)
         );
         return Ok(0);
     }
-    let installed_dir = installed
-        .parent()
-        .ok_or_else(|| anyhow!("cannot find the install directory for {}", installed.display()))?;
-    // Stage the new binary next to the installed one, then rename it over.
-    // On Unix the running process keeps the old inode, so replacing is safe.
-    let staged = installed_dir.join(format!(".meccha-update-{}", std::process::id()));
-    std::fs::copy(&built, &staged)
-        .with_context(|| format!("copying {} to {}", built.display(), staged.display()))?;
-    if let Err(err) = std::fs::rename(&staged, &installed) {
-        let _ = std::fs::remove_file(&staged);
+    // Stage the new binary next to the installed one, then rename it over
+    // (on Windows the running binary is moved aside first).
+    meccha::update::remove_moved_aside(&installed);
+    let staged = meccha::update::copy_staged(&installed, &built)?;
+    if let Err(err) = meccha::update::swap_in(&staged, &installed) {
         return Err(anyhow!(
             "could not replace {}: {err}. Close other Meccha instances and retry, or run `cargo install --path {} --force`.",
             installed.display(),
             src.display()
         ));
     }
-    let version = binary_version(&installed).unwrap_or(new_version);
+    let version = meccha::update::probe_version(&installed).await.unwrap_or(new_version);
     let change = if version == VERSION {
         format!("Reinstalled meccha {version}")
     } else {
@@ -1797,7 +1905,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     // Commands that need neither the provider nor MCP run before `prepare`,
     // so they are instant and still work when the config is broken.
     match &command {
-        Some(CliCommand::Update { source }) => return run_update(source.clone(), color).await,
+        Some(CliCommand::Update { source }) => return run_update(source.clone(), cli.no_color, color).await,
         Some(CliCommand::Version) => {
             quiet_broken_pipes();
             println!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);
