@@ -183,6 +183,8 @@ pub struct AppState {
     /// Organization bookkeeping (assignments, file scopes, cycle shifts);
     /// empty outside an organized mission.
     pub org: crate::org::OrgHooks,
+    /// What the session saw, by origin, for the egress gate (`security`).
+    pub security: crate::security::SessionSecurity,
 }
 
 impl Default for AppState {
@@ -206,6 +208,7 @@ impl Default for AppState {
             memory: crate::memory::SessionMemory::default(),
             daemon: crate::daemon::AgentHooks::default(),
             org: crate::org::OrgHooks::default(),
+            security: crate::security::SessionSecurity::default(),
         }
     }
 }
@@ -739,7 +742,16 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     } else {
         json!({})
     };
-    let mut outcome = dispatch_tool(ctx, name, &value).await;
+    // The security layer (src/security): a snapshot before a shell command
+    // that may change files (rewind covers it), stand-ins swapped back for
+    // real values in tools that act, and secrets in the output replaced by
+    // stand-ins before anyone sees it.
+    let run = crate::security::before_tool(ctx, name, &value);
+    let mut outcome = dispatch_tool(ctx, name, &run).await;
+    if name == "Bash" {
+        crate::security::rewind::after_bash(ctx);
+    }
+    crate::security::after_tool(&mut outcome);
     // Instructions, note pointers and error recall the call made relevant
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
@@ -754,7 +766,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
     let value = value.clone();
     // A specialist's or task's file scope (organizations only; a map lookup
     // otherwise).
-    if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+    if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "SymbolEdit") {
         if let Some(raw) = value.get("file_path").or_else(|| value.get("notebook_path")).and_then(|v| v.as_str()) {
             if let Some(refused) = crate::org::check_write(&ctx.state, &ctx.session_id, &resolve(ctx, raw)) {
                 return ToolOutcome::err(refused);
@@ -768,12 +780,14 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "History" => crate::memory::history::history_tool(ctx, &value),
         "CodeMap" => crate::memory::codemap::codemap_tool(ctx, &value),
         "FieldNotes" => crate::fieldnotes::run(ctx, &value),
-        "Write" => fs_tools::write_file(ctx, &value),
-        "Edit" => fs_tools::edit_file(ctx, &value),
-        "MultiEdit" => fs_tools::multi_edit_file(ctx, &value),
-        "NotebookEdit" => fs_tools::notebook_edit(ctx, &value),
+        // With post-edit checks (placeholders, whitespace, format, diagnostics).
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => crate::code::checks::edit_tool(ctx, name, &value).await,
         "Glob" => fs_tools::glob_files(ctx, &value),
         "Grep" => fs_tools::grep_files(ctx, &value),
+        // `apply_patch <<'EOF'` from models trained on the shell form.
+        "Bash" if value.get("command").and_then(|v| v.as_str()).and_then(crate::code::patch::from_shell_command).is_some() => {
+            crate::code::patch::apply(ctx, value["command"].as_str().unwrap_or("")).await
+        }
         "Bash" => shell::run_bash(ctx, &value).await,
         "WebFetch" => web::web_fetch(ctx, &value).await,
         "WebSearch" => web::web_search(ctx, &value).await,
@@ -805,6 +819,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "AskUserQuestion" => handle_ask_user(ctx, &value),
         "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
         "Board" => crate::org::board_tool(ctx, &value).await,
+        "Talk" => crate::talk::tool::talk_tool(ctx, &value).await,
         "Consult" => crate::org::consult::consult_tool(ctx, &value).await,
         "EnterPlanMode" => {
             ctx.permissions.set_mode(PermissionMode::Plan);
@@ -1387,12 +1402,14 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(err) => return ToolOutcome::err(format!("{err:#}")),
     };
     let settings = &ctx.runtime.loaded.settings.missions;
-    let (text, shown) = {
+    let (text, shown, asked) = {
         let mut guard = ctx.state.mission.lock().unwrap();
         let Some(mission) = guard.as_mut() else {
             return ToolOutcome::err("The mission ended; make a reasonable assumption and continue.");
         };
-        let unattended = ctx.runtime.unattended || mission.ext.unattended;
+        // Attended means present: focused or typing, or an attached client
+        // that is, for daemon missions.
+        let unattended = !crate::presence::attended_for_question(ctx.runtime.unattended, mission.ext.unattended, ctx.state.daemon.in_daemon());
         let before = mission.ext.questions.len();
         let text = crate::mission::ask(mission, questions, settings.deadline_secs(unattended), unattended);
         let shown: Vec<String> = mission.ext.questions[before..]
@@ -1409,14 +1426,24 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             })
             .collect();
         crate::mission::publish_view(Some(mission));
-        (text, shown)
+        let asked: Vec<crate::mission::PendingQuestion> = mission.ext.questions[before..].iter().filter(|q| q.is_pending()).cloned().collect();
+        (text, shown, asked)
     };
     let _ = persist_state(ctx);
+    // Each question is a #mission thread waiting on the user (the answer is
+    // a reply in it).
+    if !asked.is_empty() {
+        if let Some(me) = crate::talk::tool::me(ctx) {
+            for q in &asked {
+                let _ = crate::talk::post_question(&me.store, &me.name, q);
+            }
+        }
+    }
     if !shown.is_empty() {
         crate::daemon::notify::notify(crate::daemon::notify::Kind::Question, "Meccha has a question", &shown.join("\n"));
         if let Some(tx) = &ctx.event_tx {
             for line in &shown {
-                let _ = tx.send(AgentEvent::Notice(format!("Question pending · {line} · /answer to reply")));
+                let _ = tx.send(AgentEvent::Notice(format!("Question pending · {line} · ctrl+g to answer")));
             }
         }
     }
@@ -1435,6 +1462,9 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     defs.push(crate::daemon::wake::tool_def());
     // Offered only while an organization runs (see `Agent::tool_definitions`).
     defs.push(crate::org::tool_def());
+    // Offered only to an agent with someone to talk to (a mission or an
+    // organization; see `Agent::tool_definitions`).
+    defs.push(crate::talk::tool::tool_def());
     // Offered only when a different consult model is configured.
     defs.push(crate::org::consult::tool_def());
     // Native tools outside the core set, deferred by default (see `registry`).
@@ -1823,7 +1853,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                                 "default": {"type": "string", "description": "Label of the option to use if no one answers (default: the first)."},
                                 "impact": {"type": "string", "enum": ["critical", "divergent", "benign"], "description": "critical: the task fails without the right answer; divergent: outcomes differ by answer; benign: you can infer it (logged as an assumption, never asked)."},
                                 "reversible": {"type": "boolean", "description": "Can a wrong answer be undone later? (default true)"},
-                                "blocks": {"type": "array", "items": {"type": "string"}, "description": "Criterion ids (C2) that cannot progress until it is answered."}
+                                "blocks": {"type": "array", "items": {"type": "string"}, "description": "Criterion ids (C2) that cannot progress until it is answered."},
+                                "blast_radius": {"type": "string", "description": "What a wrong answer would touch, in a word: file, module, project, data or users."}
                             },
                             "required": ["question", "header", "options"]
                         }
@@ -1977,6 +2008,10 @@ pub(crate) mod tests {
         let mut provider = ProviderClient::new(provider_config.clone()).unwrap();
         provider.retry.base_delay = std::time::Duration::from_millis(5);
         provider.retry.max_delay = std::time::Duration::from_millis(20);
+        // The tier follows the window, as at a real session start.
+        let resolved = provider.models.resolve("test");
+        let tool_profile = crate::tools::registry::ToolSettings::default().resolve("test");
+        let (plan, _) = crate::models::session::fit(resolved, context_window, 1.0, "test", &builtin_tool_defs(), &tool_profile);
         let loaded = LoadedContext {
             settings: Default::default(),
             memory: String::new(),
@@ -1987,6 +2022,7 @@ pub(crate) mod tests {
             mcp_servers: BTreeMap::new(),
             setting_files: vec![],
             warnings: vec![],
+            restricted: vec![],
         };
         let permissions = Arc::new(PermissionEngine::new(
             cwd.to_path_buf(),
@@ -2025,6 +2061,7 @@ pub(crate) mod tests {
             session_start_context: None,
             add_dirs: vec![],
             initial_permission_mode: PermissionMode::BypassPermissions,
+            plan: Arc::new(plan),
         })
     }
 
@@ -2097,13 +2134,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn env_files_are_blocked() {
+    async fn v11_env_files_are_read_with_their_values_as_stand_ins() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let value = format!("v11{}", uuid::Uuid::new_v4().simple());
+        std::fs::write(dir.path().join(".env"), format!("DATABASE_HOST=db.internal\nSTRIPE_KEY={value}\n")).unwrap();
         std::fs::write(dir.path().join(".env.example"), "EXAMPLE=1").unwrap();
         let ctx = test_context(dir.path());
-        let blocked = execute_tool(&ctx, "Read", &json!({"file_path": ".env"})).await;
-        assert!(blocked.is_error);
+        let read = execute_tool(&ctx, "Read", &json!({"file_path": ".env"})).await;
+        assert!(!read.is_error, "{}", read.output);
+        assert!(!read.output.contains(&value) && read.output.contains("‹secret:STRIPE_KEY"), "{}", read.output);
+        // `cat` sees the same stand-ins (the block it replaces was one `cat` away).
+        let cat = execute_tool(&ctx, "Bash", &json!({"command": "cat .env"})).await;
+        assert!(!cat.output.contains(&value), "{}", cat.output);
+        // And the agent can still use the value: it comes back at execution.
+        let standin = read.output.lines().find_map(|l| l.split("STRIPE_KEY=").nth(1)).unwrap().trim().to_string();
+        let out = execute_tool(&ctx, "Bash", &json!({"command": format!("printf %s '{standin}' > used.txt")})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(dir.path().join("used.txt")).unwrap(), value);
         let allowed = execute_tool(&ctx, "Read", &json!({"file_path": ".env.example"})).await;
         assert!(!allowed.is_error, "{}", allowed.output);
     }

@@ -137,6 +137,7 @@ fn perf_prompt_prefix_size() {
         plugin_dirs: vec![],
         mcp_configs: vec![],
         bare: false,
+        trust: Some(true),
     });
     let system = crate::context::build_system_prompt(&crate::context::PromptContext {
         loaded: &loaded,

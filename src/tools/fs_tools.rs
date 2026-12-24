@@ -44,7 +44,7 @@ const GLOB_PAGE: usize = 500;
 /// inline for this context window (so its output is never spilled to a
 /// file and previewed instead), within `cap`, leaving room for the footer.
 pub(crate) fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
-    crate::compaction::inline_output_limit(ctx.runtime.context_window).min(cap).saturating_sub(400).max(1_000)
+    ctx.runtime.inline_output_limit().min(cap).saturating_sub(400).max(1_000)
 }
 
 /// `line`, cut to `max` characters with a note saying how long it was.
@@ -134,6 +134,7 @@ fn near_miss(content: &str, old_string: &str) -> Option<String> {
     }
 }
 
+/// A `.env` file (not a template): its values are secrets.
 pub fn blocked_secret_file(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -141,7 +142,7 @@ pub fn blocked_secret_file(path: &Path) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_env = name == ".env" || name.starts_with(".env.");
-    let is_template = matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template");
+    let is_template = matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template" | ".env.dist");
     is_env && !is_template
 }
 
@@ -409,11 +410,11 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(p) => p,
         Err(outcome) => return outcome,
     };
+    // An env file is read like any file (V11: blocking Read only sent the
+    // agent to `cat`); its values are registered as secrets first, so the
+    // model and the transcript see stand-ins the agent can still use.
     if blocked_secret_file(&path) {
-        return ToolOutcome::err(format!(
-            "Reading secret env file '{}' is blocked. Use a template file (.env.example/.sample/.template) or ask the user to provide needed values.",
-            rel_display(&ctx.cwd, &path)
-        ));
+        crate::security::secrets::register_env_file(&path);
     }
     if !path.exists() {
         return not_found(ctx, &path, "File");
@@ -1596,13 +1597,15 @@ mod tests {
         assert!(gone.output.contains("(directory lib does not exist)") && gone.output.contains("Glob(pattern=\"**/x.rs\")"), "{}", gone.output);
         let dir_read = execute_tool(&ctx, "Read", &json!({"file_path": "src"})).await;
         assert!(dir_read.output.contains("Glob(pattern=\"*\""), "{}", dir_read.output);
-        // An Edit whose text differs only in indentation says where it is.
-        let edit = execute_tool(
-            &ctx,
-            "Edit",
-            &json!({"file_path": "src/Main.rs", "old_string": "fn main() {\n    let x = 1;", "new_string": "y"}),
-        )
-        .await;
+        // An Edit whose text differs only in indentation is applied there
+        // (code.whitespaceTolerantEdit); with that off the error says where.
+        let edit_input = json!({"file_path": "src/Main.rs", "old_string": "fn main() {\n    let x = 1;", "new_string": "y"});
+        let edit = execute_tool(&ctx, "Edit", &edit_input).await;
+        assert!(edit.output.contains("applied to the whitespace-equivalent lines 1–2"), "{}", edit.output);
+        std::fs::write(dir.path().join("src/Main.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
+        let mut strict = test_context(dir.path());
+        std::sync::Arc::get_mut(&mut strict.runtime).unwrap().loaded.settings.code = serde_json::from_value(json!({"whitespaceTolerantEdit": false})).unwrap();
+        let edit = execute_tool(&strict, "Edit", &edit_input).await;
         assert!(edit.output.contains("different whitespace or indentation is at lines 1–2"), "{}", edit.output);
         let regex = execute_tool(&ctx, "Grep", &json!({"pattern": "fn main("})).await;
         assert!(regex.is_error && regex.output.contains("Escape special characters"), "{}", regex.output);

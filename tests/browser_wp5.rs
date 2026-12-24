@@ -580,6 +580,7 @@ async fn stream_without_session_is_400() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn motion_finds_the_sprite_and_flags_full_repaints() {
+    let f64_of = |v: &Value| v.as_f64().unwrap();
     let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("moving.html")).await;
@@ -625,7 +626,17 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
             .motion(json!({"x": 0, "y": 0, "w": 1280, "h": 300}).as_object().unwrap().clone())
             .unwrap();
         assert_eq!(quiet["regions"], json!([]), "{quiet:?}");
-        let long = s.motion(json!({"window_ms": 300}).as_object().unwrap().clone()).unwrap();
+        // A window over which the sprite travels 90 px. It moves 3 px per
+        // animation frame, so how long that takes is the page's frame rate
+        // (a fixed 300 ms left it 24 to 36 px on a loaded host, and the
+        // two places it is seen in then touch or merge).
+        let (from, asked) = (f64_of(&sprite()["x"]), Instant::now());
+        while (f64_of(&sprite()["x"]) - from).rem_euclid(1000.0) < 90.0 {
+            assert!(asked.elapsed() < Duration::from_secs(30), "the page stopped painting");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let window = asked.elapsed().as_millis() as u64;
+        let long = s.motion(json!({"window_ms": window}).as_object().unwrap().clone()).unwrap();
         assert!(long["dt_ms"].as_f64().unwrap() >= 150.0, "{long:?}");
         let row: Vec<&Value> = long["regions"]
             .as_array()
@@ -633,7 +644,7 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
             .iter()
             .filter(|r| (r["y"].as_f64().unwrap() - 400.0).abs() <= 8.0)
             .collect();
-        assert!(row.len() >= 2, "{:?}", long["regions"]);
+        assert!(row.len() >= 2, "{long:?}");
         assert!((row[0]["x"].as_f64().unwrap() - row[1]["x"].as_f64().unwrap()).abs() >= 40.0, "{row:?}");
         s.close();
     })
@@ -959,5 +970,43 @@ async fn sync_stream_connects_lazily_without_an_explicit_connect() {
         .await
         .expect("no call blocks forever")
         .unwrap();
+    env.done().await;
+}
+
+/// A screenshot from the frame store shows what the page had done by the
+/// time it was asked for, on a page that repaints all the time (whose next
+/// pushed frame was often captured before the change) as on a quiet one
+/// (whose re-armed cast pushes the current surface), and with the renderer
+/// slowed down.
+#[tokio::test]
+async fn a_frame_fed_shot_shows_the_change_made_just_before_it() {
+    let _slot = lock().await;
+    let Some(env) = Env::new().await else { return };
+    let page = env.inst.focused_page().await.unwrap();
+    let mut wrong = Vec::new();
+    for (animated, slowdown) in [(true, 1), (true, 6), (false, 1), (false, 6)] {
+        env.goto(&env.url("white.html")).await;
+        page.send("Emulation.setCPUThrottlingRate", json!({"rate": slowdown})).await.unwrap();
+        if animated {
+            env.js(
+                "(() => { const s = document.createElement('div'); \
+s.style.cssText = 'position:absolute;top:0;width:50px;height:50px;background:blue'; \
+document.body.appendChild(s); let i = 0; \
+(function f() { s.style.left = (i++ % 300) + 'px'; requestAnimationFrame(f); })(); })()",
+            )
+            .await;
+        }
+        for i in 0..10 {
+            let want = if i % 2 == 0 { [255u8, 0, 0] } else { [0, 160, 0] };
+            env.js(&format!("document.body.style.background = 'rgb({},{},{})'; 0", want[0], want[1], want[2]))
+                .await;
+            let (jpeg, stamp) = stream::frame_capture(&env.state).await.expect("a frame");
+            let got = image::load_from_memory(&jpeg).unwrap().to_rgb8().get_pixel(640, 700).0;
+            if (0..3).any(|c| got[c].abs_diff(want[c]) > 40) {
+                wrong.push(format!("animated {animated} slowdown {slowdown} #{i}: {got:?}, not {want:?} ({stamp})"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 40 stale:\n{}", wrong.len(), wrong.join("\n"));
     env.done().await;
 }

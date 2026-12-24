@@ -435,11 +435,13 @@ mod tests {
             let st = st.clone();
             Box::pin(async move { st.push(scene(if n < 2 { 10 } else { 60 }), json!({})); })
         };
-        let p = obj(json!({"hash": base, "timeout": 3}));
+        let p = obj(json!({"hash": base, "timeout": 20}));
         let w = stream_wait_change_with(&st, &p, Some((0.05, &rearm))).await.unwrap();
         assert_eq!(w["changed"], json!(true), "{w:?}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
-        assert!(w["elapsed_ms"].as_f64().unwrap() < 1000.0, "{w:?}");
+        // Found by the re-arm, long before the timeout (a debug build under
+        // load decodes the pictures slowly).
+        assert!(w["elapsed_ms"].as_f64().unwrap() < 10_000.0, "{w:?}");
         // Without a re-arm it sleeps through to the timeout (Pyris).
         let q = stream_wait_change(&st, &obj(json!({"timeout": 0.2}))).await.unwrap();
         assert_eq!(q["changed"], json!(false));

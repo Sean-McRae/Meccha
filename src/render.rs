@@ -1810,7 +1810,33 @@ fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     // terminal exactly leaves the cursor in the pending-wrap state, and
     // some terminals then drop its trailing (band) cells.
     result.extend(render_diff(&rows, ctx.width.saturating_sub(1), max, color));
+    result.extend(check_rows(ctx, out));
     result
+}
+
+/// What the post-edit checks found (`crate::code::checks`): new errors in
+/// the warning color with the first few, and a format note; a clean check
+/// shows nothing.
+fn check_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    let lines: Vec<&str> = out.lines().collect();
+    if let Some(line) = lines.iter().find(|l| l.starts_with("Formatted ")) {
+        rows.push(ctx.muted(line.split(';').next().unwrap_or(line)));
+    }
+    if let Some(at) = lines.iter().position(|l| l.starts_with("Checks: ") && !l.starts_with("Checks: no new problems")) {
+        let summary = lines[at].trim_start_matches("Checks: ");
+        let mut chars = summary.chars();
+        let summary: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+        rows.push(theme::paint_hex(theme::WARNING, &clip(&summary, ctx.width), ctx.color));
+        let problems: Vec<&&str> = lines[at + 1..].iter().filter(|l| !l.trim().is_empty()).collect();
+        for problem in problems.iter().take(3) {
+            rows.push(ctx.muted(problem.trim()));
+        }
+        if problems.len() > 3 {
+            rows.push(ctx.muted(&format!("… +{} more", problems.len() - 3)));
+        }
+    }
+    rows
 }
 
 /// A background task check: its state (`running · 0m 12s elapsed · 2 KB
@@ -4671,6 +4697,7 @@ impl InteractiveUi {
                 },
                 elapsed_secs: if view.done_at.is_some() { view.final_secs } else { self.since(view.started).as_secs() },
                 tokens: view.tokens.unwrap_or(view.seen_chars / 4),
+                unread: false,
             })
             .collect()
     }
@@ -4687,13 +4714,21 @@ impl InteractiveUi {
 
     fn panel_rows(&mut self, width: usize, budget: usize) -> crate::panel::Layout {
         self.prune_finished();
-        if self.subagents.is_empty() {
+        // What needs the user (and attached daemon missions) joins the
+        // turn's own agents; with neither, there is no panel.
+        let mut agents = self.panel_agents();
+        crate::panel::decorate_live(&mut agents);
+        if agents.is_empty() {
             return crate::panel::Layout::default();
         }
         let (focused, selected) = crate::panel::focus_state();
         let frame = (self.since(self.turn_started).as_millis() / 120) as usize;
-        let mut layout = crate::panel::layout(
-            &self.panel_agents(),
+        let peek = crate::panel::peek_target().map(|t| {
+            let rows = crate::panel::peek_rows(&t, width, self.color);
+            (t, rows)
+        });
+        let mut layout = crate::panel::layout_with_peek(
+            &agents,
             self.finished_agents,
             budget,
             width,
@@ -4701,6 +4736,7 @@ impl InteractiveUi {
             focused,
             frame,
             self.color,
+            peek.as_ref().map(|(t, rows)| (t, rows.as_slice())),
         );
         layout.rows.insert(0, String::new());
         layout.targets.insert(0, None);
@@ -4760,8 +4796,15 @@ impl InteractiveUi {
         }
         // Questions waiting for the user and actions held for them: they
         // can answer any time, mid-turn included.
-        for row in crate::mission::view() {
-            rows.push(theme::paint_hex(theme::WARNING, &clip(&row, width.saturating_sub(2)), color));
+        let local = crate::mission::view();
+        for row in &local {
+            rows.push(theme::paint_hex(theme::WARNING, &clip(row, width.saturating_sub(2)), color));
+        }
+        // What waits elsewhere (attached daemon missions, a background
+        // agent's dialog): one line.
+        let elsewhere: Vec<crate::attention::Item> = crate::attention::needs_you().into_iter().filter(|i| !i.mission.is_empty()).collect();
+        if let Some(line) = crate::attention::styled_line(&elsewhere, chrono::Utc::now(), color) {
+            rows.push(theme::truncate_visible(&line, width.saturating_sub(2)));
         }
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
@@ -4773,9 +4816,16 @@ impl InteractiveUi {
         let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
         let (focused, _) = crate::panel::focus_state();
         if let Some((buffer, cursor_at, queued)) = steer {
+            let armed = crate::panel::stop_armed().map(|id| format!("Press ctrl+x again to stop {}", crate::panel::name_of(&id)));
+            let idle = buffer.is_empty() && queued == 0;
+            let attention = idle && !focused && crate::attention::oldest().is_some();
             let hint = if focused {
-                Some("↑↓ select · enter to view · esc to go back")
-            } else if panel.rows.len() > 2 && buffer.is_empty() && queued == 0 {
+                armed.as_deref().or(Some("↑↓ select · space to peek · enter to view · esc to go back"))
+            } else if attention && panel.rows.len() > 2 {
+                Some("ctrl+g to go · ↓ to view agents")
+            } else if attention {
+                Some("ctrl+g to go")
+            } else if panel.rows.len() > 2 && idle {
                 Some("↓ to view agents")
             } else {
                 None
@@ -5410,6 +5460,18 @@ mod tests {
         assert_eq!(rows[0], "Updated src/a.rs with 2 additions and 1 removal");
         assert!(rows[1].contains("1   x"), "{:?}", rows);
         assert!(rows[2].contains("2 - y"), "{:?}", rows);
+    }
+
+    #[test]
+    fn edit_rows_show_new_errors_from_the_checks_and_nothing_when_clean() {
+        let input = serde_json::json!({"file_path": "/w/src/a.rs"});
+        let ctx = ResultCtx { name: "Edit", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
+        let out = "Updated src/a.rs.\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-y\n+z\nChecks: 1 new error via rust-analyzer\nsrc/a.rs:1:1 error[E0425] cannot find value `z`";
+        let rows = edit_rows(&ctx, out);
+        assert_eq!(rows[rows.len() - 2], "1 new error via rust-analyzer");
+        assert_eq!(rows[rows.len() - 1], "src/a.rs:1:1 error[E0425] cannot find value `z`");
+        let clean = edit_rows(&ctx, "Updated src/a.rs.\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-y\n+z\nChecks: no new problems via rust-analyzer");
+        assert_eq!(clean.len(), 3, "{clean:?}");
     }
 
     #[test]

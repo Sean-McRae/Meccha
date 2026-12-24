@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
+mod attend;
+
 pub type RuntimeFuture = Pin<Box<dyn Future<Output = Result<Arc<Runtime>>> + Send>>;
 /// Builds the runtime a mission's agent runs on (provider, context, tools,
 /// permissions) for its working directory and pinned model.
@@ -630,6 +632,25 @@ impl Daemon {
                         }
                     }
                 }
+                // A mention of the parked mission's steward (or of an agent
+                // only it can start) wakes it, with every waiting item.
+                let talk = crate::talk::store_for(&cwd);
+                if talk.exists() && (talk.wants_run(crate::talk::STEWARD) || !crate::talk::deliver::wanted(&talk).is_empty()) {
+                    fired.push("Someone addressed this mission on Talk".to_string());
+                } else if talk.exists() {
+                    // A press on one of this mission's held actions or
+                    // decisions (another mission's presses are its own).
+                    let ours = crate::harness::SessionState::load(&session_dir).mission.map(|m| {
+                        crate::talk::unresolved_presses(&talk).iter().any(|(msg, _)| match &msg.data {
+                            Some(crate::talk::Data::Held { action }) => m.ext.held.iter().any(|h| h.id == action.id && h.status == "pending"),
+                            Some(crate::talk::Data::Decision { record }) => m.ext.decisions.iter().any(|d| d.id == record.id && d.overruled.is_empty() && !d.seen),
+                            _ => false,
+                        })
+                    });
+                    if ours == Some(true) {
+                        fired.push("You approved, denied or overruled something on Talk".to_string());
+                    }
+                }
                 (fired, waits)
             })
             .await;
@@ -717,7 +738,7 @@ impl Daemon {
         let live = self.live.lock().unwrap();
         let mut out = Vec::new();
         for record in self.missions() {
-            if record.status.is_finished() && !live.contains_key(&record.id) {
+            if record.status.is_finished() && !live.contains_key(&record.id) && !attend::paused_by_you(&record) {
                 // Finished missions stay listed for a day.
                 let recent = chrono::DateTime::parse_from_rfc3339(&record.updated_at)
                     .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() < 24)
@@ -730,6 +751,8 @@ impl Daemon {
                 Some(l) => {
                     let mut root = l.root.lock().unwrap().clone();
                     root.duration_ms = record.spend.wall_ms;
+                    let ledger = l.state.lock().unwrap().as_ref().and_then(|s| s.mission.lock().unwrap().clone());
+                    root.entries.extend(Self::progress_notice(ledger));
                     out.push(root);
                     let session = l.session_id.lock().unwrap().clone().unwrap_or_default();
                     if let Some(state) = l.state.lock().unwrap().as_ref() {
@@ -743,12 +766,16 @@ impl Daemon {
                 }
                 None => {
                     let mut root = root_record(&record);
+                    if attend::paused_by_you(&record) {
+                        root.entries.push(SubagentEntry::new("notice", None, "Paused by you · /resume all".to_string(), false));
+                    }
                     if let Some(why) = &record.attention {
                         root.entries.push(SubagentEntry::new("notice", None, format!("Needs you: {why}"), false));
                     }
                     for wait in &record.waits {
                         root.entries.push(SubagentEntry::new("notice", None, format!("Asleep · wakes {}", wait.condition.describe()), false));
                     }
+                    root.entries.extend(Self::progress_notice(record.session_dir.as_deref().and_then(attend::saved_ledger)));
                     out.push(root);
                 }
             }
@@ -764,18 +791,17 @@ impl Daemon {
         }
         if let Some(record) = self.mission(id) {
             let live = self.live.lock().unwrap().get(id).cloned();
-            if let Some(live) = live {
-                if let Some(session) = live.session_id.lock().unwrap().clone() {
-                    crate::agent_control::steer(&session, text);
-                    self.update(id, |r| r.event("steer", text.to_string()));
-                    return Ok(());
-                }
+            if live.as_ref().is_some_and(|l| l.session_id.lock().unwrap().is_some()) {
+                // Durable and acked: delivered before its next model call.
+                crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
+                self.update(id, |r| r.event("steer", text.to_string()));
+                return Ok(());
             }
             if record.status == Status::Stopped {
                 return Err(anyhow!("that mission was stopped; resume it first"));
             }
+            crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
             self.update(id, |r| {
-                r.pending_steers.push(text.to_string());
                 r.event("steer", text.to_string());
                 if r.status == Status::NeedsHuman || r.status == Status::Done {
                     r.status = Status::Parked;
@@ -866,56 +892,132 @@ impl Daemon {
         self.subscribers.lock().unwrap().retain(|tx| tx.send(line.clone()).is_ok());
     }
 
-    async fn handle(self: &Arc<Self>, request: Value) -> Value {
+    async fn handle(self: &Arc<Self>, request: Value, peer: &crate::security::daemon_guard::Peer) -> Value {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
+        if let Some(answer) = self.handle_attend(op, &id, &request) {
+            return answer;
+        }
         match op {
             "ping" => json!({"ok": true, "pid": std::process::id(), "version": crate::config::VERSION}),
             "status" => self.status_json(),
-            "submit" => match serde_json::from_value::<MissionSpec>(request.clone()) {
-                Ok(spec) => match self.submit(spec) {
-                    Ok(record) => json!({"ok": true, "mission": record}),
-                    Err(e) => err(e),
-                },
-                Err(e) => json!({"ok": false, "error": format!("bad submit request: {e}")}),
-            },
+            "submit" => {
+                // The mode ceiling (U13): bypass needs the user's own say.
+                let bypass_configured = self.config.permission_mode == crate::config::PermissionMode::BypassPermissions;
+                if let Err(refused) = crate::security::daemon_guard::check_submit(&request, peer, bypass_configured, self.config.allow_socket_bypass, &self.state_dir) {
+                    crate::security::audit::record("daemon-refused", "submit", &peer.describe(), &refused);
+                    return json!({"ok": false, "error": refused});
+                }
+                match serde_json::from_value::<MissionSpec>(request.clone()) {
+                    Ok(spec) => {
+                        if spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions) {
+                            crate::security::audit::record("bypass-mission", "submit", &peer.describe(), &spec.goal);
+                        }
+                        match self.submit(spec) {
+                            Ok(record) => json!({"ok": true, "mission": record}),
+                            Err(e) => err(e),
+                        }
+                    }
+                    Err(e) => json!({"ok": false, "error": format!("bad submit request: {e}")}),
+                }
+            }
             "steer" => {
                 let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-                self.steer(&id, text).map(|_| json!({"ok": true})).unwrap_or_else(err)
+                // A steer from an agent's shell is not the human's voice.
+                let text = crate::security::daemon_guard::tag_steer(text, peer);
+                self.steer(&id, &text).map(|_| json!({"ok": true})).unwrap_or_else(err)
+            }
+            // One stop for every mission, under two names; `resume_all`
+            // brings back exactly what it paused.
+            "freeze" | "pause_all" => {
+                let count = self.pause_all();
+                crate::security::audit::record("daemon-freeze", op, &peer.describe(), &format!("{count} missions paused"));
+                json!({"ok": true, "count": count})
             }
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "records" => json!({"ok": true, "records": self.records()}),
+            // The daemon is the single writer of Talk stores while it runs.
+            "talk" => {
+                let dir = request.get("dir").and_then(Value::as_str).unwrap_or("");
+                match serde_json::from_value::<crate::talk::cli::Op>(request.get("call").cloned().unwrap_or(Value::Null)) {
+                    // The peer check covers Talk: an agent's shell never
+                    // acts as the human through the socket either.
+                    Ok(op) if !dir.is_empty() => match crate::talk::cli::refuse_as_human_from(&op, peer.agent_session.as_deref()) {
+                        Err(refused) => {
+                            crate::security::audit::record("daemon-refused", "talk", &peer.describe(), &refused.to_string());
+                            err(refused)
+                        }
+                        Ok(()) => match crate::talk::cli::apply(&crate::talk::Store::open(dir), op) {
+                            Ok(value) => json!({"ok": true, "result": value}),
+                            Err(e) => err(e),
+                        },
+                    },
+                    Ok(_) => json!({"ok": false, "error": "talk needs 'dir'"}),
+                    Err(e) => json!({"ok": false, "error": format!("bad talk request: {e}")}),
+                }
+            }
             // The connection answers first and then shuts down (see
-            // `serve_connection`); here only the answer.
-            "shutdown" => json!({"ok": true}),
+            // `serve_connection`); here only the answer and the audit line.
+            "shutdown" => {
+                crate::security::audit::record("daemon-shutdown", "shutdown", &peer.describe(), "");
+                json!({"ok": true})
+            }
             other => json!({"ok": false, "error": format!("unknown op '{other}'")}),
         }
     }
 
     async fn serve_connection(self: Arc<Self>, stream: tokio::net::UnixStream) {
+        // Only this user's processes may talk to the daemon (V9, U13).
+        let peer = crate::security::daemon_guard::Peer::of(&stream);
+        if !peer.same_user() {
+            crate::security::audit::record("daemon-refused", "connect", &format!("uid {:?}", peer.uid), "another user's process");
+            return;
+        }
+        let limit = crate::security::daemon_guard::RateLimit::new(120, Duration::from_secs(10));
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if !limit.allow() {
+                let _ = write.write_all(b"{\"ok\":false,\"error\":\"too many requests; slow down\"}\n").await;
+                continue;
+            }
             let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
                 let _ = write.write_all(b"{\"ok\":false,\"error\":\"not JSON\"}\n").await;
                 continue;
             };
             if request.get("op").and_then(Value::as_str) == Some("subscribe") {
                 let (tx, mut rx) = unbounded_channel::<String>();
-                let first = json!({"type": "records", "records": self.records()}).to_string();
+                let first = json!({"type": "records", "records": self.records(), "attention": self.attention()}).to_string();
                 let _ = tx.send(first);
                 self.subscribers.lock().unwrap().push(tx);
-                while let Some(line) = rx.recv().await {
-                    if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                        break;
+                // The client reports whether its user is present.
+                let client = attend::connection_id();
+                loop {
+                    tokio::select! {
+                        line = rx.recv() => {
+                            let Some(line) = line else { break };
+                            if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = lines.next_line() => {
+                            let Ok(Some(incoming)) = incoming else { break };
+                            if let Ok(report) = serde_json::from_str::<Value>(incoming.trim()) {
+                                if report.get("op").and_then(Value::as_str) == Some("presence") {
+                                    let state = report.get("state").and_then(Value::as_str).and_then(crate::presence::Presence::parse);
+                                    crate::presence::set_remote(client, state);
+                                }
+                            }
+                        }
                     }
                 }
+                crate::presence::set_remote(client, None);
                 return;
             }
             let shutdown = request.get("op").and_then(Value::as_str) == Some("shutdown");
-            let response = self.handle(request).await;
+            let response = self.handle(request, &peer).await;
             if write.write_all(format!("{response}\n").as_bytes()).await.is_err() && !shutdown {
                 return;
             }
@@ -935,12 +1037,26 @@ impl Daemon {
     /// Push record snapshots to subscribers when anything changed.
     async fn broadcaster(self: Arc<Self>) {
         let mut seen = 0u64;
+        let mut ticks = 0u64;
+        let mut attention = String::new();
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
+            ticks += 1;
+            if self.subscribers.lock().unwrap().is_empty() {
+                continue;
+            }
             let now = self.version.load(Ordering::SeqCst);
-            if now != seen && !self.subscribers.lock().unwrap().is_empty() {
+            // Questions and held actions live in the ledgers: look about
+            // once a second even when no record changed.
+            if now == seen && ticks % 3 != 0 {
+                continue;
+            }
+            let items = serde_json::to_value(self.attention()).unwrap_or(Value::Null);
+            let text = items.to_string();
+            if now != seen || text != attention {
                 seen = now;
-                self.broadcast(json!({"type": "records", "records": self.records()}).to_string());
+                attention = text;
+                self.broadcast(json!({"type": "records", "records": self.records(), "attention": items}).to_string());
             }
         }
     }
@@ -1040,7 +1156,13 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         plugin_dirs: Vec::new(),
         mcp_configs: Vec::new(),
         bare: false,
+        // The daemon never asks: a folder not trusted runs restricted.
+        trust: None,
     });
+    if !loaded.restricted.is_empty() {
+        log::warn!("{} is not trusted: its {} are ignored (meccha trust {})", cwd.display(), loaded.restricted.join(", "), cwd.display());
+        crate::security::audit::record("restricted", "daemon", &cwd.display().to_string(), &loaded.restricted.join(", "));
+    }
     let mcp = Arc::new(crate::mcp::McpManager::connect_all(&loaded.mcp_servers, cwd).await);
     loaded.warnings.extend(mcp.warnings.clone());
     // The configured model; the record's pin is applied by the caller.
@@ -1071,19 +1193,27 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
     provider.retry.max_retries = Some(config.provider_retries);
     super::breaker::enforce(&resolved.config.base_url, config.breaker_threshold, config.breaker_cooldown_secs);
     let agents = loaded.agents.clone();
+    // Which subagent types only read in this folder, from their definitions.
+    crate::permissions::set_read_only_agents(cwd, &agents.values().cloned().collect::<Vec<_>>());
+    // Model adaptivity, fixed for the mission's session: probe (cached),
+    // profile, output budget, prompt/tool tier.
+    crate::models::session::probe(&provider, &model).await;
+    let mut tool_defs = crate::tools::builtin_tool_defs();
+    tool_defs.extend(mcp.tool_defs());
+    let start = crate::models::session::plan(&provider, &model, Some(resolved.config.max_tokens), &system_prompt, &tool_defs, &loaded.settings.tools);
     Ok(Arc::new(Runtime {
         provider,
         provider_source: resolved.source.clone(),
-        server_version: None,
+        server_version: start.server_version.clone(),
         model,
         small_model: resolved.config.small_model.clone(),
         fallback_model: app.fallback_model.clone(),
-        max_tokens: resolved.config.max_tokens.max(1),
-        context_window: resolved.config.context_window,
+        max_tokens: start.max_tokens,
+        context_window: start.plan.window,
         cwd: cwd.to_path_buf(),
         config_dir: crate::config::config_dir(),
         loaded,
-        system_prompt,
+        system_prompt: start.system_prompt,
         permissions,
         hooks,
         mcp,
@@ -1099,6 +1229,7 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         session_start_context: None,
         add_dirs: Vec::new(),
         initial_permission_mode: mode,
+        plan: start.plan,
     }))
 }
 
@@ -1106,6 +1237,9 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
 pub async fn serve() -> Result<i32> {
     let state_dir = super::state_dir();
     std::fs::create_dir_all(&state_dir)?;
+    // Only this user can reach the socket and the missions' records (U13).
+    crate::security::paths::make_private(&state_dir);
+    crate::security::init(&crate::config::config_dir());
     let app = crate::config::load_app_config().unwrap_or_default();
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     crate::swarm::prepare(&resolved.config, &resolved.config.model);
@@ -1325,6 +1459,82 @@ mod tests {
         let woke = server.bodies.lock().unwrap().last().unwrap().to_string();
         assert!(woke.contains("also update the changelog"), "{woke}");
         assert!(daemon.records().iter().any(|r| r.id == record.id && r.agent_type == "mission"));
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn questions_and_held_actions_are_answered_from_any_client_and_pause_all_pauses() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let ask = json!({"questions": [{"question": "Which store?", "header": "Store", "options": [{"label": "SQLite", "description": "one file"}, {"label": "Postgres", "description": "a server"}], "default": "SQLite", "impact": "divergent"}]});
+        let push = json!({"command": "git push origin main", "description": "Publish"});
+        let wait = json!({"condition": {"type": "time", "after_secs": 3600}, "reason": "waiting for the answer"});
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "AskUserQuestion".into(), input: ask },
+            Reply::Tool { name: "Bash".into(), input: push.clone() },
+            Reply::Tool { name: "Wait".into(), input: wait.clone() },
+            // Woken by the approval: the same call runs once, then sleeps again.
+            Reply::Tool { name: "Bash".into(), input: push },
+            Reply::Tool { name: "Wait".into(), input: wait },
+        ])
+        .await;
+        let url = server.url.clone();
+        let factory: RuntimeFactory = Arc::new(move |cwd: PathBuf, _record: MissionRecord| {
+            let url = url.clone();
+            Box::pin(async move {
+                let runtime = crate::tools::tests::test_runtime(&cwd, &url, 100_000, usize::MAX);
+                let mut runtime = Arc::try_unwrap(runtime).ok().expect("fresh runtime");
+                runtime.unattended = true;
+                runtime.provider.retry.max_retries = Some(1);
+                // Questions wait for the human instead of going to advisers.
+                runtime.loaded.settings.missions.unattended_deadline_secs = Some(3600);
+                Ok(Arc::new(runtime))
+            }) as RuntimeFuture
+        });
+        let daemon = Daemon::new(state.path().into(), test_config(), factory, crate::swarm::Pool::new(1));
+        let mut wanted = spec(work.path());
+        wanted.ledger = true;
+        let record = daemon.submit(wanted).unwrap();
+        // The records snapshot never blocks while the mission is live.
+        for _ in 0..20 {
+            let records = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking({
+                let daemon = daemon.clone();
+                move || daemon.records().len()
+            }))
+            .await;
+            assert!(records.is_ok(), "records() blocked while a mission was live");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        let items = daemon.attention();
+        let question = items.iter().find(|i| i.kind == crate::attention::Kind::Question).expect("the question");
+        let held = items.iter().find(|i| i.kind == crate::attention::Kind::Held).expect("the held push");
+        assert_eq!(question.mission, record.id);
+        assert!(held.title.contains("git push origin main"), "{held:?}");
+        assert!(held.reply_command().unwrap().starts_with(&format!("meccha approve {}", &record.id[..8])));
+        // Approve from a shell: allowed once, the mission wakes and runs it.
+        let handled = daemon.handle_attend("held", &record.id, &json!({"h": held.local_id, "decision": "approve"})).unwrap();
+        assert_eq!(handled["ok"], json!(true), "{handled}");
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        let session_dir = daemon.mission(&record.id).unwrap().session_dir.unwrap();
+        let list = super::super::held::list(&session_dir);
+        assert!(list.iter().any(|a| a.status == "approved"), "the allowance was used: {list:?}");
+        assert!(!daemon.attention().iter().any(|i| i.kind == crate::attention::Kind::Held && i.local_id == held.local_id));
+        // Answer the question from a shell.
+        let answered = daemon.handle_attend("answer", &record.id, &json!({"q": question.local_id, "text": "Postgres"})).unwrap();
+        assert_eq!(answered["ok"], json!(true), "{answered}");
+        // Pause everything, then resume what was paused.
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        // (`freeze` and `pause_all` are one operation, so either comes back.)
+        let me = crate::security::daemon_guard::Peer { uid: None, pid: None, agent_session: None };
+        assert_eq!(daemon.handle(json!({"op": "freeze"}), &me).await["count"], json!(1));
+        let paused = daemon.mission(&record.id).unwrap();
+        assert_eq!(paused.status, Status::Stopped);
+        assert!(attend::paused_by_you(&paused));
+        assert!(daemon.records().iter().any(|r| r.id == record.id && r.entries.iter().any(|e| e.text.starts_with("Paused by you"))));
+        assert_eq!(daemon.handle(json!({"op": "resume_all"}), &me).await["count"], json!(1));
+        assert_ne!(daemon.mission(&record.id).unwrap().status, Status::Stopped);
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 }

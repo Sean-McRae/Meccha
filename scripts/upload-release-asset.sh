@@ -6,8 +6,9 @@
 #
 # Usage: scripts/upload-release-asset.sh <tag> [path/to/meccha]
 #
-# The binary defaults to target/release/meccha; build it from the tag first
-# (git checkout <tag> && cargo build --release). The release must exist
+# The binary defaults to target/dist/meccha (`cargo build --profile dist`, the
+# fully optimized profile CI publishes); build it from the tag first
+# (git checkout <tag> && cargo build --profile dist). The release must exist
 # (gh release create <tag> ...). Needs gh (logged in), tar, rustc and
 # sha256sum or shasum.
 set -euo pipefail
@@ -22,7 +23,7 @@ case "$tag" in
 esac
 version=${tag#v}
 root=$(cd "$(dirname "$0")/.." && pwd)
-bin=${2:-$root/target/release/meccha}
+bin=${2:-$root/target/dist/meccha}
 
 for tool in gh tar rustc; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed"

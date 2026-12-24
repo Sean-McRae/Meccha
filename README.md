@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.9.0-a78bfa?style=for-the-badge" alt="Version 0.9.0" />
+  <img src="https://img.shields.io/badge/version-v0.10.0-a78bfa?style=for-the-badge" alt="Version 0.10.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -72,6 +72,8 @@ cargo build --release
 ./target/release/meccha --help
 ```
 
+The `release` profile is tuned to build fast (incremental, no cross-crate LTO): a rebuild after an edit takes well under a minute. Distributed binaries use `cargo build --profile dist` (output in `target/dist/`), which keeps whole-program optimization and takes about 10 minutes.
+
 Install on your `PATH`:
 
 ```bash
@@ -91,17 +93,17 @@ meccha update            # download and install the latest release (seconds)
 meccha update --source   # build the local checkout instead
 ```
 
-`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`, `.zip` on Windows), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
+`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
 
 Unauthenticated GitHub API calls are limited to 60 an hour per IP address. Set `GITHUB_TOKEN` (or `GH_TOKEN`) to raise the limit. The token is only ever sent to `api.github.com` over HTTPS and is never printed. `MECCHA_UPDATE_URL` points the update at another endpoint that answers like GitHub's `releases/latest` API, such as a mirror or a fork.
 
-If there is no build for the platform, the machine is offline, or the rate limit is used up, `meccha update` explains why in one line and suggests `meccha update --source`. That runs `cargo build --release` in the checkout the binary was built from (or in `--source DIR`, or `MECCHA_SOURCE`) and installs the result. It builds the checkout as it is, and prints the branch and commit first, so check out a release tag (`git checkout v0.9.0`) to build a release.
+If there is no build for the platform, the machine is offline, or the rate limit is used up, `meccha update` explains why in one line and suggests `meccha update --source`. That runs `cargo build --release` in the checkout the binary was built from (or in `--source DIR`, or `MECCHA_SOURCE`) and installs the result. It builds the checkout as it is, and prints the branch and commit first, so check out a release tag (`git checkout v0.10.0`) to build a release.
 
-Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
+Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.9.0 && cargo build --release
-scripts/upload-release-asset.sh v0.9.0    # needs gh, logged in; the release must exist
+git checkout v0.10.0 && cargo build --release
+scripts/upload-release-asset.sh v0.10.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -351,6 +353,7 @@ meccha sessions list [--json] [--all]
 meccha sessions show [ID] [--json]
 meccha sessions export [ID] [-o FILE]
 meccha doctor [--json] [--full]
+meccha doctor --model [--probe] [--reset-ledger] [--json]
 meccha config show [--json]
 meccha config path
 meccha config set-provider [--protocol …] [--base-url …] [--model …] [--small-model …]
@@ -361,7 +364,12 @@ meccha skills [--json]
 meccha agents [--json]
 meccha init
 meccha mission "<goal>" [--mission-mode MODE] [--mission-model MODEL] [--cwd DIR] [--json]
-meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|resume ID
+meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|pause [ID]|resume ID|all
+meccha inbox                          what needs you, with the command that answers it
+meccha answer ID Q1 "…"               meccha approve|deny ID H1
+meccha talk inbox | adopt | …         the project's messages (see meccha talk --help)
+meccha trust                          trust this folder, or list and revoke trust
+meccha audit                          the security log, or check that it is unchanged
 meccha evolve --lesson "…"
 meccha evolve [--from-session ID|latest] [--name NAME] [--apply]
 meccha bench builtin | mine [--repo DIR] [--check CMD] | validate [--suite S] | list
@@ -408,6 +416,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `Shift+Tab` | Cycle permission mode (default → accept edits → plan) |
 | `Ctrl+O` | Open the transcript viewer |
 | `↓` (empty input, agents running) | Move into the agent panel · `↑↓` select · `Enter` or click to view · `Esc` back |
+| `Ctrl+G` | Go to what needs you: a question, a held action, a finished mission |
 | `Ctrl+R` | Search history |
 | `Ctrl+L` | Clear the screen |
 | `?` | Shortcuts |
@@ -427,12 +436,20 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/provider` | Show resolved provider settings (secrets hidden) |
 | `/permissions [MODE]` | Pick or set the permission mode (also `Shift+Tab`) |
 | `/plan [TASK]` | Enter plan mode, or ask for a plan with plan mode on |
+| `/security [trust\|secrets\|audit]` | Folder trust, untrusted content in this session, granted hosts, and secrets |
 | `/doctor` | Check provider endpoint, model list reachability, context bar, loaded counts, and warnings |
 | `/review [FOCUS]` | Review uncommitted changes with an isolated reviewer |
 | `/diff [PATH]` | Per-file summary and numbered diff vs HEAD, including untracked files |
 | `/ux [FOCUS]` | Audit interface UX with an isolated `ux-reviewer` subagent |
 | `/workflow` | Show optional workflow stations and when to use them |
 | `/goal [GOAL\|STATUS\|CLEAR]` | Set or inspect a persistent long-horizon mission; `clear` removes it |
+| `/inbox` | Questions, decisions, held actions and agents' asks in one place; reply, approve or deny there (alias `/talk`) |
+| `/answer [Q1 ANSWER]` | Answer the questions a mission is waiting on |
+| `/quick <REQUEST>` | A side request; a running mission resumes after it (alias `/btw`) |
+| `/pause all`, `/resume all` | Pause or resume every mission, here and in the daemon |
+| `/catchup [SINCE]`, `/digest [all]` | What changed while you were away, from the records |
+| `/org [start\|journal]` | The organization running a big mission: board, specialists, cycle |
+| `/notify [test]` | How Meccha tells you something needs you |
 | `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
 | `/research <QUESTION>` | Investigate a question with the built-in research playbook (prior art, primary sources, replicate then extend), then report with citations |
 | `/polish [on\|preview\|off\|plain]` | Prompt polish mode; `plain` rewrites the last answer in plain words |
@@ -484,7 +501,7 @@ This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own
 
 ### Prompt polish
 
-Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error or timeout sends what you typed. Steers typed mid-turn are polished too. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`, `steers`).
+Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. Polish keeps what you want to end up with (an answer, an approach, a change, a finished thing), however you worded it. You never need a field's vocabulary: the agent works as the field's expert on every request, walking its whole pipeline with each stage's fundamentals before going deep, researching what may have moved, and checking the result against the field's checklist, while small work stays a short answer. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error or timeout sends what you typed. Steers typed mid-turn are polished too. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`, `steers`).
 
 ### Long-horizon missions and memory
 
@@ -524,7 +541,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 
 | Tool | Behavior |
 | --- | --- |
-| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary and secret `.env` files), PDF pages, notebooks, images (crop, zoom, downscale) and docx/pptx/xlsx/odf |
+| `Read` | Read text files with line numbers (`offset`/`limit`; refuses binary files; `.env` values show as stand-ins), PDF pages, notebooks, images (crop, zoom, downscale) and docx/pptx/xlsx/odf |
 | `Write` | Create/overwrite files; stores a checkpoint; parent directories are created |
 | `Edit` | Exact string replacement with uniqueness checks and a diff; requires a prior `Read` of that file |
 | `MultiEdit` | Apply ordered exact edits to one file in one call; atomic on failure, one checkpoint, unified diff |
@@ -550,6 +567,12 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Browser` | A real Chrome over CDP with every Pyris-Browse endpoint and action: `navigate`, `state` (indexed elements), `click`, `input`, `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; `help` gives the full contract |
 | `History` | Search and quote the whole session log by citable id (`h:<session>:<n>`, `call:<id>`), including what compaction summarized |
 | `CodeMap` | A ranked map of a repository's definitions, for orientation in unfamiliar code |
+| `Talk` | Durable messages between agents and with you: asks, handoffs, findings (present only when there is someone to talk to) |
+| `Lsp`, `CodeSearch` (deferred) | Definitions, references, renames and diagnostics from language servers; find code by describing it |
+| `SymbolEdit`, `AstGrep`, `ApplyPatch` (deferred) | Edit a function or class by name, rewrite by syntax pattern, or apply a multi-file patch |
+| `TestImpact` (deferred) | Which tests a change most likely affects and the command to run them; `run` reports pass, fail and regressions |
+| `Debug` (deferred) | A real debugger (debugpy, lldb, gdb, dlv): breakpoints, stepping, locals |
+| `Checkpoint`, `DepSource` (deferred) | Named restore points; read the source of the exact dependency version in use |
 | `Terminal` (deferred) | Persistent PTY sessions; hand the keyboard to the user and back (Ctrl+]) |
 | `Monitor` (deferred) | Watch a command, file, glob, socket or background task, optionally until a line appears |
 | `Script` (deferred) | Run JavaScript (QuickJS) that calls the agent's tools through the permission engine |
@@ -560,7 +583,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 
 Safety behavior:
 
-- `.env` files and binary files are refused by `Read`; `Read` also handles PDFs, notebooks, images (crop, zoom) and office documents.
+- `.env` files are readable, but the model sees a stand-in such as `‹secret:GITHUB_TOKEN·3f2a·40ch›` in place of each secret value; the real value goes only into the call that uses it. Binary files are refused.
 - `Edit` and `MultiEdit` require the file to have been read in the session. `MultiEdit` writes nothing if any edit fails.
 - Large tool outputs are saved under the session `.files/` directory instead of flooding context.
 - `Bash` sets `MECCHA=1` and `MECCHA_SESSION_ID` for child processes.
@@ -623,6 +646,16 @@ Settings can add rules and extra directories:
   }
 }
 ```
+
+### Trust, untrusted content and secrets
+
+- **Folder trust.** A folder's own settings, hooks, MCP servers and agents take effect only after you trust it (`meccha trust`, `/security trust`, `--trust-project`). No folder can choose bypass mode for you.
+- **Requests that carry data.** Reading, searching and following links never ask. After web pages or other third-party content entered the session, a request asks when it carries this machine's text, something that reads as encoded, or an upload. A registered secret going to a host it is not set up for always asks.
+- **Files that run by themselves** (git hooks, shell startup files, CI workflows, project settings) ask before an edit, also in accept-edits mode.
+- **Messages are signed on this machine.** A `.meccha/talk` file that arrives with a repository is shown as unverified text and never acted on.
+- **Audit log.** `meccha audit` shows trust changes, bypass use and refused requests, and checks that nothing in the log was changed.
+
+The bypass mode you choose yourself stays a bypass. The full model and its limits are in [`docs/DESIGN.md`](docs/DESIGN.md#security-model).
 
 ## Hooks
 
@@ -908,10 +941,10 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Memory and context estimates use a character-based heuristic, not a provider-specific tokenizer.
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.
-- `ToolSearch` defers MCP schemas only when the connected MCP catalog exceeds 12 tools; built-in tool schemas always load upfront.
+- How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
 - Plugin loading reads `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from explicit `--plugin-dir` roots. It does not install marketplaces, namespace plugin skills/commands automatically, or hot-reload plugins mid-session.
-- Fallback model switching happens once per turn after the primary model's retries fail. Model effort/reasoning-level settings and SDK-style programmatic custom tool callbacks are not exposed.
-- Subagents run synchronously from the caller's point of view: an `Agent` call waits for its result. Parallel `Agent` calls in one batch and resumable subagents are supported, but there is no background subagent that keeps running after the tool call returns, and no git-worktree isolation for subagents.
+- Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
+- There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds are compiled and started in CI but have had no hands-on testing.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Verification

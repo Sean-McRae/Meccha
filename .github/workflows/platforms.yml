@@ -1,0 +1,38 @@
+# Compiles Meccha on macOS for every push, so a Linux-only call is caught here
+# and not while a release is being built. Linux is covered by the test suite.
+name: Platforms
+
+on:
+  push:
+    branches: [main, ux-overhaul]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: Check on macOS
+    # Intel: the check is the same on either, and the Apple silicon pool has
+    # left this job without a machine for whole runs.
+    runs-on: macos-26-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - run: cargo check --locked --all-targets

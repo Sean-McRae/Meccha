@@ -32,6 +32,14 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
         return None;
     }
     let mut out = format!("# Meccha digest · {}\n\n", now.format("%Y-%m-%d %H:%M"));
+    // Bottom line first: what needs you across every mission, then detail.
+    let ledgers: Vec<(String, crate::harness::Mission)> = missions
+        .iter()
+        .filter_map(|m| m.session_dir.as_deref().and_then(|d| crate::harness::SessionState::load(d).mission).map(|l| (m.id.clone(), l)))
+        .collect();
+    let usd = super::budget::DayLedger::load(state_dir, now).total.usd;
+    out.push_str(&crate::catchup::for_you(missions, &ledgers, usd, Utc::now()).markdown());
+    out.push_str("\n## Missions\n\n");
     let count = |s: Status| touched.iter().filter(|m| m.status == s).count();
     out.push_str(&format!(
         "{} mission{} changed · {} done · {} running · {} asleep · {} need you\n",
@@ -43,7 +51,7 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
         count(Status::NeedsHuman),
     ));
     for m in &touched {
-        out.push_str(&format!("\n## {} · {} ({})\n", m.goal.lines().next().unwrap_or(""), m.status.label(), m.short_id()));
+        out.push_str(&format!("\n### {} · {} ({})\n", m.goal.lines().next().unwrap_or(""), m.status.label(), m.short_id()));
         out.push_str(&format!("- Directory: {}\n", m.cwd.display()));
         out.push_str(&format!(
             "- Spent: {:.1}h working · {} tokens{}\n",
@@ -69,6 +77,9 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
             for h in &held {
                 out.push_str(&format!("- Held for you: {}({}) · {}\n", h.tool, h.target, h.reason));
             }
+            if let Some(line) = crate::talk::digest_line(&m.cwd, since) {
+                out.push_str(&format!("- {line}\n"));
+            }
             let models = super::journal::models_used(&super::journal::read(dir));
             if models.len() > 1 {
                 out.push_str(&format!("- Model swaps: {}\n", models.join(" → ")));
@@ -90,7 +101,7 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
         }
     }
     if !notes.is_empty() {
-        out.push_str("\n## Notifications\n");
+        out.push_str("\n### Notifications\n");
         for n in notes.iter().rev().take(20).rev() {
             out.push_str(&format!("- {} · {}: {}\n", n.kind.as_str(), n.title, n.body.lines().next().unwrap_or("")));
         }

@@ -5,8 +5,9 @@
 //! the same result, and tests can drive them without a network.
 
 use super::{
-    http_status_is_transient, incomplete_arguments, merge_anthropic_usage, merge_llama_timings, merge_openai_usage,
-    parse_anthropic_message, parse_openai_completion, Block, Delta, DeltaCallback, LlmResponse, ProviderError, Usage,
+    http_status_is_transient, merge_anthropic_usage, merge_llama_timings, merge_openai_usage, parse_anthropic_message,
+    parse_openai_completion_with, tool_arguments, Block, Delta, DeltaCallback, LlmResponse, ProviderError, Reasoning,
+    Timings, Usage,
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -319,11 +320,13 @@ pub struct AnthropicReply {
     stop_reason: String,
     model: String,
     terminal: bool,
+    /// Repair arguments with the common slips (the profile's `calls.repair`).
+    repair: bool,
 }
 
 impl AnthropicReply {
-    pub fn new(model: &str) -> Self {
-        Self { blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false }
+    pub fn new(model: &str, repair: bool) -> Self {
+        Self { blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false, repair }
     }
 }
 
@@ -372,7 +375,10 @@ impl ReplyGrammar for AnthropicReply {
                         Partial::Thinking(thinking, block.get("signature").and_then(Value::as_str).map(str::to_string))
                     }
                     "tool_use" => Partial::ToolUse {
-                        id: block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("toolu_{index}")),
+                        // Ids unique across the whole conversation: a
+                        // server that leaves them empty must not make every
+                        // turn's first call the same id.
+                        id: block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(crate::models::ids::mint),
                         name: str_at(&block, "name").to_string(),
                         initial: block.get("input").cloned().filter(Value::is_object).unwrap_or_else(|| json!({})),
                         args: String::new(),
@@ -473,16 +479,16 @@ impl ReplyGrammar for AnthropicReply {
             match partial {
                 Partial::Text(text) if !text.is_empty() => content.push(Block::Text { text }),
                 Partial::Text(_) | Partial::Skipped => {}
-                Partial::Thinking(thinking, signature) => content.push(Block::Thinking { thinking, signature }),
+                Partial::Thinking(thinking, signature) => content.push(Block::Thinking { thinking, signature, field: None, raw: None }),
                 Partial::ToolUse { id, name, initial, args } => {
                     let trimmed = args.trim();
-                    let input = if trimmed.is_empty() { initial } else { incomplete_arguments(trimmed) };
+                    let input = if trimmed.is_empty() { initial } else { tool_arguments(trimmed, self.stop_reason == "max_tokens", self.repair) };
                     content.push(Block::ToolUse { id, name, input });
                 }
             }
         }
         let stop_reason = if self.stop_reason.is_empty() { "end_turn".to_string() } else { self.stop_reason };
-        LlmResponse { content, stop_reason, usage: self.usage, model: self.model }
+        LlmResponse { content, stop_reason, usage: self.usage, model: self.model, timings: None }
     }
 }
 
@@ -497,7 +503,12 @@ struct CallPart {
 
 pub struct OpenAiReply {
     text: String,
-    thinking: String,
+    /// Reasoning in whichever field the server uses, kept so it can be
+    /// replayed in that field.
+    thinking: Reasoning,
+    /// llama.cpp's own speed measurements, when it sends them.
+    timings: Option<Timings>,
+    repair: bool,
     calls: BTreeMap<usize, CallPart>,
     /// The call a wire index currently stands for: servers that give every
     /// call index 0 (or none) start a new call with a new id.
@@ -509,10 +520,12 @@ pub struct OpenAiReply {
 }
 
 impl OpenAiReply {
-    pub fn new(model: &str) -> Self {
+    pub fn new(model: &str, repair: bool) -> Self {
         Self {
             text: String::new(),
-            thinking: String::new(),
+            thinking: Reasoning::default(),
+            timings: None,
+            repair,
             calls: BTreeMap::new(),
             alias: HashMap::new(),
             usage: Usage::default(),
@@ -575,6 +588,9 @@ impl ReplyGrammar for OpenAiReply {
             merge_openai_usage(&mut self.usage, u);
         }
         merge_llama_timings(&mut self.usage, &value);
+        if let Some(t) = Timings::from_llama(&value) {
+            self.timings = Some(t);
+        }
         let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
             return Ok(true);
         };
@@ -602,10 +618,8 @@ impl ReplyGrammar for OpenAiReply {
             }
             _ => {}
         }
-        let reasoning = ["reasoning_content", "reasoning", "thinking"].iter().find_map(|k| delta.get(*k).and_then(Value::as_str));
-        if let Some(reasoning) = reasoning.filter(|r| !r.is_empty()) {
-            on_delta(Delta::Thinking(reasoning.to_string()));
-            self.thinking.push_str(reasoning);
+        for shown in self.thinking.absorb(delta) {
+            on_delta(Delta::Thinking(shown));
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, call) in calls.iter().enumerate() {
@@ -620,7 +634,8 @@ impl ReplyGrammar for OpenAiReply {
     }
 
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
-        let mut parsed = parse_openai_completion(value)?;
+        let mut parsed = parse_openai_completion_with(value, self.repair)?;
+        parsed.timings = Timings::from_llama(value);
         parsed.model = value.get("model").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.model.clone());
         for block in &parsed.content {
             match block {
@@ -633,10 +648,7 @@ impl ReplyGrammar for OpenAiReply {
     }
 
     fn into_response(self) -> LlmResponse {
-        let mut content = Vec::new();
-        if !self.thinking.is_empty() {
-            content.push(Block::Thinking { thinking: self.thinking, signature: None });
-        }
+        let mut content = self.thinking.into_blocks();
         if !self.text.is_empty() {
             content.push(Block::Text { text: self.text });
         }
@@ -646,15 +658,16 @@ impl ReplyGrammar for OpenAiReply {
             self.calls.into_iter().filter(|(_, c)| !c.name.is_empty() || !c.args.trim().is_empty()).collect();
         // Calls cut off by the output limit keep `max_tokens`, so the agent
         // knows the last one is incomplete.
-        if !calls.is_empty() && stop_reason != "max_tokens" {
+        let cut_off = stop_reason == "max_tokens";
+        if !calls.is_empty() && !cut_off {
             stop_reason = "tool_use".to_string();
         }
-        for (index, call) in calls {
-            let id = if call.id.is_empty() { format!("call_{index}") } else { call.id };
+        for (_, call) in calls {
+            let id = if call.id.is_empty() { crate::models::ids::mint() } else { call.id };
             let trimmed = call.args.trim();
-            let input = if trimmed.is_empty() { json!({}) } else { incomplete_arguments(trimmed) };
+            let input = if trimmed.is_empty() { json!({}) } else { tool_arguments(trimmed, cut_off, self.repair) };
             content.push(Block::ToolUse { id, name: call.name, input });
         }
-        LlmResponse { content, stop_reason, usage: self.usage, model: self.model }
+        LlmResponse { content, stop_reason, usage: self.usage, model: self.model, timings: self.timings }
     }
 }

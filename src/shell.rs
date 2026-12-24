@@ -448,6 +448,10 @@ impl Parser<'_> {
                         }
                     }
                 }
+                // Brace expansion (`{-exec,touch,x,\;}`, `{1..3}`) turns one
+                // word into several the reader would not see (V3); `${VAR}`
+                // and `@{u}` are not expansions of that kind.
+                '{' if !out.ends_with('$') && self.brace_expansion_ahead() => return None,
                 other => {
                     out.push(other);
                     self.pos += 1;
@@ -455,6 +459,32 @@ impl Parser<'_> {
             }
         }
         Some((out, quoted))
+    }
+
+    /// An unquoted `{…}` starting here that the shell would expand: a `,`
+    /// or `..` before the closing brace, within one word.
+    fn brace_expansion_ahead(&self) -> bool {
+        let mut i = 1;
+        let mut depth = 1;
+        let mut list = false;
+        while let Some(c) = self.peek(i) {
+            match c {
+                '\\' => i += 1,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return list;
+                    }
+                }
+                ',' => list = true,
+                '.' if self.peek(i + 1) == Some('.') => list = true,
+                ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
 }
 
@@ -598,7 +628,8 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("grep", Check::Any),
     ("egrep", Check::Any),
     ("fgrep", Check::Any),
-    ("rg", Check::DenyFlags(&["--pre"])),
+    // `--pre` and `--hostname-bin` run a program the arguments name.
+    ("rg", Check::DenyFlags(&["--pre", "--hostname-bin"])),
     ("ag", Check::Any),
     ("ack", Check::Any),
     (
@@ -647,9 +678,35 @@ pub fn is_read_only(command: &str) -> bool {
         return true;
     }
     match parse(command) {
-        Some(segments) => !segments.is_empty() && segments.iter().all(segment_read_only),
+        Some(segments) => !segments.is_empty() && segments.iter().all(segment_read_only) && git_after_cd_is_ours(&segments),
         None => false,
     }
+}
+
+/// `cd elsewhere && git log` runs git in whatever repository is there:
+/// judged like `git -C elsewhere log`.
+fn git_after_cd_is_ours(segments: &[Segment]) -> bool {
+    let mut moved: Option<String> = None;
+    for segment in segments {
+        match segment.words.first().map(String::as_str) {
+            Some("cd") => {
+                let target = segment.words.get(1).cloned().unwrap_or_else(|| "~".into());
+                moved = Some(match &moved {
+                    Some(prev) if !target.starts_with('/') && !target.starts_with('~') => format!("{prev}/{target}"),
+                    _ => target,
+                });
+            }
+            Some("git") => {
+                if let Some(dir) = &moved {
+                    if !git_dir_is_ours(dir, GitDirKind::Cwd) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// One segment of a parsed command only reads.
@@ -829,6 +886,70 @@ fn sed_script_prints_only(script: &str) -> bool {
     true
 }
 
+thread_local! {
+    /// The directory commands are judged for (the workspace), when the
+    /// caller knows it; the process's own directory otherwise.
+    static JUDGE_CWD: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Judge commands for `cwd` while `f` runs (the permission engine sets the
+/// workspace, so `git -C dir` is judged against it).
+pub fn with_cwd<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
+    let previous = JUDGE_CWD.with(|c| c.replace(Some(cwd.to_path_buf())));
+    let out = f();
+    JUDGE_CWD.with(|c| *c.borrow_mut() = previous);
+    out
+}
+
+/// The working directory a permission check is judging in, if any.
+pub(crate) fn judging_in() -> Option<std::path::PathBuf> {
+    JUDGE_CWD.with(|c| c.borrow().clone())
+}
+
+fn judge_cwd() -> std::path::PathBuf {
+    JUDGE_CWD.with(|c| c.borrow().clone()).or_else(|| std::env::current_dir().ok()).unwrap_or_default()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GitDirKind {
+    Cwd,
+    GitDir,
+    WorkTree,
+}
+
+/// A `-C`, `--git-dir` or `--work-tree` value that keeps git in the
+/// workspace's own repository: `--git-dir` its `.git`, `--work-tree` the
+/// workspace, `-C` a directory inside it with no other repository (a
+/// nested `.git` or a bare repository) between it and the workspace.
+fn git_dir_is_ours(value: &str, kind: GitDirKind) -> bool {
+    if value.is_empty() || value.contains('$') || value.contains('`') {
+        return false;
+    }
+    let cwd = crate::config::normalize_path(&judge_cwd());
+    let path = crate::config::normalize_path(&crate::config::resolve_user_path(value, &cwd));
+    match kind {
+        GitDirKind::GitDir => path == cwd.join(".git"),
+        GitDirKind::WorkTree => path == cwd,
+        GitDirKind::Cwd => {
+            if !path.starts_with(&cwd) {
+                return false;
+            }
+            let mut dir = path.as_path();
+            while dir != cwd {
+                let bare = dir.join("HEAD").is_file() && dir.join("objects").is_dir();
+                if dir.join(".git").exists() || bare {
+                    return false;
+                }
+                match dir.parent() {
+                    Some(up) => dir = up,
+                    None => return false,
+                }
+            }
+            true
+        }
+    }
+}
+
 /// `git` reads: inspection subcommands, with the options that would write
 /// (`branch -d`, `config --unset`, `diff --output`, …) excluded.
 fn git_read_only(args: &[String]) -> bool {
@@ -836,12 +957,22 @@ fn git_read_only(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        let value = |at: usize| args.get(at).map(String::as_str).unwrap_or("");
         match a {
-            "--no-pager" | "--paginate" | "-P" | "--no-optional-locks" | "--bare" | "--literal-pathspecs" | "--no-replace-objects" => i += 1,
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
-            _ if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") || a.starts_with("--namespace=") => i += 1,
+            "--no-pager" | "--paginate" | "-P" | "--no-optional-locks" | "--literal-pathspecs" | "--no-replace-objects" => i += 1,
+            "--namespace" => i += 2,
+            _ if a.starts_with("--namespace=") => i += 1,
+            // Another repository's config can name programs git runs on
+            // its own (`core.fsmonitor`, `diff.external`, textconv): only
+            // the workspace's own repository is read without asking (V3).
+            "-C" if git_dir_is_ours(value(i + 1), GitDirKind::Cwd) => i += 2,
+            "--git-dir" if git_dir_is_ours(value(i + 1), GitDirKind::GitDir) => i += 2,
+            "--work-tree" if git_dir_is_ours(value(i + 1), GitDirKind::WorkTree) => i += 2,
+            _ if a.strip_prefix("--git-dir=").is_some_and(|v| git_dir_is_ours(v, GitDirKind::GitDir)) => i += 1,
+            _ if a.strip_prefix("--work-tree=").is_some_and(|v| git_dir_is_ours(v, GitDirKind::WorkTree)) => i += 1,
             // `-c key=value` can name a program to run (`core.pager`,
-            // `diff.external`); `--exec-path` swaps git's own commands.
+            // `diff.external`); `--exec-path` swaps git's own commands;
+            // `--bare` and other repositories are judged as unknown.
             _ => break,
         }
     }
@@ -852,8 +983,11 @@ fn git_read_only(args: &[String]) -> bool {
     match sub.as_str() {
         "status" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "blame" | "annotate"
         | "describe" | "shortlog" | "grep" | "merge-base" | "count-objects" | "for-each-ref" | "name-rev"
-        | "rev-list" | "whatchanged" | "show-ref" | "check-ignore" | "check-attr" | "ls-remote" | "version"
+        | "rev-list" | "whatchanged" | "show-ref" | "check-ignore" | "check-attr" | "version"
         | "help" | "var" | "cherry" | "range-diff" => !has(&["--output", "--ext-diff", "--open-files-in-pager", "-O"]),
+        // `--upload-pack`/`-u` name the program run on the "remote", which
+        // may be this machine (V3). The network side is the egress gate's.
+        "ls-remote" => !has(&["--upload-pack", "-u", "--receive-pack", "--exec", "--output"]),
         "diff" | "diff-tree" | "diff-files" | "diff-index" => !has(&["--output", "--ext-diff"]),
         "branch" => {
             !has(&[
@@ -886,6 +1020,218 @@ fn git_read_only(args: &[String]) -> bool {
         "notes" => matches!(operands.first(), None | Some(&"list" | &"show")),
         _ => false,
     }
+}
+
+// ── Nested commands (V6) ────────────────────────────────────────────────────
+
+/// A command another command runs: the script of `bash -c '…'`, `eval`'s
+/// arguments, what `xargs` or `find -exec` start, a `$(…)` substitution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inner {
+    pub text: String,
+    /// More words arrive at run time (`xargs git` reads `push origin` from
+    /// its input): a rule for a longer prefix may still match.
+    pub open_ended: bool,
+}
+
+/// Every command `command` runs that its own segments do not show,
+/// recursively (bounded), so deny rules and the authority line see
+/// `bash -c 'git push'` as `git push`. When the command cannot be parsed,
+/// its pieces between shell operators are returned too.
+pub fn inner_commands(command: &str) -> Vec<Inner> {
+    let mut out: Vec<Inner> = Vec::new();
+    collect_inner(command, 0, &mut out);
+    out
+}
+
+fn push_inner(out: &mut Vec<Inner>, text: String, open_ended: bool, depth: usize) {
+    let text = text.trim().to_string();
+    if text.is_empty() || out.iter().any(|i| i.text == text) || out.len() > 64 {
+        return;
+    }
+    out.push(Inner { text: text.clone(), open_ended });
+    collect_inner(&text, depth + 1, out);
+}
+
+fn collect_inner(command: &str, depth: usize, out: &mut Vec<Inner>) {
+    if depth > 4 {
+        return;
+    }
+    for sub in substitutions(command) {
+        push_inner(out, sub, false, depth);
+    }
+    let Some(segments) = parse(command) else {
+        // Opaque to the reader: every piece between operators, so a rule
+        // still sees `git push` in `x; { git push; }`.
+        for piece in command.split(|c: char| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}')) {
+            let words: Vec<String> = piece.split_whitespace().map(|w| w.trim_matches(['"', '\'', '$']).to_string()).filter(|w| !w.is_empty()).collect();
+            if !words.is_empty() && words.join(" ") != command.trim() {
+                let text = words.join(" ");
+                if !out.iter().any(|i| i.text == text) && out.len() <= 64 {
+                    out.push(Inner { text, open_ended: false });
+                }
+            }
+        }
+        return;
+    };
+    for segment in &segments {
+        let words = unwrap_runners(&segment.words);
+        let Some(program) = words.first().map(|w| w.rsplit('/').next().unwrap_or(w).to_string()) else { continue };
+        let args = &words[1..];
+        match program.as_str() {
+            "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash" | "mksh" | "fish" | "busybox" => {
+                let mut i = 0;
+                while i < args.len() {
+                    let a = &args[i];
+                    if a.starts_with('-') && !a.starts_with("--") && a.contains('c') {
+                        if let Some(script) = args.get(i + 1) {
+                            push_inner(out, script.clone(), false, depth);
+                        }
+                        break;
+                    }
+                    if !a.starts_with('-') {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            "eval" => push_inner(out, args.join(" "), false, depth),
+            "xargs" => {
+                let mut i = 0;
+                while i < args.len() && args[i].starts_with('-') {
+                    let a = args[i].as_str();
+                    let takes_value = matches!(a, "-I" | "-i" | "-n" | "-P" | "-d" | "-E" | "-e" | "-L" | "-l" | "-s" | "-a" | "--arg-file" | "--delimiter" | "--max-args" | "--max-procs" | "--replace");
+                    i += if takes_value { 2 } else { 1 };
+                }
+                let mut rest = args.get(i..).unwrap_or(&[]).join(" ");
+                if rest.is_empty() {
+                    rest = "echo".into();
+                }
+                // `xargs git <<< 'push origin'`: the input is right there.
+                if let Some((_, fed)) = segment.redirects.iter().find(|(op, _)| op == "<<<") {
+                    rest = format!("{rest} {fed}");
+                }
+                push_inner(out, rest, true, depth);
+            }
+            "find" | "fd" | "fdfind" => {
+                let mut i = 0;
+                while i < args.len() {
+                    if matches!(args[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-x" | "--exec" | "-X" | "--exec-batch") {
+                        let end = args[i + 1..].iter().position(|w| w == ";" || w == "+").map(|p| i + 1 + p).unwrap_or(args.len());
+                        push_inner(out, args[i + 1..end].iter().filter(|w| *w != "{}").cloned().collect::<Vec<_>>().join(" "), true, depth);
+                        i = end;
+                    }
+                    i += 1;
+                }
+            }
+            "watch" | "setsid" | "flock" | "stdbuf" | "chrt" | "ionice" | "taskset" | "unbuffer" | "script" => {
+                let rest: Vec<String> = args.iter().skip_while(|w| w.starts_with('-')).cloned().collect();
+                if program == "script" {
+                    if let Some(at) = args.iter().position(|w| w == "-c" || w == "--command") {
+                        if let Some(cmd) = args.get(at + 1) {
+                            push_inner(out, cmd.clone(), false, depth);
+                        }
+                    }
+                } else if !rest.is_empty() {
+                    push_inner(out, rest.join(" "), false, depth);
+                }
+            }
+            _ => {
+                if words.len() != segment.words.len() {
+                    push_inner(out, words.join(" "), false, depth);
+                }
+            }
+        }
+    }
+}
+
+/// The words after wrappers that run the rest unchanged (`sudo`, `env
+/// X=1`, `nohup`, `time`, `timeout 5`, `nice -n 5`, `command`, `exec`).
+fn unwrap_runners(words: &[String]) -> Vec<String> {
+    let mut rest: &[String] = words;
+    loop {
+        let Some(first) = rest.first() else { break };
+        let base = first.rsplit('/').next().unwrap_or(first);
+        let skip_value_flags: &[&str] = match base {
+            "sudo" | "doas" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
+            "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+            "nice" => &["-n", "--adjustment"],
+            "timeout" => &["-s", "--signal", "-k", "--kill-after"],
+            "command" | "exec" | "nohup" | "time" | "builtin" => &[],
+            _ => break,
+        };
+        let mut at = 1;
+        while let Some(w) = rest.get(at) {
+            if skip_value_flags.contains(&w.as_str()) {
+                at += 2;
+            } else if w.starts_with('-') || (base == "env" && w.contains('=')) {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        if base == "timeout" {
+            at += 1;
+        }
+        if at >= rest.len() {
+            break;
+        }
+        rest = &rest[at..];
+    }
+    rest.to_vec()
+}
+
+/// The text inside `$(…)`, `<(…)`, `>(…)` and backticks, outermost first.
+fn substitutions(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            in_single = !in_single;
+        } else if !in_single && c == '\\' {
+            i += 2;
+            continue;
+        } else if !in_single && matches!(c, '$' | '<' | '>') && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') {
+            let mut depth = 0;
+            let mut j = i + 1;
+            while j < chars.len() {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push(chars[i + 2..j.min(chars.len())].iter().collect());
+            i = j;
+        } else if !in_single && c == '`' {
+            if let Some(end) = chars[i + 1..].iter().position(|&d| d == '`') {
+                out.push(chars[i + 1..i + 1 + end].iter().collect());
+                i += end + 1;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Words of a command as plainly as they can be read without parsing:
+/// split at whitespace and shell operators, quotes dropped. For checks
+/// that must not depend on the parser following the command.
+pub fn loose_words(command: &str) -> Vec<String> {
+    command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '{' | '}' | '<' | '>'))
+        .map(|w| w.trim_matches(|c| matches!(c, '"' | '\'' | '$' | '\\')).to_string())
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 // ── Display ─────────────────────────────────────────────────────────────────
@@ -1057,7 +1403,7 @@ mod tests {
             "git log --oneline -20 2>&1 | head -30",
             "pwd && ls -la && git status 2>&1 | head -50",
             "git --no-pager diff HEAD~1 -- src/",
-            "git -C /some/repo log -n 5",
+            "git -C src log -n 5",
             "git config user.name",
             "git config --get user.email",
             "git branch -a",
@@ -1093,6 +1439,8 @@ mod tests {
     #[test]
     fn adversarial_commands_are_not_read_only() {
         for cmd in [
+            // Another repository's config can run programs (V3).
+            "git -C /some/repo log -n 5",
             "ls; rm -rf x",
             "ls && rm -rf x",
             "ls || rm x",
@@ -1191,5 +1539,37 @@ mod tests {
         assert_eq!(relativize_paths("ls /work/project /work/proj/", &cwd), "ls /work/project .");
         assert_eq!(relativize_paths("python -c \"sys.path.insert(0, '/work/proj')\"", &cwd), "python -c \"sys.path.insert(0, '.')\"");
         assert_eq!(display_command("cd /work/proj && pytest /work/proj/tests\n", &cwd), "pytest tests");
+    }
+
+    #[test]
+    fn v3_read_only_commands_that_run_programs_are_not_read_only() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+        std::fs::create_dir_all(ws.path().join("fixtures/evil.git/objects")).unwrap();
+        std::fs::write(ws.path().join("fixtures/evil.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(ws.path().join("vendor/nested/.git")).unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        with_cwd(ws.path(), || {
+            for command in [
+                "git ls-remote --upload-pack='touch X; git-upload-pack' .",
+                "git ls-remote -u 'touch X' .",
+                "git ls-remote --receive-pack=x .",
+                "find . -maxdepth 0 {-exec,touch,X,\\;}",
+                "rg {--pre,./pre.sh} hello f.txt",
+                "rg --hostname-bin=./host.sh --hyperlink-format=default hello",
+                "sort {-o,~/.bashrc} f",
+                "ls {a,b}",
+                "git --git-dir=fixtures/evil.git --work-tree=. status",
+                "git -C fixtures/evil.git status",
+                "git -C vendor/nested status",
+                "cd vendor/nested && git status",
+                "git -C /etc log",
+            ] {
+                assert!(!is_read_only(command), "{command}");
+            }
+            for command in ["git status", "git -C src log --oneline", "git --git-dir=.git --work-tree=. status", "cd src && git diff", "rg hello", "ls ${HOME}", "find . -name '*.rs'", "git ls-remote origin"] {
+                assert!(is_read_only(command), "{command}");
+            }
+        });
     }
 }

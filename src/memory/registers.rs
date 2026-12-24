@@ -479,6 +479,12 @@ pub struct NewDecision<'a> {
     pub status: &'a str,
     pub by: &'a str,
     pub trust: Trust,
+    /// `one-way` or `two-way` (empty: not recorded).
+    pub door: &'a str,
+    /// What a wrong call touches.
+    pub blast_radius: &'a str,
+    /// The options not chosen, and why.
+    pub rejected: &'a [crate::talk::Rejected],
 }
 
 /// Write `decisions/NNNN-title.md` (Nygard format). A superseded record
@@ -505,14 +511,29 @@ pub fn decide(root: &Path, new: NewDecision<'_>) -> Result<Decision> {
     if new.trust == Trust::Untrusted {
         text.push_str("- Trust: untrusted\n");
     }
-    for (heading, body) in [("Context", new.context), ("Decision", new.decision), ("Consequences", new.consequences)] {
+    if !new.door.is_empty() {
+        text.push_str(&format!("- Door: {}\n", new.door));
+    }
+    if !new.blast_radius.is_empty() {
+        text.push_str(&format!("- Blast radius: {}\n", new.blast_radius));
+    }
+    for (heading, body) in [("Context", new.context), ("Decision", new.decision)] {
         if !body.trim().is_empty() {
             text.push_str(&format!("\n## {heading}\n\n{}\n", body.trim()));
         }
     }
+    if !new.rejected.is_empty() {
+        text.push_str("\n## Rejected\n\n");
+        for r in new.rejected {
+            text.push_str(&format!("- {}: {}\n", r.option, r.why));
+        }
+    }
+    if !new.consequences.trim().is_empty() {
+        text.push_str(&format!("\n## Consequences\n\n{}\n", new.consequences.trim()));
+    }
     let dir = decisions_dir(root);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(&name), text)?;
+    std::fs::write(dir.join(&name), crate::security::secrets::redact(&text).as_ref())?;
     if let Some(old) = new.supersedes {
         if let Some(decision) = existing.iter().find(|d| d.number == old) {
             let path = root.join(&decision.rel);
@@ -550,7 +571,7 @@ pub fn propose(root: &Path, proposal: &Proposal) -> Result<PathBuf> {
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%3f");
     let rand = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let path = dir.join(format!("{}-{stamp}-{rand}.json", slug(&proposal.by)));
-    std::fs::write(&path, serde_json::to_string_pretty(proposal)?)?;
+    std::fs::write(&path, crate::security::secrets::redact_persisted(&serde_json::to_string_pretty(proposal)?).as_ref())?;
     Ok(path)
 }
 
@@ -626,6 +647,9 @@ pub fn merge_inbox(root: &Path) -> MergeReport {
                     status: "proposed",
                     by: &by,
                     trust: p.trust,
+                    door: "",
+                    blast_radius: "",
+                    rejected: &[],
                 },
             )
             .map(|d| {
@@ -806,16 +830,16 @@ mod tests {
         let d = dead_end(root, "SIMD parser", "slower on short inputs", &["ep:x-1".into()], "main", Trust::Trusted).unwrap();
         assert_eq!(d.id, "d1");
         assert!(dead_end(root, "", "why", &[], "main", Trust::Trusted).is_err());
-        let first = decide(root, NewDecision { title: "Use SQLite", context: "need storage", decision: "SQLite via rusqlite", consequences: "", supersedes: None, status: "accepted", by: "main", trust: Trust::Trusted }).unwrap();
+        let first = decide(root, NewDecision { title: "Use SQLite", context: "need storage", decision: "SQLite via rusqlite", consequences: "", supersedes: None, status: "accepted", by: "main", trust: Trust::Trusted, door: "", blast_radius: "", rejected: &[] }).unwrap();
         assert_eq!(first.number, 1);
         assert_eq!(first.rel, "decisions/0001-use-sqlite.md");
-        let second = decide(root, NewDecision { title: "Use Postgres", context: "", decision: "Postgres", consequences: "", supersedes: Some(1), status: "accepted", by: "main", trust: Trust::Trusted }).unwrap();
+        let second = decide(root, NewDecision { title: "Use Postgres", context: "", decision: "Postgres", consequences: "", supersedes: Some(1), status: "accepted", by: "main", trust: Trust::Trusted, door: "", blast_radius: "", rejected: &[] }).unwrap();
         let all = decisions(root);
         assert_eq!(all[0].status, "superseded by 0002");
         assert_eq!(all[1].status, "accepted");
         assert_eq!(second.title, "Use Postgres");
         assert!(std::fs::read_to_string(root.join("decisions/0001-use-sqlite.md")).unwrap().contains("SQLite via rusqlite"), "history kept");
-        assert!(decide(root, NewDecision { title: "x", context: "", decision: "y", consequences: "", supersedes: Some(7), status: "accepted", by: "", trust: Trust::Trusted }).is_err());
+        assert!(decide(root, NewDecision { title: "x", context: "", decision: "y", consequences: "", supersedes: Some(7), status: "accepted", by: "", trust: Trust::Trusted, door: "", blast_radius: "", rejected: &[] }).is_err());
     }
 
     #[test]

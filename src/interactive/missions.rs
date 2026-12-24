@@ -117,6 +117,12 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         if mission.sealed_checks > 0 {
             dot_row(&format!("{} sealed check{} · run by Meccha at the audit", mission.sealed_checks, if mission.sealed_checks == 1 { "" } else { "s" }), color);
         }
+        // The last harness-observed progress (accounting, never a stop rule).
+        if let Some(progress) = mission.measured.last_progress.as_ref() {
+            if let Some(age) = crate::harness::progress_age(progress, chrono::Utc::now()) {
+                dot_row(&format!("Last progress  {age} · {}", progress.what), color);
+            }
+        }
     }
     let pending = mission.ext.pending_questions();
     if !pending.is_empty() {
@@ -358,6 +364,7 @@ fn print_mission_settings(agent: &Agent, color: bool) {
         &[
             ("questions", if attended == 0 { "decided at once".to_string() } else { format!("wait {} for you", m::short_duration(attended as i64)) }),
             ("unattended", if unattended == 0 { "decided at once".to_string() } else { format!("wait {}", m::short_duration(unattended as i64)) }),
+            ("away after", format!("{} without focus or a key · then unattended", m::short_duration(s.away_after() as i64))),
             ("advisers", format!("{} independent, then a judge", s.collective())),
             ("models", models),
             ("this run", if agent.runtime.unattended { "unattended".to_string() } else { "attended".to_string() }),
@@ -365,14 +372,14 @@ fn print_mission_settings(agent: &Agent, color: bool) {
         color,
     );
     write_out("\n");
-    out_note("settings.json \"missions\": questionDeadlineSecs, unattendedDeadlineSecs, collectiveSize (3–5), collectiveModels", color);
+    out_note("settings.json \"missions\": questionDeadlineSecs, unattendedDeadlineSecs, awayAfterSecs, collectiveSize (3–5), collectiveModels", color);
 }
 
 /// The settings row `/config` shows.
 pub(crate) fn mission_settings_line(agent: &Agent) -> String {
     let s = &agent.runtime.loaded.settings.missions;
     let attended = s.deadline_secs(false);
-    let wait = if attended == 0 { "decided at once".to_string() } else { format!("wait {}", m::short_duration(attended as i64)) };
+    let wait = if attended == 0 { "decided at once".to_string() } else { format!("wait {} while you're here", m::short_duration(attended as i64)) };
     format!("{wait}, then {} advisers decide", s.collective())
 }
 
@@ -447,6 +454,7 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
 
 async fn overrule_and_redo(agent: &mut Agent, id: &str, answer: &str, verbose: bool, color: bool) -> Result<()> {
     let message = agent.overrule(id, answer)?;
+    agent.overrule_on_talk(id, answer);
     out_ok_hint(&format!("Overruled {id} · {answer}"), "rolled back to its checkpoint · Meccha redoes the work", color);
     run_one_interactive_turn(agent, &message, verbose, color).await;
     Ok(())
@@ -466,7 +474,13 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
         Picked::Chosen(index) => {
             let h = pending[index].clone();
             let choices = vec![("Approve and run it now".to_string(), String::new()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
-            match pick_with(&format!("{} {}", h.id, h.tool), Some(&h.target), &choices, None, color) {
+            // The whole command, not the list's shortened line (V10), and
+            // what the session had read when it was held.
+            let mut question = h.whole_target();
+            if !h.sources.is_empty() {
+                question.push_str(&format!("\n(held after reading {})", h.sources.join(", ")));
+            }
+            match pick_with(&format!("{} {}", h.id, h.tool), Some(&question), &choices, None, color) {
                 Picked::Chosen(0) => resolve_held(agent, &h.id, true, color).await?,
                 Picked::Chosen(1) => resolve_held(agent, &h.id, false, color).await?,
                 _ => {}
@@ -486,49 +500,26 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
 }
 
 /// Approve (run it now, as the user) or deny a held action; the agent is
-/// told either way.
+/// told either way. The same as pressing it in `/inbox`.
 async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, color: bool) -> Result<()> {
-    let Some(h) = crate::daemon::held::pending(&agent.session_dir).into_iter().find(|h| h.id == id) else {
-        out_note(&format!("No held action {id} · /mission held lists them"), color);
+    let Some((note, result, ok)) = agent.resolve_held_action(id, approve).await else {
+        out_note(&format!("No held action {id} · /inbox lists them"), color);
         return Ok(());
     };
-    crate::daemon::held::resolve(&agent.session_dir, &h.id, if approve { "approved" } else { "rejected" });
-    let (result, ok) = if approve {
-        let outcome = crate::tools::execute_tool(&agent.tool_context(), &h.tool, &h.input).await;
-        (outcome.output.clone(), !outcome.is_error)
-    } else {
-        (String::new(), true)
-    };
-    if let Some(mission) = agent.state.mission.lock().unwrap().as_mut() {
-        m::resolve_held(mission, &h.id, approve, &result);
-        m::publish_view(Some(mission));
-    }
-    agent.persist_harness_state()?;
-    let note = if approve {
-        format!(
-            "<held-action id=\"{}\" status=\"approved\">\nThe user approved {} {}({}); Meccha ran it for them ({}).\n{}\n</held-action>",
-            h.id,
-            h.id,
-            h.tool,
-            h.target,
-            if ok { "it succeeded" } else { "it failed" },
-            crate::tools::truncate_text(&result, 2000)
-        )
-    } else {
-        format!("<held-action id=\"{}\" status=\"denied\">\nThe user denied {} {}({}). It will not run; do not retry it.\n</held-action>", h.id, h.id, h.tool, h.target)
-    };
     agent.add_context_message(note);
-    if approve {
+    if let Some(refused) = result.strip_prefix("Not run: ").filter(|_| approve && !ok) {
+        out_err(&format!("{id} cannot run · {refused}"), color);
+    } else if approve {
         if ok {
-            out_ok(&format!("Approved {} · ran it", h.id), color);
+            out_ok(&format!("Approved {id} · ran it"), color);
         } else {
-            out_err(&format!("Approved {} · it failed", h.id), color);
+            out_err(&format!("Approved {id} · it failed"), color);
         }
         for line in crate::tools::truncate_text(&result, 800).lines().take(12) {
             write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, line, color)));
         }
     } else {
-        out_ok(&format!("Denied {}", h.id), color);
+        out_ok(&format!("Denied {id}"), color);
     }
     Ok(())
 }
@@ -568,7 +559,7 @@ pub(crate) async fn answer_command(agent: &mut Agent, args: &str, verbose: bool,
     }
     let mut messages = Vec::new();
     for (id, answer) in answers {
-        match agent.deliver_answer(&id, &answer) {
+        match agent.answer_from_user(&id, &answer) {
             Ok(text) => {
                 out_ok(&format!("Answered {id} · {answer}"), color);
                 messages.push(text);
@@ -586,23 +577,19 @@ pub(crate) async fn answer_command(agent: &mut Agent, args: &str, verbose: bool,
     Ok(())
 }
 
-/// One line under the open-work strip when the mission needs the user:
-/// `1 question waiting · /answer · 2 decided without you · /mission decisions`.
+/// One line under the open-work strip when something waits for the user:
+/// `2 for you · /inbox` (questions, decisions made without them, held
+/// actions, and agents' asks, from Talk).
 pub(crate) fn mission_attention(agent: &Agent) -> Option<String> {
-    let guard = agent.state.mission.lock().unwrap();
-    let mission = guard.as_ref()?;
-    let mut parts = Vec::new();
-    let questions = mission.ext.pending_questions().len();
-    if questions > 0 {
-        parts.push(format!("{questions} question{} waiting for you · /answer", if questions == 1 { "" } else { "s" }));
-    }
-    let unseen = mission.ext.unseen_decisions().len();
-    if unseen > 0 {
-        parts.push(format!("{unseen} decided without you · /mission decisions"));
-    }
-    let held = mission.ext.pending_held().len();
-    if held > 0 {
-        parts.push(format!("{held} held for you · /mission held"));
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    let talk = super::inbox::for_you(agent);
+    let (questions, unseen, held) = {
+        let guard = agent.state.mission.lock().unwrap();
+        match guard.as_ref() {
+            Some(mission) => (mission.ext.pending_questions().len(), mission.ext.unseen_decisions().len(), mission.ext.pending_held().len()),
+            None => (0, 0, 0),
+        }
+    };
+    // Before anything reached Talk (or outside git), the mission's own count.
+    let n = talk.max(questions + unseen + held);
+    (n > 0).then(|| format!("{n} for you · /inbox"))
 }

@@ -8,6 +8,13 @@
 //! out on that frame's own session so they cannot land anywhere else. A
 //! nested ad iframe can keep stealing focus, so callers re-run
 //! [`KeySession::refocus`] before every down and up.
+//!
+//! Deliberate fix (not in Pyris): refocusing alone leaves a window. The key
+//! event is a separate message, so a thief whose timer fires between the
+//! refocus and the event gets the key (measured on `focus_thief.html`: the
+//! ad's focus grab less than 1 ms before the key, which went to the ad). So each
+//! refocus also arms a guard for the key events that follow, see
+//! [`guarded_refocus`].
 
 use super::super::cdp::CdpClient;
 use super::super::pyfmt::{py_json, py_repr_str, py_str, truthy};
@@ -41,13 +48,20 @@ struct Refocus {
 
 impl KeySession {
     /// Re-assert the frame's focus (blur a focused child `<iframe>`, focus
-    /// the target); a no-op for the main document. CDP errors propagate.
+    /// the target) and keep it there until the next key event has arrived;
+    /// a no-op for the main document. CDP errors propagate.
     pub async fn refocus(&self) -> Result<(), ActionError> {
+        self.refocus_for(1).await
+    }
+
+    /// [`KeySession::refocus`], guarding the next `events` key events (2 for
+    /// a down and up sent back to back).
+    pub async fn refocus_for(&self, events: u32) -> Result<(), ActionError> {
         let Some(r) = &self.refocus else { return Ok(()) };
         send(
             &self.cdp,
             "Runtime.evaluate",
-            json!({"expression": r.expression, "contextId": r.context_id, "returnByValue": true}),
+            json!({"expression": guarded_refocus(&r.expression, events), "contextId": r.context_id, "returnByValue": true}),
             Some(&self.session_id),
         )
         .await
@@ -64,6 +78,80 @@ const t = {target_expr}; \
 if (t && t.focus) t.focus(); return true; }})()"
     )
 }
+
+/// Focus steals one guard undoes before it gives up, so two scripts that
+/// both insist on the focus cannot spin the renderer.
+const GUARD_REGRABS: u32 = 32;
+
+/// `refocus` (an expression), then a guard on it: until `events` trusted key
+/// events have reached this frame, a window `blur` (what a focus steal by a
+/// child or sibling frame looks like from here) runs `refocus` again in a
+/// microtask. That is still inside the thief's own task, before the renderer
+/// can take the key event off its queue, so no steal can fall between the
+/// refocus and the key. Lives in the isolated world: the page cannot see it.
+pub fn guarded_refocus(refocus: &str, events: u32) -> String {
+    format!(
+        "(() => {{ if (globalThis.__pyrisKeyGuardOff) globalThis.__pyrisKeyGuardOff(); \
+const grab = () => {refocus}; const r = grab(); \
+let events = {events}, regrabs = {GUARD_REGRABS}; \
+const key = (e) => {{ if (e.isTrusted && --events <= 0) off(); }}; \
+const blur = (e) => {{ if (e.target !== window) return; if (regrabs-- <= 0) return off(); \
+queueMicrotask(() => {{ if (globalThis.__pyrisKeyGuardOff === off) grab(); }}); }}; \
+const off = () => {{ removeEventListener('keydown', key, true); removeEventListener('keyup', key, true); \
+removeEventListener('blur', blur, true); globalThis.__pyrisKeyGuardOff = null; }}; \
+globalThis.__pyrisKeyGuardOff = off; addEventListener('keydown', key, true); \
+addEventListener('keyup', key, true); addEventListener('blur', blur, true); return r; }})()"
+    )
+}
+
+/// Keep the caret where a click on `selector` in the frame just put it, so
+/// typing survives a focus thief. Remembers the element the click focused,
+/// and follows the frame's own focus moves from there (a one-time-code form
+/// that advances to its next box): only a loss to another frame is undone.
+/// `None` when that is not an element of this frame's document (the
+/// click focused nothing, or a nested frame): the keys then go to whatever
+/// the page has focused, as in Pyris.
+pub async fn key_session_at_caret(ctx: &ActionCtx, frame_id: &Value, selector: &Value) -> Option<KeySession> {
+    let (cdp, sid) = cdp_for(ctx).await;
+    let (wsid, context_id) = frame_world(&cdp, &ctx.instance, &sid, frame_id, "pyris-keys").await.ok()?;
+    let sel = py_json(selector);
+    // A thief may already have the focus: then the clicked element itself.
+    let remember = format!(
+        "(() => {{ const el = document.querySelector({sel}); let a = document.activeElement; \
+if (a && a.tagName === 'IFRAME' && a !== el) a = el; \
+if (!a || a === document.body || a.tagName === 'IFRAME' || !a.focus) return false; \
+globalThis.__pyrisCaret = a; \
+if (!globalThis.__pyrisCaretWatch) {{ globalThis.__pyrisCaretWatch = true; \
+document.addEventListener('focusin', (e) => {{ if (e.target.tagName !== 'IFRAME') globalThis.__pyrisCaret = e.target; }}, true); }} \
+return true; }})()"
+    );
+    let r = send(
+        &cdp,
+        "Runtime.evaluate",
+        json!({"expression": remember, "contextId": context_id, "returnByValue": true}),
+        Some(&wsid),
+    )
+    .await
+    .ok()?;
+    if r.pointer("/result/value") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    Some(KeySession {
+        cdp,
+        session_id: wsid,
+        where_: py_str(frame_id),
+        refocus: Some(Refocus {
+            expression: CARET_REFOCUS.to_string(),
+            context_id,
+        }),
+    })
+}
+
+/// Give the remembered element its focus back; nothing while the focus is in
+/// this document.
+const CARET_REFOCUS: &str = "(() => { const t = globalThis.__pyrisCaret; const a = document.activeElement; \
+if (document.hasFocus() && a && a.tagName !== 'IFRAME') return true; window.focus(); \
+if (a && a.tagName === 'IFRAME' && a.blur) a.blur(); if (t && t.isConnected) t.focus(); return true; })()";
 
 /// pyris: `_key_session(browser_session, frame_id, selector)`. Without a
 /// (truthy) `frame_id`: the focused page's session, `where = "main"`. With

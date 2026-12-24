@@ -7,21 +7,19 @@
 //! printed reason) when no Chrome is found; /diff and /align need no
 //! browser. Nothing here talks to anything but 127.0.0.1.
 
-use futures_util::future::BoxFuture;
 use meccha::browser::capture::img::{self, Pixels, PngLevel};
 use meccha::browser::capture::{self, shot::ScreenshotAction, CaptureLinks};
-use meccha::browser::cdp::decode_base64_field;
-use meccha::browser::traits::{FakeIndex, Frame};
+use meccha::browser::stream;
+use meccha::browser::traits::FakeIndex;
 use meccha::browser::{
-    Action, ActionCtx, Browser, DaemonState, EnhancedNode, EventFilter, FrameSource, IndexSource, LaunchConfig, Page,
+    Action, ActionCtx, Browser, DaemonState, EnhancedNode, FrameSource, IndexSource, LaunchConfig, Page,
     Request, Response, Router,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -108,137 +106,6 @@ async fn fixture_server(extra: BTreeMap<String, String>) -> String {
         }
     });
     format!("http://127.0.0.1:{port}")
-}
-
-// ---------------------------------------------------------------------------
-// A test-only FrameSource over a real screencast (WP5's frame store stands
-// in here: Pyris `_frame_capture` semantics, simplified).
-
-/// `(id, pushed at, jpeg, metadata.deviceWidth)`.
-type StoredFrame = (u64, Instant, Vec<u8>, Option<f64>);
-
-struct LiveFrames {
-    page: Page,
-    latest: Mutex<Option<StoredFrame>>,
-    notify: tokio::sync::Notify,
-    next_id: AtomicU64,
-}
-
-impl LiveFrames {
-    async fn start(page: &Page) -> Arc<Self> {
-        let me = Arc::new(LiveFrames {
-            page: page.clone(),
-            latest: Mutex::new(None),
-            notify: tokio::sync::Notify::new(),
-            next_id: AtomicU64::new(1),
-        });
-        let mut events = page.subscribe(EventFilter::method("Page.screencastFrame"));
-        let weak = Arc::downgrade(&me);
-        tokio::spawn(async move {
-            while let Some(ev) = events.recv().await {
-                let Some(me) = weak.upgrade() else { return };
-                me.page.cdp().send_detached(
-                    "Page.screencastFrameAck",
-                    json!({"sessionId": ev.params["sessionId"].clone()}),
-                    Some(me.page.session_id()),
-                );
-                if let Ok(bytes) = decode_base64_field(&ev.params, "data") {
-                    me.push(bytes, ev.params["metadata"]["deviceWidth"].as_f64());
-                }
-            }
-        });
-        me.arm().await;
-        me
-    }
-
-    fn push(&self, bytes: Vec<u8>, device_width: Option<f64>) {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        *self.latest.lock().unwrap() = Some((id, Instant::now(), bytes, device_width));
-        self.notify.notify_waiters();
-    }
-
-    async fn arm(&self) {
-        let _ = self.page.send("Page.stopScreencast", json!({})).await;
-        let _ = self
-            .page
-            .send(
-                "Page.startScreencast",
-                json!({"format": "jpeg", "quality": 70, "everyNthFrame": 1}),
-            )
-            .await;
-    }
-
-    fn age_ms(&self) -> Option<f64> {
-        self.latest
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(_, t, _, _)| t.elapsed().as_secs_f64() * 1000.0)
-    }
-
-    fn id(&self) -> u64 {
-        self.latest.lock().unwrap().as_ref().map_or(0, |l| l.0)
-    }
-}
-
-impl FrameSource for LiveFrames {
-    fn ensure_fresh_frame(&self, max_age_ms: Option<f64>) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let limit = max_age_ms.unwrap_or(500.0);
-            if self.age_ms().is_some_and(|a| a < limit) {
-                return;
-            }
-            let before = self.id();
-            self.arm().await;
-            let _ = tokio::time::timeout(Duration::from_millis(250), self.notify.notified()).await;
-            if self.id() != before {
-                return;
-            }
-            if let Ok(r) = self
-                .page
-                .send("Page.captureScreenshot", json!({"format": "jpeg", "quality": 70}))
-                .await
-            {
-                if let Ok(b) = decode_base64_field(&r, "data") {
-                    // Pyris reuses the previous frame's metadata.
-                    let dw = self.latest.lock().unwrap().as_ref().and_then(|l| l.3);
-                    self.push(b, dw);
-                }
-            }
-        })
-    }
-    fn latest(&self) -> Option<Frame> {
-        None
-    }
-    fn prev(&self, _window_ms: f64) -> Option<Frame> {
-        None
-    }
-    fn frame_capture(&self) -> BoxFuture<'_, Option<(Vec<u8>, Value)>> {
-        Box::pin(async move {
-            match self.age_ms() {
-                Some(a) if a <= 40.0 => {
-                    let _ = tokio::time::timeout(Duration::from_millis(60), self.notify.notified()).await;
-                }
-                _ => self.ensure_fresh_frame(Some(40.0)).await,
-            }
-            let l = self.latest.lock().unwrap();
-            let (id, t, bytes, dw) = l.as_ref()?;
-            // Never serve a frame Chrome scaled: it must map 1:1 onto
-            // viewport CSS px (Pyris `_frame_scale(img) != 1.0`).
-            let width = img::open(bytes).ok()?.width as f64;
-            if dw.is_some_and(|dw| dw > 0.0 && width / dw != 1.0) {
-                return None;
-            }
-            let age = (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-            Some((bytes.clone(), json!({"id": id, "age_ms": age, "source": "screencast"})))
-        })
-    }
-    fn frame_interval_s(&self) -> Option<f64> {
-        None
-    }
-    fn frame_wait_change(&self, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64) -> BoxFuture<'_, Option<Value>> {
-        Box::pin(async { None })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,22 +326,26 @@ async fn shot_reports_visual_stagnation() {
 async fn shot_rides_the_live_frame_store() {
     let Some(chrome) = chrome() else { return };
     let d = Daemon::start(&chrome, BTreeMap::new()).await;
-    let frames = LiveFrames::start(&d.page).await;
+    // The daemon's own frame store, over a real screencast.
+    let frames = stream::frame_source(&d.state);
     d.link(None, Some(frames.clone()));
 
     d.goto("animate.html").await;
     let first = d.shot(&[]).await;
     assert_eq!(first["frame"]["source"], "screencast", "{first}");
-    assert!(first["path"].as_str().unwrap().ends_with("screenshot.jpg"));
+    assert!(first["path"].as_str().unwrap().ends_with("screenshot.jpg"), "{first}");
     let o = open(first["path"].as_str().unwrap());
     assert_eq!((o.width, o.height), (1280, 800));
+    let asked = Instant::now();
     let second = d.shot(&[]).await;
     assert!(
         second["frame"]["id"].as_u64() > first["frame"]["id"].as_u64(),
         "{first} {second}"
     );
     assert_eq!(second["visual"]["changed_since_last_shot"], true);
-    assert!(second["frame"]["age_ms"].as_f64().unwrap() < 500.0);
+    // Pushed after the request (the age includes decoding it, however slow).
+    let age = second["frame"]["age_ms"].as_f64().unwrap();
+    assert!(age <= asked.elapsed().as_secs_f64() * 1000.0, "{second}");
 
     // A change made just before the shot is in the picture.
     d.goto("white.html").await;

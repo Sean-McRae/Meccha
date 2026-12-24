@@ -68,8 +68,8 @@ pub struct Cli {
     pub no_color: bool,
 
     // ── Model ────────────────────────────────────────────────────────────
-    /// Model id
-    #[arg(global = true, long, value_name = "MODEL", help_heading = H_MODEL)]
+    /// Model id (`meccha doctor --model` with no id: the model report)
+    #[arg(global = true, long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "", help_heading = H_MODEL)]
     pub model: Option<String>,
 
     /// Small, fast model for lightweight subagents
@@ -96,6 +96,11 @@ pub struct Cli {
     #[arg(global = true, long = "max-tokens", value_name = "N", help_heading = H_MODEL, hide_short_help = true)]
     pub max_tokens: Option<u32>,
 
+    /// Reasoning effort for the session: off, low, medium, high or max
+    /// (mapped to the model's own request fields by its profile)
+    #[arg(global = true, long, value_name = "LEVEL", help_heading = H_MODEL, hide_short_help = true)]
+    pub effort: Option<String>,
+
     // ── Permissions ──────────────────────────────────────────────────────
     /// default, acceptEdits, plan, bypassPermissions, or dontAsk
     #[arg(global = true, long = "permission-mode", value_name = "MODE", value_parser = parse_permission_mode, help_heading = H_PERMISSIONS)]
@@ -120,6 +125,10 @@ pub struct Cli {
     /// Skip every permission check (trusted sandboxes only)
     #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
     pub dangerously_skip_permissions: bool,
+
+    /// Trust this folder's settings, hooks, MCP servers and agents (remembered)
+    #[arg(global = true, long = "trust-project", help_heading = H_PERMISSIONS, hide_short_help = true)]
+    pub trust_project: bool,
 
     // ── Output ───────────────────────────────────────────────────────────
     /// Output with -p: text, json, or stream-json
@@ -225,6 +234,13 @@ pub enum CliCommand {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// With the model report: also run short live tests (parallel
+        /// calls, reasoning field, escapes) and remember the findings
+        #[arg(long)]
+        probe: bool,
+        /// Forget what earlier sessions observed about this model
+        #[arg(long = "reset-ledger")]
+        reset_ledger: bool,
     },
     /// Show or change the persistent configuration
     Config {
@@ -288,6 +304,67 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// What needs you across the daemon's missions
+    #[command(after_help = INBOX_EXAMPLES)]
+    Inbox {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read and write Talk, the project's message store (for you and for outside agents)
+    #[command(after_help = TALK_EXAMPLES)]
+    Talk(crate::talk::cli::TalkArgs),
+    /// Trust a folder's settings, hooks, MCP servers and agents, or list and revoke trust
+    Trust {
+        /// The folder [default: the working directory]
+        #[arg(value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Stop trusting the folder
+        #[arg(long)]
+        revoke: bool,
+        /// List trusted folders
+        #[arg(long)]
+        list: bool,
+    },
+    /// Show the security audit log, or check that nothing in it was changed
+    Audit {
+        /// Check the hash chain
+        #[arg(long)]
+        verify: bool,
+        /// How many recent events to show
+        #[arg(short = 'n', long = "lines", value_name = "N", default_value_t = 30)]
+        lines: usize,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a mission's question (an option label or your own words)
+    #[command(after_help = INBOX_EXAMPLES)]
+    Answer {
+        /// Mission id (or prefix)
+        mission: String,
+        /// Question id (Q3)
+        question: String,
+        /// The answer
+        #[arg(required = true, num_args = 1..)]
+        answer: Vec<String>,
+    },
+    /// Approve an action a mission held for you (it runs once)
+    #[command(after_help = INBOX_EXAMPLES)]
+    Approve {
+        /// Mission id (or prefix)
+        mission: String,
+        /// Held action id (H1)
+        held: String,
+    },
+    /// Deny an action a mission held for you
+    #[command(after_help = INBOX_EXAMPLES)]
+    Deny {
+        /// Mission id (or prefix)
+        mission: String,
+        /// Held action id (H1)
+        held: String,
+    },
     /// Measure the harness offline: mined, curated and canary tasks
     #[command(after_help = BENCH_EXAMPLES)]
     Bench {
@@ -323,11 +400,18 @@ pub enum DaemonAction {
         /// Mission id (or prefix)
         id: String,
     },
-    /// Resume a mission that needs you
+    /// Resume a mission that needs you, or `all` the missions you paused
     Resume {
-        /// Mission id (or prefix)
+        /// Mission id (or prefix), or `all`
         id: String,
     },
+    /// Pause one mission, or every one (`all`, the default)
+    Pause {
+        /// Mission id (or prefix), or `all`
+        id: Option<String>,
+    },
+    /// Pause every mission at once (the same as `pause`; undo with `resume all`)
+    Freeze,
     /// Watchdog process (started by `daemon start`)
     #[command(hide = true)]
     Supervise,
@@ -457,6 +541,9 @@ const DOCTOR_EXAMPLES: &str = "\
 Examples:
   meccha doctor                                  Quick reachability check
   meccha doctor --full                           Also test chat and tool calls
+  meccha doctor --model                          The model report: window, output, reasoning, sampling,
+                                                 prompt tier, and where each setting came from
+  meccha doctor --model --probe                  Also run short live tests and remember the findings
   meccha doctor --base-url http://host:8731      Check another endpoint";
 
 const SET_PROVIDER_EXAMPLES: &str = "\
@@ -470,7 +557,15 @@ Examples:
   meccha daemon start                     Start it; it keeps running after the terminal closes
   meccha daemon status                    Missions, what they wait on, what they spent
   meccha daemon steer 3f2a \"also cover Windows\"
+  meccha daemon pause                     Pause every mission (meccha daemon resume all)
   meccha daemon stop                      Stop it; running missions resume on the next start";
+
+const INBOX_EXAMPLES: &str = "\
+Examples:
+  meccha inbox                            What needs you across missions
+  meccha answer 3f2a Q3 SQLite            Answer a question (an option or your own words)
+  meccha approve a81b H1                  Run a held action once
+  meccha deny a81b H1                     Refuse it";
 
 const BENCH_EXAMPLES: &str = "\
 Examples:
@@ -501,6 +596,16 @@ Examples:
   meccha evolve                          Preview a skill from the latest session
   meccha evolve --name release --apply   Save it as .meccha/skills/release/SKILL.md";
 
+const TALK_EXAMPLES: &str = "\
+Examples:
+  meccha talk inbox                       What is waiting for you
+  meccha talk read t12                    A thread with its cards (acks it)
+  meccha talk post --reply-to t12 2       Answer a question (option 2)
+  meccha talk press m14 approve           Approve a held action
+  meccha talk adopt                       Vouch for records written before signing
+  meccha talk join --as linter --description \"Runs the linters\"
+  meccha talk watch --as linter --until-mention";
+
 /// Subcommands that talk to the model provider. Only these show the provider
 /// options in their help; every other inherited option stays accepted but
 /// hidden so subcommand help reads cleanly.
@@ -508,7 +613,7 @@ const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp 
 const PROVIDER_ARGS: &[&str] = &["model", "protocol", "base_url", "api_key", "small_model", "max_tokens"];
 const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
 /// Subcommands that never look at the working directory.
-const NO_CWD: &[&str] = &["update", "version", "daemon"];
+const NO_CWD: &[&str] = &["update", "version", "daemon", "inbox", "answer", "approve", "deny"];
 
 fn rgb(hex: &str) -> Color {
     let v = u32::from_str_radix(hex, 16).unwrap_or(0xffffff);

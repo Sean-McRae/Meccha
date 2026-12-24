@@ -277,7 +277,7 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
 // The `screenshot` action (pyris_input override, D §10.3)
 
 /// pyris: the `screenshot` action's description (verbatim).
-pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~30ms) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
+pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~0.1s) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
 
 /// `time.monotonic_ns()` (CLOCK_MONOTONIC on Linux, as CPython).
 pub fn monotonic_ns() -> u128 {

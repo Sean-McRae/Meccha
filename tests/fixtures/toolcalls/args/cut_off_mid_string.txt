@@ -1,0 +1,4 @@
+# error_contains: EOF while parsing a string
+# cut_off: true
+---
+{"file_path": "a.txt", "content": "half of the fi

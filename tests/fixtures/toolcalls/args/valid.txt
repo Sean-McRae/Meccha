@@ -1,0 +1,3 @@
+# args: {"command": "ls"}
+---
+{"command": "ls"}

@@ -1,0 +1,6 @@
+# name: Bash
+# args: {"command": "ls -la"}
+---
+<tool_call>
+{"name": "Bash", "arguments": {"command": "ls -la"}}
+</tool_call>

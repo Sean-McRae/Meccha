@@ -255,10 +255,11 @@ async fn run_http_hook(url: &str, input: &Value, timeout: Duration) -> Result<(u
         .timeout(timeout)
         .user_agent(format!("meccha/{}", crate::config::VERSION))
         .build()?;
+    // A hook on another machine gets stand-ins, never secrets (U5).
     let response = client
         .post(url)
         .header("Content-Type", "application/json")
-        .json(input)
+        .json(&crate::security::secrets::redact_value(input))
         .send()
         .await?;
     let status = response.status().as_u16();
