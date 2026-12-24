@@ -86,7 +86,8 @@ jobs:
           # Both macOS builds on Apple Silicon; the Intel one is cross-compiled.
           - { target: x86_64-apple-darwin, os: macos-latest, smoke: false, optional: false }
           - { target: aarch64-apple-darwin, os: macos-latest, smoke: true, optional: false }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, smoke: true, optional: false }
+          # No native Windows build: the terminal, signal and socket code is Unix
+          # only. Windows runs the Linux binary under WSL.
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.meta.outputs.version }}

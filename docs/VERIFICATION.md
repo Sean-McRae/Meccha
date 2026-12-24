@@ -48,6 +48,18 @@ Merged with ux-overhaul (memory and collaboration overhauls, browser WP1–WP7, 
 
 Not in this change (other teams): U3 OS sandbox (landed with the execution tools as `src/tools/sandbox.rs`, opt-in; the egress gate still judges every call it auto-allows) and the egress proxy of U4; the browser's own capabilities (U9: unrestricted by owner decision; only taint and redaction hooks are provided). Residual while the sandbox is off: a repository's `.git/config` can still set `diff.external` or a textconv driver for an auto-allowed `git diff` (an empty override breaks `git diff`); `.git/config` itself is a protected path and is never delivered by a clone.
 
+## Unreleased — release platforms
+
+- The v0.9.0 release workflow built Linux (x86_64 glibc and musl, aarch64).
+  macOS failed on one Linux-only constant (`CLOCK_BOOTTIME` in
+  `daemon/wake.rs`); the boot clock now uses `CLOCK_MONOTONIC` and
+  `kern.bootsessionuuid` there. `.github/workflows/platforms.yml` compiles
+  Meccha on macOS on every push.
+- Windows failed with 231 errors: the terminal, signal and socket code is Unix
+  only and never compiled there. The target is removed until there is a port;
+  Windows runs the Linux build under WSL.
+- `cargo test --lib -- daemon::wake robustness::time`: 12 passed (Linux).
+
 ## Unreleased — build speed
 
 `meccha update` had been taking 6 to 11 minutes. The cause was `[profile.release]` with `lto = "thin"` and `codegen-units = 1`: the 110k-line library's LLVM codegen ran on one thread, then the binary re-ran ThinLTO over the whole program, and there was no incremental cache. The new browser dependencies add only about 150 CPU-s to a clean build, and nothing to a rebuild.
