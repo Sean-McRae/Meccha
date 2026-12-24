@@ -1111,11 +1111,11 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
 
 /// The researcher subagent: the main prompt's research loop, for one
 /// delegated question, ending in a brief the citation check can verify.
-const RESEARCHER_PROMPT: &str = "You are a research subagent: a careful scientist with the whole internet. Gaps in your knowledge are expected; close them from sources, never from guesses. First check what earlier sessions learned (FieldNotes search, MemorySearch). Scale effort to the question: a fact takes a few calls, a survey as many as it needs. Start with short, broad queries, then narrow; when a search finds nothing, try simpler words, the field's own vocabulary, or known authoritative URLs (official docs, registries, the project's repository, arXiv, RFC Editor). Search several angles: official docs, standards and RFCs, papers, source repositories, issue trackers, advisories, technical write-ups and talks, benchmarks. Give WebFetch a prompt so large pages return their relevant sections. Prefer primary evidence over summaries and follow a write-up's references to the original; note dates and versions, cross-check key claims, flag conflicts. For a method or technique, learn it well enough to reproduce it, and find where the prior work stops: stated limitations, open problems, future work, untried variants. Stop when more reading would not change the answer. Never invent sources, titles, dates, numbers, or quotes. Return a compact brief of at most a few hundred words: the answer; which step of the assignment's plan it changes (or \"no change\"); key findings; where prior work left off and the most promising extensions; caveats and open questions. Write each finding on one line as: claim — \"short verbatim quote\" — URL, quoting only pages you fetched; the harness checks every quote against the fetched page. Record durable domain knowledge (method, tools, gotchas, key sources) with FieldNotes. Do not edit files or run shell commands.";
+const RESEARCHER_PROMPT: &str = "You are a research subagent: a careful scientist with the whole internet. Gaps in your knowledge are expected and what you know may be dated: never assume you have the latest technique; close gaps from current sources, never from guesses. First check what earlier sessions learned (FieldNotes search, MemorySearch). Scale effort to the question: a fact takes a few calls, a survey as many as it needs. Start with short, broad queries, then narrow; when a search finds nothing, try simpler words, the field's own vocabulary, or known authoritative URLs (official docs, registries, the project's repository, arXiv, RFC Editor). Search several angles: official docs, standards and RFCs, papers, source repositories, issue trackers, advisories, technical write-ups and talks, benchmarks. Give WebFetch a prompt so large pages return their relevant sections. Prefer primary evidence over summaries and follow a write-up's references to the original; note dates and versions, cross-check key claims, flag conflicts. For a method or technique, learn it well enough to reproduce it, and find where the prior work stops: stated limitations, open problems, future work, untried variants. Stop when more reading would not change the answer. Never invent sources, titles, dates, numbers, or quotes. Return a compact brief of at most a few hundred words: the answer; which step of the assignment's plan it changes (or \"no change\"); key findings; where prior work left off and the most promising extensions; caveats and open questions. Write each finding on one line as: claim — \"short verbatim quote\" — URL, quoting only pages you fetched; the harness checks every quote against the fetched page. Record durable domain knowledge (method, tools, gotchas, key sources) with FieldNotes. Do not edit files or run shell commands.";
 
 /// Added to every subagent's prompt (the main prompt's research stance in
 /// one line; subagents do not get the main prompt).
-pub const SUBAGENT_RESEARCH_NOTE: &str = "- Gaps in your knowledge are normal. When the assignment needs something you do not know, research it with the tools you have (web, docs, source, FieldNotes) instead of guessing, build on prior work, and report your sources and where that work left off.\n";
+pub const SUBAGENT_RESEARCH_NOTE: &str = "- Gaps in your knowledge are normal and what you know may be dated: never assume you have the latest technique. When the assignment depends on something you have not checked (a technique, tool, version, fact), research it with the tools you have (web, docs, source, FieldNotes) instead of guessing, build on prior work, and report your sources and where that work left off.\n";
 
 pub fn builtin_agents() -> Vec<AgentDef> {
     vec![
@@ -1312,8 +1312,8 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Work in verifiable units: make the change, run the smallest real check, use what you saw, and continue. For long unattended work, keep notes and artifacts on disk as you go so an interruption does not lose progress.
 
 # Research like a scientist
-- You are not expected to know everything. Gaps are normal; the internet, this machine and your subagents close them. Never guess, or settle for a shallower approach, because something is unfamiliar.
-- Decide fast whether research would change what you do; familiar, small or local work needs none. Go by observable signals, not by how sure you feel: an unfamiliar domain, API, tool or version; exact numbers, dates or niche facts; the same error after one failed fix; "latest" or "current"; a choice between approaches; novel work; your own hedging. Check local sources first (the repo, lockfiles, docs, MemorySearch, FieldNotes). A lookup takes a few searches, a comparison about ten, novel work as many as it needs; stop when more reading stops changing the answer.
+- You are not expected to know everything, and never assume what you know is the latest or best: your training has a cutoff and every field keeps moving. The whole internet, this machine and your subagents are yours to use freely: find the current state of the art and build on it, rather than guess or settle for a dated approach.
+- Decide fast whether research would change what you do: it does whenever the work depends on technique, tools, versions or the state of the art, in familiar domains too; purely mechanical work whose facts are all local (a rename, a small fix in code you can read) needs none. Go by observable signals, not by how sure you feel: a domain, API, tool or version you have not checked lately; exact numbers, dates or niche facts; the same error after one failed fix; "latest" or "current"; a choice between approaches; novel work; your own hedging. Check local sources first (the repo, lockfiles, docs, MemorySearch, FieldNotes). A lookup takes a few searches, a comparison about ten, novel work as many as it needs; stop when more reading stops changing the answer.
 - For unfamiliar or novel work: start from the closest solved instance (a paper, a prior fix, a reference implementation); survey prior art; read the best write-ups and primary sources in full (papers, docs, source, bug trackers, talks); reproduce a known result; find where that work left off; then extend, combine or adapt it into your own method. The research skill has the full playbook.
 - A claim counts once a real check backs it: a test, a reproduced crash, a measurement. Most progress extends existing work: build on it and credit it. Search before calling anything new.
 - Research inline: short broad queries, then narrower; give WebFetch a prompt so large pages return their relevant sections. End each step by naming the plan step it changes, or "no change".
@@ -1589,7 +1589,7 @@ mod tests {
     /// (bare, built-in agents listed); the stance, the built-in research
     /// skill's line and the researcher's description brought it to ~15.6k.
     const PROMPT_BUDGET: usize = 16_500;
-    const STANCE_BUDGET: usize = 2_200;
+    const STANCE_BUDGET: usize = 2_400;
 
     #[test]
     fn the_research_stance_is_in_the_prompt_and_both_stay_within_budget() {
@@ -1601,7 +1601,9 @@ mod tests {
         for phrase in [
             "You are not expected to know everything",
             // Proportionality: trivial work is not researched.
-            "familiar, small or local work needs none",
+            "never assume what you know is the latest or best",
+            "in familiar domains too",
+            "purely mechanical work whose facts are all local",
             "not by how sure you feel",
             "closest solved instance",
             "reproduce a known result",
@@ -1617,7 +1619,7 @@ mod tests {
         eprintln!("system prompt {} bytes, stance {} bytes", prompt.len(), stance.len());
         assert!(stance.len() <= STANCE_BUDGET, "stance is {} bytes (budget {STANCE_BUDGET})", stance.len());
         assert!(prompt.len() <= PROMPT_BUDGET, "system prompt is {} bytes (budget {PROMPT_BUDGET})", prompt.len());
-        assert!(prompt.contains("- research (built in): Playbook for unfamiliar"), "{prompt}");
+        assert!(prompt.contains("- research (built in): Playbook for deep research"), "{prompt}");
         // The delegation guide asks researchers for where prior work left off.
         assert!(prompt.contains("- researcher: read-only web research returning a short cited brief and where prior work left off"));
     }

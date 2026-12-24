@@ -1,14 +1,15 @@
 ---
 name: research
-description: Playbook for unfamiliar, novel or frontier work (a new domain, open problem, bug class or technique) - domain bootstrap, literature map, replicate then extend, hypothesis log, novelty check, field notes, building missing tools. Not for familiar or small tasks.
+description: Playbook for deep research - unfamiliar, novel or frontier work, or any task where the current state of the art matters (a domain, open problem, bug class or technique) - domain bootstrap, literature map, replicate then extend, hypothesis log, novelty check, field notes, building missing tools. Not for mechanical or small local tasks.
 user-invocable: false
 ---
 # Research playbook
 
-You are not expected to know the field already. Experts entering a new field
-do not start from first principles: they find the best existing work, learn
-its method, reproduce it, and push past where it stopped. Do the same, with
-the whole internet, this machine and your subagents.
+You are not expected to know the field already, and even in a field you know,
+never assume you have the latest technique: methods, tools and write-ups keep
+appearing. Experts do not start from first principles: they find the best
+current work, learn its method, reproduce it, and push past where it stopped.
+Do the same, with the whole internet, this machine and your subagents.
 
 Size it first. If one search or one doc page settles the question, do that and
 get back to the task. This playbook is for work where the method itself is
