@@ -2,7 +2,6 @@
 
 use crate::config::{resolve_user_path, PermissionMode};
 use crate::context::PermissionsSettings;
-use regex::Regex;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -160,22 +159,33 @@ fn url_host(url: &str) -> String {
     crate::security::egress::host_of(url).unwrap_or_default()
 }
 
+/// Whether the whole of `text` matches `pattern`: `*` is any run of
+/// characters (none included), `?` any one, everything else itself. It runs
+/// for every tool against every scope pattern on every request, so it
+/// compiles and allocates nothing.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let mut regex = String::from("^");
-    for ch in pattern.chars() {
-        match ch {
-            '*' => regex.push_str(".*"),
-            '?' => regex.push('.'),
-            other => regex.push_str(&regex::escape(&other.to_string())),
+    let (mut p, mut t) = (pattern.chars(), text.chars());
+    // After the last `*`: the pattern that follows it, and the text it has
+    // not swallowed yet. A mismatch gives that `*` one more character.
+    let mut star: Option<(std::str::Chars, std::str::Chars)> = None;
+    loop {
+        let wanted = p.next();
+        if wanted == Some('*') {
+            star = Some((p.clone(), t.clone()));
+            continue;
+        }
+        match (wanted, t.next()) {
+            (None, None) => return true,
+            // The pattern wants more than is left; a longer `*` leaves less.
+            (Some(_), None) => return false,
+            (Some(w), Some(c)) if w == '?' || w == c => {}
+            _ => {
+                let Some((after, rest)) = &mut star else { return false };
+                rest.next();
+                (p, t) = (after.clone(), rest.clone());
+            }
         }
     }
-    regex.push('$');
-    Regex::new(&format!("(?s){regex}"))
-        .map(|re| re.is_match(text))
-        .unwrap_or(false)
 }
 
 fn is_edit_tool(tool: &str) -> bool {
@@ -1672,6 +1682,46 @@ mod tests {
             &[],
             &[],
         )
+    }
+
+    /// Every pattern and text over a small alphabet, against the regular
+    /// expression the pattern stands for.
+    #[test]
+    fn wildcards_match_what_their_regular_expression_matches() {
+        fn words(alphabet: &[char], len: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..len {
+                let to = all.len();
+                for i in from..to {
+                    for c in alphabet {
+                        all.push(format!("{}{c}", all[i]));
+                    }
+                }
+                from = to;
+            }
+            all
+        }
+        let texts = words(&['a', 'b', '\n', 'é'], 4);
+        for pattern in words(&['a', 'b', '*', '?'], 4) {
+            let source: String = pattern
+                .chars()
+                .map(|c| match c {
+                    '*' => ".*".to_string(),
+                    '?' => ".".to_string(),
+                    c => regex::escape(&c.to_string()),
+                })
+                .collect();
+            let re = regex::Regex::new(&format!("(?s)^{source}$")).unwrap();
+            for text in &texts {
+                assert_eq!(wildcard_match(&pattern, text), re.is_match(text), "{pattern:?} on {text:?}");
+            }
+        }
+        // Characters special to a regular expression stand for themselves.
+        assert!(wildcard_match("npm run (a|b).*", "npm run (a|b).test") && !wildcard_match("a.c", "abc"));
+        // Many stars over a long text that almost matches stay quick to
+        // refuse: the work is bounded by pattern length times text length.
+        assert!(!wildcard_match(&format!("{}b", "*a".repeat(30)), &"a".repeat(20_000)));
     }
 
     #[test]
