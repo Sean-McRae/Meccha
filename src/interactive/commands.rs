@@ -93,7 +93,7 @@ fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
 /// open in `$VISUAL`/`$EDITOR`; lessons can be removed.
 fn memory_command(agent: &mut Agent, color: bool) {
     let cwd = agent.runtime.cwd.clone();
-    let lessons_file = evolve::lessons_path(&cwd);
+    let lessons_file = evolve::feedback_path(&cwd);
     let lessons = evolve::load_lessons(&cwd);
     // What loaded at startup, plus project files created since (by /init or
     // the model); those load from the next session.
@@ -150,7 +150,7 @@ fn memory_command(agent: &mut Agent, color: bool) {
         MemoryEntry::Lesson(lesson) => {
             let text = lesson.lesson.trim().to_string();
             let confirm = vec![
-                ("Yes, forget it".to_string(), "Removed from .meccha/lessons.jsonl".to_string()),
+                ("Yes, forget it".to_string(), "Removed from .meccha/memory/notes/feedback.md".to_string()),
                 ("No, keep it".to_string(), String::new()),
             ];
             let question = format!("Forget \"{}\"?", shorten(&text, 60));
@@ -163,7 +163,9 @@ fn memory_command(agent: &mut Agent, color: bool) {
                     // loaded at start are `- text` rows under "Learned
                     // lessons"; ones added since are `- Learned lesson: text`.
                     let added = format!("\n- Learned lesson: {text}\n");
-                    let loaded = format!("\n- {text}\n");
+                    let day = lesson.created_at.get(..10).unwrap_or("");
+                    let dated = format!("\n- {text} ({day})\n");
+                    let loaded = if agent.system_prompt.contains(&dated) { dated } else { format!("\n- {text}\n") };
                     agent.system_prompt = if agent.system_prompt.contains(&added) {
                         agent.system_prompt.replacen(&added, "\n", 1)
                     } else {
@@ -1832,7 +1834,7 @@ pub(crate) async fn handle_slash(
                 agent
                     .system_prompt
                     .push_str(&format!("\n- Learned lesson: {}\n", args.trim()));
-                out_ok("Remembered · saved to .meccha/lessons.jsonl", color);
+                out_ok("Remembered · saved to .meccha/memory/notes/feedback.md", color);
             }
         }
         "evolve" => {

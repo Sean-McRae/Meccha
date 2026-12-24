@@ -155,9 +155,24 @@ pub struct NoteInfo {
     /// Rests on a note that is stale, suspect or superseded.
     pub suspect: bool,
     pub derived_from: Vec<String>,
+    /// The frontmatter `type:` (`feedback` for the user's lessons).
+    pub kind: String,
+    /// Marked `dormant:` by idle maintenance (unread for a long time): it
+    /// stays on disk and searchable but leaves the loaded view.
+    pub dormant: bool,
 }
 
 impl NoteInfo {
+    /// The user's lessons (`type: feedback`), shown in their own section.
+    pub fn is_feedback(&self) -> bool {
+        self.kind == "feedback"
+    }
+
+    /// Monthly rollups written by idle maintenance: searchable, not listed.
+    pub fn is_rollup(&self) -> bool {
+        self.rel.starts_with("rollups/")
+    }
+
     pub fn stem(&self) -> &str {
         let name = self.rel.rsplit('/').next().unwrap_or(&self.rel);
         name.strip_suffix(".md").unwrap_or(name)
@@ -241,6 +256,8 @@ pub fn inspect(base: &Path, rel: &str, text: &str, mtime_fallback: Option<DateTi
         stale,
         suspect: false,
         derived_from: field(&fields, "derived_from").map(parse_list).unwrap_or_default(),
+        kind: field(&fields, "type").map(|t| t.trim().to_lowercase()).unwrap_or_default(),
+        dormant: field(&fields, "dormant").is_some_and(|d| !d.trim().is_empty()),
     }
 }
 
