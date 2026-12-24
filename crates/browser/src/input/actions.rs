@@ -11,7 +11,7 @@
 use super::super::pyfmt::{py_float, py_float_str, py_json, py_repr, py_round_int, py_str, truthy};
 use super::frames::py_type as py_type_name;
 use super::super::traits::{
-    ActDispatch, Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec, SYNTHETIC_BASE,
+    ActDispatch, Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec,
 };
 use super::super::capture::{img, shot::ScreenshotAction};
 use super::dialogs::{note_dismissed_by_stop_loading, dialog_mode, resolve_dialog};
@@ -682,7 +682,7 @@ pub async fn evaluate(ctx: &ActionCtx, code: &str) -> Result<ActionResult, Actio
 /// border box in viewport px and its unclamped center. Numbers keep the
 /// types CDP sent (see the open-item note in the the input package tests).
 pub async fn element_bounds(ctx: &ActionCtx, index: i64) -> Result<ActionResult, ActionError> {
-    let synthetic = index >= SYNTHETIC_BASE as i64;
+    let synthetic = u64::try_from(index).is_ok_and(|i| ctx.index.is_synthetic(i));
     let node = if synthetic {
         None
     } else {

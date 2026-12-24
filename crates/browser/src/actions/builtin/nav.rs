@@ -294,6 +294,14 @@ async fn state_summary(ctx: &ActionCtx) -> BuResult<StateSummary> {
     })
 }
 
+/// Whether the document shows something: text, a picture or a control.
+async fn has_content(ctx: &ActionCtx) -> bool {
+    const JS: &str = "(() => { const b = document.body; return !!b && ((b.innerText || '').trim().length > 0 || \
+        !!b.querySelector('img,canvas,video,svg,iframe,input,button,embed,object')); })()";
+    let Ok((page, _)) = focused_session(ctx).await else { return false };
+    page.evaluate(JS).await.is_ok_and(|v| v == true)
+}
+
 fn is_http(url: &str) -> bool {
     let l = url.to_lowercase();
     l.starts_with("http://") || l.starts_with("https://")
@@ -307,8 +315,12 @@ async fn navigate(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResu
         navigate_to_url_event(ctx, &url, new_tab).await?;
         if !new_tab {
             let empty = |s: &StateSummary| s.root_is_none || s.llm_representation_empty;
-            let state = state_summary(ctx).await?;
-            if is_http(&state.url) && empty(&state) {
+            // A page with anything on it needs no capture to say so.
+            let state = match has_content(ctx).await {
+                true => None,
+                false => Some(state_summary(ctx).await?).filter(|s| is_http(&s.url) && empty(s)),
+            };
+            if state.is_some() {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let state = state_summary(ctx).await?;
                 if is_http(&state.url) && empty(&state) {

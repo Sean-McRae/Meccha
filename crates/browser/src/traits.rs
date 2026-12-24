@@ -105,6 +105,10 @@ pub struct SyntheticEntry {
     pub main: bool,
     /// `[x, y, w, h]` viewport box at index time.
     pub box_: Option<[f64; 4]>,
+    /// Tag and text at index time: what tells it from another element that
+    /// later stands in the same place.
+    #[serde(default)]
+    pub label: String,
 }
 
 /// Why an index lookup failed.
@@ -129,6 +133,12 @@ pub trait IndexSource: Send + Sync {
     fn synthetic(&self, index: u64) -> Option<SyntheticEntry>;
     /// Every engine-indexed node in index order (for `_marks_overlay`).
     fn engine_items(&self) -> Vec<(u64, EnhancedNode)>;
+    /// Whether `index` belongs to the synthetic table. In a long session the
+    /// engine's own node numbers pass [`SYNTHETIC_BASE`] too, so an index
+    /// that high is synthetic unless the engine knows it.
+    fn is_synthetic(&self, index: u64) -> bool {
+        index >= SYNTHETIC_BASE && (self.synthetic(index).is_some() || self.engine_node(index).is_err())
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,460 @@
+//! Voice: microphone capture and live speech-to-text, everything below the
+//! screen. The interface (`/voice`, transcript, waveform) uses only what
+//! this file and [`script`] export; the contract is in docs/DESIGN.md,
+//! "Voice engine".
+//!
+//! ```text
+//! let voice = Voice::new();
+//! match voice.readiness() { Ready | NeedsModel(offer) | Unavailable(error) }
+//! voice.warm_up();                         // load the model early, no microphone
+//! let mut session = voice.start(Listen::default());
+//! while let Some(event) = session.next().await { … }   // ends after Final, Cancelled or Failed
+//! session.levels(60);                      // any time, at the frame rate of the screen
+//! session.stop();                          // or cancel(); dropping it cancels
+//! ```
+//!
+//! [`Voice::scripted`] gives the same types with no microphone and no model.
+
+mod alignment;
+pub mod capture;
+mod condition;
+mod download;
+mod engine;
+pub mod env;
+pub mod error;
+pub mod features;
+pub mod live;
+pub mod model;
+pub mod recognizer;
+pub mod script;
+mod server;
+pub mod settings;
+pub mod sound;
+pub mod vad;
+pub mod vocabulary;
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+pub use error::{ErrorKind, VoiceError};
+
+/// Levels per second in [`Session::levels`]: one per 20 ms of sound.
+pub const LEVELS_PER_SECOND: usize = 50;
+
+/// Where a session is. States only move forward, except that `Listening`
+/// and `Speech` alternate as the person talks and pauses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// The microphone is opening. Nothing said now is recorded yet.
+    Preparing,
+    /// The microphone is open and everything is kept, whether or not the
+    /// model has finished loading.
+    Listening,
+    /// Speech is being heard right now.
+    Speech,
+    /// The microphone is closed; the last pass over the recording runs.
+    Finishing,
+}
+
+/// What a session reports. The last event is always one of `Final`,
+/// `Cancelled` or `Failed`; after it [`Session::next`] returns `None`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    State(State),
+    /// The whole live text so far (not a difference).
+    Text(LiveText),
+    /// The microphone's condition: something to tell the person, or `None`
+    /// once it is over.
+    Notice(Option<Notice>),
+    Final(Transcript),
+    Cancelled,
+    Failed(Failure),
+}
+
+/// Live text. Show `settled` followed by `changing`; spaces are included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveText {
+    /// Only ever grows while listening.
+    pub settled: String,
+    /// The newest words, which may still be replaced.
+    pub changing: String,
+}
+
+impl LiveText {
+    pub fn text(&self) -> String {
+        format!("{}{}", self.settled, self.changing)
+    }
+}
+
+/// The finished text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Transcript {
+    /// Exactly what was recognized; empty when nothing was said.
+    pub text: String,
+    /// The words of `text` in order, spaces and punctuation included: joined
+    /// together they are exactly `text`.
+    pub words: Vec<Word>,
+    /// How much sound was recorded.
+    pub recorded: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    /// 0 to 1: how sure the model was; `None` when it cannot say (a server).
+    pub confidence: Option<f32>,
+}
+
+/// A session that ended without a final text. Nothing recognized is lost:
+/// `text` holds what the live view had.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub error: VoiceError,
+    pub text: String,
+}
+
+/// Something about the microphone the person should know while speaking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    /// One line: what is wrong and what to do.
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Muted in the system, or the device sends only digital silence.
+    Silent,
+    TooQuiet,
+    /// So loud that the sound is cut off.
+    Clipping,
+    /// The microphone went away and another one took over.
+    MicrophoneChanged,
+    /// Sound was lost between the microphone and Meccha.
+    SoundLost,
+}
+
+/// One 20 ms slice of sound for the waveform.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Level {
+    /// 0 (silence) to 1 (full scale) on a loudness scale, so ordinary
+    /// speech fills most of the range.
+    pub height: f32,
+    pub speech: bool,
+    pub clipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Microphone {
+    /// Pass this to [`Listen::microphone`] or save it in the settings.
+    pub id: String,
+    /// The name to show.
+    pub name: String,
+    pub is_default: bool,
+    pub muted: bool,
+}
+
+/// Whether voice can start, answered without opening the microphone.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Readiness {
+    Ready,
+    /// Show the offer, and call [`Voice::download`] only if the person agrees.
+    NeedsModel(ModelOffer),
+    Unavailable(VoiceError),
+}
+
+/// What downloading would fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOffer {
+    pub name: String,
+    /// Whose model it is, and the licence.
+    pub credit: String,
+    pub bytes: u64,
+    /// Already here from an interrupted download.
+    pub done: u64,
+    /// The host it comes from.
+    pub host: String,
+    /// Where it is kept.
+    pub folder: std::path::PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DownloadEvent {
+    Progress { done: u64, total: u64 },
+    /// All bytes are here; comparing them with the pinned checksum.
+    Checking,
+    Done,
+    /// What was fetched is kept, and the next download goes on from there.
+    Failed(VoiceError),
+}
+
+/// How to listen, for one session.
+#[derive(Clone, Debug, Default)]
+pub struct Listen {
+    /// A [`Microphone::id`]; `None` uses the settings, else the system default.
+    pub microphone: Option<String>,
+    /// A language code (`en`, `de`, …); `None` uses the settings, else detects it.
+    pub language: Option<String>,
+    /// Names and terms the person may say (project names, identifiers,
+    /// commands). They help only where the sound already fits them.
+    pub vocabulary: Vec<String>,
+    /// Finish by itself after this much silence following speech. `None`
+    /// listens until [`Session::stop`].
+    pub stop_after_silence: Option<Duration>,
+}
+
+/// The voice engine, real or scripted. Cheap to clone.
+#[derive(Clone)]
+pub struct Voice {
+    backend: Arc<dyn Backend>,
+}
+
+/// What an engine does; [`script::Script`] is the fake one.
+pub(crate) trait Backend: Send + Sync {
+    fn readiness(&self) -> Readiness;
+    fn warm_up(&self) {}
+    fn microphones(&self) -> Result<Vec<Microphone>, VoiceError>;
+    /// Runs on its own thread until done, or until `progress` says stop.
+    fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool);
+    /// Runs on its own thread for the whole session.
+    fn listen(&self, options: Listen, out: &Output);
+}
+
+impl Voice {
+    /// The engine for this machine. A debug build plays the text in
+    /// `MECCHA_VOICE_SCRIPT` instead when that is set, so the interface can
+    /// be tried by hand without a microphone; released builds ignore it, or
+    /// a project's settings could put words in the person's mouth.
+    pub fn new() -> Voice {
+        #[cfg(debug_assertions)]
+        if let Ok(text) = std::env::var("MECCHA_VOICE_SCRIPT") {
+            return Voice::scripted(script::Script::saying(&text));
+        }
+        Voice { backend: Arc::new(engine::Engine(engine::Local::new())) }
+    }
+
+    /// The fake engine: plays `script` with no microphone and no model.
+    pub fn scripted(script: script::Script) -> Voice {
+        Voice { backend: Arc::new(script) }
+    }
+
+    pub fn readiness(&self) -> Readiness {
+        self.backend.readiness()
+    }
+
+    /// Loads the model in the background so the first text comes sooner.
+    /// Never opens the microphone; harmless to call again.
+    pub fn warm_up(&self) {
+        let backend = self.backend.clone();
+        spawn("voice-warm-up", move || backend.warm_up());
+    }
+
+    /// The microphones to choose from. Asks the sound server, records nothing.
+    pub async fn microphones(&self) -> Result<Vec<Microphone>, VoiceError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || backend.microphones())
+            .await
+            .unwrap_or_else(|_| Err(VoiceError::new(ErrorKind::Internal, "Listing the microphones failed", "Try again")))
+    }
+
+    /// Fetches the model. Call it only after the person agreed to the
+    /// offer. Dropping the result stops it; the bytes so far are kept.
+    pub fn download(&self) -> Download {
+        let (tx, events) = mpsc::unbounded_channel();
+        let backend = self.backend.clone();
+        spawn("voice-download", move || backend.download(&mut |event| tx.send(event).is_ok()));
+        Download { events }
+    }
+
+    /// Opens the microphone and starts. Returns at once; problems arrive as
+    /// [`Event::Failed`].
+    pub fn start(&self, options: Listen) -> Session {
+        let (tx, events) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared::default());
+        let backend = self.backend.clone();
+        let out = Output { events: tx, shared: shared.clone() };
+        spawn("voice", move || {
+            // A panic must still end the session with an event, and unwinding
+            // closes the microphone.
+            let run = std::panic::AssertUnwindSafe(|| backend.listen(options, &out));
+            if std::panic::catch_unwind(run).is_err() {
+                out.fail(VoiceError::new(ErrorKind::Internal, "Voice stopped unexpectedly", "Start it again"), String::new());
+            }
+        });
+        Session { events, shared, ended: false }
+    }
+}
+
+impl Default for Voice {
+    fn default() -> Voice {
+        Voice::new()
+    }
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
+    // Thread creation fails only when the machine is out of threads or
+    // memory; the dropped channel then ends the session or download.
+    let _ = std::thread::Builder::new().name(name.into()).spawn(run);
+}
+
+/// A running download.
+pub struct Download {
+    events: mpsc::UnboundedReceiver<DownloadEvent>,
+}
+
+impl Download {
+    /// The next step; `None` after `Done` or `Failed`.
+    pub async fn next(&mut self) -> Option<DownloadEvent> {
+        self.events.recv().await
+    }
+}
+
+/// A running voice session. The microphone is open only while this exists
+/// and before `Finishing`; dropping it cancels.
+pub struct Session {
+    events: mpsc::UnboundedReceiver<Event>,
+    shared: Arc<Shared>,
+    /// The last event was given out.
+    ended: bool,
+}
+
+impl Session {
+    /// The next event. Cancel-safe, so it can sit in a `select!`.
+    pub async fn next(&mut self) -> Option<Event> {
+        if self.ended {
+            return None;
+        }
+        let event = self.events.recv().await;
+        self.given(event)
+    }
+
+    /// An event that is already there, without waiting.
+    pub fn try_next(&mut self) -> Option<Event> {
+        let event = self.events.try_recv().ok().filter(|_| !self.ended);
+        self.given(event)
+    }
+
+    fn given(&mut self, event: Option<Event>) -> Option<Event> {
+        // A text that was on its way when the person cancelled is not wanted.
+        let cancelled = self.shared.asked.load(Ordering::SeqCst) == CANCEL;
+        let event = event.map(|e| if cancelled && matches!(e, Event::Final(_)) { Event::Cancelled } else { e });
+        self.ended |= matches!(event, Some(Event::Final(_) | Event::Cancelled | Event::Failed(_)));
+        event
+    }
+
+    /// Ends the recording and asks for the final text.
+    pub fn stop(&self) {
+        self.shared.ask(STOP);
+    }
+
+    /// Ends the recording and throws everything away.
+    pub fn cancel(&self) {
+        self.shared.ask(CANCEL);
+    }
+
+    /// The newest `count` levels, oldest first; fewer at the start.
+    pub fn levels(&self, count: usize) -> Vec<Level> {
+        let levels = self.shared.levels.lock().unwrap_or_else(|e| e.into_inner());
+        let from = levels.kept.len().saturating_sub(count);
+        levels.kept.iter().skip(from).copied().collect()
+    }
+
+    /// How many levels there have been since the start: divide by
+    /// [`LEVELS_PER_SECOND`] for the time recorded, and use the change since
+    /// the last frame to scroll smoothly.
+    pub fn level_count(&self) -> usize {
+        self.shared.levels.lock().unwrap_or_else(|e| e.into_inner()).total
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+const STOP: u8 = 1;
+const CANCEL: u8 = 2;
+/// Levels kept for the screen: 20 seconds.
+const KEPT_LEVELS: usize = 20 * LEVELS_PER_SECOND;
+
+#[derive(Default)]
+struct Levels {
+    kept: std::collections::VecDeque<Level>,
+    total: usize,
+}
+
+/// What the session handle and its thread share.
+#[derive(Default)]
+pub(crate) struct Shared {
+    asked: AtomicU8,
+    lock: Mutex<()>,
+    changed: Condvar,
+    levels: Mutex<Levels>,
+}
+
+impl Shared {
+    fn ask(&self, what: u8) {
+        self.asked.fetch_max(what, Ordering::SeqCst);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.changed.notify_all();
+    }
+}
+
+/// The engine's end of a session.
+pub(crate) struct Output {
+    events: mpsc::UnboundedSender<Event>,
+    shared: Arc<Shared>,
+}
+
+impl Output {
+    pub fn send(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn fail(&self, error: VoiceError, text: String) {
+        self.send(Event::Failed(Failure { error, text }));
+    }
+
+    pub fn level(&self, level: Level) {
+        let mut levels = self.shared.levels.lock().unwrap_or_else(|e| e.into_inner());
+        if levels.kept.len() == KEPT_LEVELS {
+            levels.kept.pop_front();
+        }
+        levels.kept.push_back(level);
+        levels.total += 1;
+    }
+
+    /// Closes the microphone, as if the person had asked for the end.
+    pub fn stop(&self) {
+        self.shared.ask(STOP);
+    }
+
+    /// Stop was asked for (or cancel).
+    pub fn stopped(&self) -> bool {
+        self.shared.asked.load(Ordering::SeqCst) >= STOP
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.shared.asked.load(Ordering::SeqCst) == CANCEL
+    }
+
+    /// Waits up to `time`, or until stop or cancel is asked for beyond what
+    /// had been asked already.
+    pub fn wait(&self, time: Duration) {
+        let before = self.shared.asked.load(Ordering::SeqCst);
+        let guard = self.shared.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .shared
+            .changed
+            .wait_timeout_while(guard, time, |_| self.shared.asked.load(Ordering::SeqCst) == before);
+    }
+}
+
+#[cfg(test)]
+mod engine_tests;
+#[cfg(test)]
+mod tests;

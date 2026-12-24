@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Claims</title><script src=/task.js></script>
+</head><body data-site="Claims"><main><h1>New claim</h1><label for=f>Receipt</label><input id=f type=file aria-label="Receipt"><button id=s>Submit claim</button><p id=out></p></main>
+<script>$('#s').onclick=()=>{report('file '+($('#f').files[0]||{}).name);$('#out').textContent='Claim filed'};</script></body>
+</html>

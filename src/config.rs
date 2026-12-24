@@ -439,6 +439,11 @@ pub struct AppConfigFile {
     /// object, kept as raw JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polish: Option<serde_json::Value>,
+    /// Voice (`crate::dictate::Settings`: on, microphone, language, send,
+    /// animation), kept as raw JSON. Only ever read from this file, never
+    /// from a project's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<serde_json::Value>,
     /// Keys this version does not know (a typo, a misplaced setting, a
     /// newer version's): kept when the file is saved, named at startup.
     #[serde(flatten)]

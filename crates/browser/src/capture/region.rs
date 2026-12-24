@@ -109,6 +109,7 @@ pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) ->
     } else {
         None
     };
+    let zoom = super::shot::parse_scale(req.query_get("scale"));
     let mut quality = None;
     if let Some(q) = req.query_get("quality").filter(|q| !q.is_empty()) {
         match py_int_parse(q) {
@@ -135,7 +136,9 @@ pub async fn capture_region(page: &Page, links: &CaptureLinks, req: &Request) ->
             "y": y + sy,
             "width": py_max1(w),
             "height": py_max1(h),
-            "scale": 1,
+            // Chrome draws the region larger: text stays sharp, where
+            // enlarging the finished picture only makes bigger pixels.
+            "scale": zoom,
         });
         capture(page, fmt).await?
     } else if quality.is_some() {

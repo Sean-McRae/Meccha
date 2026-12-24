@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Editor bar</title><script src=/task.js></script>
+</head><body data-site="Photos"><main><h1>Photo</h1><div id=bar></div><p id=out>Angle 0</p></main>
+<script>let a=0;const mk=(l,f)=>{const s=document.createElement('span');s.title=l;s.style.cssText='display:inline-block;width:18px;height:18px;margin:3px;background:#667;cursor:pointer';s.addEventListener('click',f);$('#bar').append(s)};mk('Crop',()=>report('crop'));mk('Rotate left',()=>report('left'));mk('Rotate right',()=>{a+=90;report('right '+a);$('#out').textContent='Angle '+a});mk('Flip',()=>report('flip'));</script></body>
+</html>

@@ -1,0 +1,616 @@
+//! The agent's side of the browser: what makes one call enough.
+//!
+//! The daemon ([`crate::browser::control`]) keeps the engine's contract, one
+//! endpoint or action at a time. The `Browser` tool drives it through this
+//! layer, which
+//!
+//! - shows the page as short lines, one per control, named as the browser's
+//!   accessibility tree names it ([`page`]);
+//! - after an action waits until the page is at rest ([`watch`]) and answers
+//!   with what changed, or the new page, or that nothing did, together with
+//!   the dialogs, script errors, failed requests, downloads and tabs it set
+//!   off;
+//! - finds a target by description as well as by index, and keeps an index
+//!   working when the page renders its element anew ([`aim`]);
+//! - fills a form or runs several steps in one call, stopping at the first
+//!   that fails ([`steps`]).
+//!
+//! Every action still goes through `POST /act` (locks, history, provenance).
+
+pub mod aim;
+pub mod page;
+pub mod steps;
+pub mod watch;
+
+use crate::browser::control::Daemon;
+use crate::browser::daemon_state::DaemonState;
+use crate::browser::dispatch::{Body, Request};
+use crate::browser::dom::selector_map::DomState;
+use crate::browser::dom::serialize::EMPTY_DOM_TEXT;
+use crate::browser::net;
+use crate::browser::pyfmt::truthy;
+use crate::browser::session::{BrowserInstance, Page};
+use crate::browser::traits::{EnhancedNode, IndexSource};
+use crate::browser::actions::builtin::click::Watched;
+use crate::tools::browser::{Call, Reply};
+use page::{Change, Line, View};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use watch::Watch;
+
+/// Characters of a whole page (`state`) and of a page an action opened.
+const STATE_BUDGET: usize = 22_000;
+const PAGE_BUDGET: usize = 8_000;
+const CHANGE_BUDGET: usize = 4_000;
+/// How long an action that seems to do nothing is given to show an effect.
+const PATIENCE: Duration = Duration::from_millis(450);
+
+/// Actions that act on the page: answered with what they changed.
+const ACTS: &[&str] = &[
+    "click", "input", "select_dropdown", "upload_file", "navigate", "go_back", "switch", "close", "search", "send_keys",
+    "scroll", "find_text", "wait", "mouse_move", "mouse_click", "mouse_hold", "mouse_drag", "drag_native", "mouse_wheel",
+    "touch_swipe", "touch_tap", "key_press", "key_hold", "type_paced", "resolve_dialog", "stop_loading",
+];
+/// Calls this layer answers itself.
+pub const OWN: &[(&str, &str, &str)] = &[
+    ("find", "query,limit?", "controls and text matching a description anywhere on the page, on screen or not, with [index]"),
+    ("read", "query?,offset?,limit?,all?", "the page's text (rendered, main content, links); query picks the sections about it"),
+    ("fill", "fields,submit?", "set many fields in one call: {\"Email\":\"a@b.c\",\"Country\":\"Canada\",\"I agree\":true}; any kind of control; submit: a button to click after, or true for Enter"),
+];
+
+#[derive(Clone, Default)]
+struct Tab {
+    /// The last view the agent was shown.
+    shown: Option<Arc<View>>,
+    /// The last capture.
+    latest: Option<Arc<View>>,
+    /// Every control of this document seen so far, by index.
+    seen: Arc<BTreeMap<u64, Line>>,
+}
+
+/// What the agent has seen, per tab.
+#[derive(Default)]
+pub struct Pilot {
+    tabs: Mutex<HashMap<String, Tab>>,
+    /// The last dialog the agent was told about.
+    dialog: Mutex<Value>,
+}
+
+/// Whether the tool answers this call through this layer.
+pub fn handles(call: &Call) -> bool {
+    let a = call.action.as_str();
+    ACTS.contains(&a)
+        || OWN.iter().any(|(n, _, _)| *n == a)
+        || (a == "state" && !call.params.get("lite").is_some_and(on) && !call.params.get("raw").is_some_and(on))
+        || a == "batch"
+        || (a == "act" && call.params.get("action").is_some_and(Value::is_string))
+        || (call.params.contains_key("target") && a != "stream")
+}
+
+fn on(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !matches!(s.to_lowercase().as_str(), "" | "0" | "false" | "no" | "off"),
+        v => truthy(v),
+    }
+}
+
+/// One call's way through the browser.
+pub struct Drive<'a> {
+    daemon: &'a Daemon,
+    who: &'a str,
+    state: &'a Arc<DaemonState>,
+    inst: Arc<BrowserInstance>,
+    pilot: Arc<Pilot>,
+    /// Elements found outside the index in this call: each capture replaces
+    /// the index, so they are put back after it.
+    found: Mutex<Vec<(u64, EnhancedNode)>>,
+}
+
+/// An action's outcome before it is put into words.
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    pub ok: bool,
+    pub status: u16,
+    pub body: Map<String, Value>,
+}
+
+impl Outcome {
+    pub fn done(text: impl Into<String>) -> Outcome {
+        let mut body = Map::new();
+        body.insert("ok".into(), json!(true));
+        body.insert("extracted_content".into(), json!(text.into()));
+        Outcome { ok: true, status: 200, body }
+    }
+
+    pub fn failed(why: impl Into<String>) -> Outcome {
+        let mut body = Map::new();
+        body.insert("ok".into(), json!(false));
+        body.insert("error".into(), json!(why.into()));
+        Outcome { ok: false, status: 200, body }
+    }
+
+    fn from(status: u16, body: Value) -> Outcome {
+        let mut body = match body {
+            Value::Object(m) => m,
+            Value::Null => Map::new(),
+            other => Map::from_iter([("result".to_string(), other)]),
+        };
+        // An action's own error arrives beside `ok: true`.
+        let failed = status >= 400 || body.get("ok") == Some(&json!(false)) || body.get("error").is_some_and(truthy);
+        if failed {
+            body.insert("ok".into(), json!(false));
+        }
+        // Said twice, or saying nothing.
+        if body.get("long_term_memory").is_some() && (body.contains_key("extracted_content") || body.contains_key("error")) {
+            body.shift_remove("long_term_memory");
+        }
+        for k in ["disabled", "no_change_since_last_action"] {
+            body.shift_remove(k);
+        }
+        if let Some(Value::String(s)) = body.get_mut("extracted_content") {
+            let plain = s.trim_start_matches(|c: char| !c.is_ascii() || c.is_whitespace());
+            if !plain.is_empty() {
+                *s = plain.to_string();
+            }
+        }
+        Outcome { ok: !failed, status, body }
+    }
+
+    pub fn text(&self) -> String {
+        let get = |k: &str| self.body.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        get("error").or_else(|| get("extracted_content")).unwrap_or_else(|| if self.ok { "done".into() } else { "failed".into() })
+    }
+}
+
+/// Answer `call`.
+pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
+    let Some(inst) = daemon.state.instance() else {
+        return Reply::error("no browser session".into());
+    };
+    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default() };
+    let mut call = call.clone();
+    // `act {action, params}` is the action itself.
+    if let (true, Some(Value::String(name))) = (call.action == "act", call.params.get("action").cloned()) {
+        let params = call.params.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+        let timeout = call.timeout.clone().or_else(|| call.params.get("timeout").cloned());
+        call = Call { action: name, params, timeout };
+        if !handles(&call) {
+            let o = d.send(&call).await;
+            return d.reply(o, String::new());
+        }
+    }
+    match call.action.as_str() {
+        "state" => d.state_reply().await,
+        "find" => d.find_reply(&call).await,
+        "read" => d.read_reply(&call).await,
+        _ => d.act(call).await,
+    }
+}
+
+impl Drive<'_> {
+    async fn focused(&self) -> Result<Page, String> {
+        self.inst.focused_page().await.map_err(|e| e.to_string())
+    }
+
+    fn tab(&self, target: &str) -> Tab {
+        self.pilot.tabs.lock().unwrap().get(target).cloned().unwrap_or_default()
+    }
+
+    fn update(&self, target: &str, f: impl FnOnce(&mut Tab)) {
+        let mut tabs = self.pilot.tabs.lock().unwrap();
+        tabs.retain(|t, _| t == target || self.inst.registry().get(t).is_some());
+        f(tabs.entry(target.to_string()).or_default());
+    }
+
+    fn dom(&self) -> Arc<DomState> {
+        self.state.ext::<DomState>()
+    }
+
+    /// What the engine's report of invalid parameters comes to, in a line.
+    fn wrong_params(&self, action: &str, o: &Outcome) -> Option<String> {
+        let (_, report) = o.body.get("error").and_then(Value::as_str)?.split_once(" validation error")?;
+        let mut lines = report.lines().skip(1).filter(|l| !l.starts_with("    "));
+        let mut wrong = Vec::new();
+        while let (Some(name), Some(why)) = (lines.next(), lines.next()) {
+            wrong.push(format!("{name}: {}", why.trim().split(" [type=").next().unwrap_or("")));
+        }
+        let reg = crate::browser::control::act::registry(self.state);
+        let takes: Vec<&str> = reg.params(action).unwrap_or(&[]).iter().map(|p| p.name).collect();
+        (!wrong.is_empty()).then(|| format!("{action} takes {}; {}", takes.join(", "), wrong.join("; ")))
+    }
+
+    /// Run one call as it is.
+    async fn send(&self, call: &Call) -> Outcome {
+        let resp = self.daemon.call(call.request(self.who)).await;
+        match resp.body {
+            Body::Json(v) => {
+                let o = Outcome::from(resp.status, v);
+                match self.wrong_params(&call.action, &o) {
+                    Some(why) => Outcome::failed(why),
+                    None => o,
+                }
+            }
+            Body::Text(t) | Body::Html(t) => {
+                if resp.status >= 400 { Outcome { status: resp.status, ..Outcome::failed(t) } } else { Outcome::done(t) }
+            }
+            Body::Bytes { content_type, data } => Outcome::done(format!("[{} bytes of {content_type}]", data.len())),
+        }
+    }
+
+    /// Capture the page (`GET /state`) and render it.
+    async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
+        let page = self.focused().await?;
+        self.dom().set_settled();
+        // A capture that ran out of time (a large page, a loaded machine) is
+        // taken again here rather than by the agent.
+        let mut tries = 0;
+        let (resp, body) = loop {
+            let resp = self.daemon.call(Request::get("/state").with_client(self.who)).await;
+            let Body::Json(Value::Object(body)) = resp.body else {
+                return Err("the page could not be read".into());
+            };
+            tries += 1;
+            if tries == 3 || !body.get("state_pending").is_some_and(truthy) || body.get("pending_dialog").is_some_and(truthy) {
+                break (resp.status, body);
+            }
+        };
+        if resp != 200 {
+            return Err(body.get("error").and_then(Value::as_str).unwrap_or("the page could not be read").to_string());
+        }
+        if body.get("state_pending").is_some_and(truthy) && !body.get("pending_dialog").is_some_and(truthy) {
+            return Err("the page is too busy to be read just now; what was done stands. `state` reads it again".into());
+        }
+        if body.get("pending_dialog").is_some_and(truthy) {
+            return Err(body.get("note").and_then(Value::as_str).unwrap_or("the page could not be read").to_string());
+        }
+        let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let mut v = match self.dom().selector_map() {
+            Some(m) if text("dom") != EMPTY_DOM_TEXT => View::of(&m, &self.dom().tail()),
+            _ => View::default(),
+        };
+        (v.url, v.title) = (text("url"), text("title"));
+        for (i, n) in self.found.lock().unwrap().iter() {
+            if self.dom().engine_node(*i).is_err() {
+                self.dom().adopt(*i, n.clone());
+            }
+        }
+        let (tree, metrics) = tokio::join!(page.frame_tree(), page.send("Page.getLayoutMetrics", Value::Null));
+        let tree = tree.unwrap_or(Value::Null);
+        if let Ok(m) = metrics {
+            let f = |p: &str| m.pointer(p).and_then(Value::as_f64).unwrap_or(0.0);
+            let (top, height, all) = (f("/cssVisualViewport/pageY"), f("/cssVisualViewport/clientHeight"), f("/cssContentSize/height"));
+            if height > 0.0 {
+                v.pages_above = top / height;
+                v.pages_below = ((all - height - top) / height).max(0.0);
+            }
+        }
+        v.document = tree.pointer("/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
+        let v = Arc::new(v);
+        self.update(page.target_id(), |t| {
+            let same = t.latest.as_ref().is_some_and(|l| l.document == v.document);
+            let mut seen = if same { (*t.seen).clone() } else { BTreeMap::new() };
+            seen.extend(v.lines.iter().chain(&v.covered).filter_map(|l| l.index.map(|i| (i, l.clone()))));
+            t.seen = Arc::new(seen);
+            t.latest = Some(v.clone());
+        });
+        // What is shown of the page is the page's, not ours.
+        net::report_provenance(self.state, "GET /state", vec![v.url.clone()]);
+        Ok((v, body))
+    }
+
+    /// Whether this dialog is news (and now it is told).
+    fn untold(&self, d: &Value) -> bool {
+        let mut told = self.pilot.dialog.lock().unwrap();
+        let new = *told != *d;
+        *told = d.clone();
+        new
+    }
+
+    /// The last capture, or a first one.
+    async fn view(&self) -> Result<Arc<View>, String> {
+        let page = self.focused().await?;
+        match self.tab(page.target_id()).latest {
+            Some(v) => Ok(v),
+            None => self.look().await.map(|(v, _)| v),
+        }
+    }
+
+    fn shown(&self, v: &Arc<View>) {
+        if let Some(t) = self.inst.focused_target() {
+            self.update(&t, |tab| tab.shown = Some(v.clone()));
+        }
+    }
+
+    fn reply(&self, o: Outcome, below: String) -> Reply {
+        let v = Value::Object(o.body);
+        let status = if o.status >= 400 { format!("HTTP {}\n", o.status) } else { String::new() };
+        let mut output = format!("{status}{}", crate::tools::browser::render_json(&v));
+        if !below.is_empty() {
+            output.push('\n');
+            output.push_str(&below);
+        }
+        Reply { output, is_error: !o.ok, image_path: crate::tools::browser::image_path_in(&v), ..Reply::default() }
+    }
+
+    /// `state`: the page, whole.
+    async fn state_reply(&self) -> Reply {
+        if let Ok(page) = self.focused().await {
+            // A page still loading is waited for as after an action.
+            Watch::open(self.state, &self.inst, &page).brief().settle(self.state).await;
+        }
+        let (v, body) = match self.look().await {
+            Ok(x) => x,
+            // A dialog in the way, or a page too busy to answer.
+            Err(e) => return self.reply(Outcome::failed(e), String::new()),
+        };
+        self.shown(&v);
+        let mut head = Map::new();
+        head.insert("url".into(), json!(v.url));
+        head.insert("title".into(), json!(v.title));
+        // Only what says something.
+        for k in ["tab_lost", "browser_dead", "soft_block_suspected", "memory_keys", "observer_note", "note"] {
+            if let Some(x) = body.get(k).filter(|x| truthy(x)) {
+                head.insert(k.into(), x.clone());
+            }
+        }
+        if let Some(d) = body.get("last_dialog").filter(|d| truthy(d) && self.untold(d)) {
+            head.insert("last_dialog".into(), d.clone());
+        }
+        let frames: Vec<Value> = body
+            .get("cross_origin_frames")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|f| json!({"frame_id": f["frame_id"], "url": f["url"]}))
+            .collect();
+        if !frames.is_empty() {
+            head.insert("frames".into(), json!(frames));
+        }
+        let mut below = format!("--- page ---\n{}", v.show(STATE_BUDGET));
+        if v.lines.is_empty() {
+            below.push_str(if v.pictures { "(no text or controls: the page is drawn, see shot)" } else { "(the page is empty)" });
+        } else if v.pictures {
+            below.push_str("\n(there is a canvas or video: shot shows it)");
+        }
+        self.reply(Outcome { ok: true, status: 200, body: head }, below)
+    }
+
+    /// An action, and what it did.
+    async fn act(&self, mut call: Call) -> Reply {
+        let look = call.params.shift_remove("look").as_ref().is_none_or(on);
+        let page = match self.focused().await {
+            Ok(p) => p,
+            Err(e) => return self.reply(Outcome::failed(e), String::new()),
+        };
+        let before = self.tab(page.target_id()).shown;
+        let fast = call.action == "batch" && call.params.get("fast").is_some_and(on);
+        let mut watch = Watch::open(self.state, &self.inst, &page);
+        self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
+        let mut notes = Vec::new();
+        let mut outcome = match call.action.as_str() {
+            "fill" => self.fill(&call, &mut watch, &mut notes).await,
+            "batch" => self.batch(&call, &mut watch, &mut notes).await,
+            _ => self.step(call.clone(), &mut notes).await,
+        };
+        self.state.ext::<Watched>().0.store(false, Ordering::Relaxed);
+        let acts = ACTS.contains(&call.action.as_str()) || matches!(call.action.as_str(), "fill" | "batch");
+        if !look || !acts || fast {
+            return self.reply(outcome, notes.join("\n"));
+        }
+        let below = self.after(&page, before, &mut watch, &outcome, notes).await;
+        outcome.body.shift_remove("found");
+        self.reply(outcome, below)
+    }
+
+    /// Resolve the target, then run the action (or this layer's better
+    /// version of it).
+    async fn step(&self, mut call: Call, notes: &mut Vec<String>) -> Outcome {
+        if let Err(e) = self.aim(&mut call, notes).await {
+            return Outcome::failed(e);
+        }
+        match call.action.as_str() {
+            "wait" => self.wait(&call).await,
+            "find_text" => self.find_text(&call).await,
+            "scroll" => self.scroll(&call).await,
+            "select_dropdown" => self.select(&call, notes).await,
+            "input" if self.disabled(&call) => Outcome::failed("that field is disabled; nothing typed"),
+            _ => self.send(&call).await,
+        }
+    }
+
+    /// Wait for the page to come to rest and say what is different.
+    async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+        watch.settle(self.state).await;
+        let mut out = notes;
+        let mut same_tab = true;
+        if let Ok(now) = self.focused().await {
+            if now.target_id() != page.target_id() {
+                same_tab = false;
+                Watch::open(self.state, &self.inst, &now).arrive(self.state).await;
+            }
+        }
+        let mut looked = self.look().await;
+        let quiet = |l: &Result<(Arc<View>, Map<String, Value>), String>, before: &Option<Arc<View>>| match (l, before) {
+            (Ok((v, _)), Some(b)) => b.document == v.document && Change::between(b, v).is_empty(),
+            _ => false,
+        };
+        // Nothing yet: an effect can take a moment to start.
+        if outcome.ok && same_tab && quiet(&looked, &before) && watch.linger(self.state, PATIENCE).await {
+            looked = self.look().await;
+        }
+        out.extend(watch.facts(self.state).await);
+        for (id, url) in watch.new_tabs() {
+            let tab = crate::browser::session::tab_id(&id);
+            if self.inst.focused_target().as_deref() != Some(id.as_str()) {
+                out.push(format!("new tab {tab}: {} (switch{{tab_id}} to go there)", page::cap(&url, 120)));
+            }
+        }
+        let (v, body) = match looked {
+            Ok(x) => x,
+            Err(e) => {
+                if watch.dialogs.is_empty() {
+                    out.push(format!("({e})"));
+                }
+                return out.join("\n");
+            }
+        };
+        if let Some(n) = body.get("observer_note").and_then(|n| n.get("text")).and_then(Value::as_str) {
+            out.push(format!("observer note: {n}"));
+        }
+        if let Some(d) = body.get("last_dialog").filter(|d| truthy(d)) {
+            self.untold(d);
+        }
+        let before = if same_tab { before } else { self.inst.focused_target().and_then(|t| self.tab(&t).shown) };
+        self.shown(&v);
+        let around = outcome.body.get("found").and_then(Value::as_str).filter(|_| before.as_ref().is_some_and(|b| b.document == v.document));
+        out.push(match around.and_then(|t| near(&v, t)) {
+            Some(lines) => lines,
+            None => describe(before.as_deref(), &v, outcome.ok),
+        });
+        out.retain(|l| !l.is_empty());
+        out.join("\n")
+    }
+
+    /// `wait`: for something to appear or go, or just for a while.
+    async fn wait(&self, call: &Call) -> Outcome {
+        let seconds = call.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let text = |k: &str| call.params.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let (want, gone) = match (text("for"), text("gone")) {
+            (Some(t), _) => (t, false),
+            (None, Some(t)) => (t, true),
+            _ => {
+                let s = seconds.unwrap_or(3.0).clamp(0.0, 30.0);
+                tokio::time::sleep(Duration::from_secs_f64(s)).await;
+                return Outcome::done(format!("Waited {s} s"));
+            }
+        };
+        let limit = seconds.unwrap_or(10.0).clamp(0.0, 30.0);
+        let t0 = std::time::Instant::now();
+        loop {
+            let there = self.on_page(&want).await;
+            let s = t0.elapsed().as_secs_f64();
+            if there != gone {
+                return Outcome::done(format!("\"{want}\" {} after {s:.1} s", if gone { "went" } else { "appeared" }));
+            }
+            if s >= limit {
+                return Outcome::failed(format!("\"{want}\" {} within {limit} s", if gone { "did not go" } else { "did not appear" }));
+            }
+            let Ok(page) = self.focused().await else {
+                return Outcome::failed("the tab is gone");
+            };
+            let slice = Duration::from_secs_f64((limit - s).clamp(0.02, 0.5));
+            if watch::change_within(&page, slice).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    /// `read`: the rendered page's text.
+    async fn read_reply(&self, call: &Call) -> Reply {
+        let page = match self.focused().await {
+            Ok(p) => p,
+            Err(e) => return Reply::error(e),
+        };
+        let html = match page.evaluate(READ_JS).await {
+            Ok(v) => v.as_str().unwrap_or_default().to_string(),
+            Err(e) => return Reply::error(format!("could not read the page: {e}")),
+        };
+        let url = page.info().map(|t| t.url).unwrap_or_default();
+        let base = reqwest::Url::parse(&url).ok();
+        let all = call.params.get("all").is_some_and(on);
+        let mut e = crate::research::html::extract(&html, base.as_ref(), all);
+        // What counts as the main content can be a guess that misses.
+        if !all && e.text.chars().count() * 5 < e.full_len {
+            e = crate::research::html::extract(&html, base.as_ref(), true);
+        }
+        let num = |k: &str| call.params.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).map(|n| n as usize);
+        let query = call.params.get("query").and_then(Value::as_str).unwrap_or("");
+        let text = crate::tools::web::present_page(&e.text, query, num("offset"), num("limit"));
+        net::report_provenance(self.state, "GET /state", vec![url.clone()]);
+        let head = json!({"url": url, "title": e.title.unwrap_or_default()});
+        Reply { output: format!("{head}\n--- text ---\n{text}"), ..Reply::default() }
+    }
+}
+
+/// The document's HTML with open shadow roots and same-origin frames in
+/// place, and what is typed into its fields.
+const READ_JS: &str = r#"(() => {
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'svg', 'LINK', 'META']);
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const attrs = (e) => ['href', 'src', 'alt', 'title', 'role', 'id', 'class', 'colspan', 'aria-hidden']
+    .filter((a) => e.hasAttribute(a)).map((a) => ` ${a}="${esc(e.getAttribute(a)).replace(/"/g, '&quot;')}"`).join('');
+  const out = [];
+  const walk = (n) => {
+    if (n.nodeType === 3) { out.push(esc(n.data)); return; }
+    if (n.nodeType !== 1) { if (n.nodeType === 11 || n.nodeType === 9) n.childNodes.forEach(walk); return; }
+    if (skip.has(n.tagName)) return;
+    const t = n.tagName.toLowerCase();
+    if (n.checkVisibility && t !== 'html' && t !== 'body' && !n.checkVisibility() && getComputedStyle(n).display !== 'contents') return;
+    out.push(`<${t}${attrs(n)}>`);
+    if (t === 'iframe') { try { if (n.contentDocument && n.contentDocument.body) n.contentDocument.body.childNodes.forEach(walk); } catch (_) {} }
+    else if (n.shadowRoot) n.shadowRoot.childNodes.forEach(walk);
+    else if (t === 'slot' && n.assignedNodes().length) n.assignedNodes().forEach(walk);
+    else if (t === 'textarea' || t === 'input') out.push(esc(n.type === 'password' ? '' : n.value || ''));
+    else n.childNodes.forEach(walk);
+    out.push(`</${t}>`);
+  };
+  out.push('<html><head><title>' + esc(document.title) + '</title></head>');
+  if (document.body) walk(document.body);
+  return out.join('') + '</html>';
+})()"#;
+
+/// The lines around a text that was scrolled to.
+fn near(v: &View, text: &str) -> Option<String> {
+    let low = |s: &str| page::squash(s).to_lowercase();
+    let want: String = low(text).chars().take(80).collect();
+    let at = v.lines.iter().position(|l| low(&l.text).contains(&want))?;
+    let part = View { lines: v.lines[at.saturating_sub(4)..(at + 9).min(v.lines.len())].to_vec(), covered: Vec::new(), ..v.clone() };
+    Some(format!("--- around it ---\n{}", part.show(CHANGE_BUDGET)))
+}
+
+/// What the agent is told about the page after an action.
+fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
+    let whole = |why: &str| {
+        let pictures = if now.pictures { "\n(there is a canvas or video: shot shows it)" } else { "" };
+        format!("--- {why}: {} {} ---\n{}{pictures}", page::cap(&now.title, 80), page::cap(&now.url, 160), now.show(PAGE_BUDGET))
+    };
+    let Some(b) = before else { return whole("page") };
+    if b.document != now.document {
+        return whole("page");
+    }
+    let c = Change::between(b, now);
+    let mut out = String::new();
+    if b.url != now.url {
+        out.push_str(&format!("now at {}\n", page::cap(&now.url, 160)));
+    }
+    if c.lines.len() > 12 && c.lines.len() > 2 * c.kept {
+        // Next to nothing stayed: a new page in all but the document.
+        return out + &whole("page");
+    }
+    let same = c.is_empty() && out.is_empty();
+    if !c.is_empty() {
+        out.push_str(&format!("--- changes ---\n{}", c.show(CHANGE_BUDGET)));
+    }
+    let focus = |v: &View| v.lines.iter().find(|l| l.focused).cloned();
+    let new_focus = focus(now).filter(|f| focus(b).is_none_or(|g| g.index != f.index));
+    if let Some(f) = new_focus.filter(|f| !c.lines.iter().any(|l| l.index == f.index)) {
+        out.push_str(&format!("\nfocus is on [{}] {}", f.index.unwrap_or(0), page::cap(&f.text, 120)));
+    }
+    if (b.pages_above - now.pages_above).abs() > 0.02 {
+        out.push_str(&format!("\n({:.1} pages above, {:.1} below)", now.pages_above, now.pages_below));
+    }
+    if !now.covered.is_empty() && now.covered != b.covered {
+        out.push_str(&format!("\n({} controls are now behind what is on top)", now.covered.len()));
+    }
+    if same && ok && (b.pages_above - now.pages_above).abs() <= 0.02 {
+        let drawn = if now.pictures { "; the page has a canvas or video, which shot shows" } else { "" };
+        out = format!("no visible change in the page's text or controls{drawn}\n{}", out.trim());
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests;

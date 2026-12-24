@@ -267,6 +267,18 @@ impl App {
     fn handle_live(&mut self, key: crate::input::Key) -> Flow {
         let Some(View::Live(view)) = self.stack.last_mut() else { return Flow::Stay };
         let action = view.handle(key);
+        self.act(action)
+    }
+
+    /// Move a dictation in the live view on.
+    fn voice_tick(&mut self) -> Flow {
+        let Some(View::Live(view)) = self.stack.last_mut() else { return Flow::Stay };
+        let action = view.voice_tick();
+        self.act(action)
+    }
+
+    fn act(&mut self, action: live::Action) -> Flow {
+        let Some(View::Live(view)) = self.stack.last_mut() else { return Flow::Stay };
         if action != live::Action::Stay {
             view.save_draft();
         }
@@ -999,7 +1011,15 @@ fn run(mut app: App) {
         if CLOSE_REQUESTED.swap(false, Ordering::SeqCst) {
             break;
         }
-        let tick = if live { Duration::from_millis(100) } else { Duration::from_millis(150) };
+        let dictating = app.live_on_top().is_some_and(|v| v.dictating());
+        if dictating && app.voice_tick() == Flow::Quit {
+            break;
+        }
+        let tick = match (dictating, live) {
+            (true, _) => crate::dictate::FRAME,
+            (_, true) => Duration::from_millis(100),
+            _ => Duration::from_millis(150),
+        };
         let key = match crate::input::read_key(tick) {
             Ok(key) => key,
             Err(()) => break,
@@ -1021,7 +1041,7 @@ fn run(mut app: App) {
             continue;
         }
         // Ctrl+Z suspends from any view, as it does in the composer.
-        if key == crate::input::Key::Ctrl('z') {
+        if key == crate::input::Key::Ctrl('z') && !dictating {
             if screen.suspend() {
                 if mouse {
                     set_view_mouse(true);
@@ -1035,6 +1055,11 @@ fn run(mut app: App) {
             break;
         }
         dirty = true;
+    }
+    // Closed from outside, maybe while someone types or speaks: keep the
+    // draft, and give the keyboard back on this screen.
+    if let Some(View::Live(view)) = app.stack.last_mut() {
+        view.save_draft();
     }
     if mouse {
         set_view_mouse(false);

@@ -1,0 +1,6 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Drawer</title><script src=/task.js></script>
+</head><body data-site="Drawer"><main><h1>Settings</h1><button id=o>Open panel</button></main>
+<aside id=a hidden style="position:fixed;top:120px;left:-420px;width:400px;height:300px;background:#ffd;transition:left 900ms linear"><h2>Panel</h2><button id=s>Save settings</button><button id=x>Discard settings</button></aside>
+<script>$('#o').onclick=()=>{$('#a').hidden=false;requestAnimationFrame(()=>requestAnimationFrame(()=>{$('#a').style.left='700px'}))};
+$('#s').onclick=(e)=>{if(!e.isTrusted){report('untrusted');return}report('saved');$('#s').textContent='Settings saved'};$('#x').onclick=()=>report('discarded');</script></body>
+</html>

@@ -1,0 +1,54 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Untitled drawing</title>
+<style>[role=menubar]{display:flex;background:#f3f3f3;border:1px solid #ccc}[role=menuitem]{padding:6px 14px;cursor:default;position:relative;white-space:nowrap}[role=menuitem]:focus{background:#cde;outline:0}
+[role=menu]{position:absolute;background:#fff;border:1px solid #999;min-width:170px;z-index:4;left:0;top:100%}[role=menu] [role=menu]{left:100%;top:-1px}[role=menu][hidden]{display:none}</style></head>
+<body data-site="Sketchpad"><main><h1>Untitled drawing</h1><div id=bar role=menubar aria-label="Drawing"></div>
+<svg width=420 height=200 style="border:1px solid #ccc;margin-top:12px"><circle cx=120 cy=100 r=60 fill="#9cf"/></svg><p id=out role=status>Not saved yet</p></main>
+<script>
+const tree = [['File', ['New', 'Open', ['Export as', ['PNG image', 'SVG image', 'PDF document']], 'Print']], ['Edit', ['Undo', 'Redo']], ['View', ['Zoom in', 'Zoom out']]];
+function make(def, box) {
+  const [name, kids] = Array.isArray(def) ? def : [def];
+  const it = document.createElement('div');
+  it.setAttribute('role', 'menuitem');
+  it.tabIndex = -1;
+  it.append(document.createTextNode(name));
+  it.name = name;
+  box.append(it);
+  if (kids) {
+    it.setAttribute('aria-haspopup', 'menu');
+    it.setAttribute('aria-expanded', 'false');
+    it.menu = document.createElement('div');
+    it.menu.setAttribute('role', 'menu');
+    it.menu.setAttribute('aria-label', name);
+    it.menu.hidden = true;
+    for (const k of kids) make(k, it.menu);
+    it.append(it.menu);
+  }
+  return it;
+}
+const bar = $('#bar');
+for (const d of tree) make(d, bar);
+bar.firstChild.tabIndex = 0;
+const up = (it) => it.parentNode.closest('[role=menuitem]');
+const set = (it, v) => { it.menu.hidden = !v; it.setAttribute('aria-expanded', String(v)); };
+const closeAll = () => { for (const i of bar.querySelectorAll('[aria-expanded=true]')) set(i, false); };
+const openMenu = (it) => { for (const s of it.parentNode.children) if (s.menu && s !== it) set(s, false); set(it, true); it.menu.firstChild.focus(); };
+function choose(it) {
+  if (it.menu) { openMenu(it); return; }
+  closeAll();
+  report('command ' + it.name);
+  $('#out').textContent = 'Done: ' + it.name;
+}
+bar.addEventListener('click', (e) => { const it = e.target.closest('[role=menuitem]'); if (!it) return; if (up(it) || it.menu.hidden) choose(it); else closeAll(); });
+document.addEventListener('mousedown', (e) => { if (!bar.contains(e.target)) closeAll(); });
+bar.addEventListener('keydown', (e) => {
+  const it = e.target.closest('[role=menuitem]');
+  if (!it) return;
+  const sib = [...it.parentNode.children], at = sib.indexOf(it), go = (d) => sib[(at + d + sib.length) % sib.length].focus(), top = !up(it);
+  const keys = {
+    ArrowDown: () => top ? openMenu(it) : go(1), ArrowUp: () => top ? null : go(-1),
+    ArrowRight: () => top ? go(1) : it.menu && openMenu(it), ArrowLeft: () => { if (top) go(-1); else { const p = up(it); set(p, false); p.focus(); } },
+    Enter: () => choose(it), ' ': () => choose(it), Escape: () => { const p = up(it); closeAll(); (p || it).focus(); },
+  };
+  if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
+});
+</script></body></html>

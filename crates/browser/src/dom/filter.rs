@@ -176,7 +176,10 @@ pub fn create_simplified_tree(
     if node_type == TEXT_NODE {
         let n = tree.node(node);
         let visible = n.snapshot.is_some() && n.is_visible == Some(true);
-        if visible && py::len(py::strip(&n.node_value)) > 1 {
+        // One character is noise to browser-use; to a reader it is a quantity
+        // or a score. The engine's own text still leaves it out.
+        let least = if tree.list_disabled { 1 } else { 2 };
+        if visible && py::len(py::strip(&n.node_value)) >= least {
             return Some(simp.push(SimplifiedNode::new(node)));
         }
     }
@@ -532,6 +535,7 @@ mod tests {
         nodes.push(el("option", &[], vec![6]));
         nodes.push(text("MX"));
         let t = DomTree {
+            list_disabled: false,
             nodes,
             root: Some(0),
         };
@@ -548,6 +552,7 @@ mod tests {
             nodes.push(el("option", &[("value", &format!("{i}"))], vec![]));
         }
         let t = DomTree {
+            list_disabled: false,
             nodes,
             root: Some(0),
         };
@@ -560,6 +565,7 @@ mod tests {
     #[test]
     fn compound_components_follow_types() {
         let mut t = DomTree {
+            list_disabled: false,
             nodes: vec![el("input", &[("type", "range"), ("min", "x")], vec![])],
             root: Some(0),
         };
@@ -569,6 +575,7 @@ mod tests {
         assert_eq!(t.nodes[0].compound_children[0].valuemin, Some(PyNum::Float(0.0)));
         // date types add nothing and set no flag.
         let mut t = DomTree {
+            list_disabled: false,
             nodes: vec![el("input", &[("type", "date")], vec![])],
             root: Some(0),
         };
@@ -577,6 +584,7 @@ mod tests {
         assert!(!s.is_compound_component);
         // select needs AX children.
         let mut t = DomTree {
+            list_disabled: false,
             nodes: vec![el("select", &[], vec![])],
             root: Some(0),
         };

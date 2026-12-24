@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Setup</title><script src=/task.js></script>
+</head><body data-site="Setup"><main id=m></main>
+<script>const a=[];const steps=[['Team name','Next step'],['Team size','Next step'],['Workspace address','Finish setup']];let i=0;function draw(){const [l,b]=steps[i];$('#m').innerHTML=`<h1>Step ${i+1} of 3</h1><label for=x>${l}</label><input id=x aria-label="${l}"><button id=n>${b}</button>`;$('#n').onclick=()=>{a.push($('#x').value);i++;if(i<3)setTimeout(draw,150);else{report(a.join('|'));$('#m').innerHTML='<h1>All set</h1>'}}}draw();</script></body>
+</html>

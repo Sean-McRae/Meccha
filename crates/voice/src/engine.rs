@@ -1,0 +1,444 @@
+//! The real engine: one session is two threads. One records and must never
+//! wait for anything; the other turns the sound into text as fast as the
+//! machine allows. Sound queues up between them, so a slow or busy machine
+//! delays the text but loses none of it.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use super::capture::{self, Heard, Source};
+use super::condition::Condition;
+use super::error::{ErrorKind, VoiceError};
+use super::features::RATE;
+use super::live::{Dictation, Listener};
+use super::model::{Error, Request, SpeechModel};
+use super::recognizer::Recognizer;
+use super::settings::Settings;
+use super::sound::{level, OneChannel, Resampler, LEVEL};
+use super::vad::{Memory, SpeechDetector, FRAME};
+use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Output, Readiness, State, Transcript};
+
+/// Recording goes on this long after stop: people press the key while the
+/// last syllable is still in the air.
+const TAIL: Duration = Duration::from_millis(250);
+/// Nobody has spoken for this long: the microphone does not stay open.
+const ABANDONED: Duration = Duration::from_secs(300);
+/// The model leaves memory after this long without use.
+const KEEP_LOADED: Duration = Duration::from_secs(600);
+/// The memory the model needs while it works.
+const MEMORY: u64 = 1 << 30;
+
+/// Probability of speech in the next [`FRAME`] samples.
+pub type Detector = Box<dyn FnMut(&[f32]) -> f32 + Send>;
+
+/// What the engine needs from the outside; tests replace it.
+pub trait Parts: Send + Sync {
+    fn readiness(&self) -> Readiness;
+    fn microphones(&self) -> Result<Vec<Microphone>, VoiceError>;
+    /// The microphone the person chose earlier.
+    fn preferred(&self) -> Option<String> {
+        None
+    }
+    fn open(&self, microphone: Option<&str>) -> Result<Box<dyn Source>, VoiceError>;
+    fn detector(&self) -> Result<Detector, VoiceError>;
+    /// May take seconds the first time.
+    fn listener(&self, options: &Listen) -> Result<Box<dyn Listener>, VoiceError>;
+    fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool);
+}
+
+pub struct Engine<P>(pub P);
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn recognition(error: Error) -> VoiceError {
+    // A server already said what is wrong and what to do.
+    let error = match error.downcast::<VoiceError>() {
+        Ok(error) => return *error,
+        Err(error) => error,
+    };
+    VoiceError::new(ErrorKind::Internal, format!("The speech model stopped ({error})"), "Start voice again; if this repeats, run `meccha update`")
+}
+
+/// Sound on its way from the recording thread to the recognizing one.
+#[derive(Default)]
+struct Queue {
+    sound: Vec<f32>,
+    speech: Vec<bool>,
+    /// The microphone is closed; nothing more will come.
+    closed: bool,
+    /// Why it closed, when nobody asked for that.
+    error: Option<VoiceError>,
+    /// The session has its final event.
+    finished: bool,
+}
+
+/// Ends the recording thread when recognizing is over, also by a panic.
+struct Finish<'a>(&'a Output, &'a Mutex<Queue>);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        locked(self.1).finished = true;
+        self.0.stop();
+    }
+}
+
+/// Closes the microphone, and returns once it is closed.
+fn close(out: &Output, queue: &Mutex<Queue>) {
+    out.stop();
+    while !locked(queue).closed {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl<P: Parts> Backend for Engine<P> {
+    fn readiness(&self) -> Readiness {
+        self.0.readiness()
+    }
+
+    fn warm_up(&self) {
+        if self.0.readiness() == Readiness::Ready {
+            let _ = self.0.listener(&Listen::default());
+        }
+    }
+
+    fn microphones(&self) -> Result<Vec<Microphone>, VoiceError> {
+        self.0.microphones()
+    }
+
+    fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool) {
+        self.0.download(progress);
+    }
+
+    fn listen(&self, options: Listen, out: &Output) {
+        match self.0.readiness() {
+            Readiness::Ready => {}
+            Readiness::Unavailable(error) => return out.fail(error, String::new()),
+            Readiness::NeedsModel(offer) => {
+                let message = format!("{} is not on this machine yet", offer.name);
+                return out.fail(VoiceError::new(ErrorKind::ModelMissing, message, "Download it first"), String::new());
+            }
+        }
+        out.send(Event::State(State::Preparing));
+        let queue = Mutex::new(Queue::default());
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // Whatever happens here, the other thread must learn that no
+                // more sound comes.
+                let run = std::panic::AssertUnwindSafe(|| self.record(&options, out, &queue));
+                let result = std::panic::catch_unwind(run)
+                    .unwrap_or_else(|_| Err(VoiceError::new(ErrorKind::Internal, "Recording stopped unexpectedly", "Start voice again")));
+                {
+                    let mut queue = locked(&queue);
+                    queue.closed = true;
+                    queue.error = result.err();
+                }
+                // Cancelling is answered at once, even while the model is in
+                // the middle of something.
+                while !out.cancelled() && !locked(&queue).finished {
+                    out.wait(Duration::from_millis(20));
+                }
+                if out.cancelled() {
+                    out.send(Event::Cancelled);
+                }
+            });
+            let _finish = Finish(out, &queue);
+            self.recognize(&options, out, &queue);
+        });
+    }
+}
+
+impl<P: Parts> Engine<P> {
+    /// Records until stop, cancel, long silence, or a microphone that is gone
+    /// for good. The microphone is closed when this returns or panics.
+    fn record(&self, options: &Listen, out: &Output, queue: &Mutex<Queue>) -> Result<(), VoiceError> {
+        // The microphone first: what is said while the detector loads waits
+        // in the sound system.
+        let mut source = self.0.open(options.microphone.clone().or_else(|| self.0.preferred()).as_deref())?;
+        let mut detector = self.0.detector()?;
+        out.send(Event::State(State::Listening));
+        let mut condition = Condition::new(source.name());
+        let mut channel = OneChannel::default();
+        let mut resampler = Resampler::new(source.rate());
+        let (mut levels, mut frames): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        // Speech starts at once and ends after a moment without it, so the
+        // state does not flicker between words.
+        let (mut speaking, mut quiet, mut spoken) = (false, Duration::ZERO, false);
+        let frame_time = Duration::from_secs_f64(FRAME as f64 / RATE as f64);
+        let mut ending: Option<Instant> = None;
+        loop {
+            if out.cancelled() {
+                return Ok(());
+            }
+            if out.stopped() || quiet >= ABANDONED || (spoken && options.stop_after_silence.is_some_and(|limit| quiet >= limit)) {
+                let end = *ending.get_or_insert_with(|| Instant::now() + if out.stopped() { TAIL } else { Duration::ZERO });
+                if Instant::now() >= end {
+                    break;
+                }
+            }
+            let new = match source.read() {
+                Ok(Heard::Sound(sound)) => resampler.push(&channel.take(&sound, source.channels())),
+                Ok(other) => {
+                    condition.happened(&other, Instant::now());
+                    Vec::new()
+                }
+                Err(error) => {
+                    // Go on with whatever microphone there is now.
+                    let Some(next) = self.reopen(out) else { return Err(error) };
+                    source = next;
+                    let rest = resampler.finish();
+                    resampler = Resampler::new(source.rate());
+                    channel = OneChannel::default();
+                    condition.happened(&Heard::Moved(source.name().to_string()), Instant::now());
+                    rest
+                }
+            };
+            levels.extend_from_slice(&new);
+            for part in levels.chunks_exact(LEVEL) {
+                let level = level(part, speaking);
+                out.level(level);
+                condition.hear(part, speaking, Instant::now());
+            }
+            levels.drain(..levels.len() - levels.len() % LEVEL);
+            if let Some(notice) = condition.change(Instant::now()) {
+                out.send(Event::Notice(notice));
+            }
+            frames.extend_from_slice(&new);
+            let whole = frames.len() - frames.len() % FRAME;
+            let mut speech = Vec::with_capacity(whole / FRAME);
+            for frame in frames[..whole].chunks_exact(FRAME) {
+                let probability = detector(frame);
+                speech.push(probability > super::live::SPEECH);
+                quiet = if probability > super::live::SPEECH { Duration::ZERO } else { quiet + frame_time };
+                let now = probability > 0.5 || (speaking && quiet < Duration::from_millis(350));
+                if now != speaking {
+                    speaking = now;
+                    spoken |= now;
+                    out.send(Event::State(if now { State::Speech } else { State::Listening }));
+                }
+            }
+            if whole > 0 {
+                let mut queue = locked(queue);
+                queue.sound.extend(frames.drain(..whole));
+                queue.speech.extend(speech);
+            }
+        }
+        drop(source);
+        frames.extend(resampler.finish());
+        if !frames.is_empty() {
+            frames.resize(frames.len().next_multiple_of(FRAME), 0.0);
+            let speech = frames.chunks_exact(FRAME).map(|f| detector(f) > super::live::SPEECH).collect::<Vec<_>>();
+            let mut queue = locked(queue);
+            queue.sound.extend(frames);
+            queue.speech.extend(speech);
+        }
+        Ok(())
+    }
+
+    /// After the microphone failed: the default one, if it comes back soon.
+    fn reopen(&self, out: &Output) -> Option<Box<dyn Source>> {
+        for _ in 0..10 {
+            if out.stopped() {
+                return None;
+            }
+            if let Ok(source) = self.0.open(None) {
+                return Some(source);
+            }
+            out.wait(Duration::from_millis(300));
+        }
+        None
+    }
+
+    fn recognize(&self, options: &Listen, out: &Output, queue: &Mutex<Queue>) {
+        let mut dictation = match self.0.listener(options) {
+            Ok(listener) => Dictation::new(listener),
+            Err(error) => {
+                close(out, queue);
+                if !out.cancelled() {
+                    out.fail(error, String::new());
+                }
+                return;
+            }
+        };
+        let mut samples = 0;
+        loop {
+            let (sound, speech, closed) = {
+                let mut queue = locked(queue);
+                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), queue.closed)
+            };
+            if out.cancelled() {
+                return;
+            }
+            samples += sound.len();
+            let idle = sound.is_empty();
+            dictation.add(&sound, &speech);
+            if closed {
+                break;
+            }
+            match dictation.work() {
+                Ok(true) => out.send(Event::Text(dictation.shown().clone())),
+                Ok(false) if idle => std::thread::sleep(Duration::from_millis(10)),
+                Ok(false) => {}
+                Err(error) => {
+                    close(out, queue);
+                    return out.fail(recognition(error), dictation.shown().text());
+                }
+            }
+        }
+        out.send(Event::State(State::Finishing));
+        let live = dictation.shown().text();
+        let words = dictation.finish();
+        if out.cancelled() {
+            return;
+        }
+        let ended = locked(queue).error.take();
+        match (words, ended) {
+            (Err(error), _) => out.fail(recognition(error), live),
+            (Ok(words), Some(error)) => out.fail(error, words.iter().map(|w| w.text.as_str()).collect()),
+            (Ok(words), None) => out.send(Event::Final(Transcript {
+                text: words.iter().map(|w| w.text.as_str()).collect(),
+                words,
+                recorded: Duration::from_secs_f64(samples as f64 / RATE as f64),
+            })),
+        }
+    }
+}
+
+// ── The real parts ──────────────────────────────────────────────────────
+
+/// This machine's microphones and the downloaded model, or the person's own
+/// transcription server.
+pub struct Local {
+    settings: Result<Settings, VoiceError>,
+    models: PathBuf,
+    loaded: Arc<Mutex<Loaded>>,
+}
+
+#[derive(Default)]
+struct Loaded {
+    model: Option<Arc<SpeechModel>>,
+    used: Option<Instant>,
+}
+
+impl Local {
+    pub fn new() -> Local {
+        Local { settings: Settings::load(), models: env::model_folder(), loaded: Arc::default() }
+    }
+
+    /// What has to be here: everything, or with a server only the detector,
+    /// which always runs on this machine.
+    fn package(&self) -> &'static download::Package {
+        match &self.settings {
+            Ok(Settings { server: Some(_), .. }) => &download::HEARING,
+            _ => &download::SPEECH,
+        }
+    }
+
+    fn model(&self) -> Result<Arc<SpeechModel>, VoiceError> {
+        let mut loaded = locked(&self.loaded);
+        loaded.used = Some(Instant::now());
+        self.unload_later();
+        if let Some(model) = &loaded.model {
+            return Ok(model.clone());
+        }
+        if let Some(free) = free_memory().filter(|free| *free < MEMORY) {
+            return Err(VoiceError::new(
+                ErrorKind::NoRoom,
+                format!("The speech model needs about 1 GB of memory, and {} is free", download::size_text(free)),
+                "Close something large, then try again",
+            ));
+        }
+        let folder = download::SPEECH.folder(&self.models);
+        let model = SpeechModel::load(&folder, download::ENCODER, download::DECODER).map_err(|e| self.damaged(e))?;
+        Ok(loaded.model.insert(Arc::new(model)).clone())
+    }
+
+    fn damaged(&self, error: Error) -> VoiceError {
+        let folder = self.package().folder(&self.models);
+        VoiceError::new(ErrorKind::ModelDamaged, format!("The speech model cannot be loaded ({error})"), format!("Remove {} and download it again", folder.display()))
+    }
+
+    /// Gives the memory back once voice has not been used for a while.
+    fn unload_later(&self) {
+        let loaded = self.loaded.clone();
+        super::spawn("voice-unload", move || {
+            std::thread::sleep(KEEP_LOADED);
+            let mut loaded = locked(&loaded);
+            if loaded.used.is_some_and(|used| used.elapsed() >= KEEP_LOADED) {
+                loaded.model = None;
+            }
+        });
+    }
+}
+
+/// Memory that can be used without harm, where the system tells.
+fn free_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    Some(line.trim().trim_end_matches(" kB").parse::<u64>().ok()? * 1024)
+}
+
+impl Parts for Local {
+    fn readiness(&self) -> Readiness {
+        match &self.settings {
+            Err(error) => Readiness::Unavailable(error.clone()),
+            Ok(settings) => {
+                if let Some(Err(error)) = settings.server.as_ref().map(server::check) {
+                    return Readiness::Unavailable(error);
+                }
+                let package = self.package();
+                if package.installed(&self.models) {
+                    Readiness::Ready
+                } else {
+                    Readiness::NeedsModel(package.offer(&self.models))
+                }
+            }
+        }
+    }
+
+    fn microphones(&self) -> Result<Vec<Microphone>, VoiceError> {
+        capture::list(&env::var)
+    }
+
+    fn preferred(&self) -> Option<String> {
+        self.settings.as_ref().ok()?.microphone.clone()
+    }
+
+    fn open(&self, microphone: Option<&str>) -> Result<Box<dyn Source>, VoiceError> {
+        capture::open(microphone, &env::var)
+    }
+
+    fn detector(&self) -> Result<Detector, VoiceError> {
+        let path = self.package().folder(&self.models).join(download::DETECTOR);
+        let detector = SpeechDetector::load(&path).map_err(|e| self.damaged(e))?;
+        let mut memory = Memory::default();
+        // If it ever fails, treat everything as speech: nothing is lost.
+        Ok(Box::new(move |frame| detector.hear(&mut memory, frame).unwrap_or(1.0)))
+    }
+
+    fn listener(&self, options: &Listen) -> Result<Box<dyn Listener>, VoiceError> {
+        let settings = self.settings.clone()?;
+        let language = options.language.clone().or(settings.language.clone());
+        if let Some(server) = &settings.server {
+            return Ok(Box::new(server::Remote::new(server, language)?));
+        }
+        let model = self.model()?;
+        if let Some(code) = language.as_deref().filter(|code| !model.vocabulary.languages().any(|l| l == *code)) {
+            let known = model.vocabulary.languages().collect::<Vec<_>>().join(", ");
+            return Err(VoiceError::new(
+                ErrorKind::Settings,
+                format!("The speech model does not know the language \"{code}\""),
+                format!("Choose one of {known}, or set up a transcription server that knows it"),
+            ));
+        }
+        let request = Request { language, clean: settings.fillers == Some(false) };
+        let vocabulary = settings.vocabulary.iter().chain(&options.vocabulary).cloned().collect();
+        Ok(Box::new(Recognizer::new(model, request, vocabulary)))
+    }
+
+    fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool) {
+        self.package().fetch(&self.models, progress);
+    }
+}

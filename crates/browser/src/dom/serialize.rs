@@ -615,6 +615,7 @@ mod tests {
 
         fn render(self) -> String {
             let tree = DomTree {
+                list_disabled: false,
                 nodes: self.nodes,
                 root: Some(0),
             };

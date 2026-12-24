@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Mail</title><script src=/task.js></script>
+</head><body data-site="Mail"><main id=m><h1>Inbox</h1><button id=o>Open message from Rosa</button></main>
+<script>$('#o').onclick=async()=>{history.pushState({},'','?task='+TASK+'&view=msg');$('#m').innerHTML='<p>Loading…</p>';const r=await fetch('/slow?ms=900&body='+encodeURIComponent(JSON.stringify({t:'The meeting moved to room 4B.'})));const j=await r.json();$('#m').innerHTML=`<h1>From Rosa</h1><p>${j.t}</p><button id=a>Archive message</button>`;$('#a').onclick=()=>{report('archived');$('#m').innerHTML='<h1>Inbox</h1><p>Message archived</p>'}};</script></body>
+</html>

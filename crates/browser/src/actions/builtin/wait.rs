@@ -1,5 +1,6 @@
-//! `wait`: sleeps `min(max(seconds - 1, 0), 30)` (one second less
-//! than asked, capped at 30; it does not dispatch `WaitEvent`).
+//! `wait`: sleeps the seconds asked for, at most 30, and says how
+//! long it was. (browser-use sleeps one second less, for its own model's
+//! thinking time, and reports the full number.)
 
 use super::{bu_action, spec};
 use crate::actions::common::{memory_result, BuResult};
@@ -20,8 +21,8 @@ bu_action!(Wait, "wait", "Wait for x seconds.", PARAMS, false, wait);
 /// browser-use: Tools.wait
 async fn wait(_ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let seconds = p.get("seconds").map(|v| v.as_i64().unwrap_or(i64::MAX)).unwrap_or(3);
-    let actual = (seconds.saturating_sub(1)).clamp(0, 30);
-    let memory = format!("Waited for {} seconds", p.get("seconds").map(|v| v.to_string()).unwrap_or("3".into()));
+    let actual = seconds.clamp(0, 30);
+    let memory = format!("Waited for {actual} seconds");
     tokio::time::sleep(Duration::from_secs(actual as u64)).await;
     Ok(memory_result(memory.clone(), memory))
 }

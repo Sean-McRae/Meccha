@@ -65,6 +65,8 @@ pub(super) struct LiveView {
     scrolled_at: Option<Instant>,
     /// How far the transcript can scroll up (from the last frame).
     max_scroll: usize,
+    /// The dictation into the draft, while one runs.
+    voice: Option<crate::dictate::Dictation>,
     /// `· Since you last looked (14m) · 23 tool calls · …`, under the header.
     since: Option<String>,
 }
@@ -108,13 +110,46 @@ impl LiveView {
             cwd: cwd.to_path_buf(),
             scrolled_at: None,
             max_scroll: 0,
+            voice: None,
             since: take_since_note(&record.id),
         }
     }
 
     /// Keep the draft for when this agent is viewed again.
-    pub(super) fn save_draft(&self) {
+    pub(super) fn save_draft(&mut self) {
+        // Closed from outside while someone speaks: keep the words so far.
+        if let Some(voice) = self.voice.take() {
+            crate::dictate::words::insert(&mut self.editor, &voice.words_so_far());
+        }
         crate::agent_control::set_draft(&self.id, &self.editor.text, self.editor.cursor);
+    }
+
+    /// Someone is speaking into the draft.
+    pub(super) fn dictating(&self) -> bool {
+        self.voice.is_some()
+    }
+
+    /// Move a running dictation on.
+    pub(super) fn voice_tick(&mut self) -> Action {
+        match crate::dictate::tick(&mut self.voice, &mut self.editor) {
+            Some(ended) => self.voice_ended(ended),
+            None => Action::Stay,
+        }
+    }
+
+    fn voice_ended(&mut self, ended: crate::dictate::Ended) -> Action {
+        let before = self.editor.text.clone();
+        for key in ended.keys {
+            let action = self.handle(key);
+            if action != Action::Stay {
+                return action;
+            }
+        }
+        crate::dictate::note_follows(&before, &self.editor.text);
+        if ended.send {
+            return self.handle(Key::Enter);
+        }
+        Action::Stay
     }
 
     fn running(&self) -> bool {
@@ -135,7 +170,7 @@ impl LiveView {
 
     /// True while the view needs redrawing on its own (spinner, live rows).
     pub(super) fn animating(&self) -> bool {
-        self.running() || self.armed.is_some()
+        self.running() || self.armed.is_some() || self.voice.is_some()
     }
 
     // ── Drawing ──
@@ -172,17 +207,24 @@ impl LiveView {
             Some(Ending::Interrupted) => "This agent was interrupted",
             Some(Ending::Finished { .. }) => "This agent has finished",
         };
-        let composer = crate::render::turn_composer_with(
-            placeholder,
-            &self.editor.text,
-            queued,
-            width,
-            width,
-            color,
-            Some(&hint),
-            running && !self.focus,
-            self.editor.cursor,
-        );
+        let shown = match &self.voice {
+            Some(voice) => voice.shown(&self.editor),
+            None => crate::dictate::words::Shown::of(&self.editor),
+        };
+        let draft = crate::render::Draft {
+            shown: &shown,
+            listening: self.voice.as_ref().is_some_and(|v| v.open()),
+            least_rows: self.voice.as_ref().map_or(0, |v| v.steady_rows(crate::render::draft_rows(&shown.text, shown.cursor, width), width)),
+        };
+        let mut composer = crate::render::turn_composer(placeholder, draft, queued, width, width, color, Some(&hint), running && !self.focus);
+        let status = match &self.voice {
+            Some(voice) => Some(voice.rows(width, None, color)),
+            None => crate::dictate::status::after_rows(&self.editor.text, &self.editor.doubts, None, width, color).filter(|_| !self.focus),
+        };
+        if let Some(status) = status {
+            composer.pop();
+            composer.extend(status);
+        }
         // The agent panel: up to two fifths of the screen, as in the main view.
         let room = avail.saturating_sub(composer.len() + 2);
         let mut panel_rows = Vec::new();
@@ -328,10 +370,18 @@ impl LiveView {
     // ── Keys ──
 
     pub(super) fn handle(&mut self, key: Key) -> Action {
+        let running = self.running();
+        if self.voice.is_some() || (running && key == Key::Ctrl(crate::dictate::TALK)) {
+            self.focus = false;
+            match crate::dictate::feed(&mut self.voice, &key, &mut self.editor) {
+                crate::dictate::Fed::Pass => {}
+                crate::dictate::Fed::Used => return Action::Stay,
+                crate::dictate::Fed::Ended(ended) => return self.voice_ended(ended),
+            }
+        }
         if self.focus {
             return self.panel_key(key);
         }
-        let running = self.running();
         let empty = self.editor.text.is_empty();
         if key != Key::Ctrl('c') {
             self.armed = None;
@@ -386,8 +436,9 @@ impl LiveView {
             Key::End if empty => self.scroll = 0,
             Key::Left | Key::BackTab if empty => return Action::Switch(-1),
             Key::Right | Key::Tab if empty => return Action::Switch(1),
+            Key::Tab => self.editor.next_doubt(),
             Key::Mouse { button, row, press, .. } => return self.mouse(button, row, press),
-            Key::CursorPos { .. } | Key::Unknown | Key::Tab | Key::BackTab => {}
+            Key::CursorPos { .. } | Key::Unknown | Key::Release(_) | Key::BackTab => {}
             key if running => {
                 if !crate::input::composer_edit(&mut self.editor, &key, &self.cwd) {
                     let _ = self.editor.apply(&key);

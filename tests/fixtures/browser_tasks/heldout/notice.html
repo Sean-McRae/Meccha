@@ -1,0 +1,22 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>New notice</title>
+<style>#tb{border:1px solid #999;border-bottom:0;background:#f4f4f4;padding:4px;width:560px;box-sizing:border-box}#tb div{display:inline-block;width:28px;text-align:center;cursor:pointer;padding:3px}#tb div.on{background:#bcd}
+#ed{border:1px solid #999;min-height:130px;width:560px;box-sizing:border-box;padding:10px}#ed:empty::before{content:attr(data-ph);color:#888}</style></head>
+<body data-site="Allotment Society"><main><h1>New notice</h1><div id=tb role=toolbar aria-label="Formatting"><div title="Bold" data-c=bold><b>B</b></div><div title="Italic" data-c=italic><i>I</i></div><div title="Underline" data-c=underline><u>U</u></div><div title="Bulleted list" data-c=insertUnorderedList>•</div></div>
+<div id=ed contenteditable=true role=textbox aria-multiline=true aria-label="Notice text" data-ph="Write your notice"></div>
+<p id=n>0 characters</p><button id=pin>Pin notice</button><p id=out role=status></p></main>
+<script>
+const ed = $('#ed'), tools = document.querySelectorAll('#tb div');
+const sync = () => { for (const t of tools) t.classList.toggle('on', document.activeElement === ed && document.queryCommandState(t.dataset.c)); };
+for (const t of tools) {
+  t.addEventListener('mousedown', (e) => e.preventDefault());
+  t.addEventListener('click', () => { ed.focus(); document.execCommand(t.dataset.c); sync(); });
+}
+document.addEventListener('selectionchange', sync);
+let text = '';
+ed.addEventListener('input', () => { text = ed.innerText.trim(); $('#n').textContent = text.length + ' characters'; });
+$('#pin').addEventListener('click', () => {
+  const pick = (s) => [...ed.querySelectorAll(s)].map((x) => x.textContent).join('').trim();
+  report([text, 'bold:' + pick('b,strong'), 'italic:' + pick('i,em')].join('|').replace(/\s+/g, ' '));
+  $('#out').textContent = 'Notice pinned';
+});
+</script></body></html>

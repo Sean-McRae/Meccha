@@ -12,13 +12,14 @@
 //!   fields (the indexed DOM) printed raw below it; a screenshot, diff
 //!   heatmap or saved image goes to the model as a picture.
 
-use crate::browser::control::docs::{stream_op_doc, BROWSE_CONTRACT, STREAM_OPS};
+use crate::browser::control::docs::{stream_op_doc, BROWSE_CONTRACT, GUIDE, STREAM_OPS};
 use crate::browser::control::lock::{heartbeat_interval_s, owner_lock_middleware};
 use crate::browser::control::act::{action_docs, registry};
 use crate::browser::control::{ActionRegistry, ControlState, Daemon, Wiring};
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request, Response, ROUTES};
 use crate::browser::net::{self, Provenance};
+use crate::pilot::OWN;
 use crate::browser::session::Browser;
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
@@ -331,7 +332,8 @@ impl Hub {
             Err(e) => return Reply::error(e),
         };
         if call.action == "help" {
-            return Reply::text(help_text(registry(self.state()).as_ref()));
+            let about = ["about", "topic", "name", "action"].iter().find_map(|k| call.params.get(*k).and_then(Value::as_str)).unwrap_or("");
+            return Reply::text(help(registry(self.state()).as_ref(), about));
         }
         let _turn = self.turn.lock().await;
         self.provenance.lock().unwrap().clear();
@@ -352,6 +354,12 @@ impl Hub {
         // With no session the tree's owner starts it; with one, the caller
         // speaks for itself (a co-driver may not restart or end it).
         let speaker = if call.action == "start" && !had_session { client.owner.clone() } else { client.id.clone() };
+        if crate::pilot::handles(&call) {
+            let mut reply = crate::pilot::run(&self.daemon, &speaker, &call).await;
+            self.keep_tab(&client.id);
+            reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+            return reply;
+        }
         let resp = match call.action.as_str() {
             "stream" => self.stream_op(&speaker, &call).await,
             _ => self.send(call.request(&speaker)).await,
@@ -367,15 +375,21 @@ impl Hub {
             if let Some(b) = self.beat.lock().unwrap().take() {
                 b.abort();
             }
-        } else if self.tab_of(&client.id).is_some() {
-            // `switch`/`navigate{new_tab}` move this client's tab.
-            if let Some(t) = self.state().instance().and_then(|i| i.focused_target()) {
-                self.set_tab(&client.id, t);
-            }
+        } else {
+            self.keep_tab(&client.id);
         }
         let mut reply = Reply::from_response(&resp);
         reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
         reply
+    }
+
+    /// `switch`, `navigate{new_tab}` and popups move this client's tab.
+    fn keep_tab(&self, client: &str) {
+        if self.tab_of(client).is_some() {
+            if let Some(t) = self.state().instance().and_then(|i| i.focused_target()) {
+                self.set_tab(client, t);
+            }
+        }
     }
 
     /// `stream` in-process: the stream package's op handler behind the
@@ -478,11 +492,61 @@ pub fn parse_call(input: &Value) -> Result<Call, String> {
             params.entry(k).or_insert(v);
         }
     }
+    let action = usual_name(&action, &mut params);
     Ok(Call {
         action,
         params,
         timeout: input.get("timeout").filter(|v| !v.is_null()).cloned(),
     })
+}
+
+/// Names other browser tools use for the same action, so a model that knows
+/// them need not be told ours. Resolved here, before anything (permissions,
+/// the egress gate, the daemon) looks at the call. The same goes for the
+/// names of parameters, whichever name the action was called by.
+fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
+    let rename = |params: &mut Map<String, Value>, from: &str, to: &str| {
+        if !params.contains_key(to) {
+            if let Some(v) = params.shift_remove(from) {
+                params.insert(to.into(), v);
+            }
+        }
+    };
+    let known = match action {
+        "goto" | "go_to_url" | "open" => "navigate",
+        "back" => "go_back",
+        "type" | "type_text" | "input_text" => "input",
+        "press" | "press_key" => "send_keys",
+        "hover" => "mouse_move",
+        "select" | "select_option" => "select_dropdown",
+        "drag" => "mouse_drag",
+        "upload" => "upload_file",
+        "fill_form" => "fill",
+        "snapshot" | "read_page" => "state",
+        "get_page_text" => "read",
+        "wait_for" => "wait",
+        "scroll_to" => "find_text",
+        other => other,
+    };
+    match known {
+        "send_keys" => rename(params, "key", "keys"),
+        "input" => rename(params, "value", "text"),
+        "select_dropdown" => {
+            rename(params, "option", "text");
+            rename(params, "value", "text");
+        }
+        "wait" => {
+            rename(params, "text", "for");
+            rename(params, "time", "seconds");
+        }
+        "js" | "evaluate" => rename(params, "script", "code"),
+        _ => {}
+    }
+    if matches!(known, "click" | "input" | "select_dropdown" | "upload_file" | "mouse_move") && !params.contains_key("index") {
+        rename(params, "element", "target");
+        rename(params, "ref", "target");
+    }
+    known.to_string()
 }
 
 /// The endpoint a tool action names, if any (`state` -> GET /state).
@@ -572,7 +636,7 @@ impl Reply {
         }
     }
 
-    fn error(s: String) -> Reply {
+    pub(crate) fn error(s: String) -> Reply {
         Reply {
             output: s,
             is_error: true,
@@ -735,7 +799,9 @@ pub async fn browser_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 /// Observe only; the reply is unchanged. (Every Browser result is also
 /// third-party for `evidence::untrusted_tool`.)
 fn note_provenance(ctx: &ToolContext, input: &Value, reply: &Reply) {
-    if reply.provenance.is_empty() || reply.is_error {
+    // A failure that quotes the page (what covers a button, what else is
+    // there) is as much its words as a success.
+    if reply.provenance.is_empty() {
         return;
     }
     ctx.state.memory.taint();
@@ -747,7 +813,7 @@ fn note_provenance(ctx: &ToolContext, input: &Value, reply: &Reply) {
         if !seen.insert(source.clone()) {
             continue;
         }
-        let mut o = crate::evidence::observe("", TOOL_NAME, input, &reply.output, false, &ctx.cwd, &|_| true);
+        let mut o = crate::evidence::observe("", TOOL_NAME, input, &reply.output, reply.is_error, &ctx.cwd, &|_| true);
         o.untrusted = true;
         o.source = source;
         o.content = Some(content.clone());
@@ -778,28 +844,102 @@ fn sig((name, params): &(String, String)) -> String {
     }
 }
 
-/// The tool description: browse.md's opening in brief and every endpoint,
+/// The tool description: how to use it in a few lines, then every endpoint,
 /// action and stream op by name. It goes out with every request, so it
-/// stays small; `help` has the parameters and everything else.
+/// stays small; `help` has the rest.
 pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut d = String::from(
-        "Drive a real Chrome (stealth, trusted CDP input) on the web. `action`: an endpoint or action name; \
-         `params`: its fields; `timeout`: seconds. Starts on first use, shared by this process; each subagent \
-         gets its own tab. Read the page with state, act on its [index] numbers, look with shot (the image is \
-         shown to you). Call action \"help\" first: every parameter, the gotchas and recovery.\n\nEndpoints: ",
+        "Drive a real Chrome. navigate{url} shows the page: [index] per control. Act by index, or target: a description: \
+         click{target:\"Save\"}, input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. Each \
+         action replies with what changed on the page. shot for pictures. help{about:NAME} explains any name below.\n\nEndpoints: ",
     );
     let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();
-    d.push_str(&eps.join(", "));
-    let names: Vec<String> = action_signatures(reg).into_iter().map(|(name, _)| name).collect();
-    d.push_str(&format!("\n\nActions: {}", names.join(", ")));
-    d.push_str(&format!("\n\nStream ops (stream{{op,...}}): {}", STREAM_OPS.join(", ")));
+    d.push_str(&eps.join(" "));
+    let mut names: Vec<String> = OWN.iter().map(|(name, _, _)| name.to_string()).collect();
+    names.extend(action_signatures(reg).into_iter().map(|(name, _)| name));
+    d.push_str(&format!("\nActions: {}", names.join(" ")));
+    d.push_str(&format!("\nstream ops: {}", STREAM_OPS.join(" ")));
     d
 }
 
-/// `help`: the whole contract plus the live action docs.
+/// `help`: the guide; `about` one name or section; or everything.
+pub fn help(reg: &dyn ActionRegistry, about: &str) -> String {
+    let about = about.trim().trim_start_matches('/').to_lowercase();
+    match about.as_str() {
+        "" => GUIDE.trim_end().to_string(),
+        "all" => help_text(reg),
+        _ => help_about(reg, &about).unwrap_or_else(|| {
+            format!("no action, endpoint, stream op or section is called {about:?}.\n\n{}", GUIDE.trim_end())
+        }),
+    }
+}
+
+/// The contract's sections by their first word: `(name, text)`.
+fn sections() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![("setup".into(), String::new())];
+    for l in BROWSE_CONTRACT.lines() {
+        let word = l.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_lowercase();
+        if ["eyes", "hands", "memory", "collaboration", "gotchas", "timing"].contains(&word.as_str()) && !l.starts_with([' ', '-']) {
+            out.push((word, String::new()));
+        }
+        if let Some((_, text)) = out.last_mut() {
+            text.push_str(l);
+            text.push('\n');
+        }
+    }
+    out
+}
+
+/// One name's signature and documentation, and each paragraph of the
+/// contract that speaks of it.
+fn help_about(reg: &dyn ActionRegistry, about: &str) -> Option<String> {
+    let mut out = String::new();
+    if let Some((name, params, what)) = OWN.iter().chain(ENDPOINTS).find(|(n, _, _)| *n == about) {
+        out.push_str(&format!("{name}{{{params}}}: {what}\n"));
+    }
+    if let Some(doc) = action_docs(reg).get(about) {
+        let params: Vec<&str> = doc["params"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        out.push_str(&format!("{about}{{{}}}: {}\n", params.join(","), doc["description"].as_str().unwrap_or("")));
+    }
+    if STREAM_OPS.contains(&about) {
+        out.push_str(&format!("stream{{op:\"{about}\"}}: {}\n", stream_op_doc(about)));
+    }
+    // A section named like an endpoint (`memory`) follows its signature.
+    if let Some((_, text)) = sections().into_iter().find(|(n, _)| n == about) {
+        out.push_str(text.trim_end());
+        return Some(out);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let word = regex::Regex::new(&format!(r"\b{}\b", regex::escape(about))).ok()?;
+    let mut paragraph = String::new();
+    let mut take = |p: &mut String| {
+        if word.is_match(p) {
+            out.push('\n');
+            out.push_str(p.trim_end());
+            out.push('\n');
+        }
+        p.clear();
+    };
+    for l in BROWSE_CONTRACT.lines() {
+        if l.starts_with("- ") || l.is_empty() || !l.starts_with(' ') {
+            take(&mut paragraph);
+        }
+        paragraph.push_str(l);
+        paragraph.push('\n');
+    }
+    take(&mut paragraph);
+    Some(out.trim_end().to_string())
+}
+
+/// `help {about: "all"}`: the guide, the whole contract and the live docs.
 pub fn help_text(reg: &dyn ActionRegistry) -> String {
-    let mut out = String::from(BROWSE_CONTRACT.trim_end());
+    let mut out = format!("{}\n\n# The whole contract\n\n{}", GUIDE.trim_end(), BROWSE_CONTRACT.trim_end());
     out.push_str("\n\n# Action docs\n");
+    for (name, params, what) in OWN {
+        out.push_str(&format!("- {name}{{{params}}}: {what}\n"));
+    }
     let docs = action_docs(reg);
     if docs.is_empty() {
         out.push_str("(no action package is registered in this build; the contract's catalogue:)\n");
@@ -843,9 +983,9 @@ pub fn tool_def() -> ToolDef {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "An endpoint (state, shot, js, ...) or action name (navigate, click, ...); \"help\" returns the full contract."},
-                "params": {"type": "object", "description": "Its fields or parameters, e.g. {\"url\": \"https://example.com\"} for navigate, {\"index\": 12} for click."},
-                "timeout": {"type": "number", "description": "Seconds: an action's limit (default 60) or a read's bound (default 25)."}
+                "action": {"type": "string"},
+                "params": {"type": "object", "description": "The action's parameters, e.g. {\"url\": \"https://example.com\"}"},
+                "timeout": {"type": "number", "description": "Seconds"}
             },
             "required": ["action"]
         }),
@@ -876,6 +1016,11 @@ pub fn call_label(input: &Value) -> String {
         u
     } else if let Some(i) = n("index") {
         format!("[{i}]")
+    } else if let Some(t) = s("target").or_else(|| s("for")) {
+        let to = s("to").map(|t| format!(" to \"{}\"", short(&t, 30))).unwrap_or_default();
+        format!("\"{}\"{to}", short(&t, 40))
+    } else if let Some(f) = p.get("fields").and_then(Value::as_object) {
+        short(&f.keys().cloned().collect::<Vec<_>>().join(", "), 50)
     } else if let (Some(x), Some(y)) = (n("x"), n("y")) {
         format!("({x}, {y})")
     } else if let Some(k) = s("key").or_else(|| s("keys")) {
@@ -949,7 +1094,7 @@ pub fn is_read_only(input: &Value) -> bool {
     match call.action.as_str() {
         "help" | "state" | "shot" | "decode" | "diff" | "align" | "frames" | "focus" | "tabs" | "apis" | "downloads"
         | "console" | "history" | "heartbeat" | "screenshot" | "viewport_size" | "element_bounds" | "find_text"
-        | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" => true,
+        | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read" => true,
         "memory" => !["value", "append", "delete"].iter().any(|k| call.params.contains_key(*k)),
         "stream" => matches!(
             call.params.get("op").and_then(Value::as_str),
@@ -1042,6 +1187,66 @@ mod tests {
             assert!(word(&d, op) && word(&h, op), "{op}");
         }
         assert!(d.len() < 1500, "description is {} chars", d.len());
+    }
+
+    // The definition goes out with every request and `help` is read once per
+    // task: both stay small, and nothing the contract says is lost.
+    #[test]
+    fn help_is_short_and_leads_to_everything() {
+        let w = Wiring::default();
+        crate::browser::control::wire_packages(&w);
+        let reg = w.build_registry();
+        let guide = help(reg.as_ref(), "");
+        assert!(guide.len() < 5000, "the guide is {} chars", guide.len());
+        for (name, _, _) in OWN {
+            assert!(guide.contains(name), "{name}");
+        }
+        let all = help(reg.as_ref(), "all");
+        assert!(all.contains(BROWSE_CONTRACT.trim_end()) && all.contains("# Action docs") && all.contains("# Endpoints"));
+        for n in reg.names().iter().map(String::as_str).chain(ENDPOINTS.iter().map(|e| e.0)).chain(OWN.iter().map(|o| o.0)).chain(STREAM_OPS.iter().copied()) {
+            let one = help(reg.as_ref(), n);
+            assert!(one.starts_with(n) || one.starts_with("stream{op"), "{n}: {one}");
+            assert!(one.len() < all.len() / 2, "{n} takes {} chars", one.len());
+        }
+        // Every section by name, and each line of the contract in one of them.
+        let parts: Vec<String> = sections().into_iter().map(|(n, _)| help(reg.as_ref(), &n)).collect();
+        assert_eq!(parts.len(), 7);
+        for l in BROWSE_CONTRACT.lines().filter(|l| !l.trim().is_empty()) {
+            assert!(parts.iter().any(|p| p.contains(l.trim())), "{l}");
+        }
+        assert!(help(reg.as_ref(), "frobnicate").contains("no action, endpoint, stream op or section"));
+        assert!(description(reg.as_ref()).len() < 1500);
+    }
+
+    #[test]
+    fn names_other_tools_use_mean_the_same_action() {
+        let call = |v: Value| parse_call(&v).unwrap();
+        let c = call(json!({"action": "goto", "params": {"url": "http://a.test/"}}));
+        assert_eq!(c.action, "navigate");
+        let c = call(json!({"action": "type", "params": {"target": "Email", "value": "x"}}));
+        assert_eq!((c.action.as_str(), c.params["text"].clone()), ("input", json!("x")));
+        let c = call(json!({"action": "select_option", "params": {"target": "Country", "option": "Peru"}}));
+        assert_eq!((c.action.as_str(), c.params["text"].clone()), ("select_dropdown", json!("Peru")));
+        let c = call(json!({"action": "press", "params": {"key": "Enter"}}));
+        assert_eq!((c.action.as_str(), c.params["keys"].clone()), ("send_keys", json!("Enter")));
+        let c = call(json!({"action": "select_dropdown", "params": {"index": 8, "value": "Peru"}}));
+        assert_eq!((c.params["index"].clone(), c.params["text"].clone()), (json!(8), json!("Peru")));
+        assert_eq!(call(json!({"action": "click", "params": {"ref": 12}})).params["target"], json!(12));
+        assert_eq!(call(json!({"action": "wait", "params": {"time": 1}})).params["seconds"], json!(1));
+        assert_eq!(call(json!({"action": "js", "params": {"script": "1"}})).params["code"], json!("1"));
+        // Our own names stay what they are.
+        for (n, _) in BROWSER_ACTIONS {
+            assert_eq!(call(json!({"action": n})).action, *n);
+        }
+        for (n, _, _) in ENDPOINTS {
+            assert_eq!(call(json!({"action": n})).action, *n);
+        }
+        // What only reads runs without asking; what types or sends does not.
+        let reads = |v: Value| is_read_only(&v);
+        assert!(reads(json!({"action": "find", "params": {"query": "Save"}})) && reads(json!({"action": "read"})) && reads(json!({"action": "snapshot"})));
+        assert!(!reads(json!({"action": "fill", "params": {"fields": {}}})) && !reads(json!({"action": "press"})));
+        assert_eq!(call_label(&json!({"action": "click", "params": {"target": "Save"}})), "click \"Save\"");
+        assert_eq!(call_label(&json!({"action": "fill", "params": {"fields": {"Email": "secret", "Plan": "x"}}})), "fill Email, Plan");
     }
 
     // test_contract_sync against the real packages: the wired registry is
@@ -1171,6 +1376,8 @@ mod tests {
 
         // help needs no browser.
         let r = hub.call(&main, &json!({"action": "help"})).await;
+        assert!(!r.is_error && r.output.starts_with("# Browser in brief"), "{}", r.output);
+        let r = hub.call(&main, &json!({"action": "help", "params": {"about": "all"}})).await;
         assert!(!r.is_error && r.output.contains("# Action docs") && r.output.contains("- navigate{url,new_tab}"), "{}", r.output);
         assert!(hub.state().instance().is_none());
 

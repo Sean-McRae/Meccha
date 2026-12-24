@@ -1,0 +1,11 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Open an account</title><script src=/task.js></script>
+</head><body data-site="Northwind"><main><h1>Open an account</h1>
+<form id=f novalidate><label for=n>Full name</label><input id=n name=n>
+<label for=e>Email address</label><input id=e type=email name=e>
+<label for=c>Country</label><select id=c name=c><option value="">Choose…</option><option>Austria</option><option>Brazil</option><option>Canada</option><option>Denmark</option></select>
+<label for=m>Message</label><textarea id=m name=m></textarea>
+<fieldset><legend>Plan</legend><label><input type=radio name=p value=basic> Basic</label><label><input type=radio name=p value=team> Team</label></fieldset>
+<label><input type=checkbox name=t value=yes> I agree to the terms</label>
+<button>Create account</button></form><p id=out></p></main>
+<script>$('#f').addEventListener('submit',(ev)=>{ev.preventDefault();const d=Object.fromEntries(new FormData($('#f')));report([d.n,d.e,d.c,d.m,d.p,d.t].join('|'));$('#f').remove();$('#out').textContent='Account created. Your number is NW-2210.';});</script></body>
+</html>

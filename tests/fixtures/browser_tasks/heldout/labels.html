@@ -1,0 +1,41 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Issue 604</title>
+<style>#btn{border:1px solid #888;background:#fff;padding:7px 12px;min-width:240px;text-align:left}
+#pop{position:absolute;width:260px;background:#fff;border:1px solid #888;box-shadow:0 4px 14px #0003;padding:8px;z-index:5}
+#list{max-height:170px;overflow:auto;margin:8px 0}.opt{padding:6px 8px;cursor:pointer;display:flex;gap:8px}.opt:hover{background:#eef}
+.box{width:14px;height:14px;border:1px solid #666;display:inline-block;margin-top:4px}.opt[aria-selected=true] .box{background:#06c}
+.chip{display:inline-block;background:#def;border-radius:10px;padding:2px 10px;margin:4px 4px 0 0}</style></head>
+<body data-site="Issues"><main><h1>Crash when saving twice</h1><p>Opened by priya, 3 comments.</p>
+<div id=wrap><button id=btn type=button aria-haspopup=listbox aria-expanded=false>Choose labels</button>
+<div id=pop hidden><input class=q placeholder="Filter labels" autocomplete=off><div id=list role=listbox aria-multiselectable=true aria-label="Labels"></div>
+<button id=apply type=button>Apply labels</button></div></div><div id=chips></div><p id=out role=status></p>
+<h2>Description</h2><p>Saving a second time before the first save has finished closes the window.</p></main>
+<script>
+const all = ['Accessibility','Android','Backend','Billing','Design','Documentation','Good first issue','Help wanted','iOS','Localisation','Needs triage','Performance','Regression','Security','Wontfix'];
+const on = new Set();
+function draw() {
+  const q = $('.q').value.trim().toLowerCase();
+  $('#list').replaceChildren(...all.filter((n) => n.toLowerCase().includes(q)).map((n) => {
+    const d = document.createElement('div');
+    d.className = 'opt';
+    d.setAttribute('role', 'option');
+    d.setAttribute('aria-selected', String(on.has(n)));
+    d.innerHTML = '<span class=box></span><span></span>';
+    d.lastChild.textContent = n;
+    d.addEventListener('click', () => { on.has(n) ? on.delete(n) : on.add(n); draw(); $('.q').focus(); });
+    return d;
+  }));
+  if (!$('#list').children.length) $('#list').textContent = 'No labels match';
+}
+const open = (v) => { $('#pop').hidden = !v; $('#btn').setAttribute('aria-expanded', String(v)); if (v) { $('.q').value = ''; draw(); $('.q').focus(); } };
+$('#btn').addEventListener('click', () => open($('#pop').hidden));
+document.addEventListener('mousedown', (e) => { if (!$('#pop').hidden && !$('#wrap').contains(e.target)) open(false); });
+$('.q').addEventListener('input', draw);
+$('.q').addEventListener('keydown', (e) => { if (e.key === 'Escape') open(false); });
+$('#apply').addEventListener('click', () => {
+  const v = [...on].sort();
+  report('labels ' + v.join(','));
+  $('#chips').replaceChildren(...v.map((n) => { const s = document.createElement('span'); s.className = 'chip'; s.textContent = n; return s; }));
+  open(false);
+  $('#out').textContent = v.length + ' labels applied';
+});
+</script></body></html>

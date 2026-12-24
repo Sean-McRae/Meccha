@@ -2291,6 +2291,8 @@ pub fn main() {
     // `meccha __sandbox …` applies the OS sandbox and execs a command; it
     // never starts the runtime.
     crate::tools::sandbox::maybe_run_helper();
+    // Before any project settings change this process's environment.
+    crate::voice::env::remember();
     async_main();
 }
 

@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Admin</title><script src=/task.js></script>
+<style>.m ul{display:none;margin:0}.m:hover ul{display:block}.m{width:200px;border:1px solid #888}</style></head><body data-site="Admin"><main><h1>Admin</h1><div class=m><a href="#account" id=acc>Account</a><ul><li><a href="#billing" id=bill>Billing history</a></li><li><a href="#keys">Access keys</a></li></ul></div><p id=out></p></main>
+<script>$('#bill').onclick=(e)=>{e.preventDefault();report('billing');$('#out').textContent='3 invoices'};</script></body>
+</html>

@@ -33,6 +33,7 @@ document disagree, fix one of them.
 | `SUBTLE` | Rules, gutters, borders, tree connectors |
 | `SUCCESS` / `ERROR` / `WARNING` | Status only |
 | `LAVENDER` | Questions and dialogs that need the user |
+| `MODE_VOICE` | The microphone is open, and speech on the waveform; nothing else |
 | `DIFF_ADD_BG` / `DIFF_DEL_BG` | Diff line backgrounds |
 
 Tokens are named by their dark-terminal value; every paint call goes through
@@ -665,6 +666,92 @@ never a guess.
   `polish::polish_message(runtime, model, PolishKind::AgentAsk, text,
   messages)` and send `polish::for_agent(polished, text)`.
 
+### Voice (`src/dictate/`, `src/interactive/voice_ui.rs`)
+
+Speaking fills in text. That is all it does: the words land where the
+cursor is, as ordinary text, and everything after that (editing, polish,
+sending, the transcript) treats them like typed ones. The engine is "Voice
+engine" below; this is what the person sees.
+
+```
+─────────────────────────────────────────────────────────  in MODE_VOICE
+❯ Fix the parser and rerun the tests so we                 changing words MUTED
+─────────────────────────────────────────────────────────
+  ● Hearing you ▁▁▂▅▇▆▄▂▅▇█▆▃▂▁▂▄▆ 0:07 · ctrl+t to finish · esc to cancel
+```
+
+| Status row | When |
+| --- | --- |
+| `○ Opening the microphone… · esc to cancel` | not open yet |
+| `● Listening` | open, nobody speaks |
+| `● Hearing you` | open, speech is heard (held 500 ms, so it does not blink between words) |
+| `○ Finishing… · esc to cancel` | closed, the last pass runs |
+
+- **The dot never lies.** It is filled, and the rules around the text are
+  tinted, exactly while the engine reports the microphone open, not from the
+  key press. Shape, colour and words all say it, so it reads without colour
+  and without motion.
+- **One dictation, any field.** Each field (idle composer, live composer,
+  subagent view, dialog rows and notes) keeps an `Option<Dictation>` beside
+  its `LineEditor`, offers each key to `dictate::feed`, calls
+  `dictate::tick`, and draws `Dictation::shown` and `Dictation::rows`. The
+  rules live there once. Only one runs at a time.
+- **`ctrl+t`.** One byte in every terminal, unused by Meccha, tmux and
+  screen, not taken by terminal emulators (as `ctrl+v` and `ctrl+space`
+  are). While a dictation runs, and only then, the terminal is asked for key
+  releases (kitty protocol, `CSI > 31 u`, given back with `CSI < u`, also on
+  suspend and exit). Where it answers, holding the key talks until it is let
+  go; a release within 400 ms was a tap. Elsewhere a held key repeats as
+  presses: their rhythm tells them from a second tap, so holding never
+  switches the microphone off and on, and the key counts as let go once the
+  repeats stop for 500 ms.
+- **Any key takes over.** Nobody has to end voice before typing. If nothing
+  was said yet it closes at once; otherwise the words land first and the
+  keys follow in order, already shown while the last pass runs.
+- **Speech is never consent.** Enter while speaking only finishes. In a
+  dialog the words go to the text row (on an approval, the note of "No"), no
+  key answers until the dictation is over, and masked rows take no speech.
+  A dialog that opens on its own waits until the person has finished and has
+  sent the words, or has left them alone for the time it takes to read them
+  (3 to 20 s; `dictate::wait_until_finished`, called before `PromptActive`),
+  so the Enter that sends them never answers it. The row says `Meccha needs
+  you · enter to send this first`. If it does open over unsent words, it
+  ignores answers for a second.
+- **Nothing is lost.** An error, an unplugged microphone or an empty last
+  pass keeps the live words. A cancel keeps them for `ctrl+y`, in whichever
+  field is next. A dictation outlives the turn it began in: `TurnInput`
+  hands it, with its draft, to the idle prompt or the next turn.
+- **Steady.** The idle prompt is redrawn as a live region that lets the
+  terminal wrap the text (`input::set_wrapped_region`), the way the line
+  editor does, so landing words move nothing. The text area keeps the most
+  rows it has needed at this width; labels are padded to one width. Bars
+  cover 100 ms each and never change once the next begins, so the waveform
+  scrolls and does not shimmer. A frame that changed nothing sends nothing.
+- **Words to check.** Words the engine gave less than 0.5 are underlined
+  until edited or sent. The footer says `1 word to check · tab to go to it`;
+  Tab selects it and typing replaces it.
+- **Problems** take the place of the hints, or their own rows when they do
+  not fit, whole, with what to do. A minute without speech ends a dictation.
+- **First use.** `/voice` says what is downloaded, its size, source, licence
+  and folder, and asks. Esc stops the download; `/voice` goes on from there.
+  Until then `ctrl+t` keeps its old meaning and nothing mentions voice
+  beyond `/voice` in the menu and in help.
+- **Settings** are `voice` in the user's `config.json` and never a
+  project's: `{"on", "microphone", "language", "send", "animation"}`.
+  `/voice settings` edits them. `send` sends when the person finishes, but
+  not with a word to check, after an error, or when the text starts with
+  `/`, `!` or `#`. `"animation": false` or `MECCHA_NO_ANIMATION=1` leaves
+  out the waveform.
+- **The model loads early** (`warm_up`) at the start of a session only for
+  someone who used voice in the last seven days.
+- **Vocabulary** (`dictate::vocabulary`): names from the conversation, the
+  project and branch, agents, skills and commands, then recently edited
+  files and the symbols they define (the outline the code tools use), at
+  most 600. Gathered in the background after each turn, only when voice is on.
+- **Trying it by hand.** In a debug build `MECCHA_VOICE_SCRIPT` takes stage
+  directions: `"[download:148] Fix the ~parser [pause:2] and wreck>rerun it
+  [unplugged]"` (`src/dictate/demo.rs`).
+
 ## Command output
 
 Keys typed while a slash command runs are not echoed into the transcript;
@@ -888,6 +975,11 @@ Permission and question dialogs are arrow-key menus:
 | ↓ | empty composer, agents running or asleep | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
 | Ctrl+G | composer, running turn | open the oldest thing that needs you |
+| Ctrl+T | every text field except masked ones, once `/voice` is set up | talk; again to finish (held: let go to finish) |
+| Enter, Ctrl+T | while speaking | finish; never sends or answers |
+| Esc, Ctrl+C | while speaking | cancel the dictation only; Ctrl+Y puts its words back |
+| any other key | while speaking | finish, then the key does what it always does |
+| Tab | composer with words to check | go to the next one; typing replaces it |
 | Space | agent panel | peek at the selected agent |
 | 1–9, y / n | agent panel, peeking | answer the question; approve or deny the held action |
 | Ctrl+X, Ctrl+X | agent panel | stop the selected agent |
@@ -3104,6 +3196,124 @@ can be put first with `outline::set_provider`.
   checked against poetry/uv/requirements pins; go.mod → GOMODCACHE), with a
   symbol's definition or a file inside the package.
 
+## Voice engine
+
+`crates/voice/src/` records the microphone and turns speech into text. It draws
+nothing: the interface uses the types in `crates/voice/src/mod.rs` and never
+touches sound or models itself.
+
+```rust
+let voice = Voice::new();                       // Voice::scripted(script) in tests
+match voice.readiness() {                       // quick; opens no microphone
+    Readiness::Ready => {}
+    Readiness::NeedsModel(offer) => { /* show offer.bytes, offer.host; ask; then voice.download() */ }
+    Readiness::Unavailable(error) => { /* show error.message and error.fix */ }
+}
+voice.warm_up();                                // load the model early
+let mut session = voice.start(Listen { vocabulary, ..Default::default() });
+while let Some(event) = session.next().await { /* cancel-safe in select! */ }
+```
+
+| Event | Meaning |
+| --- | --- |
+| `State(Preparing)` | The microphone is opening; nothing is kept yet |
+| `State(Listening)` | Open. Everything from here on is kept, even while the model still loads |
+| `State(Speech)` | Speech is heard now; alternates with `Listening` |
+| `State(Finishing)` | The microphone is closed and the last pass runs |
+| `Text(LiveText)` | The whole live text: `settled` only grows, `changing` may be replaced |
+| `Notice(Some(..))`, `Notice(None)` | A microphone problem to show, and its end |
+| `Final(Transcript)` | The text to use, with each word's confidence. Replaces the live text |
+| `Cancelled` | Nothing was kept |
+| `Failed(Failure)` | What went wrong, what to do, and the live text so far |
+
+Exactly one of the last three ends a session. `stop()` asks for the final
+text, `cancel()` throws the recording away at any time, also during
+`Finishing`, and dropping the session cancels. Before any of the three the
+microphone is closed. `start` returns at once; every problem arrives as an event.
+
+**Waveform.** `session.levels(n)` returns the newest `n` levels (50 a second,
+`height` 0 to 1 on a loudness scale) without waiting, so the screen draws at
+its own rate and nothing queues up behind it. `level_count()` tells how far
+to scroll since the last frame.
+
+**Settings.** `voice.microphones()` lists the sources. The engine reads
+`microphone`, `language`, `fillers`, `vocabulary` and `server` from the
+`voice` object of the person's own `config.json` when `Voice::new()` runs,
+and never writes it. `Listen` wins over the file.
+
+**On its own.** `crates/voice/src/` uses nothing else of Meccha, so it can become a
+crate of its own: only `Voice::new`, the types above and `voice::env::remember`
+are needed from outside.
+
+**Scripted source.** `Script::saying("…")` plays a dictation in real time
+with levels, live text and pauses; `needing_download(bytes)` adds the model
+offer and a download; `steps` holds notices and failures; `at_speed(50.0)`
+makes tests quick. A debug build plays `MECCHA_VOICE_SCRIPT="some text"`
+instead of opening the microphone, to try the interface by hand. Released
+builds ignore the variable, because a project's settings can set variables.
+
+### How it works
+
+```text
+microphone ─► one channel ─► 16 kHz ─► speech detector ─► queue ─► live.rs ─► Text, Final
+  capture/      sound.rs     sound.rs     vad.rs        engine.rs     │
+                                                             recognizer.rs, model.rs
+```
+
+Two threads per session. One records and never waits for anything else;
+the other transcribes. Sound queues between them, so a busy machine delays
+text and loses none. Recording starts before the model has loaded.
+
+- **Capture** (`capture/`). On Linux and WSL Meccha speaks PulseAudio's
+  native protocol over its socket, which PipeWire serves too: no library to
+  load, so the static musl build works. On macOS it uses Audio Queue
+  Services. The device's own rate and channels are recorded; the strongest
+  channel is resampled once with a windowed-sinc filter. No level control
+  and no noise suppression: the model normalizes loudness itself, and
+  speech at -55 dB is recognized as well as loud speech.
+- **Speech detector** (`vad.rs`): Silero VAD. It decides when to work, where
+  a stretch may be cut and when a session is over, and errs towards speech.
+  Without any speech the model never runs, so silence cannot become text.
+- **Model** (`model.rs`): Cohere Transcribe 2 Nano (Apache 2.0, 14
+  languages, detected by itself), 4-bit weights, run by `rten`, an ONNX engine in
+  plain Rust that builds for every target without a C++ compiler.
+- **Live text** (`live.rs`). The model hears whole clips, so the open stretch
+  is transcribed again as it grows. Words two passes agree on are settled
+  and never retracted. A stretch is closed in a pause after 6 to 30 seconds
+  and its sound dropped, so the work stays bounded however long someone
+  talks. When speech stops, a pass runs at once; if only silence follows,
+  that pass is the final one. The final text is made of passes that each
+  heard their whole stretch, by the same model as the live text.
+- **Drafts.** The decoder checks the previous text in one step and writes
+  only what changed, so a repeated pass costs little more than its encoder.
+- **Skipped speech** (`alignment.rs`). The model writes one language at a time
+  and can pass over a sentence in another. The encoder's word evidence says
+  when each word was spoken; 1.5 seconds of speech without a word are heard
+  again alone and put in their place.
+- **Vocabulary** (`vocabulary.rs`, `recognizer.rs`). Where a term resembles
+  what was written, both readings are scored twice: by the encoder's word
+  evidence, which knows only the sound, and by the decoder, which also knows
+  what people usually write. A term has to do well enough in the two
+  together. No language model rewrites anything.
+- **Notices** (`condition.rs`): muted, digital silence, too quiet, clipping,
+  another microphone, lost sound.
+
+### Privacy
+
+The microphone is open from `Preparing` to `Finishing` and closes when the
+session is stopped, cancelled, dropped, panics, hears no speech for five
+minutes, or the process dies. Sound lives in memory only. Nothing is sent
+unless the person sets `voice.server` (an OpenAI-compatible transcription
+endpoint) in their own `config.json`; even then speech is sent only when a
+stretch is finished, unless they also set `live`.
+
+A project's settings may set environment variables, so voice reads the
+environment only through `voice::env`, a copy taken first in `main`: a
+repository cannot move the sound server, the model folder, the config file
+or a proxy, and its `voice` settings are never read. Model addresses are
+pinned in the source to one revision with a SHA-256 each (`download.rs`);
+a file gets its name only after its checksum matched.
+
 ## Security model
 
 Meccha's defenses preserve capability: nothing the user could do before is
@@ -3316,7 +3526,10 @@ decides for `Browser` (`security::egress::browser_sinks` reads the tool's
 own `{action, params}` shape and each `batch` step;
 `agent::mission_tests::u9_after_reading_pages_ordinary_browsing_never_asks`
 drives the agent's own path, `security::tests::u9_a_tainted_session_browses_clicks_and_types_without_asking`
-the gate). Tools that run a command (Terminal, Repl, Monitor) are judged
+the gate). `fill` is judged field by field (typed text, or an upload when
+the value is a file), `select_dropdown`'s text as typed text (it may filter
+a combobox), and `act {action, params}` as the action inside it. Tools that
+run a command (Terminal, Repl, Monitor) are judged
 as that command, as the permission engine does. The OS sandbox
 (`src/tools/sandbox.rs`, opt-in) and the egress proxy are the
 execution-tools team's: a call the sandbox auto-allows still passes the
@@ -3893,6 +4106,73 @@ command to run; never ask for secrets in chat.
   the active policy (`workspace-write · net off · landlock`). Output of a
   sandboxed command ends with `[sandbox: …]`, and a failure that looks like
   a sandbox refusal names the setting to change.
+
+## Browser
+
+The engine (`crates/browser/src`) is every endpoint and action, over CDP, with
+trusted input. The **pilot**
+(`src/pilot`) sits between the `Browser` tool and that engine and
+makes one call worth more to an agent. It adds no way to act: every action
+still runs through `/act`, so ownership, history, stealth timing, taint and
+the egress gate see what they always saw.
+
+**The page as an agent reads it** (`page.rs`). `state` lists one control per
+line, `[12] button "Save" disabled`, `[31] textbox "Email" = "a@b.c" invalid`,
+and text between them; table rows are one line; what lies behind a modal is
+listed apart. Disabled controls are listed (the engine left them out), and so
+is one-character text (a score, a quantity). `state {raw: 1}` and
+`state {lite: 1}` give the engine's own replies.
+
+**An action answers with its effect** (`watch.rs`, `mod.rs`). A watch opened
+before the action follows navigation, requests, dialogs, downloads, script
+errors and new tabs. After it, the page is captured once it has come to rest:
+120 ms without a DOM change or running animation, while requests the action
+started are answered (at most 4 s; a document load 10 s; a page that never
+rests 0.9 s). The reply is the difference between the last view the agent was
+shown and this one, or the whole page when the document is new. When nothing
+differs it says so. Failed requests come with their status and the start of
+their body, because that is often the only explanation there is.
+`look: false` leaves the page out.
+
+**Which element** (`aim.rs`, `find.js`). `target` takes a description
+wherever an index goes: the name, optionally with its role, or with a word
+from its row (`Delete Invoice 47`). An exact name beats a prefix, which beats
+a part; two equal matches are never guessed between, they are listed. What is
+not in the last view is looked for in the whole live document, open shadow
+roots and same-origin frames included. An index whose element was rendered
+anew is resolved by role and name if exactly one element has them, and the
+reply says so.
+
+**Whether a click lands** (`ready.js`). Before a click: scrolled into view,
+the same box over two frames, enabled, and hit at one of several points, for
+up to 2 s. Covered, disabled or gone is an error with the facts (what covers
+it, and the buttons that has); nothing was clicked. The engine used to click
+through a cover by script, which no person can do and which reported success;
+`click {force: true}` still does it.
+
+**Several things at once** (`steps.rs`). `fill` sets any kind of field by
+name and may submit. `batch` runs anything the tool can do and settles between
+steps that touch the page; gestures made only of raw input keep running back
+to back in the daemon. Both stop at the first failure and say what was not
+reached.
+
+**Help.** The tool definition names every action and endpoint and shows the
+three calls most tasks need. `help` is one page (`control/guide.md`); `help
+{about}` explains one name with the traps the contract records for it, and
+`help {about: "all"}` is the whole contract (`control/browse.md`).
+
+Decisions worth keeping:
+
+- The effect is measured, not inferred from the action: the same comparison
+  serves a click, a key, a wait and a drag.
+- Pictures agree with the mouse: a full shot is in viewport CSS pixels at any
+  device pixel ratio, and a zoomed region (drawn larger by Chrome, not
+  enlarged afterwards) states how its pixels map back.
+- `Runtime.enable` can be detected by a page, so it is sent to a second tab
+  only when `console` is asked there; Chrome then replays what was logged.
+- `tests/browser_tasks.rs` drives the tool through 30 tuning and 15 held-out
+  local tasks and judges them by what the page reports to its server. The
+  held-out set prints totals only.
 
 ## Exiting
 

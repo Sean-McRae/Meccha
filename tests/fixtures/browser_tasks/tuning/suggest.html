@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Search</title><script src=/task.js></script>
+</head><body data-site="Stations"><main><h1>Find a station</h1><input id=q aria-label="Station" aria-autocomplete=list role=combobox autocomplete=off><ul id=l role=listbox></ul><p id=out></p></main>
+<script>const all=['Lindholm East','Lindholm West','Linden Park','Marlow'];let t;$('#q').oninput=()=>{clearTimeout(t);t=setTimeout(async()=>{await fetch('/slow?ms=250&body={}');$('#l').innerHTML='';for(const n of all.filter(x=>x.toLowerCase().includes($('#q').value.toLowerCase()))){const li=document.createElement('li');li.setAttribute('role','option');li.textContent=n;li.style.cursor='pointer';li.onmousedown=()=>{report('station '+n);$('#l').innerHTML='';$('#out').textContent='Departures from '+n};$('#l').append(li)}},200)};</script></body>
+</html>

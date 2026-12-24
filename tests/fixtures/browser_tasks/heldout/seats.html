@@ -1,0 +1,28 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Choose a seat</title></head>
+<body data-site="Lyric Theatre"><main><h1>Choose a seat</h1><p>Pink seats are free. Pick one, then press Reserve on the plan.</p><canvas id=c width=1280 height=720 style="width:640px;height:360px;touch-action:none;cursor:pointer" aria-label="Seating plan"></canvas></main>
+<script>
+const c = $('#c'), g = c.getContext('2d'), seats = [];
+for (let r = 0; r < 5; r++) for (let k = 0; k < 9; k++) seats.push({id: 'ABCDE'[r] + (k + 1), x: 160 + k * 110, y: 90 + r * 84, free: r === 3 && k === 6});
+let sel = null, done = false;
+const btn = {x: 900, y: 560, w: 280, h: 90};
+function draw() {
+  g.fillStyle = '#f7f7f4'; g.fillRect(0, 0, 1280, 720);
+  for (const s of seats) { g.fillStyle = s === sel ? '#225522' : s.free ? '#e6007a' : '#c4c4c4'; g.beginPath(); g.roundRect(s.x, s.y, 64, 60, 12); g.fill(); }
+  g.fillStyle = '#222'; g.font = '32px sans-serif';
+  g.fillText(done ? 'Seat ' + sel.id + ' is yours' : sel ? 'Seat ' + sel.id : 'No seat chosen', 160, 616);
+  if (sel && !done) { g.fillStyle = '#ff8800'; g.beginPath(); g.roundRect(btn.x, btn.y, btn.w, btn.h, 14); g.fill(); g.fillStyle = '#222'; g.fillText('Reserve', btn.x + 80, btn.y + 56); }
+}
+const at = (e) => { const b = c.getBoundingClientRect(); return [(e.clientX - b.left) * c.width / b.width, (e.clientY - b.top) * c.height / b.height]; };
+const hit = ([x, y]) => (sel && !done && x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) ? btn : seats.find((s) => x >= s.x && x <= s.x + 64 && y >= s.y && y <= s.y + 60);
+let down = null;
+c.addEventListener('pointerdown', (e) => { down = hit(at(e)); c.setPointerCapture(e.pointerId); });
+c.addEventListener('pointerup', (e) => {
+  const h = hit(at(e));
+  if (!h || h !== down) { report('missed'); return; }
+  if (h === btn) { done = true; report('reserved ' + sel.id); }
+  else if (h.free) { sel = h; report('chose ' + h.id); }
+  else report('taken ' + h.id);
+  draw();
+});
+draw();
+</script></body></html>

@@ -335,7 +335,16 @@ pub async fn mouse_drag(
     Ok(ActionResult::content(format!("dragged ({sx},{sy})->({ex},{ey})")))
 }
 
-/// `drag_native`'s synthesized DataTransfer.
+/// What the page put into its drag (`dataTransfer.setData` and the rest),
+/// as Chromium hands it over when the drag starts; `None` when no drag
+/// started, because nothing under the press is draggable.
+async fn intercepted(events: &mut super::super::cdp::EventStream) -> Option<Value> {
+    let ev = events.wait_for(Duration::from_millis(400), |_| true).await.ok()??;
+    ev.params.get("data").cloned()
+}
+
+/// `drag_native`'s synthesized DataTransfer, for an element that
+/// starts no drag of its own.
 fn drag_data() -> Value {
     json!({"items": [{"mimeType": "text/plain", "data": "meccha-drag"}], "dragOperationsMask": 1})
 }
@@ -344,8 +353,9 @@ fn drag_data() -> Value {
 /// (`Input.setInterceptDrags` + `Input.dispatchDragEvent`). A press plus
 /// three small held moves (carrying `button: 'left'`, 30 ms apart) cross the
 /// drag-start threshold and fire the genuine `dragstart`; then dragEnter,
-/// `max(2, steps)` dragOvers and a drop with one `text/plain` item, and the
-/// release. Interception is always disabled again, on failure too.
+/// `max(2, steps)` dragOvers and a drop with the data the page's own
+/// `dragstart` set (not a fixed `text/plain` item, which a page that
+/// reads its data cannot use), and the release. Interception is always disabled again, on failure too.
 pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, steps: i64) -> Result<ActionResult, ActionError> {
     let (cdp, sid) = cdp_for(ctx).await;
     let start = from.resolve(ctx).await?;
@@ -353,7 +363,8 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
     let (sx, sy) = (start.cx, start.cy);
     let (ex, ey) = (end.cx, end.cy);
     let steps = steps.max(2);
-    let data = drag_data();
+    let mut drags = cdp.subscribe(super::super::cdp::EventFilter::method("Input.dragIntercepted").session(sid.clone()));
+    let mut own = false;
     send(&cdp, "Input.setInterceptDrags", json!({"enabled": true}), Some(&sid)).await?;
     let body = async {
         mouse_event(
@@ -382,6 +393,13 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
             .await?;
             sleep_s(0.03).await;
         }
+        let data = match intercepted(&mut drags).await {
+            Some(d) => {
+                own = true;
+                d
+            }
+            None => drag_data(),
+        };
         send(
             &cdp,
             "Input.dispatchDragEvent",
@@ -423,6 +441,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
         "from": [sx.to_json(), sy.to_json()],
         "to": [ex.to_json(), ey.to_json()],
         "steps": steps,
+        "page_started_drag": own,
     }))))
 }
 

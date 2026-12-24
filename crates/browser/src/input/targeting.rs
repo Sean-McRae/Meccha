@@ -17,7 +17,7 @@ use super::super::cdp::{CdpClient, CdpError};
 use super::super::daemon_state::DaemonState;
 use super::super::error::BrowserError;
 use super::super::session::Page;
-use super::super::traits::{ActionCtx, ActionError, EnhancedNode, IndexSource, SYNTHETIC_BASE};
+use super::super::traits::{ActionCtx, ActionError, EnhancedNode, IndexSource};
 use super::frames::{frame_target, synthetic_entry};
 use super::num::PyNum;
 use futures_util::future::BoxFuture;
@@ -290,7 +290,7 @@ pub async fn resolve_target(
             "target with either \"index\" or \"frame_id\"+\"selector\", not both",
         ));
     }
-    if let Some(i) = index.filter(|&i| i >= SYNTHETIC_BASE as i64) {
+    if let Some(i) = index.filter(|&i| i > 0 && index_src.is_synthetic(i as u64)) {
         let entry = synthetic_entry(index_src, i)?;
         return frame_target(
             page,

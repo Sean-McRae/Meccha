@@ -1,0 +1,3 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Allow access</title><script src=/task.js></script>
+</head><body><h1>Allow access?</h1><button id=a>Allow access</button><script>$('#a').onclick=()=>{opener.postMessage('ok','*');report('allowed');document.body.textContent='You can close this window'};</script></body>
+</html>

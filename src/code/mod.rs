@@ -111,6 +111,7 @@ pub fn authorize_run(ctx: &ToolContext, command: &str) -> Result<(), String> {
                 return Err(format!("`{command}` needs approval ({reason}) and this session cannot ask"));
             }
             if let Some(tx) = &ctx.event_tx {
+                crate::dictate::wait_until_finished();
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
             let choice = ctx.prompter.ask_permission("Bash", &input, &reason);

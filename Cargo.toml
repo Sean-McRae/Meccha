@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/browser"]
-default-members = [".", "crates/browser"]
+members = ["crates/browser", "crates/voice"]
+default-members = [".", "crates/browser", "crates/voice"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Sean-McRae/Meccha"
@@ -36,6 +36,7 @@ embeddings = []
 
 [dependencies]
 meccha-browser = { path = "crates/browser" }
+meccha-voice = { path = "crates/voice" }
 anyhow = "=1.0.95"
 ast-grep-core = { version = "=0.36.3", optional = true }
 ast-grep-language = { version = "=0.36.3", optional = true }
@@ -67,7 +68,9 @@ ring = { version = "=0.17.14", default-features = false }
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 # Script: sandboxed JavaScript (QuickJS) calling Meccha tools.
 rquickjs = { version = "=0.15.0", features = ["std"] }
-rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }
+# `buffer-redux`: keys read ahead survive leaving and re-entering the prompt
+# (completions, newlines, replacing a word), so a fast typist loses none.
+rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings", "buffer-redux"] }
 serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
 url = "=2.5.9"

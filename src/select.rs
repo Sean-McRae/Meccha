@@ -11,6 +11,8 @@
 //! marked editable accept inline text while focused.
 
 use crate::input::{Key, KeyReader, LineEditor};
+use crate::dictate::words::{self, Look, Shown};
+use crate::dictate::{self, Dictation, Fed};
 use crate::theme::{self, glyph};
 use std::io::{IsTerminal, Write};
 use std::sync::{Mutex, MutexGuard};
@@ -150,6 +152,8 @@ pub const NOTE_ON_TAB_PLACEHOLDER: &str = "Add a note for Meccha";
 
 /// How long after opening a dialog ignores answer keys (see `is_type_ahead`).
 const TYPE_AHEAD_GUARD: Duration = Duration::from_millis(350);
+/// The same for one that had to wait while someone spoke and read it back.
+const AFTER_SPEECH_GUARD: Duration = Duration::from_millis(1000);
 
 /// After typing, how long the keyboard must be quiet before a digit or Enter
 /// answers an approval dialog.
@@ -217,8 +221,8 @@ fn is_type_ahead(key: &Key) -> bool {
 impl<'a> SelectSpec<'a> {
     /// Are keys still meant for what was on screen before the dialog? Only
     /// for one that opened on its own, and only for a moment.
-    fn guards(&self, open_for: std::time::Duration) -> bool {
-        !self.opened_by_key && open_for < TYPE_AHEAD_GUARD
+    fn guards(&self, open_for: std::time::Duration, guard: std::time::Duration) -> bool {
+        !self.opened_by_key && open_for < guard
     }
 
     pub fn new(choices: Vec<Choice>, color: bool) -> Self {
@@ -326,6 +330,7 @@ impl Dialog {
         // Keys that arrive right as the dialog appears were typed for
         // something else (steering, the composer): never let them answer.
         let opened = std::time::Instant::now();
+        let guard = if dictate::dialog_waited() { AFTER_SPEECH_GUARD } else { TYPE_AHEAD_GUARD };
         let mut last_typed: Option<std::time::Instant> = None;
         loop {
             let (width, height) = screen_size();
@@ -333,14 +338,32 @@ impl Dialog {
             state.scroll = state.scroll.min(frame.max_scroll);
             state.page = frame.page;
             self.painter.draw(&frame.lines, width, spec.color);
-            let key = match self.reader.read(Duration::from_millis(100)) {
+            let tick = if state.voice.is_some() { dictate::FRAME } else { Duration::from_millis(100) };
+            let read = self.reader.read(tick);
+            let key = match read {
                 Ok(Some(key)) => key,
-                Ok(None) => continue, // re-check size; redraw only when something changed
+                // Re-check the size; redraw only when something changed.
+                Ok(None) => match state.voice_tick(spec) {
+                    Some(outcome) => {
+                        self.painter.erase();
+                        return outcome;
+                    }
+                    None => continue,
+                },
                 Err(()) => {
                     self.painter.erase();
                     return SelectOutcome::Cancelled;
                 }
             };
+            // Speech only ever fills in text: while someone speaks no key
+            // answers, and what they say never does.
+            if state.voice.is_some() || key == Key::Ctrl(dictate::TALK) {
+                if let Some(outcome) = state.voice_key(spec, &key).or_else(|| state.voice_tick(spec)) {
+                    self.painter.erase();
+                    return outcome;
+                }
+                continue;
+            }
             // Ctrl+Z stops Meccha until `fg`; the dialog is drawn again
             // below whatever the shell printed meanwhile.
             if key == Key::Ctrl('z') {
@@ -351,7 +374,7 @@ impl Dialog {
                 continue;
             }
             let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
-            if spec.guards(opened.elapsed()) && (is_type_ahead(&key) || (typing && crate::input::is_draft_edit(&key))) {
+            if spec.guards(opened.elapsed(), guard) && (is_type_ahead(&key) || (typing && crate::input::is_draft_edit(&key))) {
                 if !spec.type_to_edit && to_draft(&key) {
                     last_typed = Some(std::time::Instant::now());
                 }
@@ -519,6 +542,8 @@ struct State {
     page: usize,
     /// Plain rows whose note `tab` opened.
     notes: Vec<bool>,
+    /// The dictation into the focused row's text, while one runs.
+    voice: Option<Dictation>,
 }
 
 impl State {
@@ -532,7 +557,64 @@ impl State {
             scroll: 0,
             page: 1,
             notes: vec![false; n],
+            voice: None,
         }
+    }
+
+    /// Whether the focused row takes text that may be spoken (never a
+    /// masked one).
+    fn speakable(&self, spec: &SelectSpec) -> bool {
+        self.editing(spec) && !spec.choices[self.focus].input.as_ref().is_some_and(|input| input.secret)
+    }
+
+    /// A key while someone speaks, or the one that starts it: in the
+    /// focused text, else in the row for it.
+    fn voice_key(&mut self, spec: &SelectSpec, key: &Key) -> Option<SelectOutcome> {
+        if self.voice.is_none() {
+            if !dictate::settings().on || spec.choices.is_empty() {
+                return None;
+            }
+            if !self.editing(spec) {
+                match spec.choices.iter().position(|c| c.input.as_ref().is_some_and(|input| !input.secret)) {
+                    Some(index) => self.focus = index,
+                    None if spec.note_on_tab => self.notes[self.focus] = true,
+                    None => return None,
+                }
+            }
+            if !self.speakable(spec) {
+                return None;
+            }
+            if dictate::may_start(std::time::Instant::now()) {
+                dictate::begin(&mut self.voice, &self.editors[self.focus], true);
+            }
+            return None;
+        }
+        match dictate::feed(&mut self.voice, key, &mut self.editors[self.focus]) {
+            Fed::Ended(ended) => self.voice_ended(spec, ended),
+            Fed::Used | Fed::Pass => None,
+        }
+    }
+
+    fn voice_tick(&mut self, spec: &SelectSpec) -> Option<SelectOutcome> {
+        self.voice.as_ref()?;
+        let ended = dictate::tick(&mut self.voice, &mut self.editors[self.focus])?;
+        self.voice_ended(spec, ended)
+    }
+
+    /// The words are in the text: now the keys that waited for them.
+    fn voice_ended(&mut self, spec: &SelectSpec, ended: dictate::Ended) -> Option<SelectOutcome> {
+        let row = self.focus;
+        if spec.multi {
+            self.checked[row] = !self.editors[row].text.trim().is_empty();
+        }
+        let before = self.editors[row].text.clone();
+        for key in ended.keys {
+            if let Some(outcome) = self.handle(spec, key) {
+                return Some(outcome);
+            }
+        }
+        dictate::note_follows(&before, &self.editors[row].text);
+        None
     }
 
     /// Focus the note row (the first editable one) and type `key` into it.
@@ -778,23 +860,22 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
         }
     }
     if state.notes.get(index).copied().unwrap_or(false) && choice.input.is_none() {
-        let editor = &state.editors[index];
-        for piece in input_lines(&editor.text, editor.cursor, focused, NOTE_ON_TAB_PLACEHOLDER, text_w, color) {
+        for piece in spoken_lines(state, index, NOTE_ON_TAB_PLACEHOLDER, text_w, color) {
             lines.push(format!("{indent}{piece}"));
         }
     }
     if let Some(input) = &choice.input {
         if focused || typed {
-            let masked;
-            let (text, cursor) = if input.secret {
+            let pieces = if input.secret {
                 // One bullet per character; the cursor maps to its index.
                 let index = editor.text[..editor.cursor.min(editor.text.len())].chars().count();
-                masked = "•".repeat(editor.text.chars().count());
-                (masked.as_str(), masked.char_indices().nth(index).map(|(i, _)| i).unwrap_or(masked.len()))
+                let masked = "•".repeat(editor.text.chars().count());
+                let cursor = masked.char_indices().nth(index).map(|(i, _)| i).unwrap_or(masked.len());
+                input_lines(&masked, cursor, focused, &input.placeholder, text_w, color, &[])
             } else {
-                (editor.text.as_str(), editor.cursor)
+                spoken_lines(state, index, &input.placeholder, text_w, color)
             };
-            for piece in input_lines(text, cursor, focused, &input.placeholder, text_w, color) {
+            for piece in pieces {
                 lines.push(format!("{indent}{piece}"));
             }
         }
@@ -802,9 +883,32 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
     lines
 }
 
+/// The text of row `index`, with the live words when someone speaks into it.
+fn spoken_lines(state: &State, index: usize, placeholder: &str, width: usize, color: bool) -> Vec<String> {
+    let focused = index == state.focus;
+    let editor = &state.editors[index];
+    let voice = state.voice.as_ref().filter(|_| focused);
+    let shown = voice.map(|v| v.shown(editor)).unwrap_or_else(|| Shown::of(editor));
+    let placeholder = if voice.is_some_and(|v| v.open()) { "" } else { placeholder };
+    let mut lines = input_lines(&shown.text, shown.cursor, focused, placeholder, width, color, &shown.marks);
+    if let Some(voice) = voice {
+        lines.resize(voice.steady_rows(lines.len(), width), String::new());
+    }
+    lines
+}
+
 /// Typed text with a block cursor, wrapped by characters to `width`.
 /// When empty and focused, the placeholder is shown dim behind the cursor.
-fn input_lines(text: &str, cursor: usize, focused: bool, placeholder: &str, width: usize, color: bool) -> Vec<String> {
+/// `marks` are the spoken words that are still changing or in doubt.
+fn input_lines(
+    text: &str,
+    cursor: usize,
+    focused: bool,
+    placeholder: &str,
+    width: usize,
+    color: bool,
+    marks: &[(std::ops::Range<usize>, Look)],
+) -> Vec<String> {
     // Reverse video is an attribute, not a color, so it is kept under NO_COLOR.
     let cursor_style = |s: &str| format!("\x1b[7m{s}\x1b[27m");
     if text.is_empty() {
@@ -828,18 +932,18 @@ fn input_lines(text: &str, cursor: usize, focused: bool, placeholder: &str, widt
     }
     // Lay out characters, marking the cursor cell; a cursor at the end is a
     // trailing reversed space.
-    let mut cells: Vec<(String, bool)> = Vec::new();
+    let mut cells: Vec<(usize, String, bool)> = Vec::new();
     for (i, ch) in text.char_indices() {
         let shown = if ch == '\n' || ch == '\t' { ' ' } else { ch };
-        cells.push((shown.to_string(), focused && i == cursor));
+        cells.push((i, shown.to_string(), focused && i == cursor));
     }
     if focused && cursor >= text.len() {
-        cells.push((" ".to_string(), true));
+        cells.push((text.len(), " ".to_string(), true));
     }
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut used = 0usize;
-    for (cell, is_cursor) in cells {
+    for (at, cell, is_cursor) in cells {
         let w = theme::str_width(&cell).max(1);
         if used + w > width && used > 0 {
             lines.push(std::mem::take(&mut current));
@@ -848,7 +952,7 @@ fn input_lines(text: &str, cursor: usize, focused: bool, placeholder: &str, widt
         if is_cursor {
             current.push_str(&cursor_style(&cell));
         } else {
-            current.push_str(&theme::paint_hex(theme::TEXT, &cell, color));
+            current.push_str(&words::paint(&cell, at, marks, color, &|cell| theme::paint_hex(theme::TEXT, cell, color)));
         }
         used += w;
     }
@@ -900,8 +1004,14 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         .as_ref()
         .map(|f| f(inner).into_iter().map(|l| format!("  {l}")).collect())
         .unwrap_or_default();
-    let hints = if spec.hints.is_empty() {
-        None
+    // Speaking, and what it left to say, take the place of the key hints.
+    let note = dictate::note(&state.editors[state.focus].text).filter(|_| state.editing(spec));
+    let hints: Vec<String> = if let Some(voice) = &state.voice {
+        voice.rows(width, None, color)
+    } else if let Some(note) = note {
+        dictate::status::message_rows(&note.text, note.hex, width, color)
+    } else if spec.hints.is_empty() {
+        Vec::new()
     } else {
         // Expanded, the arrows scroll the body and Esc collapses it: the
         // footer says so instead of describing the choice list.
@@ -925,12 +1035,12 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
         } else {
             spec.hints.clone()
         };
-        Some(fit_hints(&hints, width.saturating_sub(2), color))
+        vec![format!("  {}", fit_hints(&hints, width.saturating_sub(2), color))]
     };
 
     // Height budget: frame (2 borders + top/bottom padding) + body + blank +
     // question + choices + hints.
-    let chrome = if framed { 4 } else { 0 } + usize::from(hints.is_some());
+    let chrome = if framed { 4 } else { 0 } + hints.len();
     let gap = usize::from(!body.is_empty() && (!question.is_empty() || !choice_blocks.is_empty()));
     let budget = height.saturating_sub(1).max(6);
     let choice_rows: usize = choice_blocks.iter().map(Vec::len).sum();
@@ -1057,9 +1167,7 @@ fn render(spec: &SelectSpec, state: &State, width: usize, height: usize) -> Fram
             lines.push(theme::truncate_visible(&line, width));
         }
     }
-    if let Some(hints) = hints {
-        lines.push(format!("  {hints}"));
-    }
+    lines.extend(hints);
     Frame { lines, max_scroll, page }
 }
 
@@ -1091,9 +1199,47 @@ mod tests {
     #[test]
     fn a_dialog_opened_by_a_key_takes_the_next_key() {
         let mut spec = SelectSpec::new(vec![], false);
-        assert!(spec.guards(std::time::Duration::ZERO) && !spec.guards(TYPE_AHEAD_GUARD));
+        assert!(spec.guards(Duration::ZERO, TYPE_AHEAD_GUARD) && !spec.guards(TYPE_AHEAD_GUARD, TYPE_AHEAD_GUARD));
         spec.opened_by_key = true;
-        assert!(!spec.guards(std::time::Duration::ZERO));
+        assert!(!spec.guards(Duration::ZERO, TYPE_AHEAD_GUARD));
+    }
+
+    #[test]
+    fn speech_fills_in_the_text_and_never_answers() {
+        use crate::voice::script::Script;
+        let mut s = spec(&["Yes", "Always"]);
+        s.choices.push(Choice::new("No").editable("note"));
+        s.type_to_edit = false;
+        let mut st = State::new(&s);
+        st.focus = 2;
+        st.voice = Some(Dictation::scripted(Script::saying("yes approve it").at_speed(30.0)));
+        while st.voice.as_ref().is_some_and(|v| v.words_so_far() != "yes approve it") {
+            assert_eq!(st.voice_tick(&s), None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let shown = render(&s, &st, 80, 30).lines.join("\n");
+        assert!(shown.contains("yes approve it") && shown.contains("●") && shown.contains("ctrl+t to finish"), "{shown}");
+        // Enter, a digit and an arrow while speaking answer nothing.
+        for key in [Key::Enter, Key::Char('1'), Key::BackTab] {
+            assert_eq!(st.voice_key(&s, &key), None, "{key:?}");
+        }
+        while st.voice.is_some() {
+            assert_eq!(st.voice_tick(&s), None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!((st.focus, st.text(2).as_str()), (2, "yes approve it 1"));
+        assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 2, text: "yes approve it 1".into() }));
+    }
+
+    #[test]
+    fn nobody_speaks_into_a_masked_row() {
+        let mut s = spec(&["Yes"]);
+        s.choices.push(Choice::new("Key").secret("sk-…"));
+        let mut st = State::new(&s);
+        st.focus = 1;
+        assert!(st.editing(&s) && !st.speakable(&s));
+        s.choices[1] = Choice::new("Key").editable("text");
+        assert!(st.speakable(&s));
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! Passive console capture and `GET /console`.
 //!
 //! `/start` clears `S['console_log']`, sends `Runtime.enable` to the tab
-//! focused then (only that one: other tabs report only if something else
-//! enabled Runtime on them) and registers root callbacks for
+//! focused then and registers root callbacks for
 //! `Runtime.consoleAPICalled` and `Runtime.exceptionThrown`, so events from
 //! any session land in the 1000-entry ring. Messages Chrome replays during
-//! `Runtime.enable` arrive before the callbacks exist and are not kept,
-//! as in the contract.
+//! `Runtime.enable` arrive before the callbacks exist and are not kept.
+//! Another tab is enabled when `GET /console` is first asked
+//! there (a page can tell that Runtime is on, so it is not done for every
+//! tab); Chrome then replays what that tab has logged so far.
 
 use super::super::cdp::EventFilter;
 use super::super::daemon_state::DaemonState;
@@ -108,6 +109,18 @@ pub async fn console_log(state: Arc<DaemonState>, _req: Request) -> ReadResult {
     let Some(inst) = state.instance() else {
         return Ok(no_session());
     };
+    if let Ok(page) = inst.focused_page().await {
+        // Without effect where it is on already; the replayed messages come
+        // through the same events, a moment later.
+        let before = state.console_log.lock().unwrap().len();
+        let _ = page.send("Runtime.enable", Value::Null).await;
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if state.console_log.lock().unwrap().len() != before {
+                break;
+            }
+        }
+    }
     let entries: Vec<Value> = state.console_log.lock().unwrap().iter().cloned().collect();
     let mut sources: Vec<String> = entries
         .iter()

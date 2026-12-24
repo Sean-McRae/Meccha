@@ -1,0 +1,26 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Reserve a table</title>
+<style>.row{display:flex;align-items:center;gap:12px;margin:14px 0}.row>span:first-child{width:120px}
+.st{width:32px;height:32px;border:1px solid #888;border-radius:50%;display:grid;place-items:center;cursor:pointer;user-select:none}.n{width:24px;text-align:center}</style></head>
+<body data-site="Osteria Bruna"><main><h1>Reserve a table</h1>
+<div class=row><span>Adults</span><div class=st aria-label="Fewer adults" data-k=adults data-d=-1>−</div><span class=n id=adults>2</span><div class=st aria-label="More adults" data-k=adults data-d=1>+</div></div>
+<div class=row><span>Children</span><div class=st aria-label="Fewer children" data-k=children data-d=-1>−</div><span class=n id=children>0</span><div class=st aria-label="More children" data-k=children data-d=1>+</div></div>
+<div class=row><span>Day</span><input type=date id=day aria-label="Day" value="2027-05-03" min="2027-05-01" max="2027-06-30"></div>
+<div class=row><span>Arrival time</span><input type=time id=at aria-label="Arrival time" value="18:00" step=900></div>
+<button id=go>Hold table</button><p id=out role=status></p></main>
+<script>
+const n = {adults: 2, children: 0};
+document.querySelector('main').addEventListener('click', (e) => {
+  const b = e.target.closest('.st');
+  if (!b) return;
+  const {k, d} = b.dataset;
+  n[k] = Math.min(8, Math.max(k === 'adults' ? 1 : 0, n[k] + Number(d)));
+  $('#' + k).textContent = n[k];
+});
+// Like a framework's bound field: the page knows what the events told it.
+const f = {day: $('#day').value, at: $('#at').value};
+for (const k of ['day', 'at']) $('#' + k).addEventListener('input', (e) => { f[k] = e.target.value; });
+$('#go').addEventListener('click', () => {
+  report([n.adults, n.children, f.day, f.at].join(' '));
+  $('#out').textContent = f.day && f.at ? 'Your table is held for 10 minutes.' : 'Choose a day and a time.';
+});
+</script></body></html>

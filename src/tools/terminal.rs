@@ -685,6 +685,7 @@ async fn handover(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome {
         );
     }
     if let Some(tx) = &ctx.event_tx {
+        crate::dictate::wait_until_finished();
         let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
     }
     let color = true;

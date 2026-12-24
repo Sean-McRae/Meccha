@@ -1453,6 +1453,7 @@ pub(crate) async fn handle_slash(
         }
         "compact" => compact_with_spinner(agent, color).await,
         "polish" => polish_command(agent, args, color).await?,
+        "voice" => voice_command(args, color).await?,
         "swarm" | "parallel" => swarm_command(agent, args, color).await?,
         "theme" | "appearance" | "background" | "bg" => {
             let trimmed = args.trim();

@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.10.1-a78bfa?style=for-the-badge" alt="Version 0.10.1" />
+  <img src="https://img.shields.io/badge/version-v0.11.0-a78bfa?style=for-the-badge" alt="Version 0.11.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -51,9 +51,10 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 - **One native binary.** No runtime and no package manager at run time; the background daemon for unattended missions is the same binary and entirely optional. `cargo build --release` produces a self-contained executable.
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
 - **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints, plus heavier tools (PTY terminals, monitors, a JavaScript tool runner, Python/Node REPLs, worktree isolation, best-of-N, desktop control) that wait behind `ToolSearch` until the model needs them, and MCP tools with the same deferred loading.
-- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as an indexed element list, click, type, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), stream the live page, and run a reflex loop that reacts to it. Logins last until Meccha exits; set `MECCHA_BROWSER_PROFILE_DIR` to a folder to keep them between runs. It has no site or login restrictions, finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. `help` returns the full contract.
+- **A whole browser, natively.** The `Browser` tool drives a real Chrome/Chromium over CDP: navigate, search, read the page as a short list of controls and text, act on an element by number or by describing it ("Save", "Delete Invoice 47"), fill a whole form in one call, scroll, drag, upload, download, handle dialogs and popups, work across frames and tabs, take screenshots the model sees, record network traffic (HAR), stream the live page, and run a reflex loop that reacts to it. Every action answers with what it changed on the page, and says plainly when a click was blocked, a button was disabled or nothing happened. Logins last until Meccha exits; set `MECCHA_BROWSER_PROFILE_DIR` to a folder to keep them between runs. It has no site or login restrictions, finds an installed Chrome (including a Playwright cache) by itself and shows a window when there is a display. `help` returns a one-page guide, `help {about}` any part of the full contract.
 - **Interactive terminal UX.** A calm inline UI: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
 - **Prompt polish.** Type however you like: before your message reaches the agent, Meccha restates it in the precise, field-expert terms of what you are asking, resolves "it" and "better" from the conversation, keeps every concrete detail, and turns anything it cannot resolve into an open question instead of a guess. Small asks stay small; your original goes along word for word. `/polish on|preview|off`; Esc sends as typed. See [Prompt polish](#prompt-polish).
+- **Voice.** `/voice`, then `Ctrl+T` whenever you would rather speak: your words appear in the prompt as you say them, and land there as text you can edit before sending. Works while Meccha is busy and in answers and notes too. Speech is recognized on your machine. See [Voice](#voice).
 - **A researcher, not an oracle.** Agents never assume they know the latest technique: whenever the work depends on technique, tools, versions or the state of the art they research it (the whole internet, the machine, the swarm), build on the best prior work, reproduce before extending, and record sourced field notes that later sessions start from. Purely mechanical local work stays fast.
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
 - **Autonomous and domain-agnostic.** Meccha translates vague prompts into an explicit goal and acceptance criteria, restates the goal and smallest useful change, settles reversible choices without asking, and keeps working until the goal is met or a real blocker stops it. It uses the computer, installed programs, desktop automation utilities, and the internet through its tools. It supports isolated subagents and parallel swarms, shared mission and task state, an autonomous `/research` workflow with primary-source citations, persistent long-horizon missions that size themselves, never wait forever on you, and are audited against evidence, compaction that rebuilds from ground truth, lossless searchable memory, a daemon for missions that run for days or weeks, and a self-organizing swarm with a discovery mode for open problems. See [Long-horizon missions and memory](#long-horizon-missions-and-memory).
@@ -102,8 +103,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.10.1 && cargo build --release
-scripts/upload-release-asset.sh v0.10.1    # needs gh, logged in; the release must exist
+git checkout v0.11.0 && cargo build --release
+scripts/upload-release-asset.sh v0.11.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -418,6 +419,7 @@ Meccha's interactive mode is an inline terminal UI: one calm, left-aligned colum
 | `Ctrl+O` | Open the transcript viewer |
 | `↓` (empty input, agents running) | Move into the agent panel · `↑↓` select · `Enter` or click to view · `Esc` back |
 | `Ctrl+G` | Go to what needs you: a question, a held action, a finished mission |
+| `Ctrl+T` | Talk, once `/voice` is set up · again (or `Enter`) to finish · `Esc` to cancel |
 | `Ctrl+R` | Search history |
 | `Ctrl+L` | Clear the screen |
 | `?` | Shortcuts |
@@ -453,6 +455,7 @@ Meccha's interactive mode is an inline terminal UI: one calm, left-aligned colum
 | `/notify [test]` | How Meccha tells you something needs you |
 | `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
 | `/research <QUESTION>` | Investigate a question with the built-in research playbook (prior art, primary sources, replicate then extend), then report with citations |
+| `/voice [settings\|off]` | Speak instead of typing; `settings` picks the microphone and language |
 | `/polish [on\|preview\|off\|plain]` | Prompt polish mode; `plain` rewrites the last answer in plain words |
 | `/verify [FOCUS]` | Run focused checks, fix failures caused by the changes, and report evidence, gaps, and residual risk |
 | `/ship [MESSAGE]` | Verify, review, and create a clean local commit; add `push` to push |
@@ -503,6 +506,18 @@ This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own
 ### Prompt polish
 
 Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. Polish keeps what you want to end up with (an answer, an approach, a change, a finished thing), however you worded it. You never need a field's vocabulary: the agent works as the field's expert on every request, walking its whole pipeline with each stage's fundamentals before going deep, researching what may have moved, and checking the result against the field's checklist, while small work stays a short answer. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error or timeout sends what you typed. Steers typed mid-turn are polished too. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`, `steers`).
+
+### Voice
+
+Type `/voice` once. Meccha tells you what speech model it needs, how big it is, where it comes from and under which licence, and asks before downloading it. After that:
+
+- **`Ctrl+T` starts, `Ctrl+T` or `Enter` finishes.** Or hold it while you speak and let go.
+- **Your words appear in the prompt as you speak.** Muted words may still change; the others are settled. When you finish they are ordinary text at the cursor: edit it, then press `Enter` to send. Words Meccha was not sure of are underlined, and `Tab` takes you to them.
+- **A filled `●` means the microphone is open.** `○` means it is not. The moving waveform is your real input level.
+- **Keep typing whenever you like.** Any key finishes the dictation and then does what it always does. `Esc` cancels only the dictation, never the running turn; `Ctrl+Y` puts the cancelled words back.
+- **It works wherever you write text**: while Meccha works (to steer it), in the answer to a question, in the note on a permission. Speaking never approves anything by itself.
+
+Speech is recognized on this machine and no sound leaves it. The text goes to your model provider when you send it, like anything you type. `/voice settings` picks the microphone and language, turns the waveform off, or sends as soon as you finish; `/voice off` turns voice off. The settings live under `voice` in your own config, never in a project's.
 
 ### Long-horizon missions and memory
 
@@ -562,7 +577,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
 | `Consult` | Ask a stronger configured model with the current context (present only when a different model is configured) |
 | `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred tool schemas (built-in or MCP) into context |
-| `Browser` | A real Chrome over CDP with every endpoint and action: `navigate`, `state` (indexed elements), `click`, `input`, `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; `help` gives the full contract |
+| `Browser` | A real Chrome over CDP with a full set of endpoints and actions: `navigate`, `state` (the page as controls and text), `find`, `read`, `click`, `input`, `fill` (a whole form), `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, live stream and reflex; each action replies with what changed; `help {about}` explains any of them |
 | `History` | Search and quote the whole session log by citable id (`h:<session>:<n>`, `call:<id>`), including what compaction summarized |
 | `CodeMap` | A ranked map of a repository's definitions, for orientation in unfamiliar code |
 | `Talk` | Durable messages between agents and with you: asks, handoffs, findings (present only when there is someone to talk to) |
@@ -932,6 +947,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 
 ## Known limits
 
+- Voice stops after a minute without speech. Words spoken into the middle of a sentence keep the capital letter the recognizer gives them. Letting go of a held `Ctrl+T` is noticed at once in terminals that report key releases (the kitty keyboard protocol) and half a second later in others, tmux included; a system with key repeat turned off can only tap it.
 - Provider pricing is optional (`provider.pricing` in `config.json`). Without it `/cost` and `total_cost_usd` stay `$0.00` and `--max-budget-usd` refuses to run rather than inventing prices. Pricing is per-million input/output/cache-read/cache-creation tokens.
 - Legacy GET-only MCP SSE servers are not supported; use stdio or Streamable HTTP.
 - `type: "command"` and `type: "http"` hooks execute. `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported action types produce warnings. Hook events not listed above (such as `PermissionRequest`, `FileChanged`, `ConfigChange`, `PreModelSwitch`) are not emitted.

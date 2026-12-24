@@ -287,7 +287,7 @@ fn action_list_docs_and_coercion() {
     assert_eq!(full.names()[10], "extract");
 
     let docs = reg.action_docs();
-    assert_eq!(docs["click"], json!({"description": "Click element by index.", "params": ["index"]}));
+    assert_eq!(docs["click"], json!({"description": "Click element by index.", "params": ["index", "force"]}));
     assert_eq!(docs["input"]["params"], json!(["index", "text", "clear"]));
     assert_eq!(docs["search"]["description"], json!(""));
     assert_eq!(docs["wait"]["params"], json!(["seconds"]));
@@ -411,13 +411,12 @@ async fn navigation_tabs_scroll_keys_and_search() {
     );
     assert_eq!(r.long_term_memory.as_deref(), Some("Found 2 elements matching \"select option\"."));
 
-    // wait: one second less than asked.
-    let r = tokio::select! {
-        biased;
-        r = env.ok("wait", json!({"seconds": 1})) => r,
-        _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("waited the whole second"),
-    };
+    // wait: the seconds asked (browser-use takes one off, so a wait of one
+    // second was no wait).
+    let t0 = std::time::Instant::now();
+    let r = env.ok("wait", json!({"seconds": 1})).await;
     assert_eq!(content(&r), "Waited for 1 seconds");
+    assert!(t0.elapsed() >= Duration::from_secs(1));
 
     // Tabs: open, switch back, close, close an unknown id.
     let first = env.ctx.instance.focused_target().unwrap();
@@ -540,9 +539,13 @@ async fn click_input_dropdown_upload_download() {
     let r = env.ok("click", json!({"index": cb})).await;
     assert_eq!(content(&r), "Clicked input type=checkbox checkbox-state=checked id=cb");
 
-    // Occluded: the JS click fallback, no coordinates.
+    // Occluded: refused with what covers it, and not clicked; by script when
+    // asked to (no coordinates then).
     let covered = env.idx("#covered").await;
-    let r = env.ok("click", json!({"index": covered})).await;
+    let r = env.act("click", json!({"index": covered})).await.unwrap();
+    assert!(r.error.as_deref().is_some_and(|e| e.contains("is covered by") && e.contains("not clicked")), "{r:?}");
+    assert_eq!(env.js("window.__coveredClicked === true").await, json!(false));
+    let r = env.ok("click", json!({"index": covered, "force": true})).await;
     assert_eq!(content(&r), "Clicked button \"Covered\" id=covered");
     assert!(r.metadata.is_none(), "{r:?}");
     assert_eq!(env.js("window.__coveredClicked === true").await, json!(true));
@@ -618,10 +621,13 @@ async fn click_input_dropdown_upload_download() {
     assert_eq!(std::fs::read(&path).unwrap(), b"meccha-download-test");
     assert!(env.downloaded_files().contains(&path));
 
-    // test_click_disabled_ack (engine side): the click goes through.
+    // A disabled control is refused with the reason; `force` still clicks it
+    // (test_click_disabled_ack, engine side).
     env.goto("widget.html").await;
     let dis = env.idx("#disabled-btn").await;
-    let r = env.ok("click", json!({"index": dis})).await;
+    let r = env.act("click", json!({"index": dis})).await.unwrap();
+    assert!(r.error.as_deref().is_some_and(|e| e.contains("is disabled") && e.contains("not clicked")), "{r:?}");
+    let r = env.ok("click", json!({"index": dis, "force": true})).await;
     assert_eq!(content(&r), "Clicked button \"DISABLED BUTTON\" id=disabled-btn");
     assert!(r.error.is_none());
     let plain = env.idx("#plain-btn").await;

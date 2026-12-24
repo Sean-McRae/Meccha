@@ -140,7 +140,10 @@ pub fn is_interactive(tree: &DomTree, i: NodeIdx) -> bool {
         for p in props {
             let truthy = py::truthy(&p.value);
             match p.name.as_str() {
-                "disabled" if truthy => return false,
+                "disabled" if truthy => {
+                    return tree.list_disabled
+                        && (INTERACTIVE_TAGS.contains(&tag) || node.attr("role").is_some_and(|r| INTERACTIVE_ROLES.contains(&r)))
+                }
                 "hidden" if truthy => return false,
                 "focusable" | "editable" | "settable" if truthy => return true,
                 "checked" | "expanded" | "pressed" | "selected" => return true,
@@ -199,6 +202,7 @@ mod tests {
 
     fn one(n: DomNode) -> bool {
         let t = DomTree {
+            list_disabled: false,
             nodes: vec![n],
             root: Some(0),
         };
@@ -287,6 +291,7 @@ mod tests {
         inner.children = Some(vec![2]);
         let input = el("input", &[]);
         let t = DomTree {
+            list_disabled: false,
             nodes: vec![span, inner, input],
             root: Some(0),
         };

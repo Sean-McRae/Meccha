@@ -1,0 +1,499 @@
+//! The layer against real pages: each test serves its own small documents
+//! and reads what an agent would be told.
+
+use super::aim::{Picked, Want};
+use super::page::{Change, Line, View};
+use crate::browser::control::testkit::{chrome, config, daemon};
+use crate::browser::control::ProfileNaming;
+use crate::tools::browser::{Client, Hub, Reply};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn line(index: u64, role: &str, name: &str) -> Line {
+    Line { index: Some(index), text: format!("{role} \"{name}\""), role: role.into(), name: name.into(), ..Line::default() }
+}
+
+fn text(t: &str) -> Line {
+    Line { text: t.into(), ..Line::default() }
+}
+
+fn view(lines: Vec<Line>) -> View {
+    View { lines, ..View::default() }
+}
+
+#[test]
+fn a_description_picks_the_control_it_names() {
+    let v = view(vec![
+        line(1, "link", "Save the date"),
+        line(2, "button", "Save"),
+        line(3, "textbox", "Email"),
+        line(4, "button", "Email me"),
+        text("Invoice 46 | open"),
+        line(5, "button", "Delete"),
+        text("Invoice 47 | open"),
+        line(6, "button", "Delete"),
+    ]);
+    let one = |q: &str, w: Want| match v.pick(q, w) {
+        Picked::One(i) => i,
+        other => panic!("{q}: {other:?}"),
+    };
+    assert_eq!(one("Save", Want::Any), 2);
+    assert_eq!(one("save button", Want::Any), 2);
+    assert_eq!(one("button \"Save\"", Want::Any), 2);
+    assert_eq!(one("the Email field", Want::Field), 3);
+    assert_eq!(one("Email text field", Want::Any), 3);
+    // Only a field is typed into, whatever else has the word.
+    assert_eq!(one("Email", Want::Field), 3);
+    // A word of its row tells one of many.
+    assert_eq!(one("Delete Invoice 47", Want::Any), 6);
+    // Two equal matches are never guessed between.
+    assert!(matches!(v.pick("Delete", Want::Any), Picked::Many(ls) if ls.len() == 2));
+    assert_eq!(v.pick("Archive", Want::Any), Picked::None);
+}
+
+#[test]
+fn a_change_is_what_is_new_changed_or_gone() {
+    let a = view(vec![text("Cart"), line(1, "button", "Pay"), line(2, "link", "Help"), text("Total 4")]);
+    let mut b = view(vec![text("Cart"), line(1, "button", "Pay"), line(9, "link", "Help"), text("Paid")]);
+    b.lines[1].text.push_str(" disabled");
+    let c = Change::between(&a, &b);
+    let shown: Vec<String> = c.lines.iter().map(Line::show).collect();
+    // The renumbered link is shown (its number is news) and is not "gone".
+    assert_eq!(shown, ["[1] button \"Pay\" disabled", "[9] link \"Help\"", "Paid"]);
+    assert_eq!(c.gone, ["Total 4"]);
+    assert!(Change::between(&b, &b).is_empty());
+}
+
+/// Serves `pages` by path; `/slow` answers after 500 ms, `/broken` with 507.
+async fn serve(pages: &[(&str, &str)]) -> String {
+    let pages: Arc<HashMap<String, String>> = Arc::new(pages.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let pages = pages.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+                let (status, extra, body) = match path.as_str() {
+                    "/slow" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        ("200 OK", "", "\"late\"".to_string())
+                    }
+                    "/broken" => ("507 Insufficient Storage", "", "{\"error\":\"disk full\"}".to_string()),
+                    "/file" => ("200 OK", "Content-Disposition: attachment; filename=report.csv\r\n", "a,b\n".to_string()),
+                    p => match pages.get(p) {
+                        Some(b) => ("200 OK", "Content-Type: text/html; charset=utf-8\r\n", format!("<!doctype html><title>{p}</title>{b}")),
+                        None => ("404 Not Found", "", String::new()),
+                    },
+                };
+                let head = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+struct Agent {
+    hub: Arc<Hub>,
+    me: Client,
+    base: String,
+    _data: tempfile::TempDir,
+}
+
+impl Agent {
+    async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
+        let chrome = chrome()?;
+        let data = tempfile::tempdir().unwrap();
+        let hub = Hub::with_daemon(daemon(config(&chrome, data.path()), ProfileNaming::Process));
+        Some(Agent { hub, me: Client::for_session("pilot"), base: serve(pages).await, _data: data })
+    }
+
+    async fn call(&self, action: &str, params: Value) -> Reply {
+        self.hub.call(&self.me, &json!({"action": action, "params": params})).await
+    }
+
+    async fn go(&self, path: &str) -> String {
+        let r = self.call("navigate", json!({"url": format!("{}{path}", self.base)})).await;
+        assert!(!r.is_error, "{}", r.output);
+        r.output
+    }
+
+    /// The reply of a call that must succeed.
+    async fn ok(&self, action: &str, params: Value) -> String {
+        let r = self.call(action, params).await;
+        assert!(!r.is_error, "{action}: {}", r.output);
+        r.output
+    }
+
+    /// The reply of a call that must fail.
+    async fn no(&self, action: &str, params: Value) -> String {
+        let r = self.call(action, params).await;
+        assert!(r.is_error, "{action} should have failed: {}", r.output);
+        r.output
+    }
+
+    async fn js(&self, code: &str) -> String {
+        self.ok("js", json!({"code": code})).await
+    }
+
+    async fn stop(&self) {
+        let _ = self.call("stop", json!({})).await;
+    }
+}
+
+fn index_of(out: &str, what: &str) -> u64 {
+    let l = out.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what} in {out}"));
+    l.split('[').nth(1).and_then(|r| r.split(']').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no index in {l}"))
+}
+
+// Going to a page shows it: fields with their labels and values, disabled
+// controls, one-character text, tables as rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_reads_as_controls_and_text() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<h1>Account</h1><label for=n>Full name</label><input id=n value=Ines><label><input type=checkbox checked> Newsletter</label>\
+         <select aria-label=Country><option>Chile<option selected>Peru</select><button disabled>Save</button>\
+         <table><tr><td>Invoice 4</td><td>7</td><td><button>Pay</button></td></tr></table><p>5</p>",
+    )])
+    .await
+    else {
+        return;
+    };
+    let out = a.go("/").await;
+    for want in [
+        "# Account",
+        "textbox \"Full name\" = \"Ines\"",
+        "checkbox \"Newsletter\" checked",
+        "select \"Country\" = \"Peru\" options Chile | Peru",
+        "button \"Save\" disabled",
+        "Invoice 4 | 7",
+        "button \"Pay\"",
+        "\n5",
+    ] {
+        assert!(out.contains(want), "{want:?} missing: {out}");
+    }
+    // The label is in the field's line and not said twice.
+    assert_eq!(out.matches("Full name").count(), 1, "{out}");
+    // The original form of the contract is still there to ask for.
+    let raw = a.ok("state", json!({"raw": 1})).await;
+    assert!(raw.contains("synthetic_index_base"), "{raw}");
+    a.stop().await;
+}
+
+// The reply to an action says what it did, also when that takes a request,
+// fails, or is nothing at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_action_answers_with_what_it_did() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<button onclick=\"fetch('/slow').then(r=>r.json()).then(t=>{o.textContent='Came '+t})\">Load</button>\
+         <button onclick=\"fetch('/broken').then(r=>r.text()).then(r=>{o.textContent='Something went wrong'})\">Backup</button>\
+         <button onclick=\"nope.go()\">Report</button><button>Refresh</button>\
+         <button onclick=\"if(confirm('Delete all?'))o.textContent='Deleted'\">Delete</button>\
+         <a href=/file>Export</a><a href=/two>Next</a><p id=o></p><script>var o=document.getElementById('o')</script>",
+    ), ("/two", "<h1>Second page</h1>")])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let out = a.ok("click", json!({"target": "Load"})).await;
+    assert!(out.contains("--- changes ---") && out.contains("Came late"), "{out}");
+    let out = a.ok("click", json!({"target": "Backup"})).await;
+    assert!(out.contains("GET /broken answered 507") && out.contains("disk full") && out.contains("Something went wrong"), "{out}");
+    let out = a.ok("click", json!({"target": "Report"})).await;
+    assert!(out.contains("script error: ReferenceError: nope is not defined"), "{out}");
+    let out = a.ok("click", json!({"target": "Refresh"})).await;
+    assert!(out.contains("no visible change"), "{out}");
+    let out = a.ok("click", json!({"target": "Delete"})).await;
+    assert!(out.contains("confirm dialog \"Delete all?\", answered OK") && out.contains("\nDeleted"), "{out}");
+    let out = a.ok("click", json!({"target": "Export"})).await;
+    assert!(out.contains("downloaded ") && out.contains("report.csv"), "{out}");
+    let out = a.ok("click", json!({"target": "Next"})).await;
+    assert!(out.contains("--- page: /two") && out.contains("# Second page"), "{out}");
+    a.stop().await;
+}
+
+// A click lands on the control or is refused with the reason; it is never
+// passed through a cover, and never claimed when it did not happen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_click_lands_or_says_why_not() {
+    let Some(a) = Agent::on(&[
+        (
+            "/covered",
+            "<button id=b onclick=\"this.textContent='Hit'\">Play</button>\
+             <div id=c role=dialog style=\"position:fixed;inset:0;background:#fff\">Cookies? <button onclick=\"c.remove()\">Reject all</button></div>\
+             <script>var c=document.getElementById('c')</script>",
+        ),
+        ("/off", "<button disabled onclick=\"document.title='x'\">Download</button>"),
+        (
+            "/later",
+            "<div style=\"height:3000px\"></div><button id=b disabled onclick=\"this.textContent='Paid'\">Pay</button>\
+             <style>@keyframes m{from{transform:translateX(300px)}}#b{animation:m .6s linear}</style><script>setTimeout(()=>b.disabled=false,500)</script>",
+        ),
+    ])
+    .await
+    else {
+        return;
+    };
+    a.go("/covered").await;
+    // A failure that quotes the page names the page as its source.
+    let r = a.call("click", json!({"target": "Play"})).await;
+    assert!(r.is_error && r.provenance.iter().any(|p| p.sources.iter().any(|s| s.starts_with(&a.base))), "{:?}", r.provenance);
+    let out = r.output;
+    assert!(out.contains("covered by dialog") && out.contains("Reject all") && out.contains("not clicked"), "{out}");
+    assert!(a.js("document.getElementById('b').textContent").await.contains("Play"));
+    // By script, when that is asked for.
+    a.ok("click", json!({"target": "Play", "force": true})).await;
+    assert!(a.js("document.getElementById('b').textContent").await.contains("Hit"));
+
+    a.go("/off").await;
+    let out = a.no("click", json!({"target": "Download"})).await;
+    assert!(out.contains("is disabled; not clicked"), "{out}");
+
+    // Off screen, moving and not yet enabled: waited for.
+    a.go("/later").await;
+    let out = a.ok("click", json!({"target": "Pay"})).await;
+    assert!(out.contains("button \"Paid\""), "{out}");
+    a.stop().await;
+}
+
+// An index outlives scrolling and a re-render; what is gone is said to be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_follows_its_element() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<div id=l></div><p id=o></p><script>const l=document.getElementById('l'),o=document.getElementById('o');\
+         window.draw=(names)=>{l.innerHTML='';for(const n of names){const b=document.createElement('button');b.textContent=n;b.onclick=()=>{o.textContent='did '+n};l.append(b)}};\
+         draw(['Approve','Decline'])</script><div style=\"height:9000px\"></div><button onclick=\"o.textContent='low'\">Bottom</button>",
+    )])
+    .await
+    else {
+        return;
+    };
+    let page = a.go("/").await;
+    let approve = index_of(&page, "Approve");
+    a.js("window.draw(['Decline','Approve'])").await;
+    let out = a.ok("click", json!({"index": approve})).await;
+    assert!(out.contains("rendered anew") && out.contains("did Approve"), "{out}");
+    let decline = index_of(&a.ok("state", json!({})).await, "Decline");
+    a.js("window.draw(['Approve'])").await;
+    let out = a.no("click", json!({"index": decline})).await;
+    assert!(out.contains("no longer on the page"), "{out}");
+    // Found far below, by description and by the index `find` gives.
+    let found = a.ok("find", json!({"query": "Bottom"})).await;
+    let out = a.ok("click", json!({"index": index_of(&found, "Bottom")})).await;
+    assert!(out.contains("pages above"), "{out}");
+    assert!(a.js("document.getElementById('o').textContent").await.contains("low"));
+    let out = a.no("click", json!({"target": "Launch"})).await;
+    assert!(out.contains("nothing on the page matches") && out.contains("Bottom"), "{out}");
+    a.stop().await;
+}
+
+// One call fills every kind of field, and stops at the first it cannot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_form_is_filled_in_one_call() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<form id=f onsubmit=\"event.preventDefault();o.textContent=[n.value,c.value,d.value,[...document.querySelectorAll('[name=p]')].findIndex(x=>x.checked),t.checked,h.textContent].join('/')\">\
+         <label>Name <input id=n></label><label>Country <select id=c><option>Chile<option>Peru</select></label>\
+         <label>Start <input type=date id=d></label><fieldset><legend>Plan</legend><label><input type=radio name=p> Solo</label><label><input type=radio name=p> Team</label></fieldset>\
+         <label><input type=checkbox id=t> I agree</label>\
+         <div><span id=hl>Owner</span><div id=h role=combobox tabindex=0 aria-labelledby=hl aria-expanded=false onclick=\"m.hidden=!m.hidden\">Nobody</div>\
+         <ul id=m role=listbox hidden><li role=option onclick=\"h.textContent='Ada';m.hidden=true\">Ada</li><li role=option onclick=\"h.textContent='Grace';m.hidden=true\">Grace</li></ul></div>\
+         <button>Create</button></form><p id=o></p>",
+    )])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let fields = json!({"Name": "Ines", "Country": "Peru", "Start": "2027-04-17", "Plan": "Team", "I agree": true, "Owner": "Grace"});
+    let out = a.ok("fill", json!({"fields": fields, "submit": "Create"})).await;
+    assert!(out.contains("Ines/Peru/2027-04-17/1/true/Grace"), "{out}");
+    let out = a.no("fill", json!({"fields": {"Name": "Sam", "Fax": "1", "Country": "Chile"}})).await;
+    assert!(out.contains("Fax: nothing on the page matches") && out.contains("set: Name") && out.contains("not reached: Country"), "{out}");
+    a.stop().await;
+}
+
+// Steps in one call: each may be anything the tool does; the first failure
+// ends it and the rest is not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_stops_at_the_first_failure() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<input aria-label=Name><button onclick=\"n++;this.nextSibling.textContent='pressed '+n\">Add</button><p>-</p><script>var n=0</script>",
+    )])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let steps = json!([
+        {"action": "input", "params": {"target": "Name", "text": "Ada"}},
+        {"action": "click", "params": {"target": "Add"}},
+        {"action": "click", "params": {"target": "Add"}}
+    ]);
+    let out = a.ok("batch", json!({"steps": steps})).await;
+    assert!(out.contains("pressed 2") && out.contains("= \"Ada\""), "{out}");
+    let steps = json!([{"action": "click", "params": {"target": "Remove"}}, {"action": "click", "params": {"target": "Add"}}]);
+    let out = a.no("batch", json!({"steps": steps})).await;
+    assert!(out.contains("step 1:") && out.contains("\"not_run\":1"), "{out}");
+    assert!(a.js("n").await.contains('2'));
+    a.stop().await;
+}
+
+// `wait` waits for what it is asked to; `find_text` and `find` do not claim
+// text that only a script holds; `read` gives the text of the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_finding_and_reading_tell_the_truth() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<p id=s>Loading</p><script>setTimeout(()=>{s.textContent='Payment received'},900);const hidden='secret phrase'</script>\
+         <article><h2>Levels</h2><p>The river rose to 7.42 metres.</p></article>",
+    )])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let out = a.ok("wait", json!({"for": "Payment received"})).await;
+    assert!(out.contains("appeared after"), "{out}");
+    // A call that is not right is answered in one line.
+    let out = a.no("send_keys", json!({"shortcut": "Enter"})).await;
+    assert!(out.contains("send_keys takes keys; keys: Field required") && out.len() < 200, "{out}");
+    let out = a.no("wait", json!({"for": "Refund", "seconds": 0.3})).await;
+    assert!(out.contains("did not appear within 0.3 s"), "{out}");
+    let out = a.no("find_text", json!({"text": "secret phrase"})).await;
+    assert!(out.contains("is not on the page"), "{out}");
+    a.no("find", json!({"query": "secret phrase"})).await;
+    let out = a.ok("read", json!({})).await;
+    assert!(out.contains("## Levels") && out.contains("7.42 metres") && !out.contains("secret phrase"), "{out}");
+    a.stop().await;
+}
+
+// A page that listens for the drag events gets the data it set itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_drag_carries_the_pages_own_data() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<div id=c draggable=true ondragstart=\"event.dataTransfer.setData('text/plain','card-7')\" style=\"width:90px;height:40px\">Card</div>\
+         <div aria-label=Done ondragover=\"event.preventDefault()\" ondrop=\"event.preventDefault();o.textContent='got '+event.dataTransfer.getData('text/plain')\" style=\"margin-top:80px;width:200px;height:120px\">Done</div><p id=o></p>",
+    )])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let out = a.ok("drag_native", json!({"target": "#c", "to": "Done"})).await;
+    assert!(out.contains("got card-7"), "{out}");
+    a.stop().await;
+}
+
+// `scroll` moves what can move, and does not claim to have moved what
+// cannot. A page that shrank under a scrolled view is shown as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scrolling_says_what_moved() {
+    let Some(a) = Agent::on(&[
+        (
+            "/inner",
+            "<style>body{margin:0;overflow:hidden}</style><div id=list aria-label=Orders style=\"height:300px;overflow:auto\"><div style=\"height:2000px\">Orders</div><button>Load more</button></div>",
+        ),
+        ("/short", "<p>Nothing below</p>"),
+        ("/shrink", "<main><div style=\"height:9000px\">Long</div><button onclick=\"this.parentElement.innerHTML='<h1>Editing</h1>'\">Edit</button></main>"),
+    ])
+    .await
+    else {
+        return;
+    };
+    a.go("/inner").await;
+    let out = a.ok("scroll", json!({"down": true, "pages": 2})).await;
+    assert!(out.contains("Scrolled down the area \\\"Orders\\\""), "{out}");
+    let top: f64 = {
+        let r = a.js("String(document.getElementById('list').scrollTop)").await;
+        r.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap()
+    };
+    assert!(top >= 500.0, "{top}");
+    a.go("/short").await;
+    let out = a.ok("scroll", json!({"down": true})).await;
+    assert!(out.contains("Nothing scrolled"), "{out}");
+    a.go("/shrink").await;
+    let out = a.ok("click", json!({"target": "Edit"})).await;
+    assert!(out.contains("# Editing"), "{out}");
+    a.stop().await;
+}
+
+// Inside frames and shadow roots, and a file input nobody can see: the same
+// words reach them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_shadow_roots_and_hidden_file_inputs_are_reached() {
+    let Some(a) = Agent::on(&[
+        (
+            "/",
+            "<iframe src=/inner width=500 height=120></iframe><div id=h></div><label>Receipt <input type=file style=\"opacity:0;width:1px\" onchange=\"o.textContent='got '+this.files[0].name\"></label><p id=o></p>\
+             <script>const s=document.getElementById('h').attachShadow({mode:'open'});s.innerHTML='<button>Approve</button><i></i>';s.querySelector('button').onclick=()=>{s.querySelector('i').textContent='approved'}</script>",
+        ),
+        ("/inner", "<input aria-label=Note><button onclick=\"p.textContent='sent '+document.querySelector('input').value\">Send</button><p id=p></p>"),
+    ])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    a.ok("input", json!({"target": "Note", "text": "Lost badge"})).await;
+    let out = a.ok("click", json!({"target": "Send"})).await;
+    assert!(out.contains("sent Lost badge"), "{out}");
+    let out = a.ok("click", json!({"target": "Approve"})).await;
+    assert!(out.contains("approved"), "{out}");
+    let file = a._data.path().join("bill.txt");
+    std::fs::write(&file, "x").unwrap();
+    let out = a.ok("upload_file", json!({"target": "Receipt", "path": file})).await;
+    assert!(out.contains("got bill.txt"), "{out}");
+    a.stop().await;
+}
+
+// Each tab has a console once it is asked for, with what it logged before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_console_of_a_second_tab_is_there_when_asked_for() {
+    let Some(a) = Agent::on(&[("/", "<p>One</p>"), ("/two", "<p>Two</p><script>console.log('from the second tab')</script>")]).await else {
+        return;
+    };
+    a.go("/").await;
+    a.ok("navigate", json!({"url": format!("{}/two", a.base), "new_tab": true})).await;
+    let out = a.ok("console", json!({})).await;
+    assert!(out.contains("from the second tab"), "{out}");
+    a.stop().await;
+}
+
+// A control is listed once, by one number; a zoomed picture says how its
+// pixels map to the coordinates a click takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_number_to_a_control_and_one_scale_to_a_picture() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<style>body{margin:0}span{cursor:pointer;display:inline-block;width:40px;height:40px}</style><span title=Crop onclick=\"o.textContent='crop'\">x</span><span title=Flip onclick=\"o.textContent='flip'\">y</span><p id=o></p>",
+    )])
+    .await
+    else {
+        return;
+    };
+    let page = a.go("/").await;
+    assert_eq!((page.matches("\"Crop\"").count(), page.matches("\"Flip\"").count()), (1, 1), "{page}");
+    let out = a.ok("click", json!({"target": "Flip"})).await;
+    assert!(out.contains("\nflip"), "{out}");
+    let out = a.ok("shot", json!({"clip": "10,20,40,30", "scale": 4})).await;
+    assert!(out.contains("viewport x = 10 + px/4, y = 20 + py/4"), "{out}");
+    let out = a.ok("shot", json!({})).await;
+    assert!(!out.contains("\"coordinates\""), "{out}");
+    a.stop().await;
+}

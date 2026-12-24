@@ -1,0 +1,571 @@
+//! Which element a call means: by `[index]`, or by description.
+//!
+//! An index the agent read stays good while its element lives, wherever the
+//! page has scrolled to. When the page has rendered the element anew, the
+//! one control with the same role and name takes its place, and the reply
+//! says so. A description (`target: "Save"`, `target: "Email field"`,
+//! `target: "Delete Invoice 47"`) is matched against the controls' names on
+//! the page view first and the whole document after that. More than one
+//! equally good match is never guessed between: the candidates come back.
+
+use super::page::{cap, squash, Line, View};
+use super::{Drive, Outcome};
+use crate::browser::input::targeting::node_connected;
+use crate::browser::session::Page;
+use crate::browser::traits::{EnhancedNode, IndexSource};
+use crate::tools::browser::Call;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+const FIND_JS: &str = include_str!("find.js");
+/// How long a described target is waited for.
+const APPEAR: Duration = Duration::from_millis(2_500);
+
+/// What kind of element would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Any,
+    /// Something to type into or choose from.
+    Field,
+    File,
+}
+
+/// Role words people put around a name, and the roles they mean.
+const ROLE_WORDS: &[(&str, &[&str])] = &[
+    ("button", &["button", "summary", "submit"]),
+    ("link", &["link"]),
+    ("field", &["textbox", "searchbox", "combobox", "spinbutton", "password", "date", "select"]),
+    ("input", &["textbox", "searchbox", "combobox", "spinbutton", "password", "date"]),
+    ("textbox", &["textbox", "searchbox"]),
+    ("box", &["textbox", "searchbox", "checkbox", "combobox"]),
+    ("checkbox", &["checkbox", "switch"]),
+    ("radio", &["radio"]),
+    ("switch", &["switch", "checkbox"]),
+    ("toggle", &["switch", "checkbox", "button"]),
+    ("dropdown", &["select", "combobox", "listbox", "button"]),
+    ("select", &["select", "combobox"]),
+    ("combobox", &["combobox", "select"]),
+    ("slider", &["slider"]),
+    ("tab", &["tab"]),
+    ("menu", &["button", "menuitem"]),
+    ("menuitem", &["menuitem"]),
+    ("option", &["option"]),
+    ("icon", &["button", "link", "image"]),
+    ("image", &["image"]),
+    ("column", &[]),
+    ("area", &[]),
+    ("section", &[]),
+];
+
+/// The same in two words.
+const ROLE_PHRASES: &[(&str, &str)] = &[
+    ("radio button", "radio"),
+    ("check box", "checkbox"),
+    ("combo box", "combobox"),
+    ("text box", "field"),
+    ("text field", "field"),
+    ("text area", "field"),
+    ("input field", "field"),
+    ("input box", "field"),
+    ("drop down", "dropdown"),
+    ("dropdown menu", "dropdown"),
+    ("dropdown list", "dropdown"),
+    ("menu item", "menuitem"),
+    ("toggle switch", "switch"),
+];
+
+#[derive(Debug, PartialEq)]
+pub enum Picked {
+    One(u64),
+    Many(Vec<Line>),
+    None,
+}
+
+/// A description, taken apart.
+struct Wanted {
+    full: String,
+    /// Without the role words around it, when something is left.
+    bare: String,
+    roles: &'static [&'static str],
+}
+
+fn low(s: &str) -> String {
+    squash(s).to_lowercase()
+}
+
+fn wanted(q: &str) -> Wanted {
+    let q = squash(q);
+    // `button "Save"`, as the view prints it.
+    if let Some((role, rest)) = q.split_once(" \"") {
+        if let Some((name, _)) = rest.split_once('"') {
+            let roles = ROLE_WORDS.iter().find(|(w, _)| *w == role.to_lowercase()).map_or(&[][..], |(_, r)| r);
+            if !role.contains(' ') {
+                return Wanted { full: low(name), bare: low(name), roles };
+            }
+        }
+    }
+    let full = low(q.trim_matches(['"', '\'', '“', '”']));
+    let mut said = full.clone();
+    for (two, one) in ROLE_PHRASES {
+        if let Some(rest) = full.strip_suffix(two).filter(|r| r.ends_with(' ')) {
+            said = format!("{rest}{one}");
+        } else if let Some(rest) = full.strip_prefix(two).filter(|r| r.starts_with(' ')) {
+            said = format!("{one}{rest}");
+        }
+    }
+    let words: Vec<&str> = said.split(' ').collect();
+    let word = |w: &str| ROLE_WORDS.iter().find(|(r, _)| *r == w);
+    let (mut bare, mut roles) = (full.clone(), &[][..]);
+    if words.len() > 1 {
+        if let Some((_, r)) = word(words[words.len() - 1]) {
+            (bare, roles) = (words[..words.len() - 1].join(" "), r);
+        } else if let Some((_, r)) = word(words[0]) {
+            (bare, roles) = (words[1..].join(" "), r);
+        }
+        bare = bare.strip_prefix("the ").unwrap_or(&bare).to_string();
+    }
+    Wanted { full, bare, roles }
+}
+
+fn score(l: &Line, near: &str, w: &Wanted) -> Option<u8> {
+    let name = low(&l.name);
+    let also: Vec<String> = l.also.iter().map(|a| low(a)).collect();
+    if !name.is_empty() && name == w.full {
+        return Some(0);
+    }
+    if also.contains(&w.full) {
+        return Some(1);
+    }
+    if !name.is_empty() && name == w.bare || also.contains(&w.bare) {
+        return Some(2);
+    }
+    let all = |f: &dyn Fn(&str) -> bool| f(&name) || also.iter().any(|a| f(a));
+    for q in [&w.full, &w.bare] {
+        if all(&|n: &str| n.starts_with(q.as_str())) {
+            return Some(3);
+        }
+    }
+    for q in [&w.full, &w.bare] {
+        if all(&|n: &str| n.contains(q.as_str())) {
+            return Some(4);
+        }
+    }
+    // `Delete Invoice 47`: the control's own word and the row it is in.
+    let words: Vec<&str> = w.bare.split(' ').filter(|x| !x.is_empty()).collect();
+    if words.len() > 1 {
+        let own = format!("{name} {}", also.join(" "));
+        let has = |text: &str, x: &str| text.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-').any(|t| t == x);
+        let mine = words.iter().filter(|x| has(&own, x)).count();
+        if mine > 0 && words.iter().all(|x| has(&own, x) || has(near, x)) {
+            return Some(5);
+        }
+    }
+    None
+}
+
+impl View {
+    /// The control `q` describes.
+    pub fn pick(&self, q: &str, want: Want) -> Picked {
+        let w = wanted(q);
+        if w.full.is_empty() {
+            return Picked::None;
+        }
+        // The last lines of text above a control: its row, its label.
+        let mut near = String::new();
+        let mut best: Vec<(u8, &Line)> = Vec::new();
+        for l in self.lines.iter().chain(&self.covered) {
+            if l.index.is_none() {
+                near = low(&l.text);
+                continue;
+            }
+            let fits = match want {
+                Want::Any => true,
+                Want::Field => l.is_field(),
+                Want::File => l.role == "file",
+            };
+            if fits {
+                if let Some(s) = score(l, &near, &w) {
+                    best.push((s, l));
+                }
+            }
+        }
+        let Some(top) = best.iter().map(|(s, _)| *s).min() else { return Picked::None };
+        let mut hits: Vec<&Line> = best.iter().filter(|(s, _)| *s == top).map(|(_, l)| *l).collect();
+        // Of equals: the kind that was asked for, a real control over a
+        // wrapper, one that can be used.
+        let mut narrow = |f: &dyn Fn(&Line) -> bool| {
+            if hits.len() > 1 && hits.iter().any(|l| f(l)) {
+                hits.retain(|l| f(l));
+            }
+        };
+        narrow(&|l| w.roles.contains(&l.role.as_str()));
+        narrow(&|l| !matches!(l.role.as_str(), "clickable" | "label" | "image" | "iframe"));
+        narrow(&|l| !l.text.contains(" disabled"));
+        match hits.as_slice() {
+            [l] => Picked::One(l.index.unwrap_or(0)),
+            many => Picked::Many(many.iter().map(|l| (*l).clone()).collect()),
+        }
+    }
+
+    /// The text above a control that says which one it is.
+    fn beside(&self, index: u64) -> String {
+        let mut near = "";
+        for l in &self.lines {
+            if l.index == Some(index) {
+                break;
+            }
+            if l.index.is_none() {
+                near = &l.text;
+            }
+        }
+        cap(near, 60)
+    }
+}
+
+/// Something [`FIND_JS`] found.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub rank: i64,
+    pub control: bool,
+    pub about: String,
+    pub node: EnhancedNode,
+}
+
+impl Drive<'_> {
+    /// Turn the call's description of its target into an index and make
+    /// sure its indices still stand for something.
+    pub(super) async fn aim(&self, call: &mut Call, notes: &mut Vec<String>) -> Result<(), String> {
+        let a = call.action.clone();
+        let drag = matches!(a.as_str(), "mouse_drag" | "drag_native");
+        let slots: &[(&str, &str)] = match a.as_str() {
+            _ if drag => &[("target", "index1"), ("from", "index1"), ("to", "index2")],
+            "shot" | "decode" => &[("target", "clip_index")],
+            _ => &[("target", "index")],
+        };
+        let want = match a.as_str() {
+            "input" | "select_dropdown" | "dropdown_options" => Want::Field,
+            "upload_file" => Want::File,
+            _ => Want::Any,
+        };
+        for (word, slot) in slots {
+            let Some(v) = call.params.shift_remove(*word) else { continue };
+            let index = self.meant(&v, want).await?;
+            call.params.insert((*slot).into(), json!(index));
+        }
+        for slot in ["index", "index1", "index2", "clip_index"] {
+            let Some(i) = call.params.get(slot).and_then(as_index) else { continue };
+            if i > 0 {
+                call.params.insert(slot.into(), json!(self.sure(i, notes).await?));
+            }
+        }
+        Ok(())
+    }
+
+    /// The index a value names: `12`, `"[12]"` or a description.
+    pub(super) async fn meant(&self, v: &Value, want: Want) -> Result<u64, String> {
+        if let Some(i) = as_index(v) {
+            return Ok(i);
+        }
+        match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => self.described(q, want).await,
+            None => Err("target must be an [index] or a description of the element".into()),
+        }
+    }
+
+    async fn described(&self, q: &str, want: Want) -> Result<u64, String> {
+        let t0 = Instant::now();
+        // What the agent last saw may be behind the page.
+        let mut view = match self.view().await {
+            Ok(v) => match v.pick(q, want) {
+                Picked::One(i) if self.alive(i).await => return Ok(i),
+                // Not on screen when last seen: the search below covers the
+                // whole live page, without another capture.
+                Picked::None => v,
+                _ => self.look().await?.0,
+            },
+            Err(_) => self.look().await?.0,
+        };
+        loop {
+            match view.pick(q, want) {
+                Picked::One(i) => return Ok(i),
+                Picked::Many(ls) => {
+                    let list: Vec<String> = ls
+                        .iter()
+                        .take(8)
+                        .map(|l| {
+                            let near = view.beside(l.index.unwrap_or(0));
+                            let near = if near.is_empty() { String::new() } else { format!(" (after \"{near}\")") };
+                            format!("{}{near}", Line { depth: 0, ..l.clone() }.show())
+                        })
+                        .collect();
+                    return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", ls.len(), list.join("\n")));
+                }
+                Picked::None => {}
+            }
+            let w = wanted(q);
+            for words in [&w.full, &w.bare] {
+                let words = if q.starts_with(['#', '.', '[']) { q } else { words };
+                let hits = self.search(words, 12).await.map(|(_, h)| h).unwrap_or_default();
+                let fits = |h: &&Hit| match want {
+                    Want::Any => true,
+                    Want::Field => is_field(&h.node),
+                    Want::File => h.node.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file")),
+                };
+                let mut hits: Vec<&Hit> = hits.iter().filter(fits).collect();
+                let Some(top) = hits.first().map(|h| (h.rank, h.control)) else { continue };
+                hits.retain(|h| (h.rank, h.control) == top);
+                if let [one] = hits.as_slice() {
+                    return self.adopt(one).await;
+                }
+                // Several texts: none of them is plainly meant.
+                let mut list = Vec::new();
+                for h in hits.iter().take(8) {
+                    list.push(format!("[{}] {}", h.node.backend_node_id, cap(&h.about, 160)));
+                }
+                return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", hits.len(), list.join("\n")));
+            }
+            if t0.elapsed() >= APPEAR {
+                return Err(self.nothing(q, &view, want));
+            }
+            let page = self.focused().await?;
+            if super::watch::change_within(&page, Duration::from_millis(400)).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            view = self.look().await?.0;
+        }
+    }
+
+    fn nothing(&self, q: &str, view: &View, want: Want) -> String {
+        let w = wanted(q);
+        let words: Vec<&str> = w.bare.split(' ').filter(|x| x.chars().count() > 2).collect();
+        let controls = || view.lines.iter().filter(|l| l.index.is_some() && !l.name.is_empty() && (want == Want::Any || l.is_field()));
+        let mut near: Vec<String> = controls()
+            .filter(|l| words.iter().any(|x| low(&format!("{} {}", l.name, l.also.join(" "))).contains(x)))
+            .take(6)
+            .map(|l| Line { depth: 0, ..l.clone() }.show())
+            .collect();
+        if near.is_empty() {
+            near = controls().take(12).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
+        }
+        let near = if near.is_empty() { String::new() } else { format!(". Closest here:\n{}", near.join("\n")) };
+        format!("nothing on the page matches \"{q}\"{near}")
+    }
+
+    /// Whether an index still stands for a live element.
+    async fn alive(&self, index: u64) -> bool {
+        let dom = self.dom();
+        if dom.is_synthetic(index) {
+            return dom.synthetic(index).is_some();
+        }
+        let Ok(node) = dom.engine_node(index) else { return false };
+        let Ok(page) = self.focused().await else { return false };
+        let sid = node
+            .session_id
+            .clone()
+            .filter(|s| self.inst.registry().by_session(s).is_some())
+            .unwrap_or_else(|| page.session_id().to_string());
+        node_connected(self.inst.cdp(), &sid, node.backend_node_id).await
+    }
+
+    /// The index to act on for one the agent gave.
+    async fn sure(&self, index: u64, notes: &mut Vec<String>) -> Result<u64, String> {
+        if self.alive(index).await {
+            return Ok(index);
+        }
+        let page = self.focused().await?;
+        let known = self.tab(page.target_id()).seen.get(&index).cloned();
+        // Alive, but scrolled out of the last capture (or found by `find`).
+        if node_connected(self.inst.cdp(), page.session_id(), index as i64).await {
+            let about = known.as_ref().map(|l| l.name.clone()).unwrap_or_default();
+            let node = self.node(&page, json!({"backendNodeId": index}), &about).await?;
+            return self.adopt(&Hit { rank: 0, control: true, about, node }).await;
+        }
+        let view = self.look().await?.0;
+        if self.alive(index).await {
+            return Ok(index);
+        }
+        let Some(was) = known else {
+            return Err(format!("[{index}] is not an element of this page; the page is as state shows it"));
+        };
+        let now: Vec<&Line> = view.lines.iter().filter(|l| l.index.is_some() && l.same_control(&was)).collect();
+        match now.as_slice() {
+            [l] => {
+                let i = l.index.unwrap_or(0);
+                notes.push(format!("[{index}] was rendered anew: used [{i}] {}", cap(&l.text, 100)));
+                Ok(i)
+            }
+            [] => Err(format!("[{index}] {} is no longer on the page; nothing done", cap(&was.text, 100))),
+            many => {
+                let list: Vec<String> = many.iter().take(8).map(|l| Line { depth: 0, ..(*l).clone() }.show()).collect();
+                Err(format!("[{index}] {} is gone and {} elements look like it; nothing done:\n{}", cap(&was.text, 100), many.len(), list.join("\n")))
+            }
+        }
+    }
+
+    async fn node(&self, page: &Page, which: Value, about: &str) -> Result<EnhancedNode, String> {
+        let r = page.send("DOM.describeNode", which).await.map_err(|e| e.to_string())?;
+        let n = &r["node"];
+        let attrs: Vec<String> = n["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let name = n["nodeName"].as_str().unwrap_or("").to_string();
+        Ok(EnhancedNode {
+            backend_node_id: n["backendNodeId"].as_i64().unwrap_or(0),
+            node_type: n["nodeType"].as_i64().unwrap_or(1),
+            tag: name.to_lowercase(),
+            node_name: name,
+            attributes: attrs.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].clone(), c[1].clone())).collect(),
+            target_id: Some(page.target_id().to_string()),
+            session_id: Some(page.session_id().to_string()),
+            is_visible: Some(true),
+            ax_name: Some(about.to_string()),
+            children_text: about.to_string(),
+            ..EnhancedNode::default()
+        })
+    }
+
+    /// Bring a found element into view and give it an index.
+    async fn adopt(&self, h: &Hit) -> Result<u64, String> {
+        let id = h.node.backend_node_id;
+        let page = self.focused().await?;
+        let of = |d: &crate::browser::dom::selector_map::DomState| {
+            d.engine_items().into_iter().find(|(_, n)| n.backend_node_id == id && n.session_id == h.node.session_id).map(|(i, _)| i)
+        };
+        if let Some(i) = of(&self.dom()) {
+            return Ok(i);
+        }
+        let _ = page.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": id})).await;
+        // What is typed into, chosen from or uploaded to needs its place in
+        // the tree (its options, the file input behind it); a click does not.
+        if is_field(&h.node) {
+            self.look().await?;
+            if let Some(i) = of(&self.dom()) {
+                return Ok(i);
+            }
+        }
+        self.dom().adopt(id as u64, h.node.clone());
+        self.found.lock().unwrap().push((id as u64, h.node.clone()));
+        Ok(id as u64)
+    }
+
+    /// Everything in the document that matches `q`, best first.
+    pub(super) async fn search(&self, q: &str, limit: usize) -> Result<(usize, Vec<Hit>), String> {
+        let page = self.focused().await?;
+        let e = |e: crate::browser::BrowserError| e.to_string();
+        let world = page
+            .send("Page.createIsolatedWorld", json!({"frameId": page.target_id(), "worldName": "meccha"}))
+            .await
+            .map_err(e)?;
+        let found = page
+            .send(
+                "Runtime.evaluate",
+                json!({"expression": format!("({FIND_JS})({},{limit})", json!(q)), "contextId": world["executionContextId"]}),
+            )
+            .await
+            .map_err(e)?;
+        let Some(list) = found.pointer("/result/objectId").and_then(Value::as_str) else {
+            let why = found.pointer("/exceptionDetails/exception/description").and_then(Value::as_str).unwrap_or("no answer");
+            return Err(format!("the page could not be searched: {why}"));
+        };
+        let props = page.send("Runtime.getProperties", json!({"objectId": list, "ownProperties": true})).await.map_err(e)?;
+        let mut items: Vec<(usize, Value)> = props["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p["name"].as_str()?.parse().ok()?, p["value"].clone())))
+            .collect();
+        items.sort_by_key(|(i, _)| *i);
+        let values: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+        let total = values.first().and_then(|v| v["value"].as_u64()).unwrap_or(0) as usize;
+        let mut hits = Vec::new();
+        for c in values.get(1..).unwrap_or_default().chunks(4) {
+            let [rank, control, about, el] = c else { break };
+            let Some(oid) = el["objectId"].as_str() else { continue };
+            let about = about["value"].as_str().unwrap_or("").to_string();
+            let node = self.node(&page, json!({"objectId": oid}), &about).await?;
+            hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node });
+        }
+        let _ = page.send("Runtime.releaseObject", json!({"objectId": list})).await;
+        Ok((total, hits))
+    }
+
+    /// Whether `text` is on the page now, in any frame.
+    pub(super) async fn on_page(&self, text: &str) -> bool {
+        if self.search(text, 1).await.is_ok_and(|(n, _)| n > 0) {
+            return true;
+        }
+        // Frames of another origin: only the capture reads them.
+        let foreign = self.inst.registry().snapshot().iter().any(|t| t.kind == "iframe");
+        let want = low(text);
+        foreign && self.look().await.is_ok_and(|(v, _)| v.lines.iter().any(|l| low(&l.text).contains(&want)))
+    }
+
+    pub(super) async fn find_reply(&self, call: &Call) -> crate::tools::browser::Reply {
+        let q = ["query", "text", "target"].iter().find_map(|k| call.params.get(*k).and_then(Value::as_str)).unwrap_or("").trim().to_string();
+        if q.is_empty() {
+            return self.reply(Outcome::failed("find needs a query: words of the control's name or of the text"), String::new());
+        }
+        let limit = call.params.get("limit").and_then(Value::as_u64).unwrap_or(12).clamp(1, 50) as usize;
+        let mut got = self.search(&q, limit).await;
+        let bare = wanted(&q).bare;
+        if bare != low(&q) && got.as_ref().is_ok_and(|(n, _)| *n == 0) {
+            got = self.search(&bare, limit).await;
+        }
+        let (mut total, hits) = match got {
+            Ok(x) => x,
+            Err(e) => return self.reply(Outcome::failed(e), String::new()),
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for h in &hits {
+            lines.push(if h.control { format!("[{}] {}", h.node.backend_node_id, h.about) } else { format!("[{}] text: {}", h.node.backend_node_id, h.about) });
+        }
+        if let Ok(v) = self.view().await {
+            let want = low(&q);
+            for l in v.lines.iter().filter(|l| l.index.is_some_and(|i| self.dom().is_synthetic(i)) && low(&l.text).contains(&want)) {
+                lines.push(Line { depth: 0, ..l.clone() }.show());
+                total += 1;
+            }
+        }
+        crate::browser::net::report_provenance(self.state, "GET /state", vec![crate::browser::net::focused_url(&self.inst)]);
+        if lines.is_empty() {
+            return self.reply(Outcome::failed(format!("\"{q}\" is not on the page, on screen or off")), String::new());
+        }
+        let more = if total > lines.len() { format!("\n… {} more (a longer query narrows it)", total - lines.len()) } else { String::new() };
+        crate::tools::browser::Reply { output: format!("{}\n{}{more}", json!({"ok": true, "matches": total}), lines.join("\n")), ..Default::default() }
+    }
+
+    /// `find_text`: scroll to it, if it is there.
+    pub(super) async fn find_text(&self, call: &Call) -> Outcome {
+        let q = call.params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        match self.search(&q, 8).await {
+            Err(e) => Outcome::failed(e),
+            Ok((0, _)) => Outcome::failed(format!("Text '{q}' is not on the page, on screen or off")),
+            Ok((n, hits)) => {
+                // Text as it reads, before a control that is named by it.
+                let Some(h) = hits.iter().find(|h| !h.control).or(hits.first()) else {
+                    return Outcome::failed(format!("Text '{q}' is not on the page"));
+                };
+                if let Ok(page) = self.focused().await {
+                    let _ = page.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": h.node.backend_node_id})).await;
+                }
+                let more = if n > 1 { format!(" (first of {n}; find lists them)") } else { String::new() };
+                let mut o = Outcome::done(format!("Scrolled to \"{}\"{more}", cap(&h.about, 120)));
+                o.body.insert("found".into(), json!(h.about));
+                o
+            }
+        }
+    }
+}
+
+fn is_field(n: &EnhancedNode) -> bool {
+    matches!(n.tag.as_str(), "input" | "select" | "textarea")
+        || n.attr("contenteditable").is_some_and(|v| v != "false")
+        || n.attr("role").is_some_and(|r| matches!(r, "combobox" | "textbox" | "searchbox" | "checkbox" | "radio" | "switch" | "slider" | "spinbutton" | "listbox"))
+}
+
+/// `12`, `"12"`, `"[12]"`.
+pub fn as_index(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(_) => v.as_u64(),
+        Value::String(s) => s.trim().trim_start_matches('[').trim_end_matches(']').parse().ok(),
+        _ => None,
+    }
+}

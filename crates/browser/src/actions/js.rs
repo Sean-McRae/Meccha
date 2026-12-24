@@ -1,8 +1,11 @@
-//! The JavaScript bodies of browser-use 0.13.11 (F Appendices A-B),
+//! The JavaScript bodies of browser-use 0.13.11,
 //! byte-for-byte as the Python sources send them (indentation included).
 //! `__NAME__` marks where the Python f-string interpolated a value; the
 //! callers substitute exactly what the f-string produced.
 
+/// Whether an element can take a click: in view, at rest, enabled and not
+/// covered.
+pub const READY: &str = include_str!("js/ready.js");
 /// [A.1] `search_page` body (after the `var` parameter lines).
 pub const SEARCH_PAGE_BODY: &str = include_str!("js/search_page_body.js");
 /// [A.2] `find_elements` body.

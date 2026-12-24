@@ -1,0 +1,377 @@
+//! Live text from a model that can only transcribe whole clips.
+//!
+//! The sound since the last good place to cut is transcribed again whenever
+//! there is more of it, so the newest words always have everything before
+//! them as context, and the words shown last may still improve. Once a
+//! stretch ends in a pause it is closed: its text is final and its sound is
+//! forgotten, which keeps the work and the memory small however long someone
+//! talks.
+//!
+//! The text of a stretch is always taken from a pass that heard all of it.
+//! When speech stops, a pass runs at once, so by the time the person asks for
+//! the final text it is usually there already.
+
+use super::features::RATE;
+use super::model::Error;
+use super::vad::FRAME;
+use super::{LiveText, Word};
+
+/// Transcribes a clip, given which of its [`FRAME`]s hold speech. The words joined together are the text, spaces
+/// included. The implementation may use the previous call to save work.
+pub trait Listener {
+    fn transcribe(&mut self, sound: &[f32], speech: &[bool]) -> Result<Vec<Word>, Error>;
+
+    /// Whether to transcribe while the person is still speaking. If not,
+    /// each stretch is transcribed once, when it is closed.
+    fn live(&self) -> bool {
+        true
+    }
+}
+
+const fn frames(milliseconds: usize) -> usize {
+    milliseconds * RATE / 1000 / FRAME
+}
+
+/// Above this the detector's probability counts as speech. Low on purpose:
+/// taking noise for speech costs a little work, the reverse costs words.
+pub const SPEECH: f32 = 0.3;
+/// A gap this long after speech is worth a pass of its own.
+const BREATH: usize = frames(250);
+/// Sound kept on both sides of the detected speech; soft consonants at the
+/// edges of words are easily missed.
+const MARGIN: usize = frames(500);
+/// The least new sound for another pass while someone is talking.
+const STEP: usize = frames(400);
+/// Less speech than this is not worth guessing at: from half a word the
+/// model writes a wrong one.
+const OPENING: usize = frames(800);
+/// A stretch may be cut in a pause of `.1` once it is `.0` long; the longer
+/// it is, the shorter the pause that will do.
+const CUTS: [(usize, usize); 3] = [(frames(6_000), frames(1_000)), (frames(14_000), frames(500)), (frames(22_000), frames(200))];
+/// Without any pause it is cut here, at its quietest moment.
+const LONGEST: usize = frames(30_000);
+
+impl<L: Listener + ?Sized> Listener for Box<L> {
+    fn transcribe(&mut self, sound: &[f32], speech: &[bool]) -> Result<Vec<Word>, Error> {
+        (**self).transcribe(sound, speech)
+    }
+
+    fn live(&self) -> bool {
+        (**self).live()
+    }
+}
+
+pub struct Dictation<L> {
+    pub listener: L,
+    /// The open stretch: its sound, and whether each [`FRAME`] is speech.
+    sound: Vec<f32>,
+    speech: Vec<bool>,
+    /// Frames of the open stretch the last pass heard, and its words.
+    heard: usize,
+    words: Vec<Word>,
+    /// Words of the last pass already shown as settled.
+    settled: usize,
+    /// Words of the stretches closed so far.
+    closed: Vec<Word>,
+    shown: LiveText,
+}
+
+/// Words compare by their letters: capitals and punctuation may change.
+fn letters(word: &Word) -> String {
+    word.text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// How many words of `new` say what the first `count` words of `old` said:
+/// the place in `new` with the fewest edits.
+fn carried_over(old: &[Word], count: usize, new: &[Word]) -> usize {
+    let new: Vec<String> = new.iter().map(letters).collect();
+    let mut row: Vec<usize> = (0..=new.len()).collect();
+    for word in old[..count].iter().map(letters) {
+        let mut before = row[0];
+        row[0] += 1;
+        for (n, other) in new.iter().enumerate() {
+            let change = before + usize::from(word != *other);
+            before = row[n + 1];
+            row[n + 1] = change.min(row[n] + 1).min(row[n + 1] + 1);
+        }
+    }
+    // On a tie the later place: better to skip a word than to show it twice.
+    (0..row.len()).rev().min_by_key(|n| row[*n]).unwrap_or(0)
+}
+
+fn joined(words: &[Word]) -> String {
+    words.iter().map(|w| w.text.as_str()).collect()
+}
+
+impl<L: Listener> Dictation<L> {
+    pub fn new(listener: L) -> Dictation<L> {
+        Dictation {
+            listener,
+            sound: Vec::new(),
+            speech: Vec::new(),
+            heard: 0,
+            words: Vec::new(),
+            settled: 0,
+            closed: Vec::new(),
+            shown: LiveText::default(),
+        }
+    }
+
+    /// Takes whole frames of sound with the detector's verdict on each.
+    pub fn add(&mut self, sound: &[f32], speech: &[bool]) {
+        debug_assert_eq!(sound.len(), speech.len() * FRAME);
+        self.sound.extend_from_slice(sound);
+        self.speech.extend_from_slice(speech);
+        // Silence before anyone speaks is not part of the stretch.
+        if self.first_speech().is_none() {
+            self.forget(self.speech.len().saturating_sub(MARGIN));
+        }
+    }
+
+    pub fn shown(&self) -> &LiveText {
+        &self.shown
+    }
+
+    fn first_speech(&self) -> Option<usize> {
+        self.speech.iter().position(|s| *s)
+    }
+
+    fn last_speech(&self) -> Option<usize> {
+        self.speech.iter().rposition(|s| *s)
+    }
+
+    /// Drops the first `count` frames.
+    fn forget(&mut self, count: usize) {
+        self.sound.drain(..count * FRAME);
+        self.speech.drain(..count);
+        self.heard = self.heard.saturating_sub(count);
+    }
+
+    /// Whether the last pass heard everything said before `end`, and enough
+    /// after it to be sure of the last word.
+    fn up_to_date(&self, end: usize) -> bool {
+        let last = self.speech[..end].iter().rposition(|s| *s);
+        last.is_none_or(|last| self.heard >= end.min(last + 1 + BREATH))
+    }
+
+    /// Does the most useful thing there is to do now, at most one pass over
+    /// the sound. Returns whether [`Self::shown`] changed.
+    pub fn work(&mut self) -> Result<bool, Error> {
+        let Some(last) = self.last_speech() else { return Ok(false) };
+        let gap = self.speech.len() - 1 - last;
+        let before = self.shown.clone();
+        let said = last + 1 - self.first_speech().unwrap_or(last);
+        let grown = said >= OPENING && self.speech.len() - self.heard >= STEP;
+        if let Some(cut) = self.cut() {
+            self.close(cut)?;
+        } else if self.listener.live() && !self.up_to_date(self.speech.len()) && (gap >= BREATH || grown) {
+            let end = self.speech.len().min(last + 1 + MARGIN);
+            self.pass(end)?;
+            self.show(gap >= BREATH);
+        }
+        Ok(self.shown != before)
+    }
+
+    /// The final words: whatever is still open is heard once more, whole.
+    pub fn finish(&mut self) -> Result<Vec<Word>, Error> {
+        while let Some(cut) = self.cut() {
+            self.close(cut)?;
+        }
+        if self.last_speech().is_some() {
+            self.close(self.speech.len())?;
+        }
+        let mut words = std::mem::take(&mut self.closed);
+        if let Some(first) = words.first_mut() {
+            first.text = first.text.trim_start().to_string();
+        }
+        Ok(words)
+    }
+
+    /// Where the open stretch should be cut now, if anywhere.
+    fn cut(&self) -> Option<usize> {
+        let first = self.first_speech()?;
+        // Never more than the model can hear at once, however far behind.
+        let end = self.speech.len().min(first + LONGEST);
+        for (length, pause) in CUTS {
+            // The latest long enough pause that is over, or lasts until now.
+            let mut quiet = 0;
+            for at in (first..end).rev() {
+                if !self.speech[at] {
+                    quiet += 1;
+                    continue;
+                }
+                if quiet >= pause && at + 1 - first >= length {
+                    return Some(at + 1 + quiet / 2);
+                }
+                quiet = 0;
+            }
+        }
+        if self.speech.len() - first < LONGEST {
+            return None;
+        }
+        let power = |frame: usize| self.sound[frame * FRAME..(frame + 1) * FRAME].iter().map(|s| s * s).sum::<f32>();
+        let late = first + LONGEST / 2..first + LONGEST - 1;
+        late.min_by(|&a, &b| (power(a) + power(a + 1)).total_cmp(&(power(b) + power(b + 1)))).map(|at| at + 1)
+    }
+
+    fn pass(&mut self, end: usize) -> Result<(), Error> {
+        let first = self.first_speech().unwrap_or(0).saturating_sub(MARGIN);
+        let words = self.listener.transcribe(&self.sound[first * FRAME..end * FRAME], &self.speech[first..end])?;
+        let old = std::mem::replace(&mut self.words, words);
+        let open = &old[self.settled..];
+        self.settled = carried_over(&old, self.settled, &self.words);
+        // What two passes in a row agree on is settled, but never the newest
+        // two words: they change most, once the model hears how it goes on.
+        let agreed = open.iter().zip(&self.words[self.settled..]).take_while(|(a, b)| letters(a) == letters(b)).count();
+        self.settle((self.settled + agreed).min(self.words.len().saturating_sub(2)));
+        self.heard = end;
+        Ok(())
+    }
+
+    fn settle(&mut self, upto: usize) {
+        if upto > self.settled {
+            let text = joined(&self.words[self.settled..upto]);
+            let start = self.shown.settled.is_empty();
+            self.shown.settled += if start { text.trim_start() } else { &text };
+            self.settled = upto;
+        }
+    }
+
+    fn show(&mut self, pause: bool) {
+        if pause && self.words.last().is_some_and(|w| w.text.ends_with(['.', '?', '!', '。', '？', '！'])) {
+            self.settle(self.words.len());
+        }
+        self.shown.changing = joined(&self.words[self.settled..]);
+        if self.shown.settled.is_empty() {
+            self.shown.changing = self.shown.changing.trim_start().to_string();
+        }
+    }
+
+    /// Ends the open stretch at `cut`: its words are final.
+    fn close(&mut self, cut: usize) -> Result<(), Error> {
+        if self.heard > cut || !self.up_to_date(cut) {
+            self.pass(cut)?;
+        }
+        self.settle(self.words.len());
+        self.shown.changing.clear();
+        self.closed.append(&mut self.words);
+        self.settled = 0;
+        self.heard = 0;
+        self.forget(cut);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Hears" one word per 512 samples of a constant value: the value is
+    /// the word's number. The newest word of a clip is cut off and misheard.
+    struct Numbers {
+        passes: Vec<usize>,
+        live: bool,
+    }
+
+    impl Listener for Numbers {
+        fn transcribe(&mut self, sound: &[f32], speech: &[bool]) -> Result<Vec<Word>, Error> {
+            assert_eq!(speech.len(), sound.len() / FRAME);
+            self.passes.push(sound.len() / FRAME);
+            let mut words: Vec<Word> = Vec::new();
+            let mut last = 0.0;
+            for frame in sound.chunks(FRAME) {
+                if frame[0] != 0.0 && frame[0] != last {
+                    words.push(Word { text: format!(" w{}", frame[0]), confidence: None });
+                }
+                last = frame[0];
+            }
+            if last != 0.0 {
+                if let Some(word) = words.last_mut() {
+                    word.text = " um".into();
+                }
+            }
+            Ok(words)
+        }
+
+        fn live(&self) -> bool {
+            self.live
+        }
+    }
+
+    /// Speaks `words` of ten frames each, with a pause of `pause` frames
+    /// after every `group` words, in pieces of `step` frames.
+    fn dictate(words: usize, group: usize, pause: usize, step: usize, live: bool) -> (String, Vec<LiveText>, Vec<usize>) {
+        let mut frames: Vec<f32> = vec![0.0; 40];
+        for n in 0..words {
+            frames.extend([(n + 1) as f32; 10]);
+            if (n + 1) % group == 0 {
+                frames.extend(std::iter::repeat_n(0.0, pause));
+            }
+        }
+        frames.extend([0.0; 8]);
+        let mut dictation = Dictation::new(Numbers { passes: Vec::new(), live });
+        let mut shown = Vec::new();
+        for part in frames.chunks(step) {
+            let sound: Vec<f32> = part.iter().flat_map(|v| [*v; FRAME]).collect();
+            dictation.add(&sound, &part.iter().map(|v| *v != 0.0).collect::<Vec<_>>());
+            if dictation.work().unwrap() {
+                shown.push(dictation.shown().clone());
+            }
+        }
+        let text = joined(&dictation.finish().unwrap());
+        (text, shown, dictation.listener.passes)
+    }
+
+    fn numbers(words: usize) -> String {
+        (1..=words).map(|n| format!(" w{n}")).collect::<String>().trim_start().to_string()
+    }
+
+    #[test]
+    fn no_word_is_lost_whatever_the_pauses_and_the_speed() {
+        for (group, pause) in [(5, 4), (20, 12), (30, 40), (7, 200)] {
+            for step in [1, 13, 160, 2000] {
+                let (text, shown, passes) = dictate(300, group, pause, step, true);
+                assert_eq!(text, numbers(300), "group {group}, pause {pause}, step {step}");
+                assert!(passes.iter().all(|p| *p <= LONGEST + 2 * MARGIN + 1), "a clip of {:?} frames", passes.iter().max());
+                for pair in shown.windows(2) {
+                    assert!(pair[1].settled.starts_with(&pair[0].settled), "{pair:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretch_followed_by_silence_is_not_heard_again_at_the_end() {
+        let (text, _, passes) = dictate(20, 20, 30, 5, true);
+        assert_eq!(text, numbers(20));
+        let (_, _, without_pause) = dictate(20, 20, 0, 5, true);
+        assert!(passes.len() <= without_pause.len() + 1, "{passes:?} {without_pause:?}");
+    }
+
+    #[test]
+    fn without_live_text_each_stretch_is_heard_once() {
+        let (text, _, passes) = dictate(300, 25, 40, 5, false);
+        assert_eq!(text, numbers(300));
+        assert!(passes.iter().sum::<usize>() < 300 * 10 + 13 * 40 + 60, "{passes:?}");
+    }
+
+    #[test]
+    fn silence_costs_nothing_and_says_nothing() {
+        let mut dictation = Dictation::new(Numbers { passes: Vec::new(), live: true });
+        for _ in 0..100 {
+            dictation.add(&vec![0.0; 50 * FRAME], &[false; 50]);
+            assert!(!dictation.work().unwrap());
+        }
+        assert!(dictation.sound.len() <= MARGIN * FRAME);
+        assert_eq!(dictation.finish().unwrap(), []);
+        assert!(dictation.listener.passes.is_empty());
+    }
+
+    #[test]
+    fn settled_words_are_found_again_when_the_text_before_them_changes() {
+        let words = |text: &str| text.split(' ').map(|w| Word { text: format!(" {w}"), confidence: None }).collect::<Vec<_>>();
+        assert_eq!(carried_over(&words("so we can now go"), 3, &words("So, we cannot go home")), 3);
+        assert_eq!(carried_over(&words("one two three"), 2, &words("one two three four")), 2);
+        assert_eq!(carried_over(&words("one"), 0, &words("one two")), 0);
+    }
+}

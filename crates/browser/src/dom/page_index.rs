@@ -510,6 +510,38 @@ fn probe_line(e: &Value, idx: u64) -> String {
     format!("\t[{idx}]<{tag}>{label} />")
 }
 
+fn probe_label(e: &Value) -> String {
+    let s = |k: &str| e.get(k).filter(|v| pyfmt::truthy(v)).map(pyfmt::py_str).unwrap_or_default();
+    format!("{} {}", s("tag"), s("text"))
+}
+
+/// Synthetic numbers that stay with their element: one seen in the last
+/// /state under the same frame, path and text keeps its number, a new one
+/// gets a number never used in this session (and above every engine index).
+pub struct Numbers {
+    had: std::collections::HashMap<(String, String, String), u64>,
+    next: u64,
+}
+
+impl Numbers {
+    pub fn new(dom: &DomState) -> Numbers {
+        let had: std::collections::HashMap<_, _> =
+            dom.frame_index().into_iter().map(|(n, e)| ((e.frame_id, e.selector, e.label), n)).collect();
+        let engine = dom.selector_map().and_then(|m| m.nodes.keys().next_back().copied()).unwrap_or(0);
+        let next = had.values().copied().max().map_or(SYNTHETIC_BASE, |m| m + 1).max(engine + 1);
+        Numbers { had, next }
+    }
+
+    pub fn of(&mut self, e: &SyntheticEntry) -> u64 {
+        let key = (e.frame_id.clone(), e.selector.clone(), e.label.clone());
+        if let Some(n) = self.had.remove(&key) {
+            return n;
+        }
+        self.next += 1;
+        self.next - 1
+    }
+}
+
 /// engine_target_ids)`: probe the frames the engine did not index
 /// (concurrently: 16 at once, 1.5 s each, 2 s overall, partial results
 /// kept) and append their elements under synthetic indices.
@@ -527,7 +559,7 @@ pub async fn index_cross_origin_frames(
         String::new(),
         "[cross-origin frame contents — synthetic indices, refreshed each /state]".to_string(),
     ];
-    let mut next_index = SYNTHETIC_BASE;
+    let mut numbers = Numbers::new(dom);
     let mut to_probe: Vec<usize> = Vec::new();
     for (i, f) in xorigin.iter_mut().enumerate() {
         let fid = Some(xo_get(f, "frame_id").to_string());
@@ -606,22 +638,21 @@ pub async fn index_cross_origin_frames(
         let url = xo_get(f, "url").to_string();
         lines.push(format!("<cross-origin-frame url=\"{}\">", py::head(&url, 120)));
         for e in els {
-            frame_index.insert(
-                next_index,
-                SyntheticEntry {
-                    frame_id: xo_get(f, "frame_id").to_string(),
-                    selector: e.get("selector").map(pyfmt::py_str).unwrap_or_default(),
-                    url: Some(url.clone()),
-                    main: false,
-                    box_: None,
-                },
-            );
-            lines.push(probe_line(e, next_index));
-            next_index += 1;
+            let entry = SyntheticEntry {
+                frame_id: xo_get(f, "frame_id").to_string(),
+                selector: e.get("selector").map(pyfmt::py_str).unwrap_or_default(),
+                url: Some(url.clone()),
+                main: false,
+                box_: None,
+                label: probe_label(e),
+            };
+            let index = numbers.of(&entry);
+            lines.push(probe_line(e, index));
+            frame_index.insert(index, entry);
         }
         lines.push("</cross-origin-frame>".into());
     }
-    if next_index == SYNTHETIC_BASE {
+    if frame_index.is_empty() {
         return (text, frame_index);
     }
     (format!("{text}\n{}", lines.join("\n")), frame_index)
@@ -689,11 +720,17 @@ pub async fn pointer_pass_main(cdp: &CdpClient, sid: &str, skip_keys: &[String])
 
 pub const MARKUP_TAGS: [&str; 8] = ["a", "button", "input", "select", "textarea", "summary", "label", "option"];
 
+/// JavaScript's `Math.round`.
+fn js_round(v: f64) -> i64 {
+    (v + 0.5).floor() as i64
+}
+
 /// Main-frame
 /// elements clickable by cursor or handler property that the engine left
 /// out, under the next synthetic indices.
 pub async fn index_pointer_elements(
     cdp: &CdpClient,
+    dom: &DomState,
     sid: &str,
     text: String,
     mut frame_index: BTreeMap<u64, SyntheticEntry>,
@@ -703,7 +740,19 @@ pub async fn index_pointer_elements(
         .get("id")
         .map(pyfmt::py_str)
         .ok_or_else(|| HandlerError::exception("KeyError", "'frameTree'"))?;
-    let extra: Vec<Value> = pointer_pass_main(cdp, sid, &[])
+    // What the engine has a number for is not missing: the pass skips an
+    // element whose centre (viewport pixels) one of these has.
+    let metrics = cdp.send("Page.getLayoutMetrics", Value::Null, Some(sid)).await.unwrap_or(Value::Null);
+    let scrolled = |k: &str| metrics.pointer(&format!("/cssVisualViewport/{k}")).and_then(Value::as_f64).unwrap_or(0.0);
+    let (sx, sy) = (scrolled("pageX"), scrolled("pageY"));
+    let known: Vec<String> = dom
+        .selector_map()
+        .map(|m| {
+            let centre = |b: [f64; 4]| format!("{},{}", js_round(b[0] + b[2] / 2.0 - sx), js_round(b[1] + b[3] / 2.0 - sy));
+            m.nodes.values().filter_map(|n| n.absolute_position).map(centre).collect()
+        })
+        .unwrap_or_default();
+    let extra: Vec<Value> = pointer_pass_main(cdp, sid, &known)
         .await
         .into_iter()
         .filter(|it| {
@@ -714,24 +763,25 @@ pub async fn index_pointer_elements(
     if extra.is_empty() {
         return Ok((text, frame_index));
     }
-    let first = frame_index.keys().next_back().map(|k| k + 1).unwrap_or(SYNTHETIC_BASE);
+    let mut numbers = Numbers::new(dom);
+    numbers.next = numbers.next.max(frame_index.keys().next_back().map_or(0, |k| k + 1));
     let mut lines = vec![
         String::new(),
         "[clickable by cursor/handler, missing from the index above — synthetic indices, refreshed each /state]"
             .to_string(),
     ];
-    for (idx, it) in (first..).zip(extra.iter().take(80)) {
+    for it in extra.iter().take(80) {
         let num = |k: &str| it.get(k).and_then(pyfmt::py_float).unwrap_or(0.0);
-        frame_index.insert(
-            idx,
-            SyntheticEntry {
-                frame_id: main_id.clone(),
-                selector: it.get("selector").map(pyfmt::py_str).unwrap_or_default(),
-                url: None,
-                main: true,
-                box_: Some([num("x"), num("y"), num("w"), num("h")]),
-            },
-        );
+        let entry = SyntheticEntry {
+            frame_id: main_id.clone(),
+            selector: it.get("selector").map(pyfmt::py_str).unwrap_or_default(),
+            url: None,
+            main: true,
+            box_: Some([num("x"), num("y"), num("w"), num("h")]),
+            label: probe_label(it),
+        };
+        let idx = numbers.of(&entry);
+        frame_index.insert(idx, entry);
         let label_src = it.get("text").filter(|v| pyfmt::truthy(v)).map(pyfmt::py_str).unwrap_or_default();
         let label = py::head(&label_src.replace('\n', " "), 60);
         let ident = it
@@ -801,7 +851,7 @@ async fn gather_cross_origin_frames(
         index_cross_origin_frames(inst, &dom, sid, text, &mut xo, &engine_frame_ids, &engine_target_ids).await;
     if let Ok(Ok((t, f))) = wait_for(
         state_substep_timeout(),
-        index_pointer_elements(cdp, sid, new_text.clone(), fidx.clone()),
+        index_pointer_elements(cdp, &dom, sid, new_text.clone(), fidx.clone()),
     )
     .await
     {
@@ -954,8 +1004,10 @@ pub async fn state(st: Arc<DaemonState>, req: Request) -> Result<Response, Handl
     }
     let mut frame_index = BTreeMap::new();
     let mut xorigin: Vec<XoFrame> = Vec::new();
+    dom.publish_tail(String::new());
     if let Some(sid) = &sid {
         if let Ok((t, f, x)) = gather_cross_origin_frames(&st, &inst, sid, url.as_deref(), text.clone()).await {
+            dom.publish_tail(t.strip_prefix(text.as_str()).unwrap_or("").to_string());
             text = t;
             frame_index = f;
             xorigin = x;

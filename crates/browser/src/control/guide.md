@@ -1,0 +1,42 @@
+# Browser in brief
+
+One call does one thing and answers with what it did: after an action you get the page's changes
+(or the whole new page), dialogs, script errors, failed requests, downloads and new tabs. There is
+no need to call `state` or `shot` after each step; look again only when the answer is not enough.
+
+The page is shown one control per line: `[12] button "Save" disabled`, `[31] textbox "Email" = "a@b.c"
+invalid`, `[40] checkbox "I agree" unchecked`. The number is the element's `index`. It stays valid
+while the element lives, also when you scroll. Text lines have no number; `# ` marks headings.
+
+Say which element with `index` (from the page) or with `target`, a description of it:
+`click {target: "Save"}`, `click {target: "Delete Invoice 47"}` (a word from its row picks one of many),
+`input {target: "Email", text: "a@b.c"}`. A target is found anywhere on the page, scrolled to, and
+waited for up to 2.5 s. If several match, nothing is done and you get the list.
+
+- Go: navigate {url, new_tab?}, go_back, tabs, switch {tab_id}, search {query} (the web).
+- Look: state (the page), read {query?, offset?} (its text, for articles and long pages), find {query}
+  (controls and text anywhere on the page, with their index), shot {clip?: "x,y,w,h", scale?, marks?}
+  (a picture: for canvas, charts, images, layout; clip + scale zooms in). Coordinates in a full shot are
+  the ones mouse_click {x, y} takes.
+- Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
+  submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
+  upload_file {path}, send_keys {keys: "Enter" | "Control+a"}, mouse_move (hover: menus stay open for the
+  next click), mouse_drag / drag_native {target, to} (sliders and canvas / draggable cards),
+  scroll {down?, pages?, index?}, find_text {text} (scrolls to it).
+- Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.
+- Wait: wait {for: "Payment received"}, wait {gone: "Loading"}, or {seconds}. Actions already wait for the
+  page to come to rest, and say when a request is still open.
+
+When something does not work the answer says why, and nothing was done unless it says so:
+- covered: close what is on top (its buttons are named) and try again. `force: true` clicks by script.
+- disabled: something else has to be done first, often a field marked invalid or required.
+- "no visible change": the click landed and the page did not react. See `console` and `apis`, or try
+  another way in.
+- a picture instead of text ("there is a canvas or video"): use shot, then mouse_click {x, y}.
+
+JavaScript with its value back: js {code}. JS dialogs are answered OK by themselves; dialog_mode
+{mode: "manual"} leaves the next one for resolve_dialog {accept, text?}.
+
+More, when you need it: help {about: "NAME"} for any action, endpoint or stream op (parameters and known
+traps), help {about: "gotchas" | "eyes" | "hands" | "timing" | "memory" | "collaboration" | "setup"},
+help {about: "all"} for everything.

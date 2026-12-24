@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Map</title><script src=/task.js></script>
+</head><body data-site="Map"><main><h1>Map</h1><canvas id=c width=700 height=400></canvas></main>
+<script>const g=$('#c').getContext('2d');g.fillStyle='#dde';g.fillRect(0,0,700,400);g.fillStyle='#ff0000';g.fillRect(500,280,40,40);$('#c').onclick=(e)=>{const x=e.offsetX,y=e.offsetY;const hit=x>=500&&x<540&&y>=280&&y<320;report(hit?'marker':'missed');if(hit){g.fillStyle='#00aa00';g.fillRect(500,280,40,40)}};</script></body>
+</html>

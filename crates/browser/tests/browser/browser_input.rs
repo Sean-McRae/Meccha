@@ -615,7 +615,7 @@ async fn mouse_bounds_touch_and_modifiers() {
     let (sx, sy) = center(&rig.js_json("JSON.stringify(document.getElementById('src').getBoundingClientRect())").await);
     let (ex, ey) = center(&rig.js_json("JSON.stringify(document.getElementById('tgt').getBoundingClientRect())").await);
     let r = rig.act_json("drag_native", json!({"x1": sx, "y1": sy, "x2": ex, "y2": ey})).await;
-    assert_eq!(r, json!({"from": [sx, sy], "to": [ex, ey], "steps": 10}));
+    assert_eq!(r, json!({"from": [sx, sy], "to": [ex, ey], "steps": 10, "page_started_drag": true}));
     let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     let pairs: Vec<(String, String)> = evs
         .as_array()

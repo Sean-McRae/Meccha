@@ -4,7 +4,7 @@ You have a real Chrome/Chromium driven natively over the DevTools protocol (stea
 raw mouse/keyboard/touch). Everything goes through ONE tool, `Browser`: `action` is either an
 endpoint name or an action name, and `params` carries that endpoint's query/body fields or that
 action's parameters, exactly as listed in the contract:
-`{"action": "state"}`, `{"action": "shot", "params": {"clip": "0,0,400,300"}}`,
+`{"action": "navigate", "params": {"url": "https://example.com"}}`, `{"action": "shot", "params": {"clip": "0,0,400,300"}}`,
 `{"action": "click", "params": {"index": 12}}`, `{"action": "js", "params": {"code": "document.title"}}`.
 An optional top-level `timeout` is the request's own bound (seconds): an action's time limit, or a
 read endpoint's `?timeout=`. The endpoint each tool action stands for is named below as
@@ -37,14 +37,17 @@ Setup (idempotent):
    `force: true` (or `stop` first) restarts.
 
 Eyes:
-- `state` (GET /state) — url/title/indexed DOM; act on elements by [index]. Cross-origin iframe
-  contents are indexed too: interactive elements appear as synthetic indices (>= 100000,
-  refreshed every `state`) under `<cross-origin-frame>` headers — click{index}, input{index},
-  element_bounds{index} work on them directly. A stale synthetic index errors; call `state` again.
-  A synthetic index is valid ONLY within the `state` response that minted it — on a
-  fast-re-rendering page, do not retry the same integer after a refresh (it can silently
-  resolve to a DIFFERENT element); call `state` again, or fall back to frame_id+selector / an
-  evaluate/`js` click for that element.
+- Every action's reply already shows what changed (or the new page), so most tasks need no separate
+  look; `look: false` in its params leaves that out.
+- `state` (GET /state) — the page as one line per control (`[12] button "Save" disabled`) and its
+  text; `{"raw": 1}` gives the engine's own reply instead: url/title/indexed DOM and the fields
+  described below. Act on elements by [index], or by `target`: a description (`Save`,
+  `Delete Invoice 47`, `#id`). Cross-origin iframe
+  contents are indexed too: interactive elements appear as synthetic indices (>= 100000) under
+  `<cross-origin-frame>` headers — click{index}, input{index}, element_bounds{index} work on them
+  directly. A synthetic index stands for a place in that frame (its selector and label) and keeps
+  its number while both are the same; a stale one errors. For an element that changes both all the
+  time, use frame_id+selector.
   Main-frame elements that are clickable only by a pointer cursor or a click-handler property
   (game tiles, cards, custom buttons the index misses) are listed the same way, under a
   `[clickable by cursor/handler ...]` header with `via=pointer|onclick`; `state` with
@@ -60,6 +63,9 @@ Eyes:
   on top of the page (a modal, interstitial, consent banner, ad layer: fixed/positioned elements
   covering ≥25% of the viewport, or role=dialog) with their box, cover fraction and text — data,
   so a win/loss dialog swallowing your keystrokes is visible.
+- `find` `{query, limit?}` — controls and text that match, anywhere in the document, each with its
+  [index]; `read` `{query?, offset?, limit?, all?}` — the page's text as Markdown, or the sections
+  about `query`. Both are cheaper than scrolling through `state`.
 - `shot` (GET /shot) — screenshot; the image comes back to you with the JSON (which also names
   its path, plus `blank_suspected`). A full-viewport shot is served from the live frame store in
   ~60-120ms, showing everything the page did before the call (a JPEG; the JSON's `frame` gives `age_ms`) — a direct capture costs ~200ms per call.
@@ -78,7 +84,9 @@ Eyes:
   `browser_dead:true` — recovery is `stop` (POST /stop) then `start` (POST /start), then navigate
   again (page state is lost).
   Pass `clip: "x,y,w,h"` to capture a viewport rect, `clip_index: N` to capture indexed element
-  N's box, `scale: 3` to upscale — one call replaces screenshot-then-crop for small text.
+  N's box, `scale: 3` to draw it three times as large — one call replaces screenshot-then-crop for
+  small text. A full shot is in the pixels mouse_click takes; any other says how to convert, in
+  `coordinates`.
   Default to FEWER screenshots: every action already returns a CDP-level acknowledgment that the
   action landed (a non-`ok:false` response, `extracted_content`, the trusted-event report raw
   input actions return) — trust that instead of re-screenshotting after each step out of habit.
@@ -123,7 +131,8 @@ Eyes:
   file tools.
 - `console` (GET /console) — console.log/warn/error/debug output and uncaught JS exceptions,
   captured passively the whole session (not an on-demand query) — `js` can evaluate anything but
-  can't show you what the page itself already logged.
+  can't show you what the page itself already logged. A second tab's output starts with the first
+  `console` call there (which also returns what it had logged so far).
 - GET /screencast (WebSocket) — a live push-based view of the page for a dashboard viewer over
   the optional loopback listener; not something you call as an action.
 - `stream` (GET /stream) — the low-latency perceive/act channel (games, reaction/typing tasks,
@@ -178,19 +187,23 @@ result content.) The full action space:
   (the WindMouse human-motion curve + jitter already built into mouse_move/click/down/up/drag) is
   preserved between steps by default, exactly as issuing each step as its own call; `fast:true`
   opts out for this call (forces an instant straight-line move) when evasion doesn't matter (a
-  local canvas, a quick game).
-- Page: navigate{url,new_tab}, go_back, switch{tab_id}, close{tab_id}, wait{seconds},
-  scroll{down,pages}, screenshot{file_name?} (always persists a PNG and returns its path — the
+  local canvas, a quick game). Steps that touch the page (click, input, fill, navigate, ...) take
+  `target` like single calls, and the page settles between them; raw input runs back to back.
+- fill{fields,submit?} — a whole form in one call: `fields` maps each field (its label, or [index])
+  to a value: text, an option, true/false for a checkbox, a date as YYYY-MM-DD, a file path.
+  `submit` names the button to click after, or true for Enter. Stops at the first field it cannot
+  set and says which were set and which not reached.
+- Page: navigate{url,new_tab}, go_back, switch{tab_id}, close{tab_id}, wait{seconds} or
+  wait{for: "text"} / wait{gone: "text"}, scroll{down,pages,index}, screenshot{file_name?} (always persists a PNG and returns its path — the
   image comes back to you too — auto-names it uniquely if file_name is omitted, so firing
   several `screenshot` steps back to back inside one `batch` call, e.g. to catch a fast transient
   like a spinner or flash, gets one distinct file per call, never a collision), save_as_pdf, done
   (agent-internal completion marker).
-- Indexed DOM: click{index}, input{index,text,clear}, send_keys{keys}, upload_file{index,path},
+- Indexed DOM (each `index` may be a `target` instead): click{index,force}, input{index,text,clear}, send_keys{keys}, upload_file{index,path},
   dropdown_options{index}, select_dropdown{index,text}, find_text, find_elements,
-  click's own response also includes `disabled: bool` whenever its index resolves to an element
-  the LAST `state` rebuild saw as disabled — a real `disabled` attribute or
-  `aria-disabled="true"` — because the underlying click handler dispatches regardless of either;
-  check this field instead of assuming a plain `ok: true` means the click actually did anything.
+  a click waits up to 2 s until its element is in view, still, enabled and not covered, and is an
+  error with the reason when it is not: nothing was clicked. `force: true` clicks by script
+  whatever covers it.
   search_page{pattern} — in-page text search; the param is `pattern`, NOT `query`
   (`{"query":...}` fails validation with no obvious hint), search{query} — a BUILT-IN WEB search
   that navigates the tab to a search engine, not an in-page search (for in-page, use
@@ -335,8 +348,8 @@ Gotchas:
 - Some sites reject JS .click() — use raw mouse_click. Canvas games need touch_swipe/touch_tap.
 - Cloudflare Turnstile: its real checkbox sits in a second closed-shadow layer click{frame_id,
   selector} can't reach. Use raw mouse_click{x,y} at screenshot-derived coordinates instead.
-- Indexed elements go stale after navigation/re-render: call `state` again before retrying an
-  index.
+- An element rendered anew has a new index. The old one is followed when exactly one element has its
+  role and name, and the reply says which was used; otherwise it is an error and nothing is done.
 
 Timing & reasoning discipline (capability-benchmark findings, not tool gaps —
 no primitive fixes these; only changing how you approach the task does):

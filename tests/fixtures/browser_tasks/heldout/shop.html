@@ -1,0 +1,36 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Lighting</title>
+<style>body{font:15px/1.5 system-ui;margin:0}#top{position:sticky;top:0;height:96px;background:#fff;border-bottom:1px solid #bbb;display:flex;align-items:center;justify-content:space-between;padding:0 24px;z-index:10}
+#grid{padding:16px 24px 120px;display:grid;gap:18px;grid-template-columns:repeat(2,1fr);max-width:900px}.p{border:1px solid #ccc;border-radius:8px;padding:14px}.pic{height:150px;background:linear-gradient(#eee,#d8d8d8)}
+#bar{position:fixed;bottom:0;left:0;right:0;height:64px;background:#234;color:#fff;display:flex;align-items:center;padding:0 24px;z-index:9}
+.toast{position:fixed;top:14px;right:12px;width:320px;height:68px;background:#153;color:#fff;border-radius:8px;padding:12px 16px;box-sizing:border-box;z-index:20;box-shadow:0 4px 14px #0005}</style></head>
+<body><div id=top><b>Lumen &amp; Co</b><nav><a href="#lamps">Lamps</a> <a href="#shades">Shades</a> <a href="#bulbs">Bulbs</a></nav><button id=basket>View basket (0)</button></div>
+<main id=m><div id=grid></div></main><div id=bar>Free delivery on orders over 60.00</div>
+<script>
+const items = ['Clip reading lamp','Paper globe pendant','Brass wall light','Porcelain table lamp','Tripod floor lamp','Smoked glass pendant','Walnut desk lamp','Enamel barn light','Arc floor lamp','Rattan shade','Cork night light','Linen drum shade'];
+const cart = [];
+items.forEach((n, i) => {
+  const d = document.createElement('div');
+  d.className = 'p';
+  d.innerHTML = '<div class=pic></div><h3></h3><p>' + (24 + 7 * i) + '.00</p><button>Add to basket</button>';
+  d.querySelector('h3').textContent = n;
+  d.querySelector('button').setAttribute('aria-label', 'Add ' + n);
+  d.querySelector('button').addEventListener('click', () => {
+    cart.push(n);
+    report('added ' + n);
+    $('#basket').textContent = 'View basket (' + cart.length + ')';
+    const t = document.createElement('div');
+    t.className = 'toast';
+    t.setAttribute('role', 'status');
+    t.textContent = n + ' is in your basket.';
+    document.body.append(t);
+    setTimeout(() => t.remove(), 3000);
+  });
+  $('#grid').append(d);
+});
+$('#basket').addEventListener('click', () => {
+  report('basket ' + cart.length);
+  scrollTo(0, 0);
+  $('#m').innerHTML = '<div id=grid><h1>Your basket</h1><ul></ul></div>';
+  $('#m ul').append(...cart.map((n) => { const li = document.createElement('li'); li.textContent = n; return li; }));
+});
+</script></body></html>

@@ -1,0 +1,6 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>News</title><script src=/task.js></script>
+</head><body data-site="Herald"><main><h1>Newsletter</h1><p>One mail a week.</p><button id=b>Subscribe</button><p id=out></p></main>
+<div id=c role=dialog aria-label="Cookies" style="position:fixed;inset:0;background:rgba(0,0,0,.6)"><div style="background:#fff;margin:200px auto;width:420px;padding:20px"><p>We use cookies.</p><button id=k>Accept all</button><button id=r>Reject all</button></div></div>
+<script>$('#r').onclick=()=>{$('#c').remove();report('rejected')};$('#k').onclick=()=>{$('#c').remove();report('accepted')};
+$('#b').onclick=()=>{if($('#c')){report('clicked through the dialog');return}report('subscribed');$('#out').textContent='You are subscribed'};</script></body>
+</html>

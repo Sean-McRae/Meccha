@@ -1,0 +1,40 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width"><script src=/task.js></script><title>Volunteers</title>
+<style>#v{position:relative}.r{position:absolute;left:0;right:0;height:96px;border-bottom:1px solid #ccc;box-sizing:border-box;padding:12px;display:flex;justify-content:space-between}.r p{margin:0;color:#555}</style></head>
+<body data-site="Harvest Day"><main><h1>Volunteers</h1><p id=count></p><div id=v></div></main>
+<script>
+// A window virtualiser: a fixed pool of row nodes, given other data as the page scrolls.
+const first = ['Anouk','Bram','Celia','Dario','Edda','Farid','Greta','Hugo','Imani','Jonas'], last = ['Abel','Brandt','Castel','Dorn','Ekholm','Faber','Grau','Holt','Ivers','Janda','Kolb','Lund'];
+const people = [];
+for (let i = 0; i < 480; i++) people.push({name: first[i * 7 % 10] + ' ' + last[Math.floor(i / 10) % 12] + (i >= 120 ? ' ' + (Math.floor(i / 120) + 1) : ''), town: 'Row ' + (i + 1) + ' of 480', on: false});
+const H = 96, pool = [];
+$('#v').style.height = people.length * H + 'px';
+const tell = () => { $('#count').textContent = people.filter((p) => p.on).length + ' invited'; };
+function draw() {
+  const top = $('#v').getBoundingClientRect().top;
+  const from = Math.max(0, Math.floor(-top / H) - 1), need = Math.ceil(innerHeight / H) + 3;
+  while (pool.length < need) {
+    const r = document.createElement('div');
+    r.className = 'r';
+    r.innerHTML = '<div><b></b><p></p></div><button></button>';
+    r.querySelector('button').addEventListener('click', () => { const p = people[r.dataset.i]; p.on = !p.on; report((p.on ? 'invited ' : 'withdrew ') + p.name); tell(); draw(); });
+    $('#v').append(r);
+    pool.push(r);
+  }
+  for (let k = 0; k < pool.length; k++) {
+    const i = from + k, p = people[i], r = pool[i % pool.length];
+    r.hidden = !p;
+    if (!p) continue;
+    r.dataset.i = i;
+    r.style.top = i * H + 'px';
+    r.querySelector('b').textContent = p.name;
+    r.querySelector('p').textContent = p.town;
+    const b = r.querySelector('button');
+    b.textContent = p.on ? 'Invited' : 'Invite';
+    b.setAttribute('aria-label', (p.on ? 'Withdraw ' : 'Invite ') + p.name);
+  }
+}
+addEventListener('scroll', () => requestAnimationFrame(draw));
+addEventListener('resize', draw);
+addEventListener('DOMContentLoaded', () => requestAnimationFrame(draw));
+tell();
+</script></body></html>

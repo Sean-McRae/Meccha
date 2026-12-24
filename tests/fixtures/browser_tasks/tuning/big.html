@@ -1,0 +1,4 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>Customers</title><script src=/task.js></script>
+</head><body data-site="CRM"><main><h1>Customers</h1><table id=t></table><p id=out></p></main>
+<script>let h='<tr><th>Name</th><th>City</th><th></th></tr>';for(let i=1;i<=1500;i++)h+=`<tr><td>Customer ${1000+i}</td><td>City ${i%37}</td><td><button aria-label="Edit Customer ${1000+i}" data-n="${1000+i}">Edit</button></td></tr>`;$('#t').innerHTML=h;$('#t').onclick=(e)=>{const n=e.target.dataset.n;if(n){report('edit '+n);$('#out').textContent='x';document.querySelector('main').innerHTML='<h1>Editing customer '+n+'</h1>'}};</script></body>
+</html>

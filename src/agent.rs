@@ -1946,6 +1946,7 @@ impl Agent {
                         input: input.clone(),
                     },
                 );
+                crate::dictate::wait_until_finished();
                 event_tx(tx, AgentEvent::PromptActive(true));
                 let choice = match &self.agent_label {
                     Some(agent) if self.depth > 0 => self.prompter.ask_subagent_permission(agent, name, &input, &reason),
@@ -3630,6 +3631,7 @@ impl Agent {
             return;
         }
         let refs: Vec<&crate::mission::PendingQuestion> = pending.iter().collect();
+        crate::dictate::wait_until_finished();
         self.emit_tx(tx, AgentEvent::PromptActive(true));
         let result = self.prompter.ask_question(&crate::mission::dialog_input(&refs));
         self.emit_tx(tx, AgentEvent::PromptActive(false));

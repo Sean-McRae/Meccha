@@ -10,6 +10,9 @@ use serde_json::{Map, Value};
 /// curl wording turned into `Browser` tool calls, same content. The tool's
 /// `help` action returns it.
 pub const BROWSE_CONTRACT: &str = include_str!("browse.md");
+/// What an agent needs before its first call (`help`); [`BROWSE_CONTRACT`]
+/// has the rest.
+pub const GUIDE: &str = include_str!("guide.md");
 
 pub const STREAM_OPS: &[&str] = &[
     "ping",

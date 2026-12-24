@@ -278,7 +278,7 @@ mod tests {
         let docs = r.action_docs();
         assert_eq!(docs["screenshot"]["description"], "override");
         assert_eq!(docs["search"]["description"], "");
-        assert_eq!(docs["click"]["params"], json!(["index"]));
+        assert_eq!(docs["click"]["params"], json!(["index", "force"]));
         assert_eq!(docs["input"]["params"], json!(["index", "text", "clear"]));
         assert_eq!(r.get("screenshot").unwrap().param_model.title, "screenshot_Params");
         r.exclude_action("screenshot");
