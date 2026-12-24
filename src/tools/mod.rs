@@ -726,8 +726,14 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     } else {
         json!({})
     };
-    let outcome = dispatch_tool(ctx, name, &value).await;
+    let mut outcome = dispatch_tool(ctx, name, &value).await;
+    // Instructions, note pointers and error recall the call made relevant
+    // (worked out before the call is recorded, so recall never cites it).
+    let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
     crate::memory::observe_tool(ctx, name, &value, &outcome);
+    if let Some(text) = attached {
+        outcome.output.push_str(&text);
+    }
     outcome
 }
 

@@ -25,7 +25,9 @@ pub mod codemap;
 pub mod consolidate;
 pub mod episodes;
 pub mod history;
+pub mod jit;
 pub mod notes;
+pub mod recall;
 pub mod registers;
 pub mod search;
 pub mod tool;
@@ -622,6 +624,13 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
     }
     let mut event = episodes::Event::new("command", format!("$ {}\n{}", crate::tools::truncate_text(command.trim(), 600), tail_chars(output, 400)));
     event.data = serde_json::json!({"command": crate::tools::truncate_text(command.trim(), 600), "exit": exit, "ok": ok});
+    // A failure's signature, so the same error can be recalled later.
+    if !ok {
+        if let Some((sig, text)) = recall::episode_fields(output) {
+            event.data["sig"] = serde_json::json!(sig);
+            event.data["sig_text"] = serde_json::json!(text);
+        }
+    }
     let Some(id) = episodes::append(ctx, event) else { return };
     if ok {
         if let Some((false, failed_id)) = &previous {

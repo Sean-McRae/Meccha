@@ -989,8 +989,11 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     if !bare {
         if sources.user {
             push_memory(cfg_dir.join("MECCHA.md"), &mut memory_files, &mut memory_sections);
+            // Rules with `paths:` load when a matching file is touched.
             for path in collect_markdown_files(&cfg_dir.join("rules"), None, ".md") {
-                push_memory(path, &mut memory_files, &mut memory_sections);
+                if !crate::memory::jit::is_path_scoped_file(&path) {
+                    push_memory(path, &mut memory_files, &mut memory_sections);
+                }
             }
             push_view(crate::memory::global_root(&cfg_dir), crate::memory::Scope::Global, &mut memory_files, &mut memory_sections);
         }
@@ -1002,7 +1005,9 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                 push_memory(dir.join(".meccha/MECCHA.md"), &mut memory_files, &mut memory_sections);
                 push_view(crate::memory::project_root(&dir), crate::memory::Scope::Project, &mut memory_files, &mut memory_sections);
                 for path in collect_markdown_files(&dir.join(".meccha/rules"), None, ".md") {
-                    push_memory(path, &mut memory_files, &mut memory_sections);
+                    if !crate::memory::jit::is_path_scoped_file(&path) {
+                        push_memory(path, &mut memory_files, &mut memory_sections);
+                    }
                 }
             }
             for extra in &options.add_dirs {
