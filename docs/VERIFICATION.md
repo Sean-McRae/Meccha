@@ -200,6 +200,49 @@ Branch `collab-overhaul` (from `ux-overhaul`). Collaboration mechanisms 1, 2, 5�
 - Findings-board seam for the talk layer: `src/org/findings.rs` (`publish`, `for_scope`, no-ops until it lands).
 - Final state: `cargo test` 613 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice (one earlier run on the loaded machine failed the existing timing test `envsnap::tests::the_snapshot_is_deterministic_and_bounded` at 1.87 s against its 1.5 s bound; it passes alone and in both final runs); `cargo build --release` warning-free; `cargo clippy --all-targets` reports nothing on any added or changed line. Ordinary turns are unchanged: no Board, no Consult tool and no organization text without an organization (`agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text`). With one or two pool slots every new fan-out (contract writer, reviewer, distinguishers, advisers, auditor, advocates, falsifiers, drafts, judges) runs one agent at a time.
 
+## Unreleased — performance
+
+Audit of the runtime against a local mock model server (127.0.0.1 only, no real API), on a shared, loaded machine. CPU per token and bytes written are the steadier measures. Full notes are in `~/src-ref/wave3/perf.md`. Benchmarks are `#[ignore]` timing tests: `cargo test --release --lib perf_ -- --ignored --nocapture --test-threads=1` (`src/perf_tests.rs`, `src/render/perf.rs`; `PERF_TREE=<dir>` points the tree bench at a real tree).
+
+- Live region redrawn at most ~30 times a second while a reply streams. It still redraws at once when scrollback changes or when the first event after a quiet spell arrives. Only rows that changed are rewritten. The partial-line preview is laid out once per change of its input, and one layout serves every token of a table row (`render.rs`, `input.rs`).
+- Grep/Glob: globs compiled once (including the inner glob of `**/x`). The walk and the file reads run in parallel and are collected in path order with the same cap. A whole-text pre-check skips files that do not match. Output is unchanged (`tools/fs_tools.rs`).
+- Sessions: loading parses only from the last snapshot (a cut-off snapshot falls back to a full read), listing counts a snapshot without building its messages, and records are written from borrowed data (`sessions.rs`, subagent logs in `agent.rs`).
+- Subagent screens: only the 24 most recently ended screens stay in memory. Older ones are laid out again from their saved session when opened (`render/screen.rs`).
+
+| Measure | Before | After |
+|---|---|---|
+| Stream 2000 tokens at 200/s (pty, release): prose CPU/token | 495–500 µs | 310–375 µs |
+| Prose bytes written/token | 1225–1357 B | 305–314 B |
+| One long line CPU/token | 1130 µs | 450 µs |
+| One long line bytes/token | 2637 B | 85 B |
+| Burst of 20k tokens | 16–26 µs/token | 18.5–21 µs/token (unchanged) |
+| Renderer share of the in-process pipeline | +205 µs/token | +73 µs/token |
+| 60-row table, redraw every token | 461.8 µs/token | 89.2 µs/token |
+| Grep files / content / content-capped / count, 20k files | 442 / 574 / 1035 / 266 ms | 127 / 140 / 51 / 95 ms |
+| Glob `**/*.rs` / `*.md` / `**/mod07/*.py`, 20k files | 749 / 56 / 906 ms | 15 / 18 / 12 ms |
+| Session open / list / latest, 84 MB log | 355 / 265 / 590 ms | 292 / 195 / 222 ms (after run under ~4x the load) |
+| 200 ended subagent screens | +136 MB, unbounded | +27 MB, 25 kept |
+| Binary | 15.97 MB | 16.07 MB |
+
+Unchanged: startup to the prompt (warm median 17.5 ms), Enter→request 11–14 ms, first byte→screen ~1 ms, first request 41.4 KB (tool definitions 26.7 KB), idle 1–3 ms CPU/s, long-run RSS 17–24 MB over 1000 tool turns.
+
+tmux check (private socket, 100x40, mock streaming a reply with prose, a list, a table, code and a quote; resizes to 70 and 120 columns mid-stream): the final screen and the scrollback match the baseline byte for byte, styled capture included (only the mock's port differs). Mid-stream frames are clean.
+
+New tests:
+- `input::repaint_tests::*`: a changed-row repaint leaves the screen and the cursor exactly as a full paint does, with rows added and removed; a new width or an empty screen gets a full paint.
+- `render::tests::cached_preview_matches_a_fresh_layout_at_every_step`
+- `tools::fs_tools::tests::parallel_search_reads_as_a_search_in_path_order`: order, counts, cut, CRLF `$`, inline `(?-m)`, and globs with a directory part.
+- `sessions::tests::loading_starts_at_the_last_snapshot_and_survives_a_cut_off_one`
+- `sessions::tests::borrowed_records_are_written_as_session_records`
+- `render::screen::tests::ended_screens_past_the_newest_are_let_go`
+
+Findings handed to other areas (not changed):
+- The idle welcome fox repaints every 100 ms even when unchanged, writing ~4.2 KB/s.
+- `GoalUpdate` is the largest tool definition at 4.7 KB.
+- The memory block is 20 KB of the 35 KB system prompt.
+- Compaction transcript and masking cost 36 ms and 56 ms at 6k messages.
+- Bash uses a login shell, which costs ~14 ms per call.
+
 ## v0.7.0 (2026-12-23)
 
 Long-horizon autonomy (design: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`; research: `docs/superpowers/research/2026-12-23-next-level-research.md`). Final state: `cargo test` 563 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; `cargo build --release` warning-free. Interactive smoke with no provider configured: `/mission`, `/org`, `/memory open`, `/digest` render their empty states.

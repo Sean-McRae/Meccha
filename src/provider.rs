@@ -775,6 +775,96 @@ impl ProviderClient {
         self.stream(req, &|_| {}).await
     }
 
+    /// The JSON body of a streaming request in the configured protocol.
+    #[cfg(test)]
+    pub(crate) fn request_body(&self, req: &ChatRequest) -> Value {
+        match self.config.protocol {
+            Protocol::Anthropic => self.anthropic_body(req),
+            Protocol::Openai => self.openai_body(req),
+        }
+    }
+
+    fn anthropic_body(&self, req: &ChatRequest) -> Value {
+        let mut body = json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens,
+            "stream": true,
+            "messages": if self.config.prompt_cache() {
+                anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed())
+            } else {
+                anthropic_messages(&fold_turn_context(&req.messages), self.config.is_first_party(), self.images_allowed())
+            },
+        });
+        if !req.system.trim().is_empty() {
+            body["system"] = json!(req.system);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = Value::Array(
+                req.tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "input_schema": t.input_schema,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        if self.config.prompt_cache() {
+            add_cache_breakpoints(&mut body);
+        }
+        let (temperature, top_p) = self.config.sampling();
+        if let Some(temp) = req.temperature.or(temperature) {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(p) = top_p {
+            body["top_p"] = json!(p);
+        }
+        body
+    }
+
+    fn openai_body(&self, req: &ChatRequest) -> Value {
+        let mut converted_messages: Vec<Value> = Vec::new();
+        if !req.system.trim().is_empty() {
+            converted_messages.push(json!({"role": "system", "content": req.system}));
+        }
+        converted_messages.extend(openai_messages(&fold_turn_context(&req.messages), self.images_allowed()));
+
+        let mut body = json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens,
+            "stream": true,
+            "messages": converted_messages,
+        });
+        if !req.tools.is_empty() {
+            body["tools"] = Value::Array(
+                req.tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.input_schema,
+                            }
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        let (temperature, top_p) = self.config.sampling();
+        if let Some(temp) = req.temperature.or(temperature) {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(p) = top_p {
+            body["top_p"] = json!(p);
+        }
+        body
+    }
+
     async fn send_stream_request(
         &self,
         url: &str,
@@ -819,43 +909,7 @@ impl ProviderClient {
         on_delta_cb: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let on_delta: DeltaCallback<'_> = on_delta_cb;
-        let mut body = json!({
-            "model": req.model,
-            "max_tokens": req.max_tokens,
-            "stream": true,
-            "messages": if self.config.prompt_cache() {
-                anthropic_messages(&req.messages, self.config.is_first_party(), self.images_allowed())
-            } else {
-                anthropic_messages(&fold_turn_context(&req.messages), self.config.is_first_party(), self.images_allowed())
-            },
-        });
-        if !req.system.trim().is_empty() {
-            body["system"] = json!(req.system);
-        }
-        if !req.tools.is_empty() {
-            body["tools"] = Value::Array(
-                req.tools
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "name": t.name,
-                            "description": t.description,
-                            "input_schema": t.input_schema,
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        if self.config.prompt_cache() {
-            add_cache_breakpoints(&mut body);
-        }
-        let (temperature, top_p) = self.config.sampling();
-        if let Some(temp) = req.temperature.or(temperature) {
-            body["temperature"] = json!(temp);
-        }
-        if let Some(p) = top_p {
-            body["top_p"] = json!(p);
-        }
+        let body = self.anthropic_body(req);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
 
@@ -1148,43 +1202,7 @@ impl ProviderClient {
         on_delta_cb: DeltaCallback<'_>,
     ) -> Result<LlmResponse> {
         let on_delta: DeltaCallback<'_> = on_delta_cb;
-        let mut converted_messages: Vec<Value> = Vec::new();
-        if !req.system.trim().is_empty() {
-            converted_messages.push(json!({"role": "system", "content": req.system}));
-        }
-        converted_messages.extend(openai_messages(&fold_turn_context(&req.messages), self.images_allowed()));
-
-        let mut body = json!({
-            "model": req.model,
-            "max_tokens": req.max_tokens,
-            "stream": true,
-            "messages": converted_messages,
-        });
-        if !req.tools.is_empty() {
-            body["tools"] = Value::Array(
-                req.tools
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "type": "function",
-                            "function": {
-                                "name": t.name,
-                                "description": t.description,
-                                "parameters": t.input_schema,
-                            }
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        let (temperature, top_p) = self.config.sampling();
-        if let Some(temp) = req.temperature.or(temperature) {
-            body["temperature"] = json!(temp);
-        }
-        if let Some(p) = top_p {
-            body["top_p"] = json!(p);
-        }
-
+        let body = self.openai_body(req);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body).await?;
         let content_type = response

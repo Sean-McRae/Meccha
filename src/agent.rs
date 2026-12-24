@@ -525,7 +525,7 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
 impl Agent {
     /// Internal constructor shared by main and subagent setup.
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    pub(crate) fn build(
         runtime: Arc<Runtime>,
         permissions: Arc<PermissionEngine>,
         state: Arc<AppState>,
@@ -810,13 +810,7 @@ impl Agent {
             let _ = session.append_message(message);
         } else if self.depth > 0 {
             // Subagents log as they go, so a crash mid-run stays resumable.
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Message {
-                    message: message.clone(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                },
-            );
+            let _ = crate::sessions::append_log_message(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), message);
         }
     }
 
@@ -1060,7 +1054,7 @@ impl Agent {
 
     /// Estimated size of the next request: system prompt, history, turn
     /// context, and the tool schemas (several thousand tokens on their own).
-    fn estimate_request_tokens(&self) -> usize {
+    pub(crate) fn estimate_request_tokens(&self) -> usize {
         let tools = serde_json::to_string(&self.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
         estimate_tokens(&self.effective_system_prompt(), &self.messages) + self.turn_context().len() / 4 + tools
     }
@@ -1147,10 +1141,7 @@ impl Agent {
         if let Some(session) = &mut self.session {
             let _ = session.save_snapshot(&self.messages);
         } else if self.depth > 0 {
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
-            );
+            let _ = crate::sessions::append_log_snapshot(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), &self.messages);
         }
     }
 
@@ -1328,10 +1319,7 @@ impl Agent {
             let _ = session.set_summary(&summary);
             let _ = session.save_snapshot(&self.messages);
         } else if self.depth > 0 {
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
-            );
+            let _ = crate::sessions::append_log_snapshot(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), &self.messages);
         }
         let post = self
             .runtime
