@@ -1,7 +1,8 @@
 //! Research support behind the WebSearch and WebFetch tools.
 //!
 //! Everything here is deterministic and provider-agnostic: search backends
-//! with block detection and cooldowns (`backends`), merged ranking (`rank`),
+//! with block detection and cooldowns (`backends`), which of them to ask and
+//! when to stop (`chain`), merged ranking with a relevance check (`rank`),
 //! readability-style extraction (`html`), outline plus BM25 chunk selection
 //! (`chunks`), PDF text (`pdf`), package registries and `llms.txt`
 //! (`registry`), the on-disk research cache (`cache`) and the citation check
@@ -10,9 +11,12 @@
 
 pub mod backends;
 pub mod cache;
+pub mod chain;
 pub mod chunks;
 pub mod citations;
 pub mod html;
+#[cfg(test)]
+mod live_bench;
 pub mod pdf;
 pub mod rank;
 pub mod registry;
@@ -29,7 +33,7 @@ use serde_json::Value;
 ///   "brave_api_key_env": "BRAVE_API_KEY",
 ///   "tavily_api_key_env": "TAVILY_API_KEY",
 ///   "exa_api_key_env": "EXA_API_KEY",
-///   "backends": ["bing", "duckduckgo", "mojeek", "marginalia"],
+///   "backends": ["exa", "parallel", "mwmbl", "duckduckgo"],
 ///   "search_ttl_hours": 24,
 ///   "page_ttl_hours": 24,
 ///   "min_interval_ms": 1500,
@@ -46,7 +50,8 @@ pub struct ResearchConfig {
     pub brave_key: Option<String>,
     pub tavily_key: Option<String>,
     pub exa_key: Option<String>,
-    /// Keyless backend order override (names from `BackendKind::name`).
+    /// The only keyless backends to use, in order (names from
+    /// `BackendKind::name`); all of `backends::KEYLESS` when absent.
     pub backends: Option<Vec<String>>,
     pub search_ttl_secs: u64,
     pub page_ttl_secs: u64,
@@ -170,7 +175,7 @@ pub fn normalize_url(raw: &str) -> String {
         .query_pairs()
         .filter(|(k, _)| {
             let k = k.to_ascii_lowercase();
-            !(k.starts_with("utm_") || matches!(k.as_str(), "fbclid" | "gclid" | "msclkid" | "ref_src" | "mc_cid" | "mc_eid"))
+            !(k.starts_with("utm_") || matches!(k.as_str(), "fbclid" | "gclid" | "msclkid" | "ref_src" | "srsltid" | "mc_cid" | "mc_eid"))
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -190,11 +195,17 @@ pub fn normalize_url(raw: &str) -> String {
     out
 }
 
-/// Identity of a URL for merging search results: also ignores scheme and a
-/// leading `www.`.
+/// Identity of a URL for merging search results: also ignores scheme, a
+/// leading `www.` and needless percent-encoding (`%5F` for `_`).
 pub fn url_identity(raw: &str) -> String {
+    static ENCODED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let encoded = ENCODED.get_or_init(|| regex::Regex::new("%[0-9A-Fa-f]{2}").unwrap());
     let normalized = normalize_url(raw);
-    let rest = normalized.split_once("://").map(|(_, r)| r).unwrap_or(&normalized);
+    let normalized = encoded.replace_all(&normalized, |c: &regex::Captures| {
+        let byte = u8::from_str_radix(&c[0][1..], 16).unwrap_or(0) as char;
+        if byte.is_ascii_alphanumeric() || matches!(byte, '-' | '_' | '.' | '~') { byte.to_string() } else { c[0].to_ascii_uppercase() }
+    });
+    let rest = normalized.split_once("://").map(|(_, r)| r).unwrap_or(normalized.as_ref());
     let rest = rest.strip_prefix("www.").unwrap_or(rest);
     let rest = rest.strip_suffix("/index.html").unwrap_or(rest);
     rest.trim_end_matches('/').to_string()
@@ -264,39 +275,98 @@ pub fn distinctive_terms(query: &str) -> Vec<String> {
     out
 }
 
-/// When no top result contains some distinctive term of the query (see
-/// [`distinctive_terms`]), the query with those terms quoted, so engines
-/// that loosely matched (Bing returning a project's home page for a version
-/// question) must match them; `None` when the results cover every term or
-/// quoting would not change the query. Searched once and merged.
-pub fn tightened_query(query: &str, results: &[rank::Ranked]) -> Option<String> {
-    let terms = distinctive_terms(query);
-    if terms.is_empty() {
-        return None;
-    }
-    let texts: Vec<String> =
-        results.iter().take(8).map(|r| format!("{} {} {}", r.title, r.snippet, r.url).to_lowercase()).collect();
-    let covered = |term: &str| {
-        if let Some(site) = term.strip_prefix("site:") {
-            return results.iter().take(8).any(|r| host_of(&r.url).trim_start_matches("www.").ends_with(site.trim_start_matches("www.")));
+/// A search as the backends need it: the words, and the sites to keep to or
+/// leave out (from the tool's domain lists and `site:` words in the query).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SearchQuery {
+    pub text: String,
+    pub allowed: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+/// `https://www.docs.rs/tokio` or `*.docs.rs` → `docs.rs`.
+fn site_host(raw: &str) -> String {
+    host_of(raw.trim().trim_start_matches("*.").trim_start_matches('.')).trim_start_matches("www.").to_string()
+}
+
+impl SearchQuery {
+    pub fn parse(query: &str, allowed: &[String], blocked: &[String]) -> SearchQuery {
+        let hosts = |list: &[String]| {
+            let mut out: Vec<String> = list.iter().map(|d| site_host(d)).filter(|d| !d.is_empty()).collect();
+            out.dedup();
+            out
+        };
+        let mut search = SearchQuery { text: String::new(), allowed: hosts(allowed), blocked: hosts(blocked) };
+        let site = |word: &str| {
+            let word = word.trim_matches(|c| c == '(' || c == ')');
+            let (out, rest) = word.strip_prefix('-').map(|r| (true, r)).unwrap_or((false, word));
+            let rest = rest.strip_prefix("site:")?;
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            (!site_host(host).is_empty()).then(|| (out, site_host(host), path.to_string()))
+        };
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let mut text: Vec<String> = Vec::new();
+        for (i, word) in words.iter().enumerate() {
+            if let Some((out, host, path)) = site(word) {
+                let list = if out { &mut search.blocked } else { &mut search.allowed };
+                if !list.contains(&host) {
+                    list.push(host);
+                }
+                if !out && !path.is_empty() {
+                    text.push(path.replace('/', " ").trim().to_string());
+                }
+                continue;
+            }
+            let beside_site = i.checked_sub(1).map(|p| site(words[p]).is_some()).unwrap_or(false) || words.get(i + 1).map(|w| site(w).is_some()).unwrap_or(false);
+            if *word == "OR" && beside_site {
+                continue;
+            }
+            text.push(word.to_string());
         }
-        let needle = term.trim_matches('"');
-        texts.iter().any(|t| t.contains(needle))
-    };
-    let missing: Vec<&String> = terms.iter().filter(|t| !t.starts_with('"') && !t.starts_with("site:") && !covered(t)).collect();
-    if missing.is_empty() {
-        return None;
-    }
-    let mut tightened = query.to_string();
-    for term in missing {
-        // Quote the term where the query spells it (any case).
-        let lower = tightened.to_ascii_lowercase();
-        if let Some(at) = lower.find(term.as_str()) {
-            let end = at + term.len();
-            tightened = format!("{}\"{}\"{}", &tightened[..at], &tightened[at..end], &tightened[end..]);
+        search.text = text.join(" ");
+        if search.text.is_empty() {
+            // Only sites: search their names.
+            search.text = search.allowed.join(" ");
         }
+        search
     }
-    (tightened != query).then_some(tightened)
+
+    /// Whether a result URL is on the asked sites.
+    pub fn admits(&self, url: &str) -> bool {
+        rank::admits(url, &self.allowed, &self.blocked)
+    }
+
+    /// The words, then `site:a site:b -site:c`.
+    pub fn with_sites(&self) -> String {
+        let mut out = self.text.clone();
+        for d in &self.allowed {
+            out.push_str(&format!(" site:{d}"));
+        }
+        for d in &self.blocked {
+            out.push_str(&format!(" -site:{d}"));
+        }
+        out
+    }
+
+    /// For engines with search operators: `(site:a OR site:b)`, and a
+    /// negative number without its sign, which they would read as "leave
+    /// this out" (`-16 LUFS`).
+    pub fn keyword_form(&self) -> String {
+        let words: Vec<&str> = self
+            .text
+            .split_whitespace()
+            .map(|w| w.strip_prefix('-').filter(|r| r.starts_with(|c: char| c.is_ascii_digit() || c == '.')).unwrap_or(w))
+            .collect();
+        let mut out = words.join(" ");
+        if !self.allowed.is_empty() {
+            let sites: Vec<String> = self.allowed.iter().map(|d| format!("site:{d}")).collect();
+            out.push_str(&if sites.len() == 1 { format!(" {}", sites[0]) } else { format!(" ({})", sites.join(" OR ")) });
+        }
+        for d in &self.blocked {
+            out.push_str(&format!(" -site:{d}"));
+        }
+        out
+    }
 }
 
 /// Whether a query asks for the newest state of something.
@@ -377,28 +447,26 @@ pub fn age_label(rfc3339: &str, now: chrono::DateTime<chrono::Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hit(title: &str, url: &str, snippet: &str) -> rank::Ranked {
-        rank::Ranked { title: title.into(), url: url.into(), snippet: snippet.into(), date: None, backends: vec!["bing".into()], score: 0.1 }
-    }
+    use serde_json::json;
 
     #[test]
-    fn loose_results_get_one_tightened_query() {
-        assert_eq!(distinctive_terms("Rust 1.100 \"let chains\" site:blog.rust-lang.org"), vec!["\"let chains\"", "1.100", "site:blog.rust-lang.org"]);
+    fn searches_split_into_words_and_sites() {
+        assert_eq!(distinctive_terms("Rust 1.100 \"let chains\" release"), vec!["\"let chains\"", "1.100"]);
         assert!(distinctive_terms("latest stable rust release").is_empty());
-        let generic = vec![
-            hit("Rust Programming Language", "https://www.rust-lang.org/", "A language empowering everyone."),
-            hit("Rust (programming language) - Wikipedia", "https://en.wikipedia.org/wiki/Rust_(programming_language)", "Rust is a general-purpose language."),
-        ];
-        assert_eq!(tightened_query("Rust 1.100 release notes", &generic), Some("Rust \"1.100\" release notes".into()));
-        assert_eq!(tightened_query("latest stable rust release", &generic), None, "nothing distinctive to require");
-        let on_topic = vec![hit("Announcing Rust 1.100.0", "https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/", "")];
-        assert_eq!(tightened_query("Rust 1.100 release notes", &on_topic), None, "covered");
-        // Already quoted or a site: hint alone: quoting cannot tighten it.
-        assert_eq!(tightened_query("\"error E0599\" site:docs.rs", &generic), None);
-        assert_eq!(tightened_query("tokio 1.43 select site:docs.rs", &generic), Some("tokio \"1.43\" select site:docs.rs".into()));
+        let own = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let s = SearchQuery::parse("partial index (site:postgresql.org OR site:www.sqlite.org/docs) -site:x.example", &[], &[]);
+        assert_eq!((s.text.as_str(), &s.allowed, &s.blocked), ("partial index docs", &own(&["postgresql.org", "sqlite.org"]), &own(&["x.example"])));
+        assert_eq!(s.with_sites(), "partial index docs site:postgresql.org site:sqlite.org -site:x.example");
+        assert_eq!(s.keyword_form(), "partial index docs (site:postgresql.org OR site:sqlite.org) -site:x.example");
+        assert!(s.admits("https://www.sqlite.org/partialindex.html") && !s.admits("https://notsqlite.org/"));
+        let s = SearchQuery::parse("this OR that", &own(&["https://docs.rs/tokio", "*.example.org"]), &[]);
+        assert_eq!((s.text.as_str(), s.allowed), ("this OR that", own(&["docs.rs", "example.org"])));
+        // A sign is not an operator; a real exclusion is.
+        let s = SearchQuery::parse("solder paste -40 C -lead", &[], &[]);
+        assert_eq!(s.text, "solder paste -40 C -lead");
+        assert_eq!(s.keyword_form(), "solder paste 40 C -lead");
+        assert_eq!(SearchQuery::parse("site:docs.rs", &[], &[]).text, "docs.rs");
     }
-    use serde_json::json;
 
     #[test]
     fn config_reads_keys_from_env_names_and_literals() {
@@ -431,6 +499,8 @@ mod tests {
         assert_eq!(normalize_url("https://example.com/a/b/"), "https://example.com/a/b");
         assert_eq!(normalize_url("https://example.com/"), "https://example.com/");
         assert_eq!(url_identity("http://www.example.com/a/"), url_identity("https://example.com/a"));
+        assert_eq!(url_identity("https://a.example/error%5fcodes?srsltid=x"), url_identity("http://a.example/error_codes"));
+        assert_ne!(url_identity("https://a.example/a%2Fb"), url_identity("https://a.example/a/b"));
         assert_eq!(host_of("https://user@Docs.rs:443/x"), "docs.rs");
     }
 

@@ -1,8 +1,9 @@
 //! Merge, deduplicate and rank search results from several backends,
 //! deterministically: reciprocal-rank fusion (so a URL several backends
-//! return rises), source-quality weights (first-party docs, registries,
-//! project repos, standards and papers up; content farms down) and a small
-//! title-match bonus. Ties break on the URL.
+//! return rises), how much of the query a result covers, source-quality
+//! weights (first-party docs, registries, project repos, standards, papers,
+//! public bodies and universities up; content farms and bare home pages
+//! down) and a small title-match bonus. Ties break on the URL.
 
 use super::{host_of, query_terms, url_identity, ResearchConfig};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,107 @@ pub struct SearchHit {
     pub backend: String,
     /// 1-based position in that backend's list.
     pub position: usize,
+}
+
+impl SearchHit {
+    /// Everything known about the result, lowercased, for term matching.
+    pub fn text(&self) -> String {
+        format!("{}\n{}\n{}", self.title, self.snippet, self.url).to_lowercase()
+    }
+}
+
+/// The distinct words of a query a page on its topic would use. Scripts
+/// written without spaces are cut into pairs of characters.
+pub fn content_terms(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for term in query_terms(query) {
+        let chars: Vec<char> = term.chars().collect();
+        let pieces = if chars.len() > 2 && chars.iter().any(|c| matches!(*c as u32, 0x0E00..=0x0EFF | 0x3040..=0x30FF | 0x3400..=0x9FFF)) {
+            chars.windows(2).map(|w| w.iter().collect()).collect()
+        } else {
+            vec![term]
+        };
+        for piece in pieces {
+            if !out.contains(&piece) {
+                out.push(piece);
+            }
+        }
+    }
+    out
+}
+
+/// `text` (lowercase) has `term`, also without a common English ending, or
+/// all parts of a compound such as `tokio::select`.
+fn has_term(text: &str, term: &str) -> bool {
+    let stem = ["ing", "ed", "es", "s"].iter().find_map(|end| term.strip_suffix(end).filter(|s| s.chars().count() >= 4)).unwrap_or(term);
+    if text.contains(stem) {
+        return true;
+    }
+    let parts: Vec<&str> = term.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect();
+    parts.len() > 1 && parts.iter().all(|p| text.contains(p))
+}
+
+/// Share of `terms` that `text` (lowercase) has; 1.0 without terms.
+pub fn coverage(text: &str, terms: &[String]) -> f64 {
+    if terms.is_empty() {
+        return 1.0;
+    }
+    terms.iter().filter(|t| has_term(text, t)).count() as f64 / terms.len() as f64
+}
+
+/// A site's front page (possibly per language), not a page about something.
+pub fn is_home(url: &str) -> bool {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+    let (path, query) = path.split(['#']).next().unwrap_or("").split_once('?').unwrap_or((path, ""));
+    let locale = |s: &str| {
+        let mut parts = s.split(['-', '_']);
+        s.len() <= 5 && parts.clone().count() <= 2 && parts.all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic()))
+    };
+    query.is_empty() && path.split('/').filter(|s| !s.is_empty()).all(|s| locale(s) || s.starts_with("index.") || s == "home")
+}
+
+/// Results covering more than this share of the query's words are on topic.
+/// Measured: engines that understood a query reach 0.44 and up, one that
+/// answers its first word only stays at 0.4 and below.
+const ON_TOPIC: f64 = 0.4;
+
+/// Whether an engine understood the query: one of its first results is a
+/// page (for a query of three words or more, not a home page) that covers
+/// enough of it. An engine that answers with the home pages of a word in
+/// the query is not.
+pub fn on_topic(hits: &[SearchHit], terms: &[String]) -> bool {
+    hits.iter().take(5).any(|h| (terms.len() <= 2 || !is_home(&h.url)) && coverage(&h.text(), terms) > ON_TOPIC)
+}
+
+/// The passage of an excerpt that has most of the query's words.
+pub fn best_passage(text: &str, terms: &[String], max: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let full = words.join(" ");
+    if full.chars().count() <= max {
+        return full;
+    }
+    // Passages start at the text's start and where a sentence or block does.
+    let starts = (0..words.len()).filter(|i| *i == 0 || words[i - 1].ends_with(['.', '!', '?', '…', '。']) || words[*i].starts_with('#'));
+    // Of equal passages the first, moved on past a lead-in that adds nothing.
+    let (mut best, mut best_end) = ((0, 0), 0);
+    for start in starts {
+        let mut len = 0;
+        let passage: Vec<&str> = words[start..].iter().copied().take_while(|w| { len += w.chars().count() + 1; len <= max + 1 }).collect();
+        let end = start + passage.len();
+        let passage = passage.join(" ").to_lowercase();
+        // A number the query names is usually what it is about.
+        let weight = |t: &String| if t.chars().any(|c| c.is_ascii_digit()) { 2 } else { 1 };
+        let score: usize = terms.iter().filter(|t| has_term(&passage, t)).map(weight).sum();
+        if score > best.0 || (score > 0 && score == best.0 && start < best_end) {
+            if score > best.0 {
+                best_end = end;
+            }
+            best = (score, start);
+        }
+    }
+    let passage = super::shorten(&words[best.1..].join(" "), if best.1 > 0 { max - 1 } else { max });
+    if best.1 > 0 { format!("…{passage}") } else { passage }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,8 +178,12 @@ pub fn source_weight(url: &str, query: &str, cfg: &ResearchConfig) -> f64 {
         }
         return 1.0;
     }
-    // The project's own site: a query word is the site's name (tokio.rs).
     let terms = query_terms(query);
+    // A front page answers a name, not a question.
+    if is_home(url) && terms.len() > 2 {
+        return 0.7;
+    }
+    // The project's own site: a query word is the site's name (tokio.rs).
     let labels: Vec<&str> = host.split('.').collect();
     let name = if labels.len() >= 2 { labels[labels.len() - 2] } else { host.as_str() };
     if name.len() >= 3 && terms.iter().any(|t| t == name) {
@@ -90,11 +196,21 @@ pub fn source_weight(url: &str, query: &str, cfg: &ResearchConfig) -> f64 {
     {
         return 1.3;
     }
+    // Governments, universities and treaty bodies, by their reserved names.
+    let country = labels.last().map(|l| l.len() == 2).unwrap_or(false);
+    let public = |l: &str| matches!(l, "gov" | "edu" | "mil" | "int");
+    let public_abroad = |l: &str| public(l) || matches!(l, "gob" | "gouv" | "govt" | "go" | "gub" | "ac");
+    if labels.last().map(|l| public(l)).unwrap_or(false) || (country && labels.len() >= 3 && public_abroad(name)) {
+        return 1.25;
+    }
     if host.ends_with("wikipedia.org") || host.ends_with("stackoverflow.com") || host.ends_with("stackexchange.com") {
         return 1.1;
     }
     1.0
 }
+
+/// Chars of a result's text the model sees.
+const SNIPPET: usize = 320;
 
 /// Merge per-backend lists into one ranked, deduplicated list.
 pub fn merge_rank(lists: &[Vec<SearchHit>], query: &str, cfg: &ResearchConfig) -> Vec<Ranked> {
@@ -110,8 +226,8 @@ pub fn merge_rank(lists: &[Vec<SearchHit>], query: &str, cfg: &ResearchConfig) -
                         item.backends.push(hit.backend.clone());
                         *score += fused;
                     }
-                    if hit.snippet.len() > item.snippet.len() {
-                        item.snippet = hit.snippet.clone();
+                    if !hit.snippet.is_empty() && item.snippet != hit.snippet {
+                        item.snippet = format!("{} {}", item.snippet, hit.snippet).trim().to_string();
                     }
                     if item.date.is_none() {
                         item.date = hit.date.clone();
@@ -136,21 +252,18 @@ pub fn merge_rank(lists: &[Vec<SearchHit>], query: &str, cfg: &ResearchConfig) -
             }
         }
     }
-    let terms = query_terms(query);
+    let terms = content_terms(query);
     let mut out: Vec<Ranked> = merged
         .into_iter()
         .map(|(_, mut item, fused)| {
-            let title = item.title.to_lowercase();
-            let words: Vec<&String> = terms.iter().filter(|t| !t.starts_with("site:") && !t.starts_with('-')).collect();
-            let hits = words.iter().filter(|t| title.contains(t.as_str())).count();
-            let coverage = if words.is_empty() { 0.0 } else { hits as f64 / words.len() as f64 };
-            // A result that mentions no query word anywhere is likely an
-            // engine's loose match (a namesake, a misspelling).
-            let text = format!("{title} {} {}", item.snippet.to_lowercase(), item.url.to_lowercase());
-            let unrelated = !words.is_empty() && !words.iter().any(|t| text.contains(t.as_str()));
-            let relevance = if unrelated { 0.5 } else { 1.0 };
-            let score = fused * source_weight(&item.url, query, cfg) * relevance + 0.02 * coverage;
+            let in_title = coverage(&item.title.to_lowercase(), &terms);
+            let covered = coverage(&format!("{}\n{}\n{}", item.title, item.snippet, item.url).to_lowercase(), &terms);
+            // A result that covers little of the query is likely an engine's
+            // loose match (a namesake, a home page, a misspelling).
+            let relevance = 0.4 + 0.6 * (covered / 0.6).min(1.0);
+            let score = fused * source_weight(&item.url, query, cfg) * relevance + 0.02 * if terms.is_empty() { 0.0 } else { in_title };
             item.score = (score * 1e6).round() / 1e6;
+            item.snippet = best_passage(&item.snippet, &terms, SNIPPET);
             item
         })
         .collect();
@@ -158,18 +271,10 @@ pub fn merge_rank(lists: &[Vec<SearchHit>], query: &str, cfg: &ResearchConfig) -
     out
 }
 
-/// Keep results whose host matches `allowed` (if any) and not `blocked`.
-pub fn apply_domain_filters(results: Vec<Ranked>, allowed: &[String], blocked: &[String]) -> Vec<Ranked> {
-    results
-        .into_iter()
-        .filter(|r| {
-            let host = host_of(&r.url);
-            if blocked.iter().any(|d| matches_domain(&host, d)) {
-                return false;
-            }
-            allowed.is_empty() || allowed.iter().any(|d| matches_domain(&host, d))
-        })
-        .collect()
+/// Whether a URL's host matches `allowed` (if any) and not `blocked`.
+pub fn admits(url: &str, allowed: &[String], blocked: &[String]) -> bool {
+    let host = host_of(url);
+    !blocked.iter().any(|d| matches_domain(&host, d)) && (allowed.is_empty() || allowed.iter().any(|d| matches_domain(&host, d)))
 }
 
 #[cfg(test)]
@@ -240,14 +345,48 @@ mod tests {
     }
 
     #[test]
+    fn public_bodies_rank_up_and_home_pages_down_by_shape() {
+        let w = |u: &str| source_weight(u, "drone night flight rules", &ResearchConfig::default());
+        for url in ["https://www.faa.gov/uas/x", "https://www.legislation.gov.uk/ukpga/x", "https://x.ac.jp/paper", "https://law.example.edu/a", "https://www.who.int/a"] {
+            assert_eq!(w(url), 1.25, "{url}");
+        }
+        assert_eq!(w("https://ac.me/x"), 1.0);
+        assert_eq!(w("https://drone.example/en-us/"), 0.7);
+        assert!(is_home("https://a.example/en/index.html") && is_home("https://a.example") && !is_home("https://a.example/?p=12") && !is_home("https://a.example/golang"));
+    }
+
+    #[test]
+    fn an_answer_to_one_word_of_the_query_is_off_topic() {
+        let terms = content_terms("snow globe glass dispersion caustics techniques");
+        let of = |title: &str, url: &str| SearchHit { title: title.into(), ..hit(url, "x", 1) };
+        let first_word = vec![of("Snow - Wikipedia", "https://en.wikipedia.org/wiki/Snow"), of("Snow reports", "https://snow.example/reports")];
+        assert!(!on_topic(&first_word, &terms));
+        let mut found = first_word.clone();
+        found.push(of("Rendering a snow globe: glass caustics", "https://b.example/snow-globe"));
+        assert!(on_topic(&found, &terms));
+        // A home page that repeats the words still answers nothing...
+        assert!(!on_topic(&[of("Snow globe glass caustics dispersion", "https://c.example/")], &terms));
+        // ...unless the query is just a name.
+        assert!(on_topic(&[of("Tokio", "https://tokio.rs/")], &content_terms("tokio")));
+        assert_eq!(coverage("a technique for glass", &content_terms("glass techniques")), 1.0);
+        assert_eq!(content_terms("日本語文法"), vec!["日本", "本語", "語文", "文法"]);
+        assert_eq!(coverage("select in tokio", &content_terms("tokio::select")), 1.0);
+    }
+
+    #[test]
+    fn snippets_show_the_passage_that_answers() {
+        let filler = "This paragraph is about something else entirely. ".repeat(20);
+        let text = format!("{filler}Bake the loaf at 230 C for forty minutes. {filler}");
+        let shown = best_passage(&text, &content_terms("loaf bake temperature minutes"), 120);
+        assert!(shown.starts_with("…Bake the loaf at 230 C for forty minutes."), "{shown}");
+        assert!(shown.chars().count() <= 120, "{}", shown.chars().count());
+        assert_eq!(best_passage("short", &content_terms("x"), 120), "short");
+    }
+
+    #[test]
     fn domain_filters_apply() {
-        let cfg = ResearchConfig::default();
-        let ranked = merge_rank(&[vec![hit("https://docs.rs/foo", "bing", 1), hit("https://example.com/bar", "bing", 2)]], "x", &cfg);
-        let filtered = apply_domain_filters(ranked.clone(), &[], &["example.com".to_string()]);
-        assert_eq!(filtered.len(), 1);
-        assert!(filtered[0].url.contains("docs.rs"));
-        let filtered = apply_domain_filters(ranked, &["example.com".to_string()], &[]);
-        assert_eq!(filtered.len(), 1);
-        assert!(filtered[0].url.contains("example.com"));
+        let one = ["example.com".to_string()];
+        assert!(admits("https://docs.rs/foo", &[], &one) && !admits("https://sub.example.com/bar", &[], &one));
+        assert!(admits("https://www.example.com/bar", &one, &[]) && !admits("https://notexample.com/bar", &one, &[]));
     }
 }

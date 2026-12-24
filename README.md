@@ -551,7 +551,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Bash` | Run shell commands with timeout (default 120s, max 1h), output truncation with saved overflow, and `run_in_background` |
 | `BashOutput` | Status, elapsed time, and new output of a background Bash task since the last check; `wait` blocks until new output or exit |
 | `WebFetch` | Fetch an HTTP(S) URL and convert HTML to readable text |
-| `WebSearch` | Search the web via DuckDuckGo HTML/lite, with Bing RSS and arXiv fallbacks for resilient results |
+| `WebSearch` | Search the web without a key or setup: several independent engines at once, merged and ranked, with a fallback for each. Queries go to those services (Exa, Parallel, You.com, Firecrawl, Mwmbl, Marginalia, DuckDuckGo, arXiv); `research.backends` in the config picks which |
 | `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
 | `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
 | `Skill` | Load a skill's full instructions by name |
