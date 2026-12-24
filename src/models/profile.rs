@@ -99,6 +99,9 @@ pub struct Limits {
     /// The fixed prefix (system prompt and tools) aims to stay within this
     /// share of the window.
     pub prefix_budget_pct: u32,
+    /// And the tool list within this share (the point at which Claude Code
+    /// starts deferring tools to its tool search).
+    pub tool_budget_pct: u32,
     /// Reported prompt tokens over Meccha's chars/4 estimate, learned.
     pub token_ratio: f64,
 }
@@ -354,7 +357,9 @@ pub struct ErrorProfile {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ToolsSection {
-    /// `auto` (fit the prefix budget), `full`, `standard` or `lean`.
+    /// `auto` (fit the budgets) or a tier: `full`, `standard`, `compact`,
+    /// `lean`, `minimal`. The rest of the section is a tool profile
+    /// (`load`, `defer`, `scriptMode`; see `tools::registry::ToolProfile`).
     pub tier: String,
     /// Keys owned by the tool subsystem.
     #[serde(flatten)]

@@ -9,6 +9,7 @@ use super::*;
 use crate::config::ProviderConfig;
 use crate::mock_server::{MockServer, OpenAiReply, Reply};
 use crate::models::{CallOptions, Lane};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 fn fixtures() -> PathBuf {

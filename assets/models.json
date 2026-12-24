@@ -11,7 +11,8 @@
       "default_output": null,
       "fallback_output": 8192,
       "prefix_budget_pct": 15,
-      "token_ratio": 1.0
+      "token_ratio": 1.0,
+      "tool_budget_pct": 10
     },
     "reasoning": {
       "replay": "current_loop",
@@ -108,7 +109,7 @@
       "generation_tps": null,
       "prefill_tps": null,
       "slow_effort": "low",
-      "slow_max_tier": "standard",
+      "slow_max_tier": "compact",
       "slow_inline_output_factor": 0.6
     },
     "errors": {
@@ -137,13 +138,50 @@
   "tiers": [
     {
       "name": "full",
+      "manual": true,
+      "defer_extensions": false,
+      "mcp_catalog_over": 12,
+      "keep_tools": [],
+      "keep_only": false,
       "defer_tools": [],
+      "defer_over_tokens": null,
       "drop_sections": [],
+      "condense_sections": [],
       "short_descriptions": false,
-      "keep_tools": []
+      "bare_schemas": false,
+      "catalog_names_only": false
     },
     {
       "name": "standard",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
+      "keep_tools": [],
+      "keep_only": false,
+      "defer_tools": [],
+      "defer_over_tokens": null,
+      "drop_sections": [],
+      "condense_sections": [],
+      "short_descriptions": false,
+      "bare_schemas": false,
+      "catalog_names_only": false
+    },
+    {
+      "name": "compact",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
+      "keep_tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Glob",
+        "Grep",
+        "TodoWrite",
+        "ToolSearch"
+      ],
+      "keep_only": false,
       "defer_tools": [
         "NotebookEdit",
         "ListMcpResourcesTool",
@@ -156,70 +194,66 @@
         "EnterPlanMode",
         "ExitPlanMode"
       ],
+      "defer_over_tokens": 2000,
       "drop_sections": [],
+      "condense_sections": [],
       "short_descriptions": false,
+      "bare_schemas": false,
+      "catalog_names_only": false
+    },
+    {
+      "name": "lean",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
       "keep_tools": [
         "Read",
         "Write",
         "Edit",
         "Bash",
+        "BashOutput",
+        "TaskStop",
         "Glob",
         "Grep",
-        "TodoWrite",
-        "ToolSearch"
-      ],
-      "defer_over_tokens": 2000
-    },
-    {
-      "name": "lean",
-      "defer_tools": [
-        "NotebookEdit",
-        "ListMcpResourcesTool",
-        "ReadMcpResourceTool",
-        "TaskCreate",
-        "TaskGet",
-        "TaskList",
-        "TaskUpdate",
-        "TaskStop",
-        "EnterPlanMode",
-        "ExitPlanMode",
-        "GoalUpdate",
+        "WebFetch",
+        "WebSearch",
         "Agent",
         "AgentWait",
-        "Wait",
-        "Memory",
-        "MemorySearch",
+        "TodoWrite",
+        "GoalUpdate",
         "AskUserQuestion",
-        "WebSearch",
-        "WebFetch",
         "Skill",
+        "ToolSearch",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "Wait",
         "Board"
       ],
+      "keep_only": true,
+      "defer_tools": [],
+      "defer_over_tokens": null,
       "drop_sections": [
         "Match effort to the task",
         "Spend effort where it adds value",
         "Intent verification",
-        "Autonomy, computer use, and research",
+        "Autonomy and computer use",
         "Durable memory",
         "Collaboration and delegation",
         "Available subagents (Agent tool)",
         "Automatic review"
       ],
-      "short_descriptions": true,
-      "keep_tools": [
-        "Read",
-        "Write",
-        "Edit",
-        "Bash",
-        "Glob",
-        "Grep",
-        "TodoWrite",
-        "ToolSearch"
+      "condense_sections": [
+        "Research like a scientist"
       ],
-      "defer_over_tokens": 700
+      "short_descriptions": true,
+      "bare_schemas": false,
+      "catalog_names_only": false
     },
     {
       "name": "minimal",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
       "keep_tools": [
         "Read",
         "Write",
@@ -232,11 +266,12 @@
       ],
       "keep_only": true,
       "defer_tools": [],
+      "defer_over_tokens": null,
       "drop_sections": [
         "Match effort to the task",
         "Spend effort where it adds value",
         "Intent verification",
-        "Autonomy, computer use, and research",
+        "Autonomy and computer use",
         "Durable memory",
         "Collaboration and delegation",
         "Available subagents (Agent tool)",
@@ -244,8 +279,12 @@
         "Available skills",
         "Project commands"
       ],
+      "condense_sections": [
+        "Research like a scientist"
+      ],
       "short_descriptions": true,
-      "bare_schemas": true
+      "bare_schemas": true,
+      "catalog_names_only": true
     }
   ],
   "servers": [

@@ -423,13 +423,7 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
         }
     }
     // Save without touching the rest of the user's settings.
-    let saved = match load_app_config() {
-        Ok(mut app) => {
-            app.provider = Some(config.clone());
-            save_app_config(&app)
-        }
-        Err(err) => Err(err),
-    };
+    let saved = crate::config::update_app_config(|app| app.provider = Some(config.clone()));
     if let Err(err) = saved {
         out_err_hint(
             &format!("Could not save the config: {err:#}"),
@@ -492,6 +486,7 @@ pub(crate) async fn config_menu(agent: &mut Agent, color: bool) -> Result<()> {
         ("Model", model, "/model"),
         ("Permissions", mode_name(agent.permissions.current_mode()).to_string(), "/permissions"),
         ("Theme", theme::active_theme_name(), "/theme"),
+        ("Prompt polish", polish_setting_line(agent), "/polish"),
         ("Memory", "MECCHA.md and lessons".to_string(), "/memory"),
         ("Questions", mission_settings_line(agent), "/mission config"),
     ];

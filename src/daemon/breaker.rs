@@ -37,7 +37,8 @@ impl State {
     }
 }
 
-/// One endpoint's breaker (pure: time is passed in).
+/// One endpoint's breaker (pure: time is passed in, in seconds of
+/// [`super::mono_secs`], which the wall clock jumping cannot move).
 #[derive(Clone, Debug)]
 pub struct Breaker {
     pub state: State,
@@ -158,7 +159,7 @@ pub fn configure(base_url: &str, threshold: u32, cooldown_secs: u64) {
 pub fn record(base_url: &str, outcome: Result<(), &ProviderError>) {
     match outcome {
         Ok(()) => with(base_url, Breaker::success),
-        Err(err) if is_outage(err) => with(base_url, |b| b.failure(super::now_secs(), &err.to_string())),
+        Err(err) if is_outage(err) => with(base_url, |b| b.failure(super::mono_secs(), &err.to_string())),
         Err(_) => {}
     }
 }
@@ -181,11 +182,11 @@ pub fn gate_open(base_url: &str) -> bool {
 /// counts as up (the server is there and talking), so the probe costs no
 /// tokens. Returns the state afterwards.
 pub async fn probe_if_due(base_url: &str) -> State {
-    if !with(base_url, |b| b.take_probe(super::now_secs())) {
+    if !with(base_url, |b| b.take_probe(super::mono_secs())) {
         return state(base_url);
     }
     let ok = probe(base_url).await;
-    with(base_url, |b| b.probe_result(super::now_secs(), ok));
+    with(base_url, |b| b.probe_result(super::mono_secs(), ok));
     state(base_url)
 }
 

@@ -392,6 +392,14 @@ mod tests {
             serde_json::from_value::<super::super::profile::ModelProfile>(base).unwrap_or_else(|e| panic!("{}: {e}", entry.name));
         }
         assert!(table.tier("lean").is_some() && table.tier("standard").is_some() && table.tier("full").is_some());
+        // Every section a tier drops or condenses is one the prompt builder
+        // writes (a renamed heading would silently stop matching).
+        let builder = include_str!("../context.rs");
+        for tier in &table.tiers {
+            for heading in tier.drop_sections.iter().chain(&tier.condense_sections) {
+                assert!(builder.contains(&format!("# {heading}")), "tier {}: no section `# {heading}`", tier.name);
+            }
+        }
     }
 
     #[test]

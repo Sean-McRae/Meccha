@@ -74,11 +74,13 @@ pub fn report(runtime: &Runtime) -> (Vec<(&'static str, String)>, Value) {
     rows.push((
         "prefix",
         format!(
-            "{} ({share}% of the window) · tier {}{} · budget {} · {}",
+            "{} ({share}% of the window) · tier {}{} · budget {} · tools {} of {} · {}",
             tokens(prefix),
             plan.tier.name(),
             if plan.tier.forced { " (set)" } else { "" },
             tokens(plan.tier.budget_tokens),
+            tokens(plan.tier.tool_tokens),
+            tokens(plan.tier.tool_budget_tokens),
             measured.join(", ")
         ),
     ));

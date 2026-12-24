@@ -597,15 +597,17 @@ impl SessionPlan {
         self.tier.defers(tool)
     }
 
-    /// Build the plan for `model`: choose the tier that fits the prefix
-    /// budget (`measure` returns the prefix tokens of a tier).
-    pub fn build(resolved: Arc<Resolved>, window: usize, measure: impl Fn(&tier::TierSpec) -> usize) -> SessionPlan {
+    /// Build the plan for `model`: the tier `chosen` names (the user's or
+    /// the table's `defaultSet`/`tier`), else the largest that fits the
+    /// prefix and tool budgets (`measure` sizes a tier).
+    pub fn build(resolved: Arc<Resolved>, window: usize, chosen: Option<&str>, measure: impl Fn(&tier::TierSpec) -> tier::Measure) -> SessionPlan {
         let profile = &resolved.profile;
         let budget = window * profile.limits.prefix_budget_pct.clamp(1, 100) as usize / 100;
+        let tool_budget = window * profile.limits.tool_budget_pct.clamp(1, 100) as usize / 100;
         let slow = profile.speed.is_slow();
         let max_tier = if slow { profile.speed.slow_max_tier.as_deref() } else { None };
-        let forced = Some(profile.tools.tier.as_str()).filter(|t| !t.is_empty());
-        let tier = tier::choose(&table::builtin().tiers, forced, max_tier, budget, measure);
+        let forced = chosen.or(Some(profile.tools.tier.as_str())).filter(|t| !t.is_empty());
+        let tier = tier::choose(&table::builtin().tiers, forced, max_tier, budget, tool_budget, measure);
         let factor = if slow { profile.speed.slow_inline_output_factor.clamp(0.1, 1.0) } else { 1.0 };
         SessionPlan {
             effort: profile.effort.default,

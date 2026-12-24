@@ -193,11 +193,14 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
         "Read" | "Glob" | "Grep" | "BashOutput" | "WebFetch" | "WebSearch" | "TodoWrite" | "TaskCreate"
         | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "AgentWait" | "Wait" | "GoalUpdate" | "Skill" | "ToolSearch" | "EnterPlanMode"
         | "ExitPlanMode" | "AskUserQuestion" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
-        // Memory writes only Meccha's own registers under .meccha/memory/.
-        | "MemorySearch" | "Memory"
+        // Memory writes only Meccha's own registers under .meccha/memory/;
+        // FieldNotes only its notes under the global memory directory.
+        | "MemorySearch" | "Memory" | "History" | "CodeMap" | "FieldNotes"
         // The organization's own board; every call its workers make is
         // checked on its own.
-        | "Board" => true,
+        | "Board"
+        // A question to a configured model, with no tools.
+        | "Consult" => true,
         "Agent" => {
             let agent = input
                 .get("subagent_type")
@@ -209,7 +212,9 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
             let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
             is_read_only_bash(command)
         }
-        _ => false,
+        // Looking at the page (state, shot, tabs, ...); acting on it asks.
+        "Browser" => crate::tools::browser::is_read_only(input),
+        other => crate::tools::registry::is_read_only(other, input),
     }
 }
 
@@ -340,6 +345,9 @@ pub fn catastrophic_reason(tool: &str, input: &Value) -> Option<&'static str> {
 /// authority: such calls are never taken in the user's absence; they are
 /// held for the user. `inside` says whether a path is in the workspace.
 pub fn external_effect(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&Path) -> bool) -> Option<String> {
+    if let Some((tool, input)) = crate::tools::registry::permission_alias(tool, input) {
+        return external_effect(&tool, &input, cwd, inside);
+    }
     if tool != "Bash" {
         return None;
     }
@@ -489,6 +497,7 @@ pub fn permission_target(tool: &str, input: &Value) -> String {
             .to_string(),
         "WebFetch" => input.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "WebSearch" => input.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        "Browser" => crate::tools::browser::call_label(input),
         "Agent" => format!(
             "{}: {}",
             input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("general-purpose"),
@@ -541,6 +550,9 @@ pub struct PermissionEngine {
     /// Directories holding sealed acceptance checks (see `harness`): no
     /// agent tool may read, list, search or change them, in any mode.
     sealed: Arc<RwLock<Vec<PathBuf>>>,
+    /// The OS sandbox commands run in (see `tools::sandbox`), shared with
+    /// subagents' engines.
+    sandbox: Arc<RwLock<Option<crate::tools::sandbox::Policy>>>,
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -605,7 +617,18 @@ impl PermissionEngine {
             interactive,
             scratch: None,
             sealed: Arc::new(RwLock::new(Vec::new())),
+            sandbox: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Run commands in `policy` from now on (None: unsandboxed).
+    pub fn set_sandbox(&self, policy: Option<crate::tools::sandbox::Policy>) {
+        *self.sandbox.write().unwrap() = policy;
+    }
+
+    /// The sandbox commands run in, if any.
+    pub fn sandbox(&self) -> Option<crate::tools::sandbox::Policy> {
+        self.sandbox.read().unwrap().clone()
     }
 
     /// Let writes into `dir` through without asking (see [`init_scratch_dir`]).
@@ -642,6 +665,7 @@ impl PermissionEngine {
             interactive: false,
             scratch: self.scratch.clone(),
             sealed: self.sealed.clone(),
+            sandbox: self.sandbox.clone(),
         }
     }
 
@@ -777,6 +801,9 @@ impl PermissionEngine {
     /// Remember an "allow, don't ask again" answer for the rest of the session.
     /// The scope is exactly what [`session_grant`] describes to the user.
     pub fn remember_session(&self, tool: &str, input: &Value) {
+        if let Some((tool, input)) = crate::tools::registry::permission_alias(tool, input) {
+            return self.remember_session(&tool, &input);
+        }
         let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
         let each = match grant {
             SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
@@ -861,6 +888,11 @@ impl PermissionEngine {
     }
 
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
+        // A tool that runs a command (a PTY session, a REPL) is decided as
+        // that command (see `tools::registry::Access`).
+        if let Some((tool, input)) = crate::tools::registry::permission_alias(tool, input) {
+            return self.check(&tool, &input);
+        }
         let mode = self.current_mode();
 
         // Before every mode, bypass included.
@@ -942,6 +974,14 @@ impl PermissionEngine {
             let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
             if raw.is_some_and(|raw| !raw.is_empty() && self.in_scratch(&resolve_user_path(raw, &self.cwd))) {
                 return Decision::Allow;
+            }
+        }
+        // The sandbox already enforces what this mode allows without asking.
+        if tool == "Bash" {
+            if let Some(policy) = self.sandbox.read().unwrap().as_ref() {
+                if crate::tools::sandbox::auto_allows(policy, mode, input) {
+                    return Decision::Allow;
+                }
             }
         }
         match mode {
@@ -1106,6 +1146,17 @@ const NO_PREFIX_TOOLS: &[&str] = &[
     "git", "awk", "sed",
 ];
 
+/// Shell keywords and builtins that start a segment without naming a
+/// program (`for i in …; do …; done`, `if …; then …; fi`, `exit 1`): a
+/// prefix built from them would read "for do echo, done and for i
+/// commands" and grant nothing anyone meant, so only the exact command can
+/// be granted.
+const SHELL_WORDS: &[&str] = &[
+    "for", "while", "until", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "select", "function",
+    "{", "}", "!", "[[", "]]", "[", "test", "exit", "return", "break", "continue", "export", "unset", "set",
+    "shift", "trap", "wait", "local", "declare", "typeset", "readonly", "let", "alias", "builtin", "command",
+];
+
 /// Subcommands that run another named program or script: the prefix keeps
 /// the name after them too (`npm run build`, `uv run pytest`).
 const RUNNER_SUBCOMMANDS: &[&str] = &["run", "exec", "x", "dlx", "run-script"];
@@ -1187,6 +1238,9 @@ pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
                 && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
         })?;
         return Some(format!("{program} -m {module}"));
+    }
+    if SHELL_WORDS.contains(&program) {
+        return None;
     }
     let base = program.rsplit('/').next().unwrap_or(program);
     let required = SUBCOMMAND_REQUIRED.contains(&base);
@@ -1274,6 +1328,9 @@ pub fn session_grant(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
 }
 
 fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) -> SessionGrant {
+    if let Some((alias, aliased)) = crate::tools::registry::permission_alias(tool, input) {
+        return session_grant_with(&alias, &aliased, cwd, scratch);
+    }
     let str_field = |key: &str| input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool {
         "Bash" => {
@@ -1638,6 +1695,11 @@ mod tests {
             "make > log.txt",
             "cat $(which x)",
             "xargs make",
+            // Loops, conditionals and builtins name no program to grant.
+            "for i in 1 2 3; do echo scanning $i; sleep 1; done",
+            "echo building; echo 'error' >&2; exit 101",
+            "if make; then echo ok; fi",
+            "while true; do make; done",
         ] {
             assert!(matches!(grant(exact), SessionGrant::Exact { .. }), "{exact}");
         }

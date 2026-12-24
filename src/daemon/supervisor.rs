@@ -34,8 +34,16 @@ pub fn decide(crashes: &[i64], now: i64, window_secs: u64) -> Restart {
     }
 }
 
-/// Keep only the crashes still inside the window.
+/// Keep only the crashes still inside the window. A crash recorded "in the
+/// future" means the wall clock was set back since: it happened at most
+/// now, so it counts from now (otherwise it would count for as long as the
+/// jump, possibly forever, escalating every later crash).
 pub fn prune(crashes: &mut Vec<i64>, now: i64, window_secs: u64) {
+    for t in crashes.iter_mut() {
+        if *t > now {
+            *t = now;
+        }
+    }
     crashes.retain(|t| now - *t <= window_secs as i64);
 }
 
@@ -70,7 +78,8 @@ pub async fn run_subagent_supervised(ctx: &ToolContext, input: &Value, window_se
             Ok(text) => return ToolOutcome::ok(text),
             Err(err) => err,
         };
-        let now = super::now_secs();
+        // In memory only: a clock that cannot jump.
+        let now = super::mono_secs();
         let key = crash_key(ctx, &input);
         let crashes = {
             let mut guard = SUBAGENT_CRASHES.lock().unwrap_or_else(|p| p.into_inner());

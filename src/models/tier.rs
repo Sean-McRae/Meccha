@@ -1,8 +1,11 @@
 //! Prompt and tool tiers sized to the window. At session start the fixed
 //! prefix (system prompt plus tool schemas) is measured for each tier and
-//! the largest tier that fits `limits.prefix_budget_pct` of the window is
-//! chosen. Deferred tools stay reachable through ToolSearch. The tier is a
-//! session constant: the prefix stays byte-identical for the cache.
+//! the largest tier whose prefix fits `limits.prefix_budget_pct` of the
+//! window, and whose tools fit `limits.tool_budget_pct`, is chosen (unless
+//! the user or the model table chose one). The tier is the one rule for
+//! what waits behind ToolSearch (`tools::registry` applies it, lists the
+//! deferred tools in ToolSearch's catalog and loads them). It is a session
+//! constant: the prefix stays byte-identical for the cache.
 
 use crate::provider::ToolDef;
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,13 @@ use serde_json::{Map, Value};
 #[serde(default)]
 pub struct TierSpec {
     pub name: String,
+    /// Only when chosen (`defaultSet`), never by window.
+    pub manual: bool,
+    /// The registry's extension tools (Terminal, Monitor, Script…) wait
+    /// behind ToolSearch.
+    pub defer_extensions: bool,
+    /// More MCP tools than this connected: they all wait behind ToolSearch.
+    pub mcp_catalog_over: Option<usize>,
     /// Tools left out of the tool list until ToolSearch loads them.
     pub defer_tools: Vec<String>,
     /// Tools never left out: the core a model cannot work without.
@@ -24,11 +34,16 @@ pub struct TierSpec {
     pub defer_over_tokens: Option<usize>,
     /// System-prompt sections (`# Heading`) left out.
     pub drop_sections: Vec<String>,
+    /// Sections cut to their heading, any lead-in and their first bullet:
+    /// a stance too important to lose, at a fraction of its size.
+    pub condense_sections: Vec<String>,
     /// Tool descriptions cut to their first sentence.
     pub short_descriptions: bool,
     /// Parameter descriptions left out of tool schemas (names, types,
     /// enums and required fields stay).
     pub bare_schemas: bool,
+    /// ToolSearch's catalog of deferred tools lists names only.
+    pub catalog_names_only: bool,
 }
 
 impl TierSpec {
@@ -105,6 +120,9 @@ pub struct TierChoice {
     /// Estimated tokens of the fixed prefix at this tier.
     pub prefix_tokens: usize,
     pub budget_tokens: usize,
+    /// Estimated tokens of the tool list at this tier, and its budget.
+    pub tool_tokens: usize,
+    pub tool_budget_tokens: usize,
     /// The table, a user file or the config named the tier.
     pub forced: bool,
     /// Every tier measured: (name, prefix tokens).
@@ -124,28 +142,40 @@ impl TierChoice {
     }
 }
 
+/// What a tier sends: the whole fixed prefix and the tool list in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Measure {
+    pub prefix: usize,
+    pub tools: usize,
+}
+
 /// Pick a tier. `tiers` run from the largest to the smallest; `forced`
 /// names one (`auto` or unset chooses); `max_tier` caps the choice (a slow
-/// model never gets the full prompt); `measure` returns a tier's prefix
-/// tokens.
+/// model never gets the largest prompt); `measure` sizes a tier. A tier
+/// fits when its prefix is within `budget_tokens` and its tools within
+/// `tool_budget_tokens`; `manual` tiers are only ever chosen by name.
 pub fn choose(
     tiers: &[TierSpec],
     forced: Option<&str>,
     max_tier: Option<&str>,
     budget_tokens: usize,
-    measure: impl Fn(&TierSpec) -> usize,
+    tool_budget_tokens: usize,
+    measure: impl Fn(&TierSpec) -> Measure,
 ) -> TierChoice {
-    let measured: Vec<(String, usize)> = tiers.iter().map(|t| (t.name.clone(), measure(t))).collect();
+    let sizes: Vec<Measure> = tiers.iter().map(&measure).collect();
+    let measured: Vec<(String, usize)> = tiers.iter().zip(&sizes).map(|(t, m)| (t.name.clone(), m.prefix)).collect();
     let pick = |index: usize, forced: bool| TierChoice {
         spec: tiers[index].clone(),
-        prefix_tokens: measured[index].1,
+        prefix_tokens: sizes[index].prefix,
         budget_tokens,
+        tool_tokens: sizes[index].tools,
+        tool_budget_tokens,
         forced,
         measured: measured.clone(),
         deferred: Vec::new(),
     };
     if tiers.is_empty() {
-        return TierChoice { budget_tokens, ..TierChoice::default() };
+        return TierChoice { budget_tokens, tool_budget_tokens, ..TierChoice::default() };
     }
     if let Some(name) = forced.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto")) {
         if let Some(index) = tiers.iter().position(|t| t.name.eq_ignore_ascii_case(name)) {
@@ -153,26 +183,38 @@ pub fn choose(
         }
     }
     let start = max_tier.and_then(|m| tiers.iter().position(|t| t.name.eq_ignore_ascii_case(m))).unwrap_or(0);
+    let fits = |index: usize| sizes[index].prefix <= budget_tokens && sizes[index].tools <= tool_budget_tokens;
     for index in start..tiers.len() {
-        if measured[index].1 <= budget_tokens {
+        if !tiers[index].manual && fits(index) {
             return pick(index, false);
         }
     }
-    pick(tiers.len() - 1, false)
+    let smallest = (0..tiers.len()).rev().find(|&i| !tiers[i].manual).unwrap_or(tiers.len() - 1);
+    pick(smallest, false)
 }
 
 /// The system prompt without the tier's dropped sections. A section runs
 /// from its `# Heading` line to the next top-level heading.
 pub fn apply_to_prompt(prompt: &str, spec: &TierSpec) -> String {
-    if spec.drop_sections.is_empty() {
+    if spec.drop_sections.is_empty() && spec.condense_sections.is_empty() {
         return prompt.to_string();
     }
     let mut out = String::with_capacity(prompt.len());
     let mut dropping = false;
+    // In a condensed section: how many bullets it has started so far.
+    let mut condensing: Option<usize> = None;
     for line in prompt.split_inclusive('\n') {
         if let Some(heading) = line.strip_prefix("# ") {
             let heading = heading.trim_end();
             dropping = spec.drop_sections.iter().any(|d| d == heading);
+            condensing = spec.condense_sections.iter().any(|d| d == heading).then_some(0);
+        } else if let Some(bullets) = condensing.as_mut() {
+            if line.starts_with("- ") {
+                *bullets += 1;
+            }
+            if *bullets > 1 && !line.trim().is_empty() {
+                continue;
+            }
         }
         if !dropping {
             out.push_str(line);
@@ -185,23 +227,15 @@ pub fn apply_to_prompt(prompt: &str, spec: &TierSpec) -> String {
     out
 }
 
-/// The stable lines the tier adds to the system prompt: which tools load
-/// on demand, and that independent calls can share a reply.
-pub fn addendum(deferred: &[String], parallel: bool) -> String {
-    let mut out = String::new();
+/// The stable lines the session adds to the system prompt: that
+/// independent calls can share a reply. (The tools that wait behind
+/// ToolSearch are listed in ToolSearch's own description.)
+pub fn addendum(parallel: bool) -> String {
     if parallel {
-        out.push_str("\n# Tool calls\nWhen several tool calls do not depend on each other (reads, searches, checks), make them in the same reply: they run together.\n");
+        "\n# Tool calls\nWhen several tool calls do not depend on each other (reads, searches, checks), make them in the same reply: they run together.\n".to_string()
+    } else {
+        String::new()
     }
-    if !deferred.is_empty() {
-        if !parallel {
-            out.push_str("\n# Tool calls\n");
-        }
-        out.push_str(&format!(
-            "These tools load on demand: {}. Load one with ToolSearch (query `select:Name`) when the task needs it; it can be called from the next reply on.\n",
-            deferred.join(", ")
-        ));
-    }
-    out
 }
 
 /// A description cut to its first sentence (lean tiers).
@@ -234,21 +268,29 @@ mod tests {
 
     #[test]
     fn the_largest_tier_that_fits_the_budget_wins() {
-        let sizes = |t: &TierSpec| match t.name.as_str() {
-            "full" => 11_000,
-            "standard" => 9_000,
-            "lean" => 3_000,
-            _ => 1_000,
+        let sizes = |t: &TierSpec| {
+            let prefix = match t.name.as_str() {
+                "full" => 14_000,
+                "standard" => 11_000,
+                "compact" => 9_000,
+                "lean" => 3_000,
+                _ => 1_000,
+            };
+            Measure { prefix, tools: prefix / 2 }
         };
-        // 15% of 8k, 24k, 64k and 200k windows.
-        assert_eq!(choose(&tiers(), None, None, 8_192 * 15 / 100, sizes).name(), "minimal");
-        assert_eq!(choose(&tiers(), None, None, 24_576 * 15 / 100, sizes).name(), "lean");
-        assert_eq!(choose(&tiers(), None, None, 65_536 * 15 / 100, sizes).name(), "standard");
-        assert_eq!(choose(&tiers(), Some("auto"), None, 200_000 * 15 / 100, sizes).name(), "full");
-        assert_eq!(choose(&tiers(), None, Some("standard"), 200_000 * 15 / 100, sizes).name(), "standard", "a slow model is capped");
-        let forced = choose(&tiers(), Some("lean"), None, 1_000_000, sizes);
-        assert!(forced.forced && forced.name() == "lean");
-        assert_eq!(choose(&tiers(), None, None, 10, sizes).name(), "minimal", "nothing fits: the smallest");
+        let pick = |window: usize| choose(&tiers(), None, None, window * 15 / 100, window / 10, sizes).name().to_string();
+        // 8k, 24k, 64k and 200k windows; `full` is only ever chosen by name.
+        assert_eq!(pick(8_192), "minimal");
+        assert_eq!(pick(24_576), "lean");
+        assert_eq!(pick(65_536), "compact");
+        assert_eq!(pick(200_000), "standard");
+        assert_eq!(pick(10_000_000), "standard", "never `full` by window");
+        assert_eq!(choose(&tiers(), None, Some("compact"), 30_000, 20_000, sizes).name(), "compact", "a slow model is capped");
+        // The tool list has a budget of its own (a tenth of the window).
+        assert_eq!(choose(&tiers(), None, None, 200_000 * 15 / 100, 4_000, sizes).name(), "lean");
+        let forced = choose(&tiers(), Some("full"), None, 10, 10, sizes);
+        assert!(forced.forced && forced.name() == "full");
+        assert_eq!(choose(&tiers(), None, None, 10, 10, sizes).name(), "minimal", "nothing fits: the smallest");
     }
 
     #[test]
@@ -257,9 +299,11 @@ mod tests {
         let lean = TierSpec { drop_sections: vec!["Match effort to the task".into(), "Durable memory".into()], ..Default::default() };
         assert_eq!(apply_to_prompt(prompt, &lean), "Intro line.\n\n# How to work\n- keep\n\n# Environment\n- cwd\n");
         assert_eq!(apply_to_prompt(prompt, &TierSpec::default()), prompt);
+        let condensed = TierSpec { condense_sections: vec!["Match effort to the task".into()], ..Default::default() };
+        assert_eq!(apply_to_prompt(prompt, &condensed), prompt.replace("- a\n- b\n", "- a\n"));
         assert_eq!(first_sentence("Read a file. Lines come back numbered."), "Read a file.");
         assert_eq!(first_sentence("Run v1.2 tools\nmore"), "Run v1.2 tools");
-        assert!(addendum(&["Agent".into()], true).contains("load on demand: Agent"));
+        assert!(addendum(true).contains("same reply") && addendum(false).is_empty());
     }
 
     #[test]

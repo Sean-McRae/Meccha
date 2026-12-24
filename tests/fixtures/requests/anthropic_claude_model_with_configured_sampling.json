@@ -1,99 +1,100 @@
 {
+  "model": "claude-sonnet-4-5",
   "max_tokens": 4096,
+  "stream": true,
   "messages": [
     {
+      "role": "user",
       "content": [
         {
-          "text": "first task",
-          "type": "text"
+          "type": "text",
+          "text": "first task"
         }
-      ],
-      "role": "user"
+      ]
     },
     {
+      "role": "assistant",
       "content": [
         {
-          "text": "done",
-          "type": "text"
+          "type": "text",
+          "text": "done"
         }
-      ],
-      "role": "assistant"
+      ]
     },
     {
+      "role": "user",
       "content": [
         {
-          "text": "second task",
-          "type": "text"
+          "type": "text",
+          "text": "second task"
         }
-      ],
-      "role": "user"
+      ]
     },
     {
+      "role": "assistant",
       "content": [
         {
-          "signature": "sig",
+          "type": "thinking",
           "thinking": "current reasoning",
-          "type": "thinking"
+          "signature": "sig"
         },
         {
+          "type": "tool_use",
           "id": "nfMYw5KVK",
+          "name": "Read",
           "input": {
             "file_path": "a.rs"
-          },
-          "name": "Read",
-          "type": "tool_use"
+          }
         }
-      ],
-      "role": "assistant"
+      ]
     },
     {
+      "role": "user",
       "content": [
         {
-          "content": "fn main() {}",
-          "is_error": false,
+          "type": "tool_result",
           "tool_use_id": "nfMYw5KVK",
-          "type": "tool_result"
+          "content": "fn main() {}",
+          "is_error": false
         }
-      ],
-      "role": "user"
+      ]
     },
     {
+      "role": "assistant",
       "content": [
         {
-          "text": "<think>\nrun it\n</think>\n\nRunning it.",
-          "type": "text"
+          "type": "text",
+          "text": "<think>\nrun it\n</think>\n\nRunning it."
         },
         {
+          "type": "tool_use",
           "id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
+          "name": "Bash",
           "input": {
             "command": "cargo run"
-          },
-          "name": "Bash",
-          "type": "tool_use"
+          }
         }
-      ],
-      "role": "assistant"
+      ]
     },
     {
+      "role": "user",
       "content": [
         {
-          "content": "ok",
-          "is_error": false,
+          "type": "tool_result",
           "tool_use_id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
-          "type": "tool_result"
+          "content": "ok",
+          "is_error": false
         }
-      ],
-      "role": "user"
+      ]
     }
   ],
-  "model": "claude-sonnet-4-5",
-  "stream": true,
   "system": "You are Meccha.",
-  "temperature": 0.3,
   "tools": [
     {
+      "name": "Read",
       "description": "Read a file. Returns its lines.",
       "input_schema": {
+        "type": "object",
         "properties": {
           "file_path": {
             "type": "string"
@@ -101,14 +102,14 @@
         },
         "required": [
           "file_path"
-        ],
-        "type": "object"
-      },
-      "name": "Read"
+        ]
+      }
     },
     {
+      "name": "Bash",
       "description": "Run a shell command.",
       "input_schema": {
+        "type": "object",
         "properties": {
           "command": {
             "type": "string"
@@ -119,10 +120,9 @@
         },
         "required": [
           "command"
-        ],
-        "type": "object"
-      },
-      "name": "Bash"
+        ]
+      }
     }
-  ]
+  ],
+  "temperature": 0.3
 }
