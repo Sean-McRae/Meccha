@@ -412,6 +412,16 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     outcome
 }
 
+/// A timeout as milliseconds. No command is given less than a second, so a
+/// smaller number was meant as seconds, the unit of the other tools.
+fn timeout_in_ms(asked: u64) -> u64 {
+    if asked < 1_000 {
+        asked * 1_000
+    } else {
+        asked
+    }
+}
+
 async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) -> ToolOutcome {
     let Some(command) = input.get("command").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("Bash requires 'command' as a string.");
@@ -422,6 +432,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     let timeout_ms = input
         .get("timeout")
         .and_then(|v| v.as_u64())
+        .map(timeout_in_ms)
         .unwrap_or(120_000)
         .clamp(1_000, MAX_TIMEOUT_MS);
     let run_in_background = input
@@ -745,6 +756,12 @@ mod tests {
         let input = json!({ "command": command });
         let pid = abandon_once_running(execute_tool(&ctx, "Bash", &input), &pidfile).await;
         gone_within(pid, 10);
+    }
+
+    #[test]
+    fn a_timeout_too_small_for_milliseconds_is_in_seconds() {
+        assert_eq!([600, 1, 0, 999].map(timeout_in_ms), [600_000, 1_000, 0, 999_000]);
+        assert_eq!([1_000, 120_000].map(timeout_in_ms), [1_000, 120_000]);
     }
 
     #[tokio::test]

@@ -4156,6 +4156,26 @@ steps that touch the page; gestures made only of raw input keep running back
 to back in the daemon. Both stop at the first failure and say what was not
 reached.
 
+**The cursor** (`crates/browser/src/cursor.rs`). A visible window shows where
+the agent points: a dart in the brand's bright teal that glides to its target
+before the action (at most 100 ms of waiting), with a ring on a press, amber
+while something is held, and a key or a bar beside it for typing and
+scrolling. Chrome's inspector overlay draws it, from a CDP session of its own,
+so nothing of it is in the page: no element, event, layout or paint entry, and
+input goes through it. It is taken away for every picture the agent gets, and
+stays in the live screencast a person watches. Input is never kept waiting for
+a picture of the cursor; a `fast` batch runs without it, and without a window
+there is none.
+
+**The start screen** (`crates/browser/src/pages/start.rs`). A tab the engine
+opens shows the fox and the name until its first page, light or dark as the
+system is, with one short entrance (none with reduced motion). The tab stays
+`about:blank` and the screen is a style sheet on it, all inlined: nothing in
+the history, a HAR or on the network, no element or text in the page, and gone
+as soon as anything is written into the body. The agent is told of an empty
+tab: its pictures are taken without the screen and its title is left out.
+Tabs a site opens are left alone.
+
 **Help.** The tool definition names every action and endpoint and shows the
 three calls most tasks need. `help` is one page (`control/guide.md`); `help
 {about}` explains one name with the traps the contract records for it, and

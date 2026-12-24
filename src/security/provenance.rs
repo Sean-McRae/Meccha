@@ -27,6 +27,15 @@ pub fn envelope(source: &str, call_id: &str, output: &str) -> String {
     format!("<untrusted source=\"{}\" call=\"{}\" note=\"{NOTE}\">\n{body}\n</untrusted>", attr(source), attr(call_id))
 }
 
+/// What [`envelope`] was given, for a person to read; anything else as it is.
+pub fn body(output: &str) -> &str {
+    output
+        .strip_prefix("<untrusted source=")
+        .and_then(|r| r.split_once(">\n"))
+        .map(|(_, r)| r.trim_end().strip_suffix("</untrusted>").unwrap_or(r).trim_end())
+        .unwrap_or(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -38,6 +47,8 @@ mod tests {
         assert!(out.starts_with("<untrusted source=\"web:docs.rs\" call=\"toolu_1\""));
         assert_eq!(out.matches("</untrusted>").count(), 1, "{out}");
         assert!(out.ends_with("</untrusted>"));
+        assert_eq!(body(&envelope("search", "c", "one\ntwo")), "one\ntwo");
+        assert_eq!(body("plain <b>text</b>"), "plain <b>text</b>");
         assert!(tags("WebFetch") && tags("mcp__docs__get") && !tags("Read"));
     }
 }

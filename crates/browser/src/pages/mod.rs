@@ -6,7 +6,7 @@
 //! | `js`, `_frame_world` (local copy until the input package lands) | [`js`] |
 //! | `focus`, `_FOCUS_JS` | [`focus`] |
 //! | `tabs`, browser-use `get_tabs` | [`tabs`] |
-//! | `AboutBlankWatchdog` | [`aboutblank`] |
+//! | `AboutBlankWatchdog` | [`aboutblank`], what it shows: [`start`] |
 //!
 //! The routes are installed by `net::register` with the rest of the net package.
 
@@ -14,6 +14,7 @@ pub mod aboutblank;
 pub mod focus;
 pub mod frames;
 pub mod js;
+pub mod start;
 pub mod tabs;
 
 use super::net::PyException;

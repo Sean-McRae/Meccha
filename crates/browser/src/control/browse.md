@@ -199,7 +199,7 @@ result content.) The full action space:
   several `screenshot` steps back to back inside one `batch` call, e.g. to catch a fast transient
   like a spinner or flash, gets one distinct file per call, never a collision), save_as_pdf, done
   (agent-internal completion marker).
-- Indexed DOM (each `index` may be a `target` instead): click{index,force}, input{index,text,clear}, send_keys{keys}, upload_file{index,path},
+- Indexed DOM (each `index` may be a `target` instead): click{index,force}, input{index,text,clear}, send_keys{keys: one key, a combination, or several apart by spaces}, upload_file{index,path},
   dropdown_options{index}, select_dropdown{index,text}, find_text, find_elements,
   a click waits up to 2 s until its element is in view, still, enabled and not covered, and is an
   error with the reason when it is not: nothing was clicked. `force: true` clicks by script

@@ -22,6 +22,7 @@ use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, SessionId};
 use super::error::{BrowserError, Result};
 use super::launch::{self, LaunchConfig, ProfileDir, StderrTail};
 use futures_util::future::BoxFuture;
+use super::cursor::Cursor;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -73,11 +74,13 @@ impl TargetInfo {
 
     fn from_cdp(info: &Value) -> Option<TargetInfo> {
         let s = |k: &str| info.get(k).and_then(Value::as_str).map(str::to_string);
+        // What the start screen puts in the window's title bar is no page's title.
+        let title = s("title").filter(|t| !super::pages::start::is_title(&s("url").unwrap_or_default(), t));
         Some(TargetInfo {
             target_id: s("targetId")?,
             kind: s("type").unwrap_or_default(),
             url: s("url").unwrap_or_default(),
-            title: s("title").unwrap_or_default(),
+            title: title.unwrap_or_default(),
             opener_id: s("openerId"),
             browser_context_id: s("browserContextId"),
             session_id: None,
@@ -110,6 +113,8 @@ pub struct TargetRegistry {
     // The actions package (additive): first-seen order of target ids, so callers can mirror
     // browser-use's SessionManager dict order ("last page target" = newest).
     order: Mutex<Vec<String>>,
+    /// Targets about to get sessions that are not the tab's own, and how many.
+    guests: Mutex<HashMap<String, usize>>,
 }
 
 impl TargetRegistry {
@@ -120,6 +125,23 @@ impl TargetRegistry {
         let mut changes = self.version.subscribe();
         let wait = async { changes.wait_for(|_| self.get(target_id).is_none()).await.is_ok() };
         tokio::time::timeout(max, wait).await.unwrap_or(false)
+    }
+
+    /// The next session attached to this target is the caller's own affair:
+    /// the target keeps the session it has.
+    pub(crate) fn expect_guest(&self, target_id: &str) {
+        *self.guests.lock().unwrap().entry(target_id.to_string()).or_default() += 1;
+    }
+
+    /// Whether a session just attached to this target is one of those.
+    fn is_guest(&self, target_id: &str) -> bool {
+        let mut guests = self.guests.lock().unwrap();
+        let Some(n) = guests.get_mut(target_id) else { return false };
+        *n -= 1;
+        if *n == 0 {
+            guests.remove(target_id);
+        }
+        true
     }
 
     pub fn snapshot(&self) -> Vec<TargetInfo> {
@@ -280,6 +302,9 @@ async fn target_manager(
                 else {
                     continue;
                 };
+                if registry.is_guest(&info.target_id) {
+                    continue;
+                }
                 let waiting = p
                     .get("waitingForDebugger")
                     .and_then(Value::as_bool)
@@ -455,6 +480,7 @@ pub struct BrowserInstance {
     focused: Mutex<Option<String>>,
     extension_dirs: Vec<PathBuf>,
     stealth_all: bool,
+    cursor: Option<Arc<Cursor>>,
 }
 
 impl std::fmt::Debug for BrowserInstance {
@@ -558,6 +584,7 @@ impl BrowserInstance {
             bus.clone(),
         ));
 
+        let cursor = Cursor::start(config.cursor, headless, &cdp, &registry, bus.subscribe());
         let instance = Arc::new(BrowserInstance {
             cdp: cdp.clone(),
             pid,
@@ -574,6 +601,7 @@ impl BrowserInstance {
             focused: Mutex::new(None),
             extension_dirs,
             stealth_all: config.stealth_all_tabs,
+            cursor,
         });
         // From here, dropping `instance` on error kills Chrome and removes
         // the profile.
@@ -778,6 +806,11 @@ impl BrowserInstance {
         self.headless
     }
     /// `Browser.getVersion` (`product`, `userAgent`, `protocolVersion`, ...).
+    /// The cursor drawn over the window; `None` without one to draw on, or
+    /// when it is turned off.
+    pub fn cursor(&self) -> Option<&Arc<Cursor>> {
+        self.cursor.as_ref()
+    }
     pub fn version(&self) -> &Value {
         &self.version
     }

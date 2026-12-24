@@ -182,11 +182,45 @@ async fn the_page_reads_as_controls_and_text() {
     ] {
         assert!(out.contains(want), "{want:?} missing: {out}");
     }
+    assert!(!out.contains("takes the keyboard"), "{out}");
     // The label is in the field's line and not said twice.
     assert_eq!(out.matches("Full name").count(), 1, "{out}");
     // The original form of the contract is still there to ask for.
     let raw = a.ok("state", json!({"raw": 1})).await;
     assert!(raw.contains("synthetic_index_base"), "{raw}");
+    a.stop().await;
+}
+
+// What stands in a grid reads as one, empty places included, whichever way
+// the page places it; a key press answers with the grid as it now is, and
+// several keys go in one call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grid_reads_as_rows_and_keys_answer_with_it() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<style>#g{position:relative;width:200px;height:200px}#g div{position:absolute;width:60px;height:60px}</style>\
+         <h1>Floor plan</h1><p>Desks</p><div id=g></div><p id=k></p><script>let x=0,n=0;const g=document.getElementById('g');const draw=()=>{g.innerHTML='';\
+         for(let i=0;i<9;i++)g.innerHTML+=`<div style=\"left:${i%3*66}px;top:${(i/3|0)*66}px\"></div>`;\
+         g.innerHTML+=`<div style=\"transform:translate(${x*66}px,66px)\"><b>Ada</b></div><div style=\"left:0;top:132px\">7</div>`};\
+         addEventListener('keydown',e=>{if(e.key=='ArrowRight'&&x<2)x++;if(e.key=='ArrowLeft'&&x>0)x--;n++;document.getElementById('k').textContent='keys '+n;draw()});draw()</script>",
+    )])
+    .await
+    else {
+        return;
+    };
+    let page = a.go("/").await;
+    assert!(page.contains("(the page takes the keyboard: send_keys)"), "{page}");
+    assert!(page.contains("# Floor plan\nDesks\ngrid of 3 rows, 3 columns (· is empty):\n· | · | ·\nAda | · | ·\n7 | · | ·"), "{page}");
+    let out = a.ok("send_keys", json!({"keys": "ArrowRight"})).await;
+    assert!(out.contains("· | · | ·\n· | Ada | ·\n7 | · | ·") && !out.contains("gone: ·"), "{out}");
+    // JavaScript may be written as a function's body too.
+    for action in ["js", "evaluate"] {
+        let out = a.ok(action, json!({"js": "const n = 40;\nreturn n + 2;"})).await;
+        assert!(out.contains("42"), "{action}: {out}");
+    }
+    assert!(a.no("js", json!({"code": "return )"})).await.contains("SyntaxError"));
+    let out = a.ok("send_keys", json!({"keys": "ArrowRight ArrowLeft ArrowLeft"})).await;
+    assert!(out.contains("Ada | · | ·") && out.contains("keys 4"), "{out}");
     a.stop().await;
 }
 

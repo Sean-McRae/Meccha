@@ -215,6 +215,17 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
                 push_wrapped(&mut lines, prompt.trim(), &muted, 2);
             }
         }
+        "Browser" => {
+            // In words first, then every detail in full: this is what the
+            // user agrees to.
+            push_wrapped(&mut lines, &crate::render::browser::action_phrase(input), &text, 4);
+            if let Ok(call) = crate::tools::browser::parse_call(input) {
+                for (k, v) in &call.params {
+                    let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                    push_wrapped(&mut lines, &format!("{k}: {v}"), &muted, usize::MAX);
+                }
+            }
+        }
         "WebSearch" => push_wrapped(&mut lines, &format!("\"{}\"", str_field(input, "query")), &text, 4),
         "Agent" => {
             let kind = input

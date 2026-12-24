@@ -12,6 +12,7 @@ use crate::actions::common::{
 };
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
+use crate::cursor;
 use crate::net;
 use crate::net::downloads::{DownloadSignal, FileDownloaded};
 use crate::pyfmt::{py_float_str, py_str, truthy};
@@ -537,6 +538,11 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     }
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
     let at = if force { None } else { Some(ready(&s, node).await?) };
+    match at {
+        // 50 ms pass between the move and the press below.
+        Some((x, y)) => cursor::approach(ctx, &s, x, y, Duration::from_millis(50)).await,
+        None => cursor::approach_node(ctx, &s, backend).await,
+    }
     let Some((cx, cy)) = at else {
         // Asked for: a click by script, which nothing on top can stop.
         return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {

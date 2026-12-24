@@ -13,7 +13,7 @@
 //!
 //! The policy is **JavaScript**, run in an embedded QuickJS sandbox
 //! (`rquickjs`), one call per tick. Why a script and why JavaScript:
-//! - A reflex policy is decision logic (which key for this 2048 board,
+//! - A reflex policy is decision logic (which key for this state,
 //!   where the falling piece should go, when the target turned red): a
 //!   declarative op list would need conditionals, loops, variables and
 //!   state across ticks, i.e. it would become a language anyway, and a worse
@@ -35,7 +35,7 @@
 //! ("until it returns None").
 
 use super::ops;
-use super::screencast::{screencast_acquire_watched, ConsumerGuard};
+use super::screencast::ConsumerGuard;
 use super::stream_state;
 use crate::daemon_state::DaemonState;
 use crate::dispatch::{Request, Router};
@@ -190,9 +190,9 @@ impl Stream {
             _ => "anonymous".to_string(),
         };
         let instance = state.instance();
-        let guard = ConsumerGuard::new(&state);
+        let guard = ConsumerGuard::new(&state).await;
         let ss = stream_state(&state);
-        let (guard, broken) = match screencast_acquire_watched(&state).await {
+        let (guard, broken) = match guard.acquire().await {
             Ok(()) => {
                 if !ss.frames.has_data() {
                     let seen = ss.frames.id();

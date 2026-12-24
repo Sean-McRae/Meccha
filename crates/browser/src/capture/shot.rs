@@ -227,6 +227,11 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
     if state.instance().is_none() {
         return Ok(Response::json(400, json!({"error": "no session"})));
     }
+    let page = focused_page(&state).await;
+    super::super::pages::start::without(page.as_ref().ok(), shot_of(state, req)).await
+}
+
+async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
     let links = links(&state);
     let scale = parse_scale(req.query_get("scale"));
     let page = focused_page(&state).await;
@@ -389,6 +394,10 @@ pub fn sanitize_filename(file_name: &str) -> String {
 /// else captured directly; always persisted under the FileSystem dir, with
 /// a unique auto name (monotonic ns + a call counter) when none is given.
 pub async fn screenshot_action(ctx: &ActionCtx, file_name: Option<String>) -> Result<ActionResult, ActionError> {
+    super::super::pages::start::without(Some(&ctx.page), screenshot_of(ctx, file_name)).await
+}
+
+async fn screenshot_of(ctx: &ActionCtx, file_name: Option<String>) -> Result<ActionResult, ActionError> {
     let live = match &ctx.frames {
         Some(f) => f.frame_capture().await,
         None => None,

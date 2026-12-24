@@ -859,17 +859,15 @@ async fn hostless_navigation_is_bounced_and_the_last_tab_is_replaced() {
     let Some(chrome) = chrome() else { return };
     let base = fixture_server().await;
     let s = Session::start(&chrome, None).await;
-    // The first tab is about:blank: the screensaver overlay is on it.
-    let label = net::session_net(&s.st).unwrap().label.clone();
-    let title = poll(5, async || {
+    // The first tab is about:blank: the start screen is on it.
+    poll(5, async || {
         let t = s.js("document.title").await.1["result"]
             .as_str()?
             .to_string();
-        t.starts_with("Starting agent").then_some(t)
+        (t == "Meccha").then_some(t)
     })
     .await
-    .expect("the DVD overlay titled the about:blank tab");
-    assert_eq!(title, format!("Starting agent {label}..."));
+    .expect("the start screen titled the about:blank tab");
 
     // A file:// URL has no host: browser-use sends the tab to about:blank.
     let file_url = format!("file://{}", fixtures().join("normal.html").display());
@@ -883,7 +881,7 @@ async fn hostless_navigation_is_bounced_and_the_last_tab_is_replaced() {
     s.goto(&format!("{base}/normal.html")).await;
     assert!(s.focused_url().await.ends_with("/normal.html"));
 
-    // Closing the last tab opens a fresh about:blank one (with the overlay).
+    // Closing the last tab opens a fresh about:blank one.
     let only = s.inst.focused_page().await.unwrap();
     let old = only.target_id().to_string();
     only.close().await.unwrap();

@@ -1,0 +1,58 @@
+/* Only while the tab is empty: whatever is written into it stands alone. */
+html:has(> body:empty) {
+  --ground: #f5f8fa;
+  --teal: rgb(13 148 136 / .13);
+  --amber: rgb(245 158 11 / .09);
+  --tile: min(300px, 44vmin);
+  color-scheme: light dark;
+  min-height: 100%;
+  background:
+    radial-gradient(60vmax 46vmax at 22% 12%, var(--teal), transparent 70%),
+    radial-gradient(52vmax 42vmax at 84% 92%, var(--amber), transparent 70%),
+    var(--ground);
+}
+html:has(> body:empty)::before,
+html:has(> body:empty)::after {
+  content: "";
+  position: fixed;
+  left: 50%;
+  translate: -50% 0;
+  pointer-events: none;
+}
+html:has(> body:empty)::before {
+  top: calc(50% - var(--tile) * .72);
+  width: var(--tile);
+  height: var(--tile);
+  border-radius: 24%;
+  background: url("data:image/webp;base64,MASCOT") center / cover;
+  box-shadow: 0 1px 2px rgb(11 19 43 / .2), 0 22px 48px -14px rgb(11 19 43 / .38);
+}
+html:has(> body:empty)::after {
+  top: calc(50% + var(--tile) * .28 + 30px);
+  width: 320px;
+  height: 84px;
+  background: url("data:image/svg+xml;base64,WORDS_ON_LIGHT") center / contain no-repeat;
+}
+@media (prefers-color-scheme: dark) {
+  html:has(> body:empty) {
+    --ground: #0e1125;
+    --teal: rgb(45 212 191 / .10);
+    --amber: rgb(251 191 36 / .05);
+    --tile: min(400px, 56vmin);
+  }
+  /* The picture's own night runs into the page's. */
+  html:has(> body:empty)::before {
+    border-radius: 0;
+    box-shadow: none;
+    mask: radial-gradient(closest-side, #000 62%, transparent 98%);
+  }
+  html:has(> body:empty)::after {
+    top: calc(50% + var(--tile) * .28 + 6px);
+    background-image: url("data:image/svg+xml;base64,WORDS_ON_DARK");
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:has(> body:empty)::before { animation: arrive .5s cubic-bezier(.2, .8, .2, 1) backwards; }
+  html:has(> body:empty)::after { animation: arrive .5s .08s cubic-bezier(.2, .8, .2, 1) backwards; }
+  @keyframes arrive { from { opacity: 0; transform: translateY(10px); } }
+}

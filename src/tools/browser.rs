@@ -530,6 +530,8 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
     };
     match known {
         "send_keys" => rename(params, "key", "keys"),
+        // `keys` may be several: that is send_keys' to press.
+        "key_press" if params.contains_key("keys") && !params.contains_key("key") => return "send_keys".into(),
         "input" => rename(params, "value", "text"),
         "select_dropdown" => {
             rename(params, "option", "text");
@@ -539,7 +541,11 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
             rename(params, "text", "for");
             rename(params, "time", "seconds");
         }
-        "js" | "evaluate" => rename(params, "script", "code"),
+        "js" | "evaluate" => {
+            rename(params, "script", "code");
+            rename(params, "js", "code");
+            rename(params, "expression", "code");
+        }
         _ => {}
     }
     if matches!(known, "click" | "input" | "select_dropdown" | "upload_file" | "mouse_move") && !params.contains_key("index") {
@@ -849,9 +855,12 @@ fn sig((name, params): &(String, String)) -> String {
 /// stays small; `help` has the rest.
 pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut d = String::from(
-        "Drive a real Chrome. navigate{url} shows the page: [index] per control. Act by index, or target: a description: \
-         click{target:\"Save\"}, input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. Each \
-         action replies with what changed on the page. shot for pictures. help{about:NAME} explains any name below.\n\nEndpoints: ",
+        "Drive a real Chrome. navigate{url} shows the page as it now is, in text: [index] per control, grids as rows. That is all you \
+         need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
+         input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
+         keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
+         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures. help{about:NAME} \
+         explains any name below.\n\nEndpoints: ",
     );
     let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();
     d.push_str(&eps.join(" "));
@@ -1045,6 +1054,7 @@ pub fn call_label(input: &Value) -> String {
 
 /// One short line for the transcript under a call.
 pub fn result_summary(output: &str) -> String {
+    let output = crate::security::provenance::body(output);
     let (status, rest) = match output.strip_prefix("HTTP ") {
         Some(r) => {
             let (code, rest) = r.split_once('\n').unwrap_or((r, ""));
@@ -1078,6 +1088,17 @@ pub fn result_summary(output: &str) -> String {
             if let Some(line) = rest.lines().find(|l| !l.trim().is_empty()) {
                 parts.push(short(line, 100));
             }
+        }
+    }
+    // What it did to the page: the first thing that changed.
+    if let Some((_, after)) = output.split_once("--- changes ---\n") {
+        let mut lines = after.lines().map(str::trim).filter(|l| !l.is_empty());
+        if let Some(first) = lines.next() {
+            parts.push(short(first, 60));
+        }
+        let more = lines.count();
+        if more > 0 {
+            parts.push(format!("+{more} more"));
         }
     }
     if output.contains(IMAGE_ATTACHED) {
@@ -1279,6 +1300,11 @@ mod tests {
         let r = Reply::from_response(&Response::json(423, json!({"ok": false, "error": "locked"})));
         assert!(r.is_error && r.output.starts_with("HTTP 423\n"));
         assert_eq!(result_summary(&r.output), "HTTP 423 · locked");
+        // The user reads what happened, not how the page is fenced off.
+        let acted = "{\"ok\":true,\"extracted_content\":\"Sent keys: Tab\"}\n--- changes ---\nTotal 7\n[4] button \"Pay\"";
+        let fenced = crate::security::provenance::envelope("browser:page", "call_1", acted);
+        assert_eq!(result_summary(&fenced), "Sent keys: Tab · Total 7 · +1 more");
+        assert_eq!(result_summary(acted), result_summary(&fenced));
         let r = Reply::from_response(&Response::ok(json!({"ok": false, "error": "x"})));
         assert!(r.is_error);
     }
@@ -1316,7 +1342,7 @@ mod tests {
         let cwd = Path::new("/w");
         let input = json!({"action": "navigate", "params": {"url": "http://a.test/"}});
         let head = crate::render::tool_header(TOOL_NAME, &input, cwd, false, "#ffffff", 100, false);
-        assert!(head.contains("Browser") && head.contains("navigate http://a.test/"), "{head}");
+        assert!(head.contains("Browser") && head.contains("Open a.test"), "{head}");
         let out = Reply::from_response(&Response::ok(json!({"ok": true, "extracted_content": "Navigated to http://a.test/"}))).output;
         let rows = crate::render::tool_result_block_rows(TOOL_NAME, &input, &out, false, cwd, 100, false, false);
         assert_eq!(rows.len(), 1, "{rows:?}");

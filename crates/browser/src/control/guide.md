@@ -3,9 +3,10 @@
 One call does one thing and answers with what it did: after an action you get the page's changes
 (or the whole new page), dialogs, script errors, failed requests, downloads and new tabs. There is
 no need to call `state` or `shot` after each step; look again only when the answer is not enough.
+Work as a person at the screen does: see, decide, act, and go on from the answer.
 
 The page is shown one control per line: `[12] button "Save" disabled`, `[31] textbox "Email" = "a@b.c"
-invalid`, `[40] checkbox "I agree" unchecked`. The number is the element's `index`. It stays valid
+invalid`, `[40] checkbox "I agree" unchecked`. What is laid out as a grid (a board, a seat plan) reads as rows, `·` being an empty place. The number is the element's `index`. It stays valid
 while the element lives, also when you scroll. Text lines have no number; `# ` marks headings.
 
 Say which element with `index` (from the page) or with `target`, a description of it:
@@ -20,7 +21,7 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   the ones mouse_click {x, y} takes.
 - Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
-  upload_file {path}, send_keys {keys: "Enter" | "Control+a"}, mouse_move (hover: menus stay open for the
+  upload_file {path}, send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
   next click), mouse_drag / drag_native {target, to} (sliders and canvas / draggable cards),
   scroll {down?, pages?, index?}, find_text {text} (scrolls to it).
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.

@@ -412,8 +412,6 @@ pub struct SessionNet {
     pub downloads: Arc<downloads::DownloadsWatchdog>,
     /// browser-use `SessionManager._targets` order of page targets.
     pub tabs: pages::tabs::TabOrder,
-    /// `str(browser_session.id)[-4:]` (the about:blank title label).
-    pub label: String,
     /// AboutBlankWatchdog `_stopping`.
     stopping: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -459,10 +457,6 @@ pub async fn on_session_start(
     // A previous session that was not stopped is stopped now (the contract kills
     // the prior session before launching, which writes its HAR).
     on_session_stop(state).await;
-    let label = {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        id[id.len() - 4..].to_string()
-    };
     let downloads = Arc::new(downloads::DownloadsWatchdog::new(instance.downloads_dir()));
     // DownloadsWatchdog.on_BrowserLaunchEvent.
     downloads.on_browser_launch();
@@ -471,7 +465,6 @@ pub async fn on_session_start(
         har: OnceLock::new(),
         downloads: downloads.clone(),
         tabs: pages::tabs::TabOrder::default(),
-        label,
         stopping: AtomicBool::new(false),
         tasks: Mutex::new(Vec::new()),
     });
@@ -541,17 +534,18 @@ pub async fn on_session_stop(state: &Arc<DaemonState>) {
 }
 
 /// browser-use `TabCreatedEvent` (only for tabs the engine opens): the
-/// downloads, security and about:blank watchdogs, in their bus order.
+/// start screen, then the downloads and security watchdogs.
 pub async fn on_tab_created(state: &Arc<DaemonState>, target_id: &str, url: &str) {
     let Some(net) = session_net(state) else {
         return;
     };
     let Some(inst) = net.instance() else { return };
+    // First, for whoever looks at the window.
+    if url == "about:blank" {
+        pages::start::show(&inst, target_id).await;
+    }
     net.downloads.attach_to_target(&inst, target_id).await;
     security::on_tab_created(&inst, target_id, url).await;
-    if url == "about:blank" {
-        pages::aboutblank::show_dvd_screensaver_on_about_blank_tabs(&inst, &net).await;
-    }
 }
 
 /// browser-use `NavigationCompleteEvent` for a tab: the downloads watchdog's

@@ -2,6 +2,25 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.12.0 (2026-12-24)
+
+### Agents do the work themselves
+- Agents and subagents now look, decide and act on their own judgment, step by step, instead of writing a program to do it for them. Programs are still used for exact calculation, bulk data and precise repetition.
+
+### Browser
+- Meccha has its own cursor in a visible browser window. It glides to its target and shows presses, drags, typing and scrolling. Pages do not see it, and it is not in the agent's pictures. `MECCHA_BROWSER_CURSOR=0` turns it off.
+- A browser window opens on Meccha's own start screen, light or dark to match your system. It replaces an animation that loaded a logo from the network.
+- Anything laid out as a grid reads as rows and columns, empty places included, and the page view says when a page takes the keyboard.
+- Several keys go in one call (`Tab ArrowDown Enter`), and each call answers with the page as it now looks.
+- Steps read in plain words in the terminal (`Click "Save"`, `Press ↑ →`) with what changed under them, and an approval shows every detail of the action.
+- JavaScript for a page may be written as a function's body, with `return`.
+
+### Fixes
+- A Bash timeout too small to be milliseconds, such as `600`, is taken as seconds. It used to stop the command after one second.
+
+### Known limits
+- How fast an agent works step by step depends mostly on how long its model thinks. Some models still look into a page's code before they start.
+
 ## v0.11.0 (2026-12-24)
 
 ### Voice

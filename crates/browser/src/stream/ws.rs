@@ -440,9 +440,9 @@ where
     let (r, w) = tokio::io::split(io);
     let mut reader = WsReader::new(r, Role::Server, MAX_MSG_SIZE);
     let mut writer = WsWriter::new(w, Role::Server);
-    let guard = ConsumerGuard::new(&state);
+    let guard = ConsumerGuard::new(&state).await;
     let ss = stream_state(&state);
-    match screencast_acquire_watched(&state).await {
+    match guard.acquire().await {
         Ok(()) => {
             if !ss.frames.has_data() {
                 let seen = ss.frames.id();

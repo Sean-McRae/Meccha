@@ -310,6 +310,7 @@ pub async fn on_select_dropdown_option(ctx: &ActionCtx, node: &EnhancedNode, tex
     let r: BuResult<StrDict> = async {
         let s = session_for_node(ctx, node).await?;
         let oid = resolve_object(&s, node).await?;
+        crate::cursor::approach_node(ctx, &s, node.backend_node_id).await;
         select_inner(&s, &oid, node, idx, text)
             .await
             .map_err(|e| BuError::value(format!("Failed to select dropdown option: {}", e.message())))

@@ -595,18 +595,20 @@ pub async fn evaluate(ctx: &ActionCtx, code: &str) -> Result<ActionResult, Actio
     let validated = validate_and_fix_javascript(code);
     // No CDP-level deadline of its own (an awaited promise may take long):
     // the dispatcher's action timeout bounds it, as in the contract.
-    let r = match ctx
-        .page
-        .cdp()
-        .send_timeout(
+    let run = |code: &str| {
+        ctx.page.cdp().send_timeout(
             "Runtime.evaluate",
-            json!({"expression": validated, "returnByValue": true, "awaitPromise": true}),
+            json!({"expression": code, "returnByValue": true, "awaitPromise": true}),
             Some(ctx.page.session_id()),
             EVALUATE_CDP_TIMEOUT,
         )
-        .await
-        .map_err(super::targeting::cdp_error)
-    {
+    };
+    let mut answer = run(&validated).await;
+    let refused = answer.as_ref().ok().and_then(|r| r.get("exceptionDetails"));
+    if let Some(body) = refused.and_then(|e| crate::pages::js::as_body(&validated, e)) {
+        answer = run(&body).await;
+    }
+    let r = match answer.map_err(super::targeting::cdp_error) {
         Ok(r) => r,
         Err(e) => {
             return Ok(ActionResult {
@@ -819,6 +821,7 @@ pub async fn batch(ctx: &ActionCtx, steps: &[Value], fast: bool) -> Result<Actio
     let Some(dispatch) = ctx.dispatch.clone() else {
         return Err(ActionError::runtime("batch is unavailable: no step dispatcher was wired up"));
     };
+    let _quiet = ctx.instance.cursor().filter(|_| fast).map(|c| c.quiet());
     batch_with(dispatch.as_ref(), steps, fast).await
 }
 
