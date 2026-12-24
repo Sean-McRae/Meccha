@@ -501,6 +501,17 @@ fn quiet_steers_from_you_are_recorded_verbatim_for_the_steward() {
     assert!(s.wants_run(STEWARD), "a steer wakes a parked steward");
 }
 
+#[test]
+fn a_steer_reaches_only_the_mission_it_was_given_to() {
+    let (_dir, s) = store();
+    for (to, text) in [("mission-a", "a: use tabs"), ("mission-b", "b: use spaces"), ("mission-a", "a: and no globals")] {
+        post_steer(&s, to, text).unwrap();
+    }
+    let got = |who: &str| s.inbox(who).iter().map(|i| i.msg.text.clone()).collect::<Vec<_>>();
+    assert_eq!(got("mission-a"), ["a: use tabs", "a: and no globals"]);
+    assert_eq!(got("mission-b"), ["b: use spaces"]);
+}
+
 // ───────────────────────────── the CLI ─────────────────────────────
 
 #[derive(clap::Parser)]

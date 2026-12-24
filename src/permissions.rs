@@ -499,8 +499,7 @@ fn segment_external_effect(words: &[String], cwd: &Path, inside: &dyn Fn(&Path) 
             });
             let sends = args.windows(2).any(|w| matches!(w[0], "-X" | "--request" | "--method") && !w[1].eq_ignore_ascii_case("GET") && !w[1].eq_ignore_ascii_case("HEAD"))
                 || args.iter().any(|a| {
-                    matches!(*a, "-d" | "-F" | "-T" | "--form" | "--upload-file" | "--json" | "--post-data" | "--post-file" | "--body-data" | "--body-file")
-                        || a.starts_with("--data")
+                    crate::security::egress::sends_body(a)
                         || a.starts_with("--request=") && !a.eq_ignore_ascii_case("--request=GET")
                         || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET")
                 })

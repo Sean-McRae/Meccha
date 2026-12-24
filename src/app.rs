@@ -2087,6 +2087,7 @@ async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions)
     };
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
+    crate::input::hold_if_exiting().await;
     drop(maybe_tx);
     let _ = renderer.await;
     // What a script or a person reading the output must know is on stderr in

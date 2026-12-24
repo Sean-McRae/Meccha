@@ -5475,9 +5475,8 @@ async fn run_subagent_inner(
 
 /// Whether `dir` is inside a git work tree.
 fn in_git_work_tree(dir: &std::path::Path) -> bool {
-    std::process::Command::new("git")
+    crate::security::gitcfg::command(dir)
         .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(dir)
         .stderr(std::process::Stdio::null())
         .output()
         .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")

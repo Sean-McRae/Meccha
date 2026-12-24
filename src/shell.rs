@@ -687,7 +687,14 @@ pub fn is_read_only(command: &str) -> bool {
         return true;
     }
     match parse(command) {
-        Some(segments) => !segments.is_empty() && segments.iter().all(segment_read_only) && git_after_cd_is_ours(&segments),
+        // Judged with the variables the command sets itself filled in, too:
+        // `F=-v; printf $F …` is `printf -v …`.
+        Some(segments) => {
+            !segments.is_empty()
+                && segments.iter().all(segment_read_only)
+                && bind_variables(&segments).iter().all(segment_read_only)
+                && git_after_cd_is_ours(&segments)
+        }
         None => false,
     }
 }
@@ -768,13 +775,26 @@ fn words_read_only(words: &[String]) -> bool {
 /// `test` and `[` only look, except that `-v` and `-R` evaluate the name
 /// they are given: `test -v 'a[$(cmd)]'` runs `cmd`.
 fn test_read_only(args: &[String]) -> bool {
-    !args.iter().any(|a| a == "-v" || a == "-R")
+    !args.iter().any(|a| a.split_whitespace().any(|w| w == "-v" || w == "-R") || may_expand_to_option(a))
+}
+
+/// The shell can turn `arg` into an option that is not written there:
+/// `$'-v'`, `{-v,x}`, `${F:--v}`, or a variable that holds one.
+fn may_expand_to_option(arg: &str) -> bool {
+    let braces = arg.contains('{') && (arg.contains("{-") || arg.contains(",-") || arg.starts_with('-'));
+    // `$'…'` and `$"…"` reach here without their quotes.
+    let quoted = arg.starts_with("$-") || arg.starts_with("$\\");
+    let computed = arg.match_indices("${").any(|(at, _)| {
+        let name = arg[at + 2..].split('}').next().unwrap_or("");
+        !name.trim_start_matches('#').chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    braces || quoted || computed
 }
 
 /// `printf` prints, except `-v NAME`, which sets a variable (`PATH`
 /// included) and evaluates an array index in its name.
 fn printf_read_only(args: &[String]) -> bool {
-    !args.first().is_some_and(|a| a.starts_with("-v"))
+    !args.first().is_some_and(|a| a.starts_with("-v") || a.starts_with('$') || may_expand_to_option(a))
 }
 
 fn is_plain_program(program: &str) -> bool {
@@ -976,6 +996,11 @@ fn git_dir_is_ours(value: &str, kind: GitDirKind) -> bool {
     }
 }
 
+/// The same for a command that talks to a remote.
+fn config_runs_network_programs() -> bool {
+    !crate::security::gitcfg::network_programs(&judge_cwd()).is_empty()
+}
+
 /// The workspace repository's own config names a program that reading runs.
 fn config_runs_programs() -> bool {
     !crate::security::gitcfg::programs(&judge_cwd()).is_empty()
@@ -1019,7 +1044,7 @@ fn git_read_only(args: &[String]) -> bool {
         | "help" | "var" | "cherry" | "range-diff" => !has(&["--output", "--ext-diff", "--open-files-in-pager", "-O"]),
         // `--upload-pack`/`-u` name the program run on the "remote", which
         // may be this machine (V3). The network side is the egress gate's.
-        "ls-remote" => !has(&["--upload-pack", "-u", "--receive-pack", "--exec", "--output"]),
+        "ls-remote" => !config_runs_network_programs() && !has(&["--upload-pack", "-u", "--receive-pack", "--exec", "--output"]),
         // `.git/config` of a copied repository can name programs these run.
         "diff" | "diff-tree" | "diff-files" | "diff-index" => !config_runs_programs() && !has(&["--output", "--ext-diff"]),
         "branch" => {
@@ -1043,7 +1068,8 @@ fn git_read_only(args: &[String]) -> bool {
         }
         "remote" => match operands.first() {
             None => true,
-            Some(&"show" | &"get-url") => true,
+            Some(&"get-url") => true,
+            Some(&"show") => !config_runs_network_programs(),
             _ => false,
         },
         "stash" => matches!(operands.first(), Some(&"list" | &"show")),
@@ -1463,6 +1489,10 @@ mod tests {
             "ls -la # list",
             "(command -v python3 || ls /usr/bin/python*) 2>&1; echo ---; python3 --version 2>&1",
             "(cd src && ls) | head",
+            "printf '%s\\n' \"$HOME\"",
+            "printf '{\"a\": 1}\\n'",
+            "test -f \"$HOME/x\" && echo yes",
+            "[ \"$USER\" = root ] || echo no",
             "",
         ] {
             assert!(is_read_only(cmd), "should be read-only: {cmd}");
@@ -1548,6 +1578,14 @@ mod tests {
             "eval ls",
             "exec ls",
             "sudo ls",
+            "F=-v; printf $F 'a[$(cmd)]' x",
+            "F='-v x'; test $F",
+            "printf $'-v' 'a[0]' x",
+            "printf {-v,'a[0]'} x",
+            "printf ${F:--v} x y",
+            "test $'-v' 'a[0]'",
+            "test {-v,'a[0]'}",
+            "printf \"$F\" x",
         ] {
             assert!(!is_read_only(cmd), "should ask: {cmd}");
         }

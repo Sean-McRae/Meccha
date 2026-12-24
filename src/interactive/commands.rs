@@ -17,8 +17,10 @@ fn print_kept(agent: &Agent, undone: &crate::tools::Undone, how: &str, color: bo
         out_note(&format!("Left {}{more} alone · changed since Meccha's edit, and undoing would lose that", names.join(", ")), color);
         out_note(how, color);
     }
-    for (path, copy) in &undone.copies {
-        out_note(&format!("What {} held is kept in {}", nice_path(path, cwd), nice_path(copy, cwd)), color);
+    match undone.copies.as_slice() {
+        [] => {}
+        [(path, copy)] => out_note(&format!("What {} held is kept in {}", nice_path(path, cwd), nice_path(copy, cwd)), color),
+        many => out_note(&format!("What these {} files held is kept in {}", many.len(), nice_path(&undone.copies_dir(), cwd)), color),
     }
 }
 

@@ -20,7 +20,7 @@ use walkdir::WalkDir;
 /// team that commits its skills or settings). Checked once per directory per
 /// process; cheap to call after every turn.
 pub fn exclude_private_dir_from_git(cwd: &Path) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::Mutex;
     static DONE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     if !cwd.join(".meccha").is_dir() || DONE.lock().unwrap().iter().any(|d| d == cwd) {
@@ -28,9 +28,7 @@ pub fn exclude_private_dir_from_git(cwd: &Path) {
     }
     DONE.lock().unwrap().push(cwd.to_path_buf());
     let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(cwd)
+        crate::security::gitcfg::command(cwd)
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())

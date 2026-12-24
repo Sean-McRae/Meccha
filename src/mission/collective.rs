@@ -109,7 +109,7 @@ fn has_tests(cwd: &Path) -> bool {
 }
 
 fn has_history(cwd: &Path) -> bool {
-    std::process::Command::new("git").args(["rev-parse", "--verify", "-q", "HEAD"]).current_dir(cwd).output().map(|o| o.status.success()).unwrap_or(false)
+    crate::security::gitcfg::command(cwd).args(["rev-parse", "--verify", "-q", "HEAD"]).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 fn has_docs(cwd: &Path) -> bool {

@@ -69,6 +69,10 @@ pub struct Checkpoint {
     /// when the change was never seen to finish.
     #[serde(default)]
     pub after: Option<String>,
+    /// The file changed while a command ran. The command may not be what
+    /// changed it, so undoing keeps a copy.
+    #[serde(default)]
+    pub during_command: bool,
 }
 
 /// What undoing one change came to.
@@ -87,7 +91,7 @@ pub enum Reverted {
 #[derive(Clone, Debug, Default)]
 pub struct Undone {
     pub steps: Vec<Reverted>,
-    /// Contents that were replaced on request, and where a copy is.
+    /// Contents that may be someone else's work, and where a copy is.
     pub copies: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -110,6 +114,11 @@ impl Undone {
             out.push((path.clone(), removed));
         }
         out
+    }
+
+    /// The folder the copies are in.
+    pub fn copies_dir(&self) -> PathBuf {
+        self.copies.first().and_then(|(_, copy)| copy.parent()).map(PathBuf::from).unwrap_or_default()
     }
 
     /// Files left alone because they changed after Meccha's edit.
@@ -140,8 +149,10 @@ impl std::fmt::Display for Undone {
         for path in self.kept() {
             lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", path.display()));
         }
-        for (path, copy) in &self.copies {
-            lines.push(format!("The replaced contents of {} are kept in {}", path.display(), copy.display()));
+        match self.copies.as_slice() {
+            [] => {}
+            [(path, copy)] => lines.push(format!("The replaced contents of {} are kept in {}", path.display(), copy.display())),
+            many => lines.push(format!("The replaced contents of {} files are kept in {}", many.len(), self.copies_dir().display())),
         }
         match lines.len() {
             0 => write!(f, "No file checkpoints to undo."),
@@ -784,6 +795,7 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
         existed,
         created_at: chrono::Utc::now().to_rfc3339(),
         after: None,
+        during_command: false,
     });
     save_checkpoints(&ctx.state);
     Ok(())
@@ -899,14 +911,17 @@ fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, fo
         (false, _) => None,
     };
     let target = backup.map_or_else(|| "absent".to_string(), |b| fingerprint(b));
-    if now != "absent" && now != target && checkpoint.after.as_ref() != Some(&now) {
-        if !force {
+    let ours = checkpoint.after.as_ref() == Some(&now);
+    if now != "absent" && now != target && (!ours || checkpoint.during_command) {
+        if !ours && !force {
             return Ok(Reverted::Kept(path.clone()));
         }
         let dir = session_dir.join("checkpoints").join("replaced");
         fs::create_dir_all(&dir)?;
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let copy = dir.join(format!("{}-{name}", chrono::Local::now().format("%Y%m%d-%H%M%S%3f")));
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
+        // Two files of one name in one undo each get their own copy.
+        let copy = (0..).map(|n| dir.join(format!("{stamp}-{n}-{name}"))).find(|p| !p.exists()).unwrap_or_default();
         fs::copy(path, &copy)?;
         copies.push((path.clone(), copy));
     }
@@ -957,7 +972,9 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     // real values in tools that act, and secrets in the output replaced by
     // stand-ins before anyone sees it.
     let run = crate::security::before_tool(ctx, name, &value);
+    crate::input::hold_if_exiting().await;
     let mut outcome = dispatch_tool(ctx, name, &run).await;
+    crate::input::hold_if_exiting().await;
     if name == "Bash" {
         crate::security::rewind::after_bash(ctx);
     }

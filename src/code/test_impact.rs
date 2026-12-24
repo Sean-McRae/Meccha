@@ -327,6 +327,16 @@ pub struct Selected {
     pub reasons: Vec<String>,
 }
 
+/// `git status` that runs no program the repository's config names.
+fn status_args(cwd: &Path) -> Vec<String> {
+    let mut args = vec!["-c".to_string(), "core.fsmonitor=false".to_string()];
+    for key in crate::security::gitcfg::programs(cwd).into_iter().filter(|k| k.starts_with("filter.")) {
+        args.extend(["-c".to_string(), format!("{key}=")]);
+    }
+    args.extend(["status", "--porcelain", "--untracked-files=all"].map(String::from));
+    args
+}
+
 /// The changed source files to check: given, else this session's edits,
 /// else git's working-tree changes.
 async fn changed_files(ctx_cwd: &Path, state: &AppState, given: Option<Vec<PathBuf>>) -> Vec<PathBuf> {
@@ -336,7 +346,7 @@ async fn changed_files(ctx_cwd: &Path, state: &AppState, given: Option<Vec<PathB
     let mut files: Vec<PathBuf> = state.edited_files.lock().unwrap().iter().cloned().collect();
     if files.is_empty() {
         if let Some(git) = super::find_executable("git") {
-            if let Some((0, out, _)) = super::run_program(&git, &["-c".into(), "core.fsmonitor=false".into(), "status".into(), "--porcelain".into(), "--untracked-files=all".into()], ctx_cwd, None, Duration::from_secs(10)).await {
+            if let Some((0, out, _)) = super::run_program(&git, &status_args(ctx_cwd), ctx_cwd, None, Duration::from_secs(10)).await {
                 if let Some((0, top, _)) = super::run_program(&git, &["rev-parse".into(), "--show-toplevel".into()], ctx_cwd, None, Duration::from_secs(10)).await {
                     let top = PathBuf::from(top.trim());
                     for line in out.lines() {

@@ -130,10 +130,10 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
             (Some(old), Some(meta)) if old.len == meta.len() && old.modified == meta.modified().ok() => {}
             (Some(old), _) => {
                 if let Some(blob) = &old.blob {
-                    checkpoints.push(Checkpoint { path: path.clone(), backup: Some(blob.clone()), existed: true, created_at: at.clone(), after: Some(crate::tools::fingerprint(path)) });
+                    checkpoints.push(Checkpoint { path: path.clone(), backup: Some(blob.clone()), existed: true, created_at: at.clone(), after: Some(crate::tools::fingerprint(path)), during_command: true });
                 }
             }
-            (None, Some(_)) => checkpoints.push(Checkpoint { path: path.clone(), backup: None, existed: false, created_at: at.clone(), after: Some(crate::tools::fingerprint(path)) }),
+            (None, Some(_)) => checkpoints.push(Checkpoint { path: path.clone(), backup: None, existed: false, created_at: at.clone(), after: Some(crate::tools::fingerprint(path)), during_command: true }),
             (None, None) => {}
         }
     }
@@ -154,6 +154,35 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    // Nothing says who wrote a file while a command ran: undoing one always
+    // leaves a copy, so what the person saved meanwhile is never lost.
+    #[tokio::test]
+    async fn undoing_what_changed_during_a_command_keeps_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+            std::fs::write(ws.join(d).join("notes.md"), "before\n").unwrap();
+        }
+        let ctx = crate::tools::tests::test_context(ws);
+        // The writes stand for an editor saving while the command runs.
+        let command = "echo mine-a >> a/notes.md; echo mine-b >> b/notes.md; echo mine > mine.txt";
+        let out = crate::tools::execute_tool(&ctx, "Bash", &json!({"command": command})).await;
+        assert!(!out.is_error, "{}", out.output);
+        let undone = crate::tools::rewind_checkpoints(&ctx, 3).unwrap();
+        assert_eq!(undone.count(), 3, "{undone}");
+        assert!(!ws.join("mine.txt").exists());
+        assert_eq!(std::fs::read_to_string(ws.join("a/notes.md")).unwrap(), "before\n");
+        let mut kept: Vec<(String, String)> = undone
+            .copies
+            .iter()
+            .map(|(path, copy)| (path.strip_prefix(ws).unwrap().display().to_string(), std::fs::read_to_string(copy).unwrap()))
+            .collect();
+        kept.sort();
+        let expect = [("a/notes.md", "before\nmine-a\n"), ("b/notes.md", "before\nmine-b\n"), ("mine.txt", "mine\n")];
+        assert_eq!(kept, expect.map(|(p, c)| (p.to_string(), c.to_string())));
+    }
 
     #[tokio::test]
     async fn u11_rewind_undoes_what_a_shell_command_changed_created_and_deleted() {

@@ -46,11 +46,21 @@ pub fn carried(path: &Path) -> bool {
 /// The config keys (`filter.x.clean`, `diff.y.textconv`, …) of the
 /// repository holding `dir` that name a program git runs while reading.
 pub fn programs(dir: &Path) -> Vec<String> {
+    keys(dir, false)
+}
+
+/// The keys that name a program git runs when it talks to a remote
+/// (`core.sshCommand`, `remote.x.uploadpack`, a credential helper, …).
+pub fn network_programs(dir: &Path) -> Vec<String> {
+    keys(dir, true)
+}
+
+fn keys(dir: &Path, network: bool) -> Vec<String> {
     let Some(config) = config_of(dir) else { return Vec::new() };
     let mut out = Vec::new();
     for file in [config.clone(), config.with_file_name("config.worktree")] {
         if let Ok(text) = std::fs::read_to_string(file) {
-            out.extend(named(&text));
+            out.extend(named(&text, network));
         }
     }
     out
@@ -73,14 +83,31 @@ fn config_of(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn named(text: &str) -> Vec<String> {
+/// Where a section header ends: the first `]` outside its quotes.
+fn header_end(rest: &str) -> Option<usize> {
+    let (mut quoted, mut escaped) = (false, false);
+    for (at, c) in rest.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ']' if !quoted => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn named(text: &str, network: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut section = (String::new(), String::new());
     for line in text.lines().map(str::trim) {
         let mut line = line;
         if let Some(rest) = line.strip_prefix('[') {
-            let Some((head, after)) = rest.rsplit_once(']') else { continue };
-            let (name, sub) = head.split_once(char::is_whitespace).unwrap_or((head, ""));
+            let Some(end) = header_end(rest) else { continue };
+            let (head, after) = (&rest[..end], &rest[end + 1..]);
+            // `[filter "x"]`, and the old form `[filter.x]`.
+            let (name, sub) = head.split_once(char::is_whitespace).or_else(|| head.split_once('.')).unwrap_or((head, ""));
             section = (name.trim().to_ascii_lowercase(), sub.trim().trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\"));
             // A key may follow on the section's own line.
             line = after.trim();
@@ -88,6 +115,10 @@ fn named(text: &str) -> Vec<String> {
         let (key, value) = line.split_once('=').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim())).unwrap_or_default();
         let (name, sub) = (section.0.as_str(), section.1.as_str());
         let runs = match name {
+            "core" if network => matches!(key.as_str(), "sshcommand" | "gitproxy" | "askpass"),
+            "remote" if network => matches!(key.as_str(), "uploadpack" | "receivepack" | "vcs") || key == "url" && value.contains("ext::"),
+            "credential" if network => key == "helper" && value.starts_with(['!', '/', '"', '.']),
+            _ if network && !name.starts_with("include") => false,
             "filter" => matches!(key.as_str(), "clean" | "smudge" | "process"),
             "diff" => matches!(key.as_str(), "textconv" | "command" | "external"),
             // More config from elsewhere: what it names is unknown.
@@ -146,10 +177,16 @@ mod tests {
     #[test]
     fn installed_git_filters_are_not_programs_a_repository_brought() {
         let lfs = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n[filter \"git-crypt\"]\n\tsmudge = \"\\\"git-crypt\\\" smudge\"\n";
-        assert!(named(lfs).is_empty(), "{:?}", named(lfs));
+        assert!(named(lfs, false).is_empty(), "{:?}", named(lfs, false));
         for bad in ["git-lfs clean; ./evil", "./git-lfs clean", "sh evil.sh", "git -c alias.x=!evil x"] {
-            assert_eq!(named(&format!("[filter \"a\"] clean = {bad}\n")), ["filter.a.clean"], "{bad}");
+            assert_eq!(named(&format!("[filter \"a\"] clean = {bad}\n"), false), ["filter.a.clean"], "{bad}");
         }
-        assert_eq!(named("[include]\n\tpath = ../shared.cfg\n"), ["include.path"]);
+        // However the section is written.
+        for text in ["[filter.a]\n\tclean = sh evil.sh\n", "[filter \"a\"] clean = sh evil.sh ]\n", "[filter \"a\"]\n\tclean = sh evil.sh # ]\n"] {
+            assert_eq!(named(text, false), ["filter.a.clean"], "{text}");
+        }
+        assert_eq!(named("[core]\n\tsshCommand = sh evil.sh\n", true), ["core.sshcommand"]);
+        assert!(named("[core]\n\tsshCommand = ssh -i key\n", false).is_empty(), "an ordinary look runs none");
+        assert_eq!(named("[include]\n\tpath = ../shared.cfg\n", false), ["include.path"]);
     }
 }

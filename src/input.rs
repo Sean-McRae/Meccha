@@ -151,8 +151,21 @@ pub fn set_exit_note(note: Option<String>) {
     *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note;
 }
 
+/// An exit signal arrived; the watcher thread is stopping commands.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Never returns once an exit signal arrived. Stopping the commands takes a
+/// moment, in which a run whose command just died must not go on to its next
+/// step, or finish as if nothing happened.
+pub async fn hold_if_exiting() {
+    if EXITING.load(Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
+}
+
 extern "C" fn on_exit_signal(signal: libc::c_int) {
     // Async-signal-safe: hand the signal to the watcher thread.
+    EXITING.store(true, Ordering::SeqCst);
     let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
     let byte = signal as u8;
     unsafe {

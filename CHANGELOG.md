@@ -2,22 +2,25 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased (0.10.1)
+## v0.10.1 (2026-12-24)
 
 ### Security
 - A check an agent lists for its own work follows the same permission rules as any other command.
 - The daemon refuses approvals and other user decisions that come from an agent's own shell.
 - An API key is only ever sent to the host it was configured for.
 - Data hidden in a host name, a variable, or an upload to an address only a page mentioned now asks first.
+- Uploads written with short or combined options, in a header, or through `ssh`, `scp`, `rsync` or `nc` are recognised as uploads.
 - Commands that look read-only but can start other programs ask first, and a repository's git settings cannot start programs when Meccha reads its state.
+- An agent's refused `daemon stop` leaves the daemon running.
 
 ### Missions
-- Each mission gets its own answers, also with several in one project.
+- Each mission gets its own answers and steers, also with several in one project.
 - A cancelled mission stays cancelled, file waits survive a daemon restart, and a model server's outage no longer counts as a crash.
 - A budget stops a long turn partway, and the agent hands over what it has.
 
 ### Everyday use
-- `/undo` and `/rewind` survive a resume and keep edits others made since.
+- `/undo` and `/rewind` survive a resume and keep edits others made since. Files that changed while a command ran may be your own work, so undoing them leaves a copy and says where.
+- Ctrl+C or a termination signal always stops `meccha -p`, with exit code 130 or 143.
 - `/resume <words>` searches your sessions and `/help <command>` explains one command.
 - A finished reply no longer waits for the server to close the connection.
 - A long Python or Node cell can be interrupted, keeping its session, also when Meccha itself was started in the background.
@@ -25,7 +28,13 @@ All notable changes to Meccha, newest first.
 
 ### Changed
 - The saved configuration now wins over exported `ANTHROPIC_*` and `OPENAI_*` variables.
-- Browser environment variables are named `MECCHA_BROWSER_*`, the listener's client header is `X-Meccha-Client`, and browser files go to `meccha-browser` in the temporary directory.
+- Browser environment variables are named `MECCHA_BROWSER_*` (names from before this release no longer work), the listener's client header is `X-Meccha-Client`, and browser files go to `meccha-browser` in the temporary directory.
+
+### Known limits
+- Browser logins last until Meccha exits. Set `MECCHA_BROWSER_PROFILE_DIR` to a folder to keep them between runs.
+- A model server that keeps answering "too many requests" can end an unattended mission early; start it again with `meccha daemon resume <id>`.
+- After `daemon resume`, a mission stopped by its charter's token budget runs on without that limit.
+- An agent allowed to run commands can detach a process that then answers approvals as you. Unattended work with untrusted content belongs in the sandbox.
 
 ## v0.10.0 (2026-12-24)
 

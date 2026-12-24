@@ -558,8 +558,20 @@ pub fn unresolved_presses(store: &Store) -> Vec<(Message, String)> {
 /// A human steer for identity `to`, recorded verbatim.
 pub fn post_steer(store: &Store, to: &str, text: &str) -> Result<Message> {
     ensure_agent(store, to, if to == STEWARD { "The mission's root agent: plans, decides, answers its workers" } else { "" }, YOU);
+    // One thread per addressee: everyone in a thread hears its replies, and
+    // a project can have several missions.
     let thread = store.read(|f| {
-        f.threads.values().rev().find(|t| t.channel == "mission" && t.started_by == YOU && t.title.as_deref() == Some("Steers") && t.is_open()).map(|t| t.id)
+        f.threads
+            .values()
+            .rev()
+            .find(|t| {
+                t.channel == "mission"
+                    && t.started_by == YOU
+                    && t.title.as_deref() == Some("Steers")
+                    && t.is_open()
+                    && f.messages.get(&t.id).is_some_and(|first| first.mentions == [to])
+            })
+            .map(|t| t.id)
     });
     let posted = store.post(Post {
         author: YOU.into(),

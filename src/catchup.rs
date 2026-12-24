@@ -547,9 +547,8 @@ pub fn rewind(span: Duration) {
     state.seen.met.clear();
     state.seen.missions = missions.iter().map(|m| (m.id.clone(), m.events.iter().filter(|e| before(&e.at)).count(), 0, 0)).collect();
     let stamp = at.to_rfc3339();
-    state.seen.head = std::process::Command::new("git")
+    state.seen.head = crate::security::gitcfg::command(&state.cwd)
         .args(["rev-list", "-1", &format!("--before={stamp}"), "HEAD"])
-        .current_dir(&state.cwd)
         .stderr(std::process::Stdio::null())
         .output()
         .ok()
