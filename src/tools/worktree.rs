@@ -20,7 +20,7 @@ const DIFF_CAP: usize = 40_000;
 
 fn git_in(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(["-c", "core.fsmonitor=false"]).args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
     for (k, v) in envs {
         cmd.env(k, v);
     }

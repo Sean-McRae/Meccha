@@ -8,7 +8,7 @@
 //! Backends, first available wins:
 //! 1. `bwrap` (bubblewrap) on PATH: a read-only bind of `/` with the
 //!    writable directories bound over it, and `--unshare-net` for network
-//!    off (as Claude Code and Codex do).
+//!    off.
 //! 2. Landlock (Linux 5.13+) applied by a fresh `meccha __sandbox` process
 //!    just before it execs the command: filesystem write rules, and with
 //!    ABI 4+ TCP connect rules; plus a seccomp filter that refuses mount,

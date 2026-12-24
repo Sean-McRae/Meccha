@@ -350,10 +350,7 @@ mod tests {
     #[tokio::test]
     async fn http_hook_posts_payload_and_applies_decision() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = {
-            let _bind = crate::mock_server::PORT_LOCK.read().await;
-            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
-        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();

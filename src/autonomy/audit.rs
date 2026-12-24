@@ -238,14 +238,24 @@ pub fn parse_omitted(report: &str) -> Vec<String> {
     let Some(section) = crate::harness::report_section(report, &["Omitted requirements", "Omitted"]) else {
         return Vec::new();
     };
-    section
-        .lines()
-        .map(|l| l.trim().trim_start_matches(['-', '*', ' ']).trim())
-        .filter(|l| !l.is_empty())
-        .filter(|l| {
-            let lower = l.to_ascii_lowercase();
-            !(lower.starts_with("none") || lower.starts_with("nothing") || lower == "n/a" || lower.starts_with("no omitted"))
-        })
+    let none = |l: &&str| {
+        let lower = l.to_ascii_lowercase();
+        // "None.", "none found", "Nothing was omitted"; but "None of the
+        // docs mention X" and "Nothing runs on Y" are gaps.
+        lower.starts_with("no omitted")
+            || ["none", "nothing", "n/a"].iter().filter_map(|w| lower.strip_prefix(w)).any(|rest| {
+                let rest = rest.trim_start();
+                !rest.starts_with(char::is_alphanumeric) || rest.contains("omitted") || rest.starts_with("found") || rest.starts_with("identified")
+            })
+    };
+    let mut items = section.lines().map(|l| l.trim().trim_start_matches(['-', '*', ' ']).trim()).filter(|l| !l.is_empty()).peekable();
+    // "none" answers the section: whatever follows it (a closing remark, a
+    // citation check) is not a requirement.
+    if items.peek().is_some_and(none) {
+        return Vec::new();
+    }
+    items
+        .filter(|l| !none(l))
         .map(|l| clip(l, 240))
         .take(10)
         .collect()
@@ -567,6 +577,13 @@ mod tests {
         // Without a plan, a rubric or omissions, nothing is added.
         let (gaps, _, _) = report_gaps("AUDIT: MET\nVerified: all\nOmitted requirements: none", &AuditInputs { challenge: true, ..Default::default() });
         assert!(gaps.is_empty(), "{gaps:?}");
+        // What follows "none" is not a requirement; what follows an item is.
+        assert!(parse_omitted("Omitted requirements: none\n\nCitation check: 1 source cited; 0 of 0 quotes found.").is_empty());
+        assert_eq!(parse_omitted("Omitted requirements:\n- Windows support\n- a changelog").len(), 2);
+        assert_eq!(parse_omitted("Omitted requirements:\n- None of the docs mention the flag\n- a changelog").len(), 2);
+        for clear in ["None.", "none found", "**None**", "N/A", "Nothing was omitted.", "No omitted requirements"] {
+            assert!(parse_omitted(&format!("Omitted requirements: {clear}\nA closing remark.")).is_empty(), "{clear}");
+        }
     }
 
     #[test]

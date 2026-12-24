@@ -275,7 +275,18 @@ async fn start(ctx: &ToolContext, language: &str, name: &str, input: &Value) -> 
         cmd.env(k, v);
     }
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        cmd.process_group(0);
+        // A program started in the background by a script inherits an ignored
+        // SIGINT, and an interpreter that inherits it can never be
+        // interrupted. SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd.spawn().map_err(|e| format!("Could not start {exe}: {e}"))?;
     let pid = child.id();
     let pgid = super::shell::register_group(pid);
@@ -592,7 +603,14 @@ mod tests {
     async fn a_long_run_is_interrupted_and_the_session_survives() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), "repl-int");
+        // As when a script started Meccha in the background.
+        #[cfg(unix)]
+        let before = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
         run(&ctx, &json!({"code": "x = 41"})).await;
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGINT, before);
+        }
         let slow = run(&ctx, &json!({"code": "import time\nwhile True: time.sleep(0.05)", "timeout_ms": 1000})).await;
         assert!(slow.is_error && slow.output.contains("KeyboardInterrupt") && slow.output.contains("interrupted after 1 s"), "{}", slow.output);
         let after = run(&ctx, &json!({"code": "x + 1"})).await;

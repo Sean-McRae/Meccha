@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Moving</title></head>
+<body style="margin:0;background:#fff">
+<canvas id="c" width="1280" height="800" style="display:block"></canvas>
+<script>
+  // One 24x24 black sprite crossing a static white field at 3px per frame,
+  // plus static decoration that must NOT read as motion: the minimal model
+  // of a player/enemy/falling piece a game loop needs to locate without
+  // per-game pixel calibration. window.__mecchaSprite exposes where it is.
+  var c = document.getElementById('c'), ctx = c.getContext('2d'), x = 100;
+  window.__mecchaSprite = {x: x, y: 400, w: 24, h: 24};
+  function tick() {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 600, c.width, 8);          // static floor
+    ctx.font = '20px monospace'; ctx.fillText('STATIC LABEL', 40, 40);  // static text
+    ctx.fillRect(x, 400, 24, 24);                                      // the sprite
+    window.__mecchaSprite = {x: x, y: 400, w: 24, h: 24};
+    x = (x + 3) % 1000;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>

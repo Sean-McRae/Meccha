@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>xorigin child</title>
+<button id="btn" style="position:absolute;left:20px;top:20px;width:120px;height:40px">Child Button</button>
+<input id="inp" style="position:absolute;left:20px;top:80px" autofocus>
+<!-- Issue #63: a stale/hidden node and a fresh visible node sharing the same
+     self-assigned marker id -- the duplicate-id shape a prior turn's
+     incomplete cleanup (removeAttribute on only the believed-current match,
+     not every match) leaves behind. querySelectorAll + a count check (not
+     a bare querySelector) is the only way to tell these apart. -->
+<input id="dup" style="display:none" value="stale-hidden">
+<input id="dup" style="position:absolute;left:150px;top:80px" value="fresh-visible">
+<pre id="xlog" hidden></pre>
+<script>
+// Oracle for frame-aware /act: trusted events observed INSIDE the cross-origin
+// frame. Recorded into the DOM (shared across CDP worlds) as well as a global,
+// so /js{frame_id} (isolated world) can read it back.
+window.__mecchaX = [];
+const log = document.getElementById('xlog');
+for (const t of ['mousedown', 'mouseup', 'click', 'focus', 'input', 'keydown']) {
+  window.addEventListener(t, (e) => {
+    window.__mecchaX.push({
+      type: e.type, isTrusted: e.isTrusted,
+      key: e.key === undefined ? null : e.key,
+      x: e.clientX === undefined ? null : e.clientX,
+      y: e.clientY === undefined ? null : e.clientY,
+      value: e.target && e.target.value !== undefined ? e.target.value : null,
+    });
+    log.textContent = JSON.stringify(window.__mecchaX);
+  }, true);
+}
+</script>

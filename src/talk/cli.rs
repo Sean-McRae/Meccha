@@ -118,7 +118,7 @@ pub fn refuse_as_human_from(op: &Op, agent_session: Option<&str>) -> Result<()> 
 /// Apply `op` through the daemon when it runs (`state_dir`), here
 /// otherwise.
 pub fn call(store: &Store, op: Op, state_dir: Option<&Path>) -> Result<Value> {
-    let session = std::env::var("MECCHA_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let session = crate::security::daemon_guard::own_agent_session();
     refuse_as_human_from(&op, session.as_deref())?;
     if let Some(state) = state_dir {
         if crate::daemon::client::running(state) {
@@ -262,14 +262,14 @@ pub async fn run(args: TalkArgs, cwd: &Path, color: bool) -> Result<i32> {
 /// [`run`] against an explicit store and daemon (tests pass none).
 pub async fn run_with(store: &Store, args: TalkArgs, json: bool, color: bool, state: Option<&Path>, out: &mut dyn Write) -> Result<i32> {
     let who = args.who.clone().unwrap_or_else(|| YOU.to_string());
-    let width = if json { 0 } else { crate::theme::terminal_width() };
+    let width = if json { 0 } else { crate::theme::terminal_width().saturating_sub(2) };
     let emit = |out: &mut dyn Write, value: Value, text: String| -> Result<()> {
         if json {
             writeln!(out, "{}", serde_json::to_string_pretty(&value)?)?;
         } else {
-            write!(out, "{text}")?;
-            if !text.ends_with('\n') {
-                writeln!(out)?;
+            // Two columns in, as every `meccha` command prints.
+            for line in text.lines() {
+                writeln!(out, "{}{line}", if line.is_empty() { "" } else { "  " })?;
             }
         }
         Ok(())
@@ -430,6 +430,7 @@ async fn watch(store: &Store, who: &str, until_mention: bool, timeout: Option<u6
     let started = std::time::Instant::now();
     let mut shown: std::collections::BTreeSet<MsgId> = Default::default();
     loop {
+        let changes = super::Changes::since_now(store);
         let items = store.read(|f| f.inbox(who, false));
         let mut hit = false;
         for item in items.iter() {
@@ -451,6 +452,6 @@ async fn watch(store: &Store, who: &str, until_mention: bool, timeout: Option<u6
         if timeout.is_some_and(|t| started.elapsed().as_secs() >= t) {
             return Ok(2);
         }
-        super::wait_change(store, std::time::Duration::from_millis(1000)).await;
+        changes.wait(std::time::Duration::from_millis(1000)).await;
     }
 }

@@ -342,7 +342,7 @@ mod tests {
             ("deepseek-ai/DeepSeek-V3.1", "deepseek-v3.1"),
             ("claude-sonnet-4-5", "claude-sonnet-4-5"),
             ("Llama-3.3-70B-Instruct.Q8_0", "llama-3.3-70b-instruct"),
-            ("crucible", "crucible"),
+            ("my-model", "my-model"),
         ] {
             assert_eq!(normalize_id(raw), want, "{raw}");
         }
@@ -354,7 +354,7 @@ mod tests {
         assert!(glob_match("*claude*", "us.anthropic.claude-sonnet"));
         assert!(!glob_match("qwen3*", "qwen2.5-coder"));
         assert!(glob_match("q?en", "qwen"));
-        assert_eq!(host_port("http://192.168.68.76:8731/v1"), ("192.168.68.76".to_string(), Some(8731)));
+        assert_eq!(host_port("http://192.168.1.20:8731/v1"), ("192.168.1.20".to_string(), Some(8731)));
         assert_eq!(host_port("https://api.anthropic.com"), ("api.anthropic.com".to_string(), None));
         assert_eq!(host_port("http://[::1]:11434"), ("::1".to_string(), Some(11434)));
     }

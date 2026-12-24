@@ -23,9 +23,12 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 /// What arrives from the peer.
 pub trait Inbox: Send + Sync + 'static {
-    fn message(&self, message: Value);
-    /// The connection ended (EOF, a read error, or the process exited).
-    fn closed(&self);
+    /// `from` is the connection it came over, for a reply. A peer may speak
+    /// before whoever opened the connection has it in hand.
+    fn message(&self, from: &Framed, message: Value);
+    /// The connection ended (EOF, a read error, or the process exited);
+    /// `stderr` is the end of what the peer wrote there.
+    fn closed(&self, stderr: &str);
 }
 
 /// A program to start.
@@ -62,7 +65,7 @@ impl Framed {
         if let Some(pipe) = stderr_pipe {
             drain_stderr(pipe, framed.stderr.clone());
         }
-        start_reader(Box::new(stdout), framed.alive.clone(), inbox);
+        start_reader(Box::new(stdout), &framed, inbox);
         Ok(framed)
     }
 
@@ -85,7 +88,7 @@ impl Framed {
             alive: Arc::new(AtomicBool::new(true)),
             stderr: Arc::new(Mutex::new(String::new())),
         });
-        start_reader(Box::new(reader), framed.alive.clone(), inbox);
+        start_reader(Box::new(reader), &framed, inbox);
         Ok(framed)
     }
 
@@ -97,7 +100,7 @@ impl Framed {
             alive: Arc::new(AtomicBool::new(true)),
             stderr: Arc::new(Mutex::new(String::new())),
         });
-        start_reader(reader, framed.alive.clone(), inbox);
+        start_reader(reader, &framed, inbox);
         framed
     }
 
@@ -209,16 +212,21 @@ fn drain_stderr(pipe: impl Read + Send + 'static, tail: Arc<Mutex<String>>) {
         .ok();
 }
 
-fn start_reader(reader: Box<dyn Read + Send>, alive: Arc<AtomicBool>, inbox: Arc<dyn Inbox>) {
+fn start_reader(reader: Box<dyn Read + Send>, framed: &Arc<Framed>, inbox: Arc<dyn Inbox>) {
+    let (alive, stderr) = (framed.alive.clone(), framed.stderr.clone());
+    // Not kept alive by its reader: the last owner's drop stops the peer.
+    let framed = Arc::downgrade(framed);
     std::thread::Builder::new()
         .name("code-peer-reader".into())
         .spawn(move || {
             let mut reader = BufReader::new(reader);
             while let Ok(Some(message)) = read_message(&mut reader) {
-                inbox.message(message);
+                let Some(from) = framed.upgrade() else { break };
+                inbox.message(&from, message);
             }
             alive.store(false, Ordering::SeqCst);
-            inbox.closed();
+            let tail = stderr.lock().unwrap().trim().to_string();
+            inbox.closed(&tail);
         })
         .ok();
 }
@@ -300,10 +308,10 @@ pub type NotificationHandler = Box<dyn Fn(&str, &Value) + Send + Sync>;
 /// A JSON-RPC 2.0 peer (language servers).
 pub struct Rpc {
     shared: Arc<RpcShared>,
+    framed: Arc<Framed>,
 }
 
 struct RpcShared {
-    framed: std::sync::OnceLock<Arc<Framed>>,
     pending: Pending,
     next_id: AtomicI64,
     on_request: RequestHandler,
@@ -311,7 +319,7 @@ struct RpcShared {
 }
 
 impl Inbox for RpcShared {
-    fn message(&self, message: Value) {
+    fn message(&self, from: &Framed, message: Value) {
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id").cloned();
         match (method, id) {
@@ -321,9 +329,7 @@ impl Inbox for RpcShared {
                     Ok(result) => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
                     Err((code, text)) => serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}),
                 };
-                if let Some(framed) = self.framed.get() {
-                    let _ = framed.send(&reply);
-                }
+                let _ = from.send(&reply);
             }
             (Some(method), None) => {
                 let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -345,10 +351,9 @@ impl Inbox for RpcShared {
         }
     }
 
-    fn closed(&self) {
-        let tail = self.framed.get().map(|f| f.stderr_tail()).unwrap_or_default();
+    fn closed(&self, stderr: &str) {
         for (_, sender) in self.pending.lock().unwrap().drain() {
-            let _ = sender.send(Err(RpcError::Closed(tail.clone())));
+            let _ = sender.send(Err(RpcError::Closed(stderr.to_string())));
         }
     }
 }
@@ -356,7 +361,6 @@ impl Inbox for RpcShared {
 impl Rpc {
     fn shared(on_request: RequestHandler, on_notification: NotificationHandler) -> Arc<RpcShared> {
         Arc::new(RpcShared {
-            framed: std::sync::OnceLock::new(),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             on_request,
@@ -367,19 +371,13 @@ impl Rpc {
     pub fn spawn(spawn: &Spawn, on_request: RequestHandler, on_notification: NotificationHandler) -> io::Result<Rpc> {
         let shared = Self::shared(on_request, on_notification);
         let framed = Framed::spawn(spawn, shared.clone())?;
-        let _ = shared.framed.set(framed);
-        Ok(Rpc { shared })
+        Ok(Rpc { shared, framed })
     }
 
     pub fn over_streams(reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>, on_request: RequestHandler, on_notification: NotificationHandler) -> Rpc {
         let shared = Self::shared(on_request, on_notification);
         let framed = Framed::from_streams(reader, writer, shared.clone());
-        let _ = shared.framed.set(framed);
-        Rpc { shared }
-    }
-
-    fn framed(&self) -> &Arc<Framed> {
-        self.shared.framed.get().expect("framed is set at construction")
+        Rpc { shared, framed }
     }
 
     /// Send a request and wait at most `timeout` for its reply; a timed-out
@@ -389,13 +387,13 @@ impl Rpc {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.shared.pending.lock().unwrap().insert(id, tx);
         let message = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if self.framed().send(&message).is_err() {
+        if self.framed.send(&message).is_err() {
             self.shared.pending.lock().unwrap().remove(&id);
-            return Err(RpcError::Closed(self.framed().stderr_tail()));
+            return Err(RpcError::Closed(self.framed.stderr_tail()));
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(RpcError::Closed(self.framed().stderr_tail())),
+            Ok(Err(_)) => Err(RpcError::Closed(self.framed.stderr_tail())),
             Err(_) => {
                 self.shared.pending.lock().unwrap().remove(&id);
                 let _ = self.notify("$/cancelRequest", serde_json::json!({"id": id}));
@@ -405,19 +403,19 @@ impl Rpc {
     }
 
     pub fn notify(&self, method: &str, params: Value) -> io::Result<()> {
-        self.framed().send(&serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params}))
+        self.framed.send(&serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
     pub fn is_alive(&self) -> bool {
-        self.framed().is_alive()
+        self.framed.is_alive()
     }
 
     pub fn stderr_tail(&self) -> String {
-        self.framed().stderr_tail()
+        self.framed.stderr_tail()
     }
 
     pub fn kill(&self) {
-        self.framed().kill();
+        self.framed.kill();
     }
 }
 
@@ -521,5 +519,23 @@ mod tests {
         // The server is gone: a request fails fast instead of hanging.
         let err = rpc.request("echo", serde_json::json!({}), Duration::from_secs(5)).await.unwrap_err();
         assert!(matches!(err, RpcError::Closed(_) | RpcError::Timeout), "{err:?}");
+    }
+
+    /// A server may ask something the moment it starts. The reply was lost
+    /// when that came before the client had stored its connection, and the
+    /// server waited for it forever.
+    #[test]
+    fn a_request_sent_before_the_client_is_ready_is_answered() {
+        for round in 0..200 {
+            let (client_read, mut server_write) = std::io::pipe().unwrap();
+            let (server_read, client_write) = std::io::pipe().unwrap();
+            write_message(&mut server_write, &serde_json::json!({"jsonrpc": "2.0", "id": round, "method": "early", "params": {}})).unwrap();
+            let rpc = Rpc::over_streams(Box::new(client_read), Box::new(client_write), Box::new(|_, _| Ok(Value::Null)), Box::new(|_, _| {}));
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(read_message(&mut BufReader::new(server_read)).unwrap()));
+            let reply = rx.recv_timeout(Duration::from_secs(30)).expect("no reply").expect("connection closed");
+            assert_eq!(reply["id"], round);
+            drop(rpc);
+        }
     }
 }

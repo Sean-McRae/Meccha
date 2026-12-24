@@ -121,7 +121,7 @@ pub async fn ensure_contract(ctx: &ToolContext, org: &super::OrgState) -> Option
         let id = format!("A{}", i + 1);
         let mut a = Assertion { id: id.clone(), text, scope, ..Default::default() };
         if let Some(cmd) = check {
-            match super::readout::safe_to_run(ctx, &ctx.cwd, &cmd) {
+            match super::readout::safe_to_run(ctx, &ctx.cwd, &cmd).await {
                 Ok(()) => a.sealed = crate::harness::add_sealed_named(&ctx.session_dir, &format!("contract {id}"), &cmd).is_ok(),
                 Err(why) => a.note = format!("its command was not sealed: {why}"),
             }

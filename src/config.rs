@@ -256,16 +256,38 @@ impl ProviderConfig {
     /// The vendor's own hosted API (not a compatible server or proxy): its
     /// defaults are tuned for its models, and it uses replayed thinking.
     pub fn is_first_party(&self) -> bool {
-        let host = self
-            .base_url
-            .split("://")
-            .nth(1)
-            .unwrap_or(&self.base_url)
-            .split(['/', ':'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        ["api.anthropic.com", "api.openai.com"].contains(&host.as_str())
+        ["api.anthropic.com", "api.openai.com"].contains(&url_host(&self.base_url).as_str())
+    }
+
+    /// Whether a key the shell exports under a vendor's standard name may go
+    /// to this address: it is that vendor's own API, or the address the
+    /// shell exports beside the key. A key never goes to another host on a
+    /// guess.
+    fn shell_key_belongs(&self, exported_base_url: Option<&str>) -> bool {
+        let host = url_host(&self.base_url);
+        let vendor = match self.protocol {
+            Protocol::Anthropic => "api.anthropic.com",
+            Protocol::Openai => "api.openai.com",
+        };
+        host == vendor || exported_base_url.is_some_and(|url| url_host(url) == host)
+    }
+
+    /// The key set for one server is not another's: after the address moved
+    /// to a different host, forget it (and a vendor's standard variable that
+    /// does not belong there). True when there was one to forget.
+    pub fn forget_key_of(&mut self, previous: &str) -> bool {
+        let standard = self.api_key_env.as_deref().is_some_and(|e| matches!(e, "ANTHROPIC_API_KEY" | "OPENAI_API_KEY"));
+        let own = match self.protocol {
+            Protocol::Anthropic => "ANTHROPIC_API_KEY",
+            Protocol::Openai => "OPENAI_API_KEY",
+        };
+        let fits = url_host(&self.base_url) == url_host(previous) && !(standard && self.api_key_env.as_deref() != Some(own));
+        if fits || (self.api_key.is_none() && self.api_key_env.is_none()) {
+            return false;
+        }
+        self.api_key = None;
+        self.api_key_env = self.shell_key_belongs(None).then(|| own.to_string());
+        self.api_key_env.is_none()
     }
 
     /// Whether Anthropic-protocol requests carry `cache_control` breakpoints.
@@ -410,13 +432,37 @@ pub struct AppConfigFile {
     pub daemon: Option<serde_json::Value>,
     /// Native browser settings (`crate::browser::LaunchConfig::from_sources`:
     /// chrome_path, headless, profile_dir, data_dir, extra_args, ...), kept as
-    /// raw JSON. The `PYRIS_*` environment variables win over it.
+    /// raw JSON. The `MECCHA_BROWSER_*` environment variables win over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<serde_json::Value>,
     /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
     /// object, kept as raw JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polish: Option<serde_json::Value>,
+    /// Keys this version does not know (a typo, a misplaced setting, a
+    /// newer version's): kept when the file is saved, named at startup.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AppConfigFile {
+    /// One line per key of the file that does nothing, and where it goes
+    /// when that is known.
+    pub fn problems(&self) -> Vec<String> {
+        let provider = serde_json::to_value(ProviderConfig::default()).unwrap_or_default();
+        // Fields left out of a default config when unset.
+        let unset = ["api_key", "api_key_env", "small_model", "auth", "context_window", "profile", "pricing", "headers", "effort", "temperature", "top_p", "max_retries", "prompt_cache"];
+        self.unknown
+            .keys()
+            .map(|key| {
+                if provider.get(key).is_some() || unset.contains(&key.as_str()) {
+                    format!("config.json: \"{key}\" does nothing here · it belongs under \"provider\"")
+                } else {
+                    format!("config.json: \"{key}\" is not a setting Meccha knows · it does nothing")
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -435,20 +481,7 @@ pub struct ResolvedProvider {
     pub source: String,
 }
 
-pub fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub fn config_dir() -> PathBuf {
-    if let Ok(custom) = env::var("MECCHA_CONFIG_DIR") {
-        if !custom.trim().is_empty() {
-            return PathBuf::from(custom);
-        }
-    }
-    dirs::config_dir()
-        .unwrap_or_else(|| home_dir().join(".config"))
-        .join(APP_NAME)
-}
+pub use meccha_browser::host::{config_dir, home_dir};
 
 pub fn config_file() -> PathBuf {
     config_dir().join("config.json")
@@ -512,81 +545,115 @@ pub fn update_app_config_at(path: &Path, change: impl FnOnce(&mut AppConfigFile)
     save_app_config_at(path, &config)
 }
 
+/// The host of an address, lower case (`""` when there is none).
+pub fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or("").to_ascii_lowercase(),
+        None => host.split(':').next().unwrap_or("").to_ascii_lowercase(),
+    }
+}
+
+/// A server address Meccha can send to, or what is wrong with it.
+pub fn check_base_url(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()));
+    match parsed {
+        Some(_) => Ok(()),
+        None => Err(anyhow!("\"{}\" is not a server address; it starts with http:// or https://, like http://localhost:11434/v1", url.trim())),
+    }
+}
+
 fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// The provider to use. In order, later ones winning: built-in defaults,
+/// the vendor variables the shell exports, `config.json`, `MECCHA_*`, and
+/// the command line. A config file that does not parse is an error: running
+/// on defaults would quietly drop the server, the permission mode and every
+/// other setting in it.
 pub fn resolve_provider(overrides: &ProviderOverrides) -> Result<ResolvedProvider> {
-    let app = load_app_config().unwrap_or_default();
-    let mut source = "built-in";
+    resolve_provider_from(load_app_config()?.provider, overrides, &non_empty_env)
+}
 
-    let mut cfg = if let Some(provider) = app.provider {
+fn resolve_provider_from(configured: Option<ProviderConfig>, overrides: &ProviderOverrides, env: &dyn Fn(&str) -> Option<String>) -> Result<ResolvedProvider> {
+    let mut source = "built-in";
+    let forced_protocol: Option<Protocol> = env("MECCHA_PROTOCOL").and_then(|v| v.parse().ok());
+    // A protocol forced for this run that is not the saved server's asks for
+    // another server altogether.
+    let configured = configured.filter(|c| forced_protocol.is_none_or(|p| p == c.protocol));
+    let mut cfg = if let Some(mut provider) = configured {
         source = "config";
-        provider
-    } else if non_empty_env("ANTHROPIC_BASE_URL").is_none()
-        && non_empty_env("OPENAI_BASE_URL").is_none()
-    {
-        ProviderConfig::default()
-    } else {
-        source = "env";
-        // Start from the protocol implied by the environment.
-        if non_empty_env("ANTHROPIC_BASE_URL").is_some() {
-            ProviderConfig {
-                protocol: Protocol::Anthropic,
-                api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
-                ..ProviderConfig::default()
+        let (base, tokens): (_, &[(&str, Option<&str>)]) = match provider.protocol {
+            Protocol::Anthropic => ("ANTHROPIC_BASE_URL", &[("ANTHROPIC_AUTH_TOKEN", Some("bearer")), ("ANTHROPIC_API_KEY", None)]),
+            Protocol::Openai => ("OPENAI_BASE_URL", &[("OPENAI_API_KEY", None)]),
+        };
+        let has_key = provider.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
+            || provider.api_key_env.as_ref().is_some_and(|name| env(name).is_some());
+        let wants_key = !provider.auth.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("none"));
+        if !has_key && wants_key && provider.shell_key_belongs(env(base).as_deref()) {
+            if let Some((token, auth)) = tokens.iter().find_map(|(name, auth)| env(name).map(|t| (t, *auth))) {
+                provider.api_key = Some(token);
+                provider.api_key_env = None;
+                if let Some(auth) = auth {
+                    provider.auth = Some(auth.to_string());
+                }
             }
-        } else {
-            ProviderConfig {
-                protocol: Protocol::Openai,
+        }
+        provider
+    } else {
+        // Anthropic wins when both are exported, unless MECCHA_PROTOCOL
+        // explicitly asks for OpenAI.
+        let protocol = forced_protocol.unwrap_or(match (env("ANTHROPIC_BASE_URL"), env("OPENAI_BASE_URL")) {
+            (None, Some(_)) => Protocol::Openai,
+            _ => Protocol::Anthropic,
+        });
+        let mut cfg = match protocol {
+            Protocol::Anthropic => ProviderConfig { protocol, ..ProviderConfig::default() },
+            Protocol::Openai => ProviderConfig {
+                protocol,
                 base_url: "https://api.openai.com/v1".to_string(),
                 api_key_env: Some("OPENAI_API_KEY".to_string()),
                 model: "default".to_string(),
                 ..ProviderConfig::default()
+            },
+        };
+        if forced_protocol.is_some() {
+            source = "env";
+        }
+        match protocol {
+            Protocol::Anthropic => {
+                if let Some(url) = env("ANTHROPIC_BASE_URL") {
+                    cfg.base_url = url;
+                    source = "env";
+                    if let Some(token) = env("ANTHROPIC_AUTH_TOKEN") {
+                        cfg.api_key = Some(token);
+                        cfg.api_key_env = None;
+                        cfg.auth = Some("bearer".to_string());
+                    }
+                    if let Some(model) = env("ANTHROPIC_MODEL") {
+                        cfg.model = model;
+                    }
+                    if let Some(small) = env("ANTHROPIC_SMALL_FAST_MODEL") {
+                        cfg.small_model = Some(small);
+                    }
+                }
+            }
+            Protocol::Openai => {
+                if let Some(url) = env("OPENAI_BASE_URL") {
+                    cfg.base_url = url;
+                    source = "env";
+                }
+                if let Some(model) = env("OPENAI_MODEL") {
+                    cfg.model = model;
+                }
             }
         }
+        cfg
     };
-
-    // Standard provider environment. Anthropic wins when both are exported,
-    // unless MECCHA_PROTOCOL explicitly asks for OpenAI.
-    let forced_protocol = non_empty_env("MECCHA_PROTOCOL").and_then(|v| v.parse().ok());
-    if let Some(protocol) = forced_protocol {
-        cfg.protocol = protocol;
-        source = "env";
-    }
-    if cfg.protocol == Protocol::Anthropic && non_empty_env("ANTHROPIC_BASE_URL").is_some() {
-        if let Some(url) = non_empty_env("ANTHROPIC_BASE_URL") {
-            cfg.base_url = url;
-            source = "env";
-        }
-        if let Some(token) = non_empty_env("ANTHROPIC_AUTH_TOKEN") {
-            cfg.api_key = Some(token);
-            cfg.api_key_env = None;
-            cfg.auth = Some("bearer".to_string());
-        } else if let Some(token) = non_empty_env("ANTHROPIC_API_KEY") {
-            cfg.api_key = Some(token);
-            cfg.api_key_env = None;
-        }
-        if let Some(model) = non_empty_env("ANTHROPIC_MODEL") {
-            cfg.model = model;
-        }
-        if let Some(small) = non_empty_env("ANTHROPIC_SMALL_FAST_MODEL") {
-            cfg.small_model = Some(small);
-        }
-    } else if cfg.protocol == Protocol::Openai {
-        if let Some(url) = non_empty_env("OPENAI_BASE_URL") {
-            cfg.base_url = url;
-            source = "env";
-        }
-        if let Some(token) = non_empty_env("OPENAI_API_KEY") {
-            cfg.api_key = Some(token);
-            cfg.api_key_env = None;
-        }
-        if let Some(model) = non_empty_env("OPENAI_MODEL") {
-            cfg.model = model;
-        }
-    }
-    if let Some(model) = non_empty_env("MECCHA_MODEL") {
+    if let Some(model) = env("MECCHA_MODEL") {
         cfg.model = model;
     }
 
@@ -595,7 +662,11 @@ pub fn resolve_provider(overrides: &ProviderOverrides) -> Result<ResolvedProvide
         source = "cli";
     }
     if let Some(base_url) = &overrides.base_url {
-        cfg.base_url = base_url.clone();
+        let previous = std::mem::replace(&mut cfg.base_url, base_url.clone());
+        // The key written in config.json is that server's, not this one's.
+        if url_host(&previous) != url_host(base_url) {
+            cfg.api_key = None;
+        }
         source = "cli";
         // A URL passed on the CLI belongs to the selected protocol; reset a
         // stale config-file auth style when switching protocols.
@@ -625,7 +696,8 @@ pub fn resolve_provider(overrides: &ProviderOverrides) -> Result<ResolvedProvide
     if cfg.model.trim().is_empty() {
         return Err(anyhow!("provider model is empty"));
     }
-    cfg.base_url = cfg.base_url.trim_end_matches('/').to_string();
+    check_base_url(&cfg.base_url)?;
+    cfg.base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
     Ok(ResolvedProvider {
         config: cfg,
         source: source.to_string(),
@@ -676,6 +748,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keys_that_do_nothing_are_named_and_kept_when_the_file_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"base_url": "http://localhost:1", "api_key_env": "K", "themee": "dark", "theme": "light"}"#).unwrap();
+        let config = load_app_config_at(&path).unwrap();
+        let problems = config.problems();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("\"base_url\" does nothing here · it belongs under \"provider\"")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("\"api_key_env\"") && p.contains("provider")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("\"themee\" is not a setting")), "{problems:?}");
+        update_app_config_at(&path, |c| c.theme = Some("dark".into())).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((saved["themee"].as_str(), saved["theme"].as_str()), (Some("dark"), Some("dark")), "{saved}");
+        assert!(AppConfigFile::default().problems().is_empty());
+    }
+
+    /// Every way a key could reach a server it was not given for.
+    #[test]
+    fn a_key_goes_only_to_the_server_it_belongs_to() {
+        let shell = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let server = |protocol, url: &str, key: Option<&str>| ProviderConfig { protocol, base_url: url.into(), api_key: key.map(Into::into), api_key_env: None, ..ProviderConfig::default() };
+        let none = ProviderOverrides::default();
+        let resolve = |cfg: Option<ProviderConfig>, over: &ProviderOverrides, env: &dyn Fn(&str) -> Option<String>| {
+            let c = resolve_provider_from(cfg, over, env).unwrap().config;
+            let key = c.api_key.clone().or_else(|| c.api_key_env.as_ref().and_then(|n| env(n)));
+            (c.base_url, key)
+        };
+        let both = shell(&[("OPENAI_API_KEY", "shell-openai"), ("ANTHROPIC_API_KEY", "shell-anthropic")]);
+        let own = |url: &str, key: &str| (url.to_string(), Some(key.to_string()));
+
+        // The saved server keeps its saved key, and gets no other.
+        let gateway = server(Protocol::Openai, "https://gw.example/v1", Some("saved"));
+        assert_eq!(resolve(Some(gateway.clone()), &none, &both), own("https://gw.example/v1", "saved"));
+        assert_eq!(resolve(Some(server(Protocol::Openai, "https://gw.example/v1", None)), &none, &both), ("https://gw.example/v1".into(), None));
+        assert_eq!(resolve(Some(server(Protocol::Anthropic, "https://gw.example", None)), &none, &both), ("https://gw.example".into(), None));
+        // A look-alike host is not the vendor.
+        assert_eq!(resolve(Some(server(Protocol::Openai, "https://api.openai.com.evil.example/v1", None)), &none, &both).1, None);
+        // The vendor's own API takes the vendor's variable, as does the
+        // address exported beside the key.
+        assert_eq!(resolve(Some(server(Protocol::Openai, "https://api.openai.com/v1", None)), &none, &both).1.as_deref(), Some("shell-openai"));
+        let exported = shell(&[("OPENAI_API_KEY", "shell-openai"), ("OPENAI_BASE_URL", "https://gw.example/v1/")]);
+        assert_eq!(resolve(Some(server(Protocol::Openai, "https://gw.example/v1", None)), &none, &exported).1.as_deref(), Some("shell-openai"));
+        // The saved address wins over the shell's; the shell's serves when
+        // nothing is saved.
+        let other = shell(&[("ANTHROPIC_BASE_URL", "https://other.example"), ("ANTHROPIC_AUTH_TOKEN", "other-token")]);
+        assert_eq!(resolve(Some(server(Protocol::Anthropic, "https://mine.example", Some("saved"))), &none, &other), own("https://mine.example", "saved"));
+        assert_eq!(resolve(None, &none, &other), own("https://other.example", "other-token"));
+        // Another address for one run does not take the saved key along.
+        let elsewhere = ProviderOverrides { base_url: Some("https://elsewhere.example/v1".into()), ..Default::default() };
+        assert_eq!(resolve(Some(gateway.clone()), &elsewhere, &shell(&[])).1, None);
+        let same = ProviderOverrides { base_url: Some("https://gw.example/v2".into()), ..Default::default() };
+        assert_eq!(resolve(Some(gateway.clone()), &same, &shell(&[])).1.as_deref(), Some("saved"));
+
+        // Saving another address forgets the old server's key.
+        let mut moved = gateway.clone();
+        moved.base_url = "https://new.example/v1".into();
+        assert!(moved.forget_key_of(&gateway.base_url));
+        assert_eq!((moved.api_key, moved.api_key_env), (None, None));
+        let mut fresh = ProviderConfig { protocol: Protocol::Openai, base_url: "https://new.example/v1".into(), ..ProviderConfig::default() };
+        assert!(fresh.forget_key_of(&ProviderConfig::default().base_url), "a new server never starts with the Anthropic variable");
+        assert_eq!(fresh.api_key_env, None);
+        let mut openai = ProviderConfig { protocol: Protocol::Openai, base_url: "https://api.openai.com/v1".into(), ..ProviderConfig::default() };
+        assert!(!openai.forget_key_of(&ProviderConfig::default().base_url));
+        assert_eq!(openai.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+        let mut port = ProviderConfig { base_url: "https://gw.example:8443/v1".into(), ..gateway.clone() };
+        assert!(!port.forget_key_of(&gateway.base_url));
+        assert_eq!(port.api_key.as_deref(), Some("saved"));
+    }
+
+    #[test]
+    fn an_address_that_cannot_work_is_refused_with_an_example() {
+        for bad in ["notaurl", "localhost:1234", "ftp://x", "http://", "", "https:// spaced"] {
+            let err = check_base_url(bad).unwrap_err().to_string();
+            assert!(err.contains("http://"), "{bad}: {err}");
+        }
+        for good in ["http://localhost:11434/v1", "https://api.openai.com/v1", "http://[::1]:8080"] {
+            check_base_url(good).unwrap();
+        }
+        assert_eq!(url_host("http://user:pw@[::1]:80/x"), "::1");
+        assert_eq!(url_host("https://API.OpenAI.com:443/v1"), "api.openai.com");
+    }
+
+    #[test]
     fn permission_mode_aliases() {
         assert_eq!(
             "accept-edits".parse::<PermissionMode>().unwrap(),
@@ -692,14 +847,14 @@ mod tests {
     fn endpoints_are_built_from_base_urls() {
         let mut c = ProviderConfig {
             protocol: Protocol::Anthropic,
-            base_url: "http://192.168.68.76:8731".to_string(),
+            base_url: "http://192.168.1.20:8731".to_string(),
             ..ProviderConfig::default()
         };
-        assert_eq!(c.endpoint(), "http://192.168.68.76:8731/v1/messages");
-        assert_eq!(c.models_endpoint(), "http://192.168.68.76:8731/v1/models");
+        assert_eq!(c.endpoint(), "http://192.168.1.20:8731/v1/messages");
+        assert_eq!(c.models_endpoint(), "http://192.168.1.20:8731/v1/models");
         c.protocol = Protocol::Openai;
-        c.base_url = "http://192.168.68.76:8731/v1".to_string();
-        assert_eq!(c.endpoint(), "http://192.168.68.76:8731/v1/chat/completions");
+        c.base_url = "http://192.168.1.20:8731/v1".to_string();
+        assert_eq!(c.endpoint(), "http://192.168.1.20:8731/v1/chat/completions");
         c.base_url = "http://localhost:11434".to_string();
         assert_eq!(c.endpoint(), "http://localhost:11434/v1/chat/completions");
     }

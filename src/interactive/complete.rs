@@ -37,13 +37,13 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),
     ("Context & memory", "/compact", "Summarize history to free context"),
-    ("Context & memory", "/memory [index|open|search|consolidate|inbox|adopt]", "Memory files, index, registers, and search"),
+    ("Context & memory", "/memory [index|open|search|consolidate|inbox|credit|adopt]", "Memory files, index, registers, and search"),
     ("Context & memory", "/cost", "Show token usage for this session"),
     ("Code", "/diff [mission|since <ref>|<path>]", "Show the working-tree diff, or a mission's changes"),
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
     ("Code", "/ux [focus]", "Audit the interface with the ux-reviewer"),
     ("Code", "/init", "Create or update MECCHA.md for this repo"),
-    ("Code", "/undo", "Revert the last file change"),
+    ("Code", "/undo [force]", "Revert the last file change, unless the file changed since"),
     ("Code", "/rewind [n]", "Go back to an earlier prompt (conversation, code, or both)"),
     ("Code", "/checkpoints", "List file changes by prompt"),
     ("Workflow", "/workflow", "Show the optional workflow stations"),
@@ -1084,6 +1084,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("\\⏎ or ctrl+j", "for newline"),
         ("↑↓", "for history"),
         ("ctrl+z", "to suspend"),
+        ("ctrl+g", "for what needs you"),
     ];
     let right: &[(&str, &str)] = &[
         ("shift+tab", "to cycle modes"),
@@ -1093,6 +1094,7 @@ pub(crate) fn shortcuts_panel(width: usize, color: bool) -> Vec<String> {
         ("esc twice", "to clear input"),
         ("ctrl+c twice", "to exit"),
         ("/copy", "to copy an answer"),
+        ("↓", "for running agents"),
     ];
     let cell = |(key, action): &(&str, &str)| {
         format!(
@@ -1754,7 +1756,7 @@ impl ConditionalEventHandler for KeyHandler {
                 state.exit_armed = false;
                 state.esc_armed = false;
                 state.show_shortcuts = false;
-                if crate::attention::oldest().is_none() {
+                if crate::attention::oldest().is_none() && crate::attention::waiting_decisions().is_empty() {
                     state.nothing_needs_you = true;
                     arm_expiry(shared, &mut state);
                     return Some(Cmd::Repaint);
@@ -1885,7 +1887,7 @@ fn swallow_sequence_tail(shared: &Shared, evt: &Event) -> Option<Cmd> {
 }
 
 /// How long `Press ctrl+c again to exit` and `Press esc again to clear`
-/// stay on the footer (Claude Code clears its hint after about as long).
+/// stay on the footer.
 pub(crate) const ARMED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Schedule the expiry of the press-again hint that was just armed.
@@ -2336,7 +2338,7 @@ mod tests {
     fn subcommand_tables_match_usage_and_signatures() {
         assert_eq!(
             subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
-            "/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]"
+            "/memory [index|open|search <words>|consolidate|inbox|credit|adopt <skill>]"
         );
         // Every literal in a registry signature's `a|b|c` list has a row in
         // the dispatcher's table, so the two cannot drift apart.

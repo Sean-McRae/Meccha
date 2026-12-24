@@ -67,9 +67,8 @@ pub(crate) fn secs_between(from: &str, to: &str) -> Option<i64> {
 
 /// Run git in `dir`; stdout on success.
 pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
+    let out = crate::security::gitcfg::command(dir)
+        .args(crate::security::gitcfg::args(args))
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .output()

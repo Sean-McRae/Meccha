@@ -304,7 +304,7 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
-    /// What needs you across the daemon's missions
+    /// What needs you: this project's missions, and the daemon's
     #[command(after_help = INBOX_EXAMPLES)]
     Inbox {
         /// Print machine-readable JSON
@@ -339,31 +339,25 @@ pub enum CliCommand {
         json: bool,
     },
     /// Answer a mission's question (an option label or your own words)
-    #[command(after_help = INBOX_EXAMPLES)]
+    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha answer [MISSION] <QUESTION> <ANSWER>...")]
     Answer {
-        /// Mission id (or prefix)
-        mission: String,
-        /// Question id (Q3)
-        question: String,
-        /// The answer
-        #[arg(required = true, num_args = 1..)]
-        answer: Vec<String>,
+        /// The question (Q3) and the answer; a mission id (or prefix) goes first when more than one mission asks
+        #[arg(required = true, num_args = 2.., value_name = "QUESTION ANSWER")]
+        words: Vec<String>,
     },
     /// Approve an action a mission held for you (it runs once)
-    #[command(after_help = INBOX_EXAMPLES)]
+    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha approve [MISSION] <ACTION>")]
     Approve {
-        /// Mission id (or prefix)
-        mission: String,
-        /// Held action id (H1)
-        held: String,
+        /// The held action's id (or prefix), after its mission's when more than one holds something
+        #[arg(required = true, num_args = 1..=2, value_name = "ACTION")]
+        ids: Vec<String>,
     },
     /// Deny an action a mission held for you
-    #[command(after_help = INBOX_EXAMPLES)]
+    #[command(after_help = INBOX_EXAMPLES, override_usage = "meccha deny [MISSION] <ACTION>")]
     Deny {
-        /// Mission id (or prefix)
-        mission: String,
-        /// Held action id (H1)
-        held: String,
+        /// The held action's id (or prefix), after its mission's when more than one holds something
+        #[arg(required = true, num_args = 1..=2, value_name = "ACTION")]
+        ids: Vec<String>,
     },
     /// Measure the harness offline: mined, curated and canary tasks
     #[command(after_help = BENCH_EXAMPLES)]
@@ -548,7 +542,7 @@ Examples:
 
 const SET_PROVIDER_EXAMPLES: &str = "\
 Examples:
-  meccha config set-provider --base-url http://127.0.0.1:8731 --model crucible
+  meccha config set-provider --base-url http://127.0.0.1:8731 --model my-model
   meccha config set-provider --protocol openai --base-url http://localhost:11434/v1
   meccha config set-provider --api-key-env ANTHROPIC_API_KEY";
 
@@ -562,10 +556,11 @@ Examples:
 
 const INBOX_EXAMPLES: &str = "\
 Examples:
-  meccha inbox                            What needs you across missions
-  meccha answer 3f2a Q3 SQLite            Answer a question (an option or your own words)
-  meccha approve a81b H1                  Run a held action once
-  meccha deny a81b H1                     Refuse it";
+  meccha inbox                            What needs you, here and in the daemon's missions
+  meccha answer Q3 SQLite                 Answer a question (an option or your own words)
+  meccha answer 3f2a Q3 SQLite            The same when two missions have a Q3
+  meccha approve h3f2                     Run a held action once (its id, or the start of it)
+  meccha deny h3f2                        Refuse it";
 
 const BENCH_EXAMPLES: &str = "\
 Examples:

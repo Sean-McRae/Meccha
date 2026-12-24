@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>keypoll</title>
+<style>body { margin: 0; background: #111; color: #eee; font: 14px monospace; } #log { padding: 16px; }</style>
+<div id="log">0 presses seen by the frame poller</div>
+<script>
+  // An emulator-style input model: keydown/keyup only set a state map, and a
+  // requestAnimationFrame loop SAMPLES that map once per frame. A press whose
+  // keyup arrives in the same frame as its keydown is never seen. Counts land
+  // in window.__meccha and the DOM.
+  const down = {};
+  window.__meccha = { seen: 0, events: 0 };
+  window.addEventListener('keydown', (e) => { if (e.isTrusted) { down[e.key] = true; window.__meccha.events++; } }, true);
+  window.addEventListener('keyup', (e) => { if (e.isTrusted) { down[e.key] = false; } }, true);
+  let wasDown = false;
+  function tick() {
+    const now = !!down['z'];
+    if (now && !wasDown) { window.__meccha.seen++; document.getElementById('log').textContent = window.__meccha.seen + ' presses seen by the frame poller'; }
+    wasDown = now;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>

@@ -1513,7 +1513,8 @@ pub async fn run_check_command(cwd: &Path, command: &str, timeout_secs: u64, cal
             }
             observation.exit_code = output.status.code();
             observation.is_error = observation.exit_code != Some(0);
-            observation.excerpt = evidence::tail_excerpt(&text, 1_500);
+            // Kept in the ledger and shown to the auditor.
+            observation.excerpt = evidence::tail_excerpt(&crate::security::redacted(text), 1_500);
         }
         Ok(Err(err)) => {
             observation.is_error = true;

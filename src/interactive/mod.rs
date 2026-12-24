@@ -1,7 +1,7 @@
 //! Interactive terminal session: line editing, streaming output, permission and
 //! question prompts, and slash commands.
 
-use crate::agent::{estimate_tokens, Agent, AgentEvent};
+use crate::agent::{Agent, AgentEvent};
 use crate::config::{PermissionMode, VERSION};
 use crate::evolve;
 use crate::permissions::permission_target;
@@ -23,7 +23,6 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -66,6 +65,15 @@ use polish_ui::*;
 /// Run one model turn with the live renderer. Returns true when the user
 /// interrupted it.
 pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: bool, color: bool) -> bool {
+    // Commands and skills start turns too: a provider that cannot work
+    // would only fail this one, so connect one first.
+    if crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source).is_some() && picker_available() {
+        if !connect_provider(agent, Some("Connect a provider to run this"), color).await {
+            out_note("Not sent · no provider is connected", color);
+            return false;
+        }
+        write_out("\n");
+    }
     let (tx, rx) = unbounded_channel();
     let opts = RenderOptions {
         format: OutputFormat::Text,
@@ -373,7 +381,7 @@ fn placeholder(turn: usize, file: Option<&str>, workspace: Workspace, problem: O
 
 /// Context warning shown on the footer only when auto-compaction is near.
 fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
-    let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+    let estimate = agent.estimate_request_tokens();
     let used = estimate as f64 / agent.runtime.window().max(1) as f64;
     let left = (((0.8 - used) / 0.8) * 100.0).clamp(0.0, 100.0).round() as usize;
     if left > 20 {
@@ -570,6 +578,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                     erase_up(rows);
                 }
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
+                keep_history(&mut editor, &history_path);
                 let shown = override_line.unwrap_or(trimmed_raw);
                 let expanded = expand_pastes(&shown);
                 let trimmed = expanded.as_str();
@@ -651,7 +660,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 turn += 1;
                 strip_due = true;
                 // Messages queued after the model's last step run next, as
-                // their own turn (Claude Code style). After an interrupt they
+                // their own turn. After an interrupt they
                 // return to the composer with any unsent draft instead.
                 loop {
                     let (queued, draft) = crate::input::take_leftover();
@@ -770,7 +779,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
             }
         }
     }
-    let _ = editor.save_history(&history_path);
+    keep_history(&mut editor, &history_path);
     let end = agent
         .runtime
         .hooks
@@ -792,6 +801,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     }
     // Say how to come back: sessions persist, which a new user can't know.
     crate::input::set_exit_note(None);
+    agent.save_unsaved();
     if let Some(line) = session_saved_line(&agent, false, color) {
         write_out(&format!("\n{line}\n"));
     }
@@ -802,6 +812,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     }
 }
 
+/// Add this session's new prompts to the history file, after those other
+/// terminals added meanwhile. Done as each is sent, so a session that is
+/// killed keeps its own.
+fn keep_history(editor: &mut Editor<MecchaHelper, DefaultHistory>, path: &Path) {
+    let _ = editor.append_history(path);
+}
+
 /// `  Session saved · meccha -r <id> · 12k tokens`, printed on every way
 /// out of the REPL once the session has messages.
 /// `turn_starting`: a prompt is about to be added, so count it as saved.
@@ -810,6 +827,10 @@ fn session_saved_line(agent: &Agent, turn_starting: bool, color: bool) -> Option
         return None;
     }
     let id: String = agent.session_id.chars().take(8).collect();
+    if let Some(why) = &agent.unsaved {
+        let line = format!("Session not fully saved: {why} · meccha -r {id} has it up to that point");
+        return Some(format!("  {}", theme::paint_hex(theme::WARNING, &line, color)));
+    }
     let tokens = agent.state.total_usage().total();
     let mut line = format!("Session saved · meccha -r {id}");
     if tokens > 0 {
@@ -825,7 +846,7 @@ fn remember(agent: &mut Agent, lesson: &str, color: bool) {
         write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a lesson after #, e.g. # run tests with cargo nextest", color)], color));
         return;
     }
-    match evolve::record_lesson(&agent.runtime.cwd, lesson) {
+    match evolve::record_lesson_in(&agent.runtime.cwd, lesson, &agent.session_id, &agent.state.memory) {
         Ok(_) => {
             agent
                 .system_prompt

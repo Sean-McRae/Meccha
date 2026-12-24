@@ -4,9 +4,10 @@
 
 use super::{ToolContext, ToolOutcome};
 use crate::research::backends::{self, BackendKind, Method, Outcome};
+use crate::research::chain::{self, Pace, Report};
 use crate::research::cache::{self, PageDecision, PageEntry, SearchEntry};
-use crate::research::rank::{self, Ranked, SearchHit};
-use crate::research::{self, chunks, citations, html, pdf, registry, ResearchConfig};
+use crate::research::rank::{self, Ranked};
+use crate::research::{self, chunks, citations, html, pdf, registry, ResearchConfig, SearchQuery};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -26,19 +27,21 @@ const MAX_BODY: usize = 10 * 1024 * 1024;
 /// the earlier results instead of searching again.
 const DEDUPE_WINDOW: Duration = Duration::from_secs(30 * 60);
 const DEDUPE_SIMILARITY: f64 = 0.8;
-const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+/// Least time between two requests to an endpoint made for agents, which
+/// expects a few a second (`min_interval_ms` holds for the others).
+const AGENT_ENDPOINT_INTERVAL: Duration = Duration::from_millis(400);
 
 fn meccha_ua() -> String {
     format!("Meccha/{} (terminal coding agent)", crate::config::VERSION)
 }
 
-fn search_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15))
-        .user_agent(BROWSER_UA)
-        .build()
-        .map_err(|e| format!("Cannot build HTTP client: {e}"))
+fn search_client(kind: Option<BackendKind>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).user_agent(meccha_ua());
+    if kind == Some(BackendKind::Exa) {
+        // Its keyless access is documented for IPv4 connections only.
+        builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    }
+    builder.build().map_err(|e| format!("Cannot build HTTP client: {e}"))
 }
 
 /// Hosts equal apart from a leading `www.`.
@@ -74,6 +77,16 @@ fn fetch_client() -> Result<reqwest::Client, String> {
 }
 
 // ── WebSearch ───────────────────────────────────────────────────────────
+
+/// The error for a search without results. Only an engine that answered
+/// says anything about the query.
+fn nothing_found(report: &crate::research::chain::Report) -> String {
+    let tried = if report.problems.is_empty() { String::new() } else { format!(" ({})", report.problems.join("; ")) };
+    if report.answered == 0 {
+        return format!("WebSearch got no answer from any search engine{tried}. This says nothing about the query: the engines, or the network, could not be reached just now. Retry the same search shortly, or WebFetch a known source directly.");
+    }
+    format!("WebSearch found no results{tried}. Try shorter, broader terms, or WebFetch a known source directly (official docs, docs.rs/<crate>, pypi.org/project/<name>, the project's GitHub).")
+}
 
 struct RecentSearch {
     root: String,
@@ -112,35 +125,37 @@ fn with_note(output: &str, note: &str) -> String {
     }
 }
 
-struct ChainReport {
-    lists: Vec<Vec<SearchHit>>,
-    used: Vec<String>,
-    problems: Vec<String>,
-}
-
-async fn query_backend(client: &reqwest::Client, kind: BackendKind, query: &str, cfg: &ResearchConfig) -> Outcome {
-    let wait = {
-        let mut health = backends::health().lock().unwrap_or_else(|p| p.into_inner());
-        health.reserve(kind, Instant::now(), Duration::from_millis(cfg.min_interval_ms))
+/// Ask one backend, keeping requests to it apart, and record its health.
+async fn query_backend(kind: BackendKind, search: &SearchQuery, cfg: &ResearchConfig) -> Outcome {
+    let client = match search_client(Some(kind)) {
+        Ok(client) => client,
+        Err(_) => return Outcome::Failed("no HTTP client".into()),
     };
+    let request = backends::build_request(kind, search, cfg);
+    let interval = match kind {
+        BackendKind::Exa | BackendKind::Parallel | BackendKind::You | BackendKind::Firecrawl => AGENT_ENDPOINT_INTERVAL.min(Duration::from_millis(cfg.min_interval_ms)),
+        _ => Duration::from_millis(cfg.min_interval_ms),
+    };
+    let wait = backends::health().lock().unwrap_or_else(|p| p.into_inner()).reserve(kind, Instant::now(), interval);
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
-    let request = backends::build_request(kind, query, cfg);
-    let outcome = send_search(client, &request, kind).await;
+    let (mut outcome, mut retry_after) = send_search(&client, &request, kind).await;
     // DuckDuckGo's lite page is a second layout of the same backend: worth
     // one try when the main page parsed to nothing (not when blocked).
     if kind == BackendKind::DuckDuckGo && outcome == Outcome::Empty {
-        let lite = backends::Request {
-            url: request.url.replace("html.duckduckgo.com/html/", "lite.duckduckgo.com/lite/"),
-            ..request
-        };
-        return send_search(client, &lite, kind).await;
+        let lite = backends::Request { url: request.url.replace("html.duckduckgo.com/html/", "lite.duckduckgo.com/lite/"), ..request };
+        (outcome, retry_after) = send_search(&client, &lite, kind).await;
     }
+    backends::health()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .record(kind, &outcome, retry_after, Instant::now(), backends::random_jitter());
     outcome
 }
 
-async fn send_search(client: &reqwest::Client, request: &backends::Request, kind: BackendKind) -> Outcome {
+/// The answer, and how long the service asked to be left alone.
+async fn send_search(client: &reqwest::Client, request: &backends::Request, kind: BackendKind) -> (Outcome, Option<Duration>) {
     let mut builder = match &request.method {
         Method::Get => client.get(&request.url),
         Method::Post(body) => client.post(&request.url).json(body),
@@ -148,65 +163,22 @@ async fn send_search(client: &reqwest::Client, request: &backends::Request, kind
     for (name, value) in &request.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
-    if kind == BackendKind::Arxiv || kind == BackendKind::Marginalia {
-        builder = builder.header(reqwest::header::USER_AGENT, meccha_ua());
-    }
-    match builder.timeout(Duration::from_secs(12)).send().await {
-        Err(err) if err.is_timeout() => Outcome::Failed("timed out".into()),
-        Err(err) if err.is_connect() => Outcome::Failed("could not connect".into()),
-        Err(_) => Outcome::Failed("request failed".into()),
+    match builder.send().await {
+        Err(err) if err.is_timeout() => (Outcome::Failed("timed out".into()), None),
+        Err(err) if err.is_connect() => (Outcome::Failed("could not connect".into()), None),
+        Err(_) => (Outcome::Failed("request failed".into()), None),
         Ok(response) => {
             let status = response.status().as_u16();
+            let retry_after = header_value(&response, reqwest::header::RETRY_AFTER).and_then(|v| v.trim().parse().ok()).map(Duration::from_secs);
             let body = response.text().await.unwrap_or_default();
-            backends::classify(kind, status, &body)
+            (backends::classify(kind, status, &body), retry_after)
         }
     }
 }
 
-/// Try backends in order, two at a time, until two have answered or the
-/// chain is exhausted. Cooling-down backends are skipped.
-async fn run_chain(client: &reqwest::Client, cfg: &ResearchConfig, query: &str) -> ChainReport {
-    let chain = backends::chain(cfg, backends::looks_paper_query(query));
-    let mut report = ChainReport { lists: Vec::new(), used: Vec::new(), problems: Vec::new() };
-    let mut successes = 0usize;
-    let mut idx = 0usize;
-    while successes < 2 && idx < chain.len() {
-        let mut batch = Vec::new();
-        while batch.len() < 2 - successes && idx < chain.len() {
-            let kind = chain[idx];
-            idx += 1;
-            let available = backends::health().lock().unwrap_or_else(|p| p.into_inner()).available(kind, Instant::now());
-            match available {
-                Ok(()) => batch.push(kind),
-                Err((left, reason)) => report.problems.push(format!(
-                    "{} skipped ({reason}; retry in {})",
-                    kind.name(),
-                    backends::short_duration(left)
-                )),
-            }
-        }
-        if batch.is_empty() {
-            break;
-        }
-        let outcomes = futures_util::future::join_all(batch.iter().map(|k| query_backend(client, *k, query, cfg))).await;
-        for (kind, outcome) in batch.into_iter().zip(outcomes) {
-            backends::health()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record(kind, &outcome, Instant::now(), backends::random_jitter());
-            match outcome {
-                Outcome::Results(hits) => {
-                    successes += 1;
-                    report.used.push(format!("{} ({})", kind.name(), hits.len()));
-                    report.lists.push(hits);
-                }
-                Outcome::Blocked(reason) => report.problems.push(format!("{} blocked ({reason})", kind.name())),
-                Outcome::Empty => report.problems.push(format!("{} returned nothing", kind.name())),
-                Outcome::Failed(reason) => report.problems.push(format!("{} failed ({reason})", kind.name())),
-            }
-        }
-    }
-    report
+async fn run_chain(cfg: &ResearchConfig, search: &SearchQuery) -> Report {
+    let kinds = backends::chain(cfg, backends::looks_paper_query(&search.text));
+    chain::run(&kinds, search, backends::health(), Pace::default(), |kind| query_backend(kind, search, cfg)).await
 }
 
 async fn get_json(client: &reqwest::Client, url: &str) -> Option<String> {
@@ -286,19 +258,12 @@ pub async fn web_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(query) = input.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|q| !q.is_empty()) else {
         return ToolOutcome::err("WebSearch requires 'query'.");
     };
-    let allowed = string_list(input, "allowed_domains");
-    let blocked = string_list(input, "blocked_domains");
+    let (allowed, blocked) = (string_list(input, "allowed_domains"), string_list(input, "blocked_domains"));
     if !allowed.is_empty() && !blocked.is_empty() {
         return ToolOutcome::err("WebSearch: allowed_domains and blocked_domains cannot be combined; use one.");
     }
-    let mut full_query = query.to_string();
-    if !allowed.is_empty() {
-        let sites: Vec<String> = allowed.iter().map(|d| format!("site:{d}")).collect();
-        full_query.push_str(&format!(" ({})", sites.join(" OR ")));
-    }
-    for domain in &blocked {
-        full_query.push_str(&format!(" -site:{domain}"));
-    }
+    let search = SearchQuery::parse(query, &allowed, &blocked);
+    let full_query = search.with_sites();
     let root = research::session_root(&ctx.session_id).to_string();
     if let Some((earlier, output)) = recent_duplicate(&root, &full_query, Instant::now()) {
         return ToolOutcome::ok(with_note(
@@ -313,7 +278,7 @@ pub async fn web_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let key = research::normalize_query(&full_query);
     let now = chrono::Utc::now();
     if let Some(entry) = cache::load_search(&cache_root, &key).filter(|e| cache::search_usable(e, now, &dep_versions)) {
-        let results = rank::apply_domain_filters(entry.results.clone(), &allowed, &blocked);
+        let results = entry.results.clone();
         let label = format!(
             "Cache hit: results from {} ({}); the cache refreshes after its TTL.",
             research::age_label(&entry.fetched_at, now),
@@ -332,29 +297,17 @@ pub async fn web_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         remember_search(&root, &full_query, &output);
         return ToolOutcome::ok(output);
     }
-    let client = match search_client() {
+    let client = match search_client(None) {
         Ok(c) => c,
         Err(e) => return ToolOutcome::err(e),
     };
     let package = registry::detect(query, &deps);
-    let (mut chain, registry_block) = tokio::join!(run_chain(&client, &cfg, &full_query), lookup_package(&client, package, &deps));
-    let mut merged = rank::merge_rank(&chain.lists, query, &cfg);
-    // Results that miss the query's distinctive terms (a version, a quoted
-    // phrase): search once more with those terms quoted, and merge.
-    if let Some(tight) = research::tightened_query(&full_query, &merged).filter(|_| !chain.used.is_empty()) {
-        let second = run_chain(&client, &cfg, &tight).await;
-        if !second.lists.is_empty() {
-            chain.lists.extend(second.lists);
-            merged = rank::merge_rank(&chain.lists, query, &cfg);
-        }
-        chain.used.push(format!("re-searched as {tight}: {}", if second.used.is_empty() { "no results".to_string() } else { second.used.join(", ") }));
-    }
-    let results = rank::apply_domain_filters(merged, &allowed, &blocked);
+    // The registry gets no longer than a search normally takes.
+    let lookup = async { tokio::time::timeout(Duration::from_secs(3), lookup_package(&client, package, &deps)).await.ok().flatten() };
+    let (chain, registry_block) = tokio::join!(run_chain(&cfg, &search), lookup);
+    let results = rank::merge_rank(&chain.lists, &search.text, &cfg);
     if results.is_empty() && registry_block.is_none() {
-        let tried = if chain.problems.is_empty() { String::new() } else { format!(" ({})", chain.problems.join("; ")) };
-        return ToolOutcome::err(format!(
-            "WebSearch found no results{tried}. Try shorter, broader terms, or WebFetch a known source directly (official docs, docs.rs/<crate>, pypi.org/project/<name>, the project's GitHub)."
-        ));
+        return ToolOutcome::err(nothing_found(&chain));
     }
     let mut sources = chain.used.join(", ");
     if !chain.problems.is_empty() {
@@ -365,22 +318,27 @@ pub async fn web_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     let shown: Vec<Ranked> = results.iter().take(SEARCH_LIMIT).cloned().collect();
     citations::record_seen(&ctx.session_id, shown.iter().map(|r| r.url.as_str()));
-    let output = format_search_output(query, &shown, &sources, registry_block.as_deref(), None, results.len().saturating_sub(SEARCH_LIMIT));
+    let mut output = format_search_output(query, &shown, &sources, registry_block.as_deref(), None, results.len().saturating_sub(SEARCH_LIMIT));
+    let off_topic = chain.good == 0 && !results.is_empty();
+    if off_topic {
+        output = with_note(&output, "No result covers most of the query's words, so these may be off topic. Rephrase with the terms a page on the subject would use, or fewer of them, before relying on these.");
+    }
     let ttl = if research::is_volatile_query(query) {
         cfg.search_ttl_secs.min(research::VOLATILE_SEARCH_TTL_SECS)
     } else {
         cfg.search_ttl_secs
     };
-    if !chain.used.is_empty() && ttl > 0 {
+    // An off-topic or partial answer is not worth keeping.
+    if chain.good > 0 && ttl > 0 {
         let entry = SearchEntry {
-            schema: cache::SCHEMA,
+            schema: cache::SEARCH_SCHEMA,
             kind: "search".into(),
             query: full_query.clone(),
             key,
             fetched_at: now.to_rfc3339(),
             ttl_secs: ttl,
             dep_versions,
-            backends: chain.used.iter().filter(|u| !u.starts_with("re-searched")).map(|u| u.split(' ').next().unwrap_or("").to_string()).collect(),
+            backends: chain.used.iter().map(|u| u.split(' ').next().unwrap_or("").to_string()).collect(),
             results: results.into_iter().take(SEARCH_LIMIT * 2).collect(),
             registry: registry_block,
         };
@@ -422,13 +380,58 @@ fn status_hint(status: u16) -> &'static str {
     }
 }
 
-/// The error for an HTTP failure; a 404/410 names a similar link a page
-/// fetched earlier in this session contains, when there is one.
-pub fn not_found_message(code: u16, url: &str, close: Option<String>) -> String {
-    match close.filter(|_| code == 404 || code == 410) {
+/// The error for an HTTP failure. A 404/410 names a similar link a page
+/// fetched earlier in this session contains (`close`), else the site's own
+/// links that look nearest (`site`), when there are any.
+pub fn not_found_message(code: u16, url: &str, close: Option<String>, site: &[String]) -> String {
+    let missing = code == 404 || code == 410;
+    match close.filter(|_| missing) {
         Some(close) => format!("WebFetch got HTTP {code} for {url}. A page fetched earlier this session links to {close}; that is probably the page meant."),
+        None if missing && !site.is_empty() => format!(
+            "WebFetch got HTTP {code} for {url}. The page does not exist. Real links on that site with the most similar names:\n- {}\nIf none is the page meant, WebSearch for it (allowed_domains keeps to that site) instead of guessing URLs.",
+            site.join("\n- ")
+        ),
         None => format!("WebFetch got HTTP {code} for {url}. {}", status_hint(code)),
     }
+}
+
+/// The folders above a URL's page, nearest first, ending with the site's
+/// front page; at most three.
+fn parent_urls(url: &str) -> Vec<String> {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else { return Vec::new() };
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let segments: Vec<String> = parsed.path().split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let mut out: Vec<String> = Vec::new();
+    for keep in (0..segments.len()).rev() {
+        parsed.set_path(&if keep == 0 { "/".to_string() } else { format!("/{}/", segments[..keep].join("/")) });
+        out.push(parsed.to_string());
+    }
+    if out.len() > 3 {
+        out.drain(2..out.len() - 1);
+    }
+    out
+}
+
+/// Real pages of the site a missing URL is on, read from its error page and
+/// the folders above it. Same host and client as the fetch that failed, one
+/// short round, no search service told.
+async fn nearby_links(client: &reqwest::Client, url: &str, error_page: String) -> Vec<String> {
+    const MAX_LISTING: usize = 2 * 1024 * 1024;
+    let parents = parent_urls(url);
+    let read = |parent: String| async move {
+        let response = client.get(&parent).timeout(Duration::from_secs(4)).send().await.ok()?;
+        let html = header_value(&response, reqwest::header::CONTENT_TYPE).map(|t| t.contains("html")).unwrap_or(false);
+        if !response.status().is_success() || !html {
+            return None;
+        }
+        let base = response.url().to_string();
+        let (body, _) = read_limited(response, MAX_LISTING).await.ok()?;
+        Some((base, String::from_utf8_lossy(&body).to_string()))
+    };
+    let mut pages: Vec<(String, String)> = futures_util::future::join_all(parents.into_iter().map(read)).await.into_iter().flatten().collect();
+    pages.push((url.to_string(), error_page));
+    citations::similar_links(url, &pages, 5)
 }
 
 enum Fetched {
@@ -438,13 +441,13 @@ enum Fetched {
     Error(String),
 }
 
-async fn read_limited(mut response: reqwest::Response) -> Result<(Vec<u8>, bool), String> {
+async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<(Vec<u8>, bool), String> {
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                if body.len() + chunk.len() > MAX_BODY {
-                    body.extend_from_slice(&chunk[..MAX_BODY - body.len()]);
+                if body.len() + chunk.len() > max {
+                    body.extend_from_slice(&chunk[..max - body.len()]);
                     return Ok((body, true));
                 }
                 body.extend_from_slice(&chunk);
@@ -454,6 +457,10 @@ async fn read_limited(mut response: reqwest::Response) -> Result<(Vec<u8>, bool)
         }
     }
 }
+
+/// A page with less text than this may be mostly built by its scripts.
+const SPARSE_PAGE: usize = 1000;
+const SCRIPTED_NOTE: &str = "\n\n[This page also runs scripts, which WebFetch does not: text and links they add are missing above. A real browser (Browser) shows them.]";
 
 /// Turn a response body into a cache entry's text.
 pub fn page_text(content_type: &str, bytes: &[u8], final_url: &str, raw: bool) -> Result<(Option<String>, String, Option<String>), String> {
@@ -474,7 +481,10 @@ pub fn page_text(content_type: &str, bytes: &[u8], final_url: &str, raw: bool) -
         let base = reqwest::Url::parse(final_url).ok();
         let extracted = html::extract(&text, base.as_ref(), false);
         let full = if raw { Some(html::extract(&text, base.as_ref(), true).text) } else { None };
-        return Ok((extracted.title, extracted.text, full));
+        // With this little text, what a page's scripts add may be all that
+        // matters: say it is missing, or it reads as not being there.
+        let note = |text: String| if extracted.scripted && text.chars().count() < SPARSE_PAGE { format!("{text}{SCRIPTED_NOTE}") } else { text };
+        return Ok((extracted.title.clone(), note(extracted.text.clone()), full.map(note)));
     }
     let textual = lower_ct.is_empty()
         || lower_ct.starts_with("text/")
@@ -537,12 +547,20 @@ async fn fetch_page(
         let code = status.as_u16();
         citations::record_failure(&ctx.session_id, target, Some(code), "WebFetch");
         let cache_root = cache::cache_root(&ctx.cwd, &ctx.session_dir);
-        return Fetched::Error(not_found_message(code, &final_url, citations::FetchView::for_session(&ctx.session_id, &cache_root).close_link(&final_url)));
+        let close = citations::FetchView::for_session(&ctx.session_id, &cache_root).close_link(&final_url);
+        let site = if matches!(code, 404 | 410) && close.is_none() {
+            let error_page = read_limited(response, 512 * 1024).await.map(|(b, _)| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+            nearby_links(client, &final_url, error_page).await
+        } else {
+            Vec::new()
+        };
+        citations::record_seen(&ctx.session_id, site.iter().map(String::as_str));
+        return Fetched::Error(not_found_message(code, &final_url, close, &site));
     }
     let content_type = header_value(&response, reqwest::header::CONTENT_TYPE).unwrap_or_default();
     let etag = header_value(&response, reqwest::header::ETAG);
     let last_modified = header_value(&response, reqwest::header::LAST_MODIFIED);
-    let (bytes, truncated) = match read_limited(response).await {
+    let (bytes, truncated) = match read_limited(response, MAX_BODY).await {
         Ok(b) => b,
         Err(e) => return Fetched::Error(e),
     };
@@ -755,11 +773,16 @@ mod tests {
         let mut view = citations::FetchView::default();
         view.add_doc("https://blog.example.org/feed.xml", "Bash (curl)", "<link href=\"https://blog.example.org/2026/11/12/Release-1.100.0/\"/><link href=\"/2026/10/01/Release-1.99.0/\"/>");
         let wrong = "https://blog.example.org/2026-11-12/Release-1.100.0/";
-        let message = not_found_message(404, wrong, view.close_link(wrong));
+        let message = not_found_message(404, wrong, view.close_link(wrong), &[]);
         assert_eq!(message, format!("WebFetch got HTTP 404 for {wrong}. A page fetched earlier this session links to https://blog.example.org/2026/11/12/Release-1.100.0/; that is probably the page meant."));
         let other = "https://blog.example.org/about/team";
-        assert!(not_found_message(404, other, view.close_link(other)).ends_with("WebSearch for the page instead of guessing URLs."));
-        assert!(!not_found_message(500, wrong, view.close_link(wrong)).contains("links to"), "only for missing pages");
+        assert!(not_found_message(404, other, view.close_link(other), &[]).ends_with("WebSearch for the page instead of guessing URLs."));
+        assert!(!not_found_message(500, wrong, view.close_link(wrong), &["https://blog.example.org/x".into()]).contains("links to"), "only for missing pages");
+        let message = not_found_message(404, other, None, &["https://blog.example.org/team".into()]);
+        assert!(message.contains("\n- https://blog.example.org/team\n") && message.contains("WebSearch"), "{message}");
+        assert_eq!(parent_urls("https://a.example/b/c/d/e.html?q=1#x"), vec!["https://a.example/b/c/d/", "https://a.example/b/c/", "https://a.example/"]);
+        assert_eq!(parent_urls("https://a.example/b"), vec!["https://a.example/"]);
+        assert!(parent_urls("https://a.example/").is_empty());
     }
 
     #[test]
@@ -810,6 +833,28 @@ mod tests {
         assert!(slice.ends_with(&format!("[Showed chars 100–400 of {}. Continue with offset=400.]", research::group_digits(total))));
         let tail = present_page(&text, "", Some(total - 50), None);
         assert!(tail.ends_with("the end of the page.]"));
+    }
+
+    #[test]
+    fn engines_that_never_answered_say_nothing_about_the_query() {
+        let report = |answered| crate::research::chain::Report { answered, problems: vec!["exa failed (timed out)".into(), "firecrawl blocked (free allowance used up for now)".into()], ..Default::default() };
+        let silent = nothing_found(&report(0));
+        assert!(silent.contains("says nothing about the query") && silent.contains("exa failed (timed out)") && !silent.contains("broader terms"), "{silent}");
+        assert!(nothing_found(&report(1)).contains("broader terms"));
+    }
+
+    #[test]
+    fn a_sparse_page_built_by_scripts_says_what_is_missing() {
+        let text = |html: &str, raw: bool| {
+            let (_, text, full) = page_text("text/html", html.as_bytes(), "https://a.example/", raw).unwrap();
+            full.unwrap_or(text)
+        };
+        let scripted = "<html><body><p>For use in examples.</p><script src=/s.js></script></body></html>";
+        assert!(text(scripted, false).ends_with(SCRIPTED_NOTE) && text(scripted, true).ends_with(SCRIPTED_NOTE));
+        let data = "<html><body><p>Short.</p><script type=\"application/ld+json\">{}</script></body></html>";
+        assert!(!text(data, false).contains("runs scripts"), "data is not a program");
+        let long = format!("<html><body><p>{}</p><script src=/s.js></script></body></html>", "Plenty to read here. ".repeat(80));
+        assert!(!text(&long, false).contains("runs scripts"));
     }
 
     #[test]

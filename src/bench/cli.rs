@@ -229,13 +229,13 @@ pub async fn run(action: BenchAction, cwd: &Path, model: Option<String>) -> Resu
                 None => list_suites(&root),
             };
             if suites.is_empty() {
-                println!("No suites yet · `meccha bench builtin` or `meccha bench mine`");
+                println!("  No suites yet · `meccha bench builtin` or `meccha bench mine`");
             }
             for s in suites {
                 let tasks = load_tasks(&root, &s);
-                println!("{s} · {} tasks · {} runs recorded", tasks.len(), load_runs(&root, &s).len());
+                println!("  {s} · {} tasks · {} runs recorded", tasks.len(), load_runs(&root, &s).len());
                 for t in tasks {
-                    println!("  {:<22} {:<8} {:<10} {}", t.id, format!("{:?}", t.kind).to_ascii_lowercase(), t.split.label(), match t.valid { Some(true) => "valid", Some(false) => "invalid", None => "unvalidated" });
+                    println!("    {:<22} {:<8} {:<10} {}", t.id, format!("{:?}", t.kind).to_ascii_lowercase(), t.split.label(), match t.valid { Some(true) => "valid", Some(false) => "invalid", None => "unvalidated" });
                 }
             }
             Ok(0)

@@ -934,14 +934,10 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     if !open_todos && !active_mission && background == 0 {
         // Decisions or held actions from a mission that is no longer
         // running still need the user.
-        let attention = super::missions::mission_attention(agent)?;
+        let attention = super::missions::mission_review(agent)?;
         return Some(format!("\n{}", theme::status_note(&attention, color)));
     }
-    let goal = mission.as_ref().filter(|_| active_mission).map(|mission| StripGoal {
-        done: mission.done_criteria(),
-        total: mission.criteria.len(),
-        status: (mission.status != "active").then(|| mission.status.clone()),
-    });
+    let goal = mission.as_ref().filter(|_| active_mission).map(StripGoal::of);
     let todo_counts = open_todos.then(|| {
         let status = |t: &serde_json::Value| t.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let done = todos.iter().filter(|t| status(t) == "completed").count();
@@ -960,7 +956,7 @@ pub(crate) fn workflow_strip(agent: &Agent, color: bool) -> Option<String> {
     let room = crate::render::block_width().min(theme::content_width().saturating_sub(1)).saturating_sub(2);
     let text = strip_text(goal.as_ref(), todo_counts.as_ref(), background, room);
     let mut out = format!("\n{}", theme::status_note(&text, color));
-    if let Some(attention) = super::missions::mission_attention(agent) {
+    if let Some(attention) = super::missions::mission_review(agent) {
         out.push_str(&theme::status_note(&theme::truncate_visible(&attention, room), color));
     }
     Some(out)
@@ -978,6 +974,20 @@ pub(crate) struct StripGoal {
 /// wording leaves too little room, the `/todos` hint goes first, then the
 /// counts take their short forms (`goal 1/3 · todos 2/5 · … · 1 in
 /// background · /tasks`); only if even that is too wide does the todo go.
+impl StripGoal {
+    fn of(mission: &crate::harness::Mission) -> Self {
+        let (done, total) = (mission.done_criteria(), mission.criteria.len());
+        // Met by the agent's count is not done: say what is left.
+        let status = match mission.autonomy.audits.last() {
+            _ if mission.status != "active" => Some(mission.status.clone()),
+            _ if done < total || total == 0 => None,
+            Some(audit) if audit.verdict != "met" && audit.gaps > 0 => Some(format!("audit found {}", pluralize(audit.gaps, "gap"))),
+            _ => Some("audit next".to_string()),
+        };
+        Self { done, total, status }
+    }
+}
+
 fn strip_text(goal: Option<&StripGoal>, todos: Option<&(usize, usize, Option<String>)>, background: usize, room: usize) -> String {
     const MIN_NEXT: usize = 16;
     let parts = |short: bool, hint: bool| -> (Vec<String>, Vec<String>) {
@@ -1268,9 +1278,8 @@ fn untracked_diff(cwd: &Path, path: &str) -> FileDiff {
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
+    let output = crate::security::gitcfg::command(cwd)
+        .args(crate::security::gitcfg::args(args))
         .output()
         .map_err(|err| format!("Could not run git: {err}"))?;
     if !output.status.success() {
@@ -1458,7 +1467,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         Some(problem) => Err(problem.summary()),
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
-    let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+    let estimate = agent.estimate_request_tokens();
     let window = agent.runtime.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);
@@ -1874,7 +1883,13 @@ fn list_rows(rows: &[(String, String, String)], width: usize, color: bool) -> St
             out.push_str(&format!("{}{}\n", prefix_for(marker), name_cell.trim_end()));
             continue;
         }
-        let parts = if avail < WRAP_DESC_BELOW { theme::wrap_plain(desc, avail) } else { vec![theme::truncate_visible(desc, avail)] };
+        // A second row rather than a cut sentence; only long prose (a
+        // skill's) is cut, where there is room to read enough of it.
+        let mut parts = theme::wrap_plain(desc, avail);
+        if avail >= WRAP_DESC_BELOW && parts.len() > 2 {
+            let rest = parts.split_off(1).join(" ");
+            parts.push(theme::truncate_visible(&rest, avail));
+        }
         for (i, part) in parts.iter().enumerate() {
             let cell = if i == 0 { format!("{}{name_cell}", prefix_for(marker)) } else { " ".repeat(lead + name_w) };
             out.push_str(&format!("{cell}  {}\n", theme::paint_hex(theme::MUTED, part, color)));
@@ -1945,7 +1960,17 @@ pub(crate) fn relative_time(rfc3339: &str) -> String {
     let Ok(then) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {
         return rfc3339.to_string();
     };
-    let secs = (chrono::Utc::now() - then.with_timezone(&chrono::Utc)).num_seconds().max(0);
+    let then = then.with_timezone(&chrono::Utc);
+    // Only the day is known (notes keep a date): count days, not the hours
+    // since midnight.
+    if rfc3339.ends_with("T00:00:00Z") {
+        return match (chrono::Utc::now().date_naive() - then.date_naive()).num_days() {
+            ..=0 => "today".to_string(),
+            1 => "yesterday".to_string(),
+            days => format!("{days}d ago"),
+        };
+    }
+    let secs = (chrono::Utc::now() - then).num_seconds().max(0);
     match secs {
         0..=59 => "just now".to_string(),
         60..=3599 => format!("{}m ago", secs / 60),
@@ -1964,6 +1989,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_date_without_a_time_reads_as_a_day() {
+        let day = |ago: i64| format!("{}T00:00:00Z", (chrono::Utc::now() - chrono::Duration::days(ago)).format("%Y-%m-%d"));
+        assert_eq!([0, 1, 5].map(|n| relative_time(&day(n))), ["today", "yesterday", "5d ago"]);
+        assert_eq!(relative_time(&chrono::Utc::now().to_rfc3339()), "just now");
+    }
+
+    #[test]
     fn narrow_description_columns_wrap_instead_of_cutting() {
         let rows = vec![
             (String::new(), "/review [focus]".to_string(), "Review the current diff with an independent reviewer".to_string()),
@@ -1978,6 +2010,22 @@ mod tests {
         // Wide terminals keep one line per entry.
         let wide = list_rows(&rows, 120, false);
         assert_eq!(wide.lines().count(), 2, "{wide}");
+    }
+
+    #[test]
+    fn the_strip_does_not_call_an_unconfirmed_goal_met() {
+        let mut mission = crate::harness::Mission::new("Cache");
+        mission.criteria = serde_json::from_value(serde_json::json!([{"id": "C1", "text": "fast", "status": "done"}, {"id": "C2", "text": "small", "status": "pending"}])).unwrap();
+        let text = |m: &crate::harness::Mission| strip_text(Some(&StripGoal::of(m)), None, 0, 77);
+        assert!(!text(&mission).contains("audit"), "{}", text(&mission));
+        for c in mission.criteria.iter_mut() {
+            c.status = "done".into();
+            c.belief.kind = crate::evidence::BeliefKind::Observed;
+            c.belief.evidence = vec![crate::evidence::Evidence::File { path: "a.rs".into(), sha256: String::new() }];
+        }
+        assert!(text(&mission).contains("audit next"), "{}", text(&mission));
+        mission.autonomy.audits.push(crate::autonomy::audit::AuditRecord { verdict: "not_met".into(), gaps: 2, ..Default::default() });
+        assert!(text(&mission).contains("audit found 2 gaps"), "{}", text(&mission));
     }
 
     #[test]
@@ -2009,7 +2057,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            Command::new("git").current_dir(root).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            std::process::Command::new("git").current_dir(root).args(args).output().map(|o| o.status.success()).unwrap_or(false)
         };
         if !git(&["init", "-q"]) {
             return; // git is not installed
@@ -2205,30 +2253,30 @@ mod tests {
 
     #[test]
     fn compact_header_drops_version_then_branch_then_model() {
-        let full = compact_header_text(Some("crucible"), "~/code/meccha", Some("master"), 120);
-        assert_eq!(full, format!("Meccha v{VERSION} · crucible · ~/code/meccha · master"));
+        let full = compact_header_text(Some("my-model"), "~/code/meccha", Some("master"), 120);
+        assert_eq!(full, format!("Meccha v{VERSION} · my-model · ~/code/meccha · master"));
         // 44-hdr40: the version goes first, then the branch, then the model.
-        let at = |w| compact_header_text(Some("crucible"), "~/code/meccha", Some("master"), w);
-        assert_eq!(at(48), "Meccha · crucible · ~/code/meccha · master");
-        assert_eq!(at(40), "Meccha · crucible · ~/code/meccha");
+        let at = |w| compact_header_text(Some("my-model"), "~/code/meccha", Some("master"), w);
+        assert_eq!(at(48), "Meccha · my-model · ~/code/meccha · master");
+        assert_eq!(at(40), "Meccha · my-model · ~/code/meccha");
         assert_eq!(at(30), "Meccha · ~/code/meccha");
         // A long path is shortened in the middle, never below a readable
         // length while other segments could go instead.
-        let path = "/tmp/claude-1000/project/scratchpad/pt-ptf";
+        let path = "/tmp/agents-100/project/scratchpad/pt-ptf";
         for width in [40, 50, 60, 70, 80] {
-            let text = compact_header_text(Some("crucible"), path, Some("master"), width);
+            let text = compact_header_text(Some("my-model"), path, Some("master"), width);
             assert!(theme::str_width(&text) + 2 < width, "{width}: {text}");
             assert!(!text.contains('…') || text.split(" · ").any(|p| theme::str_width(p) >= 28), "{width}: {text}");
         }
         assert_eq!(
-            compact_header_text(Some("crucible"), path, Some("master"), 40),
+            compact_header_text(Some("my-model"), path, Some("master"), 40),
             format!("Meccha · {}", middle_ellipsis(path, 28))
         );
     }
 
     #[test]
     fn welcome_names_the_model_and_host_never_the_protocol() {
-        assert_eq!(model_host_line("crucible", "192.168.1.2:8731"), "crucible · 192.168.1.2:8731");
+        assert_eq!(model_host_line("my-model", "192.168.1.2:8731"), "my-model · 192.168.1.2:8731");
         assert_eq!(model_host_line("default", "api.anthropic.com"), "api.anthropic.com");
         assert_eq!(model_host_line("gpt-x", ""), "gpt-x");
     }

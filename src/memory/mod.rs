@@ -17,12 +17,17 @@
 //! - `INDEX.md`: the only always-loaded part, under a hard cap.
 //! - `inbox/`: subagent proposals; the root agent merges them.
 //! - `.usage.json`: read timestamps for activation ranking.
+//! - `.credit.jsonl`: which entries were in context when a turn's checks
+//!   settled, and how (`credit`).
 //!
 //! Everything here is deterministic and needs no model call, except
-//! consolidation (`consolidate`), which is gated on verified outcomes.
+//! consolidation (`consolidate`), which is gated on verified outcomes, and
+//! checking doubtful notes against the log while the daemon is idle
+//! (`verify`).
 
 pub mod codemap;
 pub mod consolidate;
+pub mod credit;
 pub mod episodes;
 pub mod history;
 pub mod jit;
@@ -37,10 +42,11 @@ pub mod skills;
 mod tenure_tests;
 pub mod tool;
 pub mod usage;
+pub mod verify;
 pub mod view;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -141,6 +147,11 @@ pub struct MemorySettings {
     /// unchanged (default 45).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_after_days: Option<i64>,
+    /// While a running daemon is idle, check notes that became doubtful
+    /// against the session history (default true; at most a few short model
+    /// calls a day per project, none when no note is in doubt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_when_idle: Option<bool>,
 }
 
 impl MemorySettings {
@@ -166,7 +177,8 @@ impl MemorySettings {
             recall_similarity,
             disable_on_external_context,
             skill_dormant_sessions,
-            dormant_after_days
+            dormant_after_days,
+            verify_when_idle
         );
     }
 
@@ -187,6 +199,7 @@ impl MemorySettings {
             disable_on_external_context: self.disable_on_external_context.unwrap_or(d.disable_on_external_context),
             skill_dormant_sessions: self.skill_dormant_sessions.unwrap_or(d.skill_dormant_sessions),
             dormant_after_days: self.dormant_after_days.filter(|d| *d > 0).unwrap_or(d.dormant_after_days),
+            verify_when_idle: self.verify_when_idle.unwrap_or(d.verify_when_idle),
         }
     }
 }
@@ -207,6 +220,7 @@ pub struct Limits {
     pub disable_on_external_context: bool,
     pub skill_dormant_sessions: usize,
     pub dormant_after_days: i64,
+    pub verify_when_idle: bool,
 }
 
 impl Limits {
@@ -234,6 +248,7 @@ impl Default for Limits {
             disable_on_external_context: false,
             skill_dormant_sessions: 10,
             dormant_after_days: 45,
+            verify_when_idle: true,
         }
     }
 }
@@ -452,6 +467,11 @@ struct SessionInner {
     /// Instructions loaded on demand: (session, label, text), oldest first,
     /// for re-attachment after compaction.
     pub(crate) instructions: Vec<(String, String, String)>,
+    /// What this turn's checks last said: label → (passed, episode id).
+    outcomes: BTreeMap<String, (bool, String)>,
+    /// Whether the history this process started from is known to hold no
+    /// third-party content (`None` until the first turn).
+    clean_start: Option<bool>,
 }
 
 impl SessionMemory {
@@ -469,6 +489,35 @@ impl SessionMemory {
         } else {
             Trust::Trusted
         }
+    }
+
+    /// The first turn of this process: `known_clean` says whether the
+    /// history it starts from is known to hold no third-party content.
+    pub fn note_start(&self, known_clean: impl FnOnce() -> bool) {
+        if self.inner.lock().unwrap().clean_start.is_none() {
+            let clean = known_clean();
+            self.inner.lock().unwrap().clean_start = Some(clean);
+        }
+    }
+
+    /// No third-party content entered the session so far, as far as the
+    /// harness can vouch for it.
+    pub fn clean(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.tainted && inner.clean_start != Some(false)
+    }
+
+    /// A check settled this turn (a later result of the same one replaces
+    /// it); `event` is the episode that recorded it, if one did.
+    pub fn note_outcome(&self, label: &str, passed: bool, event: &str) {
+        let label = normalize_command(label);
+        if !label.is_empty() {
+            self.inner.lock().unwrap().outcomes.insert(label, (passed, event.to_string()));
+        }
+    }
+
+    pub(crate) fn take_outcomes(&self) -> BTreeMap<String, (bool, String)> {
+        std::mem::take(&mut self.inner.lock().unwrap().outcomes)
     }
 
     fn mark_acted(&self) {
@@ -645,7 +694,20 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
             event.data["sig_text"] = serde_json::json!(text);
         }
     }
+    // Text a command fetched is third-party content, wherever it is quoted
+    // later; other commands of the session keep their own trust.
+    let fetched = !crate::research::shell_fetch::analyze(command, output, "", exit).is_empty();
+    event.clean = mem.clean() && !fetched;
+    if fetched {
+        event.trust = Trust::Untrusted;
+    }
     let Some(id) = episodes::append(ctx, event) else { return };
+    // A test command's exit code is a check: not a pipe's, and not when the
+    // command could not run at all.
+    let ran = ok || exit.is_some_and(|code| !matches!(code, 126 | 127));
+    if ran && crate::evidence::is_test_command(command) && (!ok || credit::pass_is_credible(command)) {
+        mem.note_outcome(credit::TESTS, ok, &id);
+    }
     if ok {
         if let Some((false, failed_id)) = &previous {
             let mut transition = episodes::Event::new(
@@ -654,6 +716,10 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
             );
             transition.data = serde_json::json!({"command": crate::tools::truncate_text(command.trim(), 600), "failed": failed_id, "passed": id});
             transition.derived_from = vec![format!("ep:{failed_id}"), format!("ep:{id}")];
+            transition.clean = mem.clean() && !fetched;
+            if fetched {
+                transition.trust = Trust::Untrusted;
+            }
             episodes::append(ctx, transition);
         }
     }

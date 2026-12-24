@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 const MARKER: &str = ".maintained.json";
 const SIMILAR: f64 = 0.8;
-const BY: &str = "memory upkeep";
+pub(super) const BY: &str = "memory upkeep";
 
 #[derive(Default, Serialize, Deserialize)]
 struct Marker {
@@ -70,7 +70,7 @@ impl Upkeep {
 }
 
 /// Set (or with `None` remove) one frontmatter field, keeping the rest.
-fn set_field(text: &str, key: &str, value: Option<&str>) -> String {
+pub(super) fn set_field(text: &str, key: &str, value: Option<&str>) -> String {
     let (fields, body) = notes::parse_frontmatter(text);
     let mut out = String::from("---\n");
     let mut done = false;
@@ -290,6 +290,24 @@ pub fn spawn_due(state_dir: PathBuf, projects: Vec<PathBuf>) {
     });
 }
 
+/// A project's memory settings, read without a runtime.
+pub(super) fn project_limits(project: &Path) -> Limits {
+    let options = crate::context::LoadOptions {
+        cwd: project.to_path_buf(),
+        add_dirs: Vec::new(),
+        sources: Default::default(),
+        settings_override: None,
+        agents_json: None,
+        plugin_dirs: Vec::new(),
+        mcp_configs: Vec::new(),
+        bare: false,
+        trust: None,
+    };
+    // Memory limits are preferences restricted mode keeps, so the folder's
+    // settings are read as untrusted: nothing else is needed.
+    crate::context::load_settings(&options, false).0.memory.limits()
+}
+
 /// Run upkeep for every project not yet maintained today, so it uses spare
 /// time, never a mission's.
 pub fn run_due(state_dir: &Path, projects: &[PathBuf], now: DateTime<Utc>) -> Vec<(PathBuf, Upkeep)> {
@@ -303,20 +321,7 @@ pub fn run_due(state_dir: &Path, projects: &[PathBuf], now: DateTime<Utc>) -> Ve
         if !seen.insert(key.clone()) || due.last.get(&key) == Some(&today) || !super::project_root(project).is_dir() {
             continue;
         }
-        let options = crate::context::LoadOptions {
-            cwd: project.clone(),
-            add_dirs: Vec::new(),
-            sources: Default::default(),
-            settings_override: None,
-            agents_json: None,
-            plugin_dirs: Vec::new(),
-            mcp_configs: Vec::new(),
-            bare: false,
-            trust: None,
-        };
-        // Memory limits are preferences restricted mode keeps, so the
-        // folder's settings are read as untrusted: nothing else is needed.
-        let limits = crate::context::load_settings(&options, false).0.memory.limits();
+        let limits = project_limits(project);
         out.push((project.clone(), run(project, &limits, now)));
         due.last.insert(key, today.clone());
     }

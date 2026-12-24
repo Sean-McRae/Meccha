@@ -71,6 +71,20 @@ pub fn sessions_root() -> PathBuf {
     config_dir().join("projects")
 }
 
+/// Whether any session of this user, in any project, was written to within
+/// the last `window`: someone (or something they started) is using Meccha.
+pub fn active_within(window: std::time::Duration) -> bool {
+    let logs = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"));
+    fs::read_dir(sessions_root())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|project| logs(project.path()))
+        .filter_map(|log| log.metadata().ok()?.modified().ok())
+        // A time in the future (a clock that moved) counts as recent.
+        .any(|t| t.elapsed().map(|age| age < window).unwrap_or(true))
+}
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -91,6 +105,12 @@ fn validate_id(id: &str) -> Result<()> {
 
 pub fn project_sessions_dir(cwd: &Path) -> PathBuf {
     sessions_root().join(encode_project_dir(cwd))
+}
+
+/// The files folder of session `id`, whatever project it belongs to.
+pub fn files_dir_of(id: &str) -> Option<PathBuf> {
+    validate_id(id).ok()?;
+    fs::read_dir(sessions_root()).ok()?.flatten().map(|e| e.path().join(format!("{id}.files"))).find(|p| p.is_dir())
 }
 
 pub fn session_file(cwd: &Path, id: &str) -> PathBuf {

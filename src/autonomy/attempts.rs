@@ -271,6 +271,7 @@ pub struct MemberTree {
 
 fn git_raw(dir: &Path, args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")

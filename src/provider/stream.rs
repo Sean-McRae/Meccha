@@ -165,6 +165,9 @@ pub trait ReplyGrammar {
     fn event(&mut self, payload: &str, on_delta: DeltaCallback<'_>) -> Result<bool>;
     /// The reply said it is finished (a terminal event or a stop reason).
     fn complete(&self) -> bool;
+    /// The protocol's last event arrived; nothing follows it. A stop reason
+    /// is not enough: usage comes after it.
+    fn ended(&self) -> bool;
     /// A whole JSON reply (the server ignored `stream: true`).
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse>;
     /// The streamed reply, assembled.
@@ -241,6 +244,11 @@ impl<G: ReplyGrammar> ReplyReader<G> {
         self.grammar.event(payload, on_delta)
     }
 
+    /// The whole reply is here, whether or not the server ends the body.
+    pub fn ended(&self) -> bool {
+        self.framing == Framing::Sse && self.grammar.ended()
+    }
+
     /// The body ended: the reply, or why there is none.
     pub fn finish(mut self, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
         match self.framing {
@@ -295,7 +303,15 @@ impl<G: ReplyGrammar> ReplyReader<G> {
                     // Valid so far, then it stopped: the connection ended.
                     return Err(ProviderError::Stream(format!("the reply ended midway ({err})")).into());
                 }
-                Err(ProviderError::Invalid(format!("bad JSON response: {err}")).into())
+                // Not a model server's answer at all: say what came instead.
+                let start: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+                let lower = start.to_ascii_lowercase();
+                let what = if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+                    "the server answered with a web page, not a model reply; check the base URL (many servers need /v1 at the end)".to_string()
+                } else {
+                    format!("the server's answer is not JSON ({err}); it starts: {start}")
+                };
+                Err(ProviderError::Invalid(what).into())
             }
         }
     }
@@ -458,6 +474,10 @@ impl ReplyGrammar for AnthropicReply {
 
     fn complete(&self) -> bool {
         self.terminal || !self.stop_reason.is_empty()
+    }
+
+    fn ended(&self) -> bool {
+        self.terminal
     }
 
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
@@ -631,6 +651,10 @@ impl ReplyGrammar for OpenAiReply {
 
     fn complete(&self) -> bool {
         self.terminal || !self.stop_reason.is_empty()
+    }
+
+    fn ended(&self) -> bool {
+        self.terminal
     }
 
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {

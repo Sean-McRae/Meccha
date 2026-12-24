@@ -1,0 +1,42 @@
+//! What the browser takes from the program that embeds it: the user's
+//! directories and browser settings, and who to tell about a recording.
+//! Meccha uses the same `home_dir` and `config_dir`.
+
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `MECCHA_CONFIG_DIR`, else `meccha` in the user's configuration directory.
+pub fn config_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("MECCHA_CONFIG_DIR") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    dirs::config_dir().unwrap_or_else(|| home_dir().join(".config")).join("meccha")
+}
+
+/// The `browser` object of the user's `config.json`.
+pub(crate) fn settings() -> Option<Value> {
+    let text = std::fs::read_to_string(config_dir().join("config.json")).ok()?;
+    let mut config: Value = serde_json::from_str(&text).ok()?;
+    config.get_mut("browser").map(Value::take).filter(|b| !b.is_null())
+}
+
+static ON_CAPTURE: OnceLock<fn(&Value)> = OnceLock::new();
+
+/// Call `f` with every network recording (HAR) before it is written, so the
+/// program can register the credentials in it as secrets.
+pub fn on_capture(f: fn(&Value)) {
+    let _ = ON_CAPTURE.set(f);
+}
+
+pub(crate) fn captured(har: &Value) {
+    if let Some(f) = ON_CAPTURE.get() {
+        f(har);
+    }
+}

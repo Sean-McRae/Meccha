@@ -79,6 +79,11 @@ pub fn migrate_lessons(cwd: &Path) -> Result<usize> {
     let Ok(text) = fs::read_to_string(&legacy) else {
         return Ok(0);
     };
+    // A committed file is the repository's: moving it would change a tracked
+    // file and make its lessons read as this user's.
+    if crate::security::gitcfg::carried(&legacy) {
+        return Ok(0);
+    }
     let have = load_feedback(cwd);
     let mut rows = String::new();
     let mut moved = 0;
@@ -98,15 +103,26 @@ pub fn migrate_lessons(cwd: &Path) -> Result<usize> {
 }
 
 fn load_feedback(cwd: &Path) -> Vec<Lesson> {
+    feedback_rows(cwd).into_iter().map(|(_, lesson)| lesson).collect()
+}
+
+/// The lessons with their row as the memory view shows it (without `- `).
+pub fn feedback_rows(cwd: &Path) -> Vec<(String, Lesson)> {
     let Ok(text) = fs::read_to_string(feedback_path(cwd)) else {
         return Vec::new();
     };
     let (_, body) = crate::memory::notes::parse_frontmatter(&text);
-    body.lines().filter_map(parse_row).collect()
+    body.lines().filter_map(|line| Some((line.trim().strip_prefix("- ")?.to_string(), parse_row(line)?))).collect()
 }
 
 /// Record a durable lesson. It loads into future sessions' memory view.
 pub fn record_lesson(cwd: &Path, lesson: &str) -> Result<Lesson> {
+    record_lesson_in(cwd, lesson, "memory-lessons", &crate::memory::SessionMemory::default())
+}
+
+/// [`record_lesson`] from a running session: the lesson's source is an event
+/// in that session's log.
+pub fn record_lesson_in(cwd: &Path, lesson: &str, session: &str, mem: &crate::memory::SessionMemory) -> Result<Lesson> {
     let lesson = lesson.trim();
     if lesson.is_empty() {
         return Err(anyhow!("lesson must not be empty"));
@@ -114,6 +130,10 @@ pub fn record_lesson(cwd: &Path, lesson: &str) -> Result<Lesson> {
     let _ = migrate_lessons(cwd);
     let entry = Lesson { lesson: lesson.replace('\n', " "), created_at: chrono::Utc::now().to_rfc3339() };
     append_rows(cwd, &lesson_row(&entry))?;
+    let id = crate::memory::credit::lesson_id(&entry.lesson);
+    let mut event = crate::memory::episodes::Event::new("lesson", format!("the user recorded {id} (# or /learn)"));
+    event.data = serde_json::json!({"entry": id});
+    crate::memory::episodes::append_at(&crate::memory::project_root(cwd), session, mem, event);
     Ok(entry)
 }
 

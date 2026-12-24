@@ -128,7 +128,9 @@ terminals, drop backgrounds and color only the sign and text.
   `Interrupted` in `ERROR`), the report's first sentence of substance muted
   (headings and filler like "I have everything I need." are skipped), and the
   collapse hint. Auto-review (when enabled) runs once at the end of a turn
-  that changed two or more files and has no open todos, as an ordinary
+  that changed two or more files and has no open todos (the reviewer is
+  given the user's request and asked for a verdict, not for defects: asked
+  to find some, it kept searching correct changes for minutes), as an ordinary
   `● Task(Review changes) · code-reviewer` block. When it finds issues, a
   muted system note `· Auto-review findings` follows (live and on resume),
   never a `>` prompt; Stop hook feedback reads the same way. Their
@@ -220,7 +222,13 @@ it. If text had already streamed when the connection dropped, one warning row
 goes to scrollback under the partial text, so it is not mistaken for the
 answer: `⚠ Connection lost mid-reply · the partial reply above was discarded
 and will be regenerated`. Headless text mode prints each retry as a dim
-`· Connection lost · retrying in 4s (attempt 3)` line on stderr.
+`· Connection lost · retrying in 4s (attempt 3)` line on stderr. Short of room the
+reason is cut, never the countdown.
+
+A reply is over at its last event (`message_stop`, `[DONE]`), not when the
+server closes the connection: a server that keeps it open delays nothing.
+What is left of the body is read in the background for at most 5 s, so the
+connection can be used again.
 
 The composer never disappears: while a turn runs it stays at the bottom of
 the live region, framed by the same rules as the idle composer, with a drawn
@@ -700,6 +708,14 @@ show a live `✻ … (12s · esc to cancel)` row.
   result is one `✓ Rewound to before "…" · conversation and 3 files` line
   whose prompt is cut to the terminal width. `/rewind <n>` undoes the newest
   n file changes.
+- The list of file changes and their backups live in the session's folder
+  (`checkpoints/index.json`), so a resumed session (`meccha -c`) can `/undo`
+  and `/rewind` what it changed before. Each entry also records what the
+  file was right after Meccha's change (after any formatter hook): when the
+  file is something else now, someone else changed it, so it is left alone
+  and named (`Left app.py alone · changed since Meccha's edit, and undoing
+  would lose that`). `/undo force` undoes it anyway and keeps a copy under
+  `checkpoints/replaced/`. An entry goes only once it is undone.
 - `/diff` lists `M`/`A`/`D`/`R` for tracked changes and `?` (muted) for
   untracked files. Untracked binaries (git's rule: a NUL in the first 8000
   bytes) and files under a directory tagged with `CACHEDIR.TAG` are left out
@@ -1170,6 +1186,79 @@ marked `dormant:` (a later read wakes them); finished months get a
 rollup; the code map cache is warmed. A pass that did something is a
 `maintenance` episode.
 
+Credit (`credit.rs`): when a root agent's turn completes and a check
+settled in it, the harness appends one line to `.credit.jsonl`: passed or
+failed, and which entries were in context. What settles: the last test
+command that ran (its exit code; `cargo test | tail` passing does not
+count, a command that could not start does not count), a check Meccha ran
+for a criterion, an audit or a milestone, a criterion newly met with
+observed evidence. Every check must last have passed for the turn to
+count as a pass. In context means: lessons whose row is in the system
+prompt, and notes and skills whose loaded text is still in the
+conversation (not cleared, compacted away, or edited by the agent since).
+Helped, hurt and cited counts are folded from the log; the model cannot
+write it (it is refused like every harness file) and nothing goes into
+the prompt or the lesson files. An entry's id is a hash of its text
+(`lesson:3fa9c1e2`, `note:notes/auth.md@…`, `skill:deploy@…`), so old
+lessons have one unchanged and an edited entry starts afresh. Its source:
+the `lesson` episode logged when the user records it, a note's or skill's
+`derived_from`, the episodes a learning cites; for older lessons, their
+date.
+
+Attribution is coarse: every entry in context shares the turn's result,
+and `/memory credit` says so. A tally alone misleads in both directions
+(arXiv 2610.18427: a rule tagged helpful 123 times and harmful never sat
+in a block that cost 32 points; in a hard project every entry collects
+failures), so each entry is compared with the project's settled turns
+*without* it. `consider removing` needs 10 turns with it in 3 sessions,
+more failed than passed, 10 turns without it, and a one-sided Fisher exact
+test under 0.001 (strict because it is looked at after every turn and a
+session's turns go together). An entry that is always in context has
+nothing to compare with and is never suggested. Lessons are loaded in
+every session, so theirs is a before/after comparison: a project that got
+harder at the same time looks the same. Suggestions show in `/memory`,
+`/memory credit` and the digest; removing is up to the user, or an
+explicit edit.
+
+Checking notes while idle (`verify.rs`, `memory.verifyWhenIdle`, default
+on): the daemon looks every ten minutes for notes in doubt, in projects it
+has had missions in: a listed source changed, or the note was in context
+of a turn whose checks failed. Lessons, decisions, rollups and notes
+already flagged are left alone. That look reads files only; without a
+note in doubt whose evidence is new since its last check
+(`.verified.json`) no runtime is built and no model called. Otherwise at
+most four notes, one short call each without tools, one pass a day per
+project, and only while no mission is live or queued, nobody is at an
+attached session, no session log of any project changed for ten minutes,
+the provider's circuit is closed and the day's budget is not used up. A
+call in flight is dropped within a second or so when that changes. Tokens
+are charged to the day under `memory`.
+
+The harness picks the evidence: per statement the best-matching commands
+with their output and the user's own prompts, what the note cites, the
+failure it was in context of, and the matching lines of its changed
+sources (inside the project, where Read is allowed, redacted). The answer
+is `confirm` (sources re-hashed, `(stale?)` goes), `correct` (one to three
+replacements), `suspect`, or `unclear` (nothing changes), and the harness
+holds it to these rules:
+
+- Only events logged as `clean` count: the session had taken in no web or
+  third-party content (events from before this field, and any from a
+  session resumed without that knowledge, do not count; the user's own
+  words always do). A note's `trust` never rises.
+- An event older than the note cannot refute it (the note may record the
+  change), unless the note cites it or its own session saw it.
+- Each edit's `old` occurs exactly once, `new` adds no lines, and every
+  figure or identifier in it appears in the cited evidence or the note.
+  A correction that fails this marks the note `suspect` instead.
+- Writes go through the same guard as the model's. The index line is
+  corrected with a trusted note where it repeats the same words, and only
+  if it gets no longer than the `(stale?)` it loses.
+
+Each change is a `memory_check` episode with old text, new text and
+evidence ids, and a line in the digest; the open question upkeep asked
+about the note is settled with it.
+
 `/memory` shows everything that loads into every session in one picker:
 files (`MECCHA.md · project instructions · 12 lines`) and lessons
 (`# run tests with nextest · lesson · 2d ago`). Enter on a file opens it in
@@ -1180,7 +1269,8 @@ Subcommands: `/memory index` prints the views a new session loads,
 `/memory open` every register (open items first), `/memory search <words>`
 the MemorySearch results, `/memory consolidate` and `/memory inbox` run
 those steps and print one `✓` line with what changed (the inbox also lists
-learned-skill proposals), `/memory adopt [skill]` lists or adopts them.
+learned-skill proposals), `/memory credit` every lesson, skill and used
+note with its id, source and record, `/memory adopt [skill]` lists or adopts them.
 
 ## Phase 0 — speed
 
@@ -1297,8 +1387,8 @@ heading is unchanged so the tier table still finds it:
 - Completeness before depth (step-back prompting, generated knowledge,
   Plan-and-Solve): first walk the field's whole pipeline from preparation to
   finishing, name each stage's fundamentals even when they seem obvious, and
-  spread depth evenly before going deep on one part. The owner's trigger
-  was an answer that opened with one clever insight and skipped whole
+  spread depth evenly before going deep on one part. The failure this
+  prevents is an answer that opens with one clever insight and skips whole
   stages.
 - Proportion is explicit, thinking included: small work gets that judgment
   silently, a short answer and no checklist deliberation; the plan is
@@ -1346,9 +1436,7 @@ subagent runs the loop on one question and returns the answer, the plan step
 it changes, findings as `claim — "quote" — URL`, where prior work left off
 and the most promising extensions, caveats and open questions; it has
 FieldNotes. The security auditor starts from seeds: advisories, past bugs
-and their fix commits, sibling code paths. Sources and ranking:
-`~/src-ref/wave3/researcher.md`; for the expert stance,
-`~/src-ref/wave3/expert-craft.md`. The hidden mission rubric
+and their fix commits, sibling code paths. The hidden mission rubric
 (`autonomy::rubric`) checks each criterion the way a demanding
 professional of its field would, supplying the field's standards where the
 criterion states none: the stages of its pipeline that the result involves,
@@ -1437,31 +1525,71 @@ without dates, so it stays byte-stable. The actions stay in their own
 tool rather than the Memory schema: it is small and `record` has its own
 contract (sources required, condensed rewrites).
 
-- **Search backends.** A configured SearXNG instance or keyed API (Brave,
-  Tavily, Exa) goes first, then the keyless chain Bing RSS, DuckDuckGo HTML,
-  Mojeek HTML, Marginalia's public API, plus arXiv for paper questions.
-  Backends are queried two at a time until two answer. A CAPTCHA or
-  challenge page, HTTP 202/403/429 is a block (cooldown 60 s doubling per
-  strike, cap 30 min, ±20% jitter); an empty page or network failure is a
-  soft strike (20 s base). Requests to one backend are at least
-  `min_interval_ms` (1.5 s) apart per process. A success resets it.
+- **Search backends** (`research::backends`). A configured SearXNG instance
+  or keyed API (Brave, Tavily, Exa) goes first, then the keyless chain:
+  - endpoints whose operators publish them for agents without a key, each
+    one stateless MCP `tools/call` over HTTP: Exa (`mcp.exa.ai/mcp`, also
+    used when no Exa key is set; its keyless access is IPv4 only, so the
+    client is too), Parallel (`mcp.parallel.ai/mcp`) and Firecrawl
+    (`mcp.firecrawl.dev/v2/mcp`, a daily cap per address);
+  - the open indexes Mwmbl and Marginalia (its shared `public` key), then
+    DuckDuckGo HTML;
+  - arXiv beside them for paper questions, never instead of an engine.
+
+  The order is the measured one. Bing RSS and Mojeek
+  are only used when `backends` names them: their robots.txt keeps programs
+  off `/search`, Bing answers programs with pages about the query's first
+  word or two, and Mojeek answers with a CAPTCHA. So is You.com
+  (`api.you.com/mcp/free`, 100 searches a day), which offers its keyless
+  endpoint for evaluation. Every request says it is
+  `Meccha/<version> (terminal coding agent)`; none poses as a browser. A
+  challenge or CAPTCHA is never solved or worked around, so the Browser is
+  not a fallback for one. Parallel's optional model name is not sent. What a service says in an
+  error is not repeated (third-party text); the line gives Meccha's words.
+- **Which to ask, when to stop** (`research::chain`). Two backends start
+  together. One that fails, is blocked, finds nothing on the asked sites or
+  answers off topic is replaced at once by the next; when nothing useful
+  came for 1.5 s another is started. After the first good answer the rest get
+  900 ms, so a slow engine is named (`slow, not waited for`) and not waited
+  for. Three off-topic answers end the search (the query is likely the
+  problem), as do 12 s. When two good answers lack a distinctive term of the
+  query (a quoted phrase, a word with digits: version, year, id, error code)
+  one more engine is asked, once.
+- **On topic.** An answer counts when one of its first five results covers
+  more than 40% of the query's words (title, excerpt, URL; common English
+  endings ignored, Chinese, Japanese and Thai compared by character pairs)
+  and is not a site's front page, unless the query is one or two words. Results of
+  an engine that missed are left out when another did not; when
+  no engine passes, the results are still shown, under a note that they may
+  be off topic, and are not cached.
+- **Health.** A CAPTCHA or challenge page, HTTP 202/403/429 or a service's
+  "rate limited" message is a block (cooldown 60 s doubling per strike, cap
+  30 min, ±20% jitter, longer when `Retry-After` asks for it, up to a day);
+  an empty page or network failure is a soft strike (20 s base). Requests to
+  one backend are at least `min_interval_ms` (1.5 s; 0.4 s for the agent
+  endpoints) apart per process. A success resets it. A blocked backend is
+  left alone until its cooldown ends; one with a soft strike only moves to
+  the end of the line, so searches work again as soon as a dropped
+  connection is back. When none answered, whatever the mix of
+  reasons, the error says so and that it means nothing about the query.
+- **Sites.** `allowed_domains`, `blocked_domains` and `site:` words in the
+  query become one filter (a URL or `www.` is cut to its host), sent the way
+  each service takes it and applied again to what comes back. A negative
+  number (`-16 LUFS`) goes to engines with search operators without its
+  sign, which they would read as "leave out 16". Words are never quoted or
+  added on the user's behalf.
 - **Results.** Merged by URL identity (scheme, `www.`, trailing slash and
   tracking parameters ignored), ranked by reciprocal-rank fusion (so several
-  engines agreeing rises) times a source weight: registries, standards,
-  language docs and paper archives ×1.5; project repositories and the
-  project's own site ×1.4; docs-shaped hosts and paths ×1.3; known content
-  farms ×0.45; results that mention no query word ×0.5. Ties break on URL.
-  Each result shows `via <engines> · <date>`. The `Sources:` line says which
-  engines answered and which were blocked, failed or cooling down.
-- **Tightened re-query.** A query's distinctive terms are its quoted
-  phrases, words containing digits (versions, years, ids, error codes) and
-  `site:` hosts. When none of the top 8 merged results contains some
-  unquoted digit-bearing term (title, snippet or URL), the chain is run once
-  more with those terms quoted (`Rust 1.100 notes` → `Rust "1.100" notes`)
-  and both result lists are merged and re-ranked; `Sources:` adds
-  `re-searched as <query>: <engines>`. Never more than one retry; a query
-  with nothing distinctive, or whose only gaps are already-quoted phrases or
-  `site:` hosts, is not retried (quoting cannot tighten it).
+  engines agreeing rises) times the share of the query covered (×0.4 to ×1,
+  full from 60%) times a source weight: registries, standards, language docs
+  and paper archives ×1.5; project repositories and the project's own site
+  ×1.4; docs-shaped hosts and paths ×1.3; governments, universities and
+  treaty bodies by their reserved domains (`.gov`, `.edu`, `.int`, `.gov.uk`,
+  `.ac.jp`, …) ×1.25; a front page for a query of three words or more ×0.7;
+  known content farms ×0.45. Ties break on URL. The snippet is the passage
+  of the engine's excerpt with most of the query's words (320 chars). Each
+  result shows `via <engines> · <date>`. The `Sources:` line says which
+  engines answered and which were blocked, failed, slow or cooling down.
 - **Registry routing.** A package question ("serde crate", `pip install x`,
   `npm i x`, `go get m`, or a dependency this project locks named with a
   word like version/docs/upgrade) adds a `Package (<registry>)` block from
@@ -1500,7 +1628,8 @@ contract (sources required, condensed rewrites).
   dependencies the query names: a lockfile change invalidates it),
   `backends`, ranked `results` and the `registry` block. A search cache hit
   says `Cache hit: results from 3h ago`; a page says `Fetched: cache, …`.
-  All files carry `"schema": 1` and `"kind"` so other tools (MemorySearch)
+  All files carry `"schema"` (1; 2 for searches, so results ranked by an
+  older version are not reused) and `"kind"` so other tools (MemorySearch)
   can index them.
 - **Fetched-content record.** Every fetch in an agent tree (the root
   session and its subagents) is recorded with how it was made, its status
@@ -1522,8 +1651,12 @@ contract (sources required, condensed rewrites).
   names the closest link already present in a page this session fetched:
   same host (ignoring `www.`), path words and numbers compared as a
   multiset (Dice ≥ 0.8, at least two shared), shortest on a tie. Links are
-  bare URLs and `href`/`src` attributes resolved against the page. Generic
-  path similarity; no site knowledge.
+  bare URLs and `href`/`src` attributes resolved against the page. When
+  there is none, WebFetch reads the error page and up to three folders above
+  the missing one (same host, same guarded client, at once, 4 s) and lists
+  up to five links found there that share a word with the missing page's
+  name. No search service is told the URL. Generic path similarity; no site
+  knowledge.
 - **Citation check.** Every final answer of every agent (main and
   subagents, any type) is checked when it cites URLs: each cited URL must
   have been fetched successfully by this agent tree (any tool) and each
@@ -1566,7 +1699,9 @@ contract (sources required, condensed rewrites).
   research inline.
 - **Config** (`research` in the config file, all optional): `searxng_url`,
   `brave_api_key_env` / `tavily_api_key_env` / `exa_api_key_env` (or the
-  literal `*_api_key`), `backends` (order), `search_ttl_hours`,
+  literal `*_api_key`), `backends` (the only keyless ones to use, in order:
+  `exa`, `parallel`, `you`, `firecrawl`, `mwmbl`, `marginalia`,
+  `duckduckgo`, `bing`, `mojeek`), `search_ttl_hours`,
   `page_ttl_hours`, `min_interval_ms`, `boost_domains`, `penalize_domains`.
   Meccha only reads it.
 
@@ -1612,8 +1747,14 @@ one suspect too. Shifts and audits re-check the whole ledger.
 command, and a `belief`. It is met only when its status is `done` and its
 belief is observed and current. `GoalUpdate` refuses `done` (or `met`)
 without confirmed evidence and says how to cite it; marking a criterion
-done first runs its `check` (when the permission mode allows it without
-asking), and a failing check refuses it. The mission can be `done` only
+done first runs its `check`, and a failing check refuses it. An agent
+writes these commands, so every one Meccha runs itself (checks, oracles,
+metrics, proofs) passes `security::check_gate`: the permission rules and
+mode, the outgoing-data gate, and no external effect in any mode. What
+would ask runs only when the user approved that exact command this session
+or wrote it themselves (`/mission edit oracle`); otherwise the check is
+reported as not run, and the agent runs it with Bash, where the user can
+decide. The mission can be `done` only
 with at least one criterion and every criterion met. A refused update
 changes nothing. Criteria left out of an update are recorded as removed.
 Facts are strings (inferred) or `{text, proof, derivedFrom}`; `retract`
@@ -1750,7 +1891,7 @@ killing one requires a reason.
 | Command | Effect |
 |---|---|
 | `/mission` | Status: goal, charter and pace, criteria with evidence states, measured record, questions waiting, decisions made without you, held actions, lines of work, recent steering, best so far |
-| `/mission <goal>` | Start one |
+| `/mission <goal>` | Start one: the goal is recorded and a turn starts on it |
 | `/mission edit [field value]` | goal, budget, tokens, stop, nongoal, nongoals, unattended; a new charter version |
 | `/mission pause` · `resume` · `stop` · `tighten` | Mid-turn too: applied before the next model call. Tighten finishes in-flight work, starts nothing new, and ends with the final report |
 | `/mission decisions` | Review decisions made without you; overrule one |
@@ -1762,11 +1903,27 @@ killing one requires a reason.
 | `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
 
 The workflow strip under the composer adds one line while anything waits
-for the user: `2 for you · /inbox` (questions, decisions made without
-them, held actions and agents' asks), which is also the notice the user
-sees when they come back. The live region shows the same count with the
-first waiting question (`? 2 for you · Q1 Store: default SQLite in 4m ·
-/inbox`).
+is there to look at: `2 to review · /inbox` (decisions made without the
+user, agents' reports). What waits on the user is said once, by the footer
+when idle and by the attention line during a turn (see Supervision).
+
+One thing has one name on every surface: a question, a held action, an
+agent's ask or an escalation *needs you* (`2 need you`); what was decided
+or done without you is *to review*; an action waiting for a yes is *held
+for you*.
+
+On screen a mission question is its own tool call, with what becomes of it
+(`⎿  Q1 Which store? · default SQLite in 5m`, `waits for you`, `assumed
+SQLite`), and a held call reads `⎿  Held for you · pushes to a remote` with
+an amber bullet: it waits, it did not fail. Nothing repeats them as a
+notice; only a subagent's question, whose call is not in this transcript,
+gets a line. A question or held action from a subagent with no Talk
+identity is posted by the nearest agent above it that has one
+(`talk::speaker`), so it can be answered everywhere.
+
+When every criterion is marked met the strip says what is left: `goal 2 of
+2 met · audit next`, or `audit found 2 gaps`, which `/mission` lists under
+`Last audit`.
 
 **Steering.** A message typed while a mission runs is a steer: a durable
 message on Talk, delivered before the next model call (or when the daemon
@@ -1942,14 +2099,19 @@ built from harness records; no surface makes a model call.
 
 ### `ctrl+g` and the attention line
 
-- Under the composer, one line: the item itself when one waits
-  (`? Q3 Store: SQLite or Postgres · default SQLite in 3m · ctrl+g to
-  answer`), else a count (`2 need you · ctrl+g to go`). The footer reads
+- During a turn, one line in the live region: the oldest item with the key
+  that acts on it (`? Q3 Store: SQLite or Postgres · default SQLite in 3m ·
+  ctrl+g to answer · /inbox`), after a count when more wait (`? 2 need you ·
+  Q3 Store: …`). When it is too wide `/inbox` goes, then the subject is cut;
+  the time left and the key stay. The idle footer reads
   `1 needs you · ctrl+g to go · 2 running · ↓ to view`.
 - `ctrl+g` (idle or mid-turn) opens the oldest item: a question as the
   question dialog (options plus an editable Other), a held action as
   `Yes, run it as me` / `No, deny` / `Not now`, an escalation as
-  `Resume it` / `Not now`, a review item as `/diff mission`. With nothing
+  `Resume it` / `Not now`, a review item as `/diff mission`. Keys pressed
+  right after it are for the dialog (dialogs that open on their own ignore
+  typing for a moment). Mid-turn the outcome is a line of its own (`✓
+  Answered Q3 · SQLite`), not repeated when the agent reads it. With nothing
   waiting the footer says `Nothing needs you` for a moment.
 
 ### Agent panel additions
@@ -2095,9 +2257,21 @@ Meccha digest  Tue 23 Dec · since you last read it (14h)
 
 ### From a shell or a phone
 
-- `meccha inbox [--json]`, `meccha answer <mission> <Q> <answer>`,
-  `meccha approve|deny <mission> <H>`, `meccha daemon pause|resume
+- `meccha inbox [--json]` lists what needs you in the daemon's missions
+  and in the project of the current folder (what a session there asked,
+  from its Talk store; no daemon needed). `meccha answer [<mission>] <Q>
+  <answer>` and `meccha approve|deny [<mission>] <id>` act on it: the
+  mission's id is needed only when two of them have the same question id,
+  and a held action is named by its id or the start of it. `meccha daemon pause|resume
   [<mission>|all]`, in the command-line grammar.
+- An answer or a press on any surface ends the wait on every surface: the
+  footer, `/inbox`, `ctrl+g` and `/mission` drop it at once, though the
+  mission reads it at its next step. An idle session paints `✓ Q1 answered:
+  Postgres · from another terminal · ctrl+g to continue`.
+- A stopped daemon mission waits for nothing: its questions and held
+  actions leave the lists and come back when it is resumed. A finished
+  mission closes the questions no one answered (here and on Talk); a held
+  action stays, since approving it still does something.
 - An approval from anywhere allows that exact call once: the held entry
   becomes `allowed`, the agent is told to run it again, and the permission
   check consumes the allowance.
@@ -2138,7 +2312,7 @@ counted as a crash.
 Command line (command-line output grammar):
 
 ```
-  ✓ Daemon started · pid 4121
+  ✓ Daemon started
     It keeps running after this terminal closes · meccha daemon status
 
   ✓ Daemon running              pid 4130 · 1 of 2 slots in use · 1 agents in memory
@@ -2226,7 +2400,8 @@ A new digest prints one muted line under the welcome:
   without pricing to 20M / 100M / 50M tokens. Hours are working time, not
   sleep. Pace goes into `turn_context()` (`Budget: 38% of this mission's
   budget used, day 2 of 7 · 12% of today's`). Over a daily budget the
-  mission sleeps until midnight; over the mission budget it waits for the
+  mission sleeps until midnight (checked between the steps of a turn, not
+  only between turns); over the mission budget it waits for the
   human. Both notify; nothing is killed.
 - Concurrency: `daemon.maxAgents`, default 2 on a local server (lowered by a
   measured throughput curve), the swarm's hosted fan-out (8) otherwise.
@@ -2338,7 +2513,8 @@ the project). Conversation (asks, handoffs, proposals) is on
    next `Board run` collects them. Runs in flight count against the
    planner's span; against the slots only while they hold one, so a run
    waiting on Talk (its slot lent) lets a peer it waits for start, and
-   `Board run` looks again when a slot comes free that way.
+   `Board run` looks again when a slot comes free that way. A finished run
+   or a new message wakes it at once.
 4. Each worker ends with its handoff in its task thread (`Talk post
    handoff={did, concerns, deviations, findings, proof, commits}`), pointing
    to its commits. The handoff file is the full account; the run result is
@@ -2632,6 +2808,13 @@ the agent is told why). A shell inside a Meccha session
 refuses it, and so does the daemon's `talk` op from the peer's
 credentials (audited as `daemon-refused`).
 
+Each mission has its own name on its project's Talk for as long as it is
+open, asleep or paused: the first is `@steward`, the next `@steward-2`. A
+restart in a fresh session keeps the name. Answers, approvals and steers
+are addressed to it, so two missions that both ask a Q1 each get their own.
+A paused mission still shows what it asks, takes the answer, and reads it
+when it resumes.
+
 Messages are short markdown with typed data validated in Rust and never
 parsed from text: `ask` (a mission question with its options, default,
 deadline, door and blast radius), `answer`, `decision` (the collective's
@@ -2727,9 +2910,10 @@ loop).
 
 ### `/inbox`
 
-One place for the human (`/talk` is an alias): `Inbox · 3 for you`, then
-`For you` (questions with their countdown, decisions with `[Keep]
-[Overrule]`, held actions with `[Approve] [Deny]`, asks addressed to you),
+One place for the human (`/talk` is an alias): `Inbox · 2 need you · 1 to
+review`, then `Needs you` (questions with their countdown, held actions with
+`[Approve] [Deny]`, asks waiting on you), `To review` (decisions with
+`[Keep] [Overrule]`, messages to you that wait for nothing),
 `Activity` (agents' open threads) and `Agents` (presence: `● working`,
 `◐ parked · wakes on mention`, `○ idle`, `✗ unreachable · /inbox
 redeliver <name>`). A picker opens a thread: its status, followers and messages
@@ -2853,6 +3037,9 @@ first use per (server, project root), at most three tries, exit with
 Meccha's stdin, and are reconfigured through `code.lsp.<name>` (command,
 args, extensions, rootMarkers, initialization, settings, env, disabled).
 Open documents changed on disk by anything else are re-sent before a query.
+The reader hands over each message with the connection it came from (the
+debug adapters use the same transport), so a request sent the moment the
+server starts is answered.
 
 `Lsp` actions: definition (with `include_body`), references (grouped by
 file), hover, symbols, workspace_symbols, implementations, type_definition,
@@ -2926,8 +3113,7 @@ least-privilege defaults with a one-key grant, an audit trail, and
 recovery, and they sit beside the permission modes. Bypass mode the user
 chose (their own flag or config) stays a true bypass; a repository can never
 choose it for them. The code lives in `src/security/`; edits elsewhere are
-small hooks into it. The threat model and the audit it answers are in
-`docs/VERIFICATION.md` (Unreleased — security).
+small hooks into it. The threat model is part of this section.
 
 **Workspace trust (`security::trust`).** A folder's control files
 (`.meccha/settings*.json`, `.meccha/mcp.json`, `.mcp.json`, and the agents,
@@ -2997,7 +3183,14 @@ upload, or a request whose URL carries data: a token that reads as a
 credential or encoded value, or 64 or more characters that are cut-up
 opaque pieces or runs of three or more words this machine's content says
 in the same order (`egress::carried_data`). Private text reworded by the
-model is not recognized; registered secrets are, everywhere. The dialog's
+model is not recognized; registered secrets are, everywhere. Once untrusted content entered, a shell command that sends (a body or
+file, a credentials file it reads, another command's output in the address,
+`/dev/tcp`, a request made by a program on the command line) asks unless
+the user named the host: a page showing an address makes it safe to read,
+not to send to. A secret taken from the environment (`$NAME`) counts as the
+secret, and so does data in a host name (`egress::host_data`). All of this
+reads the command; a script file that opens its own connection is not
+seen, and only the sandbox's network rules stop one. The dialog's
 "don't ask again" grants the host (`SessionGrant::Domain`, shared with
 `WebFetch(domain:…)` rules) and lets the secrets in that call go there.
 With nobody attending a live mission, the step is held
@@ -3041,7 +3234,11 @@ Auto-allowed runs get environment overrides so a repository's config cannot
 turn them into running a program: `core.fsmonitor`, `core.hooksPath`,
 `core.pager`, `safe.bareRepository`, `protocol.ext.allow` for git;
 wrapper and `rustc` overrides for cargo (only where the user's own
-environment does not set them). Deny rules and the authority line see
+environment does not set them). Filters and diff drivers cannot be turned
+off that way, so in a repository whose own `.git/config` names one (an
+archive or copied folder can bring that file; a clone cannot) `git status`,
+`diff`, `log` and the like ask, and Meccha's own git calls run without them
+(`security::gitcfg`; `git-lfs` and other installed `git-…` tools are fine). Deny rules and the authority line see
 through `bash -c`, `eval`, `xargs`, `find -exec` and substitutions.
 
 **MCP (`security::mcp_pin`).** Each tool's name, description and schema
@@ -3068,7 +3265,7 @@ are snapshotted into the session directory; afterwards each file it
 changed, created or deleted is an ordinary checkpoint, so `/rewind` and
 `/undo` undo shell changes like edits. `meccha daemon freeze` (the same as
 `daemon pause`) stops every mission at once; `daemon resume all` brings
-back what it paused, and both are audited.
+back what it paused (never one cancelled since), and both are audited.
 
 **Quarantined reviewer (`security::reviewer`, off by default).** With
 `{"security": {"reviewer": {"enabled": true}}}` in the user's settings, a
@@ -3080,9 +3277,15 @@ protected files or changed MCP tools.
 
 **Daemon socket (`security::daemon_guard`).** The state directory is
 `0700` and the socket `0600`; every connection's peer is checked
-(`SO_PEERCRED`) and another user is refused. A peer that is a shell inside
-a Meccha agent keeps its capabilities, but its steers are tagged as not
-typed by the user and it cannot choose bypass mode. Bypass through the
+(`SO_PEERCRED`) and another user is refused. A peer that works for a
+Meccha agent (it carries `MECCHA_SESSION_ID`, or any process above it does
+or is a Meccha: monitors, REPLs and checks included) keeps its
+capabilities, but its steers are tagged as not typed by the user, and it
+cannot choose bypass mode, answer, approve, trust a folder or record a
+lesson; an agent of a background mission cannot pause, resume or cancel
+missions either. An approval in `held.jsonl` counts only with the machine
+key's MAC, once. A process that both drops the variable and detaches from
+its parents is not recognized: it has the user's own rights. Bypass through the
 socket needs the user's say: their daemon config (`permissionMode`, or
 `allowSocketBypass`), or a one-time token the interactive `meccha mission`
 mints at their terminal. Requests are rate limited per connection. A held
@@ -3230,8 +3433,7 @@ MCP tools through ToolSearch too.
 At session start the fixed prefix (system prompt plus the tool list exactly
 as the registry builds it) is measured for each tier, and the largest one
 whose prefix fits `limits.prefix_budget_pct` (15%) of the window and whose
-tools fit `limits.tool_budget_pct` (10%, the share at which Claude Code
-starts deferring) is used, the smallest when none fits. That folds in two
+tools fit `limits.tool_budget_pct` (10%) is used, the smallest when none fits. That folds in two
 earlier rules: "no chosen tool set and the standard tools over a tenth of
 the window means the lean set", and "below 32K tokens the Browser tool
 waits behind ToolSearch" (the Browser is heavy, so the tiers that fit a

@@ -81,6 +81,7 @@ pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
         std::thread::spawn(move || {
             let mut sent: Option<crate::presence::Presence> = None;
             let mut first = true;
+            let mut told: Vec<String> = Vec::new();
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
                 let delivered = crate::alerts::tick();
@@ -117,6 +118,14 @@ pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
                     }
                 }
                 first = false;
+                // Decided on another surface while this session is idle.
+                let decided = attention::waiting_decisions();
+                told.retain(|t| decided.contains(t));
+                for line in decided {
+                    if !told.contains(&line) && complete::paint_line_above_composer(&shared, &format!("{} {line} · from another terminal · ctrl+g to continue", theme::glyph::CHECK)) {
+                        told.push(line);
+                    }
+                }
                 complete::refresh_footer(&shared);
                 // Daemon missions: tell the daemon whether someone is here.
                 let now = crate::presence::local();
@@ -214,7 +223,7 @@ pub(crate) fn catchup_command(agent: &Agent, args: &str, color: bool) {
     let mut rows = rows;
     rows.retain(|r| !r.label.is_empty());
     if !rows.is_empty() {
-        write_out(&crate::catchup::render(&rows, away, out_width(), color));
+        write_out(&crate::catchup::render_titled("Since you last looked", &rows, away, out_width(), color));
     }
     if !timeline.is_empty() {
         out_heading(&format!("Timeline · {} event{}", timeline.len(), if timeline.len() == 1 { "" } else { "s" }), color);
@@ -237,6 +246,10 @@ pub(crate) fn notify_command(args: &str, color: bool) {
         } else {
             out_note("Notifications are off in this session", color);
         }
+        return;
+    }
+    if !args.trim().is_empty() {
+        out_usage("/notify · /notify test", color);
         return;
     }
     let Some(terminal) = crate::alerts::terminal() else {
@@ -265,6 +278,10 @@ pub(crate) fn notify_command(args: &str, color: bool) {
 /// you last read it; `all` adds the per-mission detail. Rendered in the
 /// command-output grammar, built now (not only the 3 a.m. file).
 pub(crate) fn digest_command(args: &str, color: bool) {
+    if !matches!(args.trim(), "" | "all") {
+        out_usage("/digest · /digest all", color);
+        return;
+    }
     let state_dir = crate::daemon::state_dir();
     let missions = crate::daemon::mission::load_all(&state_dir);
     if missions.is_empty() {
@@ -345,6 +362,10 @@ pub(crate) fn diff_review(agent: &Agent, args: &str, color: bool) {
     let (base, label, review_id) = if let Some(rest) = args.strip_prefix("since") {
         match crate::review::resolve_since(&cwd, rest) {
             Ok((base, label)) => (base, label, None),
+            Err(_) if rest.trim().is_empty() => {
+                out_usage("/diff since <ref> · /diff mission", color);
+                return;
+            }
             Err(err) => {
                 out_err(&err, color);
                 return;
@@ -406,6 +427,7 @@ fn held_dialog(item: &Item, color: bool) -> Option<Decision> {
     let mut spec = SelectSpec::new(choices, color);
     spec.title = Some(if item.agent.is_empty() || item.agent == attention::MAIN { "Held action".to_string() } else { format!("Held action · {}", item.agent) });
     spec.type_to_edit = false;
+    spec.opened_by_key = true;
     let detail = item.detail.clone();
     let reason = item.reason.clone();
     spec.body = Some(Box::new(move |width| {
@@ -433,17 +455,15 @@ fn question_dialog(item: &Item, color: bool) -> Option<Decision> {
     let mut choices: Vec<Choice> = item
         .options
         .iter()
-        .map(|o| {
-            let default = if o.label == item.default { " (default)" } else { "" };
-            Choice::new(format!("{}{default}", o.label)).describe(o.description.clone())
-        })
+        .map(|o| Choice::new(o.label.clone()).describe(o.description.clone()))
         .collect();
     let other = choices.len();
     choices.push(Choice::new("Other").editable("Type your answer"));
     let mut spec = SelectSpec::new(choices, color);
     let who = if item.agent.is_empty() || item.agent == attention::MAIN { String::new() } else { format!(" · {}", item.agent) };
-    spec.title = Some(format!("{}{who}", item.local_id));
-    spec.question = Some(item.detail.clone());
+    spec.title = Some(format!("{}{who}", format!("{} {}", item.local_id, item.header).trim_end()));
+    spec.question = Some(if item.default.is_empty() { item.detail.clone() } else { format!("{} (default: {})", item.detail, item.default) });
+    spec.opened_by_key = true;
     let reason = item.reason.clone();
     if !reason.is_empty() {
         spec.body = Some(Box::new(move |width| theme::wrap_plain(&reason, width).into_iter().map(|l| theme::paint_hex(theme::MUTED, &l, color)).collect()));
@@ -463,6 +483,7 @@ fn escalation_dialog(item: &Item, color: bool) -> Option<Decision> {
     spec.title = Some(format!("Needs you · {}", item.agent));
     spec.question = Some(item.detail.clone());
     spec.type_to_edit = false;
+    spec.opened_by_key = true;
     let outcome = dialog.select(&spec);
     Some(match outcome {
         SelectOutcome::Chosen { index: 0, .. } => Decision::Resolve(Resolution::Answer(String::new())),
@@ -470,17 +491,40 @@ fn escalation_dialog(item: &Item, color: bool) -> Option<Decision> {
     })
 }
 
+fn clip_title(item: &Item) -> String {
+    theme::truncate_visible(&item.title, 60)
+}
+
 /// The one-line outcome of acting on an item.
 fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String {
     let to = if item.agent.is_empty() || item.agent == attention::MAIN { String::new() } else { format!(" · sent to {}", item.agent) };
     match (resolution, routed) {
         (_, Routed::Command(command)) if item.kind == Kind::Talk => format!("{command} opens after this turn"),
-        (Resolution::Answer(text), _) if item.kind == Kind::Question => format!("Answered {} · \"{}\"{to}", item.local_id, text),
-        (Resolution::Approve, Routed::Queued | Routed::Command(_)) => format!("Approved {} · it runs after this turn", item.local_id),
-        (Resolution::Approve, _) => format!("Approved {}{to}", item.local_id),
-        (Resolution::Deny, _) => format!("Denied {}{to}", item.local_id),
+        (Resolution::Answer(text), _) if item.kind == Kind::Question => format!("Answered {} · {text}{to}", item.local_id),
+        (Resolution::Approve, Routed::Queued) => format!("Approved · it runs at the next step · {}", clip_title(item)),
+        (Resolution::Approve, Routed::Command(_)) => format!("Approved · it runs after this turn · {}", clip_title(item)),
+        (Resolution::Approve, _) => format!("Approved{to} · {}", clip_title(item)),
+        (Resolution::Deny, _) => format!("Denied{to} · {}", clip_title(item)),
         _ => format!("Resumed {}", item.agent),
     }
+}
+
+/// Go on with what was decided on another surface: a mission that paused for
+/// it resumes. False when nothing was decided there.
+pub(crate) async fn continue_with_decisions(agent: &mut Agent, verbose: bool, color: bool) -> bool {
+    if attention::waiting_decisions().is_empty() {
+        return false;
+    }
+    let status = agent.state.mission.lock().unwrap().as_ref().map(|m| (m.is_live(), m.status == "paused"));
+    match status {
+        Some((true, _)) => {}
+        Some((_, true)) => {
+            agent.apply_control(&None, crate::mission::Control::Resume);
+        }
+        _ => return false,
+    }
+    run_one_interactive_turn(agent, "<mission_resume>\nThe user answered what waited for them, from another terminal; it is delivered with this message. Continue the mission with it.\n</mission_resume>", verbose, color).await;
+    true
 }
 
 /// `ctrl+g` in the idle composer: open the oldest item that needs you.
@@ -489,6 +533,10 @@ fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String
 /// sent to the daemon.
 pub(crate) async fn attend(agent: &mut Agent, verbose: bool, color: bool) -> Result<bool> {
     let Some(item) = attention::oldest() else {
+        // Decided on another surface: the mission goes on with it.
+        if continue_with_decisions(agent, verbose, color).await {
+            return Ok(false);
+        }
         out_note("Nothing needs you", color);
         return Ok(false);
     };
@@ -554,7 +602,8 @@ pub(crate) fn attend_live(color: bool) {
     });
 }
 
-/// Act on an item mid-turn and leave one outcome line in the transcript.
+/// Act on an item mid-turn and leave one outcome line in the transcript, a
+/// block of its own: what is above it is the agent's.
 fn act(item: &Item, resolution: &Resolution, color: bool) {
     let line = match attention::resolve(item, resolution, true) {
         Ok(Routed::Command(command)) => {
@@ -563,13 +612,12 @@ fn act(item: &Item, resolution: &Resolution, color: bool) {
             outcome_text(item, resolution, &Routed::Command(command))
         }
         Ok(routed) => outcome_text(item, resolution, &routed),
-        Err(err) => format!("{err:#}"),
+        Err(err) => {
+            crate::input::write_stdout(&format!("\n{}", theme::status_err(&format!("{err:#}"), color)));
+            return;
+        }
     };
-    crate::input::write_stdout(&format!(
-        "  {}  {}\n",
-        theme::paint_hex(theme::SUBTLE, theme::glyph::RESULT, color),
-        theme::paint_hex(theme::MUTED, &line, color)
-    ));
+    crate::input::write_stdout(&format!("\n{}", theme::status_ok(&line, color)));
 }
 
 /// A digit in an open question peek: answer with that option.
@@ -657,12 +705,14 @@ mod tests {
     #[test]
     fn outcome_lines_say_what_happened() {
         let item = crate::attention::tests::question("Q3", "2026-12-23T10:00:00Z");
-        assert_eq!(outcome_text(&item, &Resolution::Answer("SQLite".into()), &Routed::Queued), "Answered Q3 · \"SQLite\"");
+        assert_eq!(outcome_text(&item, &Resolution::Answer("SQLite".into()), &Routed::Queued), "Answered Q3 · SQLite");
         let mut held = item.clone();
         held.kind = Kind::Held;
         held.local_id = "h1".into();
+        held.title = "git push".into();
         held.agent = "perf".into();
-        assert_eq!(outcome_text(&held, &Resolution::Approve, &Routed::Sent), "Approved h1 · sent to perf");
-        assert_eq!(outcome_text(&held, &Resolution::Approve, &Routed::Command("/mission approve h1".into())), "Approved h1 · it runs after this turn");
+        assert_eq!(outcome_text(&held, &Resolution::Approve, &Routed::Sent), "Approved · sent to perf · git push");
+        assert_eq!(outcome_text(&held, &Resolution::Approve, &Routed::Queued), "Approved · it runs at the next step · git push");
+        assert_eq!(outcome_text(&held, &Resolution::Approve, &Routed::Command("/mission approve h1".into())), "Approved · it runs after this turn · git push");
     }
 }

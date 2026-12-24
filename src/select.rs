@@ -139,6 +139,10 @@ pub struct SelectSpec<'a> {
     /// `tab` on a plain row opens a note under it (approve with a note);
     /// the outcome carries the note as its text. Off: tab moves down.
     pub note_on_tab: bool,
+    /// The person opened this dialog (`ctrl+g`), so the keys after it are for
+    /// it. Off: it opened on its own, and keys that arrive with it were typed
+    /// for something else (see `is_type_ahead`).
+    pub opened_by_key: bool,
 }
 
 /// Placeholder of the note row `tab` opens (see `SelectSpec::note_on_tab`).
@@ -211,6 +215,12 @@ fn is_type_ahead(key: &Key) -> bool {
 }
 
 impl<'a> SelectSpec<'a> {
+    /// Are keys still meant for what was on screen before the dialog? Only
+    /// for one that opened on its own, and only for a moment.
+    fn guards(&self, open_for: std::time::Duration) -> bool {
+        !self.opened_by_key && open_for < TYPE_AHEAD_GUARD
+    }
+
     pub fn new(choices: Vec<Choice>, color: bool) -> Self {
         Self {
             title: None,
@@ -226,6 +236,7 @@ impl<'a> SelectSpec<'a> {
             color,
             type_to_edit: true,
             note_on_tab: false,
+            opened_by_key: false,
         }
     }
 }
@@ -340,7 +351,7 @@ impl Dialog {
                 continue;
             }
             let typing = last_typed.is_some_and(|at| at.elapsed() < TYPING_PAUSE);
-            if opened.elapsed() < TYPE_AHEAD_GUARD && (is_type_ahead(&key) || (typing && crate::input::is_draft_edit(&key))) {
+            if spec.guards(opened.elapsed()) && (is_type_ahead(&key) || (typing && crate::input::is_draft_edit(&key))) {
                 if !spec.type_to_edit && to_draft(&key) {
                     last_typed = Some(std::time::Instant::now());
                 }
@@ -1076,6 +1087,14 @@ fn top_border(title: &str, right: Option<&str>, width: usize, color: bool) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_opened_by_a_key_takes_the_next_key() {
+        let mut spec = SelectSpec::new(vec![], false);
+        assert!(spec.guards(std::time::Duration::ZERO) && !spec.guards(TYPE_AHEAD_GUARD));
+        spec.opened_by_key = true;
+        assert!(!spec.guards(std::time::Duration::ZERO));
+    }
 
     #[test]
     fn editing_keys_typed_mid_word_go_to_the_draft_not_the_dialog() {

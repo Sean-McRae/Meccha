@@ -28,7 +28,19 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
         .into_iter()
         .filter(|n| since_ok(&n.at, since))
         .collect();
-    if touched.is_empty() && notes.is_empty() {
+    // What changed in the memory of the projects missions ran in: notes the
+    // idle check corrected or marked, entries whose record is poor.
+    let projects: std::collections::BTreeSet<&Path> = missions.iter().map(|m| m.cwd.as_path()).collect();
+    let memory: Vec<(&Path, Vec<String>)> = projects
+        .into_iter()
+        .map(|cwd| {
+            let mut lines = crate::memory::verify::changes_since(cwd, since);
+            lines.extend(crate::memory::credit::suggestions(cwd, since));
+            (cwd, lines)
+        })
+        .filter(|(_, lines)| !lines.is_empty())
+        .collect();
+    if touched.is_empty() && notes.is_empty() && memory.is_empty() {
         return None;
     }
     let mut out = format!("# Meccha digest · {}\n\n", now.format("%Y-%m-%d %H:%M"));
@@ -97,6 +109,14 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
             for e in recent.iter().rev().take(12).rev() {
                 let at = DateTime::parse_from_rfc3339(&e.at).map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string()).unwrap_or_default();
                 out.push_str(&format!("  - {at} {}: {}\n", e.kind, e.text.lines().next().unwrap_or("")));
+            }
+        }
+    }
+    if !memory.is_empty() {
+        out.push_str("\n### Memory\n");
+        for (cwd, lines) in &memory {
+            for line in lines {
+                out.push_str(&format!("- {}: {line}\n", cwd.display()));
             }
         }
     }

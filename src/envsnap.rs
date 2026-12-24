@@ -48,7 +48,11 @@ fn run(cwd: &Path, program: &str, args: &[&str], deadline: Instant) -> Option<St
     if Instant::now() >= deadline {
         return None;
     }
-    let mut child = Command::new(program)
+    let mut command = match program {
+        "git" => crate::security::gitcfg::command(cwd),
+        _ => Command::new(program),
+    };
+    let mut child = command
         .args(args)
         .current_dir(cwd)
         // A status probe must never take git's index lock from the user.

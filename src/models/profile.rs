@@ -99,8 +99,7 @@ pub struct Limits {
     /// The fixed prefix (system prompt and tools) aims to stay within this
     /// share of the window.
     pub prefix_budget_pct: u32,
-    /// And the tool list within this share (the point at which Claude Code
-    /// starts deferring tools to its tool search).
+    /// And the tool list within this share.
     pub tool_budget_pct: u32,
     /// Reported prompt tokens over Meccha's chars/4 estimate, learned.
     pub token_ratio: f64,

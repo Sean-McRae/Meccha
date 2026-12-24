@@ -151,8 +151,21 @@ pub fn set_exit_note(note: Option<String>) {
     *EXIT_NOTE.lock().unwrap_or_else(|p| p.into_inner()) = note;
 }
 
+/// An exit signal arrived; the watcher thread is stopping commands.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Never returns once an exit signal arrived. Stopping the commands takes a
+/// moment, in which a run whose command just died must not go on to its next
+/// step, or finish as if nothing happened.
+pub async fn hold_if_exiting() {
+    if EXITING.load(Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
+}
+
 extern "C" fn on_exit_signal(signal: libc::c_int) {
     // Async-signal-safe: hand the signal to the watcher thread.
+    EXITING.store(true, Ordering::SeqCst);
     let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
     let byte = signal as u8;
     unsafe {
@@ -1062,6 +1075,11 @@ pub fn active_session() -> Option<Arc<InputSession>> {
     active_slot().lock().unwrap().clone()
 }
 
+/// Is a turn running with the composer live under it?
+pub fn turn_running() -> bool {
+    active_session().is_some()
+}
+
 // ── Dialog state ────────────────────────────────────────────────────────────
 
 /// True while a permission/question dialog is drawn. The live region must not
@@ -1233,12 +1251,7 @@ pub fn suspend() -> bool {
         if let Some(cooked) = cooked {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &cooked);
         }
-        // The whole group stops; the kernel may stop this thread only
-        // after it has run on (writing the frame and raw mode meant for
-        // after `fg`), so the signal is also raised on this thread, which
-        // stops here before the next instruction.
-        libc::kill(0, libc::SIGTSTP);
-        libc::raise(libc::SIGTSTP);
+        stop_group();
         // Running again (`fg`).
         if have_current {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &current);
@@ -1254,6 +1267,20 @@ pub fn suspend() -> bool {
     SUSPENDED.store(false, Ordering::SeqCst);
     flush_deferred_output();
     true
+}
+
+/// Stop the whole process group, once, and return when it runs again. The
+/// group's signal reaches this process on any thread, maybe after this one
+/// has run on (writing the frame and raw mode meant for after `fg`), so
+/// this process ignores that one and stops by a signal raised on this
+/// thread, which takes effect before the next instruction. Two stops would
+/// make `fg` stop again at once.
+#[cfg(unix)]
+unsafe fn stop_group() {
+    let before = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+    libc::kill(0, libc::SIGTSTP);
+    libc::signal(libc::SIGTSTP, if before == libc::SIG_ERR { libc::SIG_DFL } else { before });
+    libc::raise(libc::SIGTSTP);
 }
 
 /// Ctrl+L during a turn: clear the screen (scrollback keeps everything) and
@@ -1288,7 +1315,7 @@ pub fn is_large_paste(text: &str) -> bool {
     text.lines().count() > 8 || text.chars().count() > 800
 }
 
-/// `[Pasted text #1 +150 lines]` (Claude Code's wording).
+/// `[Pasted text #1 +150 lines]`.
 pub fn paste_chip(id: usize, text: &str) -> String {
     let lines = text.trim_end_matches('\n').lines().count();
     if lines <= 1 {
@@ -2752,6 +2779,35 @@ mod tests {
         let mut rest: VecDeque<u8> = bytes[1..].iter().copied().collect();
         let mut next = |_: i32| rest.pop_front();
         decode_key(bytes[0], &mut next)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_suspended_meccha_runs_again_after_one_fg() {
+        for _ in 0..20 {
+            unsafe {
+                let pid = libc::fork();
+                assert!(pid >= 0);
+                if pid == 0 {
+                    // Only async-signal-safe calls in the child.
+                    libc::setpgid(0, 0);
+                    stop_group();
+                    libc::_exit(7);
+                }
+                let mut status = 0;
+                assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+                assert!(libc::WIFSTOPPED(status), "it stops: {status:#x}");
+                libc::kill(pid, libc::SIGCONT);
+                assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+                let again = libc::WIFSTOPPED(status);
+                if again {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                assert!(!again, "it stopped a second time");
+                assert_eq!(libc::WEXITSTATUS(status), 7);
+            }
+        }
     }
 
     #[test]

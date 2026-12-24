@@ -58,9 +58,60 @@ impl Peer {
     }
 }
 
-/// The Meccha session a process's shell belongs to: `MECCHA_SESSION_ID`
-/// in its environment (Linux `/proc`; other systems report none).
+/// The Meccha session a process works for: one that carries
+/// `MECCHA_SESSION_ID`, or was started (however deep) by a process that
+/// does or by a running Meccha itself. The environment alone would miss a
+/// monitor, a REPL, a polled command or `env -u`. (Linux `/proc`; other
+/// systems report none. A process that both drops the variable and detaches
+/// from its parents is not recognised: same user, same rights.)
 pub fn agent_session_of(pid: i32) -> Option<String> {
+    if let Some(session) = session_in_environ(pid) {
+        return Some(session);
+    }
+    let mut at = parent_of(pid)?;
+    for _ in 0..64 {
+        if at <= 1 {
+            return None;
+        }
+        if let Some(session) = session_in_environ(at) {
+            return Some(session);
+        }
+        if at == std::process::id() as i32 || hosts_agents(at) {
+            return Some(format!("in process {at}"));
+        }
+        at = parent_of(at)?;
+    }
+    None
+}
+
+/// [`agent_session_of`] this process: who a command acting without the
+/// daemon is run by.
+pub fn own_agent_session() -> Option<String> {
+    agent_session_of(std::process::id() as i32)
+}
+
+/// Refuse a decision that is the user's own when an agent's shell asks.
+pub fn refuse_from_agent(what: &str) -> Result<(), String> {
+    let Some(session) = own_agent_session() else { return Ok(()) };
+    super::audit::record("refused-from-agent", what, &format!("session {session}"), "");
+    Err(format!("Refused: a shell inside Meccha session {session} cannot {what} for the user. They can do it in their own terminal."))
+}
+
+fn parent_of(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid …`; comm may hold spaces and parentheses.
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// `pid` is a Meccha that runs agents: the same program as this one (an
+/// updated binary reads as ` (deleted)`).
+fn hosts_agents(pid: i32) -> bool {
+    let name = |path: std::path::PathBuf| path.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+    let theirs = std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(name);
+    theirs.is_some() && theirs == std::env::current_exe().ok().and_then(name)
+}
+
+fn session_in_environ(pid: i32) -> Option<String> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     environ.split(|b| *b == 0).find_map(|var| {
         let text = String::from_utf8_lossy(var);
@@ -113,10 +164,21 @@ pub fn consume_token(state_dir: &Path, token: &str) -> bool {
     std::fs::remove_file(&path).is_ok() && fresh
 }
 
+/// Answers and held-action decisions are the human's own: never taken from
+/// an agent's shell (the rule Talk applies, `talk::cli::refuse_as_human_from`).
+pub fn check_human(op: &str, peer: &Peer) -> Result<(), String> {
+    match &peer.agent_session {
+        Some(session) if matches!(op, "answer" | "held") => {
+            Err(format!("Refused: a shell inside Meccha session {session} cannot answer or approve for the user. It stays with them (ctrl+g, /inbox, or `meccha inbox` in their own terminal)."))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A steer from an agent's shell is not the human's voice.
 pub fn tag_steer(text: &str, peer: &Peer) -> String {
     match &peer.agent_session {
-        Some(session) => format!("[sent from a shell inside Meccha session {session}, not typed by the user] {text}"),
+        Some(session) => format!("{} {session}, not typed by the user] {text}", crate::mission::FROM_AN_AGENT),
         None => text.to_string(),
     }
 }
@@ -176,7 +238,26 @@ mod tests {
         assert!(check_submit(&bypass, &agent, true, true, state.path()).is_err());
         assert!(tag_steer("push now", &agent).contains("not typed by the user"));
         assert_eq!(tag_steer("hi", &peer), "hi");
+        // Nor does it answer or approve in the user's place; looking is fine.
+        assert!(check_human("held", &agent).is_err() && check_human("answer", &agent).is_err());
+        assert!(check_human("attention", &agent).is_ok() && check_human("held", &peer).is_ok());
         let limit = RateLimit::new(2, Duration::from_secs(60));
         assert!(limit.allow() && limit.allow() && !limit.allow());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_started_by_an_agent_is_known_without_its_environment() {
+        // What a monitor, a REPL or a check runs carries no session id.
+        let mut child = std::process::Command::new("bash").args(["-c", "sleep 20 & echo $!; wait"]).env_remove("MECCHA_SESSION_ID").stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+        let grandchild: i32 = line.trim().parse().unwrap();
+        let found = agent_session_of(grandchild);
+        // SAFETY: the process this test started.
+        unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        let _ = child.wait();
+        assert!(found.is_some(), "started below a process that runs agents");
+        assert!(agent_session_of(1).is_none());
     }
 }

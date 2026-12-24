@@ -45,7 +45,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // ───────────────────────────── settings ─────────────────────────────
@@ -89,30 +88,49 @@ pub fn store_for(cwd: &Path) -> Store {
 
 // ───────────────────────────── change notification ─────────────────────────────
 
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+fn writes() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
 
 /// A write happened in this process.
 pub fn changed() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    writes().send_modify(|n| *n = n.wrapping_add(1));
 }
 
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::SeqCst)
+/// Writes to a store from the moment this is made. Make it before reading
+/// the store, so a write that lands between the read and the wait still ends
+/// the wait.
+pub struct Changes {
+    rx: tokio::sync::watch::Receiver<u64>,
+    log: PathBuf,
+    len: u64,
 }
 
-/// Wait until something may have changed: a write in this process, or
-/// another process appending (polled), at most `max`.
-pub async fn wait_change(store: &Store, max: std::time::Duration) {
-    let start_gen = generation();
-    let len = |s: &Store| std::fs::metadata(s.dir.join(store::LOG)).map(|m| m.len()).unwrap_or(0);
-    let start_len = len(store);
-    let started = std::time::Instant::now();
-    while started.elapsed() < max {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        if generation() != start_gen || len(store) != start_len {
-            return;
+impl Changes {
+    pub fn since_now(store: &Store) -> Changes {
+        let log = store.dir.join(store::LOG);
+        Changes { rx: writes().subscribe(), len: log_len(&log), log }
+    }
+
+    /// Wait until something may have changed, at most `max`: at once for a
+    /// write in this process, within moments for another process's (polled).
+    pub async fn wait(mut self, max: std::time::Duration) {
+        let polled = async {
+            while log_len(&self.log) == self.len {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        };
+        tokio::select! {
+            _ = self.rx.changed() => {}
+            _ = polled => {}
+            _ = tokio::time::sleep(max) => {}
         }
     }
+}
+
+fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|m| m.len()).unwrap_or(0)
 }
 
 // ───────────────────────────── bindings: session → identity ─────────────────────────────
@@ -139,6 +157,20 @@ pub fn binding(session: &str) -> Option<Binding> {
     with_bindings(|b| b.get(session).cloned())
 }
 
+/// Who speaks to the human for `session`: itself when it has an identity,
+/// else the nearest agent above it that has one (a subagent without its own
+/// asks through the agent that started it). Sessions nest as
+/// `<parent>-sub-<n>-<hex>`.
+pub fn speaker(session: &str) -> Option<Binding> {
+    let mut session = session;
+    loop {
+        if let Some(b) = binding(session) {
+            return Some(b);
+        }
+        session = &session[..session.rfind("-sub-")?];
+    }
+}
+
 /// The session stops speaking as its identity (its run is over): it is
 /// no longer live on the store, so a mention starts a new run.
 pub fn unbind(session: &str) -> Option<Binding> {
@@ -153,24 +185,61 @@ pub fn session_of(store: &Store, name: &str) -> Option<String> {
 }
 
 /// Bind `session` (the root agent of a mission) as the steward, joining
-/// the identity the first time. When another live process already speaks
-/// as the steward (a second mission in this project), this one gets its
-/// own name so one identity never speaks with two minds.
+/// the identity the first time. One name is one mission's for as long as
+/// that mission is open, asleep and paused included: another mission in the
+/// project is `steward-2`, so its questions, approvals and steers never
+/// reach this one.
 pub fn ensure_steward(store: &Store, session: &str) -> String {
     if let Some(b) = binding(session).filter(|b| b.store == *store) {
         return b.name;
     }
     let mut name = STEWARD.to_string();
     ensure_agent(store, STEWARD, "The mission's root agent: plans, decides, answers its workers", "");
-    if store.claim(STEWARD, session, false).is_err() {
-        name = format!("{STEWARD}-{}", std::process::id());
-        let mut ident = Identity::agent(&name, "The root agent of another mission in this project", "");
-        ident.roles = vec![STEWARD.to_string()];
-        let _ = store.join(ident);
-        let _ = store.claim(&name, session, true);
+    for n in 1..=100 {
+        if n > 1 {
+            name = format!("{STEWARD}-{n}");
+            let mut ident = Identity::agent(&name, "The root agent of another mission in this project", "");
+            ident.roles = vec![STEWARD.to_string()];
+            let _ = store.join(ident);
+        }
+        if n < 100 && belongs_to_another(store, &name, session) {
+            continue;
+        }
+        if store.claim(&name, session, n == 100).is_ok() {
+            break;
+        }
     }
     bind(session, store, &name);
     name
+}
+
+/// [`ensure_steward`] for a mission that already has a name: a restart in a
+/// fresh session goes on speaking (and being answered) as the same one.
+pub fn keep_steward(store: &Store, session: &str, name: Option<&str>) -> String {
+    let Some(name) = name.filter(|_| binding(session).is_none()) else { return ensure_steward(store, session) };
+    if let Some(old) = session_of(store, name).filter(|old| old != session) {
+        with_bindings(|b| b.remove(&old));
+    }
+    if store.identity(name).is_none() {
+        let mut ident = Identity::agent(name, "The root agent of a mission in this project", "");
+        ident.roles = vec![STEWARD.to_string()];
+        let _ = store.join(ident);
+    }
+    let _ = store.claim(name, session, true);
+    bind(session, store, name);
+    name.to_string()
+}
+
+/// Another session speaks as `name` here now, or did last and its mission
+/// is not over.
+fn belongs_to_another(store: &Store, name: &str, session: &str) -> bool {
+    let Some(last) = store.read(|f| f.sessions.get(name).map(|r| r.session.clone())).filter(|s| s != session) else { return false };
+    if session_of(store, name).is_some_and(|s| s == last) {
+        return true;
+    }
+    crate::sessions::files_dir_of(&last)
+        .and_then(|dir| crate::harness::SessionState::load(&dir).mission)
+        .is_some_and(|m| !matches!(m.status.as_str(), "done" | "stopped" | "impossible"))
 }
 
 /// Join `name` as an agent identity unless it exists.
@@ -325,13 +394,32 @@ pub fn findings_for(store: &Store, scope: &[String], after: MsgId) -> Vec<Messag
 
 /// The question's thread: `Data::Ask` for question `id` asked at `asked_at`.
 pub fn question_thread(store: &Store, id: &str, asked_at: &str) -> Option<ThreadId> {
+    question_thread_of(store, None, id, asked_at)
+}
+
+/// [`question_thread`], asked by `asker` (every mission numbers its own
+/// questions from Q1).
+pub fn question_thread_of(store: &Store, asker: Option<&str>, id: &str, asked_at: &str) -> Option<ThreadId> {
     store.read(|f| {
         f.messages
             .values()
             .rev()
-            .find(|m| matches!(&m.data, Some(Data::Ask { question }) if question.id.eq_ignore_ascii_case(id) && (asked_at.is_empty() || question.asked_at == asked_at)))
+            .find(|m| matches!(&m.data, Some(Data::Ask { question }) if asker.is_none_or(|a| m.author == a) && question.id.eq_ignore_ascii_case(id) && (asked_at.is_empty() || question.asked_at == asked_at)))
             .map(|m| m.thread)
     })
+}
+
+/// What the human replied in a question's thread, if they did: their last
+/// answer there, from any surface, whether or not the mission has read it.
+pub fn human_answer(store: &Store, id: &str, asked_at: &str) -> Option<String> {
+    let thread = question_thread(store, id, asked_at)?;
+    store.read(|f| f.threads.get(&thread).and_then(|t| f.answer_in(t)))
+}
+
+/// What the human pressed on held action `id`, if they did.
+pub fn held_pressed(store: &Store, id: &str) -> Option<String> {
+    let m = held_message(store, id)?;
+    store.read(|f| f.pressed.get(&m.id).map(|(action, _, _)| action.clone()))
 }
 
 /// A mission question to the human as a `#mission` thread waiting on them.
@@ -423,9 +511,18 @@ pub fn held_message(store: &Store, id: &str) -> Option<Message> {
     store.read(|f| f.messages.values().rev().find(|m| matches!(&m.data, Some(Data::Held { action }) if action.id == id)).cloned())
 }
 
+/// The held action's message named by id, or by the start of it.
+pub fn held_named(store: &Store, raw: &str) -> Option<Message> {
+    let ids: Vec<String> = store.read(|f| f.messages.values().filter_map(|m| match &m.data {
+        Some(Data::Held { action }) => Some(action.id.clone()),
+        _ => None,
+    }).collect());
+    held_message(store, &crate::daemon::held::named(ids.iter().map(String::as_str), raw)?)
+}
+
 /// Record how a pressed action came out, in its thread (harness text).
-pub fn post_resolved(store: &Store, msg: &Message, action: &str, result: &str, close: bool) -> Result<()> {
-    store.post(Post {
+pub fn post_resolved(store: &Store, msg: &Message, action: &str, result: &str, close: bool) -> Result<MsgId> {
+    let posted = store.post(Post {
         author: HARNESS.into(),
         text: store::clip(result, 600),
         reply_to: Some(msg.thread),
@@ -433,7 +530,7 @@ pub fn post_resolved(store: &Store, msg: &Message, action: &str, result: &str, c
         close,
         ..Default::default()
     })?;
-    Ok(())
+    Ok(posted.msg.id)
 }
 
 /// Held actions and decisions someone pressed that no one has acted on yet
@@ -461,8 +558,20 @@ pub fn unresolved_presses(store: &Store) -> Vec<(Message, String)> {
 /// A human steer for identity `to`, recorded verbatim.
 pub fn post_steer(store: &Store, to: &str, text: &str) -> Result<Message> {
     ensure_agent(store, to, if to == STEWARD { "The mission's root agent: plans, decides, answers its workers" } else { "" }, YOU);
+    // One thread per addressee: everyone in a thread hears its replies, and
+    // a project can have several missions.
     let thread = store.read(|f| {
-        f.threads.values().rev().find(|t| t.channel == "mission" && t.started_by == YOU && t.title.as_deref() == Some("Steers") && t.is_open()).map(|t| t.id)
+        f.threads
+            .values()
+            .rev()
+            .find(|t| {
+                t.channel == "mission"
+                    && t.started_by == YOU
+                    && t.title.as_deref() == Some("Steers")
+                    && t.is_open()
+                    && f.messages.get(&t.id).is_some_and(|first| first.mentions == [to])
+            })
+            .map(|t| t.id)
     });
     let posted = store.post(Post {
         author: YOU.into(),

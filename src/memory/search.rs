@@ -754,14 +754,23 @@ pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<
 
 /// BM25 over `docs` alone (no fusion); ties break by newer first, then id.
 pub fn rank(docs: &[Doc], query: &str, limit: usize) -> Vec<Hit> {
+    rank_each(docs, &[query], limit).pop().unwrap_or_default()
+}
+
+/// [`rank`] for several queries over the same documents, indexed once.
+pub fn rank_each(docs: &[Doc], queries: &[&str], limit: usize) -> Vec<Vec<Hit>> {
     let mut indexed = Indexed::default();
     for doc in docs {
         indexed.push(doc.clone(), "", "");
     }
+    queries.iter().map(|query| rank_indexed(&indexed, query, limit)).collect()
+}
+
+fn rank_indexed(indexed: &Indexed, query: &str, limit: usize) -> Vec<Hit> {
     let mut terms = terms_of(query);
     terms.sort();
     terms.dedup();
-    if terms.is_empty() || docs.is_empty() {
+    if terms.is_empty() || indexed.docs.is_empty() {
         return Vec::new();
     }
     let n = indexed.docs.len() as f64;

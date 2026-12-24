@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Animate</title></head>
+<body style="margin:0;background:#000">
+<canvas id="c" width="1280" height="800" style="display:block"></canvas>
+<script>
+  // A page that repaints every frame: the frame counter is drawn in a large
+  // font over a background whose hue advances each tick, so any two captures
+  // taken a frame apart differ everywhere. Models the game loops (canvas and
+  // WebGL) whose capture cadence the frame-fed /shot path exists for.
+  var c = document.getElementById('c'), ctx = c.getContext('2d'), n = 0;
+  window.__mecchaFrames = 0;
+  function tick() {
+    n++;
+    window.__mecchaFrames = n;
+    ctx.fillStyle = 'hsl(' + ((n * 7) % 360) + ',80%,45%)';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 160px monospace';
+    ctx.fillText(String(n), 200, 450);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>

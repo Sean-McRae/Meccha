@@ -35,10 +35,22 @@ fn exchange(mut stream: UnixStream, body: &Value) -> Result<Value> {
     BufReader::new(stream).read_line(&mut line)?;
     let value: Value = serde_json::from_str(line.trim()).context("reading the daemon's answer")?;
     if value.get("ok").and_then(Value::as_bool) == Some(false) {
-        return Err(anyhow!("{}", value.get("error").and_then(Value::as_str).unwrap_or("the daemon refused the request")));
+        return Err(Refused(value.get("error").and_then(Value::as_str).unwrap_or("the daemon refused the request").to_string()).into());
     }
     Ok(value)
 }
+
+/// The daemon answered, and its answer was no.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// The daemon answers on its socket.
 pub fn running(state_dir: &Path) -> bool {
@@ -173,6 +185,12 @@ pub fn stop(state_dir: &Path) -> Result<bool> {
     // watchdog exited before the check (a busy machine).
     let socket = super::socket_path(state_dir);
     let reached = UnixStream::connect(&socket).ok().map(|stream| exchange(stream, &json!({"op": "shutdown"})));
+    // It answered no: that is not for this caller to override.
+    if let Some(Err(err)) = &reached {
+        if err.is::<Refused>() {
+            return Err(anyhow!("{err}"));
+        }
+    }
     if !matches!(reached, Some(Ok(_))) {
         match &pidfile {
             Some(p) if watchdog_alive() => {

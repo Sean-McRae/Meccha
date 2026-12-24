@@ -1,14 +1,14 @@
-//! The Meccha `Browser` tool (WP7): one tool whose `action` is a Pyris
-//! endpoint or action name with Pyris's params, answered through the same
+//! The Meccha `Browser` tool: one tool whose `action` is an
+//! endpoint or action name with its params, answered through the same
 //! [`Daemon`] router the optional loopback listener serves.
 //!
 //! - One browser per Meccha process ([`Browser::global`]), launched on the
 //!   first call that needs it and killed at process exit by the core.
-//! - Client identity: every agent is a Pyris client id (`meccha-<session
+//! - Client identity: every agent is a contract client id (`meccha-<session
 //!   id>`). The root agent of a session tree owns the browser; a subagent is
 //!   admitted as a co-driver (it may drive, never end the session) and gets
 //!   a tab of its own, closed when it finishes ([`release_client`]).
-//! - Output: the endpoint's JSON as Pyris returns it, large multi-line text
+//! - Output: the endpoint's JSON as the contract returns it, large multi-line text
 //!   fields (the indexed DOM) printed raw below it; a screenshot, diff
 //!   heatmap or saved image goes to the model as a picture.
 
@@ -40,9 +40,9 @@ const MAX_IMAGE_SIDE: u32 = 2_048;
 const RAW_FIELD_MIN: usize = 300;
 const IMAGE_ATTACHED: &str = "The image is attached below.";
 
-/// Pyris's action space as browse.md documents it, for the description
+/// The contract's action space as browse.md documents it, for the description
 /// while no action package is registered.
-pub const PYRIS_ACTIONS: &[(&str, &str)] = &[
+pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("batch", "steps,fast"),
     ("navigate", "url,new_tab"),
     ("go_back", ""),
@@ -120,7 +120,7 @@ pub const ENDPOINTS: &[(&str, &str, &str)] = &[
 // ---------------------------------------------------------------------------
 // Identity
 
-/// The Pyris client a Meccha agent is.
+/// The contract client a Meccha agent is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Client {
     /// `meccha-<session id>`.
@@ -157,7 +157,7 @@ pub struct Hub {
     /// One call at a time: the focused tab is the daemon's, shared by all.
     turn: tokio::sync::Mutex<()>,
     beat: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// What WP6's provenance hook reported during the current call.
+    /// What the net package's provenance hook reported during the current call.
     provenance: Arc<Mutex<Vec<Provenance>>>,
 }
 
@@ -171,6 +171,7 @@ pub fn wire(_w: &Wiring) {}
 /// The process-wide hub over [`Browser::global`].
 pub fn hub() -> Arc<Hub> {
     HUB.get_or_init(|| {
+        crate::browser::host::on_capture(crate::security::browser_capture);
         let state = DaemonState::new(Browser::global());
         wire(&state.ext::<Wiring>());
         Hub::new(state)
@@ -559,7 +560,7 @@ pub struct Reply {
     /// An image file the reply names (a screenshot, a diff heatmap).
     pub image_path: Option<PathBuf>,
     /// Web-derived content the call returned, as the packages reported it
-    /// (WP6's provenance hook): for Meccha's untrusted-content tracking.
+    /// (the net package's provenance hook): for Meccha's untrusted-content tracking.
     pub provenance: Vec<Provenance>,
 }
 
@@ -728,7 +729,7 @@ pub async fn browser_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     reply.into_outcome()
 }
 
-/// Tell Meccha's security layer about web content a call returned (WP6's
+/// Tell Meccha's security layer about web content a call returned (the net package's
 /// provenance reports): the session is tainted, and each source is recorded
 /// as an untrusted observation holding the content, as WebFetch's are.
 /// Observe only; the reply is unchanged. (Every Browser result is also
@@ -754,11 +755,11 @@ fn note_provenance(ctx: &ToolContext, input: &Value, reply: &Reply) {
     }
 }
 
-/// `(name, "p1,p2")` for each registered action, else Pyris's catalogue.
+/// `(name, "p1,p2")` for each registered action, else the contract's catalogue.
 fn action_signatures(reg: &dyn ActionRegistry) -> Vec<(String, String)> {
     let names = reg.names();
     if names.is_empty() {
-        return PYRIS_ACTIONS.iter().map(|(n, p)| (n.to_string(), p.to_string())).collect();
+        return BROWSER_ACTIONS.iter().map(|(n, p)| (n.to_string(), p.to_string())).collect();
     }
     names
         .into_iter()
@@ -801,7 +802,7 @@ pub fn help_text(reg: &dyn ActionRegistry) -> String {
     out.push_str("\n\n# Action docs\n");
     let docs = action_docs(reg);
     if docs.is_empty() {
-        out.push_str("(no action package is registered in this build; Pyris's catalogue:)\n");
+        out.push_str("(no action package is registered in this build; the contract's catalogue:)\n");
         for s in action_signatures(reg) {
             out.push_str(&format!("- {}\n", sig(&s)));
         }
@@ -1015,13 +1016,13 @@ mod tests {
         let paths: BTreeSet<&str> = ROUTES.iter().map(|r| r.path.trim_start_matches('/')).collect();
         let tool: BTreeSet<&str> = ENDPOINTS.iter().map(|(n, _, _)| *n).collect();
         assert_eq!(paths, tool);
-        // No Pyris action name shadows an endpoint.
-        for (a, _) in PYRIS_ACTIONS {
+        // No the contract action name shadows an endpoint.
+        for (a, _) in BROWSER_ACTIONS {
             assert!(endpoint_of(a).is_none(), "{a}");
         }
     }
 
-    // pyris: test_contract_sync.py (the tool's half): every advertised
+    // Contract sync (the tool's half): every advertised
     // action and endpoint is named in the description and in help.
     #[test]
     fn description_and_help_name_everything() {
@@ -1029,7 +1030,7 @@ mod tests {
         let d = description(&empty);
         let h = help_text(&empty);
         let word = |text: &str, w: &str| regex::Regex::new(&format!(r"\b{}\b", regex::escape(w))).unwrap().is_match(text);
-        for (a, _) in PYRIS_ACTIONS {
+        for (a, _) in BROWSER_ACTIONS {
             assert!(word(&d, a), "description misses {a}");
             assert!(word(&h, a), "help misses {a}");
             assert!(word(BROWSE_CONTRACT, a), "browse.md misses {a}");
@@ -1044,14 +1045,14 @@ mod tests {
     }
 
     // test_contract_sync against the real packages: the wired registry is
-    // Pyris's action set, and the tool description and help name all of it.
+    // The contract's action set, and the tool description and help name all of it.
     #[test]
-    fn the_wired_registry_is_pyris_catalogue_and_fully_advertised() {
+    fn the_wired_registry_is_meccha_catalogue_and_fully_advertised() {
         let w = Wiring::default();
         crate::browser::control::wire_packages(&w);
         let reg = w.build_registry();
         let names: BTreeSet<String> = reg.names().into_iter().collect();
-        let catalogue: BTreeSet<String> = PYRIS_ACTIONS.iter().map(|(n, _)| n.to_string()).collect();
+        let catalogue: BTreeSet<String> = BROWSER_ACTIONS.iter().map(|(n, _)| n.to_string()).collect();
         assert_eq!(names, catalogue);
         let (d, h) = (description(reg.as_ref()), help_text(reg.as_ref()));
         let word = |text: &str, w: &str| regex::Regex::new(&format!(r"\b{}\b", regex::escape(w))).unwrap().is_match(text);
@@ -1191,13 +1192,13 @@ mod tests {
         let r = hub.call(&sub, &json!({"action": "key_press", "params": {"key": "a"}})).await;
         assert!(!r.is_error && r.output.contains("extracted_content"), "{}", r.output);
 
-        // WP4's /shot through the tool: the PNG goes to the model.
+        // The capture package's /shot through the tool: the PNG goes to the model.
         let r = hub.call(&sub, &json!({"action": "shot"})).await;
         assert!(!r.is_error && r.image_path.is_some(), "{}", r.output);
         assert!(out_json(&r)["visual"]["changed_since_last_shot"].is_boolean(), "{}", r.output);
         let out = r.clone().into_outcome();
         assert!(out.image.is_some() && out.output.contains(IMAGE_ATTACHED), "{}", out.output);
-        // WP6's reads: both agents' tabs listed; a fetch reports where its
+        // The net package's reads: both agents' tabs listed; a fetch reports where its
         // content came from (provenance, observe only).
         let r = hub.call(&main, &json!({"action": "tabs"})).await;
         assert!(!r.is_error && r.output.contains("normal.html") && r.output.contains("widget.html"), "{}", r.output);
@@ -1222,7 +1223,7 @@ mod tests {
         let r = hub.call(&main, &json!({"action": "stop"})).await;
         assert!(!r.is_error, "{}", r.output);
         assert!(hub.state().instance().is_none());
-        // WP6 wrote the default HAR inside the kill.
+        // The net package wrote the default HAR inside the kill.
         let har = out_json(&r)["har"].as_str().unwrap_or_default().to_string();
         assert!(!har.is_empty() && Path::new(&har).exists(), "HAR {har:?}: {}", r.output);
     }

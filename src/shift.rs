@@ -19,7 +19,6 @@
 use crate::evidence::{self, FsProbe};
 use crate::harness::{MeasuredRecord, SessionState};
 use std::path::Path;
-use std::process::Command;
 
 /// Heading of the ground-truth section in a summary message.
 pub const GROUND_HEADING: &str = "## Ground truth (observed by Meccha at this shift)";
@@ -41,9 +40,8 @@ fn clip(text: &str, max: usize) -> String {
 
 /// Run git in `cwd`; `None` outside a work tree or on failure.
 pub fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
+    let output = crate::security::gitcfg::command(cwd)
+        .args(crate::security::gitcfg::args(args))
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat")
         .stdin(std::process::Stdio::null())

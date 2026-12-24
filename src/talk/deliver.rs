@@ -176,7 +176,7 @@ pub fn wanted(store: &Store) -> Vec<Identity> {
     let candidates: Vec<Identity> = store.read(|f| {
         f.identities
             .values()
-            .filter(|i| i.kind == Kind::Agent && i.name != STEWARD)
+            .filter(|i| i.kind == Kind::Agent && i.name != STEWARD && !i.roles.iter().any(|r| r == STEWARD))
             .filter(|i| f.live(&i.name).is_none() && f.presence(&i.name) != Presence::Unreachable)
             .cloned()
             .collect()

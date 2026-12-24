@@ -1,6 +1,6 @@
 //! The research cache: one JSON file per fetched page, search or package
 //! lookup, under `<project>/.meccha/research/` (or `<session>/research/`
-//! when the working directory is not a project). Schema (version 1):
+//! when the working directory is not a project). Schema:
 //!
 //! `pages/<stem>.json`
 //! ```json
@@ -13,9 +13,9 @@
 //! ```
 //! `searches/<stem>.json`
 //! ```json
-//! {"schema":1,"kind":"search","query":"…","key":"<normalized query>",
+//! {"schema":2,"kind":"search","query":"…","key":"<normalized query>",
 //!  "fetched_at":"…","ttl_secs":86400,"dep_versions":["tokio@1.43.0"],
-//!  "backends":["bing","marginalia"],"results":[{"title","url","snippet",
+//!  "backends":["exa","parallel"],"results":[{"title","url","snippet",
 //!  "date"?,"backends":[…],"score"}],"registry":"<package block>"|null}
 //! ```
 //! `<stem>` is a readable slug of the key plus its 64-bit FNV-1a hash
@@ -29,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA: u32 = 1;
+/// Searches stored by an older ranking are not reused.
+pub const SEARCH_SCHEMA: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageEntry {
@@ -113,7 +115,7 @@ pub fn save_page(root: &Path, entry: &PageEntry) -> std::io::Result<()> {
 }
 
 pub fn load_search(root: &Path, key: &str) -> Option<SearchEntry> {
-    read_json::<SearchEntry>(&search_path(root, key)).filter(|e| e.schema <= SCHEMA && e.kind == "search" && e.key == key)
+    read_json::<SearchEntry>(&search_path(root, key)).filter(|e| e.schema == SEARCH_SCHEMA && e.kind == "search" && e.key == key)
 }
 
 pub fn save_search(root: &Path, entry: &SearchEntry) -> std::io::Result<()> {
@@ -249,7 +251,7 @@ mod tests {
         assert!(name.starts_with("https-docs-rs-tokio-") && name.ends_with(".json"), "{name}");
 
         let search = SearchEntry {
-            schema: SCHEMA,
+            schema: SEARCH_SCHEMA,
             kind: "search".into(),
             query: "Tokio select".into(),
             key: "select tokio".into(),

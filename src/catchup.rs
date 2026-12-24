@@ -254,7 +254,7 @@ fn yours_or_churn(kind: &str, text: &str) -> bool {
 /// `7 files · +412 −96 · 3 commits on meccha/perf · /diff mission`.
 pub fn git_changes(cwd: &Path, from: &str, to: &str) -> Option<String> {
     let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git").args(args).current_dir(cwd).stderr(std::process::Stdio::null()).output().ok()?;
+        let out = crate::security::gitcfg::command(cwd).args(crate::security::gitcfg::args(args)).stderr(std::process::Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let range = format!("{from}..{to}");
@@ -290,6 +290,12 @@ pub fn shortstat(stat: &str) -> Option<String> {
 /// The block: header and `⎿` rows with a label column. Each row is cut to
 /// `width`, never wrapped.
 pub fn render(rows: &[Row], away: Duration, width: usize, color: bool) -> String {
+    render_titled("While you were away", rows, away, width, color)
+}
+
+/// [`render`] under another title: `/catchup` is asked for by someone who
+/// is here.
+pub fn render_titled(title: &str, rows: &[Row], away: Duration, width: usize, color: bool) -> String {
     if rows.is_empty() {
         return String::new();
     }
@@ -297,7 +303,7 @@ pub fn render(rows: &[Row], away: Duration, width: usize, color: bool) -> String
     let mut out = format!(
         "{} {}\n",
         theme::paint_hex(theme::BRAND, "✻", color),
-        theme::paint_hex(theme::TEXT, &format!("While you were away · {away}"), color)
+        theme::paint_hex(theme::TEXT, &format!("{title} · {away}"), color)
     );
     let label_w = rows.iter().map(|r| r.label.len()).max().unwrap_or(0);
     for (i, row) in rows.iter().enumerate() {
@@ -397,7 +403,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// The HEAD of `cwd`, when it is a git repository.
 pub fn head(cwd: &Path) -> Option<String> {
-    let out = std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(cwd).stderr(std::process::Stdio::null()).output().ok()?;
+    let out = crate::security::gitcfg::command(cwd).args(["rev-parse", "HEAD"]).stderr(std::process::Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -541,9 +547,8 @@ pub fn rewind(span: Duration) {
     state.seen.met.clear();
     state.seen.missions = missions.iter().map(|m| (m.id.clone(), m.events.iter().filter(|e| before(&e.at)).count(), 0, 0)).collect();
     let stamp = at.to_rfc3339();
-    state.seen.head = std::process::Command::new("git")
+    state.seen.head = crate::security::gitcfg::command(&state.cwd)
         .args(["rev-list", "-1", &format!("--before={stamp}"), "HEAD"])
-        .current_dir(&state.cwd)
         .stderr(std::process::Stdio::null())
         .output()
         .ok()
@@ -894,7 +899,7 @@ mod tests {
         let view = for_you(&[stuck, slow], &[], 4.1, now);
         assert_eq!(view.summary, "1 needs you · 1 running · $4.10 today");
         assert_eq!(view.needs.len(), 1);
-        assert!(view.needs[0].2.starts_with("Needs you: crashed three times"), "{:?}", view.needs);
+        assert!(view.needs[0].2.starts_with("crashed three times"), "the section says it needs you: {:?}", view.needs);
         assert!(view.at_risk[0].2.starts_with("no observed progress for 9h · 1 crash"), "{:?}", view.at_risk);
         let text = view.markdown();
         let order: Vec<usize> = ["Needs you", "At risk"].iter().map(|h| text.find(&format!("## {h}")).unwrap()).collect();

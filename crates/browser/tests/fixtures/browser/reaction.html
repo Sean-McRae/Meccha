@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>reaction</title>
+<style>
+  body { margin: 0; background: #202020; }
+  #pad { position: absolute; left: 100px; top: 100px; width: 300px; height: 300px; background: #c0392b; }
+  #log { position: absolute; left: 100px; top: 420px; color: #eee; font: 14px monospace; }
+</style>
+<div id="pad"></div>
+<div id="log">waiting</div>
+<script>
+  // A reaction-time oracle: after a random delay the pad turns green and the
+  // page records performance.now(); a trusted click on the pad while green
+  // records the reaction time. Results land in window.__meccha AND the DOM so
+  // both /js (page world) and /state (DOM text) can read them.
+  window.__meccha = { rounds: [], armedAt: null };
+  const pad = document.getElementById('pad'), log = document.getElementById('log');
+  let armed = false, armedAt = 0, timer = null;
+  function arm(minMs, maxMs) {
+    clearTimeout(timer);
+    armed = false; pad.style.background = '#c0392b';
+    const delay = minMs + Math.random() * (maxMs - minMs);
+    timer = setTimeout(() => { armedAt = performance.now(); armed = true; pad.style.background = '#2ecc71';
+                               window.__meccha.armedAt = armedAt; }, delay);
+    log.textContent = 'armed in ' + Math.round(delay) + 'ms';
+  }
+  window.arm = arm;
+  pad.addEventListener('click', (e) => {
+    if (!e.isTrusted) return;
+    if (!armed) { window.__meccha.rounds.push({ early: true }); log.textContent = 'EARLY'; return; }
+    const rt = performance.now() - armedAt;
+    armed = false; pad.style.background = '#2980b9';
+    window.__meccha.rounds.push({ reaction_ms: rt });
+    log.textContent = 'reaction ' + rt.toFixed(1) + 'ms';
+  });
+</script>

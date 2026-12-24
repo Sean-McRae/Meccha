@@ -325,11 +325,22 @@ pub struct AgentHooks {
     /// Budget pace for the turn context ("38% of this mission's budget used,
     /// day 2 of 7"), refreshed by the daemon before each turn.
     pub pace: Mutex<Option<String>>,
+    /// Is a budget used up, this turn's spend included? Set by the daemon;
+    /// asked between steps, so one long turn cannot run past a budget.
+    pub spent: Mutex<Option<BudgetCheck>>,
 }
+
+/// See [`AgentHooks::spent`].
+pub type BudgetCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 impl AgentHooks {
     pub fn in_daemon(&self) -> bool {
         self.mission_id.lock().unwrap().is_some()
+    }
+
+    /// A daemon budget is used up.
+    pub fn over_budget(&self) -> bool {
+        self.spent.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|spent| spent())
     }
 
     pub fn take_waits(&self) -> Vec<wake::Wait> {

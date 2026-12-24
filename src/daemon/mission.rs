@@ -129,6 +129,13 @@ pub struct MissionRecord {
     /// Steers that arrived while it was asleep, delivered on wake.
     #[serde(default)]
     pub pending_steers: Vec<String>,
+    /// The name this mission speaks under on its project's Talk
+    /// (`steward`, `steward-2`, …): its own for as long as it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_name: Option<String>,
+    /// Times in a row the model server failed before answering anything.
+    #[serde(default)]
+    pub outages: u32,
     /// Restart from the brief alone at the next activation (cold restart).
     #[serde(default)]
     pub cold_restart: bool,
@@ -161,6 +168,8 @@ impl MissionRecord {
             last_result: String::new(),
             attention: None,
             pending_steers: Vec::new(),
+            talk_name: None,
+            outages: 0,
             cold_restart: false,
         }
     }
@@ -179,6 +188,11 @@ impl MissionRecord {
             self.status = status;
             self.event("status", format!("{}{}", status.label(), if why.is_empty() { String::new() } else { format!(": {why}") }));
         }
+    }
+
+    /// Who the user speaks to when they steer this mission.
+    pub fn steward(&self) -> &str {
+        self.talk_name.as_deref().unwrap_or(crate::talk::STEWARD)
     }
 
     pub fn created(&self) -> chrono::DateTime<chrono::Local> {

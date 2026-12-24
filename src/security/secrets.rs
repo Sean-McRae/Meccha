@@ -545,6 +545,27 @@ pub fn found_in(text: &str) -> Vec<Secret> {
     out
 }
 
+/// The secrets a shell command takes from its environment: `$NAME`,
+/// `${NAME}`, `os.environ["NAME"]`, `process.env.NAME`.
+pub fn named_in(command: &str) -> Vec<Secret> {
+    let bytes = command.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    list()
+        .into_iter()
+        .filter(|s| !s.canary && s.name.len() >= 4)
+        .filter(|s| {
+            command.match_indices(s.name.as_str()).any(|(at, _)| {
+                let end = at + s.name.len();
+                if (at > 0 && word(bytes[at - 1])) || bytes.get(end).is_some_and(|b| word(*b)) {
+                    return false;
+                }
+                let before = &command[..at];
+                ["$", "${", "${!", "environ[\"", "environ['", "environ.get(\"", "environ.get('", "getenv(\"", "getenv('", "process.env.", "ENV[\"", "ENV['", "printenv "].iter().any(|p| before.ends_with(p))
+            })
+        })
+        .collect()
+}
+
 /// `text` with every stand-in replaced by the real value (unknown stand-ins
 /// stay as written).
 pub fn rehydrate(text: &str) -> Cow<'_, str> {

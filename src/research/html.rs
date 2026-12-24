@@ -500,6 +500,8 @@ pub struct Extracted {
     pub headings: Vec<Heading>,
     /// Chars of body text before extraction (for the footer).
     pub full_len: usize,
+    /// The page runs scripts, whose content is not in `text`.
+    pub scripted: bool,
 }
 
 struct Writer<'a> {
@@ -810,7 +812,8 @@ pub fn extract(html: &str, base: Option<&reqwest::Url>, raw: bool) -> Extracted 
     // blank-line runs and trailing spaces, so recompute them on the result.
     let text = finish(w.out);
     let headings = relocate_headings(&text, &w.headings);
-    Extracted { title, text, headings, full_len }
+    let scripted = !dom.find_all(|n| n.tag == "script" && !n.attr("type").is_some_and(|t| t.contains("json"))).is_empty();
+    Extracted { title, text, headings, full_len, scripted }
 }
 
 /// Find each heading's char offset in the final text, in order.

@@ -390,7 +390,8 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
     ask(&s, "w-T1", "steward", "can I touch Config?");
     let o = inbox::overview(&s, YOU, &[]);
     let text = inbox::plain(&inbox::overview_lines(&o));
-    assert!(text.starts_with("Inbox · 3 for you"), "{text}");
+    assert!(text.starts_with("Inbox · 2 need you · 1 to review\n"), "{text}");
+    assert!(text.find("  Needs you").unwrap() < text.find("  To review").unwrap() && text.find("  To review").unwrap() < text.find("D1 SQLite").unwrap(), "{text}");
     assert!(text.contains("? t1 Q1 Database") && text.contains("default SQLite in"), "{text}");
     assert!(text.contains("D1 SQLite (collective) · [Keep] [Overrule]"), "{text}");
     assert!(text.contains("! t") && text.contains("H1 git push origin main") && text.contains("[Approve] [Deny]"), "{text}");
@@ -418,6 +419,76 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
 }
 
 #[test]
+fn a_question_answered_anywhere_stops_needing_you_everywhere() {
+    let (dir, _) = store();
+    let s = store_for(dir.path());
+    agent(&s, "steward", "");
+    let q = question("Q1");
+    let thread = post_question(&s, "steward", &q).unwrap();
+    let cwd = dir.path().display().to_string();
+    let mut mission = crate::harness::Mission::new("Build the cache");
+    mission.ext.questions.push(q.clone());
+    let listed = || {
+        let mut items = crate::attention::from_ledger(&mission, "", "main", "main", &cwd);
+        crate::attention::drop_decided(&mut items);
+        items.len()
+    };
+    assert_eq!(listed(), 1);
+    assert_eq!(crate::attention::project_items(&s, &cwd)[0].shell_command().unwrap(), "meccha answer Q1");
+    // A plain reply from another shell (`meccha talk post --reply-to t1`).
+    reply(&s, YOU, thread, "Postgres").unwrap();
+    assert_eq!(human_answer(&s, "Q1", &q.asked_at).as_deref(), Some("Postgres"));
+    reply(&s, YOU, thread, "1").unwrap();
+    assert_eq!(human_answer(&s, "Q1", &q.asked_at).as_deref(), Some("Postgres"), "a number is its option");
+    assert_eq!(listed(), 0, "the ledger still has it pending; the person is done with it");
+    assert!(crate::attention::project_items(&s, &cwd).is_empty());
+    // Its row and card say so too, with or without the mission's own copy.
+    for live in [vec![], vec![q.clone()]] {
+        let o = inbox::overview(&s, YOU, &live);
+        let text = inbox::plain(&inbox::overview_lines(&o));
+        assert!(text.contains("answered: Postgres") && !text.contains("default SQLite in"), "{text}");
+        assert_eq!(o.needs_you(), 0, "{text}");
+    }
+}
+
+#[test]
+fn a_held_action_pressed_elsewhere_is_named_by_prefix_and_stops_needing_you() {
+    let (dir, _) = store();
+    let s = store_for(dir.path());
+    agent(&s, "steward", "");
+    let held = crate::mission::HeldAction { id: "h3f2a9c1e".into(), tool: "Bash".into(), summary: "git push".into(), status: "pending".into(), ..Default::default() };
+    post_held(&s, "steward", &held).unwrap();
+    assert_eq!(crate::attention::talk_items(&s, "/w")[0].title, "Held: git push");
+    let mut mission = crate::harness::Mission::new("Release");
+    mission.ext.held.push(held);
+    let cwd = dir.path().display().to_string();
+    let mut items = crate::attention::from_ledger(&mission, "", "main", "main", &cwd);
+    crate::attention::drop_decided(&mut items);
+    assert_eq!(items.len(), 1);
+    let m = held_named(&s, "H3F2").expect("a prefix in any case names it");
+    // Decided with `ctrl+g` mid-turn: a press like any other, so the mission
+    // applies it at its next step, not a command that waits for the turn.
+    bind(crate::mission::MAIN, &s, "steward");
+    let routed = crate::attention::resolve(&items[0], &crate::attention::Resolution::Deny, true).unwrap();
+    unbind(crate::mission::MAIN);
+    assert_eq!(routed, crate::attention::Routed::Queued);
+    assert_eq!(unresolved_presses(&s).iter().map(|(p, a)| (p.id, a.as_str())).collect::<Vec<_>>(), [(m.id, "deny")]);
+    assert!(crate::mission::acknowledged(&s, m.id));
+    crate::attention::drop_decided(&mut items);
+    assert!(items.is_empty());
+}
+
+#[test]
+fn an_agent_without_an_identity_speaks_through_the_one_above_it() {
+    let (_d, s) = store();
+    bind("ses-speaker", &s, "steward");
+    assert_eq!(speaker("ses-speaker-sub-1-aa-sub-2-bb").unwrap().name, "steward");
+    bind("ses-speaker-sub-1-aa", &s, "w-T1");
+    assert_eq!(speaker("ses-speaker-sub-1-aa-sub-2-bb").unwrap().name, "w-T1", "the nearest one");
+    assert!(speaker("other-sub-1-aa").is_none());
+}
+
+#[test]
 fn quiet_steers_from_you_are_recorded_verbatim_for_the_steward() {
     let (dir, _) = store();
     crate::mission::steer(dir.path(), STEWARD, "use tabs, not spaces").unwrap();
@@ -428,6 +499,17 @@ fn quiet_steers_from_you_are_recorded_verbatim_for_the_steward() {
     assert!(items.iter().all(|i| matches!(i.msg.data, Some(Data::Steer)) && i.msg.author == YOU));
     assert_eq!(items[0].msg.thread, items[1].msg.thread, "one Steers thread");
     assert!(s.wants_run(STEWARD), "a steer wakes a parked steward");
+}
+
+#[test]
+fn a_steer_reaches_only_the_mission_it_was_given_to() {
+    let (_dir, s) = store();
+    for (to, text) in [("mission-a", "a: use tabs"), ("mission-b", "b: use spaces"), ("mission-a", "a: and no globals")] {
+        post_steer(&s, to, text).unwrap();
+    }
+    let got = |who: &str| s.inbox(who).iter().map(|i| i.msg.text.clone()).collect::<Vec<_>>();
+    assert_eq!(got("mission-a"), ["a: use tabs", "a: and no globals"]);
+    assert_eq!(got("mission-b"), ["b: use spaces"]);
 }
 
 // ───────────────────────────── the CLI ─────────────────────────────
@@ -460,7 +542,7 @@ async fn an_outside_agent_joins_asks_and_is_answered_through_the_cli() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["for_you"], 1, "{out}");
     let (_, out) = run(&s, &["inbox"], false).await;
-    assert!(out.contains("Inbox · 1 for you") && out.contains("Lint policy"), "{out}");
+    assert!(out.contains("  Inbox · 1 to review") && out.contains("Lint policy"), "{out}");
     // Read acks; the human replies; the agent is told.
     let (_, out) = run(&s, &["read", &format!("t{thread}")], false).await;
     assert!(out.contains("clippy::pedantic") && out.contains("@linter"), "{out}");

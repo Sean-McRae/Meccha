@@ -107,7 +107,9 @@ impl Agent {
                 if let Some((qid, answer)) = self.answer_in(&me.store, m) {
                     match self.deliver_answer(&qid, &answer) {
                         Ok(text) => {
-                            self.emit_tx(tx, AgentEvent::Notice(format!("Answer ▸ {qid} · {answer}")));
+                            if !crate::mission::acknowledged(&me.store, m.id) {
+                                self.emit_tx(tx, AgentEvent::Notice(format!("Answered {qid} · {}", self.answer_given(&qid, &answer))));
+                            }
                             self.push_harness_message(tx, text);
                             auto_ack.push(m.id);
                             continue;
@@ -115,6 +117,12 @@ impl Agent {
                         Err(err) => self.emit_tx(tx, AgentEvent::Notice(format!("Answer not applied: {err:#}"))),
                     }
                 }
+            }
+            // Its own record of a held action it was told about when it ran
+            // or was denied.
+            if matches!(m.data, Some(Data::Resolved { .. })) && crate::mission::acknowledged(&me.store, m.id) {
+                auto_ack.push(m.id);
+                continue;
             }
             if matches!(m.data, Some(Data::Finding { .. })) {
                 auto_ack.push(m.id);
@@ -196,8 +204,18 @@ impl Agent {
                         continue;
                     }
                     match self.resolve_held_action(&held.id, action == "approve").await {
-                        Some((note, _, _)) => {
-                            self.emit_tx(tx, AgentEvent::Notice(format!("{} {} · from your inbox", if action == "approve" { "Approved" } else { "Denied" }, held.id)));
+                        Some((note, _, ok)) => {
+                            // A denial confirmed on screen when it was given
+                            // needs no second line; what an approval did does.
+                            let what = crate::theme::truncate_visible(held.summary.trim_matches('`'), 60);
+                            let line = match (action == "approve", ok) {
+                                (true, true) => Some(format!("Approved · ran {what}")),
+                                (true, false) => Some(format!("Approved · it did not succeed · {what}")),
+                                _ => (!crate::mission::acknowledged(store, m.id)).then(|| format!("Denied · {what}")),
+                            };
+                            if let Some(line) = line {
+                                self.emit_tx(tx, AgentEvent::Notice(line));
+                            }
                             self.push_harness_message(tx, note);
                         }
                         None => {
@@ -247,7 +265,9 @@ impl Agent {
     /// the outcome in the held action's thread.
     pub async fn resolve_held_action(&mut self, id: &str, approve: bool) -> Option<(String, String, bool)> {
         let root = self.root_session_dir();
-        let h = crate::daemon::held::pending(&root).into_iter().chain(crate::daemon::held::pending(&self.session_dir)).find(|h| h.id == id)?;
+        let pending: Vec<crate::daemon::held::HeldAction> = crate::daemon::held::pending(&root).into_iter().chain(crate::daemon::held::pending(&self.session_dir)).collect();
+        let id = crate::daemon::held::named(pending.iter().map(|h| h.id.as_str()), id)?;
+        let h = pending.into_iter().find(|h| h.id == id)?;
         // Approval answers the question it was held for, nothing more
         // (security, V10): deny rules and PreToolUse hooks are checked again
         // now, wherever it was pressed (/inbox, /mission, the CLI). A refusal
@@ -270,7 +290,6 @@ impl Agent {
         if let Some(reason) = &refused {
             if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
                 crate::mission::resolve_held(mission, &h.id, false, &result);
-                crate::mission::publish_view(Some(mission));
             }
             let _ = self.persist_harness_state();
             let store = talk::store_for(&self.runtime.cwd);
@@ -278,7 +297,9 @@ impl Agent {
                 if !store.read(|f| f.pressed.contains_key(&m.id)) {
                     let _ = store.press(m.id, "approve", talk::YOU);
                 }
-                let _ = talk::post_resolved(&store, &m, "approve", &format!("Approved by you, but not run: Meccha checked it again and refused ({reason})."), true);
+                if let Ok(id) = talk::post_resolved(&store, &m, "approve", &format!("Approved by you, but not run: Meccha checked it again and refused ({reason})."), true) {
+                    crate::mission::acknowledge(&store, id);
+                }
             }
             let note = format!(
                 "<held-action id=\"{}\" status=\"refused\">\nThe user approved {} {}({}), but Meccha checked it again before running it and refused: {reason}. It did not run; do not retry it. {}\n</held-action>",
@@ -288,7 +309,6 @@ impl Agent {
         }
         if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
             crate::mission::resolve_held(mission, &h.id, approve, &result);
-            crate::mission::publish_view(Some(mission));
         }
         let _ = self.persist_harness_state();
         let store = talk::store_for(&self.runtime.cwd);
@@ -302,7 +322,9 @@ impl Agent {
             } else {
                 "Denied by you · it will not run.".to_string()
             };
-            let _ = talk::post_resolved(&store, &m, if approve { "approve" } else { "deny" }, &outcome, true);
+            if let Ok(id) = talk::post_resolved(&store, &m, if approve { "approve" } else { "deny" }, &outcome, true) {
+                crate::mission::acknowledge(&store, id);
+            }
         }
         let note = if approve {
             format!(
@@ -362,10 +384,35 @@ impl Agent {
         out
     }
 
+    /// A finished mission needs no answers: its open questions close, here
+    /// and on Talk. (A held action stays: approving it still does something.)
+    fn close_moot_questions(&self) {
+        if self.depth != 0 {
+            return;
+        }
+        let open = match self.state.mission.lock().unwrap().as_mut() {
+            Some(m) if m.status == "done" => crate::mission::close_questions(m),
+            _ => return,
+        };
+        if open.is_empty() {
+            return;
+        }
+        let _ = self.persist_harness_state();
+        let store = talk::store_for(&self.runtime.cwd);
+        for q in open.iter().filter(|_| store.exists()) {
+            if let Some(m) = talk::question_thread(&store, &q.id, &q.asked_at).and_then(|t| store.message(t)) {
+                let _ = talk::post_resolved(&store, &m, "closed", "The mission finished; this no longer needs an answer.", true);
+                // Nothing in it is news to the user.
+                let _ = store.ack_thread(talk::YOU, m.thread);
+            }
+        }
+    }
+
     /// End of a turn: account for what this run was given (retry once,
     /// then undelivered, with one notification per failure streak) and
     /// record presence.
     pub(crate) fn talk_turn_end(&mut self, subtype: &str) {
+        self.close_moot_questions();
         let Some(me) = self.own_binding() else {
             talk::deliver::take_run(&self.session_id);
             return;
@@ -414,6 +461,14 @@ impl Agent {
             }
         }
         Ok(text)
+    }
+
+    /// The answer on record for question `qid`: the option the person
+    /// picked by number or label, else `said`.
+    pub fn answer_given(&self, qid: &str, said: &str) -> String {
+        let guard = self.state.mission.lock().unwrap();
+        let q = guard.as_ref().and_then(|m| m.ext.questions.iter().rev().find(|q| q.id.eq_ignore_ascii_case(qid)));
+        q.and_then(|q| q.option_named(said)).unwrap_or_else(|| said.trim().to_string())
     }
 
     /// Record an overrule made outside Talk (`/mission overrule`) on the
@@ -491,7 +546,7 @@ impl Agent {
             }
             Some(Data::Ask { question }) => {
                 let text = self.answer_from_user(&question.id, a)?;
-                Ok(UserPress { line: format!("Answered {} · {a}", question.id), note: Some(text), ok: true, ..Default::default() })
+                Ok(UserPress { line: format!("Answered {} · {}", question.id, self.answer_given(&question.id, a)), note: Some(text), ok: true, ..Default::default() })
             }
             _ => {
                 let pressed = store.press(m.id, a, talk::YOU)?;

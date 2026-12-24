@@ -66,12 +66,16 @@ fn bodies_for(seen: &Arc<Mutex<Vec<(String, String)>>>, key: &str) -> Vec<String
 }
 
 fn steward(dir: &Path, url: &str, org: crate::org::OrgSettings) -> Agent {
+    steward_with(dir, url, |rt| rt.loaded.settings.org = org)
+}
+
+fn steward_with(dir: &Path, url: &str, set: impl FnOnce(&mut Runtime)) -> Agent {
     crate::daemon::notify::silence_for_tests();
     let mut runtime = crate::tools::tests::test_runtime(dir, url, 200_000, usize::MAX);
     {
         let rt = Arc::get_mut(&mut runtime).expect("fresh runtime");
         rt.unattended = true;
-        rt.loaded.settings.org = org;
+        set(rt);
     }
     let mut agent = Agent::build(
         runtime.clone(),
@@ -418,4 +422,26 @@ async fn measured_results_of_lines_become_rating_games_that_outweigh_the_judges(
     // The steward's context suggests which line to extend next.
     let context = agent.turn_context();
     assert!(context.contains("Line to extend next"), "{context}");
+}
+
+/// The automatic review judges a change by what it was for, so it is told:
+/// the request reaches the reviewer verbatim, line breaks and all.
+#[tokio::test]
+async fn the_automatic_review_is_given_the_users_request() {
+    let dir = repo(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![
+        ("You check changes before they reach", vec![text("No blocking issues found")]),
+        ("You are the steward under test.", vec![
+            tool("Write", json!({"file_path": dir.path().join("c.txt"), "content": "two\n"})),
+            tool("Write", json!({"file_path": dir.path().join("d.txt"), "content": "two\n"})),
+            text("Both files say two."),
+        ]),
+    ]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.auto_verify = true);
+    let turn = agent.run_turn("add two files:\n  c.txt\n  d.txt", &None).await;
+    assert_eq!(turn.result, "Both files say two.");
+    let reviews = bodies_for(&seen, "You check changes before they reach");
+    assert_eq!(reviews.len(), 1, "one review of the turn");
+    assert!(reviews[0].contains("<request>\\nadd two files:\\n  c.txt\\n  d.txt\\n</request>"), "{}", reviews[0]);
 }
