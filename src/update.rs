@@ -5,7 +5,7 @@
 //! archive built for this binary's target triple, downloads it, checks its
 //! SHA-256, takes the binary out, proves it runs (`--version`) and swaps it in
 //! atomically. Building from a source checkout (`meccha update --source`)
-//! lives in main.rs and shares only the install step here.
+//! lives in app.rs and shares only the install step here.
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;

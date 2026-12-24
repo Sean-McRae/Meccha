@@ -5,7 +5,7 @@
 //! glyphs, muted secondary text, and no decoration. Every helper takes a
 //! `color` flag so piped output stays plain.
 
-use meccha::theme::{self, glyph, paint_bold, paint_hex, MUTED, SUBTLE};
+use crate::theme::{self, glyph, paint_bold, paint_hex, MUTED, SUBTLE};
 use std::io::Write;
 use std::time::Duration;
 

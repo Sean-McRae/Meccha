@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod agent_control;
 pub mod alerts;
+pub mod app;
 pub mod approvals;
 pub mod attention;
 pub mod catchup;
@@ -9,6 +10,7 @@ pub use meccha_browser as browser;
 pub mod autonomy;
 pub mod bench;
 pub mod cli;
+mod cli_out;
 pub mod code;
 pub mod clipboard;
 pub mod compaction;
