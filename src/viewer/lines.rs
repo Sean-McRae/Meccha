@@ -1620,7 +1620,7 @@ mod tests {
         let messages = vec![
             Message::user_text("list files"),
             Message::assistant_blocks(vec![
-                Block::Thinking { thinking: "plan".into(), signature: None },
+                Block::Thinking { thinking: "plan".into(), signature: None, field: None, raw: None },
                 Block::Text { text: "Sure.".into() },
                 Block::ToolUse { id: "t1".into(), name: "Agent".into(), input: json!({"description": "scan", "prompt": "go"}) },
             ]),

@@ -22,6 +22,7 @@ pub mod interactive;
 pub mod mcp;
 pub mod memory;
 pub mod mission;
+pub mod models;
 pub mod org;
 #[cfg(test)]
 pub mod mock_server;

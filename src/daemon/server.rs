@@ -1154,19 +1154,25 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
     let agents = loaded.agents.clone();
     // Which subagent types only read in this folder, from their definitions.
     crate::permissions::set_read_only_agents(cwd, &agents.values().cloned().collect::<Vec<_>>());
+    // Model adaptivity, fixed for the mission's session: probe (cached),
+    // profile, output budget, prompt/tool tier.
+    crate::models::session::probe(&provider, &model).await;
+    let mut tool_defs = crate::tools::builtin_tool_defs();
+    tool_defs.extend(mcp.tool_defs());
+    let start = crate::models::session::plan(&provider, &model, Some(resolved.config.max_tokens), &system_prompt, &tool_defs, &loaded.settings.tools);
     Ok(Arc::new(Runtime {
         provider,
         provider_source: resolved.source.clone(),
-        server_version: None,
+        server_version: start.server_version.clone(),
         model,
         small_model: resolved.config.small_model.clone(),
         fallback_model: app.fallback_model.clone(),
-        max_tokens: resolved.config.max_tokens.max(1),
-        context_window: resolved.config.context_window,
+        max_tokens: start.max_tokens,
+        context_window: start.plan.window,
         cwd: cwd.to_path_buf(),
         config_dir: crate::config::config_dir(),
         loaded,
-        system_prompt,
+        system_prompt: start.system_prompt,
         permissions,
         hooks,
         mcp,
@@ -1182,6 +1188,7 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         session_start_context: None,
         add_dirs: Vec::new(),
         initial_permission_mode: mode,
+        plan: start.plan,
     }))
 }
 

@@ -68,8 +68,8 @@ pub struct Cli {
     pub no_color: bool,
 
     // ── Model ────────────────────────────────────────────────────────────
-    /// Model id
-    #[arg(global = true, long, value_name = "MODEL", help_heading = H_MODEL)]
+    /// Model id (`meccha doctor --model` with no id: the model report)
+    #[arg(global = true, long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "", help_heading = H_MODEL)]
     pub model: Option<String>,
 
     /// Small, fast model for lightweight subagents
@@ -95,6 +95,11 @@ pub struct Cli {
     /// Maximum output tokens per model call
     #[arg(global = true, long = "max-tokens", value_name = "N", help_heading = H_MODEL, hide_short_help = true)]
     pub max_tokens: Option<u32>,
+
+    /// Reasoning effort for the session: off, low, medium, high or max
+    /// (mapped to the model's own request fields by its profile)
+    #[arg(global = true, long, value_name = "LEVEL", help_heading = H_MODEL, hide_short_help = true)]
+    pub effort: Option<String>,
 
     // ── Permissions ──────────────────────────────────────────────────────
     /// default, acceptEdits, plan, bypassPermissions, or dontAsk
@@ -229,6 +234,13 @@ pub enum CliCommand {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// With the model report: also run short live tests (parallel
+        /// calls, reasoning field, escapes) and remember the findings
+        #[arg(long)]
+        probe: bool,
+        /// Forget what earlier sessions observed about this model
+        #[arg(long = "reset-ledger")]
+        reset_ledger: bool,
     },
     /// Show or change the persistent configuration
     Config {
@@ -490,6 +502,9 @@ const DOCTOR_EXAMPLES: &str = "\
 Examples:
   meccha doctor                                  Quick reachability check
   meccha doctor --full                           Also test chat and tool calls
+  meccha doctor --model                          The model report: window, output, reasoning, sampling,
+                                                 prompt tier, and where each setting came from
+  meccha doctor --model --probe                  Also run short live tests and remember the findings
   meccha doctor --base-url http://host:8731      Check another endpoint";
 
 const SET_PROVIDER_EXAMPLES: &str = "\

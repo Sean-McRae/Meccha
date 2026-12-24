@@ -1,0 +1,4 @@
+# args: {"command": "ls"}
+# repaired: closers
+---
+{"command": "ls"

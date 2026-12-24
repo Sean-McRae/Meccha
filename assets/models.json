@@ -1,0 +1,819 @@
+{
+  "version": 1,
+  "about": "Meccha's model profile table: every per-server and per-model quirk lives here, never in code. Layers apply in order: defaults, matching servers, matching models (least specific first), the startup probe, the observed ledger, user files in <config dir>/profiles/*.json, then explicit config.json fields. Each layer is a JSON merge patch (RFC 7386: objects merge, other values replace, null deletes). `tools` and `harness` are extension sections other subsystems read.",
+  "defaults": {
+    "limits": {
+      "context_window": null,
+      "served_window": null,
+      "trained_window": null,
+      "fallback_window": 32768,
+      "max_output": null,
+      "default_output": null,
+      "fallback_output": 8192,
+      "prefix_budget_pct": 15,
+      "token_ratio": 1.0,
+      "tool_budget_pct": 10
+    },
+    "reasoning": {
+      "replay": "current_loop",
+      "inline_tags": [
+        [
+          "<think>",
+          "</think>"
+        ],
+        [
+          "<thinking>",
+          "</thinking>"
+        ],
+        [
+          "<|channel|>analysis<|message|>",
+          "<|end|>"
+        ]
+      ],
+      "replay_unsigned": false,
+      "field": null
+    },
+    "effort": {
+      "default": null,
+      "side_calls": "off",
+      "levels": {}
+    },
+    "sampling": {
+      "mode": "set",
+      "temperature": 0.7,
+      "top_p": 0.95,
+      "top_k": null,
+      "min_p": null,
+      "presence_penalty": null,
+      "exclusive_temperature_top_p": false
+    },
+    "request": {
+      "max_tokens_field": "max_tokens",
+      "stream_usage": true,
+      "parallel_tool_calls": true,
+      "slot_pinning": true,
+      "extra_body": {},
+      "drop_fields": [],
+      "tool_choice": null
+    },
+    "messages": {
+      "id_format": "portable",
+      "assistant_after_tool": null,
+      "merge_user_turns": false
+    },
+    "calls": {
+      "mode": "native",
+      "repair": true,
+      "recover_from_reasoning": true,
+      "aliases": {
+        "read_file": "Read",
+        "view": "Read",
+        "open_file": "Read",
+        "cat": "Read",
+        "write_file": "Write",
+        "create_file": "Write",
+        "edit_file": "Edit",
+        "str_replace": "Edit",
+        "replace": "Edit",
+        "apply_edit": "Edit",
+        "run_shell": "Bash",
+        "shell": "Bash",
+        "run_command": "Bash",
+        "execute_command": "Bash",
+        "exec": "Bash",
+        "terminal": "Bash",
+        "glob_files": "Glob",
+        "find_files": "Glob",
+        "search": "Grep",
+        "grep_search": "Grep",
+        "search_files": "Grep",
+        "fetch": "WebFetch",
+        "download": "WebFetch",
+        "todos": "TodoWrite",
+        "update_todos": "TodoWrite",
+        "task": "Agent",
+        "dispatch_agent": "Agent",
+        "subagent": "Agent"
+      }
+    },
+    "cache": {
+      "monitor": true,
+      "shortfall_ratio": 0.5,
+      "min_expected_tokens": 1024,
+      "notice_after": 3,
+      "fragile_prefix": false
+    },
+    "speed": {
+      "slow_below_tps": 25.0,
+      "slow": null,
+      "generation_tps": null,
+      "prefill_tps": null,
+      "slow_effort": "low",
+      "slow_max_tier": "compact",
+      "slow_inline_output_factor": 0.6
+    },
+    "errors": {
+      "overflow": [
+        "exceed_context_size_error",
+        "context_length_exceeded",
+        "maximum context length is (?P<limit>\\d+) tokens",
+        "prompt is too long: (?P<used>\\d+) tokens > (?P<limit>\\d+) maximum",
+        "(?i)exceeds? (?:the )?(?:available )?context (?:size|window|length)",
+        "(?i)context (?:window|length|size) (?:is )?exceeded",
+        "(?i)input (?:is )?too long for (?:the )?(?:requested )?model"
+      ],
+      "overflow_numbers": [
+        "\"n_ctx\"\\s*:\\s*(?P<limit>\\d+)",
+        "\"n_prompt_tokens\"\\s*:\\s*(?P<used>\\d+)",
+        "(?:resulted in|requested) (?P<used>\\d+) tokens"
+      ],
+      "truncation_ratio": 0.7,
+      "window_fix_hint": "raise the server's context window (llama.cpp: -c/--ctx-size, divided across -np slots; vLLM: --max-model-len; Ollama: OLLAMA_CONTEXT_LENGTH or num_ctx)"
+    },
+    "tools": {
+      "tier": "auto"
+    },
+    "harness": {}
+  },
+  "tiers": [
+    {
+      "name": "full",
+      "manual": true,
+      "defer_extensions": false,
+      "mcp_catalog_over": 12,
+      "keep_tools": [],
+      "keep_only": false,
+      "defer_tools": [],
+      "defer_over_tokens": null,
+      "drop_sections": [],
+      "condense_sections": [],
+      "short_descriptions": false,
+      "bare_schemas": false,
+      "catalog_names_only": false
+    },
+    {
+      "name": "standard",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
+      "keep_tools": [],
+      "keep_only": false,
+      "defer_tools": [],
+      "defer_over_tokens": null,
+      "drop_sections": [],
+      "condense_sections": [],
+      "short_descriptions": false,
+      "bare_schemas": false,
+      "catalog_names_only": false
+    },
+    {
+      "name": "compact",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
+      "keep_tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Glob",
+        "Grep",
+        "TodoWrite",
+        "ToolSearch"
+      ],
+      "keep_only": false,
+      "defer_tools": [
+        "NotebookEdit",
+        "ListMcpResourcesTool",
+        "ReadMcpResourceTool",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskUpdate",
+        "TaskStop",
+        "EnterPlanMode",
+        "ExitPlanMode"
+      ],
+      "defer_over_tokens": 2000,
+      "drop_sections": [],
+      "condense_sections": [],
+      "short_descriptions": false,
+      "bare_schemas": false,
+      "catalog_names_only": false
+    },
+    {
+      "name": "lean",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
+      "keep_tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "BashOutput",
+        "TaskStop",
+        "Glob",
+        "Grep",
+        "WebFetch",
+        "WebSearch",
+        "Agent",
+        "AgentWait",
+        "TodoWrite",
+        "GoalUpdate",
+        "AskUserQuestion",
+        "Skill",
+        "ToolSearch",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "Wait",
+        "Board",
+        "Talk"
+      ],
+      "keep_only": true,
+      "defer_tools": [],
+      "defer_over_tokens": null,
+      "drop_sections": [
+        "Match effort to the task",
+        "Spend effort where it adds value",
+        "Intent verification",
+        "Autonomy and computer use",
+        "Durable memory",
+        "Collaboration and delegation",
+        "Available subagents (Agent tool)",
+        "Automatic review"
+      ],
+      "condense_sections": [
+        "Research like a scientist"
+      ],
+      "short_descriptions": true,
+      "bare_schemas": false,
+      "catalog_names_only": false
+    },
+    {
+      "name": "minimal",
+      "manual": false,
+      "defer_extensions": true,
+      "mcp_catalog_over": 12,
+      "keep_tools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Glob",
+        "Grep",
+        "TodoWrite",
+        "ToolSearch"
+      ],
+      "keep_only": true,
+      "defer_tools": [],
+      "defer_over_tokens": null,
+      "drop_sections": [
+        "Match effort to the task",
+        "Spend effort where it adds value",
+        "Intent verification",
+        "Autonomy and computer use",
+        "Durable memory",
+        "Collaboration and delegation",
+        "Available subagents (Agent tool)",
+        "Automatic review",
+        "Available skills",
+        "Project commands"
+      ],
+      "condense_sections": [
+        "Research like a scientist"
+      ],
+      "short_descriptions": true,
+      "bare_schemas": true,
+      "catalog_names_only": true
+    }
+  ],
+  "servers": [
+    {
+      "name": "anthropic_api",
+      "detect": {
+        "hosts": [
+          "api.anthropic.com"
+        ]
+      },
+      "profile": {
+        "limits": {
+          "context_window": 200000
+        },
+        "reasoning": {
+          "replay": "all"
+        },
+        "sampling": {
+          "mode": "server_default",
+          "exclusive_temperature_top_p": true
+        },
+        "effort": {
+          "side_calls": null,
+          "levels": {
+            "low": {
+              "thinking": {
+                "type": "adaptive"
+              },
+              "output_config": {
+                "effort": "low"
+              }
+            },
+            "medium": {
+              "thinking": {
+                "type": "adaptive"
+              },
+              "output_config": {
+                "effort": "medium"
+              }
+            },
+            "high": {
+              "thinking": {
+                "type": "adaptive"
+              },
+              "output_config": {
+                "effort": "high"
+              }
+            },
+            "max": {
+              "thinking": {
+                "type": "adaptive"
+              },
+              "output_config": {
+                "effort": "max"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "openai_api",
+      "detect": {
+        "hosts": [
+          "api.openai.com"
+        ]
+      },
+      "profile": {
+        "limits": {
+          "context_window": 128000
+        },
+        "reasoning": {
+          "replay": "current_loop"
+        },
+        "sampling": {
+          "mode": "server_default"
+        },
+        "request": {
+          "max_tokens_field": "max_completion_tokens"
+        },
+        "messages": {
+          "id_format": "max40"
+        },
+        "effort": {
+          "levels": {
+            "off": {
+              "reasoning_effort": "minimal"
+            },
+            "low": {
+              "reasoning_effort": "low"
+            },
+            "medium": {
+              "reasoning_effort": "medium"
+            },
+            "high": {
+              "reasoning_effort": "high"
+            },
+            "max": {
+              "reasoning_effort": "high"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "openrouter",
+      "detect": {
+        "hosts": [
+          "openrouter.ai"
+        ]
+      },
+      "profile": {
+        "sampling": {
+          "mode": "server_default"
+        },
+        "effort": {
+          "levels": {
+            "off": {
+              "reasoning": {
+                "enabled": false
+              }
+            },
+            "low": {
+              "reasoning": {
+                "effort": "low"
+              }
+            },
+            "medium": {
+              "reasoning": {
+                "effort": "medium"
+              }
+            },
+            "high": {
+              "reasoning": {
+                "effort": "high"
+              }
+            },
+            "max": {
+              "reasoning": {
+                "effort": "high"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "deepseek_api",
+      "detect": {
+        "hosts": [
+          "api.deepseek.com"
+        ]
+      },
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "sampling": {
+          "mode": "server_default"
+        },
+        "effort": {
+          "levels": {
+            "off": {
+              "thinking": {
+                "type": "disabled"
+              }
+            },
+            "low": {
+              "thinking": {
+                "type": "enabled"
+              },
+              "reasoning_effort": "low"
+            },
+            "medium": {
+              "thinking": {
+                "type": "enabled"
+              },
+              "reasoning_effort": "high"
+            },
+            "high": {
+              "thinking": {
+                "type": "enabled"
+              },
+              "reasoning_effort": "high"
+            },
+            "max": {
+              "thinking": {
+                "type": "enabled"
+              },
+              "reasoning_effort": "max"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mistral_api",
+      "detect": {
+        "hosts": [
+          "api.mistral.ai"
+        ]
+      },
+      "profile": {
+        "sampling": {
+          "mode": "server_default"
+        },
+        "messages": {
+          "id_format": "alnum9",
+          "assistant_after_tool": "Done.",
+          "merge_user_turns": true
+        }
+      }
+    },
+    {
+      "name": "llama_cpp",
+      "detect": {
+        "owned_by": [
+          "llamacpp"
+        ],
+        "fields": [
+          "meta"
+        ],
+        "props": true
+      },
+      "probe": [
+        "props"
+      ],
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "request": {
+          "extra_body": {
+            "cache_prompt": true
+          }
+        },
+        "errors": {
+          "window_fix_hint": "start llama-server with a larger -c/--ctx-size (it is split across -np slots)"
+        }
+      }
+    },
+    {
+      "name": "vllm",
+      "detect": {
+        "owned_by": [
+          "vllm"
+        ],
+        "fields": [
+          "max_model_len"
+        ]
+      },
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "sampling": {
+          "mode": "server_default"
+        },
+        "errors": {
+          "window_fix_hint": "start vLLM with a larger --max-model-len"
+        }
+      }
+    },
+    {
+      "name": "sglang",
+      "detect": {
+        "owned_by": [
+          "sglang"
+        ]
+      },
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        }
+      }
+    },
+    {
+      "name": "ollama",
+      "detect": {
+        "owned_by": [
+          "library",
+          "ollama"
+        ],
+        "ports": [
+          11434
+        ]
+      },
+      "probe": [
+        "ollama_show",
+        "ollama_ps"
+      ],
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "sampling": {
+          "mode": "server_default"
+        },
+        "errors": {
+          "window_fix_hint": "set OLLAMA_CONTEXT_LENGTH (for example 32768) before `ollama serve`, or num_ctx in a Modelfile"
+        }
+      }
+    },
+    {
+      "name": "lmstudio",
+      "detect": {
+        "owned_by": [
+          "organization_owner"
+        ],
+        "ports": [
+          1234
+        ]
+      },
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "errors": {
+          "window_fix_hint": "raise the model's context length in LM Studio's load settings"
+        }
+      }
+    }
+  ],
+  "models": [
+    {
+      "name": "qwen3",
+      "match": [
+        "qwen3*",
+        "qwq*"
+      ],
+      "profile": {
+        "limits": {
+          "default_output": 32768
+        },
+        "sampling": {
+          "mode": "set",
+          "temperature": 0.6,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0.0
+        },
+        "effort": {
+          "levels": {
+            "off": {
+              "chat_template_kwargs": {
+                "enable_thinking": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "qwen3-instruct",
+      "match": [
+        "qwen3-coder*",
+        "qwen3*-instruct-2507*",
+        "qwen3-*-instruct*"
+      ],
+      "profile": {
+        "sampling": {
+          "mode": "set",
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": null
+        },
+        "effort": {
+          "levels": {
+            "off": null
+          }
+        }
+      }
+    },
+    {
+      "name": "deepseek",
+      "match": [
+        "deepseek-v3*",
+        "deepseek-r1*",
+        "deepseek-chat*",
+        "deepseek-reasoner*"
+      ],
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        }
+      }
+    },
+    {
+      "name": "kimi-k2",
+      "match": [
+        "kimi-k2*"
+      ],
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "sampling": {
+          "mode": "set",
+          "temperature": 0.6,
+          "top_p": null
+        }
+      }
+    },
+    {
+      "name": "kimi-k2-thinking",
+      "match": [
+        "kimi-k2-thinking*",
+        "kimi-k2*-thinking*"
+      ],
+      "profile": {
+        "limits": {
+          "default_output": 16384
+        },
+        "sampling": {
+          "mode": "set",
+          "temperature": 1.0,
+          "top_p": null
+        }
+      }
+    },
+    {
+      "name": "glm",
+      "match": [
+        "glm-4.5*",
+        "glm-4.6*",
+        "glm-4.7*",
+        "glm-5*"
+      ],
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "effort": {
+          "levels": {
+            "off": {
+              "chat_template_kwargs": {
+                "enable_thinking": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "minimax-m2",
+      "match": [
+        "minimax-m2*"
+      ],
+      "profile": {
+        "reasoning": {
+          "replay": "all"
+        },
+        "sampling": {
+          "mode": "set",
+          "temperature": 1.0,
+          "top_p": 0.95,
+          "top_k": 40
+        }
+      }
+    },
+    {
+      "name": "gpt-oss",
+      "match": [
+        "gpt-oss*"
+      ],
+      "template": [
+        "<|channel|>"
+      ],
+      "profile": {
+        "reasoning": {
+          "replay": "current_loop"
+        },
+        "sampling": {
+          "mode": "set",
+          "temperature": 1.0,
+          "top_p": 1.0
+        },
+        "effort": {
+          "levels": {
+            "off": {
+              "reasoning_effort": "low"
+            },
+            "low": {
+              "reasoning_effort": "low"
+            },
+            "medium": {
+              "reasoning_effort": "medium"
+            },
+            "high": {
+              "reasoning_effort": "high"
+            },
+            "max": {
+              "reasoning_effort": "high"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "claude",
+      "match": [
+        "claude-*",
+        "anthropic.claude-*",
+        "*.anthropic.claude-*"
+      ],
+      "profile": {
+        "sampling": {
+          "mode": "server_default",
+          "exclusive_temperature_top_p": true
+        }
+      }
+    },
+    {
+      "name": "mistral",
+      "match": [
+        "mistral*",
+        "devstral*",
+        "magistral*",
+        "codestral*",
+        "ministral*",
+        "mixtral*"
+      ],
+      "profile": {
+        "messages": {
+          "id_format": "alnum9"
+        }
+      }
+    }
+  ]
+}

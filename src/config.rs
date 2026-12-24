@@ -115,12 +115,23 @@ impl FromStr for PermissionMode {
     }
 }
 
+/// Output budget when neither the config nor the model profile sets one.
 pub fn default_max_tokens() -> u32 {
     8192
 }
 
+/// The context window recorded when none is known (older configs wrote
+/// this); 0 in a config means "from the model profile and the server".
 pub fn default_context_window() -> usize {
     200_000
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -166,9 +177,12 @@ pub struct ProviderConfig {
     pub model: String,
     #[serde(default)]
     pub small_model: Option<String>,
-    #[serde(default = "default_max_tokens")]
+    /// Output budget per reply. 0 (unset): the model profile's.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_tokens: u32,
-    #[serde(default = "default_context_window")]
+    /// Context window in tokens. 0 (unset): the model profile's, capped by
+    /// what the server reports it serves. A set value is also capped by it.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub context_window: usize,
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -197,6 +211,16 @@ pub struct ProviderConfig {
     /// common prefix on their own and may reject fields they do not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    /// Reasoning effort for the session: off | low | medium | high | max,
+    /// mapped to request fields by the model profile. `MECCHA_EFFORT`
+    /// overrides it. Unset: the profile's default (often: the server's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// A model-profile patch applied last (same schema as
+    /// `assets/models.json` profiles), e.g. `{"sampling": {"mode":
+    /// "server_default"}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<serde_json::Value>,
 }
 
 /// Sampling sent to servers whose own default may be greedy: the range open
@@ -214,14 +238,16 @@ impl Default for ProviderConfig {
             auth: None,
             model: "default".to_string(),
             small_model: None,
-            max_tokens: default_max_tokens(),
-            context_window: default_context_window(),
+            max_tokens: 0,
+            context_window: 0,
             headers: HashMap::new(),
             pricing: None,
             max_retries: None,
             temperature: None,
             top_p: None,
             prompt_cache: None,
+            effort: None,
+            profile: None,
         }
     }
 }
@@ -345,8 +371,9 @@ impl ProviderConfig {
             "base_url": self.base_url,
             "model": self.model,
             "small_model": self.small_model,
-            "max_tokens": self.max_tokens,
-            "context_window": self.context_window,
+            "max_tokens": if self.max_tokens == 0 { serde_json::json!("auto") } else { serde_json::json!(self.max_tokens) },
+            "context_window": if self.context_window == 0 { serde_json::json!("auto") } else { serde_json::json!(self.context_window) },
+            "effort": self.effort,
             "auth": if self.resolved_api_key().is_some() { "configured" } else { "keyless" },
             "pricing": self.pricing,
             "endpoint": self.endpoint(),

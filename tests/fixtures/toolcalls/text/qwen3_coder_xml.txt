@@ -1,0 +1,14 @@
+# name: Edit
+# args: {"file_path": "/src/a.rs", "old_string": "let x = 1;", "new_string": "let x = 2;"}
+---
+<function=Edit>
+<parameter=file_path>
+/src/a.rs
+</parameter>
+<parameter=old_string>
+let x = 1;
+</parameter>
+<parameter=new_string>
+let x = 2;
+</parameter>
+</function>

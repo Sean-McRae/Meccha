@@ -1,0 +1,5 @@
+# args: {"content": "line one\nline two"}
+# repaired: control_char
+---
+{"content": "line one
+line two"}

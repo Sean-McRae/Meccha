@@ -350,7 +350,7 @@ fn placeholder(turn: usize, file: Option<&str>, workspace: Workspace, problem: O
 /// Context warning shown on the footer only when auto-compaction is near.
 fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
     let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
-    let used = estimate as f64 / agent.runtime.context_window.max(1) as f64;
+    let used = estimate as f64 / agent.runtime.window().max(1) as f64;
     let left = (((0.8 - used) / 0.8) * 100.0).clamp(0.0, 100.0).round() as usize;
     if left > 20 {
         return None;
