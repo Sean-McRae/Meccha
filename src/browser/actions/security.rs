@@ -268,8 +268,8 @@ impl ParsedUrl {
 
 const SCHEME_CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.";
 
-/// `urllib.parse.urlsplit`'s scheme/netloc split (Python 3.11+), including
-/// its `ValueError`s for malformed brackets.
+/// `urllib.parse.urlsplit`'s scheme/netloc split as Python 3.12 (Pyris's
+/// container) has it, including its `ValueError`s for malformed brackets.
 pub fn urlparse(url: &str) -> Result<ParsedUrl, String> {
     // WHATWG C0 control-or-space stripped at the start, tab/CR/LF removed.
     let url = url.trim_start_matches(|c: char| c <= ' ');
@@ -293,36 +293,60 @@ pub fn urlparse(url: &str) -> Result<ParsedUrl, String> {
             return Err("Invalid IPv6 URL".into());
         }
         if open && close {
-            let bracketed = netloc
-                .split_once('[')
-                .map(|(_, b)| b.split_once(']').map(|(h, _)| h).unwrap_or(b))
-                .unwrap_or("");
-            check_bracketed_host(bracketed)?;
+            check_bracketed_netloc(&netloc)?;
         }
     }
     Ok(ParsedUrl { scheme, netloc })
 }
 
-/// `urllib.parse._check_bracketed_host`.
-fn check_bracketed_host(host: &str) -> Result<(), String> {
-    if let Some(rest) = host.strip_prefix('v') {
-        let ok = rest.split_once('.').is_some_and(|(ver, addr)| {
-            !ver.is_empty()
-                && ver.chars().all(|c| c.is_ascii_hexdigit())
-                && !addr.is_empty()
-                && addr
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:".contains(c))
+/// `urllib.parse._check_bracketed_netloc` (mirrors `_hostinfo`'s split).
+fn check_bracketed_netloc(netloc: &str) -> Result<(), String> {
+    let hostname_and_port = netloc.rsplit_once('@').map_or(netloc, |(_, h)| h);
+    let hostname = match hostname_and_port.split_once('[') {
+        Some((before_bracket, bracketed)) => {
+            // No data is allowed before a bracket.
+            if !before_bracket.is_empty() {
+                return Err("Invalid IPv6 URL".into());
+            }
+            let (hostname, port) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+            // No data is allowed after the bracket but before the port delimiter.
+            if !port.is_empty() && !port.starts_with(':') {
+                return Err("Invalid IPv6 URL".into());
+            }
+            hostname
+        }
+        None => hostname_and_port.split_once(':').map_or(hostname_and_port, |(h, _)| h),
+    };
+    check_bracketed_host(hostname)
+}
+
+/// `urllib.parse._check_bracketed_host`: `v<hex>.<anything>` (IPvFuture) or
+/// what `ipaddress.ip_address` accepts, IPv4 excepted.
+fn check_bracketed_host(hostname: &str) -> Result<(), String> {
+    if let Some(rest) = hostname.strip_prefix('v') {
+        // re.match(r"\Av[a-fA-F0-9]+\..+\Z", hostname)
+        let ok = rest.split_once('.').is_some_and(|(ver, tail)| {
+            !ver.is_empty() && ver.chars().all(|c| c.is_ascii_hexdigit()) && !tail.is_empty()
         });
         if !ok {
             return Err("IPvFuture address is invalid".into());
         }
         return Ok(());
     }
-    let addr = host.split_once('%').map(|(a, _)| a).unwrap_or(host);
-    match addr.parse::<std::net::Ipv6Addr>() {
-        Ok(_) => Ok(()),
-        Err(_) => Err(format!("'{host}' does not appear to be an IPv4 or IPv6 address")),
+    if hostname.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err("An IPv4 address cannot be in brackets".into());
+    }
+    // ipaddress.IPv6Address: an optional `%scope` that is non-empty and has
+    // no further `%`.
+    let (addr, scope) = match hostname.split_once('%') {
+        Some((a, z)) => (a, Some(z)),
+        None => (hostname, None),
+    };
+    let scope_ok = scope.is_none_or(|z| !z.is_empty() && !z.contains('%'));
+    if scope_ok && addr.parse::<std::net::Ipv6Addr>().is_ok() {
+        Ok(())
+    } else {
+        Err(format!("'{hostname}' does not appear to be an IPv4 or IPv6 address"))
     }
 }
 
@@ -448,6 +472,58 @@ mod tests {
         assert_eq!(urlparse("HTTP://a.b/").unwrap().scheme, "http");
         assert_eq!(h("mailto:x@y"), None);
         assert!(urlparse("http://[zz]/").is_err());
+    }
+
+    /// Python 3.12's bracket checks (CVE-2025-0938 form), and the vectors
+    /// WP6's net::security relies on.
+    #[test]
+    fn brackets_like_python_312() {
+        for bad in [
+            "http://[1.2.3.4]/",
+            "http://a[::1]/",
+            "http://[::1]x/",
+            "http://[::1/",
+            "http://::1]/",
+            "http://a[b]@host/",
+            "http://[v1]/",
+            "http://[vz.x]/",
+            "http://[fe80::1%]/",
+            "http://[fe80::1%a%b]/",
+        ] {
+            assert!(urlparse(bad).is_err(), "{bad}");
+        }
+        for good in ["http://[::1]:80/", "http://u@[::1]/", "http://[v1f.a:b]/", "http://[fe80::1%eth0]/"] {
+            assert!(urlparse(good).is_ok(), "{good}");
+        }
+        for ok in [
+            "about:blank",
+            "chrome://newtab/",
+            "chrome://new-tab-page",
+            "https://example.com/x",
+            "http://127.0.0.1:8080/",
+            "HTTP://[::1]:80/",
+            "chrome://settings",
+            "data:text/html,hi",
+            "blob:https://a/1",
+            "ftp://user:pw@Host/",
+            "  https://a/",
+            "chrome-error://chromewebdata/",
+            "chrome://newtab",
+        ] {
+            assert!(is_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "about:blank#x",
+            "about:srcdoc",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://:80/",
+            "http://[::1/",
+            "http://[1.2.3.4]/",
+            "",
+        ] {
+            assert!(!is_url_allowed(bad), "{bad}");
+        }
     }
 
     #[test]
