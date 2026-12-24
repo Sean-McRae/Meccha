@@ -655,7 +655,10 @@ async fn motion_finds_the_sprite_and_flags_full_repaints() {
     .unwrap();
 
     env.goto(&env.url("white.html")).await;
-    env.js("(function f(){document.body.style.background = document.body.style.background === 'black' ? 'white' : 'black'; requestAnimationFrame(f);})(); 'ok'").await;
+    // 512 colours before one repeats, any two at least 36 apart in a channel:
+    // however many paints a busy machine skips, two frames differ. (Black and
+    // white in turn look the same an even number of paints apart.)
+    env.js("(function f(n){const c = k => 36 * ((n >> k) & 7); document.body.style.background = `rgb(${c(0)},${c(3)},${c(6)})`; requestAnimationFrame(() => f(n + 1));})(0); 'ok'").await;
     let st = env.state.clone();
     tokio::task::spawn_blocking(move || {
         let s = SyncStream::new(st, None);

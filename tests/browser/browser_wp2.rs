@@ -14,7 +14,7 @@ use meccha::browser::net;
 use meccha::browser::traits::{
     ActionCtx, ActionError, ActionResult, EnhancedNode, IndexError, IndexSource, SyntheticEntry,
 };
-use meccha::browser::{Browser, LaunchConfig, Page};
+use meccha::browser::{Browser, BrowserEvent, LaunchConfig, Page};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -421,10 +421,12 @@ async fn navigation_tabs_scroll_keys_and_search() {
     assert_eq!(r.long_term_memory.as_deref(), Some("Found 2 elements matching \"select option\"."));
 
     // wait: one second less than asked.
-    let t0 = Instant::now();
-    let r = env.ok("wait", json!({"seconds": 1})).await;
+    let r = tokio::select! {
+        biased;
+        r = env.ok("wait", json!({"seconds": 1})) => r,
+        _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("waited the whole second"),
+    };
     assert_eq!(content(&r), "Waited for 1 seconds");
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
 
     // Tabs: open, switch back, close, close an unknown id.
     let first = env.ctx.instance.focused_target().unwrap();
@@ -724,6 +726,17 @@ async fn files_pdf_screenshot_done() {
     env.shutdown().await;
 }
 
+/// The navigations that waited for the page since the last call: whether
+/// each saw its `load` (false: its 3 or 8 s budget ran out).
+fn navigations(events: &mut tokio::sync::broadcast::Receiver<BrowserEvent>) -> Vec<bool> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|e| match e {
+            BrowserEvent::NavigationComplete { loaded, .. } => Some(loaded),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Open items 2 and 4 against real Chrome: box-model number types, and
 /// `navigate` returning at `load` (Pyris's HAR-shadowed wait is not
 /// reproduced; see nav::REPRODUCE_HAR_LIFECYCLE_SHADOWING).
@@ -732,10 +745,10 @@ async fn open_items_box_model_and_navigate_latency() {
     let Some(chrome) = chrome() else { return };
     let env = Env::new(&chrome).await;
     let t0 = Instant::now();
+    let mut events = env.ctx.instance.events();
     env.goto("wp2_actions.html").await;
-    let nav = t0.elapsed();
-    eprintln!("OPEN ITEM 4: navigate to a local page returned after {nav:?}");
-    assert!(nav < Duration::from_secs(3), "{nav:?}");
+    eprintln!("OPEN ITEM 4: navigate to a local page returned after {:?}", t0.elapsed());
+    assert_eq!(navigations(&mut events), [true], "ended by `load`, not by its budget");
 
     let page = env.focused().await;
     let name = env.idx("#name").await;
@@ -757,6 +770,7 @@ async fn open_items_box_model_and_navigate_latency() {
     // cross-document navigation run out its 3-8 s budget, is not
     // reproduced (nav::REPRODUCE_HAR_LIFECYCLE_SHADOWING).
     let env = Env::start(&chrome, true).await;
+    let mut events = env.ctx.instance.events();
     let t0 = Instant::now();
     env.goto("wp2_actions.html").await;
     let first = t0.elapsed();
@@ -764,13 +778,11 @@ async fn open_items_box_model_and_navigate_latency() {
     env.goto("normal.html").await;
     let second = t1.elapsed();
     eprintln!("OPEN ITEM 4: with HAR: from about:blank {first:?}, same host {second:?}");
-    assert!(first < Duration::from_secs(3), "{first:?}");
-    assert!(second < Duration::from_secs(3), "{second:?}");
-    // A same-document navigation (no loaderId) returns at once.
-    let t2 = Instant::now();
+    assert_eq!(navigations(&mut events), [true, true], "ended by `load`, not by their budget");
+    // A same-document navigation (no loaderId) waits for no event at all.
     let url = format!("{}/normal.html#frag", env.base);
     env.ok("navigate", json!({"url": url})).await;
-    assert!(t2.elapsed() < Duration::from_secs(2), "{:?}", t2.elapsed());
+    assert_eq!(navigations(&mut events), [false; 0]);
     env.shutdown().await;
 }
 

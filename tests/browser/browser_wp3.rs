@@ -1240,7 +1240,8 @@ async fn dialogs_auto_and_manual() {
     let t0 = Instant::now();
     let out = rig.act("stop_loading", json!({})).await.unwrap();
     assert_eq!(out, "stopped in-flight navigation; dismissed a blocking JS dialog");
-    assert!(t0.elapsed() < Duration::from_secs(5), "stop_loading stalled behind the dialog: {:?}", t0.elapsed());
+    // Behind the dialog it would wait out the 60 s command timeout.
+    assert!(t0.elapsed() < Duration::from_secs(30), "stop_loading stalled behind the dialog: {:?}", t0.elapsed());
     assert_eq!(input::pending_dialog(&rig.state, &rig.inst), None);
     assert_eq!(
         input::last_dialog(&rig.state, &rig.inst),
