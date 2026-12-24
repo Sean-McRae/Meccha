@@ -108,6 +108,9 @@ pub fn tab_id(target_id: &str) -> String {
 pub struct TargetRegistry {
     targets: Mutex<HashMap<String, TargetInfo>>,
     version: watch::Sender<u64>,
+    // WP2 (additive): first-seen order of target ids, so callers can mirror
+    // browser-use's SessionManager dict order ("last page target" = newest).
+    order: Mutex<Vec<String>>,
 }
 
 impl TargetRegistry {
@@ -129,8 +132,26 @@ impl TargetRegistry {
             .cloned()
     }
 
+    /// WP2 (additive): targets in the order the registry first saw them
+    /// (browser-use `SessionManager._targets` insertion order).
+    pub fn snapshot_in_order(&self) -> Vec<TargetInfo> {
+        let targets = self.targets.lock().unwrap();
+        let order = self.order.lock().unwrap();
+        order.iter().filter_map(|id| targets.get(id).cloned()).collect()
+    }
+
     fn update(&self, f: impl FnOnce(&mut HashMap<String, TargetInfo>)) {
-        f(&mut self.targets.lock().unwrap());
+        {
+            let mut targets = self.targets.lock().unwrap();
+            f(&mut targets);
+            // WP2 (additive): keep the first-seen order in step.
+            let mut order = self.order.lock().unwrap();
+            order.retain(|id| targets.contains_key(id));
+            let mut fresh: Vec<&String> =
+                targets.keys().filter(|id| !order.contains(id)).collect();
+            fresh.sort();
+            order.extend(fresh.into_iter().cloned());
+        }
         self.version.send_modify(|v| *v += 1);
     }
 
@@ -373,7 +394,14 @@ async fn prepare_target(
             log::warn!("browser: an attach hook ran past {HOOK_TIMEOUT:?} and was dropped");
         }
     }
-    if waiting {
+    // WP3 (additive): resume every new page too, not only those reporting
+    // `waitingForDebugger`. Measured on Chrome 161 (bare headless, pipe,
+    // browser-level auto-attach): a `window.open` popup is held until it
+    // gets this command even though it reports `waitingForDebugger: false`,
+    // and the opener's `Runtime.evaluate` of the `window.open` never answers
+    // meanwhile (test_foreground's popup case). On a page that is not held
+    // it is a no-op answering `{}`.
+    if waiting || target.kind == "page" {
         step(&cdp, &sid, "Runtime.runIfWaitingForDebugger", Value::Null).await;
     }
     let mut ready = None;
@@ -1439,6 +1467,24 @@ impl Browser {
             let _ = old.shutdown().await;
         }
         let inst = BrowserInstance::launch_with_hooks(&self.config, self.hooks.clone()).await?;
+        *self.live.lock().unwrap() = Some(inst.clone());
+        Ok(inst)
+    }
+
+    /// Launch with `config` instead of the handle's own, shutting down any
+    /// running instance first and keeping every registered hook; later
+    /// [`Browser::start`] calls return this instance while it lives.
+    ///
+    /// Added for WP7 (`control::start`): Pyris's POST /start takes headless,
+    /// proxy and the profile per request, so one handle launches with a
+    /// per-call config.
+    pub async fn start_with(&self, config: &LaunchConfig) -> Result<Arc<BrowserInstance>> {
+        let _guard = self.start_lock.lock().await;
+        let stale = self.live.lock().unwrap().take();
+        if let Some(old) = stale {
+            let _ = old.shutdown().await;
+        }
+        let inst = BrowserInstance::launch_with_hooks(config, self.hooks.clone()).await?;
         *self.live.lock().unwrap() = Some(inst.clone());
         Ok(inst)
     }

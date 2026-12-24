@@ -542,7 +542,9 @@ impl ObservationLog {
 
 /// Tools whose results are third-party content.
 pub fn untrusted_tool(tool: &str) -> bool {
-    matches!(tool, "WebFetch" | "WebSearch") || tool.starts_with("mcp__")
+    // "Browser": the native browser's results are web pages and what
+    // they run (added with the Browser tool).
+    matches!(tool, "WebFetch" | "WebSearch" | "Browser") || tool.starts_with("mcp__")
 }
 
 /// The exit code a shell result reports (`Exit code: N`), or 0 for a

@@ -3,7 +3,7 @@
 use super::{checkpoint_file, thousands, truncate_text, ToolContext, ToolOutcome};
 use crate::config::resolve_user_path;
 use globset::{GlobBuilder, GlobMatcher};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use regex::RegexBuilder;
 use serde_json::{json, Value};
 use similar::TextDiff;
@@ -43,7 +43,7 @@ const GLOB_PAGE: usize = 500;
 /// Characters of output a search or read may return: what the agent keeps
 /// inline for this context window (so its output is never spilled to a
 /// file and previewed instead), within `cap`, leaving room for the footer.
-fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
+pub(crate) fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
     crate::compaction::inline_output_limit(ctx.runtime.context_window).min(cap).saturating_sub(400).max(1_000)
 }
 
@@ -155,10 +155,10 @@ pub fn rel_display(cwd: &Path, path: &Path) -> String {
 
 /// Largest image file shown to the model: base64 must stay under the 5 MB a
 /// request image may take on common APIs.
-const MAX_IMAGE_BYTES: usize = 3_750_000;
+pub(crate) const MAX_IMAGE_BYTES: usize = 3_750_000;
 /// Longest image side shown to the model. Vision models downscale anything
 /// larger anyway, and a bigger picture only costs context.
-const MAX_IMAGE_SIDE: u32 = 2_048;
+pub(crate) const MAX_IMAGE_SIDE: u32 = 2_048;
 
 /// The media type and pixel size of a PNG, JPEG, GIF or WebP file, read
 /// from its header.
@@ -208,7 +208,7 @@ pub fn image_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
     None
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -224,7 +224,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-const IMAGE_ATTACHED: &str = "The image is attached below.";
+pub(crate) const IMAGE_ATTACHED: &str = "The image is attached below.";
 
 /// How the transcript sums up a Read of an image: `Viewed image (640x480)`
 /// or `Image too large to view (3840x2160)`. `None` for other reads.
@@ -269,6 +269,141 @@ fn looks_binary(bytes: &[u8]) -> bool {
     probe.contains(&0)
 }
 
+/// Largest file Read loads.
+const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A device, pipe or socket: reading it may never end (`/dev/zero`) or
+/// never begin (a FIFO with no writer), and writing it may block forever.
+fn not_regular(ctx: &ToolContext, path: &Path, meta: &fs::Metadata) -> Option<ToolOutcome> {
+    if meta.is_file() {
+        return None;
+    }
+    use std::os::unix::fs::FileTypeExt as _;
+    let kind = meta.file_type();
+    let what = if kind.is_fifo() {
+        "a named pipe"
+    } else if kind.is_char_device() || kind.is_block_device() {
+        "a device"
+    } else if kind.is_socket() {
+        "a socket"
+    } else {
+        "not a regular file"
+    };
+    Some(ToolOutcome::err(format!(
+        "{} is {what}, not a regular file: reading or writing it could block or never end. Use Bash with a bound (`head -c 4096 FILE`, `timeout 5 cat FILE`) if you need its data.",
+        rel_display(&ctx.cwd, path)
+    )))
+}
+
+/// Replace a file's contents so a failure part way (a full disk, a crash)
+/// leaves the old contents whole: a temporary file renamed over it, with
+/// its permissions kept. Writes through symbolic links to their target.
+/// Files with other hard links, or owned by someone else, are written in
+/// place (a rename would split the links or change the owner), as is a
+/// file whose directory does not let us create the temporary file.
+fn replace_contents(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && fs::canonicalize(path).is_err() {
+        // A dangling link: create its target, as a plain write would.
+        return fs::write(path, bytes);
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { libc::geteuid() };
+    match fs::metadata(&target) {
+        Ok(meta) if meta.nlink() > 1 || meta.uid() != me => fs::write(&target, bytes),
+        _ => match crate::durable::write_atomic(&target, bytes, None) {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
+            other => other,
+        },
+    }
+}
+
+/// Start offsets of the non-overlapping occurrences of `needle`.
+fn find_all(hay: &[u8], needle: &[u8], utf8: bool) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if utf8 {
+        // Both sides are UTF-8: the fast string search.
+        let (hay, needle) = (std::str::from_utf8(hay).unwrap_or(""), std::str::from_utf8(needle).unwrap_or(""));
+        return hay.match_indices(needle).map(|(at, _)| at).collect();
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        match hay[at..].iter().position(|b| *b == needle[0]) {
+            Some(off) if hay[at + off..].starts_with(needle) => {
+                out.push(at + off);
+                at += off + needle.len();
+            }
+            Some(off) => at += off + 1,
+            None => break,
+        }
+    }
+    out
+}
+
+/// `hay` with the first `limit` occurrences of `needle` replaced.
+fn replace_bytes(hay: &[u8], needle: &[u8], with: &[u8], starts: &[usize], limit: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len() + with.len());
+    let mut from = 0;
+    for start in starts.iter().take(limit) {
+        out.extend_from_slice(&hay[from..*start]);
+        out.extend_from_slice(with);
+        from = start + needle.len();
+    }
+    out.extend_from_slice(&hay[from..]);
+    out
+}
+
+/// One replacement in a file's bytes. Line endings follow the file: Read
+/// shows CRLF files with plain newlines, so an `old_string` copied from it
+/// matches the `\r\n` text, and its replacement gets `\r\n` too. Bytes
+/// that are not UTF-8 elsewhere in the file are kept exactly.
+struct Replacement {
+    content: Vec<u8>,
+    count: usize,
+}
+
+fn apply_edit(content: &[u8], old_string: &str, new_string: &str, replace_all: bool) -> Result<Replacement, usize> {
+    let utf8 = std::str::from_utf8(content).is_ok();
+    let mut starts = find_all(content, old_string.as_bytes(), utf8);
+    let mut pair = (std::borrow::Cow::Borrowed(old_string), std::borrow::Cow::Borrowed(new_string));
+    let crlf_file = content.windows(2).any(|w| w == b"\r\n");
+    if starts.is_empty() && crlf_file && old_string.contains('\n') && !old_string.contains("\r\n") {
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        let (old_crlf, new_crlf) = (crlf(old_string), crlf(new_string));
+        starts = find_all(content, old_crlf.as_bytes(), utf8);
+        pair = (old_crlf.into(), new_crlf.into());
+    }
+    let count = starts.len();
+    if count == 0 || (count > 1 && !replace_all) {
+        return Err(count);
+    }
+    let limit = if replace_all { usize::MAX } else { 1 };
+    Ok(Replacement { content: replace_bytes(content, pair.0.as_bytes(), pair.1.as_bytes(), &starts, limit), count })
+}
+
+/// The bytes to write after an edit. For a UTF-8 file, the text the memory
+/// guard returned (it may stamp memory notes). For one that is not, the
+/// edited bytes as they are, as long as the guard changed nothing (it
+/// works on text and would lose the invalid bytes).
+fn edited_bytes(utf8: bool, edited: Vec<u8>, guarded: &str) -> Option<Vec<u8>> {
+    if utf8 {
+        return Some(guarded.as_bytes().to_vec());
+    }
+    (String::from_utf8_lossy(&edited) == guarded).then_some(edited)
+}
+
+/// The note for an edit of a file that is not UTF-8 whose `old_string`
+/// holds the replacement character Read shows for such bytes.
+fn invalid_bytes_hint(content: &[u8], old_string: &str) -> Option<String> {
+    (std::str::from_utf8(content).is_err() && old_string.contains('\u{FFFD}')).then(|| {
+        "The file is not valid UTF-8: Read shows its invalid bytes as \u{FFFD}, which matches nothing. Choose an old_string from the text around them (it is kept byte for byte), or edit those bytes with Bash.".to_string()
+    })
+}
+
 pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let path = match path_arg(ctx, input, "file_path") {
         Ok(p) => p,
@@ -294,7 +429,10 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(m) => m,
         Err(err) => return ToolOutcome::err(format!("Cannot stat {}: {err}", path.display())),
     };
-    if metadata.len() > 32 * 1024 * 1024 {
+    if let Some(outcome) = not_regular(ctx, &path, &metadata) {
+        return outcome;
+    }
+    if metadata.len() > MAX_READ_BYTES {
         return ToolOutcome::err(format!(
             "{} is too large to Read ({}; the limit is 32 MB). Search it with Grep(pattern=..., path=\"{}\", output_mode=\"content\"), or view part of it with Bash: `sed -n '1000,1200p' FILE`, `head -n 200 FILE` or `tail -n 200 FILE`.",
             rel_display(&ctx.cwd, &path),
@@ -302,12 +440,30 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             path.display()
         ));
     }
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+    // Bounded even when the size said otherwise: /proc files report 0, and
+    // a file may grow while it is read.
+    let bytes = {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        match fs::File::open(&path).and_then(|f| f.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)) {
+            Ok(_) => bytes,
+            Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+        }
     };
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return ToolOutcome::err(format!(
+            "{} grew past the 32 MB Read limit while it was read. Search it with Grep, or view part of it with Bash (`tail -n 200 FILE`).",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
     if let Some(info) = image_info(&bytes) {
+        if let Some(viewed) = super::readers::view_image(ctx, &path, &bytes, info, input) {
+            return viewed;
+        }
         return read_image(ctx, &path, &bytes, info);
+    }
+    if let Some(document) = super::readers::read_document(ctx, &path, &bytes, input) {
+        return document;
     }
     if looks_binary(&bytes) {
         ctx.state.read_files.lock().unwrap().insert(path.clone());
@@ -379,6 +535,9 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             path.display()
         ));
     }
+    if std::str::from_utf8(&bytes).is_err() {
+        notes.push("[not valid UTF-8: invalid bytes are shown as \u{FFFD}. Edit keeps them byte for byte; a Write of this text would replace them]".to_string());
+    }
     let mut out = out.trim_end().to_string();
     if !notes.is_empty() {
         out.push_str("\n\n");
@@ -399,6 +558,9 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if path.is_dir() {
         return ToolOutcome::err(format!("'{}' is a directory, not a file.", path.display()));
     }
+    if let Some(outcome) = fs::metadata(&path).ok().and_then(|meta| not_regular(ctx, &path, &meta)) {
+        return outcome;
+    }
     if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
         return ToolOutcome::err(format!(
             "File '{}' already exists and has not been read in this session. Read it first, then Write.",
@@ -411,7 +573,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     // Overwrites report a unified diff (like Edit) so the change is visible.
-    let previous = if path.exists() { Some(fs::read_to_string(&path).unwrap_or_default()) } else { None };
+    let previous = if path.exists() { Some(fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()) } else { None };
     let (content, memory_notes) = match memory_guard(ctx, &path, previous.as_deref(), content, false) {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
@@ -420,8 +582,8 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    if let Err(err) = fs::write(&path, content) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    if let Err(err) = replace_contents(&path, content.as_bytes()) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
     }
     ctx.state.read_files.lock().unwrap().insert(path.clone());
     ctx.state.mark_edited(&path);
@@ -508,28 +670,29 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // proves the model knows the current text at that spot, however it saw
     // it (Read, cat, grep, a diff). A stale or guessed old_string fails the
     // match below and says so.
-    let old_content = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
+    let old_bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
     };
-    let count = old_content.matches(old_string).count();
-    if count == 0 {
-        let hint = near_miss(&old_content, old_string)
-            .unwrap_or_else(|| "Read the file again and copy the exact text (including whitespace).".to_string());
-        return ToolOutcome::err(format!("old_string was not found in {}. {hint}", rel_display(&ctx.cwd, &path)));
-    }
+    let utf8 = std::str::from_utf8(&old_bytes).is_ok();
+    let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
     let replace_all = input.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-    if count > 1 && !replace_all {
-        return ToolOutcome::err(format!(
-            "old_string matched {count} times in {}. Include more surrounding context to make it unique, or set replace_all=true.",
-            rel_display(&ctx.cwd, &path)
-        ));
-    }
-    let new_content = if replace_all {
-        old_content.replace(old_string, new_string)
-    } else {
-        old_content.replacen(old_string, new_string, 1)
+    let (new_bytes, count) = match apply_edit(&old_bytes, old_string, new_string, replace_all) {
+        Ok(done) => (done.content, done.count),
+        Err(0) => {
+            let hint = invalid_bytes_hint(&old_bytes, old_string)
+                .or_else(|| near_miss(&old_content, old_string))
+                .unwrap_or_else(|| "Read the file again and copy the exact text (including whitespace).".to_string());
+            return ToolOutcome::err(format!("old_string was not found in {}. {hint}", rel_display(&ctx.cwd, &path)));
+        }
+        Err(count) => {
+            return ToolOutcome::err(format!(
+                "old_string matched {count} times in {}. Include more surrounding context to make it unique, or set replace_all=true.",
+                rel_display(&ctx.cwd, &path)
+            ))
+        }
     };
+    let new_content = String::from_utf8_lossy(&new_bytes).into_owned();
     if suspicious_truncation(&old_content, &new_content) {
         return ToolOutcome::err(format!(
             "Refused Edit: the result is under 60% of the existing {} lines and has unbalanced brackets, which suggests a truncated write. Provide complete content.",
@@ -540,11 +703,14 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
     };
+    let Some(final_bytes) = edited_bytes(utf8, new_bytes, &new_content) else {
+        return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text.", rel_display(&ctx.cwd, &path)));
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    if let Err(err) = fs::write(&path, &new_content) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    if let Err(err) = replace_contents(&path, &final_bytes) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &new_content);
@@ -575,11 +741,13 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // proves the model knows the current text at that spot, however it saw
     // it (Read, cat, grep, a diff). A stale or guessed old_string fails the
     // match below and says so.
-    let old_content = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
+    let old_bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
     };
-    let mut content = old_content.clone();
+    let utf8 = std::str::from_utf8(&old_bytes).is_ok();
+    let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
+    let mut bytes = old_bytes.clone();
     for (index, edit) in edits.iter().enumerate() {
         let number = index + 1;
         let Some(old_string) = edit.get("old_string").and_then(|v| v.as_str()) else {
@@ -592,26 +760,27 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             return ToolOutcome::err(format!("Edit {number} is missing 'new_string'."));
         };
         let replace_all = edit.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-        let count = content.matches(old_string).count();
-        if count == 0 {
-            let hint = near_miss(&content, old_string).unwrap_or_else(|| "Check the exact text.".to_string());
-            return ToolOutcome::err(format!(
-                "Edit {number}: old_string was not found in {} (earlier edits in this call are applied first). {hint} No changes were written.",
-                rel_display(&ctx.cwd, &path)
-            ));
+        match apply_edit(&bytes, old_string, new_string, replace_all) {
+            Ok(done) => bytes = done.content,
+            Err(0) => {
+                let current = String::from_utf8_lossy(&bytes).into_owned();
+                let hint = invalid_bytes_hint(&bytes, old_string)
+                    .or_else(|| near_miss(&current, old_string))
+                    .unwrap_or_else(|| "Check the exact text.".to_string());
+                return ToolOutcome::err(format!(
+                    "Edit {number}: old_string was not found in {} (earlier edits in this call are applied first). {hint} No changes were written.",
+                    rel_display(&ctx.cwd, &path)
+                ));
+            }
+            Err(count) => {
+                return ToolOutcome::err(format!(
+                    "Edit {number}: old_string matched {count} times in {}. Include more context or set replace_all=true. No changes were written.",
+                    rel_display(&ctx.cwd, &path)
+                ))
+            }
         }
-        if count > 1 && !replace_all {
-            return ToolOutcome::err(format!(
-                "Edit {number}: old_string matched {count} times in {}. Include more context or set replace_all=true. No changes were written.",
-                rel_display(&ctx.cwd, &path)
-            ));
-        }
-        content = if replace_all {
-            content.replace(old_string, new_string)
-        } else {
-            content.replacen(old_string, new_string, 1)
-        };
     }
+    let content = String::from_utf8_lossy(&bytes).into_owned();
     if suspicious_truncation(&old_content, &content) {
         return ToolOutcome::err(format!(
             "Refused MultiEdit: the result is under 60% of the existing {} lines and has unbalanced brackets, which suggests a truncated write. No changes were written.",
@@ -622,11 +791,14 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
     };
+    let Some(final_bytes) = edited_bytes(utf8, bytes, &content) else {
+        return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text. No changes were written.", rel_display(&ctx.cwd, &path)));
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    if let Err(err) = fs::write(&path, &content) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    if let Err(err) = replace_contents(&path, &final_bytes) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &content);
@@ -648,23 +820,81 @@ fn make_glob(pattern: &str) -> Result<GlobMatcher, ToolOutcome> {
         .map_err(|err| ToolOutcome::err(format!("Invalid glob pattern '{pattern}': {err}")))
 }
 
-fn glob_matches(matcher: &GlobMatcher, pattern: &str, rel: &str, file_name: &str) -> bool {
-    if pattern.contains('/') {
-        if matcher.is_match(rel) {
-            return true;
+/// A Glob/Grep file pattern, compiled once per search. A pattern with a `/`
+/// matches the path relative to the search root (`**/x` also matches `x`
+/// at the root); one without matches the file name at any depth.
+struct PathGlob {
+    matcher: GlobMatcher,
+    /// `rest` of a `**/rest` pattern.
+    inner: Option<GlobMatcher>,
+    has_slash: bool,
+}
+
+impl PathGlob {
+    fn new(pattern: &str) -> Result<Self, ToolOutcome> {
+        let matcher = make_glob(pattern)?;
+        let has_slash = pattern.contains('/');
+        let inner = if has_slash { pattern.strip_prefix("**/").and_then(|rest| make_glob(rest).ok()) } else { None };
+        Ok(Self { matcher, inner, has_slash })
+    }
+
+    fn matches(&self, rel: &str, file_name: &str) -> bool {
+        if self.has_slash {
+            self.matcher.is_match(rel) || self.inner.as_ref().is_some_and(|inner| inner.is_match(rel))
+        } else {
+            self.matcher.is_match(file_name) || self.matcher.is_match(rel)
         }
-        if let Some(stripped) = pattern.strip_prefix("**/") {
-            let inner = make_glob(stripped).ok();
-            return inner.map(|m| m.is_match(rel)).unwrap_or(false);
-        }
-        false
-    } else {
-        matcher.is_match(file_name) || matcher.is_match(rel)
     }
 }
 
 fn should_skip_dir(name: &str) -> bool {
     SKIP_DIRS.contains(&name)
+}
+
+/// Threads a search walks and reads with: the machine's cores, up to 8.
+fn search_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
+}
+
+/// Visit every file the search tools look at under the directory `base`
+/// (ignore files honoured, build and VCS directories skipped, 40 levels at
+/// most), on several threads at once. `visit` returns false to stop.
+fn walk_files(base: &Path, visit: impl Fn(&Path) -> bool + Sync) {
+    let walker = WalkBuilder::new(base)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .parents(false)
+        .max_depth(Some(40))
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
+        })
+        .threads(search_threads())
+        .build_parallel();
+    let visit = &visit;
+    walker.run(|| {
+        Box::new(move |entry| {
+            let Ok(entry) = entry else { return WalkState::Continue };
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                return WalkState::Continue;
+            }
+            if visit(entry.path()) {
+                WalkState::Continue
+            } else {
+                WalkState::Quit
+            }
+        })
+    });
+}
+
+/// The path of `path` under `base` with `/` separators (its file name when
+/// it is not under `base`).
+fn rel_to(base: &Path, path: &Path, file_name: &str) -> String {
+    path.strip_prefix(base)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| file_name.to_string())
 }
 
 pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -680,47 +910,36 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if !base.exists() {
         return not_found(ctx, &base, "Search path");
     }
-    let matcher = match make_glob(pattern) {
-        Ok(m) => m,
+    let glob = match PathGlob::new(pattern) {
+        Ok(g) => g,
         Err(outcome) => return outcome,
     };
     let mut results: Vec<String> = Vec::new();
     if base.is_file() {
         let name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let rel = rel_display(&base.parent().unwrap_or(&ctx.cwd), &base);
-        if glob_matches(&matcher, pattern, &rel, name) {
+        if glob.matches(&rel, name) {
             results.push(rel_display(&ctx.cwd, &base));
         }
     } else {
-        let walker = WalkBuilder::new(&base)
-            .hidden(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .parents(false)
-            .max_depth(Some(40))
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
-            })
-            .build();
-        for entry in walker.filter_map(|e| e.ok()) {
-            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let path = entry.path();
+        let found = std::sync::Mutex::new(Vec::new());
+        walk_files(&base, |path| {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let rel = path
                 .strip_prefix(&base)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if glob_matches(&matcher, pattern, &rel, name) {
-                results.push(rel_display(&ctx.cwd, path));
+            if !glob.matches(&rel, name) {
+                return true;
             }
-            if results.len() >= GLOB_SCAN_CAP {
-                break;
+            let shown = rel_display(&ctx.cwd, path);
+            let mut found = found.lock().unwrap();
+            if found.len() < GLOB_SCAN_CAP {
+                found.push(shown);
             }
-        }
+            found.len() < GLOB_SCAN_CAP
+        });
+        results = found.into_inner().unwrap();
     }
     if results.is_empty() {
         let hint = if pattern.contains('/') || pattern.starts_with("**") {
@@ -841,8 +1060,8 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         None => (None, false),
     };
     let glob_matcher = match glob_pattern {
-        Some(pattern) => match make_glob(pattern) {
-            Ok(m) => Some((pattern.to_string(), m)),
+        Some(pattern) => match PathGlob::new(pattern) {
+            Ok(m) => Some(m),
             Err(outcome) => return outcome,
         },
         None => None,
@@ -859,120 +1078,56 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ => None,
     };
 
-    let mut files: Vec<PathBuf> = Vec::new();
-    if base.is_file() {
-        files.push(base.clone());
-    } else {
-        let walker = WalkBuilder::new(&base)
-            .hidden(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .parents(false)
-            .max_depth(Some(40))
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
-            })
-            .build();
-        for entry in walker.filter_map(|e| e.ok()) {
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                files.push(entry.path().to_path_buf());
-            }
-        }
-    }
-    files.sort();
-
-    let mut entries: Vec<String> = Vec::new();
-    let mut total_count: usize = 0;
-    let mut matched_files: usize = 0;
-    'files: for path in files {
-        if entries.len() >= GREP_SCAN_CAP {
-            break;
-        }
-        let display = rel_display(&ctx.cwd, &path);
+    // Files to search, in path order, after the glob and type filters.
+    let wanted = |path: &Path| {
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let rel_to_base = path
-            .strip_prefix(&base)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| file_name.to_string());
-        if let Some((pattern, matcher)) = &glob_matcher {
-            if glob_matches(matcher, pattern, &rel_to_base, file_name) == glob_excludes {
-                continue;
+        if let Some(matcher) = &glob_matcher {
+            if matcher.matches(&rel_to(&base, path, file_name), file_name) == glob_excludes {
+                return false;
             }
         }
         if let Some(exts) = type_extensions {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
-                continue;
+                return false;
             }
         }
-        let Ok(metadata) = fs::metadata(&path) else { continue };
-        if metadata.len() > 8 * 1024 * 1024 {
+        true
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    if base.is_file() {
+        if wanted(&base) {
+            files.push(base.clone());
+        }
+    } else {
+        let found = std::sync::Mutex::new(Vec::new());
+        walk_files(&base, |path| {
+            if wanted(path) {
+                found.lock().unwrap().push(path.to_path_buf());
+            }
+            true
+        });
+        files = found.into_inner().unwrap();
+    }
+    files.sort();
+
+    let search = GrepSearch { regex: &regex, mode, multiline, show_numbers, cwd: &ctx.cwd };
+    let mut entries: Vec<String> = Vec::new();
+    let mut total_count: usize = 0;
+    let mut matched_files: usize = 0;
+    // Files are searched on several threads but taken in path order, and the
+    // search stops once the files before the frontier have filled the cap.
+    for hits in search_in_order(&files, &search) {
+        if entries.len() >= GREP_SCAN_CAP {
+            break;
+        }
+        if hits.entries.is_empty() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        if looks_binary(&bytes) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        match mode {
-            "files_with_matches" => {
-                if regex.is_match(&text) {
-                    entries.push(display);
-                    matched_files += 1;
-                }
-            }
-            "count" => {
-                let count = if multiline {
-                    regex.find_iter(&text).count()
-                } else {
-                    text.lines().filter(|line| regex.is_match(line)).count()
-                };
-                if count > 0 {
-                    total_count += count;
-                    matched_files += 1;
-                    entries.push(format!("{display}:{count}"));
-                }
-            }
-            "content" => {
-                if multiline {
-                    for m in regex.find_iter(&text) {
-                        let line_no = text[..m.start()].bytes().filter(|b| *b == b'\n').count() + 1;
-                        let matched = m.as_str().replace('\n', "\\n");
-                        let (matched, _) = clip_line(&matched, MAX_GREP_LINE_CHARS);
-                        let line = if show_numbers {
-                            format!("{display}:{line_no}: {matched}")
-                        } else {
-                            format!("{display}: {matched}")
-                        };
-                        entries.push(line);
-                        if entries.len() >= GREP_SCAN_CAP {
-                            break 'files;
-                        }
-                    }
-                } else {
-                    for (i, line) in text.lines().enumerate() {
-                        if regex.is_match(line) {
-                            let (line, _) = clip_line(line, MAX_GREP_LINE_CHARS);
-                            let line = if show_numbers {
-                                format!("{display}:{}: {line}", i + 1)
-                            } else {
-                                format!("{display}: {line}")
-                            };
-                            entries.push(line);
-                            if entries.len() >= GREP_SCAN_CAP {
-                                break 'files;
-                            }
-                        }
-                    }
-                }
-                if entries.iter().any(|e| e.starts_with(&format!("{display}:"))) {
-                    matched_files += 1;
-                }
-            }
-            _ => unreachable!(),
-        }
+        matched_files += 1;
+        total_count += hits.count;
+        let room = GREP_SCAN_CAP - entries.len();
+        entries.extend(hits.entries.into_iter().take(room));
     }
 
     let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1030,6 +1185,156 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     ToolOutcome::ok(out)
+}
+
+/// True when an inline flag group in `pattern` turns a flag off, as in
+/// `(?-m)` or `(?i-m:…)`.
+fn turns_a_flag_off(pattern: &str) -> bool {
+    pattern.match_indices("(?").any(|(at, _)| {
+        pattern[at + 2..].chars().take_while(|c| *c != ')' && *c != ':').any(|c| c == '-')
+    })
+}
+
+/// What Grep looks for in each file.
+struct GrepSearch<'a> {
+    regex: &'a regex::Regex,
+    mode: &'a str,
+    multiline: bool,
+    show_numbers: bool,
+    cwd: &'a Path,
+}
+
+/// One file's contribution to a Grep result: its entries (the file, its
+/// count, or its matching lines) and how many matches they stand for.
+#[derive(Default)]
+struct FileHits {
+    entries: Vec<String>,
+    count: usize,
+}
+
+impl GrepSearch<'_> {
+    fn search(&self, path: &Path) -> FileHits {
+        let mut hits = FileHits::default();
+        let Ok(metadata) = fs::metadata(path) else { return hits };
+        if metadata.len() > 8 * 1024 * 1024 {
+            return hits;
+        }
+        let Ok(bytes) = fs::read(path) else { return hits };
+        if looks_binary(&bytes) {
+            return hits;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if self.mode == "files_with_matches" {
+            if self.regex.is_match(&text) {
+                hits.entries.push(rel_display(self.cwd, path));
+            }
+            return hits;
+        }
+        // Most files do not match at all: one scan of the whole text says so
+        // before any line is matched on its own. That holds whenever a line
+        // that matches alone also matches inside the text; it does not for
+        // `\A`/`\z` or `^`/`$` with multi-line mode turned off inline (each
+        // line's start and end when lines are matched one by one) or for `$`
+        // before a CRLF line ending, so those go line by line.
+        let pattern = self.regex.as_str();
+        let line_local = pattern.contains("\\A")
+            || pattern.contains("\\z")
+            || turns_a_flag_off(pattern)
+            || (pattern.contains('$') && text.contains('\r'));
+        if !self.multiline && !line_local && !self.regex.is_match(&text) {
+            return hits;
+        }
+        let display = rel_display(self.cwd, path);
+        match self.mode {
+            "count" => {
+                let count = if self.multiline {
+                    self.regex.find_iter(&text).count()
+                } else {
+                    text.lines().filter(|line| self.regex.is_match(line)).count()
+                };
+                if count > 0 {
+                    hits.count = count;
+                    hits.entries.push(format!("{display}:{count}"));
+                }
+            }
+            _ => {
+                if self.multiline {
+                    for m in self.regex.find_iter(&text) {
+                        let line_no = text[..m.start()].bytes().filter(|b| *b == b'\n').count() + 1;
+                        let matched = m.as_str().replace('\n', "\\n");
+                        let (matched, _) = clip_line(&matched, MAX_GREP_LINE_CHARS);
+                        hits.entries.push(if self.show_numbers {
+                            format!("{display}:{line_no}: {matched}")
+                        } else {
+                            format!("{display}: {matched}")
+                        });
+                        if hits.entries.len() >= GREP_SCAN_CAP {
+                            break;
+                        }
+                    }
+                } else {
+                    for (i, line) in text.lines().enumerate() {
+                        if self.regex.is_match(line) {
+                            let (line, _) = clip_line(line, MAX_GREP_LINE_CHARS);
+                            hits.entries.push(if self.show_numbers {
+                                format!("{display}:{}: {line}", i + 1)
+                            } else {
+                                format!("{display}: {line}")
+                            });
+                            if hits.entries.len() >= GREP_SCAN_CAP {
+                                break;
+                            }
+                        }
+                    }
+                }
+                hits.count = hits.entries.len();
+            }
+        }
+        hits
+    }
+}
+
+/// Search `files` on several threads and return their hits in file order.
+/// Files after the point where the hits in order fill [`GREP_SCAN_CAP`]
+/// entries are not searched (the result would drop them anyway).
+fn search_in_order(files: &[PathBuf], search: &GrepSearch) -> Vec<FileHits> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Ordered {
+        slots: Vec<Option<FileHits>>,
+        /// Files `0..frontier` are searched; they hold `entries` entries.
+        frontier: usize,
+        entries: usize,
+    }
+    let next = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    let ordered = std::sync::Mutex::new(Ordered { slots: (0..files.len()).map(|_| None).collect(), frontier: 0, entries: 0 });
+    let worker = || loop {
+        if done.load(Ordering::Relaxed) {
+            return;
+        }
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(path) = files.get(index) else { return };
+        let hits = search.search(path);
+        let mut ordered = ordered.lock().unwrap();
+        ordered.slots[index] = Some(hits);
+        while let Some(Some(hits)) = ordered.slots.get(ordered.frontier) {
+            let found = hits.entries.len();
+            ordered.entries += found;
+            ordered.frontier += 1;
+        }
+        if ordered.entries >= GREP_SCAN_CAP {
+            done.store(true, Ordering::Relaxed);
+        }
+    };
+    let threads = search_threads().min(files.len().max(1));
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(worker);
+        }
+        worker();
+    });
+    let ordered = ordered.into_inner().unwrap();
+    ordered.slots.into_iter().take(ordered.frontier).map(|slot| slot.unwrap_or_default()).collect()
 }
 
 fn source_lines(source: &str) -> Vec<String> {
@@ -1341,6 +1646,55 @@ mod tests {
         // Edits were logged as episodes.
         let events = crate::memory::episodes::read_all(&dir.path().join(".meccha/memory"));
         assert!(events.iter().any(|e| e.kind == "edit" && e.text.contains("notes/lib.md")), "{events:?}");
+    }
+
+    /// Files are searched in parallel; what comes back is what a search in
+    /// path order finds, with the same counts and the same cut.
+    #[tokio::test]
+    async fn parallel_search_reads_as_a_search_in_path_order() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for d in 0..12 {
+            let sub = dir.path().join(format!("d{d:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..25 {
+                let name = format!("d{d:02}/f{f:02}.txt");
+                let hits = (d * 25 + f) % 3;
+                let body: String = (0..4).map(|i| if i < hits { format!("needle {i}\r\n") } else { "hay\r\n".to_string() }).collect();
+                std::fs::write(dir.path().join(&name), format!("hay\r\n{body}")).unwrap();
+                for i in 0..hits {
+                    expected.push(format!("{name}:{}: needle {i}", i + 2));
+                }
+            }
+        }
+        let ctx = test_context(dir.path());
+        let content = execute_tool(&ctx, "Grep", &json!({"pattern": "needle", "output_mode": "content", "head_limit": 5000})).await;
+        let lines: Vec<&str> = content.output.lines().filter(|l| l.contains(": needle")).collect();
+        assert_eq!(lines, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        // `$` before a CRLF line ending still matches (the line is trimmed).
+        let anchored = execute_tool(&ctx, "Grep", &json!({"pattern": "needle 1$", "output_mode": "count"})).await;
+        let counted: usize = anchored.output.lines().filter_map(|l| l.rsplit(':').next()?.trim().parse::<usize>().ok()).sum();
+        assert_eq!(counted, expected.iter().filter(|l| l.ends_with("needle 1")).count(), "{}", anchored.output);
+        let first = execute_tool(&ctx, "Grep", &json!({"pattern": "needle", "output_mode": "content", "head_limit": 7})).await;
+        assert!(first.output.starts_with(&expected[..7].join("\n")), "{}", first.output);
+        let files = execute_tool(&ctx, "Grep", &json!({"pattern": "needle"})).await;
+        let listed: Vec<&str> = files.output.lines().filter(|l| l.ends_with(".txt")).collect();
+        let mut with_hits: Vec<String> = expected.iter().map(|l| l.split(':').next().unwrap().to_string()).collect();
+        with_hits.dedup();
+        assert_eq!(listed.len(), with_hits.len(), "{}", files.output);
+        // Globs with a directory part match the path below the search root.
+        let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "**/d03/*.txt"})).await;
+        assert_eq!(glob.output.lines().filter(|l| l.contains("d03/f")).count(), 25, "{}", glob.output);
+        let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "d1*/f0[0-1].txt"})).await;
+        assert_eq!(glob.output.lines().filter(|l| l.ends_with(".txt")).count(), 4, "{}", glob.output);
+        // A file whose first line does not match still has its later lines
+        // found when `^` is turned back to the text's start inline.
+        assert!(turns_a_flag_off("(?-m)^needle") && turns_a_flag_off("(?i-m:x)") && !turns_a_flag_off("(?i)a-b"));
+        let inline = execute_tool(&ctx, "Grep", &json!({"pattern": "(?-m)^needle", "output_mode": "content", "head_limit": 5000})).await;
+        assert_eq!(inline.output.lines().filter(|l| l.contains(": needle")).count(), expected.len(), "{}", inline.output);
+        let typed = execute_tool(&ctx, "Grep", &json!({"pattern": "needle", "glob": "**/d00/*.txt", "output_mode": "count"})).await;
+        assert!(typed.output.lines().all(|l| !l.contains(".txt") || l.starts_with("d00/")), "{}", typed.output);
     }
 
     #[tokio::test]

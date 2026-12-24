@@ -517,6 +517,86 @@ pub fn decode_base64_field(result: &Value, field: &str) -> Result<Vec<u8>, Strin
         .map_err(|e| format!("CDP field {field:?} is not base64: {e}"))
 }
 
+/// The deepest JSON nesting accepted from the browser (WP1 addition).
+/// serde_json's default limit (128) drops the `DOM.getDocument` reply of any
+/// document more than ~60 elements deep, so the DOM build timed out on such
+/// pages; Python's `json` (browser-use's CDP client) recurses to about
+/// 1000 levels. The pre-scan keeps the unbounded parser off the stack-overflow
+/// path for anything deeper.
+const MAX_FRAME_DEPTH: usize = 1000;
+
+/// Frames nested at most this deep parse on the caller's stack.
+const SHALLOW_FRAME_DEPTH: usize = 128;
+/// Stack for parsing a frame nested deeper than that. serde_json recurses
+/// once per level, and a debug build needs a few KB a level (more for
+/// objects): a 900-deep object overflowed a 2 MiB thread, which is what
+/// every test thread and every tokio worker (the read loop) has, and a stack
+/// overflow aborts the process. Only address space is reserved, and only
+/// while such a frame is parsed.
+const DEEP_FRAME_STACK: usize = 64 << 20;
+
+/// The deepest `[`/`{` nesting in `frame` (strings skipped), counting no
+/// further than `max + 1`.
+fn max_nesting(frame: &[u8], max: usize) -> usize {
+    let (mut depth, mut deepest, mut in_str, mut esc) = (0usize, 0usize, false, false);
+    for &b in frame {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+                if depth > max {
+                    return depth;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+fn parse_unbounded(frame: &[u8]) -> Result<Value, String> {
+    use serde::Deserialize as _;
+    let mut de = serde_json::Deserializer::from_slice(frame);
+    de.disable_recursion_limit();
+    let v = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
+/// Parse one CDP frame (see [`MAX_FRAME_DEPTH`]). A deeply nested one is
+/// parsed on a thread with a stack sized for it, so the result does not
+/// depend on how much of the caller's stack is left.
+fn parse_frame(frame: &[u8]) -> Result<Value, String> {
+    let depth = max_nesting(frame, MAX_FRAME_DEPTH);
+    if depth > MAX_FRAME_DEPTH {
+        return Err(format!("JSON nested deeper than {MAX_FRAME_DEPTH} levels"));
+    }
+    if depth <= SHALLOW_FRAME_DEPTH {
+        return parse_unbounded(frame);
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("cdp-deep-frame".into())
+            .stack_size(DEEP_FRAME_STACK)
+            .spawn_scoped(scope, || parse_unbounded(frame))
+            .map_err(|e| format!("no thread to parse a deeply nested frame: {e}"))?
+            .join()
+            .map_err(|_| "parsing a deeply nested frame panicked".to_string())?
+    })
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Weak<Inner>) {
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk = vec![0u8; 64 * 1024];
@@ -538,7 +618,7 @@ async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Weak<Inner>) {
             let end = scan + pos;
             let frame = &buf[start..end];
             if !frame.is_empty() {
-                match serde_json::from_slice::<Value>(frame) {
+                match parse_frame(frame) {
                     Ok(message) => inner.dispatch(message),
                     Err(e) => log::warn!("browser: unparseable CDP frame: {e}"),
                 }
@@ -644,6 +724,31 @@ impl Drop for EventStream {
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncBufReadExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+
+    #[test]
+    fn deep_frames_parse_within_the_bound() {
+        let deep = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        assert!(serde_json::from_str::<Value>(&deep(200)).is_err(), "serde's default limit");
+        assert!(parse_frame(deep(900).as_bytes()).is_ok());
+        assert!(parse_frame(deep(1001).as_bytes()).is_err());
+        // Brackets inside strings do not count.
+        let s = format!("{{\"a\": \"{}\\\"\"}}", "[".repeat(5000));
+        assert!(parse_frame(s.as_bytes()).is_ok());
+        assert!(parse_frame(b"{} x").is_err());
+    }
+
+    #[test]
+    fn deep_frames_parse_whatever_stack_the_caller_has() {
+        // A 2 MiB thread, like a tokio worker running the read loop; the
+        // object form needs the most stack per level.
+        let deep_object = format!("{}1{}", "{\"a\":".repeat(MAX_FRAME_DEPTH), "}".repeat(MAX_FRAME_DEPTH));
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || drop(parse_frame(deep_object.as_bytes()).unwrap()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     /// A scripted fake browser on the other end of in-memory pipes.
     struct Fake {

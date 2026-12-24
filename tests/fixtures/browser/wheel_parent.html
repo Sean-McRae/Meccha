@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>wheel parent</title>
+<style>
+  /* Tall body: the OUTER page is itself a scroll container, so a wrong fix that
+     just "finds any scrollable ancestor" can't accidentally pass by scrolling
+     nothing at all. */
+  body { margin: 0; height: 3000px; }
+  iframe { position: absolute; left: 50px; top: 50px; width: 400px; height: 300px; border: 0; }
+</style>
+<iframe id="f" src="wheel_child.html"></iframe>

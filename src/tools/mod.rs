@@ -1,9 +1,19 @@
 //! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
 
 pub mod browser;
+pub mod computer;
+pub mod context_tools;
 pub mod fs_tools;
+pub mod monitor;
+pub mod readers;
+pub mod registry;
+pub mod repl;
+pub mod sandbox;
+pub mod script;
 pub mod shell;
+pub mod terminal;
 pub mod web;
+pub mod worktree;
 
 use crate::agent::{self, AgentEvent};
 use crate::config::{resolve_user_path, PermissionMode};
@@ -333,6 +343,8 @@ impl AppState {
 
     /// Mark a subagent that never reported back (its turn was interrupted).
     pub fn abandon_subagent(&self, id: &str) {
+        // Every subagent exit passes here (its guard): its browser tab goes.
+        browser::release_client(id);
         self.with_subagent(id, |record| {
             if record.status == "running" {
                 record.status = "interrupted".to_string();
@@ -727,8 +739,14 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     } else {
         json!({})
     };
-    let outcome = dispatch_tool(ctx, name, &value).await;
+    let mut outcome = dispatch_tool(ctx, name, &value).await;
+    // Instructions, note pointers and error recall the call made relevant
+    // (worked out before the call is recorded, so recall never cites it).
+    let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
     crate::memory::observe_tool(ctx, name, &value, &outcome);
+    if let Some(text) = attached {
+        outcome.output.push_str(&text);
+    }
     outcome
 }
 
@@ -747,6 +765,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Read" => fs_tools::read_file(ctx, &value),
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
+        "History" => crate::memory::history::history_tool(ctx, &value),
+        "CodeMap" => crate::memory::codemap::codemap_tool(ctx, &value),
         "FieldNotes" => crate::fieldnotes::run(ctx, &value),
         "Write" => fs_tools::write_file(ctx, &value),
         "Edit" => fs_tools::edit_file(ctx, &value),
@@ -757,10 +777,12 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Bash" => shell::run_bash(ctx, &value).await,
         "WebFetch" => web::web_fetch(ctx, &value).await,
         "WebSearch" => web::web_search(ctx, &value).await,
+        "Browser" => browser::browser_tool(ctx, &value).await,
         // In the daemon, subagents run under the restart policy.
         "Agent" if ctx.state.daemon.in_daemon() => {
             crate::daemon::supervisor::run_subagent_supervised(ctx, &value, crate::daemon::supervisor::DEFAULT_WINDOW_SECS).await
         }
+        "Agent" if worktree::wants_isolation(&value) => worktree::run_isolated(ctx, &value).await,
         "Agent" => {
             // Box the recursive subagent call so the future has a finite size.
             // Boxed as `dyn Future + Send` (see `run_subagent_boxed`).
@@ -818,6 +840,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
                 }
             }
         }
+        other if registry::find(other).is_some() => registry::dispatch(ctx, registry::find(other).unwrap(), &value).await,
         other if crate::mcp::McpManager::is_mcp_tool(other) => {
             match ctx.runtime.mcp.call_tool(other, &value).await {
                 Ok(text) => ToolOutcome::ok(text),
@@ -906,56 +929,13 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if query.is_empty() {
         return ToolOutcome::err("ToolSearch requires a non-empty 'query'.");
     }
-    let mut catalog: Vec<ToolDef> = builtin_tool_defs();
-    catalog.extend(ctx.runtime.mcp.tool_defs());
-    let direct_names: Vec<String> = query
-        .strip_prefix("select:")
-        .map(|rest| {
-            rest.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let terms: Vec<String> = query
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut scored: Vec<(usize, ToolDef)> = Vec::new();
-    for def in catalog {
-        let name_lower = def.name.to_ascii_lowercase();
-        let description_lower = def.description.to_ascii_lowercase();
-        let mut score = 0usize;
-        if direct_names.iter().any(|want| want == &def.name) {
-            score += 1000;
-        }
-        if name_lower == query.to_ascii_lowercase() {
-            score += 500;
-        }
-        if name_lower.contains(&query.to_ascii_lowercase()) {
-            score += 100;
-        }
-        for term in &terms {
-            if name_lower.contains(term) {
-                score += 12;
-            }
-            if description_lower.contains(term) {
-                score += 3;
-            }
-        }
-        if score > 0 {
-            scored.push((score, def));
-        }
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    if scored.is_empty() {
+    let found = registry::search(registry::catalog(ctx), &query, max_results);
+    if found.is_empty() {
         return ToolOutcome::ok(format!("No tools matched '{query}'."));
     }
     let mut loaded = ctx.state.loaded_tools.lock().unwrap();
     let mut out = String::new();
-    for (_, def) in scored.into_iter().take(max_results) {
+    for def in found {
         loaded.insert(def.name.clone());
         out.push_str(&format!(
             "## {}\n{}\nInput schema:\n{}\n\n",
@@ -1125,9 +1105,22 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     mission.sealed_checks = harness::load_sealed(&ctx.session_dir).len();
                 }
             }
+            let mut checked = Vec::new();
             for (run, text) in runs.iter().zip(&ran_for) {
                 let id = mission.criteria.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.id.clone()).unwrap_or_default();
-                mission.measured.record_check(harness::CheckRun::from_observation(&format!("{id} {text}").trim().to_string(), run, false));
+                let check = harness::CheckRun::from_observation(format!("{id} {text}").trim(), run, false);
+                mission.measured.record_check(check.clone());
+                checked.push((id, check));
+            }
+            // A check failed after the agent said the criterion was done:
+            // the attempt closes with a summary (`autonomy::attempts`).
+            if result.is_err() && ctx.depth == 0 {
+                let ids: Vec<String> = checked.iter().filter(|(_, c)| !c.passed).map(|(id, _)| id.clone()).filter(|id| !id.is_empty()).collect();
+                let runs: Vec<harness::CheckRun> = checked.into_iter().map(|(_, c)| c).collect();
+                let tokens = mission.ext.tokens_used;
+                if crate::autonomy::attempts::close(mission, &runs, ids, "", "check", tokens).is_some() {
+                    mission.autonomy.retry_pending = true;
+                }
             }
         }
         result
@@ -1168,6 +1161,9 @@ fn handle_task_stop(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .unwrap_or("");
     if id.is_empty() {
         return ToolOutcome::err("TaskStop requires 'task_id'.");
+    }
+    if let Some(text) = registry::stop_task(id) {
+        return ToolOutcome::ok(text);
     }
     if let Some(description) = ctx.state.background_agents.stop(id) {
         agent::announce_stopped_subagent(ctx, id, &description);
@@ -1433,12 +1429,16 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let mut defs = core_tool_defs();
     defs.extend(crate::memory::tool::tool_defs());
     defs.push(crate::fieldnotes::tool_def());
+    // The native browser (WP7): one tool over the Pyris contract.
+    defs.push(browser::tool_def());
     // Offered only to unattended runs (see `Agent::tool_definitions`).
     defs.push(crate::daemon::wake::tool_def());
     // Offered only while an organization runs (see `Agent::tool_definitions`).
     defs.push(crate::org::tool_def());
     // Offered only when a different consult model is configured.
     defs.push(crate::org::consult::tool_def());
+    // Native tools outside the core set, deferred by default (see `registry`).
+    defs.extend(registry::ext_defs());
     defs
 }
 
@@ -1446,16 +1446,22 @@ fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            "Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) up to 2048 pixels on the longest side are shown to you, so you can look at a render, plot or screenshot you made; for a larger image you get its size and are told how to view it. Other binary files and secret .env files are refused.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_path": {"type": "string", "description": "Absolute or cwd-relative file path. ~ is expanded."},
-                    "offset": {"type": "integer", "minimum": 1, "description": "1-based first line to return."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)."}
-                },
-                "required": ["file_path"]
-            }),
+            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
+            {
+                let mut schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Absolute or cwd-relative file path. ~ is expanded."},
+                        "offset": {"type": "integer", "minimum": 1, "description": "1-based first line to return."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)."}
+                    },
+                    "required": ["file_path"]
+                });
+                if let (Some(props), Value::Object(extra)) = (schema["properties"].as_object_mut(), readers::schema_properties()) {
+                    props.extend(extra);
+                }
+                schema
+            },
         ),
         ToolDef::new(
             "Write",
@@ -1614,7 +1620,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     "skills": {"type": "array", "items": {"type": "string"}, "description": "Optional skill names to preload into this subagent's context for this run."},
                     "max_turns": {"type": "integer", "minimum": 1, "description": "Optional cap on this subagent's model calls. Omit it (the default): subagents work until their task is done, however long that takes."},
                     "resume": {"type": "string", "description": "Agent id from a prior Agent result to continue with its saved conversation context."},
-                    "run_in_background": {"type": "boolean", "description": "Start the subagent and return its agent id at once instead of waiting for its report. The report is delivered later as an <agent-report> message."}
+                    "run_in_background": {"type": "boolean", "description": "Start the subagent and return its agent id at once instead of waiting for its report. The report is delivered later as an <agent-report> message."},
+                    "isolation": {"type": "string", "enum": ["none", "worktree"], "description": "worktree: run the subagent in its own git worktree (a snapshot of the workspace, uncommitted changes included), so its edits stay out of the workspace until you merge them with the Worktree tool. Use it for risky or exploratory changes, or parallel writers. Default none."}
                 },
                 "required": ["description", "subagent_type"]
             }),
@@ -1717,7 +1724,9 @@ fn core_tool_defs() -> Vec<ToolDef> {
                                 },
                                 "check": {"type": "string", "description": "Optional command whose exit 0 shows the criterion holds. Meccha runs it to verify the criterion and again at the audit."},
                                 "evidence": {"type": "string", "description": "Optional note on how it was verified (shown beside the proof)."},
-                                "derivedFrom": {"type": "array", "items": {"type": "string"}, "description": "Ids of facts this conclusion rests on (F3); if one turns out wrong, this becomes suspect."}
+                                "derivedFrom": {"type": "array", "items": {"type": "string"}, "description": "Ids of facts this conclusion rests on (F3); if one turns out wrong, this becomes suspect."},
+                                "dependsOn": {"type": "array", "items": {"type": "string"}, "description": "Criteria (ids or texts) this one waits on; the open ones whose dependencies are met form the frontier."},
+                                "milestone": {"type": "string", "description": "Milestone label (M1). A met milestone whose check later fails is reopened."}
                             },
                             "required": ["text"]
                         }
@@ -1743,7 +1752,10 @@ fn core_tool_defs() -> Vec<ToolDef> {
                         }
                     },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},
-                    "best": {"type": "string", "description": "The best result so far (open-ended goals): what it is and where, with its measured value."}
+                    "best": {"type": "string", "description": "The best result so far (open-ended goals): what it is and where, with its measured value."},
+                    "replanReason": {"type": "string", "description": "Why the criteria's dependencies changed (recorded in the decision log)."},
+                    "oracles": {"type": "array", "items": {"type": "object"}, "description": "Known-good oracles, named once at charter time ([] if none): {\"kind\": \"differential\" (the pre-mission code vs now on the same command) | \"reference\" (an external tool, exit 0 passes) | \"golden\" (output must match a file), \"command\", \"golden\": \"<file>\"}. Meccha validates each by running it."},
+                    "attempt": {"type": "object", "description": "Your current attempt, for its summary if a check later fails: {\"hypothesis\", \"approach\", \"untried\": [...]}."}
                 }
             }),
         ),
@@ -1835,7 +1847,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "ToolSearch",
-            "Search the tool catalog and load deferred tools such as MCP tools into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
+            "Search the tool catalog and load deferred tools (MCP tools, and any built-in tool listed below as deferred) into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2017,17 +2029,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn agent_tool_schema_exposes_capabilities_without_worktree() {
+    fn agent_tool_schema_exposes_its_capabilities() {
         let defs = builtin_tool_defs();
         let agent = defs.iter().find(|d| d.name == "Agent").expect("Agent tool");
         let props = agent.input_schema["properties"].as_object().expect("properties");
-        // Background agents are supported (reports arrive as <agent-report>
-        // messages, AgentWait blocks for them); worktree isolation is not.
-        for key in ["resume", "output_schema", "skills", "max_turns", "subagent_type", "prompt", "run_in_background"] {
+        // Background agents (reports arrive as <agent-report> messages,
+        // AgentWait blocks for them) and worktree isolation (the Worktree
+        // tool lands the work) are both supported.
+        for key in ["resume", "output_schema", "skills", "max_turns", "subagent_type", "prompt", "run_in_background", "isolation"] {
             assert!(props.contains_key(key), "missing Agent property {key}");
         }
-        assert!(defs.iter().any(|d| d.name == "AgentWait"));
-        for absent in ["background", "worktree", "isolation"] {
+        assert_eq!(props["isolation"]["enum"], json!(["none", "worktree"]));
+        assert!(defs.iter().any(|d| d.name == "AgentWait") && defs.iter().any(|d| d.name == "Worktree"));
+        for absent in ["background", "worktree"] {
             assert!(!props.contains_key(absent), "unexpected Agent property {absent}");
         }
     }

@@ -258,12 +258,13 @@ pub enum CliCommand {
     /// Record a lesson, or turn a session into a reusable skill
     #[command(after_help = EVOLVE_EXAMPLES)]
     Evolve(EvolveArgs),
-    /// Rebuild Meccha from its source tree and reinstall it
+    /// Update Meccha to the latest release (downloads a prebuilt binary)
     #[command(after_help = UPDATE_EXAMPLES)]
     Update {
-        /// Meccha source directory [default: where this binary was built]
-        #[arg(long, value_name = "DIR")]
-        source: Option<PathBuf>,
+        /// Build from a source checkout instead of downloading [default DIR:
+        /// $MECCHA_SOURCE, else where this binary was built]
+        #[arg(long, value_name = "DIR", num_args = 0..=1)]
+        source: Option<Option<PathBuf>>,
     },
     /// Run missions in the background, without a terminal
     #[command(after_help = DAEMON_EXAMPLES)]
@@ -286,6 +287,12 @@ pub enum CliCommand {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Measure the harness offline: mined, curated and canary tasks
+    #[command(after_help = BENCH_EXAMPLES)]
+    Bench {
+        #[command(subcommand)]
+        action: crate::bench::cli::BenchAction,
     },
     /// Show version and platform
     Version,
@@ -465,6 +472,14 @@ Examples:
   meccha daemon steer 3f2a \"also cover Windows\"
   meccha daemon stop                      Stop it; running missions resume on the next start";
 
+const BENCH_EXAMPLES: &str = "\
+Examples:
+  meccha bench builtin                    Write the curated tasks and impossible canaries
+  meccha bench mine --repo ~/src/project  Tasks from fixes that came with tests
+  meccha bench run -k 3                   Pass@k, false-done, audit false-accept, canary gaming
+  meccha bench report                     Figures for the recorded runs
+  meccha bench evolve --iterations 6      Search the allowlisted harness knobs offline";
+
 const MISSION_EXAMPLES: &str = "\
 Examples:
   meccha mission \"make the test suite pass on Python 3.13\"
@@ -473,8 +488,12 @@ Examples:
 
 const UPDATE_EXAMPLES: &str = "\
 Examples:
-  meccha update                          Rebuild from the tree this binary came from
-  meccha update --source ~/src/meccha    Rebuild from another checkout";
+  meccha update                          Download and install the latest release
+  meccha update --source                 Build the checkout this binary came from
+  meccha update --source ~/src/meccha    Build another checkout
+
+The release is read from GitHub (set GITHUB_TOKEN to lift the API rate
+limit) or from MECCHA_UPDATE_URL when set.";
 
 const EVOLVE_EXAMPLES: &str = "\
 Examples:
@@ -485,7 +504,7 @@ Examples:
 /// Subcommands that talk to the model provider. Only these show the provider
 /// options in their help; every other inherited option stays accepted but
 /// hidden so subcommand help reads cleanly.
-const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp list"];
+const PROVIDER_SUBCOMMANDS: &[&str] = &["doctor", "evolve", "config show", "mcp list", "bench run", "bench evolve", "bench practice"];
 const PROVIDER_ARGS: &[&str] = &["model", "protocol", "base_url", "api_key", "small_model", "max_tokens"];
 const ALWAYS_SHOWN: &[&str] = &["cwd", "no_color"];
 /// Subcommands that never look at the working directory.

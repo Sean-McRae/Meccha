@@ -22,7 +22,12 @@ use std::time::Duration;
 /// One request, one response, over the control socket.
 pub fn request(state_dir: &Path, body: &Value) -> Result<Value> {
     let socket = super::socket_path(state_dir);
-    let mut stream = UnixStream::connect(&socket).with_context(|| format!("connecting to {}", socket.display()))?;
+    let stream = UnixStream::connect(&socket).with_context(|| format!("connecting to {}", socket.display()))?;
+    exchange(stream, body)
+}
+
+/// Send `body` on a connected socket and read the one-line answer.
+fn exchange(mut stream: UnixStream, body: &Value) -> Result<Value> {
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(format!("{body}\n").as_bytes())?;
@@ -111,7 +116,19 @@ pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
             return Ok((pid, true));
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(anyhow!("the daemon exited at startup ({status}); see {}", super::log_path(state_dir).display()));
+            // Another `start` won the race: its watchdog holds the lock and
+            // is coming up. Not a failure; wait for it instead.
+            if !lock_held_elsewhere(&super::lock_path(state_dir)) {
+                return Err(anyhow!("the daemon exited at startup ({status}); see {}", super::log_path(state_dir).display()));
+            }
+            while std::time::Instant::now() < deadline {
+                if running(state_dir) {
+                    let pid = read_pidfile(state_dir).map(|p| p.pid).unwrap_or(0);
+                    return Ok((pid, false));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -122,24 +139,38 @@ pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
 /// the recorded watchdog, but only if that PID is still the recorded one.
 pub fn stop(state_dir: &Path) -> Result<bool> {
     let pidfile = read_pidfile(state_dir);
-    if request(state_dir, &json!({"op": "shutdown"})).is_err() {
+    let watchdog_alive = || pidfile.as_ref().is_some_and(|p| super::same_process(p.pid, p.start_time));
+    // A daemon that took the request but whose answer did not arrive (it
+    // exited first, or is hung) was running: only "nothing listening" and
+    // no watchdog means it was not. Taking a lost answer for "not running"
+    // reported a daemon that did stop as never having run, whenever its
+    // watchdog exited before the check (a busy machine).
+    let socket = super::socket_path(state_dir);
+    let reached = UnixStream::connect(&socket).ok().map(|stream| exchange(stream, &json!({"op": "shutdown"})));
+    if !matches!(reached, Some(Ok(_))) {
         match &pidfile {
-            Some(p) if super::same_process(p.pid, p.start_time) => {
+            Some(p) if watchdog_alive() => {
                 // SAFETY: SIGTERM to the watchdog we recorded.
                 unsafe { libc::kill(p.pid, libc::SIGTERM) };
             }
-            _ => return Ok(false),
+            _ if reached.is_none() => return Ok(false),
+            _ => {}
         }
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while std::time::Instant::now() < deadline {
-        let alive = pidfile.as_ref().map(|p| super::same_process(p.pid, p.start_time)).unwrap_or(false);
-        if !alive && !running(state_dir) {
+        if !watchdog_alive() && !running(state_dir) {
             return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(anyhow!("the daemon did not stop within 20s"))
+}
+
+/// Whether some other process holds the watchdog's lock (taking it, if it
+/// is free, only for this check).
+fn lock_held_elsewhere(path: &Path) -> bool {
+    flock(path).is_err()
 }
 
 fn flock(path: &Path) -> Result<std::fs::File> {
@@ -205,7 +236,13 @@ pub async fn supervise() -> Result<i32> {
             );
             break 1;
         }
-        tokio::time::sleep(backoff).await;
+        // A stop during the back-off ends the watchdog now: before, the
+        // signal waited out the sleep (up to a minute), a new daemon was
+        // started only to be stopped, and `daemon stop` gave up first.
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = term.recv() => break 0,
+        }
         backoff = (backoff * 2).min(Duration::from_secs(60));
     };
     let _ = std::fs::remove_file(super::pid_path(&state_dir));
@@ -313,6 +350,30 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_whose_answer_to_stop_is_lost_still_counts_as_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+        let socket = super::super::socket_path(&state);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // Its watchdog has already exited (the pid file names no live
+        // watchdog), as happens when the daemon's exit wins the race.
+        std::fs::write(super::super::pid_path(&state), r#"{"pid":2147483000,"start_time":1,"started_at":""}"#).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            // It shuts down and exits before its answer is written.
+            let _ = std::fs::remove_file(&socket);
+            drop((stream, listener));
+            line
+        });
+        assert!(stop(&state).unwrap(), "a daemon that received the request was running");
+        assert!(daemon.join().unwrap().contains("shutdown"));
+        // Nothing listening and no watchdog: not running.
+        assert!(!stop(&state).unwrap());
+    }
 
     #[test]
     fn remote_records_are_merged_and_dropped_with_the_daemon() {

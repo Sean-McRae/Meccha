@@ -32,6 +32,44 @@ fn screens<R>(f: impl FnOnce(&mut HashMap<String, Arc<Mutex<AgentScreen>>>) -> R
     f(guard.get_or_insert_with(HashMap::new))
 }
 
+/// Screens of finished or stopped subagents kept registered, the most
+/// recently ended first. Each holds its whole event stream (about 0.7 MB
+/// for 30 calls with full-page outputs), so keeping every one grows without
+/// bound over a long run; an ended subagent's session is saved, and opening
+/// one no longer registered lays it out again from there.
+const ENDED_KEPT: usize = 24;
+
+/// Register `screen` as `id`, letting go of the screens that ended longest
+/// ago past [`ENDED_KEPT`]. Running screens, interrupted ones (their
+/// session may not be saved) and daemon agents' (their records update
+/// them) always stay.
+fn register(id: &str, screen: Arc<Mutex<AgentScreen>>) {
+    screens(|map| {
+        map.insert(id.to_string(), screen);
+        let mut ended: Vec<(Instant, String)> = map
+            .iter()
+            .filter_map(|(id, screen)| {
+                // A screen in use is skipped, never waited on.
+                let screen = screen.try_lock().ok()?;
+                match &screen.ending {
+                    Some((at, Ending::Finished { .. } | Ending::Stopped)) => Some((*at, id.clone())),
+                    _ => None,
+                }
+            })
+            .collect();
+        if ended.len() <= ENDED_KEPT {
+            return;
+        }
+        ended.sort();
+        let excess = ended.len() - ENDED_KEPT;
+        for (_, id) in ended.into_iter().take(excess) {
+            if !crate::daemon::client::is_remote(&id) {
+                map.remove(&id);
+            }
+        }
+    });
+}
+
 /// How a session ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -64,7 +102,7 @@ pub struct AgentScreen {
 pub fn start(id: &str, prompt: &str) -> Option<Arc<Mutex<AgentScreen>>> {
     let opts = CONFIG.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
     let screen = Arc::new(Mutex::new(AgentScreen::new(id, prompt, opts, super::block_width(), Instant::now())));
-    screens(|map| map.insert(id.to_string(), screen.clone()));
+    register(id, screen.clone());
     Some(screen)
 }
 
@@ -91,7 +129,7 @@ pub fn for_record(record: &SubagentRecord, color: bool, cwd: &std::path::Path) -
     let screen = Arc::new(Mutex::new(screen));
     // Daemon agents' screens stay registered so their records can update them.
     if ended || crate::daemon::client::is_remote(&record.id) {
-        screens(|map| map.insert(record.id.clone(), screen.clone()));
+        register(&record.id, screen.clone());
     }
     screen
 }
@@ -408,6 +446,28 @@ mod tests {
 
     fn screen() -> AgentScreen {
         AgentScreen::new("test-agent", "Find the parser", opts(), 80, Instant::now())
+    }
+
+    #[test]
+    fn ended_screens_past_the_newest_are_let_go() {
+        let new = |id: &str| Arc::new(Mutex::new(AgentScreen::new(id, "task", opts(), 80, Instant::now())));
+        register("evict-running", new("evict-running"));
+        let interrupted = new("evict-interrupted");
+        interrupted.lock().unwrap().end(Ending::Interrupted);
+        register("evict-interrupted", interrupted);
+        let total = ENDED_KEPT + 6;
+        for i in 0..total {
+            let id = format!("evict-ended-{i}");
+            let screen = new(&id);
+            screen.lock().unwrap().end(if i % 2 == 0 { Ending::Finished { ok: true } } else { Ending::Stopped });
+            register(&id, screen);
+        }
+        assert!(get("evict-running").is_some(), "a running screen stays");
+        assert!(get("evict-interrupted").is_some(), "an interrupted one may have no saved session");
+        assert!(get("evict-ended-0").is_none(), "the one that ended first is let go");
+        assert!(get(&format!("evict-ended-{}", total - 1)).is_some(), "the newest stays");
+        let kept = (0..total).filter(|i| get(&format!("evict-ended-{i}")).is_some()).count();
+        assert!(kept <= ENDED_KEPT, "{kept} kept");
     }
 
     #[test]
