@@ -6,10 +6,13 @@
 //! # How the other packages plug in
 //!
 //! Routes: each package installs its handlers on the router from its own
-//! module; [`compose`] calls those installers (the commented lines there are
-//! where WP1-WP6 land) and then wraps every route: `bounded_read` for the
+//! module; [`register_packages`] calls those installers (WP4's
+//! `capture::register` today; the commented lines there are where the rest
+//! land), and [`compose`] then wraps every route: `bounded_read` for the
 //! routes Pyris bounds, panic and "raised" handling for the rest, and the
-//! owner lock in front of everything.
+//! owner lock in front of everything. [`wire_packages`] adds the merged
+//! packages' actions and hooks, and [`link_packages`] hands a package what
+//! it reads from the others (WP4's `CaptureLinks`).
 //!
 //! Everything else the control plane needs from another package is a hook
 //! on [`Wiring`] (per daemon, `state.ext::<Wiring>()`), empty until the
@@ -31,6 +34,7 @@
 //! | [`Wiring::set_stream_client`] | the `stream_client` recipe | WP5 |
 //! | [`Wiring::set_stream_op`] | `/stream` ops for the in-process tool | WP5 |
 //! | [`Wiring::set_ws_handler`] | `/screencast`, `/stream` upgrades over HTTP | WP5 |
+//! | [`Wiring::set_box_resolver`] | `_resolve_target(index=N)` for `/shot?clip_index=` | WP3 |
 
 pub mod act;
 pub mod bounded;
@@ -47,6 +51,7 @@ mod live_tests;
 #[cfg(test)]
 pub(crate) mod testkit;
 
+use super::capture::{self, BoxResolver, CaptureLinks};
 use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router, ROUTES};
 use super::session::BrowserInstance;
@@ -112,6 +117,7 @@ pub struct Wiring {
     stream_client: Mutex<Option<StreamClientFn>>,
     stream_op: Mutex<Option<StreamOpFn>>,
     ws: Mutex<Option<http::WsHandler>>,
+    box_resolver: Mutex<Option<Arc<dyn BoxResolver>>>,
 }
 
 macro_rules! getter {
@@ -152,6 +158,7 @@ impl Wiring {
     getter!(stream_client, set_stream_client, stream_client, StreamClientFn);
     getter!(stream_op, set_stream_op, stream_op, StreamOpFn);
     getter!(ws_handler, set_ws_handler, ws, http::WsHandler);
+    getter!(box_resolver, set_box_resolver, box_resolver, Arc<dyn BoxResolver>);
 
     /// The session registry from the sources (Pyris `make_tools`).
     pub fn build_registry(&self) -> Arc<dyn ActionRegistry> {
@@ -247,18 +254,47 @@ pub fn install(r: &mut Router) {
     r.set("POST", "/stop", handler(stop::stop));
 }
 
+/// Every merged package's routes (the rest stay 501 stubs until they land).
+pub fn register_packages(r: &mut Router) {
+    capture::register(r); // WP4: /shot /decode /diff /align
+    // The other packages' routes plug in here as they merge, e.g.:
+    //   crate::browser::dom::install(r);      // WP1: GET /state
+    //   crate::browser::stream::install(r);   // WP5: /screencast /stream
+    //   crate::browser::net::install(r);      // WP6: /apis /downloads /console /fetch
+    //   crate::browser::pages::install(r);    // WP6: /js /tabs /frames /focus
+}
+
+/// The merged packages' actions and hooks on a daemon's [`Wiring`].
+pub fn wire_packages(w: &Wiring) {
+    // WP4: pyris_input's `screenshot`, replacing browser-use's.
+    w.add_action_source(Arc::new(|| vec![Arc::new(capture::shot::ScreenshotAction) as Arc<dyn Action>]));
+}
+
+/// Hand each package what it reads from the others: WP4's
+/// [`CaptureLinks`] (the `/state` index, the frame store, `_resolve_target`
+/// and `PROJECT_DIR`, the same root the upload allowlist uses). Called when
+/// a daemon is composed, at every `/start`, and when `PROJECT_DIR` is set.
+pub fn link_packages(state: &Arc<DaemonState>) {
+    let w = state.ext::<Wiring>();
+    let project_dir = state.ext::<ControlState>().project_dir.lock().unwrap().clone();
+    capture::link(
+        state,
+        CaptureLinks {
+            index: Some(w.index(state)),
+            frames: w.frames(state),
+            resolver: w.box_resolver(),
+            project_dir,
+        },
+    );
+}
+
 /// The full daemon router: WP7's routes, every package's routes as they
 /// land (501 stubs until then), Pyris's `bounded_read` on the routes it
 /// bounds, and the owner lock in front.
 pub fn compose() -> Router {
     let mut r = Router::with_stubs();
     install(&mut r);
-    // The other packages' routes plug in here as they merge, e.g.:
-    //   crate::browser::dom::install(&mut r);      // WP1: GET /state
-    //   crate::browser::capture::install(&mut r);  // WP4: /shot /decode /diff /align
-    //   crate::browser::stream::install(&mut r);   // WP5: /screencast /stream
-    //   crate::browser::net::install(&mut r);      // WP6: /apis /downloads /console /fetch
-    //   crate::browser::pages::install(&mut r);    // WP6: /js /tabs /frames /focus
+    register_packages(&mut r);
     wrap_routes(&mut r);
     r.set_middleware(lock::middleware());
     r
@@ -307,6 +343,8 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(state: Arc<DaemonState>) -> Self {
+        wire_packages(&state.ext::<Wiring>());
+        link_packages(&state);
         Daemon {
             state,
             router: compose(),

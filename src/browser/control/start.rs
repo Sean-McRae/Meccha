@@ -303,6 +303,8 @@ pub async fn start(state: Arc<DaemonState>, req: Request) -> Response {
     }
     let tools = wiring.build_registry();
     *state.ext::<ControlState>().tools.write().unwrap() = Some(tools);
+    // The start hooks may have replaced a source (index, frame store).
+    super::link_packages(&state);
     // One FileSystem per session: its construction empties its data dir.
     let fs_dir = state.paths.file_system_data_dir();
     let _ = std::fs::remove_dir_all(&fs_dir);

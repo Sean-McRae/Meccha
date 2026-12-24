@@ -160,9 +160,9 @@ pub struct Hub {
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 
-/// Where the browser packages plug their actions and hooks into the tool's
-/// daemon (`crate::browser::control::Wiring`). The core's control plane
-/// needs nothing here; each package adds its own call as it lands.
+/// Tool-only hooks on the tool's daemon (`crate::browser::control::Wiring`).
+/// The packages' own actions and hooks come from
+/// [`crate::browser::control::wire_packages`], which every daemon gets.
 pub fn wire(_w: &Wiring) {}
 
 /// The process-wide hub over [`Browser::global`].
@@ -701,6 +701,8 @@ pub async fn browser_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let mut dir = ctl.project_dir.lock().unwrap();
         if dir.is_none() {
             *dir = Some(ctx.cwd.clone());
+            drop(dir);
+            crate::browser::control::link_packages(hub.state());
         }
     }
     hub.call(&Client::for_session(&ctx.session_id), input).await.into_outcome()
@@ -788,6 +790,7 @@ pub fn tool_def() -> ToolDef {
     // must not start anything).
     let desc = DESCRIPTION.get_or_init(|| {
         let w = Wiring::default();
+        crate::browser::control::wire_packages(&w);
         wire(&w);
         description(w.build_registry().as_ref())
     });

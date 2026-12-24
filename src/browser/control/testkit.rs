@@ -217,9 +217,12 @@ pub async fn scaffold_state(st: Arc<DaemonState>, _req: Request) -> Response {
 pub fn daemon(cfg: LaunchConfig, naming: ProfileNaming) -> Daemon {
     let state = DaemonState::new(Browser::new(cfg));
     *state.ext::<ControlState>().naming.lock().unwrap() = naming;
+    super::wire_packages(&state.ext::<Wiring>());
     state.ext::<Wiring>().add_action_source(Arc::new(actions));
+    super::link_packages(&state);
     let mut r = Router::with_stubs();
     install(&mut r);
+    super::register_packages(&mut r);
     r.set("GET", "/state", handler(scaffold_state));
     wrap_routes(&mut r);
     r.set_middleware(lock::middleware());

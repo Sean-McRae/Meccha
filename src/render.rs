@@ -1027,6 +1027,12 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "ExitPlanMode" => ("Exit plan mode".into(), String::new()),
         "ToolSearch" => ("ToolSearch".into(), flat(input_str(input, "query"))),
         "MemorySearch" => ("Recall".into(), format!("\"{}\"", flat(input_str(input, "query")))),
+        "FieldNotes" => ("Field notes".into(), {
+            let action = input_str(input, "action");
+            let key = [input_str(input, "domain"), input_str(input, "topic")].iter().filter(|v| !v.is_empty()).cloned().collect::<Vec<_>>().join("/");
+            let detail = if key.is_empty() { flat(input_str(input, "query")) } else { key };
+            if detail.is_empty() { action.to_string() } else { format!("{action} · {detail}") }
+        }),
         "Memory" => ("Memory".into(), {
             let action = input_str(input, "action").replace('_', " ");
             let detail = ["text", "title", "key", "tried", "id"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");
@@ -1172,6 +1178,7 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
             }
         }
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
+        "FieldNotes" => tool_label(name, input, Path::new(""), false).1,
         _ => permission_target(name, input),
     }
 }
@@ -4233,6 +4240,12 @@ impl InteractiveUi {
                 })
                 .collect();
             self.print_block(&rows);
+            return;
+        }
+        if let Some(text) = message.strip_prefix(crate::polish::POLISHED_NOTICE) {
+            // Under the steer it polished, as part of that block.
+            let rows = crate::polish::polished_rows(text, self.width(), color);
+            self.print_rows(&rows);
             return;
         }
         if let Some(rest) = message.strip_prefix("Steering applied") {

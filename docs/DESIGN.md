@@ -580,6 +580,70 @@ Long-running work in the transcript:
   `> prompt` (or `! cmd` / `# lesson` with a tinted marker) in muted text on a
   faint full-width band. Slash-command output follows after one blank line.
 
+### Prompt polish (`src/polish.rs`, `src/interactive/polish_ui.rs`)
+
+Whatever is typed is translated into a clear prompt before the agent reads
+it. The translation keeps the intent and every concrete detail (names,
+paths, `@mentions`, numbers, quotes, code, constraints) and the stated
+priority and certainty. It puts lay or vague wording in the precise terms of
+the request's own field, and resolves "it", "that file" and "make it better"
+from the conversation (its newest turns and tool targets) and the project
+(a shallow list of its files). It never adds requirements. Anything it
+cannot resolve stays as written and ends as an `Open question: …` line,
+never a guess.
+
+- Proportion is a rule, not a style. A small ask stays one or two sentences.
+  A few parts get a short paragraph or a short list. Only a large,
+  many-part ask gets a goal line and a compact list. Headings, preamble and
+  specs for small asks are never added. The word budget grows with the
+  task (`word_budget`). A translation over twice its budget is rejected as
+  inflated, and so is one that adds headings or turns a small ask into a
+  list. "Better" means better at what already exists: a vague ask never
+  becomes licence for new features.
+- Skipped without a model call: slash commands, `!` and `#` lines, short
+  replies (`yes`, `continue`, `2`), messages that are already well formed
+  and specific (`looks_clean`), and messages over 12,000 characters. Vague
+  words ("it", "better", "fix", "again") make a message eligible however
+  short it is.
+- The echo is what was typed (`> make it better`). While the translation
+  runs, the live row reads `✻ Polishing prompt… (2s · esc to send as
+  typed)`. Esc sends the prompt as typed (`⎿  Sent as typed`). When the
+  translation is done, one muted block sits under the echo:
+  `⎿  Polished · Improve the error messages in src/cli.rs: …` (at most six
+  rows, then `… +N lines (ctrl+o to expand)`). Skips and `UNCHANGED`
+  answers print nothing.
+- The agent receives the polished text and, as a second block, the original
+  verbatim in `<original_message>`, with a note that the original is what
+  the person meant. Titles and `/rewind` read the polished text
+  (`Message::prompt_text` skips the tagged block); ↑ history keeps what was
+  typed. The transcript viewer shows both.
+- Fenced code is held out of the translation (`[[code N]]`) and put back
+  verbatim; paste chips stay collapsed while it runs and are expanded
+  after. A reply that drops a code block or a paste is rejected. Any other
+  missing detail is appended as `Exact details from the original: …`.
+- Steers typed during a turn, `/quick` requests and messages to a sleeping
+  daemon mission are polished the same way when they are delivered. The
+  translation has a 10-second budget there, and there is no preview. Under the
+  `> steer` row, a `⎿  Polished · …` row shows what was sent.
+- Failure never blocks a message. Errors, timeouts (15s by default),
+  empty or inflated replies all send the original, with one muted
+  `⎿  Sent as typed · polish failed: <reason>` row.
+- `/polish` picks the mode: `on` (default: polish, show it, send), `preview`
+  (show the whole polished text, then `Send polished` / `Edit polished`
+  (into the composer, sent as edited with the original attached) /
+  `Send as typed`; Esc returns the typed prompt to the composer), and `off`.
+  `/polish plain` rewrites the last answer in plain words for a person
+  (outcome first, every path and number kept). The mode is saved under
+  `polish` in the config, which also takes
+  `{"mode": "on", "model": "small", "timeoutSecs": 15, "steers": true}`.
+  `model` defaults to the session's model; `small` uses the provider's
+  `small_model`, or give a model id. The translation goes through the same
+  provider client as everything else, so it works with any provider.
+- Headless runs (`-p`, `--input-format`) are sent as given: scripts need
+  the bytes they wrote. Agent-to-agent asks call
+  `polish::polish_message(runtime, model, PolishKind::AgentAsk, text,
+  messages)` and send `polish::for_agent(polished, text)`.
+
 ## Command output
 
 Keys typed while a slash command runs are not echoed into the transcript;
@@ -919,7 +983,8 @@ Three stores, loaded global → project → local; where they disagree the
 project (and the code) wins:
 
 - global `<config dir>/memory/` (`MECCHA_CONFIG_DIR` honoured): user
-  preferences and machine facts only;
+  preferences and machine facts only, plus `fieldnotes/` (domain knowledge
+  from research, written by the FieldNotes tool; see Research);
 - project `.meccha/memory/`;
 - local `.meccha/memory.local/` (personal).
 
@@ -1057,11 +1122,90 @@ tool result tells the model exactly how to get more.
 
 WebSearch and WebFetch (`src/tools/web.rs`) do the deterministic work of
 research in Rust so every model, however slow, gets the same help
-(`src/research/`). Research runs inline by default; the prompt names the
-value-of-information triggers (unfamiliar API, crate or version; the same
-error after one failed fix; latest or current; choosing between libraries),
-says to check local sources first, and asks each research step to name the
-plan step it changes or say "no change".
+(`src/research/`). Research runs inline by default; each research step names
+the plan step it changes or says "no change".
+
+### Researcher stance
+
+The system prompt's `# Research like a scientist` section (about 2 KB, in
+the cached prefix; `context::tests` holds it to 2,200 bytes and the bare
+default prompt to 16,500) makes research the agent's normal way of closing
+gaps, in proportion:
+
+- Gaps are normal; the internet, the machine and subagents close them. Never
+  guess or settle for a shallower approach because something is unfamiliar.
+- Decide fast. Familiar, small or local work needs no research. Triggers are
+  observable signals, not felt confidence: an unfamiliar domain, API, tool or
+  version; exact numbers, dates or niche facts; the same error after one
+  failed fix; "latest" or "current"; a choice between approaches; novel
+  work; the model's own hedging. Local sources first (repo, lockfiles, docs,
+  MemorySearch, FieldNotes). Effort tiers: a lookup takes a few searches, a
+  comparison about ten, novel work as many as it needs; stop when more
+  reading stops changing the answer.
+- Unfamiliar or novel work: start from the closest solved instance (a paper,
+  a prior fix, a reference implementation), survey prior art, read the best
+  primary sources in full, reproduce a known result, find where that work
+  left off, then extend, combine or adapt it.
+- A claim counts once a real check backs it (a test, a reproduced crash, a
+  measurement). Build on and credit prior work; search before calling
+  anything new.
+- When research taught something reusable about a domain, record it with
+  FieldNotes before finishing; when a capability keeps missing, build it (a
+  script, a tool, a skill in `.meccha/skills/`).
+
+No gate enforces any of this: the harness adds no research triggers,
+detectors or nudges. Every subagent's prompt gets one line of the same
+stance (`context::SUBAGENT_RESEARCH_NOTE`: research instead of guessing,
+build on prior work, report sources and where it left off), which reaches
+org workers, brainstorm generators and investigators. The researcher
+subagent runs the loop on one question and returns the answer, the plan step
+it changes, findings as `claim — "quote" — URL`, where prior work left off
+and the most promising extensions, caveats and open questions; it has
+FieldNotes. The security auditor starts from seeds: advisories, past bugs
+and their fix commits, sibling code paths. Sources and ranking:
+`~/src-ref/wave3/researcher.md`.
+
+### Research playbook
+
+The `research` skill ships in the binary (`src/skills/research.md`, embedded
+with `include_str!`; listed as `- research (built in): …`, loaded under
+`--bare` too, replaced by any skill file named `research`). It is
+model-invocable (`Skill research`) and is what `/research <question>` runs,
+with the question and the report format. Sections: start from what is known
+(recall, gaps, query shape and subagent briefs), bootstrap the domain
+(vocabulary, closest solved instance, primary sources, source red flags, a
+working toolchain), map the literature (backward and forward references;
+supported, contradicted and no-evidence kept apart; a stop rule), replicate
+then extend (top-down plan, a known result with its hit rate, cheap
+iterations, where prior work stops, extension and combination, the model
+writing inputs for classical tools), a hypothesis log on the Memory
+question and dead-end registers (checks the agent did not write for the
+occasion, never weakened; three hypotheses when stuck), novelty checks by
+purpose, mechanism and evaluation, domain starting points (security, games
+and 3D, ML, systems, math), field notes, building missing capabilities
+(`{skills_dir}` is filled with the user's skills directory), and reporting.
+
+### Field notes
+
+`src/fieldnotes.rs` and the `FieldNotes` tool (record, search, read, list;
+no approval needed, like Memory) keep what research learned about a domain
+across projects: `<config dir>/memory/fieldnotes/<domain>/<topic>.md`, keys
+slugged (`V8 JIT / type confusion` → `v8-jit-type-confusion`, at most 48
+characters). A file has the memory store's note frontmatter (`domain`,
+`topic`, `summary`, `updated`, `sources` with URLs only, `trust`, `status`)
+and one `## YYYY-MM-DD` section per record ending in `Sources: …` (every
+source; at least one is required). A URL source or a tainted session makes
+the note `untrusted`; search and read return untrusted text inside
+`<untrusted-data>` and taint the session. A topic is capped at 12,000
+bytes; past it, record asks for a condensed rewrite (`replace=true`).
+Search is BM25 over sections (`fieldnote:<domain>/<topic>#n`), optionally by
+domain. Because the files are store notes, MemorySearch already finds them
+(`global:note:fieldnotes/…`). The prompt's memory part gets a
+`## Field notes (<dir>)` map of domains and their topics (8 per domain,
+1,500 bytes; nothing when there are none), without dates, so it stays
+byte-stable. TODO after the memory rework merges: a `fieldnote` kind in
+MemorySearch via `fieldnotes::documents`, and the global view skipping
+`fieldnotes/` (it can list them among notes not in the index today).
 
 - **Search backends.** A configured SearXNG instance or keyed API (Brave,
   Tavily, Exa) goes first, then the keyless chain Bing RSS, DuckDuckGo HTML,
@@ -1412,23 +1556,62 @@ the daemon, or a charter with `unattended`). The tool returns at once, the
 UI shows the question, `daemon::notify` notifies, and the answer arrives
 later as a `<question-answer>` message.
 
-**The collective.** When a question's deadline passes, 3 (configurable
-3–5) independent read-only `Explore` subagents advise. Each sees the real
-workspace, the question and its options, never another adviser's answer;
-they rotate through `missions.collectiveModels` (default: the session
-model) and run one after another when the swarm pool has 1–2 slots. A
-fresh judge sees all answers and picks. A strict majority wins (the judge
-breaks ties within it); on a split the most reversible voted option wins,
-then the default; with no valid votes the default applies. Right before
-the decision is delivered, `snapshot::take` checkpoints the workspace in a
-shadow git repo (`<session>/snapshots.git`, its own index, `.git` and
-`.meccha` excluded; the project's repo is never touched). The record
-(question, options, each adviser's model, choice and reasoning, judge
-note, decision, checkpoint) is in the ledger and in the decision register
+**The collective** (`mission::collective`). When a question's deadline
+passes:
+
+1. *Evidence first.* When the options were prepared in their own
+   worktrees, the shared probe matrix (`org::readout::select`) runs the
+   charter's oracles, the sealed checks, the checks of the criteria the
+   question blocks and the metric in each option's worktree, cheap ones
+   first and only across options nothing has beaten yet, stopping as soon
+   as one is left unbeaten. When those cannot tell the options apart and
+   the worktrees differ, `missions.distinguishers` (default 2) blind agents
+   each propose one command whose outcome would differ between them, and
+   which outcome is better; Meccha runs the ones the permission layer
+   allows without asking and that have no external effect. An option
+   nothing beat decides the question (`method: evidence`) and no adviser
+   runs. A check with the same outcome everywhere is shown as dropped.
+2. *Lens-partitioned advisers.* Otherwise 3 (3–5) read-only `Explore`
+   advisers each read the real state mainly through a different lens (the
+   code the question names, the tests, the git history, the docs, the
+   charter), so their diversity comes from information, not personas. Each
+   answers `CHOICE`, `WHY` and up to three `CLAIM: … | EVIDENCE: …` lines
+   (`path:line "quote"`, a command, a fetched URL with a quote, or a call
+   id); Meccha checks every citation itself and an unconfirmed claim
+   carries no weight. Their models are drawn from `collectiveModels` by
+   track record (Thompson sampling; with one model, always it); one after
+   another when the pool has 1–2 slots.
+3. *Divergence audit.* If the advisers agree, that is the decision.
+   Otherwise the confirmed claims on which the groups differ (no
+   near-duplicate in another group) go to one fresh auditor (the consult
+   model when one is configured) with no labels and no counts: it never
+   sees who made a claim, what it argues for or how anyone voted, and
+   finds each true or false with evidence Meccha re-checks. The choice
+   whose contested claims survive wins. The auditor is a trait
+   (`collective::Auditor`), so a stronger audit can replace the built-in
+   one.
+4. *Measured weights.* If the audit does not separate them, votes are
+   weighted by each adviser model's track record against later ground
+   truth (the human confirming or overruling decisions), `(s+2)/(n+4)`,
+   so equal while there is little history; a weighted strict majority
+   wins.
+5. *Residue.* A tie left after that is recombined by recursive
+   self-aggregation over the advisers' answers
+   (`missions.aggregateTies`, default on), then the most reversible
+   option wins, then the asker's default. No judge reads the votes.
+
+Right before the decision is delivered, `snapshot::take` checkpoints the
+workspace in a shadow git repo (`<session>/snapshots.git`, its own index,
+`.git` and `.meccha` excluded; the project's repo is never touched). The
+record (question, options, the probe matrix, each adviser's model, lens,
+choice, reasoning and checked claims, the audit's findings, decision,
+checkpoint) is in the ledger and in the decision register
 (`.meccha/memory/decisions/`, by `collective`). An answer from the user
 after the decision overrules it: the workspace is restored to the
 checkpoint, files created since are removed, evidence is re-checked, and
-the agent is told to redo the work with the user's answer.
+the agent is told to redo the work with the user's answer. Confirming or
+overruling is recorded in the track record of every adviser (and the
+auditor when the audit decided).
 
 **The authority line.** The collective decides only reversible matters
 inside the project. Irreversible or external actions are classified by
@@ -1458,7 +1641,9 @@ then continues. There are no loop detectors.
 **Settings** (`settings.json` → `missions`, shown in `/config` →
 Questions and `/mission config`): `questionDeadlineSecs` 300,
 `unattendedDeadlineSecs` 0, `collectiveSize` 3 (3–5),
-`collectiveModels` [] (session model), `maxInlineWaitSecs` 3600.
+`collectiveModels` [] (session model), `maxInlineWaitSecs` 3600,
+`distinguishers` 2 (0–4), `aggregateTies` true. A stronger model to
+consult (`"models": {"consult": "…"}`) is described under Organization.
 
 **API.** `mission::{steer, control, answer}` (live queues keyed by session
 id, or `mission::MAIN` for the REPL), `mission::live_command`,
@@ -1637,18 +1822,31 @@ alternative; the project wins because the board outlives sessions and the
 daemon's fresh-session restarts, every worktree shares it, and `.meccha/` is
 already excluded from git. Inside: `board.jsonl`, `claims/`, `ledger.jsonl`,
 `inbox/`, `handoffs/`, `journal/cycle-NNNN.md`, `worktrees/`,
-`brainstorms/`, `graveyard.jsonl`.
+`brainstorms/`, `graveyard.jsonl`, `contract.jsonl`, `lessons.jsonl`,
+`ratings.jsonl`, `refuted.jsonl`. The track record of models by role is
+`<repo>/.meccha/track.jsonl` (shared by every organization and mission of
+the project).
 
 ### The cycle
 
 1. The steward reads the board, the ledger and the last journal (all in the
    turn context, a few lines; details on demand with `Board view`).
 2. It posts tasks (`Board post`: title, detail, deps by id, title or `#n`,
-   scope globs, specialist, `writes`, kind `work`, `steward` or `hypothesis`).
-3. `Board run` claims ready tasks and runs them on the slot pool, at most
-   `org.workersPerPlanner` (default 4, 1–8) at once per planner. A task of
-   kind `steward` is a sub-steward that owns its subtree and posts and runs
-   its own children.
+   scope globs, specialist, `writes`, kind `work`, `steward`, `hypothesis`
+   or `contract`).
+3. `Board run` claims ready tasks and runs them on the slot pool. The first
+   run of an organized mission writes the validation contract first (see
+   Review). The width is read off the board each round, not chosen: the
+   ready tasks that can run together (read-only tasks, and writers whose
+   file scopes do not overlap: a writer with no scope overlaps every
+   writer), capped by the pool's slots and `org.workersPerPlanner`
+   (default 4, 1–8); one slot runs one task at a time. A writer that waits
+   is named: `T2 waits: after T1 (shared: src/parser/mod.rs)`. A task of
+   kind `contract` commits shared interfaces (types, signatures, stubs)
+   before the writers that build on them: writers posted with it whose
+   scope overlaps its own get it as a dependency, and it runs first. A
+   task of kind `steward` is a sub-steward that owns its subtree and posts
+   and runs its own children.
 4. Each worker ends with `Board handoff` (did, concerns, deviations,
    findings, proof). The handoff file is the full account; the run result is
    one sentence per task and the file path, read only on demand. A worker
@@ -1659,7 +1857,21 @@ already excluded from git. Inside: `board.jsonl`, `claims/`, `ledger.jsonl`,
    and says why. Over budget, or after `/mission tighten`, the verdict becomes
    `wrap-up`.
 6. The journal is written from the board and ledger (Meccha's record) with
-   the steward's account below it, marked agent-claimed.
+   the steward's account below it, marked agent-claimed. It carries what
+   the cycle measurably changed, from Meccha's records only: `Measured this
+   cycle: +0 criteria (2/5 met) · gate oracles 3/5 passed · metric 1.92 →
+   1.91 · 3 merges · 1 new dead end · 410k tokens`, and tokens per merge
+   with one worker against several (matched-compute accounting). The same
+   line is in the cycle's result and the steward's turn context, as
+   information: no threshold, no nudge.
+6a. The meta-review: when Meccha's records show at least two things that
+   went wrong this cycle (review findings it confirmed, merges an oracle
+   refused, rebase conflicts, refuted predictions, handoff concerns and
+   deviations), one short call without tools names the patterns behind
+   them, `LESSON: … | INSTANCES: I1, I3 | PATHS: …`. A lesson must cite two
+   instances it was shown; at most three per cycle. A worker's prompt
+   carries up to three live lessons on its scope; a lesson not produced
+   again for `org.lessonCycles` (default 3) cycles goes dormant.
 7. The next cycle starts as a shift: the whole history is summarized and the
    steward continues from ground truth with a fresh context.
 
@@ -1672,6 +1884,62 @@ processes; it holds a lease (`org.leaseSecs`, default 900 s) renewed every
 third of it while the worker runs. An expired claim is renamed away and the
 task re-queued with its attempts counted. A task is ready when it is open and
 every dependency is done.
+
+The steward's turn context also shows the board's shape: `Ready: 5
+independent (3 read-only) · 1 waiting on an overlapping writer · chain
+depth 4 · slots 2 · first-try pass 72%` (first-try pass is the share of
+this organization's tasks whose first merge gate passed).
+
+### Review
+
+**The validation contract.** Before an organized mission's first plan
+runs, one blind agent that sees only the charter (goal, criteria, oracles,
+non-goals) writes what done means: `ASSERT: <behaviour> | CHECK: \`cmd\``
+or `| REVIEW`, with the paths each concerns. Executable assertions whose
+command Meccha may run without asking become sealed checks named
+`contract A<n>` (hidden, run at the final audit); `contract.jsonl` keeps
+the behaviours, never the commands. Workers see the assertions on their
+scope; the reviewer gets the review-only ones (`org.contract`, default on).
+
+**The reviewer.** In every writer's merge gate, after the oracles pass and
+before the merge, one fresh read-only agent (the consult model when one is
+configured, else drawn by track record) gets only the task, the diff and
+the contract assertions on the changed files, and reports findings:
+`FINDING: … | HUNK: file:line | ASSERTION: A2 | REPRO: \`cmd\``. It never
+fixes. A finding blocks only with evidence: it names a changed file and
+either its repro fails when Meccha re-runs it in the worktree, or it cites
+a contract assertion at a line the diff changed. Blocking findings re-queue
+the task in the same worktree (not again within the same `Board run`) with
+the findings in the next worker's prompt; the rest are advisory, appended
+to the handoff. A repro that held or did not goes into the reviewer
+model's track record (`org.review`, default on). Advisory findings are also
+handed to `org::findings::publish`, the seam to the shared findings board.
+
+### Track record
+
+`track.jsonl` records, per model and role, outcomes measured against
+ground truth: merge gates passed or failed (worker), repros that held
+(reviewer), votes the human confirmed or overruled (adviser, auditor),
+ideas whose measured result won or lost and judges whose verdict the
+measurement matched (generator, judge), distinguishing commands that split
+candidates (distinguisher), predictions that survived and refutations that
+held (advocate, falsifier). Each (model, role) is a Beta posterior. Where
+several models are configured (`missions.collectiveModels`), independent
+runs draw theirs by Thompson sampling, never the same one twice in a row;
+vote weights are `(s+2)/(n+4)`. With one model nothing changes.
+
+### Selection by execution
+
+Every choice among candidates runs things first (`org::readout`): probes
+are commands (oracles, sealed checks, criterion checks, the metric, claim
+re-checks, distinguishing commands proposed by blind agents), Meccha runs
+each in each candidate's working directory, cheap and preferred ones
+first, only across candidates nothing has beaten yet, and stops when one
+is left unbeaten. Ranking is Pareto dominance over the probes that
+discriminated; what stays tied is left to opinion. Probes cost commands,
+not tokens. Used by collective decisions over option worktrees,
+investigations (hypotheses ranked by surviving predictions) and the
+digest's best lines.
 
 ### Ledger
 
@@ -1730,11 +1998,50 @@ in the one checkout.
   15 points (up to 85%), and falls back as the loop leads again.
 - `Board brainstorm`: `org.brainstormSize` (default 3) blind generators (the
   collective's isolation: they see the charter, never the lines, ledger or
-  each other), pooled and de-duplicated, graveyard matches dropped, then
-  ranked by a pairwise tournament judged against the charter (at most
-  `org.tournamentPairs` pairs, sides alternated).
-- `Board investigate`: one read-only investigator per competing hypothesis,
-  each reporting evidence for and against and the cheapest deciding test.
+  each other); one recombination step aggregates their answers into new
+  ideas (`org.recombine`, default on); pooled and de-duplicated, graveyard
+  matches dropped. Ideas and every comparison persist in `ratings.jsonl`:
+  Swiss-paired judgements (`org.tournamentPairs` judge calls), each pair in
+  both presentation orders (a split is a draw, so position bias cancels),
+  by a judge whose model is not the generator's; ranked by a weighted
+  Bradley–Terry fit with one virtual draw per idea. When two lines testing
+  rated ideas both have a score Meccha measured, that comparison is a game
+  worth `org.experimentWeight` (default 5) judged ones, and judged games on
+  that pair stop counting: experiments override judges, and judges and
+  generators earn track records from them. `Board open_line idea=<id>`
+  links a line to its idea (matched by similarity when omitted).
+- Which line to extend: the steward's context suggests one, sampled with
+  weight `sigmoid((score − median)/MAD) × 1/(1 + children)`, so good lines
+  with few children are favoured and none is starved; `open_line
+  parent=<line>` records the lineage. Work on a line, with two or more
+  configured models, uses the model a UCB1 bandit expects to improve the
+  line most (reward: the relative improvement Meccha measured).
+- `Board investigate`: one blind advocate per competing hypothesis reports
+  evidence for and against and up to three predictions Meccha can check
+  (`PREDICTION: … | CHECK: \`cmd\` | EXPECT: exit 0` or `| AT: path:line |
+  QUOTE: "…"`). Then, once and in one direction only, a fresh falsifier
+  per hypothesis sees just the hypothesis and its predictions and answers
+  `REFUTE: P<n> | CHECK: …`; there is no reply and no second round. Meccha
+  runs every cited check: a prediction survives when its own check holds
+  and no refutation's does. Hypotheses are ranked by surviving predictions;
+  one whose predictions all failed with a refutation that held goes to the
+  dead-end register and `refuted.jsonl` (`org.falsify`, default on).
+- `Board aggregate question=…`: for questions no command can settle, three
+  blind drafts, one aggregation step where each fresh agent sees two of
+  them and writes one improved answer, then one agent picks the answer most
+  consistent with the rest; all with one model (mixing in weaker ones
+  hurts). Saved beside the handoffs.
+
+### Consult
+
+With `"models": {"consult": "<model>"}` in settings.json, naming a model
+other than the session's, agents get a `Consult` tool: Meccha sends the
+caller's conversation as it stands (its system prompt and messages, the
+same prefix its own requests use) plus the question to the consult model,
+with no tools, and returns the answer; it runs in the caller's own slot.
+Meccha also offers the consult model where it knows a judgement matters:
+the collective's auditor, the merge-gate reviewer and the brainstorm
+judge. Without the setting there is no tool, no prompt text and no call.
 
 ### Throughput
 

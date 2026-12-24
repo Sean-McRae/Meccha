@@ -98,20 +98,8 @@ pub(crate) async fn run_bounded<T: Send + 'static>(
     })
 }
 
-/// pyris: `_best_effort_stop_loading`: `Page.stopLoading` then
-/// `Runtime.terminateExecution` on the focused tab, each bounded at 5 s,
-/// never failing.
-pub async fn best_effort_stop_loading(state: &DaemonState) {
-    let Some(inst) = state.instance() else {
-        return;
-    };
-    let five = Duration::from_secs(5);
-    let Ok(Ok(page)) = tokio::time::timeout(five, inst.focused_page()).await else {
-        return;
-    };
-    let _ = page.send_timeout("Page.stopLoading", json!({}), five).await;
-    let _ = page.send_timeout("Runtime.terminateExecution", json!({}), five).await;
-}
+/// pyris: `_best_effort_stop_loading` (WP4's implementation, shared).
+pub use crate::browser::capture::best_effort_stop_loading;
 
 /// The 504 body (`{t:.0f}` rounds half to even; the dashes are U+2014).
 pub fn timeout_body(method: &str, path: &str, t: f64) -> Value {

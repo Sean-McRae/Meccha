@@ -16,7 +16,7 @@ use super::super::session::BrowserInstance;
 use super::super::traits::{
     ActDispatch, ActionCtx, ActionError, ActionResult, IndexSource, ParamKind, ParamSpec, SYNTHETIC_BASE,
 };
-use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded, state_substep_timeout};
+use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded};
 use super::lock::lenient_json;
 use super::signals::{log_latency, record_history};
 use super::{with_stealth, ActionSource, ControlState, Wiring};
@@ -26,7 +26,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// pyris: `DEFAULT_ACTION_TIMEOUT`.
 pub const DEFAULT_ACTION_TIMEOUT: f64 = 60.0;
@@ -325,47 +325,17 @@ pub fn dead_browser_note(state: &DaemonState, err: &str) -> Option<&'static str>
         return None;
     }
     state.session.lock().unwrap().browser_dead = true;
-    Some(
-        "the browser behind this session is gone (Chrome exited or its CDP socket closed and reconnection \
-         failed): no action or read can succeed until the session is recreated -- POST /stop, then POST \
-         /start, then navigate again (page state is lost).",
-    )
+    Some(crate::browser::capture::DEAD_BROWSER_NOTE)
 }
 
-/// pyris: `_active_url`: the focused tab's `location.href`, bounded at
-/// `STATE_SUBSTEP_TIMEOUT`; `''` on any failure.
+/// pyris: `_active_url`: the focused tab's `location.href` through WP4's
+/// [`crate::browser::capture::shot::active_url`]; `''` on any failure.
 pub async fn active_url(state: &DaemonState) -> String {
     let Some(inst) = state.instance() else {
         return String::new();
     };
-    let Ok(page) = inst.focused_page().await else {
-        return String::new();
-    };
-    let limit = bound(state_substep_timeout()).unwrap_or(Duration::from_secs(3600));
-    match page
-        .send_timeout(
-            "Runtime.evaluate",
-            json!({"expression": "location.href", "returnByValue": true}),
-            limit,
-        )
-        .await
-    {
-        Ok(r) => r["result"]["value"].as_str().unwrap_or("").to_string(),
-        Err(_) => String::new(),
-    }
-}
-
-/// pyris: `_tab_lost_note`.
-pub fn tab_lost_note(last_url: Option<&str>, active: &str) -> Option<String> {
-    let last = last_url.filter(|l| !l.is_empty())?;
-    if last.starts_with("http") && (active.is_empty() || active.starts_with("about:") || active.starts_with("chrome:")) {
-        let shown = if active.is_empty() { "blank" } else { active };
-        return Some(format!(
-            "active tab is now {shown}; last page was {last}. The browser may have restarted \u{2014} \
-             re-navigate before trusting recent actions."
-        ));
-    }
-    None
+    let page = inst.focused_page().await.ok();
+    crate::browser::capture::shot::active_url(page.as_ref()).await
 }
 
 fn expand_user(p: &str) -> PathBuf {
@@ -672,7 +642,7 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
     }
     if active.starts_with("http") || name == "navigate" {
         state.session.lock().unwrap().last_url = Some(active);
-    } else if let Some(note) = tab_lost_note(last_url.as_deref(), &active) {
+    } else if let Some(note) = crate::browser::capture::shot::tab_lost_note(&state, &active) {
         out.insert("tab_lost".into(), json!(true));
         out.insert("note".into(), json!(note));
         eprintln!("\u{26a0}\u{fe0f}  tab lost: {note}");
@@ -876,12 +846,18 @@ mod tests {
         assert_eq!(click_disabled_state(&idx, Some(&json!(99))), None);
         assert_eq!(click_disabled_state(&idx, None), None);
 
-        let n = tab_lost_note(Some("https://a.test/x"), "about:blank").unwrap();
+        // `_tab_lost_note` as /act uses it (WP4's, over `S['last_url']`).
+        let st = DaemonState::for_config(crate::browser::LaunchConfig::default());
+        let note = |last: Option<&str>, active: &str| {
+            st.session.lock().unwrap().last_url = last.map(str::to_string);
+            crate::browser::capture::shot::tab_lost_note(&st, active)
+        };
+        let n = note(Some("https://a.test/x"), "about:blank").unwrap();
         assert!(n.starts_with("active tab is now about:blank; last page was https://a.test/x."));
-        assert!(tab_lost_note(Some("https://a.test/x"), "").unwrap().contains("now blank;"));
-        assert!(tab_lost_note(Some("https://a.test/x"), "https://b.test/").is_none());
-        assert!(tab_lost_note(Some("about:blank"), "").is_none());
-        assert!(tab_lost_note(None, "").is_none());
+        assert!(note(Some("https://a.test/x"), "").unwrap().contains("now blank;"));
+        assert!(note(Some("https://a.test/x"), "https://b.test/").is_none());
+        assert!(note(Some("about:blank"), "").is_none());
+        assert!(note(None, "").is_none());
     }
 
     #[tokio::test]

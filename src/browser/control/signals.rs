@@ -1,6 +1,6 @@
 //! Pyris's own signals back to the driving agent (Part A §3): the visual
-//! stagnation tracker behind `/shot`'s `visual`, the action history and its
-//! loop signal, and the latency log. These are outputs the agent reads, so
+//! tracker's state (its fingerprinting is WP4's `capture::shot::visual_track`),
+//! the action history and its loop signal, and the latency log. These are outputs the agent reads, so
 //! their shapes and thresholds are kept exactly.
 
 use super::super::daemon_state::{now, DaemonState, VisualState};
@@ -81,166 +81,9 @@ pub fn fresh_visual() -> VisualState {
     VisualState::default()
 }
 
-/// A decoded image for [`visual_track`]: 8-bit samples, 1 (L), 2 (LA),
-/// 3 (RGB) or 4 (RGBA) channels, row-major. The capture layer (WP4) decodes
-/// the PNG/JPEG and hands the pixels here.
-#[derive(Debug, Clone, Copy)]
-pub struct Pixels<'a> {
-    pub data: &'a [u8],
-    pub width: usize,
-    pub height: usize,
-    pub channels: usize,
-}
-
-/// The fingerprint size: 128x80 gray.
-pub const FP_W: usize = 128;
-pub const FP_H: usize = 80;
-
-/// Pillow `convert('L')`: ITU-R 601-2 luma, Pillow's fixed-point rounding.
-fn to_luma(p: &Pixels) -> Option<Vec<u8>> {
-    let n = p.width.checked_mul(p.height)?;
-    if p.channels == 0 || p.data.len() < n * p.channels {
-        return None;
-    }
-    Some(match p.channels {
-        1 | 2 => (0..n).map(|i| p.data[i * p.channels]).collect(),
-        _ => (0..n)
-            .map(|i| {
-                let px = &p.data[i * p.channels..];
-                ((px[0] as u32 * 19595 + px[1] as u32 * 38470 + px[2] as u32 * 7471 + 0x8000) >> 16) as u8
-            })
-            .collect(),
-    })
-}
-
-const PRECISION_BITS: u32 = 32 - 8 - 2;
-
-/// Pillow `precompute_coeffs` for the bilinear filter (support 1), as
-/// 8-bit fixed-point weights: `(bounds, kernel size, weights)`.
-fn coeffs(in_size: usize, out_size: usize) -> (Vec<(usize, usize)>, usize, Vec<i64>) {
-    let scale = in_size as f64 / out_size as f64;
-    let filterscale = scale.max(1.0);
-    let support = filterscale;
-    let ksize = support.ceil() as usize * 2 + 1;
-    let mut bounds = Vec::with_capacity(out_size);
-    let mut kk = vec![0i64; out_size * ksize];
-    let ss = 1.0 / filterscale;
-    for xx in 0..out_size {
-        let center = (xx as f64 + 0.5) * scale;
-        let xmin = ((center - support + 0.5) as i64).max(0) as usize;
-        let xmax = ((center + support + 0.5) as i64).min(in_size as i64) as usize;
-        let count = xmax.saturating_sub(xmin);
-        let mut w = vec![0f64; count];
-        let mut ww = 0.0;
-        for (x, slot) in w.iter_mut().enumerate() {
-            let t = ((x + xmin) as f64 - center + 0.5) * ss;
-            let t = t.abs();
-            *slot = if t < 1.0 { 1.0 - t } else { 0.0 };
-            ww += *slot;
-        }
-        for (x, v) in w.into_iter().enumerate() {
-            let v = if ww != 0.0 { v / ww } else { v };
-            let f = v * (1u64 << PRECISION_BITS) as f64;
-            kk[xx * ksize + x] = if f < 0.0 { (-0.5 + f) as i64 } else { (0.5 + f) as i64 };
-        }
-        bounds.push((xmin, count));
-    }
-    (bounds, ksize, kk)
-}
-
-fn clip8(v: i64) -> u8 {
-    (v >> PRECISION_BITS).clamp(0, 255) as u8
-}
-
-/// Pillow `resize((w, h), BILINEAR)` of an `L` image: the two-pass
-/// convolution resampler (horizontal, then vertical, 8-bit in between).
-pub fn resize_bilinear_luma(src: &[u8], w: usize, h: usize, out_w: usize, out_h: usize) -> Vec<u8> {
-    let mut tmp = src.to_vec();
-    let mut tw = w;
-    if out_w != w {
-        let (b, ks, kk) = coeffs(w, out_w);
-        tmp = vec![0u8; out_w * h];
-        for y in 0..h {
-            for (xx, &(xmin, count)) in b.iter().enumerate() {
-                let mut ss: i64 = 1 << (PRECISION_BITS - 1);
-                for x in 0..count {
-                    ss += src[y * w + xmin + x] as i64 * kk[xx * ks + x];
-                }
-                tmp[y * out_w + xx] = clip8(ss);
-            }
-        }
-        tw = out_w;
-    }
-    if out_h == h {
-        return tmp;
-    }
-    let (b, ks, kk) = coeffs(h, out_h);
-    let mut out = vec![0u8; tw * out_h];
-    for (yy, &(ymin, count)) in b.iter().enumerate() {
-        for x in 0..tw {
-            let mut ss: i64 = 1 << (PRECISION_BITS - 1);
-            for y in 0..count {
-                ss += tmp[(ymin + y) * tw + x] as i64 * kk[yy * ks + y];
-            }
-            out[yy * tw + x] = clip8(ss);
-        }
-    }
-    out
-}
-
-/// The 10240-byte fingerprint of an image (`convert('L').resize((128, 80))`).
-pub fn fingerprint(p: &Pixels) -> Option<Vec<u8>> {
-    if p.width == 0 || p.height == 0 {
-        return None;
-    }
-    let luma = to_luma(p)?;
-    Some(resize_bilinear_luma(&luma, p.width, p.height, FP_W, FP_H))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2)
-        .filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect()
-}
-
-/// pyris: `_visual_track` (full-viewport /shot): `{changed_since_last_shot,
-/// unchanged_shots, actions_since_visual_change}`, or `{}` when the image
-/// could not be decoded (state untouched). Changed = more than 0.3% of the
-/// 128x80 gray cells moved by more than 12 levels.
-pub fn visual_track(state: &DaemonState, image: Option<Pixels>) -> Value {
-    let Some(fp) = image.and_then(|p| fingerprint(&p)) else {
-        return json!({});
-    };
-    let mut v = state.visual.lock().unwrap();
-    let mut changed = true;
-    if let Some(prev) = v.fp.as_deref().map(unhex) {
-        if prev.len() == fp.len() {
-            let moved = prev
-                .iter()
-                .zip(&fp)
-                .filter(|(a, b)| (**a as i32 - **b as i32).abs() > 12)
-                .count();
-            changed = moved as f64 > fp.len() as f64 * 0.003;
-        }
-    }
-    // The fingerprint is kept hex-encoded in the shared `VisualState.fp`.
-    v.fp = Some(hex(&fp));
-    if changed {
-        v.unchanged_shots = 0;
-        v.acts_at_change = v.acts;
-    } else {
-        v.unchanged_shots += 1;
-    }
-    json!({
-        "changed_since_last_shot": changed,
-        "unchanged_shots": v.unchanged_shots,
-        "actions_since_visual_change": v.acts.saturating_sub(v.acts_at_change),
-    })
-}
+// pyris `_visual_track` itself (the 128x80 fingerprint behind `/shot`'s
+// `visual`) is WP4's `capture::shot::visual_track`; the act count it reads
+// is kept by [`record_history`].
 
 // ---------------------------------------------------------------------------
 // History and the loop signal
@@ -336,37 +179,6 @@ mod tests {
         let few: Vec<Value> = (0..5).map(|i| rec(if i % 2 == 0 { "a" } else { "b" })).collect();
         let refs: Vec<&Value> = few.iter().collect();
         assert_eq!(loop_signal(&refs)["repeating_cycle"], Value::Null);
-    }
-
-    #[test]
-    fn resize_matches_pillow_on_flat_and_ramp_images() {
-        // A flat image stays flat; a horizontal ramp stays monotone.
-        let flat = vec![77u8; 1280 * 800];
-        let out = resize_bilinear_luma(&flat, 1280, 800, FP_W, FP_H);
-        assert_eq!(out.len(), FP_W * FP_H);
-        assert!(out.iter().all(|&v| v == 77));
-        let ramp: Vec<u8> = (0..800).flat_map(|_| (0..1280).map(|x| (x / 5) as u8)).collect();
-        let out = resize_bilinear_luma(&ramp, 1280, 800, FP_W, FP_H);
-        assert!(out[..FP_W].windows(2).all(|w| w[0] <= w[1]));
-        // Pillow: a 10x downscale averages the 10-pixel box plus tapered
-        // neighbours; the first cell of x/5 over 0..9 rounds to 1.
-        assert_eq!(out[0], 1);
-    }
-
-    #[test]
-    fn visual_track_changes_and_stagnates() {
-        let st = DaemonState::for_config(LaunchConfig::default());
-        assert_eq!(visual_track(&st, None), json!({}));
-        let a = vec![0u8; 64 * 40 * 3];
-        let p = Pixels { data: &a, width: 64, height: 40, channels: 3 };
-        assert_eq!(visual_track(&st, Some(p))["changed_since_last_shot"], true);
-        st.visual.lock().unwrap().acts += 3;
-        let v = visual_track(&st, Some(p));
-        assert_eq!(v, json!({"changed_since_last_shot": false, "unchanged_shots": 1, "actions_since_visual_change": 3}));
-        let b = vec![255u8; 64 * 40 * 3];
-        let v = visual_track(&st, Some(Pixels { data: &b, width: 64, height: 40, channels: 3 }));
-        assert_eq!(v["changed_since_last_shot"], true);
-        assert_eq!(v["actions_since_visual_change"], 0);
     }
 
     // pyris: test_latency_log.py (record shape)
