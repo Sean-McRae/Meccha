@@ -299,6 +299,9 @@ pub struct Agent {
     /// oldest first, keyed by the prompt's text: rewinding the conversation
     /// to before a prompt restores them too.
     pub prompt_states: Vec<(String, SessionState)>,
+    /// What the person typed when the next prompt is a polished version of
+    /// it (`crate::polish`): sent alongside it, verbatim.
+    pub polish_original: Option<String>,
     /// Results of the current batch's calls that already finished: if the
     /// turn is interrupted, they are kept instead of being reported as
     /// interrupted (a todo update that ran stays done).
@@ -506,6 +509,8 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
             | "Glob"
             | "Grep"
             | "MemorySearch"
+            | "History"
+            | "CodeMap"
             | "WebFetch"
             | "WebSearch"
             | "ToolSearch"
@@ -520,7 +525,7 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
 impl Agent {
     /// Internal constructor shared by main and subagent setup.
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    pub(crate) fn build(
         runtime: Arc<Runtime>,
         permissions: Arc<PermissionEngine>,
         state: Arc<AppState>,
@@ -562,6 +567,7 @@ impl Agent {
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
+            polish_original: None,
             finished_results: std::sync::Mutex::new(Vec::new()),
             state_notice: None,
             agent_tool_note: std::sync::OnceLock::new(),
@@ -605,6 +611,9 @@ impl Agent {
                     && (name != "Board" || crate::org::active(&self.state).is_some())
                     // Talk exists only for an agent with someone to talk to
                     // (it is part of being one, so allow-lists keep it).
+                    // Consult exists only when a different consult model is
+                    // configured.
+                    && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
                     && if name == "Talk" {
                         self.talk_offered() && tool_is_available(&None, &self.disallowed_tools, name)
                     } else {
@@ -811,25 +820,18 @@ impl Agent {
             let _ = session.append_message(message);
         } else if self.depth > 0 {
             // Subagents log as they go, so a crash mid-run stays resumable.
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Message {
-                    message: message.clone(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                },
-            );
+            let _ = crate::sessions::append_log_message(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), message);
         }
     }
 
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
-    fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
-        let messages = if self.depth == 0 {
-            crate::input::drain_steers()
-        } else {
-            // Paste chips typed in its session view expand on delivery.
-            crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)).collect()
-        };
+    async fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
+        let mut messages = if self.depth == 0 { crate::input::drain_steers() } else { Vec::new() };
+        // Steers queued for this agent by id: its session view's (a
+        // subagent), or a caller's without a terminal (any agent). Paste
+        // chips expand on delivery.
+        messages.extend(crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)));
         // During a mission, `@name …` goes to that identity on Talk, and
         // every steer is recorded in its thread.
         let messages = self.route_talk_steers(messages, tx);
@@ -837,14 +839,14 @@ impl Agent {
             return false;
         }
         for text in messages {
-            self.apply_steer(tx, &text);
+            self.apply_steer(tx, &text).await;
         }
         true
     }
 
     /// Deliver one steer: the episode log, the mission's decision log (so
     /// every agent sees it), then the conversation.
-    pub(crate) fn apply_steer(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, text: &str) {
+    pub(crate) async fn apply_steer(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -854,13 +856,19 @@ impl Agent {
         // agent (subagents included, through the turn context) sees it;
         // a forced quick request runs first and changes nothing.
         let quick = crate::mission::quick_request(trimmed).map(str::to_string);
+        // Steers are polished like prompts (`crate::polish`); the
+        // original rides along verbatim.
+        let typed = quick.clone().unwrap_or_else(|| trimmed.to_string());
+        let outcome = crate::polish::polish_message(&self.runtime, &self.model, crate::polish::PolishKind::Steer, &typed, &self.messages).await;
+        let polished = outcome.polished().map(str::to_string);
+        let sent = polished.clone().unwrap_or_else(|| typed.clone());
         let in_mission = {
             let mut guard = self.state.mission.lock().unwrap();
             match guard.as_mut().filter(|m| m.is_live()) {
                 Some(mission) => {
                     match &quick {
-                        Some(request) => mission.ext.record("quick", "user", request),
-                        None => mission.ext.record("steer", "user", trimmed),
+                        Some(_) => mission.ext.record("quick", "user", &sent),
+                        None => mission.ext.record("steer", "user", &sent),
                     }
                     true
                 }
@@ -871,16 +879,27 @@ impl Agent {
             let _ = self.persist_harness_state();
         }
         let body = match (&quick, in_mission) {
-            (Some(request), true) => format!(
-                "<quick_request>\n{request}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
+            (Some(_), true) => format!(
+                "<quick_request>\n{sent}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
             ),
-            (Some(request), false) => format!("<steer>\n{request}\n</steer>"),
-            (None, _) => format!("<steer>\n{trimmed}\n</steer>"),
+            (_, _) => format!("<steer>\n{sent}\n</steer>"),
         };
-        let message = Message::user_text(body);
+        // The original rides in its own block, as with a prompt.
+        let message = match &polished {
+            Some(_) => Message::user_blocks(vec![
+                Block::Text { text: body },
+                Block::Text { text: crate::polish::original_block(&typed) },
+            ]),
+            None => Message::user_text(body),
+        };
         self.messages.push(message.clone());
         self.persist_message(&message);
-        self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {}", quick.as_deref().unwrap_or(trimmed))));
+        self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {typed}")));
+        if let Some(polished) = &polished {
+            self.emit_tx(tx, AgentEvent::Notice(format!("{}{polished}", crate::polish::POLISHED_NOTICE)));
+        } else if let Some(note) = crate::polish::sent_as_typed_note(&outcome) {
+            self.emit_tx(tx, AgentEvent::Notice(note));
+        }
         self.emit_tx(tx, AgentEvent::UserMessage(message));
     }
 
@@ -1050,14 +1069,15 @@ impl Agent {
 
     /// Estimated size of the next request: system prompt, history, turn
     /// context, and the tool schemas (several thousand tokens on their own).
-    fn estimate_request_tokens(&self) -> usize {
+    pub(crate) fn estimate_request_tokens(&self) -> usize {
         let tools = serde_json::to_string(&self.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
         estimate_tokens(&self.effective_system_prompt(), &self.messages) + self.turn_context().len() / 4 + tools
     }
 
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
-        let estimated = self.estimate_request_tokens();
         let context_window = self.runtime.context_window.max(8_000);
+        self.mask_if_cache_cold(tx, context_window);
+        let estimated = self.estimate_request_tokens();
         let threshold = context_window * 4 / 5;
         // When the system prompt and tool schemas alone nearly fill the
         // window, compacting a short history frees nothing: only compact
@@ -1067,21 +1087,17 @@ impl Agent {
             // Cheapest first: clear old tool outputs the model can re-run or
             // re-read. Only when that leaves too little headroom is the
             // history summarized (from the unmasked messages, so the summary
-            // still sees them).
-            let keep_from = crate::compaction::tail_start(&self.messages, context_window / 5);
+            // still sees them). A pass must free enough to pay for the cache
+            // it invalidates.
+            let limits = self.runtime.loaded.settings.memory.limits();
+            let keep_from = self.mask_keep_from(context_window);
             let mut masked = self.messages.clone();
-            let (cleared, _) = crate::compaction::mask_old_observations(&mut masked, keep_from);
-            if cleared > 0 {
+            let (cleared, freed) = crate::compaction::mask_old_observations_with(&mut masked, keep_from, self.history_log().is_some());
+            let min_free = crate::compaction::mask_min_free_tokens(context_window, limits.mask_min_free_tokens) * 4;
+            if cleared > 0 && freed >= min_free {
                 let unmasked = std::mem::replace(&mut self.messages, masked);
                 if self.estimate_request_tokens() <= context_window * MASK_TARGET_PERCENT / 100 {
-                    if let Some(session) = &mut self.session {
-                        let _ = session.save_snapshot(&self.messages);
-                    } else if self.depth > 0 {
-                        let _ = crate::sessions::append_log_record(
-                            &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                            &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
-                        );
-                    }
+                    self.save_rewritten_history();
                     self.emit_tx(
                         tx,
                         AgentEvent::Notice(format!(
@@ -1114,6 +1130,68 @@ impl Agent {
             }
         }
         Ok(())
+    }
+
+    /// Where observation masking stops: before the verbatim tail (a fifth
+    /// of the window) and before the newest `memory.maskKeepToolUses`
+    /// tool calls, whichever keeps more.
+    fn mask_keep_from(&self, context_window: usize) -> usize {
+        let keep = self.runtime.loaded.settings.memory.limits().mask_keep_tool_uses;
+        crate::compaction::tail_start(&self.messages, context_window / 5).min(crate::compaction::keep_from_tool_uses(&self.messages, keep))
+    }
+
+    /// The session log holding every message this agent appended (`None`
+    /// when nothing is persisted).
+    fn history_log(&self) -> Option<PathBuf> {
+        let path = match &self.session {
+            Some(session) => session.path.clone(),
+            None if self.depth > 0 => self.session_dir.join(crate::sessions::SUBAGENT_LOG),
+            None => return None,
+        };
+        path.is_file().then_some(path)
+    }
+
+    /// Save a rewritten history (masking, compaction) as a snapshot.
+    fn save_rewritten_history(&mut self) {
+        if let Some(session) = &mut self.session {
+            let _ = session.save_snapshot(&self.messages);
+        } else if self.depth > 0 {
+            let _ = crate::sessions::append_log_snapshot(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), &self.messages);
+        }
+    }
+
+    /// When the server's prompt cache has expired anyway (no request for
+    /// `memory.cacheColdAfterSecs`, or a resumed session's first request),
+    /// clearing old tool outputs invalidates nothing: do it before the next
+    /// request, whatever the threshold says.
+    fn mask_if_cache_cold(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, context_window: usize) {
+        if self.messages.len() <= 2 {
+            return;
+        }
+        let limits = self.runtime.loaded.settings.memory.limits();
+        let cold_after = limits.cache_cold_after(swarm::is_local_endpoint(&self.runtime.provider.config.base_url));
+        let cold = match self.state.memory.since_last_request() {
+            Some(idle) => idle >= cold_after,
+            // Nothing sent yet by this process: a resumed session's cache
+            // is as cold as it gets.
+            None => self.session.is_some(),
+        };
+        if !cold {
+            return;
+        }
+        let keep_from = self.mask_keep_from(context_window);
+        let history = self.history_log().is_some();
+        let (cleared, _) = crate::compaction::mask_old_observations_with(&mut self.messages, keep_from, history);
+        if cleared > 0 {
+            self.save_rewritten_history();
+            self.emit_tx(
+                tx,
+                AgentEvent::Notice(format!(
+                    "Context trimmed · the prompt cache had expired, so {cleared} old tool output{} cleared for free",
+                    if cleared == 1 { " was" } else { "s were" }
+                )),
+            );
+        }
     }
 
     pub async fn compact_now(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<String> {
@@ -1164,48 +1242,36 @@ impl Agent {
         let prefix: Vec<Message> = self.messages[..split].to_vec();
         let tail: Vec<Message> = self.messages[split..].to_vec();
 
+        let number = cmp::next_compaction_number(&prefix);
+        // What the summarized part is in the session log, which keeps every
+        // message verbatim: the summary and the episode cite it by id.
+        let log = self.history_log();
+        let coverage = log.as_ref().and_then(|log| crate::memory::history::coverage_of(log, &prefix));
+        let session8 = crate::memory::history::session8(&self.session_id);
         let max_chars = (context_window * 3).min(600_000);
         let transcript = cmp::transcript(&prefix, max_chars);
-        // Keep what is about to be summarized in the episode log first.
-        crate::memory::episodes::record_compaction(
-            &self.state,
-            &self.runtime.cwd,
-            &self.session_id,
-            self.depth,
-            cmp::next_compaction_number(&prefix),
-            &transcript,
-        );
-        let state_block = self.harness_state().prompt_block();
-        let mut compact_system = cmp::SUMMARIZER_SYSTEM.to_string();
-        compact_system.push_str("\n\n");
-        compact_system.push_str(crate::shift::HANDOFF_RULES);
-        if !state_block.trim().is_empty() {
-            compact_system.push_str("\n\nPersisted state to carry forward:\n");
-            compact_system.push_str(state_block.trim());
-        }
-        let request = ChatRequest {
-            model: self.model.clone(),
-            system: compact_system,
-            messages: vec![Message::user_text(format!(
-                "Summarize this conversation for continuity so the work can continue without the full transcript:\n\n{transcript}"
-            ))],
-            tools: vec![],
-            max_tokens: self.runtime.max_tokens.min(4096),
-            temperature: None,
-        };
-        let summary = match self.runtime.provider.complete(&request).await {
-            Ok(response) => {
-                self.state.add_usage(&response.usage);
-                let text = response.text().trim().to_string();
-                if text.is_empty() {
-                    Err("the summary came back empty".to_string())
-                } else {
-                    Ok(text)
-                }
+        // Keep what is about to be summarized in the episode log first: a
+        // pointer and a digest when the log holds the bytes, else the text.
+        match &coverage {
+            Some(c) => {
+                let digest = crate::memory::history::compaction_digest(number, &session8, c, &prefix);
+                crate::memory::episodes::record_compaction_with(
+                    &self.state,
+                    &self.runtime.cwd,
+                    &self.session_id,
+                    self.depth,
+                    number,
+                    &digest,
+                    json!({"session": session8, "from": c.from, "to": c.to}),
+                );
             }
-            Err(err) => Err(format!("{:#}", err)),
-        };
-        let (summary, fell_back) = match summary {
+            None => {
+                crate::memory::episodes::record_compaction(&self.state, &self.runtime.cwd, &self.session_id, self.depth, number, &transcript);
+            }
+        }
+        let state_block = self.harness_state().prompt_block();
+        let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
+        let (summary, fell_back) = match self.summarize_prefix(split, &transcript, &state_block, budget).await {
             Ok(text) => (text, false),
             Err(reason) if auto => {
                 self.emit_tx(
@@ -1220,7 +1286,6 @@ impl Agent {
             Err(reason) => return Err(anyhow!("Compaction failed: {reason}")),
         };
 
-        let number = cmp::next_compaction_number(&prefix);
         let requests = cmp::user_requests(&prefix);
         let mut files: Vec<String> = self
             .state
@@ -1231,12 +1296,25 @@ impl Agent {
             .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
             .collect();
         files.sort();
-        let mut summary_message = cmp::summary_message(number, &requests, &files, &summary);
+        let mut history = cmp::history_lines(&prefix);
+        if let Some(c) = &coverage {
+            history.push(cmp::history_line(number, &session8, (c.from, c.to), &c.failures, &c.user));
+        }
+        let mut summary_message = cmp::summary_message_with(number, &requests, &files, &history, &summary);
         // A compaction is a shift: the new context starts from ground truth,
         // and the handoff just written is read after it, mismatches listed.
         if let Some(ground) = self.begin_shift(&summary) {
             if let Some(Block::Text { text }) = summary_message.content.first_mut() {
                 *text = crate::shift::place_before_handoff(text, &ground, cmp::SUMMARY_HEADING);
+            }
+        }
+        // Put back, once, what the summarized part was working with: the
+        // files it read or edited, skills it invoked, instructions loaded on
+        // demand, and a small code map of them.
+        if let Some(block) = self.rehydration(&prefix, &tail, &files, context_window) {
+            if let Some(Block::Text { text }) = summary_message.content.first_mut() {
+                text.push_str("\n\n");
+                text.push_str(&block);
             }
         }
         let mut new_messages = vec![summary_message];
@@ -1256,10 +1334,7 @@ impl Agent {
             let _ = session.set_summary(&summary);
             let _ = session.save_snapshot(&self.messages);
         } else if self.depth > 0 {
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
-            );
+            let _ = crate::sessions::append_log_snapshot(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), &self.messages);
         }
         let post = self
             .runtime
@@ -1286,6 +1361,137 @@ impl Agent {
             prefix.len(),
             self.messages.len() - 1
         ))
+    }
+
+    /// Summarize `self.messages[..split]` in terminating tiers. First the
+    /// history exactly as normal turns send it (same system prompt, tools
+    /// and messages) with the instruction appended, so the server reads the
+    /// prefix from its prompt cache; when that reply calls a tool or the
+    /// request fails, the flattened `transcript` instead. A reply that is
+    /// empty or longer than `budget` characters is retried once as terse
+    /// bullets at half the length; if that is still too long it is cut
+    /// deterministically. `Err` only when no model text came back at all.
+    async fn summarize_prefix(&self, split: usize, transcript: &str, state_block: &str, budget: usize) -> std::result::Result<String, String> {
+        use crate::compaction as cmp;
+        let max_tokens = self.runtime.max_tokens.min(4096);
+        // The shared request is the history before the tail plus the
+        // instruction: send it only when it and the summary fit the window
+        // (a large tool result can push the history past it).
+        let prefix = &self.messages[..split.min(self.messages.len())];
+        let tools = serde_json::to_string(&self.tool_definitions()).map(|t| t.len() / 4).unwrap_or(0);
+        let size = estimate_tokens(&self.effective_system_prompt(), prefix) + tools + (state_block.len() + 3_000) / 4;
+        let reserve = (budget / 4 + 256).min(max_tokens as usize);
+        let mut shared = size + size / 10 + reserve <= self.runtime.context_window.max(8_000);
+        let mut reason = String::from("no summary");
+        let mut too_long: Option<String> = None;
+        for tier in [cmp::Tier::Detailed, cmp::Tier::Bullets] {
+            loop {
+                let request = if shared {
+                    let mut messages = self.messages[..split.min(self.messages.len())].to_vec();
+                    let instruction = cmp::compaction_instruction(state_block, tier, budget);
+                    match messages.last_mut() {
+                        Some(last) if last.role == "user" => last.content.push(Block::Text { text: instruction }),
+                        _ => messages.push(Message::user_text(instruction)),
+                    }
+                    ChatRequest {
+                        model: self.model.clone(),
+                        system: self.effective_system_prompt(),
+                        messages,
+                        tools: self.tool_definitions(),
+                        max_tokens,
+                        temperature: None,
+                    }
+                } else {
+                    let mut system = cmp::SUMMARIZER_SYSTEM.to_string();
+                    system.push_str("\n\n");
+                    system.push_str(crate::shift::HANDOFF_RULES);
+                    if !state_block.trim().is_empty() {
+                        system.push_str("\n\nPersisted state to carry forward:\n");
+                        system.push_str(state_block.trim());
+                    }
+                    ChatRequest {
+                        model: self.model.clone(),
+                        system,
+                        messages: vec![Message::user_text(cmp::transcript_instruction(transcript, tier, budget))],
+                        tools: vec![],
+                        max_tokens,
+                        temperature: None,
+                    }
+                };
+                match self.runtime.provider.complete(&request).await {
+                    Ok(response) => {
+                        self.state.add_usage(&response.usage);
+                        self.state.memory.note_request();
+                        let called = response.content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
+                        if called && shared {
+                            // It took the instruction as a turn: ask again
+                            // without the history's tools.
+                            shared = false;
+                            continue;
+                        }
+                        let text = response.text().trim().to_string();
+                        if text.is_empty() {
+                            reason = "the summary came back empty".to_string();
+                        } else if text.chars().count() > budget {
+                            reason = "the summary was longer than its budget".to_string();
+                            too_long = Some(text);
+                        } else {
+                            return Ok(text);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        reason = format!("{err:#}");
+                        if shared {
+                            shared = false;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        match too_long {
+            Some(text) => Ok(cmp::clip_summary(&text, budget)),
+            None => Err(reason),
+        }
+    }
+
+    /// The harness block re-attached after a compaction (see
+    /// `compaction::rehydration`): at most a tenth of the window.
+    fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
+        let budget_chars = (context_window * 4 / 10).min(100_000);
+        let runtime = self.runtime.clone();
+        let skill_body = move |name: &str| runtime.skill(name).map(|s| s.body.clone());
+        let mut focus = crate::memory::codemap::Focus { files: crate::compaction::recent_files(prefix), idents: Vec::new() };
+        for file in edited {
+            if !focus.files.contains(file) {
+                focus.files.push(file.clone());
+            }
+        }
+        let code_map = if focus.files.is_empty() {
+            None
+        } else {
+            let files = crate::memory::codemap::scan(&self.runtime.cwd);
+            focus.files = focus
+                .files
+                .iter()
+                .map(|f| crate::tools::fs_tools::rel_display(&self.runtime.cwd, &crate::config::resolve_user_path(f, &self.runtime.cwd)))
+                .filter(|f| files.contains_key(f))
+                .collect();
+            (!focus.files.is_empty()).then(|| crate::memory::codemap::map_of(&files, &focus, (budget_chars / 16).clamp(128, 1_024)))
+        };
+        crate::compaction::rehydration(
+            prefix,
+            tail,
+            &crate::compaction::Rehydrate {
+                cwd: &self.runtime.cwd,
+                budget_chars,
+                skill_body: &skill_body,
+                instructions: self.state.memory.loaded_instructions(&self.session_id),
+                code_map,
+            },
+        )
     }
 
     /// Start a shift for the root agent: re-check the ledger against the
@@ -1823,6 +2029,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
         if agent_calls > 1 || spawns_background {
             self.ensure_swarm_measured(tx).await;
         }
+        if tool_uses.iter().any(|(_, name, _)| name == "Consult") {
+            // The consulted model sees this conversation as it stands.
+            self.state.org.set_fork(&self.session_id, crate::org::consult::Fork { system: self.effective_system_prompt(), messages: self.messages.clone() });
+        }
         let waits_on_children = tool_uses.iter().any(|(_, name, input)| {
             (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input))
         });
@@ -2256,6 +2466,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
         let mut user_message = Message::user_text(effective_prompt);
+        if let Some(original) = self.polish_original.take() {
+            user_message.content.push(Block::Text { text: crate::polish::original_block(&original) });
+        }
         // A session's first prompt carries the one-time workspace snapshot,
         // as its own block (the prompt text stays what was typed). Once in
         // the history it never changes, so it is cached like the rest.
@@ -2343,7 +2556,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     }
                 }
             }
-            if self.inject_steered_messages(tx) {
+            if self.inject_steered_messages(tx).await {
                 // New human direction means a repeated tool call is intentional.
             }
             if self.inject_agent_reports(tx) {
@@ -2421,6 +2634,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             // its next step, like Claude Code.
             let response = self.runtime.provider.stream_with_retry(&request, &on_delta, &on_retry).await;
             api_ms += api_started.elapsed().as_millis() as u64;
+            self.state.memory.note_request();
             let held = markup_filter.lock().unwrap().finish();
             let response = response.map(|mut r| {
                 // Held text that was not a call after all is shown now.
@@ -2519,7 +2733,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
 
             if tool_uses.is_empty() {
-                if self.inject_steered_messages(tx) || self.talk_has_new() {
+                if self.inject_steered_messages(tx).await || self.talk_has_new() {
                     continue;
                 }
                 // A daemon agent done for now with waits registered sleeps
@@ -2902,11 +3116,21 @@ Do not retry this call or a variant that changes the same things; use an allowed
     /// decision made in their absence, roll back to that decision's
     /// checkpoint first. Returns the message for the agent.
     pub fn deliver_answer(&mut self, id: &str, answer: &str) -> Result<String> {
-        let (text, overrules) = {
+        let (text, overrules, confirmed) = {
             let mut guard = self.state.mission.lock().unwrap();
             let mission = guard.as_mut().ok_or_else(|| anyhow!("no mission"))?;
-            crate::mission::record_answer(mission, id, answer)?
+            let decided = mission.ext.questions.iter().find(|q| q.id.eq_ignore_ascii_case(id) && q.status == "decided").map(|q| q.id.clone());
+            let (text, overrules) = crate::mission::record_answer(mission, id, answer)?;
+            // The human confirmed what the collective decided.
+            let confirmed = decided.filter(|_| overrules.is_none()).and_then(|qid| {
+                let q = mission.ext.questions.iter().find(|q| q.id == qid)?;
+                mission.ext.decisions.iter().rev().find(|d| d.question_id == qid).map(|d| (d.clone(), q.answer.clone()))
+            });
+            (text, overrules, confirmed)
         };
+        if let Some((record, answer)) = confirmed {
+            crate::mission::collective::learn(&self.runtime.cwd, &record, &answer);
+        }
         let text = match overrules {
             Some(decision) => {
                 let answer = self
@@ -2938,6 +3162,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         if !record.overruled.is_empty() {
             return Err(anyhow!("{} was already overruled", record.id));
         }
+        crate::mission::collective::learn(&self.runtime.cwd, &record, answer);
         let rollback = if record.checkpoint.is_empty() {
             format!("No checkpoint was taken for it ({}), so nothing was rolled back: undo what followed from \"{}\" yourself.", if record.checkpoint_note.is_empty() { "none" } else { &record.checkpoint_note }, record.decision)
         } else {
@@ -2994,8 +3219,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
             record.complete_from(&q);
             let mut context = format!("{}\n\nOptions: {}\n", record.question, record.options.join(" · "));
+            for row in &record.readout {
+                context.push_str(&format!("\nCheck: {row}"));
+            }
             for (i, vote) in record.votes.iter().enumerate() {
                 context.push_str(&format!("\nAdviser {} ({}): {} — {}", i + 1, vote.model, if vote.choice.is_empty() { "(no valid choice)" } else { &vote.choice }, vote.why));
+            }
+            for row in &record.audit {
+                context.push_str(&format!("\nAudit: {row}"));
             }
             let consequences = format!(
                 "Made while the user was away, in-project and reversible. {} Overrule with /mission decisions.",
@@ -3047,73 +3278,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
         true
     }
 
-    /// 3–5 short independent read-only runs (each sees the real state, the
-    /// question and its options, never another's answer; the configured
-    /// models in turn; one after another when the pool has one or two
-    /// slots), then a fresh judge.
+    /// The collective decides `q` (`mission::collective`): evidence over the
+    /// prepared options first, then lens-partitioned advisers whose claims
+    /// Meccha checks, a divergence audit and measured weights. Runs while
+    /// this agent's slot is lent to its advisers.
     async fn decide_collectively(&self, tx: &Option<UnboundedSender<AgentEvent>>, q: &crate::mission::PendingQuestion) -> crate::mission::DecisionRecord {
-        let settings = self.runtime.loaded.settings.missions.clone();
-        let n = settings.collective();
-        let models: Vec<String> = if settings.collective_models.is_empty() { vec![self.model.clone()] } else { settings.collective_models.clone() };
-        self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} by its deadline · {n} independent advisers decide it", q.id)));
-        let inputs: Vec<Value> = (0..n)
-            .map(|i| {
-                json!({
-                    "description": format!("Adviser {} of {n} on {}", i + 1, q.id),
-                    "prompt": crate::mission::adviser_prompt(q, i + 1, n),
-                    "subagent_type": "Explore",
-                    "model": models[i % models.len()],
-                    "max_turns": 12,
-                })
-            })
-            .collect();
-        let replies: Vec<Result<String>> = if swarm::pool().stats().capacity <= 2 {
-            let mut out = Vec::new();
-            for input in &inputs {
-                out.push(Box::pin(run_subagent_from_agent(self, input)).await);
-            }
-            out
-        } else {
-            let ctx = self.tool_context();
-            let runs = join_all(inputs.iter().map(|input| Box::pin(run_subagent_inner(&ctx, input, None, None))));
-            let results = match &self.slot {
-                Some(slot) => slot.lend(runs).await,
-                None => runs.await,
-            };
-            results.into_iter().map(|r| r.map(|(text, _)| text)).collect()
-        };
-        let votes: Vec<crate::mission::Vote> = replies
-            .into_iter()
-            .zip(&inputs)
-            .map(|(reply, input)| {
-                let model = input["model"].as_str().unwrap_or("").to_string();
-                match reply {
-                    Ok(text) => crate::mission::parse_vote(q, &model, &text),
-                    Err(err) => crate::mission::Vote { model, choice: String::new(), why: format!("could not run: {err:#}") },
-                }
-            })
-            .collect();
-        let judge_input = json!({
-            "description": format!("Judge on {}", q.id),
-            "prompt": crate::mission::judge_prompt(q, &votes),
-            "subagent_type": "Explore",
-            "max_turns": 6,
-        });
-        let judge = Box::pin(run_subagent_from_agent(self, &judge_input)).await.ok().map(|text| crate::mission::parse_vote(q, &self.model, &text));
-        let (decision, note) = crate::mission::tally(q, &votes, judge.as_ref());
-        let judge_why = judge.as_ref().map(|j| j.why.clone()).filter(|w| !w.is_empty());
-        crate::mission::DecisionRecord {
-            question_id: q.id.clone(),
-            question: format!("{} ({}): {}", q.id, q.header, q.question),
-            options: q.labels(),
-            votes,
-            judge: match judge_why {
-                Some(why) => format!("{note}; judge: {}", crate::tools::truncate_text(&why, 300)),
-                None => note,
-            },
-            decision,
-            method: "collective".into(),
-            ..Default::default()
+        self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} by its deadline · the collective decides it (checks first, then independent advisers)", q.id)));
+        let ctx = self.tool_context();
+        let auditor = crate::mission::collective::FreshAuditor;
+        let run = crate::mission::collective::decide(&ctx, q, &auditor);
+        match &self.slot {
+            Some(slot) => slot.lend(run).await,
+            None => run.await,
         }
     }
 
@@ -3736,6 +3912,7 @@ fn subagent_system_prompt(
     prompt.push_str("- Return a distilled final report: what you found or changed, exact file paths, commands/tests run and their results, and unresolved issues.\n");
     prompt.push_str("- Match effort to the assignment: a lookup takes a few calls; a large audit or implementation takes as long as it needs. Work through big assignments completely and do not stop early or return a partial report because the work is large; context is compacted automatically.\n");
     prompt.push_str("- Translate vague assignments into a concrete intended outcome. Infer from the workspace, make safe assumptions, and state assumptions in your report.\n");
+    prompt.push_str(crate::context::SUBAGENT_RESEARCH_NOTE);
     prompt.push_str("- If a persisted session mission/task ledger appears in the <turn_context> block at the end of the latest message, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
     if !runtime.loaded.memory.is_empty() {
         prompt.push_str("\n# Project memory\n");
@@ -4547,8 +4724,12 @@ async fn run_subagent_inner(
     // which cancels its tools (stopping their commands' process groups)
     // and its own subagents.
     let stop_id = child_session_id.clone();
+    // A fresh child also gets the harness's memory pointers (from this
+    // project) and code-map pointers (from its own working directory) for
+    // its brief; a resumed one already has its context.
+    let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(ctx, &child.runtime.cwd, &prompt) };
     let turn = tokio::select! {
-        turn = child.run_turn(&prompt, &child_tx_opt) => Some(turn),
+        turn = child.run_turn(&brief, &child_tx_opt) => Some(turn),
         _ = crate::agent_control::wait_stop(&stop_id) => None,
     };
     child.event_tx = None;
@@ -4776,6 +4957,12 @@ mod mission_tests;
 mod talk_tests;
 #[cfg(test)]
 mod org_tests;
+#[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
+mod polish_tests;
+#[cfg(test)]
+mod collab_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5591,5 +5778,69 @@ mod tests {
         assert!(tool_is_available(&Some(vec!["Read".into(), "Grep".into()]), &[], "Grep"));
         assert!(!tool_is_available(&Some(vec!["Read".into()]), &[], "Write"));
         assert!(!tool_is_available(&None, &["Write".into(), "Edit".into()], "Edit"));
+    }
+
+    #[test]
+    fn every_delegated_agent_gets_the_research_stance_and_researchers_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::tools::tests::test_runtime(dir.path(), "http://127.0.0.1:9", 100_000, 5);
+        let defs = crate::context::builtin_agents();
+        let def = |name: &str| defs.iter().find(|d| d.name == name).unwrap().clone();
+        let note = crate::context::SUBAGENT_RESEARCH_NOTE.trim();
+        let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[]);
+        assert!(researcher.contains("find where the prior work stops") && researcher.contains(note), "{researcher}");
+        // Org workers, brainstorm generators and investigators are subagents too.
+        for name in ["general-purpose", "Explore", "security-auditor"] {
+            assert!(subagent_system_prompt(&runtime, &def(name), "task", &[]).contains(note), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn field_notes_recorded_in_one_session_are_recalled_in_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "https://projectzero.google/2024/10/from-naptime-to-big-sleep.html";
+        let server = MockServer::start(vec![
+            Reply::Tool {
+                name: "FieldNotes".into(),
+                input: json!({"action": "record", "domain": "Browser Security", "topic": "variant analysis", "note": "Seed the hunt with a recent fix commit and its diff; look for unfixed sibling code paths.", "sources": [source]}),
+            },
+            Reply::Text("Recorded what I learned.".into()),
+        ])
+        .await;
+        let _bind = crate::mock_server::PORT_LOCK.read().await;
+        let mut first = mock_agent(dir.path(), &server.url, 100_000);
+        let result = first.run_turn("learn variant analysis", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let offered: Vec<String> = server.bodies.lock().unwrap()[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+        assert!(offered.contains(&"FieldNotes".to_string()), "{offered:?}");
+        let results: String = first
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(results.contains("Created browser-security/variant-analysis"), "{results}");
+
+        // A later session (fresh state, same config directory) finds it.
+        let later = MockServer::start(vec![
+            Reply::Tool { name: "FieldNotes".into(), input: json!({"action": "search", "query": "fix commit sibling code paths"}) },
+            Reply::Text("Starting from my notes.".into()),
+        ])
+        .await;
+        let mut second = mock_agent(dir.path(), &later.url, 100_000);
+        let result = second.run_turn("hunt variants in this browser", &None).await;
+        assert_eq!(result.subtype, "success", "{}", result.result);
+        let recalled = later.bodies.lock().unwrap()[1]["messages"].to_string();
+        assert!(recalled.contains("fieldnote:browser-security/variant-analysis#"), "{recalled}");
+        assert!(recalled.contains("unfixed sibling code paths") && recalled.contains("untrusted-data"), "web-derived notes come back as data: {recalled}");
+        assert!(second.state.memory.tainted(), "recalled web-derived notes taint the session like web content");
+
+        // MemorySearch finds them as well, as field notes with the same ids.
+        let ctx = second.tool_context();
+        let found = crate::tools::execute_tool(&ctx, "MemorySearch", &json!({"query": "sibling code paths"})).await;
+        assert!(found.output.contains("[fieldnote:browser-security/variant-analysis#1] fieldnote"), "{}", found.output);
     }
 }

@@ -99,7 +99,7 @@ impl Agent {
         for item in items {
             let m = &item.msg;
             if matches!(m.data, Some(Data::Steer)) && human(&m.author) {
-                self.apply_steer(tx, &m.text);
+                self.apply_steer(tx, &m.text).await;
                 auto_ack.push(m.id);
                 continue;
             }

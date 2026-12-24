@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sibling thief host</title>
+<!-- A game frame (?child=<cross-site url>) next to an ad frame on the host's
+     own origin that keeps grabbing keyboard focus -- the layout of a real
+     emulator page whose ad widget sits beside the game, not inside it. -->
+<iframe id="f" width="400" height="200" style="position:absolute;left:50px;top:50px"></iframe>
+<iframe id="ad" src="thief_inner.html" width="200" height="60" style="position:absolute;left:500px;top:50px"></iframe>
+<script>
+document.getElementById('f').src = new URLSearchParams(location.search).get('child');
+</script>

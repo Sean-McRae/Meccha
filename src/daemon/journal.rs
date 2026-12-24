@@ -171,7 +171,7 @@ pub enum Recovery {
 /// Tools whose re-run cannot change anything.
 pub fn is_read_only(tool: &str, input: &Value) -> bool {
     match tool {
-        "Read" | "Glob" | "Grep" | "MemorySearch" | "WebFetch" | "WebSearch" | "ToolSearch" | "ListMcpResourcesTool"
+        "Read" | "Glob" | "Grep" | "MemorySearch" | "History" | "CodeMap" | "WebFetch" | "WebSearch" | "ToolSearch" | "ListMcpResourcesTool"
         | "ReadMcpResourceTool" | "TaskGet" | "TaskList" | "BashOutput" => true,
         "Bash" => {
             !input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false)

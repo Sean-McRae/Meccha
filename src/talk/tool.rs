@@ -277,8 +277,12 @@ fn post(ctx: &ToolContext, me: &Binding, input: &Value) -> Result<String> {
         out.push_str(&format!(" to {}", m.mentions.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", ")));
     }
     out.push('.');
-    if !posted.unknown_mentions.is_empty() {
-        out.push_str(&format!(" Unknown (left as text, nobody was told): {}.", posted.unknown_mentions.join(", ")));
+    let (pending, refused): (Vec<&String>, Vec<&String>) = posted.unknown_mentions.iter().partition(|n| m.mentions.contains(n));
+    if !pending.is_empty() {
+        out.push_str(&format!(" Not on Talk yet: {} (each gets it when it joins; check the name if it should be on Talk already).", pending.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", ")));
+    }
+    if !refused.is_empty() {
+        out.push_str(&format!(" Not names (left as text, nobody was told): {}.", refused.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
     }
     let closed = input.get("close").and_then(Value::as_bool).unwrap_or(false);
     if closed {

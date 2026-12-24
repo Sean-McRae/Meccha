@@ -37,7 +37,278 @@ Durable, acked, threaded conversation between the human and agents and among age
   - `/inbox reply t7 …` → `✓ Replied in t7 · m9 · @w-T2`.
   - `meccha talk inbox` at 72 columns: `Inbox · 4 for you`, sections For you / Activity / Agents, rows wrapped under their glyph, `◐ @steward parked · wakes on mention · waiting on @you (t4): approve or deny H1`, `✗ @w-T2 unreachable · meccha talk redeliver w-T2`; `meccha talk read t4` shows the held card with `meccha talk press m4 <approve|deny>`; a reply from `--as w-T2` to a thread that moved was refused with `Not posted. The thread t5 has 1 newer reply you haven't seen … reply again with --seen 10.` and the missed reply.
   - Fixed from the check: continuation lines hang under a row's glyph only; the decision row no longer repeats `decided:`; `/inbox redeliver` with nothing undelivered says so instead of "0 messages"; pressing an action clears the thread's wait on the presser; answering another mission's question posts a typed answer and says who gets it; the CLI names its own commands instead of `/inbox …`; the unreachable hint names the identity to redeliver to; clippy's large-variant and complex-type lints on the new code fixed (boxed post events and ops, named types). Only that session was stopped.
+- Merged with ux-overhaul (memory and collaboration overhauls, browser, UX audit, performance): `org::findings` (the collaboration team's seam) now posts to and reads from the Talk findings board, so there is one board: the merge gate's advisory review findings reach the workers whose scopes overlap them, a worker on Talk gets findings in its inbox rather than its prompt, and the control arm gets none. A finding alone no longer starts a run for an idle identity (it waits for the reader's next one). `Board run` keeps its in-flight runs and early return together with the board-derived width, review holds, wait notes and compute accounting; in-flight runs count against the slots only while they hold one, so with one slot a worker waiting on Talk lets the peer it asked start (`two_workers_ask_each_other_mid_task_and_both_finish_with_the_answers` deadlocked on the merged width until then). A mention of a name not on the store yet stays addressed and reaches it when it joins (a worker whose run has not started), and the poster is told. Steers keep prompt polishing, and any agent drains its own per-session queue (`agent_control::steer`). Rejected options in a decision record name how it was decided (the checks, or the advisers after the audit). Tests: `org::findings::tests::the_organization_shares_findings_on_talk_and_reads_them_back_by_scope`, plus the finding assertion in `talk::tests::findings_reach_overlapping_scopes_once_as_one_compact_block`.
 - Settings: `talk.nudgeAfterMinutes` (default 30) for quiet-thread reminders. Delivery retries once (two runs), then marks the item undelivered and posts a failure to whoever sent it.
+## Unreleased — memory overhaul (branch `memory-overhaul`)
+
+Fourteen upgrades from the memory research (`/home/wsl/src-ref/wave3/memory.md`), all tested against the mock model server; no real model API was contacted.
+
+1. **Cache-sharing compaction** (`src/compaction.rs` instruction/tiers/clip, `src/agent.rs` `summarize_prefix`, `src/provider.rs`, `src/mock_server.rs`). The summary request is the normal request (same system prompt, tools, messages up to the cut) plus `<compaction_request>`; flattened fallback when it would not fit or the reply calls tools; bullets retry; deterministic cut. Tests: `agent::memory_tests::compaction_shares_the_cached_prefix_of_normal_turns` (system, tools and model equal to the previous normal request; every message byte-identical except the appended instruction), `summary_tiers_always_terminate`, and the existing `a_long_run_in_a_tiny_window_compacts_many_times_and_finishes`.
+2. **Lossless citable history** (`src/memory/history.rs` new: incremental log index, `h:<s8>:<n>` and `call:<id>` ids, `History` tool; `src/compaction.rs` History section and citing stubs; `src/memory/episodes.rs` compaction pointers). Tests: `summaries_and_cleared_outputs_cite_exact_history` (every marker of a 30-step run found by History grep after compaction, `show` returns the bytes, the episode stores `covers` and a digest under 10k), `cleared_outputs_point_at_their_exact_bytes`, `memory::history::tests::ids_resolve_to_exact_bytes_incrementally`.
+3. **Rehydration** (`src/compaction.rs` `rehydration`, `src/agent.rs`). Files the summarized part read or edited (re-read, hashed), its skills, on-demand instructions and a code map, once after compaction. Test: `files_read_before_the_cut_are_put_back_after_it`.
+4. **Just-in-time instructions** (`src/memory/jit.rs` new, `src/tools/mod.rs` `execute_tool`, `src/context.rs` rule loops). Path-scoped rules and subdirectory MECCHA.md/AGENTS.md on first touch; note pointers for opened files. Tests: `memory::jit::tests::scoped_rules_and_subdirectory_instructions_load_on_first_touch`, `opening_a_file_a_note_relies_on_names_the_note_once`.
+5. **Error-keyed recall** (`src/memory/recall.rs` new; signatures stored by `record_command`). Tests: `memory::recall::tests::signatures_ignore_paths_numbers_and_noise`, `a_failure_fixed_before_is_recalled_once_with_its_evidence` (one line, ids, no advice words, once per session, unrelated errors silent), `a_dead_end_citing_the_failure_is_recalled`.
+6. **Bitemporal claims, reversible merges** (`src/memory/registers.rs` `observed_at`/`supersedes`/`claim_history`/`unmerge`, `src/memory/tool.rs` merge log and `unmerge`, `src/memory/consolidate.rs`). Tests: `memory::registers::tests::claims_are_bitemporal_and_merges_reverse`, `memory::search::tests::superseded_claims_stay_searchable_and_answer_as_of_queries`.
+7. **Code map** (`src/memory/codemap.rs` new: pure-Rust regex tags for 13 language families, Aider-style weights, personalized PageRank, budget search, size/mtime cache; no tree-sitter, no new crate). Tests: `memory::codemap::tests::regex_tags_find_definitions_across_languages`, `the_map_ranks_what_the_focus_uses_and_fits_the_budget`.
+8. **Search** (`src/memory/search.rs` rewritten). Chunks, key boost, stem, time windows from parameters or query dates, banded rank fusion with activation, key expansion from cited events, near-duplicate folding (same kind and standing only), cached postings without a per-query corpus copy, `history` scope. Tests: `dates_filter_and_cited_events_expand_keys`, `stems_boost_keys_and_fold_near_duplicates`, `the_history_scope_searches_session_logs_incrementally`, the existing BM25 tests.
+9. **Masking rules** (`src/compaction.rs`, `src/agent.rs` `maybe_compact`/`mask_if_cache_cold`). Keep the newest 3 calls, minimum free tokens, cold-cache masking, running task reports kept. Test: `cold_cache_clears_old_outputs_for_free_and_small_passes_are_skipped`.
+10. **Idle upkeep** (`src/memory/maintain.rs` new, `src/daemon/server.rs` housekeeping, gated on no live mission agent). Test: `memory::maintain::tests::upkeep_proposes_rather_than_rewrites_and_is_idempotent` (two proposals, one dormant note, one rollup, questions and notes untouched, view drops dormant and rollups while search finds them, second pass does nothing, a read wakes the note, once a day per project).
+11. **Lessons as typed memory** (`src/evolve.rs` feedback note and migration, `src/memory/view.rs` feedback section, `src/memory/notes.rs` type/dormant, `src/context.rs` lessons block removed, `src/memory/consolidate.rs` derivable-skip and instruction-file rejection, `disableOnExternalContext`, interactive strings). Tests: `evolve::tests::records_and_loads_lessons`, `legacy_lessons_move_into_typed_memory_and_load_through_the_view` (40 legacy lessons migrated once, newest 30 shown with a count of older ones, not listed again as a note), `memory::consolidate::tests::learnings_the_instruction_files_already_state_are_dropped`.
+12. **Learned skills with evidence** (`src/memory/skills.rs` new, `src/main.rs` and `/evolve` propose instead of save, `/memory adopt`, `Memory action=adopt_skill`, `skill` episodes, dormant learned skills hidden in `src/context.rs`). Tests: `memory::skills::tests::skills_need_evidence_and_are_adopted_from_the_inbox`, `unused_learned_skills_go_dormant_and_uses_are_counted`.
+13. **Subagent pointers** (`src/memory/pointers.rs` new, one line in `src/agent.rs` `run_subagent_inner`; CodeMap/History for read-only built-in agents in `src/context.rs`, read-only in permissions, journal, panel and headers). Tests: `memory::pointers::tests::briefs_get_matching_memory_and_a_map_of_what_they_name`, `agent::memory_tests::fresh_subagents_get_memory_and_code_pointers_with_their_brief` (the child's first message carries the block; the parent's conversation never does).
+14. **Tenure test** (`src/memory/tenure_tests.rs` new). Eight weeks of fixed-timestamp history with ~450 events of generated noise; at week eight: which command fixed a failure (rank 2), a value before it changed (as of week 3: the old value only, rank 1), why an approach was rejected (rank 1), the current decision with the superseded one still shown and flagged (rank 1), a week's benchmark by date window (rank 1): 5/5 in the top 3; error recall cites the week-2 failure and fix; a 120-message session loses 0 messages to compaction (each found by id at rank 1). The test first scored 4/5 and lost 111/120: rank fusion let weaker recent hits overtake exact ones, and a superseded decision folded into its replacement. Both fixed (fusion only within half the best score; folding only within the same kind and standing).
+
+Also: the tool schemas were kept short so a full tool list still fits an 8k window with history (the tiny-window test measures every request).
+
+Merged with ux-overhaul v0.8.0 (prompt polish, researcher stance, collaboration overhaul, browser WP0–WP4). Field notes fold into memory: MemorySearch indexes their sections as kind `fieldnote` (`fieldnote:<domain>/<topic>#n`, the ids the FieldNotes tool uses; `scope: notes` includes them) and the global view no longer lists `fieldnotes/` among its notes; `memory::search::tests::field_notes_are_searchable_as_their_own_kind_and_stay_out_of_the_view_list`, and `agent::tests::field_notes_recorded_in_one_session_are_recalled_in_the_next` now expects the `fieldnote` id. The memory tool schemas were trimmed again so the merged tool list still fits the 8k-window test (largest request 7,877 of 8,000 tokens).
+
+Final state: `cargo test` 735 lib + 6 bin + 10 + 10 browser + 1 daemon process test passed, 3 ignored; `cargo build --release` warning-free; `cargo clippy --all-targets` reports no warning on any line this branch changed.
+
+## Unreleased — UX audit
+
+Exhaustive UX pass against `docs/DESIGN.md` (full audit: `~/src-ref/wave3/ux-audit.md`).
+
+Method:
+- Debug and release builds were driven in tmux at 120x40, 80x24 and 60x20, plus `NO_COLOR=1` and `MECCHA_THEME=light`.
+- Each run used a temporary `MECCHA_CONFIG_DIR`: empty (first run), one pointing at a local Anthropic-protocol mock that streams scripted turns, or one pointing at a closed port.
+- The mock's scripts covered every tool, failing tools, subagents, questions, plan mode, 401/429/500, dropped and hung streams, slow streams, and CJK/emoji text.
+- No real model API was used. Only those tmux sessions and the mock were stopped.
+
+Fixed (each with a regression test):
+- **Permission dialogs:**
+  - Letters typed at rest go to the note row instead of the hidden composer draft. Before, `no, use make clean` + Enter approved and ran `rm -rf build`. Tests: `select::tests::letters_typed_at_rest_go_to_the_note_row`, `editing_keys_typed_mid_word_go_to_the_draft_not_the_dialog`.
+  - Editing keys (Ctrl+U/W/K/Y/A/E, Backspace, Alt+B/F/D, with Alt+D new) edit the live composer exactly as in the idle one, so `/mi` + Ctrl+U no longer leaves `/mi` and its menu behind. Tests: `input::tests::line_editing_keys_work_in_the_live_composer_as_in_the_idle_one`, `editing_keys_typed_while_a_dialog_opens_edit_the_draft`.
+  - Loops and builtins are granted only `this exact command` (`permissions::tests::prefixes_come_from_the_command_shape`).
+  - An Edit whose text is not in the file says so instead of showing a diff at line 1 (`prompter::tests::an_edit_whose_text_is_not_in_the_file_says_so_without_fake_line_numbers`).
+- **Rendering:**
+  - Streamed prose follows a resize mid-reply (`render::tests::streamed_prose_follows_a_resize_mid_reply`).
+  - Mid-reply warnings wrap (`mid_reply_warning_wraps_instead_of_being_cut`).
+  - Long tool errors show their first sentence (`long_tool_errors_show_what_happened_not_a_cut_sentence`).
+  - Bash stdout and stderr read as one block (`stdout_and_stderr_read_as_one_block_without_a_gap`).
+  - Plan-mode results show the mode change (`plan_tools_show_the_mode_change_not_the_models_instructions`).
+  - CJK runs fill the row (`japanese_prose_continues_on_the_same_row_as_the_latin_before_it`, `theme::tests::cjk_runs_fill_the_row_instead_of_jumping_to_the_next`).
+  - `… +1 line` (`theme::tests::collapsed_counts_read_in_the_singular_for_one_line`).
+- **Slash commands:**
+  - Narrow lists wrap descriptions instead of cutting them (`views::tests::narrow_description_columns_wrap_instead_of_cutting`).
+  - `/subagents` previews the report like the Task block (`viewer::lines::tests::list_rows_preview_the_report_like_the_finished_block`).
+  - `/agents` shows first sentences.
+  - The `/memory search` empty state is one muted line.
+  - `/memory consolidate` runs under the live row and can be cancelled.
+  - The `/workflow` note follows the note grammar.
+- **Command line:**
+  - Follow-up hints wrap to the terminal between segments and never inside a `` `command` `` (`theme::tests::hints_wrap_between_segments_and_never_inside_a_command`, `cli_out::tests::follow_ups_wrap_to_the_terminal_and_stay_whole_when_piped`).
+  - Rows have no trailing padding (`cli_out::tests::rows_without_time_or_detail_have_no_trailing_spaces`).
+  - Daemon and session errors put the next step on its own line (`render::tests::command_line_errors_put_the_next_step_on_its_own_line`).
+  - `config` uses `doctor`'s auth words.
+  - `mcp list` names the config dir in use.
+
+DESIGN.md was updated for:
+- dialog typing (no letter approves; typing under way stays in the draft)
+- the grant rule for shell keywords
+- the Edit warning
+- list wrapping
+- CLI follow-up lines
+
+Other teams' UI issues are listed in the audit under "Noted for later".
+
+After merging v0.8.0 (`ux-overhaul`):
+- Remaining `… +1 lines` site fixed: the `--verbose` tool preview.
+- Approval dialogs without a note row leave stray letters to the composer (`select::tests::letters_typed_at_rest_go_to_the_note_row`).
+- `cargo test`: 779 lib, 8 bin, browser core/WP1/WP4/WP6 (10, 9, 10, 8) and 1 daemon process test passed, 2+1 ignored.
+  - In the first full run, `browser_wp4::shot_rides_the_live_frame_store` failed once, at the frame-size assertion, with the machine loaded.
+  - It passed alone and in the next full run.
+- tmux replay (debug build, local mock, 100x30) of the two live-playtest findings:
+  - `/mi` then Ctrl+U mid-turn empties the live composer and closes its menu. Ctrl+W/A/E/K/Y and Alt+D edit it the way readline does.
+  - `/mi` typed as a permission dialog opens, then Ctrl+U: after the dialog, the turn ends with an empty composer and no menu.
+  - `/mi` left in the draft carries over to the idle composer with its menu shown once, and nothing stale is left under the final answer. Ctrl+U there clears it.
+
+## Unreleased — fast updates
+
+`meccha update` (and `mech update`) used to run `cargo build --release` on the local checkout, building whatever branch was checked out. With thin LTO and one codegen unit on a single 110k-line crate, that took 6 minutes or more. It now downloads the prebuilt release binary for its own target triple and installs it in seconds. The old source build is still available as `meccha update --source [DIR]`.
+
+- `src/update.rs` (library) holds:
+  - The release endpoint: the GitHub `releases/latest` API for `CARGO_PKG_REPOSITORY`, or `MECCHA_UPDATE_URL`. `GITHUB_TOKEN`/`GH_TOKEN` is attached only for `https://api.github.com`, retried without the token on a 401, and never printed.
+  - SemVer-style version comparison.
+  - Asset selection by target triple. `build.rs` records `TARGET` as `MECCHA_TARGET`. On glibc Linux, the static musl build of the same architecture is the fallback.
+  - SHA-256 checks with `ring`: the `.sha256` sidecar and GitHub's asset `digest` field must both match when present, and an archive with neither is refused.
+  - In-memory extraction of `.tar.gz`/`.tgz`/`.tar` (ustar, GNU long names, pax paths, header checksums) and `.zip` (stored or deflated, read through the central directory) with `flate2`. Both `ring` and `flate2` were already in the dependency tree, so no new crates were added.
+  - The `--version` probe (with a timeout, retried on ETXTBSY), and staging beside the installed binary followed by an atomic rename. On Windows, the running `.exe` is first moved aside to `meccha.exe.old` (removed by the next update) and moved back if the swap fails.
+  - The installed path is canonicalized, so a `mech` symlink updates the real file and stays a link.
+  - Each compatible archive is tried in turn until one verifies, runs, and reports the release's version.
+- `src/main.rs` shows a `Checking for updates…` spinner, then an in-place `Downloading meccha 0.9.0… 3.1 MB / 8.4 MB (37%)` line on a TTY (a single `Downloading <asset> (size)` line when piped), and finishes with `✓ Updated meccha 0.8.0 → 0.9.0 (downloaded in 1.8s) <path>`, `✓ meccha 0.8.0 is already the latest release`, or `… is newer than the latest release`. When there is no platform build, the machine is offline, or GitHub rate-limits the request (403/429 with `x-ratelimit-remaining: 0`, with the reset time), it prints one `✗` line on stderr ending ``· build from source with `meccha update --source` ``. `--source` (no value: `MECCHA_SOURCE`, then the build tree) first prints `Building meccha from <dir> · branch <b> @ <sha>[, tag <t>][ + uncommitted changes]`, so it is clear that the checkout is built as it is.
+- `.github/workflows/release.yml` runs on a pushed `v*` tag, on `release: published`, and on `workflow_dispatch` with a tag (to backfill an old release). A meta job checks that the tag matches the Cargo.toml version. Builds:
+  - x86_64 Linux gnu and musl on ubuntu-22.04 (glibc 2.35, the same as this machine). musl is `continue-on-error`.
+  - aarch64 Linux gnu on ubuntu-22.04-arm.
+  - x86_64 and aarch64 macOS on macos-latest; the Intel build is cross-compiled; `MACOSX_DEPLOYMENT_TARGET=11.0`.
+  - x86_64 Windows MSVC on windows-latest, with a static CRT.
+
+  Each build runs `cargo build --release --locked`, is packaged as `meccha-<version>-<target>.tar.gz`/`.zip` with a `.sha256`, and is smoke-tested with `--version` where it runs natively. A publish job (`contents: write`, default `GITHUB_TOKEN` only) checks every `.sha256` and creates the release only if it is missing, without touching existing notes. It then runs `gh release upload --clobber`. Actions are pinned by tag: `actions/checkout@v7.0.1`, `Swatinem/rust-cache@v2.9.3`, `actions/upload-artifact@v7.0.2`, `actions/download-artifact@v8.0.2`; these were looked up as the current releases on 2026-12-24. Rust comes from rustup, installed if the image lacks it. The file parses with PyYAML 6.0.1 (`on` has push/release/workflow_dispatch; jobs are meta, build and publish). Expressions, matrix `include`, `continue-on-error`, `concurrency`, outputs and step `env` were reviewed against the Actions syntax by hand. It has not run on GitHub yet, because nothing was pushed.
+- `scripts/upload-release-asset.sh <tag> [binary]` checks that the binary's `--version` is `meccha <tag version>` and warns if HEAD is not the tag. It requires that the release already exists. It then packages `meccha-<version>-<host triple>.tar.gz` in the CI layout with a `.sha256` and uploads both with `gh release upload --clobber`. It was tried with a fake `gh` on `PATH`: the argument checks and refusals worked, the uploaded pair passed `sha256sum -c`, and `tar -tzv` showed `meccha-9.9.9-x86_64-unknown-linux-gnu/{meccha,LICENSE,README.md}`.
+- Unit tests (`update::tests`, 16; none of them contact GitHub):
+  - Version ordering: numeric parts, `v` prefixes, missing parts, pre-release ordering, build metadata, and junk.
+  - Compatible targets: gnu → musl, including gnueabihf.
+  - Asset selection over the full CI asset set: the exact triple comes first, then musl. `gnux32`, sidecars, other tools and "Source code" are never picked, `.zip` wins on Windows, and no match returns an empty list.
+  - The release URL is derived from the repository; the token host rule.
+  - SHA-256: known vectors, the sidecar formats (`sha256sum`, `*binary`, paths, bare digests, multi-file lists), the GitHub `digest` field, mismatch, and a missing digest.
+  - Archives: our ustar, Python-written GNU long-name tar, pax tar and deflated zip fixtures; a missing binary, a corrupt tar header and an unknown archive type.
+  - Byte and wait formatting.
+  - Against a tokio `TcpListener` mock serving release JSON, tarballs and sidecars:
+    - Already latest (only the metadata is fetched; the token is not sent to a non-GitHub host) and ahead.
+    - A full update: downloaded, verified, probed and swapped. The exact triple was fetched, not musl, and no staging file was left. It took **33 ms**.
+    - The digest field alone verifies; no digest is refused before the archive is fetched.
+    - A checksum mismatch leaves the installed binary untouched.
+    - A gnu build that exits with a glibc error falls back to musl, and the reason is reported. With no fallback, the cause is named.
+    - A binary that reports a different version is refused.
+    - No platform build lists what exists.
+    - The 403 rate limit (with reset) and 429 are reported, as are a plain 403, 404, garbage JSON, a non-version tag, and a closed port (offline).
+    - Staging, swap and probe edge cases.
+- Process test (`tests/update_cli.rs`, Unix): a copy of the built binary runs through a `mech` symlink against a mock release server. An already-current release prints `✓ meccha 0.8.0 is already the latest release` in **44 ms**. A release with no build for the platform, a rate limit, and offline each give one `✗` line offering `meccha update --source`, and exit 1. A newer release prints `✓ Updated meccha 0.8.0 → 99.0.0 (downloaded in 32ms)`. Afterwards the real file is replaced, `mech` is still a symlink, and no staging file is left. The whole process took **156 ms**.
+- Manual timing with the debug build:
+  - A Python mock served a 31.5 MB archive of random data, the size of a real release. Piped, `mech update` printed `Downloading meccha-0.9.0-x86_64-unknown-linux-gnu.tar.gz (31.5 MB)` and then `✓ Updated meccha 0.8.0 → 0.9.0 (downloaded in 2.2s)`, with a wall time of 2.32 s. Under a pseudo-TTY (`script`), the spinner, the in-place progress line (`0 B / 31.5 MB (0%)` → `31.5 MB / 31.5 MB (100%)`) and the final line rendered in 1.8 s. The debug build gunzips unoptimized, so a release build is faster.
+  - `--source` was tried with a fake `cargo` on `PATH`. It printed `Building meccha from …/fakesrc · branch feature-x @ 95322a8 + uncommitted changes`, then built, swapped the file through the symlink, and printed `Updated meccha 0.8.0 → 0.9.1`. A bare `--source` used `MECCHA_SOURCE`. A plain `update` ignores `MECCHA_SOURCE` and downloads.
+- Not run here, on the coordinator's instruction: `cargo build --release` and clippy. The local musl build was not tried either; CI treats it as optional.
+- Transition: binaries installed before this change still build from source when told to update. Run `meccha update --source` once, or install a release binary, to get the fast updater. Downloads only start working once a release built by the workflow (or by the helper script) has assets. v0.8.0 has none yet; the workflow's manual run can backfill it.
+
+## v0.8.0 (2026-12-24)
+
+Prompt polish, the researcher stance, the collaboration overhaul, the live `/` menu in every composer, and the native browser's core layer (the `Browser` tool itself ships in a later release). Final state on the merged branch: `cargo test` 677 lib + 6 bin + 10 browser-core + 1 daemon process tests passed (2+1 ignored); release build warning-free. Live checks on the owner's local model: the `/` menu filters mid-turn; "make the stats thing better its kinda bad" was polished to "Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features." and produced a 41-line fix with no added features (the same prompt unpolished had produced an 81-line rewrite adding mode, variance, stdev and doctests); a research question was answered from the primary source in 46 s, while a trivial edit took 5 s with no research.
+
+### prompt polish
+
+- New `src/polish.rs` translates what is typed into a clear, proportionate prompt. It handles the mode, the skip rules, a word budget that scales with the task, the translator request, and reply checks. Those checks unwrap the reply, accept `UNCHANGED`, put held code back, reject inflated replies, headings, or a list for a small ask, and list any detail the rewrite dropped. It also builds the original block and the hook for other agents, `polish::polish_message`. `src/interactive/polish_ui.rs` adds the `Polishing…` row with Esc to send as typed, the `⎿  Polished · …` row, the preview dialog and `/polish [on|preview|off|plain]`. Wiring: `Agent::polish_original` adds the original as a second block of the prompt; steers and `/quick` requests are polished when they are delivered, and their original rides in its own block; daemon mission wake-up steers are polished too; there is a `/config` row and a `polish` config key. Research notes: `~/src-ref/wave3/prompt-polish.md`.
+- Unit tests (`polish::tests`, 14):
+  - Skip rules: commands, short replies, clean prompts and oversized messages are skipped, while vague or messy messages are polished however short (`make it better`, `try harder`).
+  - Proportion: a tiny fix scales Small with a one-sentence rule, and a big vague ask scales Large with a compact list. The budget grows tiny < medium < big < long brief. An inflated spec for a tiny ask is rejected and the one-sentence reply accepted.
+  - Live-trial regression fixture: `make the stats thing better its kinda bad` in a repo with stats.py. The context names stats.py and the rule is one or two sentences; the scoped reply is accepted. The mode/variance/stdev/doctests scope creep is rejected, a reply with headings is rejected, and an open question is allowed.
+  - Request construction: the context holds the conversation tail and tool targets, and the original is inside `<message>`. Steer and agent-ask framing are covered, and `for_agent` keeps the original verbatim.
+  - Concrete details (backtick code, paths, URLs, mentions, numbers) are kept or appended. Fenced code is held out and restored, and a dropped code block or paste chip is rejected.
+  - Reply unwrapping: think blocks, fences and lead-in lines are stripped; `UNCHANGED` and an echo of the original both count as unchanged.
+  - Settings, and collapsed rows.
+  - Mock server: a polish reply comes back with the original in the request. A 401 and a server that never answers (300 ms timeout) both fall back to the original, with the note `Sent as typed · polish failed`. Off and clean messages make no model call, and `steers: false` is honored.
+- Integration tests against the mock server (`agent::polish_tests`, 4):
+  - A polished prompt reaches the agent with `<original_message>` verbatim, and `prompt_text` is the polished text.
+  - A steer is polished: the router answers only translator requests, the translator saw the conversation, and the agent got `<steer>polished</steer>` plus the original block.
+  - When the translator fails (HTTP 400), the steer is sent as typed.
+  - With `polish: off`, no translator request is made.
+- In unit tests polish is off unless a test sets it, so existing scripted mock conversations keep their replies. `cargo test -j 4`: 588 + 6 + 1 passed. `cargo build --release -j 4`: no warnings.
+- tmux check. Sessions `meccha-polish-a701` (100 columns) and `meccha-polish-a701b` (80 columns) ran the release build against a local Python SSE mock on a free port, which I started and later stopped by PID. The translator replies were delayed 2 to 2.5 s. `MECCHA_CONFIG_DIR` pointed at a temp directory and the project was a temp git repo with stats.py.
+  - `make it better` showed `✻ Polishing prompt… (1s · esc to send as typed)`, then `⎿  Polished · Improve the error messages in src/cli.rs: …`. The mock agent reported receiving the polished text with the original attached.
+  - `make the stats thing better its kinda bad` became the scoped one-sentence prompt.
+  - A clean prompt (`Refactor the config loader slowly.`) went straight through with no polish row.
+  - Esc while polishing showed `⎿  Sent as typed`, and the agent got the text as typed.
+  - `/polish` opened a picker (On ✓ / Preview / Off) and saved `"polish": "preview"` to the temp config.
+  - In preview, a big vague ask showed its whole polished text: four bullets and `Open question: Which area comes first?`. Then came `Send polished / Edit polished / Send as typed`.
+  - Edit put the text in the composer, and it was sent as edited with the original attached and no second polish.
+  - Esc in the preview dialog printed `Not sent · the prompt is back in the composer` and restored the typed text.
+  - `/polish off` sent `make it better` as typed.
+  - A steer typed mid-turn (`also do the docs thing pls`) was queued, delivered as `> also do the docs thing pls` / `⎿  Polished · Also update the README's install section …`, and the agent received the polished steer with the original.
+  - The transcript viewer (ctrl+o) showed each polished prompt and steer, each followed by `· Original message: <typed text>`.
+  - `/config` lists `Prompt polish · on`, and `/polish plain` printed a `Plain summary` block.
+  - Fixed from the check: a polished steer's original moved from inside `<steer>` to its own block, so the viewer labels it instead of showing raw tags. Cancelling the preview now says the prompt is back.
+- No live model was contacted. The coordinator offered one short live playtest against the owner's local server; I skipped it, because the brief forbids contacting that host or any real model API.
+
+### researcher stance
+
+The agent treats knowledge gaps as normal and closes them by research, in proportion to the task. Design: `docs/DESIGN.md` (Research: Researcher stance, Research playbook, Field notes). Sources and ranked techniques: `~/src-ref/wave3/researcher.md`.
+
+- **Prompt.** `# Autonomy, computer use, and research` is split into `# Autonomy and computer use` and `# Research like a scientist`. The new section is 2,047 bytes and replaces the three earlier research bullets. Every subagent gets `context::SUBAGENT_RESEARCH_NOTE`. The researcher def runs the loop and returns where prior work left off, and it has FieldNotes. The security auditor starts from seeds.
+- **Built-in skill.** `research` is embedded from `src/skills/research.md`, listed as built in, and loaded under `--bare` too. A skill file of the same name replaces it. `/research <question>` runs it.
+- **Field notes.** `src/fieldnotes.rs` adds the `FieldNotes` tool (record, search, read, list). Notes go to `<config>/memory/fieldnotes/<domain>/<topic>.md`. The prompt carries a domain map only when notes exist. Permissions treat the tool like Memory. The transcript shows `Field notes(record · domain/topic)`.
+- **Prefix size.** Measured on the bare default prompt with built-in agents, and on the built-in tool definitions (name, description and schema).
+
+  | | Before | After | Change |
+  |---|---|---|---|
+  | System prompt | 14,156 B | 15,716 B | +1,560 B |
+  | Tools | 28,232 B | 29,144 B | +912 B (the FieldNotes definition) |
+
+  The system-prompt growth breaks down as:
+  - +1,012 B: the stance, net of the bullets it replaced;
+  - +458 B: the `# Available skills` header and the research line (a bare prompt had no skills section before);
+  - +53 B: the delegation line;
+  - +37 B: the researcher description.
+
+  The whole cached prefix grows by 2,472 B, about 620 tokens or 5.8%, and it stays byte-stable within a session. The stance is the point of the change and was cut until each line carried a technique from the research. FieldNotes is the only no-approval write path for knowledge that spans projects, and it requires sources. The skill body (about 8 KB) loads only when used. Field notes add nothing to the prompt until some exist.
+- **Tests (new).**
+  - `context::tests::the_research_stance_is_in_the_prompt_and_both_stay_within_budget`: stance phrases including proportionality, stance ≤ 2,200 B, prompt ≤ 16,500 B, the skill and researcher lines.
+  - `context::tests::the_research_playbook_ships_in_the_binary_and_a_skill_file_replaces_it`
+  - `context::tests::the_researcher_runs_the_research_loop_and_records_field_notes`
+  - `agent::tests::every_delegated_agent_gets_the_research_stance_and_researchers_the_loop`
+  - `agent::tests::field_notes_recorded_in_one_session_are_recalled_in_the_next` (mock provider). FieldNotes is offered; a record in one session is found by search in a fresh session as `<untrusted-data>`, which taints that session; MemorySearch finds the same note.
+  - `fieldnotes::tests::*` (6): the tool definition stays at or under 1,100 B; slugs; dated sourced sections with URL-only frontmatter and untrusted marking, required key/note/source, the cap and condensed rewrite, BM25 ranking with a domain filter, and a prompt map that is compact, capped and byte-stable.
+  - `interactive::commands::tests::slash_research_runs_the_built_in_playbook_on_the_question`
+- **Live playtests.** Owner's local server and model, release binary, `MECCHA_CONFIG_DIR` set to a scratch copy of the owner's config, so nothing in `~/.config/meccha` changed. Each run had a 300 s cap.
+  1. Unfamiliar domain: "find new bugs in a small C library using the approach Google's Big Sleep used: what was it, where did that work leave off, one concrete next step?"
+     - Finished in 46 s (3 turns, 2.0k output tokens). It researched inline with 3 WebSearch calls and 1 WebFetch of the primary Project Zero post, with a WebFetch prompt asking for the approach and its limitations.
+     - The answer followed the loop: the prior approach (variant analysis seeded by commit diffs, a tool loop, sanitizer and crash validation); where it left off (the authors' own fuzzer caveat, dependence on curated context and on a crash oracle, weak on logic bugs); and a concrete extension (sanitizer build, then agent-driven variant analysis of recent commits).
+     - The citation check passed, but quotes sat in prose rather than on `claim — "quote" — URL` lines. Some later-work claims came from search snippets without URLs.
+     - It neither searched nor recorded FieldNotes. The empty store gives no map, so not searching is fine. Not recording led to one wording change: the stance now says to record reusable domain knowledge "before you finish".
+  2. Trivial task, the proportionality check: "Add a Python function reverse(s) to util.py that returns the string reversed, and check it once with python3" (`--permission-mode acceptEdits`, `Bash(python3:*)` allowed).
+     - Finished in 5.4 s (3 turns, 284 output tokens): one Write, one `python3 -c` check with asserts, and a two-line answer.
+     - No WebSearch, WebFetch, FieldNotes, Skill, plan or subagent: trivial work stays trivial.
+- `cargo test -j 4`: 582 lib, 6 bin and 1 daemon process test passed, 2 ignored. `cargo build -j 4 --release` is warning-free.
+
+### collaboration overhaul
+
+Branch `collab-overhaul` (from `ux-overhaul`). Collaboration mechanisms 1, 2, 5–15 of the wave-3 collaboration report, against `src/org/`, `src/mission.rs`, `src/evidence.rs`. No new crates. All verification used the mock provider (`src/mock_server.rs`) and temp directories; no real model API was contacted.
+
+- **1 Execution-first selection** (`src/org/readout.rs`): probe matrix over candidates (oracles, sealed checks, criterion checks, metric, claim re-checks, distinguishing commands from blind agents), cheapest and most trusted first, only across unbeaten candidates, early stop, Pareto ranking, same-everywhere probes dropped. Used by collective decisions over option worktrees, investigations and the digest's best lines. Unit: `org::readout::tests::*` (early stop, dropped probes and undecided ties, beaten candidates not probed, budget cap, per-candidate claim probes, expectation parsing). Integration: `agent::collab_tests::prepared_options_are_decided_by_the_charters_checks_before_any_adviser_is_asked` (zero model calls), `when_the_checks_tie_blind_distinguishers_propose_a_command_meccha_runs_in_each_option` (an unsafe proposal is never run; the distinguisher's track record counts the split).
+- **2 Validation contract and reviewer** (`src/org/review.rs`, gate in `src/org/dispatch.rs`, `harness::add_sealed_named`, `worktree::diff`): a blind contract writer before the first plan, executable assertions sealed; a clean-context read-only reviewer after the oracles, findings only, blocking only with a failing repro Meccha re-ran or a contract assertion at a changed line. Unit: `org::review::tests::*`. Integration: `agent::org_tests::a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_next_cycle_as_a_shift` (contract sealed, never shown to workers; reviewer saw the diff, not the worker's account), `agent::collab_tests::a_reviewers_confirmed_finding_sends_the_task_back_and_the_next_attempt_fixes_it` (re-queued once, not re-run in the same Board run, the next worker saw the confirmed finding only, the reviewer had no write tools, its track record counts the repro).
+- **5 Collective rebuild** (`src/mission/collective.rs`, types in `src/mission.rs`, citations in `src/evidence.rs`): evidence first, lens-partitioned advisers with checked claims, a divergence audit over contested claims with no labels or counts (`Auditor` trait, `FreshAuditor` built in), measured weights, recombination, reversibility, default. Unit: `mission::collective::tests::*`, `mission::tests::votes_carry_claims_*`, `advisers_never_see_each_other_*`, `evidence::tests::citations_in_structured_replies_parse_and_check_against_the_workspace`. Integration: `agent::mission_tests::the_collective_decides_independently_and_an_overrule_rolls_back` (three lenses, the auditor never saw votes or reasons, the audit decided, the register holds the audit, the overrule rolls back and teaches the track record).
+- **6 Track record** (`src/org/track.rs`): `.meccha/track.jsonl`, Beta posteriors per model and role, Thompson sampling for model choice, `(s+2)/(n+4)` vote weights, first-try pass. Unit: `org::track::tests::*`.
+- **7 Bounded falsification** (`src/org/falsify.rs`; spec non-goal amended): one direction, one round, decided by checks Meccha runs; refuted hypotheses to the dead-end register. Unit: `org::falsify::tests::*`. Integration: `agent::collab_tests::investigations_get_one_falsification_round_decided_by_the_checks_meccha_runs`.
+- **8 Overlapping writers and contract-first tasks** (`board::runnable`, `board::scopes_overlap`, kind `contract`). Unit: `org::board::tests::writers_whose_scopes_overlap_take_turns_and_contracts_go_first`, `writers_posted_with_a_contract_on_their_scope_wait_for_it`.
+- **9 Width from the board** (`src/org/shape.rs`): fan-out = runnable ∧ slots ∧ span of control; shape line; tokens per merge, one worker against several. Unit: `org::shape::tests::*`.
+- **10 Recursive self-aggregation** (`src/org/aggregate.rs`): `Board aggregate`, brainstorm recombination, collective residue. Unit: `org::aggregate::tests::*`. Integration: `agent::collab_tests::a_question_nothing_can_run_is_answered_by_aggregating_independent_drafts`, recombination in `agent::org_tests::blind_brainstorm_generators_never_see_each_other_or_the_hypotheses`.
+- **11 Persistent ratings** (`src/org/ratings.rs`): Bradley–Terry with a virtual draw, Swiss pairing, both presentation orders, measured games outweigh and replace judged ones. Unit: `org::ratings::tests::*`. Integration: the brainstorm test (every game a draw for a first-position judge), `agent::collab_tests::measured_results_of_lines_become_rating_games_that_outweigh_the_judges`.
+- **12 Parent sampling and model bandit** (`discovery::parent_weights`, `sample_parent`, `ModelBandit`; `LineOfWork.parent`/`idea`). Unit: `org::discovery::tests::good_lines_with_few_children_are_extended_and_models_are_tried_by_ucb`.
+- **13 Lessons** (`src/org/lessons.rs`): meta-review at `Board cycle` (≥2 instances, ≥2 cited per lesson, ≤3), worker prompts by scope, dormancy. Unit: `org::lessons::tests::*`, `org::dispatch::tests::workers_get_the_contract_and_live_lessons_for_their_scope`. Integration: the steward cycle test (lesson in the journal and `lessons.jsonl`).
+- **14 Measured cycle progress** (`src/org/progress.rs`): journal, cycle result and steward context; no threshold. Unit: `org::progress::tests::*`. Integration: the steward cycle test.
+- **15 Consult** (`src/org/consult.rs`, `models.consult` in settings): the tool only with a different configured model, the caller's conversation as context, no tools. Integration: `agent::collab_tests::consult_exists_only_with_a_different_model_and_sends_the_conversation_as_its_context`; `agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text` also checks there is no Consult tool.
+- Findings-board seam for the talk layer: `src/org/findings.rs` (`publish`, `for_scope`, no-ops until it lands).
+- Final state: `cargo test` 613 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice (one earlier run on the loaded machine failed the existing timing test `envsnap::tests::the_snapshot_is_deterministic_and_bounded` at 1.87 s against its 1.5 s bound; it passes alone and in both final runs); `cargo build --release` warning-free; `cargo clippy --all-targets` reports nothing on any added or changed line. Ordinary turns are unchanged: no Board, no Consult tool and no organization text without an organization (`agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text`). With one or two pool slots every new fan-out (contract writer, reviewer, distinguishers, advisers, auditor, advocates, falsifiers, drafts, judges) runs one agent at a time.
+
+## Unreleased — performance
+
+Audit of the runtime against a local mock model server (127.0.0.1 only, no real API), on a shared, loaded machine. CPU per token and bytes written are the steadier measures. Full notes are in `~/src-ref/wave3/perf.md`. Benchmarks are `#[ignore]` timing tests: `cargo test --release --lib perf_ -- --ignored --nocapture --test-threads=1` (`src/perf_tests.rs`, `src/render/perf.rs`; `PERF_TREE=<dir>` points the tree bench at a real tree).
+
+- Live region redrawn at most ~30 times a second while a reply streams. It still redraws at once when scrollback changes or when the first event after a quiet spell arrives. Only rows that changed are rewritten. The partial-line preview is laid out once per change of its input, and one layout serves every token of a table row (`render.rs`, `input.rs`).
+- Grep/Glob: globs compiled once (including the inner glob of `**/x`). The walk and the file reads run in parallel and are collected in path order with the same cap. A whole-text pre-check skips files that do not match. Output is unchanged (`tools/fs_tools.rs`).
+- Sessions: loading parses only from the last snapshot (a cut-off snapshot falls back to a full read), listing counts a snapshot without building its messages, and records are written from borrowed data (`sessions.rs`, subagent logs in `agent.rs`).
+- Subagent screens: only the 24 most recently ended screens stay in memory. Older ones are laid out again from their saved session when opened (`render/screen.rs`).
+
+| Measure | Before | After |
+|---|---|---|
+| Stream 2000 tokens at 200/s (pty, release): prose CPU/token | 495–500 µs | 310–375 µs |
+| Prose bytes written/token | 1225–1357 B | 305–314 B |
+| One long line CPU/token | 1130 µs | 450 µs |
+| One long line bytes/token | 2637 B | 85 B |
+| Burst of 20k tokens | 16–26 µs/token | 18.5–21 µs/token (unchanged) |
+| Renderer share of the in-process pipeline | +205 µs/token | +73 µs/token |
+| 60-row table, redraw every token | 461.8 µs/token | 89.2 µs/token |
+| Grep files / content / content-capped / count, 20k files | 442 / 574 / 1035 / 266 ms | 127 / 140 / 51 / 95 ms |
+| Glob `**/*.rs` / `*.md` / `**/mod07/*.py`, 20k files | 749 / 56 / 906 ms | 15 / 18 / 12 ms |
+| Session open / list / latest, 84 MB log | 355 / 265 / 590 ms | 292 / 195 / 222 ms (after run under ~4x the load) |
+| 200 ended subagent screens | +136 MB, unbounded | +27 MB, 25 kept |
+| Binary | 15.97 MB | 16.07 MB |
+
+Unchanged: startup to the prompt (warm median 17.5 ms), Enter→request 11–14 ms, first byte→screen ~1 ms, first request 41.4 KB (tool definitions 26.7 KB), idle 1–3 ms CPU/s, long-run RSS 17–24 MB over 1000 tool turns.
+
+tmux check (private socket, 100x40, mock streaming a reply with prose, a list, a table, code and a quote; resizes to 70 and 120 columns mid-stream): the final screen and the scrollback match the baseline byte for byte, styled capture included (only the mock's port differs). Mid-stream frames are clean.
+
+New tests:
+- `input::repaint_tests::*`: a changed-row repaint leaves the screen and the cursor exactly as a full paint does, with rows added and removed; a new width or an empty screen gets a full paint.
+- `render::tests::cached_preview_matches_a_fresh_layout_at_every_step`
+- `tools::fs_tools::tests::parallel_search_reads_as_a_search_in_path_order`: order, counts, cut, CRLF `$`, inline `(?-m)`, and globs with a directory part.
+- `sessions::tests::loading_starts_at_the_last_snapshot_and_survives_a_cut_off_one`
+- `sessions::tests::borrowed_records_are_written_as_session_records`
+- `render::screen::tests::ended_screens_past_the_newest_are_let_go`
+
+Findings handed to other areas (not changed):
+- The idle welcome fox repaints every 100 ms even when unchanged, writing ~4.2 KB/s.
+- `GoalUpdate` is the largest tool definition at 4.7 KB.
+- The memory block is 20 KB of the 35 KB system prompt.
+- Compaction transcript and masking cost 36 ms and 56 ms at 6k messages.
+- Bash uses a login shell, which costs ~14 ms per call.
 
 ## v0.7.0 (2026-12-23)
 

@@ -1499,13 +1499,21 @@ fn save_sealed(session_dir: &Path, checks: &[SealedCheck]) -> Result<()> {
 /// Add a sealed check (the user's, never the agent's). Returns how many
 /// there are now.
 pub fn add_sealed(session_dir: &Path, command: &str) -> Result<usize> {
+    let n = load_sealed(session_dir).len() + 1;
+    add_sealed_named(session_dir, &format!("sealed check {n}"), command)
+}
+
+/// A sealed check under a given name (the organization's validation
+/// contract names its checks after their assertions); a name already
+/// present is replaced.
+pub fn add_sealed_named(session_dir: &Path, name: &str, command: &str) -> Result<usize> {
     let command = command.trim();
     if command.is_empty() {
         return Err(anyhow!("a sealed check needs a command"));
     }
     let mut checks = load_sealed(session_dir);
-    let name = format!("sealed check {}", checks.len() + 1);
-    checks.push(SealedCheck { name, command: command.to_string() });
+    checks.retain(|c| c.name != name);
+    checks.push(SealedCheck { name: name.to_string(), command: command.to_string() });
     save_sealed(session_dir, &checks)?;
     Ok(checks.len())
 }

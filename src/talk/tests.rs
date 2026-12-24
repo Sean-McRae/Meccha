@@ -201,8 +201,11 @@ fn groups_expand_from_the_store_and_broadcast_words_are_refused() {
     let m = s.post(Post { author: "w-T1".into(), text: "@reviewers can someone look at auth.rs?".into(), ..Default::default() }).unwrap();
     assert_eq!(m.msg.mentions, vec!["sec-review".to_string()]);
     let p = s.post(Post { author: "w-T1".into(), text: "hello".into(), to: vec!["everyone".into(), "nobody".into()], ..Default::default() }).unwrap();
-    assert!(p.msg.mentions.is_empty());
+    assert_eq!(p.msg.mentions, vec!["nobody".to_string()], "a name not on the store yet stays addressed; a broadcast word never");
     assert_eq!(p.unknown_mentions, vec!["everyone".to_string(), "nobody".to_string()]);
+    // When it joins, the message is in its inbox.
+    agent(&s, "nobody", "");
+    assert!(s.inbox("nobody").iter().any(|i| i.msg.id == p.msg.id && i.reasons.contains(&Reason::Mention)));
     assert!(s.join(Identity::agent("all", "", "")).is_err(), "broadcast words are reserved");
     // Emails and paths are not mentions.
     assert!(mention_words("mail ops@example.com about src/@types/x").is_empty());
@@ -229,6 +232,7 @@ fn findings_reach_overlapping_scopes_once_as_one_compact_block() {
     assert_eq!(t1.len(), 1);
     assert_eq!(t1[0].reasons, vec![Reason::Finding]);
     assert!(t1[0].for_you());
+    assert!(!s.wants_run("w-T1"), "a finding alone waits for the reader's next run");
     assert!(s.inbox("w-T2").is_empty(), "docs/** does not overlap");
     assert!(s.inbox("w-T3").is_empty(), "not to its author");
     let block = deliver::findings_block(&t1);
@@ -366,9 +370,9 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
         question: "Which store?".into(),
         options: vec!["Postgres".into(), "SQLite".into()],
         votes: vec![
-            crate::mission::Vote { model: "m1".into(), choice: "SQLite".into(), why: "easy to undo".into() },
-            crate::mission::Vote { model: "m2".into(), choice: "Postgres".into(), why: "scales".into() },
-            crate::mission::Vote { model: "m3".into(), choice: "SQLite".into(), why: "no server".into() },
+            crate::mission::Vote { model: "m1".into(), choice: "SQLite".into(), why: "easy to undo".into(), ..Default::default() },
+            crate::mission::Vote { model: "m2".into(), choice: "Postgres".into(), why: "scales".into(), ..Default::default() },
+            crate::mission::Vote { model: "m3".into(), choice: "SQLite".into(), why: "no server".into(), ..Default::default() },
         ],
         judge: "2 of 3 advisers".into(),
         decision: "SQLite".into(),

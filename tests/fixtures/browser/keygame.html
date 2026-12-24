@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>keygame</title>
+<style>body { margin: 0; background: #111; color: #eee; font: 14px monospace; } #log { padding: 8px; }</style>
+<div id="log">0</div>
+<script>
+  // A game-style frame: window-level listeners fill a state map that a
+  // requestAnimationFrame loop samples once per frame. Press count in #log.
+  const down = {};
+  let seen = 0;
+  window.addEventListener('keydown', (e) => { if (e.isTrusted) down[e.key] = true; }, true);
+  window.addEventListener('keyup', (e) => { if (e.isTrusted) down[e.key] = false; }, true);
+  let wasDown = false;
+  function tick() {
+    const now = !!down['z'];
+    if (now && !wasDown) { seen++; document.getElementById('log').textContent = String(seen); }
+    wasDown = now;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>

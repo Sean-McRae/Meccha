@@ -21,7 +21,7 @@ The evidence says long runs fail through **state**, not stamina. False beliefs w
 
 ## Non-goals
 
-- No debate for decisions (it underperforms independent sampling plus voting at equal cost): decisions stay independent, with blind advisers and a judge. Agents may address asks to each other in threads, each with an owner, one concrete question and an end (the reply closes it); see Talk in `docs/DESIGN.md`.
+- No debate for decisions and no open-ended debate (it underperforms independent sampling plus voting at equal cost): decisions stay independent, made from evidence and blind advisers, and no agent judges an exchange. Agents may address asks to each other in threads, each with an owner, one concrete question and an end (the reply closes it); see Talk in `docs/DESIGN.md`. One bounded exception to no debate: when competing hypotheses are investigated, a fresh falsifier may attack each hypothesis's predictions once, in one direction only (no reply, no second round), and the harness decides by re-running the checks both sides cited.
 - No vector database or graph-RAG infrastructure (BM25 over files wins at this scale).
 - No fine-tuning or LoRA.
 - No task-specific rules. No loop detectors or anti-loop nudges. The existing mission "keep going" continuation stays (owner decision).

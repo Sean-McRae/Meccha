@@ -268,8 +268,12 @@ pub async fn run_with(store: &Store, args: TalkArgs, json: bool, color: bool, st
             if !posted.msg.mentions.is_empty() {
                 text.push_str(&format!(" → {}", posted.msg.mentions.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" ")));
             }
-            if !posted.unknown_mentions.is_empty() {
-                text.push_str(&format!("\nNo one is called {} on this store (nobody was notified for them).", posted.unknown_mentions.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", ")));
+            let (pending, refused): (Vec<&String>, Vec<&String>) = posted.unknown_mentions.iter().partition(|n| posted.msg.mentions.contains(n));
+            if !pending.is_empty() {
+                text.push_str(&format!("\nNot on this store yet: {} (each gets it when it joins).", pending.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(", ")));
+            }
+            if !refused.is_empty() {
+                text.push_str(&format!("\nNot names, nobody was notified: {}.", refused.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
             }
             emit(out, value, text)?;
         }

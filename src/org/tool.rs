@@ -11,11 +11,11 @@ use std::path::Path;
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "Board",
-        "The organization's work (only while a mission runs as an organization; conversation, handoffs and proposals go through Talk). Steward (root agent) and sub-stewards: view, post tasks (title, detail, deps, scope, specialist, writes, kind work|steward|hypothesis), run the ready ones (workers get fresh contexts, writers their own worktree, the charter's oracles gate each merge; returns early when someone addresses you on Talk), retry/cancel, cycle to end a cycle (verdict success|continue|pivot, summary, next; the next cycle starts fresh). Discovery: open_line (name, prediction, budget, kill, experiment, prior 0-1, niche), record (name, result, posterior 0-1, proof), kill (name, reason), brainstorm (topic), investigate (hypotheses).",
+        "The organization's work (only while a mission runs as an organization; conversation, handoffs and proposals go through Talk). Steward (root agent) and sub-stewards: view, post tasks (title, detail, deps, scope, specialist, writes, kind work|steward|hypothesis|contract: a contract task commits shared interfaces first and overlapping writers wait for it), run the ready ones (workers get fresh contexts, writers their own worktree; writers whose scopes overlap take turns; the charter's oracles and a reviewer gate each merge; returns early when someone addresses you on Talk), retry/cancel, cycle to end a cycle (verdict success|continue|pivot, summary, next; the next cycle starts fresh), aggregate (question: independent drafts recombined, for questions no command can settle). Discovery: open_line (name, prediction, budget, kill, experiment, prior 0-1, niche, parent line, idea id), record (name, result, posterior 0-1, proof), kill (name, reason), brainstorm (topic), investigate (hypotheses).",
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["view", "post", "run", "retry", "cancel", "cycle", "open_line", "record", "kill", "brainstorm", "investigate"]},
+                "action": {"type": "string", "enum": ["view", "post", "run", "retry", "cancel", "cycle", "open_line", "record", "kill", "brainstorm", "investigate", "aggregate"]},
                 "tasks": {"type": "array", "items": {"type": "object"}, "description": "post: [{\"title\", \"detail\", \"deps\": [ids, titles or #n of this post], \"scope\": [globs], \"specialist\", \"writes\": bool, \"kind\"}]"},
                 "task": {"type": "string"},
                 "proof": {"type": "array", "items": {"type": "object"}, "description": "Evidence: {\"call\": id}, {\"command\": text}, {\"file\": path} or {\"url\", \"quote\"}"},
@@ -35,6 +35,9 @@ pub fn tool_def() -> ToolDef {
                 "topic": {"type": "string"},
                 "n": {"type": "integer"},
                 "hypotheses": {"type": "array", "items": {"type": "string"}},
+                "question": {"type": "string"},
+                "parent": {"type": "string", "description": "open_line: the line this one extends"},
+                "idea": {"type": "string", "description": "open_line: the brainstorm idea id it tests"},
                 "limit": {"type": "integer"}
             },
             "required": ["action"]
@@ -86,6 +89,7 @@ pub async fn board_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             }
         }
         "investigate" => dispatch::investigate(ctx, &org, input).await,
+        "aggregate" => super::aggregate::board_aggregate(ctx, &org, input).await,
         other => Err(anyhow!("unknown Board action '{other}'")),
     };
     let _ = crate::tools::persist_state(ctx);
@@ -97,7 +101,7 @@ pub async fn board_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 
 /// Whether a Board call waits on other agents (its slot is lent meanwhile).
 pub fn waits_on_agents(input: &Value) -> bool {
-    matches!(input.get("action").and_then(Value::as_str), Some("run" | "brainstorm" | "investigate"))
+    matches!(input.get("action").and_then(Value::as_str), Some("run" | "brainstorm" | "investigate" | "aggregate"))
 }
 
 fn view(org: &OrgState) -> String {
@@ -402,6 +406,33 @@ async fn cycle(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Strin
     if !gaps.is_empty() {
         j.push_str(&format!("\n## Success refused: gaps seen by Meccha\n{}\n", gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n")));
     }
+    // What the cycle measurably changed (information, not a verdict).
+    let mark = {
+        let guard = ctx.state.mission.lock().unwrap();
+        guard.as_ref().map(|m| super::progress::mark(m, merged_count(&tasks), dead_end_count(ctx, &dir)))
+    };
+    let progress = mark.as_ref().map(|to| super::progress::delta_line(org.mark.as_ref().unwrap_or(&super::progress::Mark::default()), to)).unwrap_or_default();
+    if !progress.is_empty() {
+        j.push_str(&format!("\n{progress}\n"));
+    }
+    if !org.compute.is_empty() {
+        j.push_str(&format!("{}\n", org.compute.line()));
+    }
+    // Confirmed critiques become a few lessons for the next workers.
+    let refuted: Vec<String> = crate::daemon::read_jsonl::<Value>(&dir.join("refuted.jsonl"))
+        .into_iter()
+        .filter(|v| v.get("cycle").and_then(Value::as_u64) == Some(n))
+        .filter_map(|v| v.get("hypothesis").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let instances = super::lessons::instances(&tasks, n, &since, &refuted);
+    let goal = ctx.state.mission.lock().unwrap().as_ref().map(|m| m.goal.clone()).unwrap_or_default();
+    let lessons = super::lessons::review_cycle(ctx, &dir, n, &goal, &instances).await;
+    if !lessons.is_empty() {
+        j.push_str("\n## Lessons drawn by the meta-review (for the next workers)\n");
+        for l in &lessons {
+            j.push_str(&format!("- {} {} (from {} instances)\n", l.id, l.text, l.instances.len()));
+        }
+    }
     j.push_str(&format!("\n## Steward's account (agent-claimed)\nVerdict asked: {verdict}\n\n{summary}\n"));
     if !next.is_empty() {
         j.push_str(&format!("\nNext: {next}\n"));
@@ -416,6 +447,8 @@ async fn cycle(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Strin
                 o.verdicts.remove(0);
             }
             o.cycle = n + 1;
+            o.progress = progress.clone();
+            o.mark = mark.clone();
         }
         m.ext.record("cycle", "agent", &format!("cycle {n}: {final_verdict} — {note}"));
         if final_verdict == "pivot" {
@@ -424,15 +457,26 @@ async fn cycle(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Strin
         m.touch();
     }
     crate::tools::persist_state(ctx)?;
+    let progress = if progress.is_empty() { String::new() } else { format!(" {progress}.") };
+    let lessons = if lessons.is_empty() { String::new() } else { format!(" {} new lesson{} for the workers.", lessons.len(), if lessons.len() == 1 { "" } else { "s" }) };
     Ok(match final_verdict.as_str() {
         "success" => format!("Cycle {n} ended: success. Meccha sees no gap (every criterion met, every oracle passing). Journal: {journal}. End your turn now; the independent audit runs before the mission is done."),
         "wrap-up" => format!("Cycle {n} ended: wrap-up ({}). Journal: {journal}. Start nothing new: finish what is in flight, record the evidence you have, then end your turn; Meccha writes the final report.", if tighten { "the user asked to tighten" } else { "the charter's budget is used up" }),
         _ => {
             ctx.state.org.request_shift();
             let refused = if gaps.is_empty() { String::new() } else { format!("Success refused, so this cycle continues: {}. ", gaps.join("; ")) };
-            format!("{refused}Cycle {n} ended: {final_verdict}. Journal: {journal}. Cycle {} starts now as a fresh shift: read the board, the ledger and that journal, then plan.", n + 1)
+            format!("{refused}Cycle {n} ended: {final_verdict}.{progress}{lessons} Journal: {journal}. Cycle {} starts now as a fresh shift: read the board, the ledger and that journal, then plan.", n + 1)
         }
     })
+}
+
+fn merged_count(tasks: &[board::Task]) -> usize {
+    tasks.iter().filter(|t| !t.merged.is_empty()).count()
+}
+
+fn dead_end_count(ctx: &ToolContext, dir: &Path) -> usize {
+    let _ = ctx;
+    crate::daemon::read_jsonl::<Value>(&dir.join(discovery::GRAVEYARD)).len() + crate::daemon::read_jsonl::<Value>(&dir.join("refuted.jsonl")).len()
 }
 
 fn require_discovery(org: &OrgState) -> Result<()> {
@@ -479,12 +523,22 @@ fn open_line(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String>
             g.reason
         );
     }
+    let parent = s(input, "parent");
+    let idea = match s(input, "idea") {
+        k if !k.is_empty() => k,
+        _ => super::ratings::match_idea(&org.path(), &format!("{name} {prediction} {experiment}"), threshold).unwrap_or_default(),
+    };
     let mut guard = ctx.state.mission.lock().unwrap();
     let m = guard.as_mut().ok_or_else(|| anyhow!("no mission"))?;
     if m.ext.lines.iter().any(|l| l.name.eq_ignore_ascii_case(&name) && l.status == "active") {
         bail!("a line named \"{name}\" is already open");
     }
+    if !parent.is_empty() && !m.ext.lines.iter().any(|l| l.name.eq_ignore_ascii_case(&parent)) {
+        bail!("'parent' names no line: \"{parent}\"");
+    }
     m.ext.lines.push(crate::mission::LineOfWork {
+        parent,
+        idea,
         name: name.clone(),
         prediction,
         budget: budget.clone(),
@@ -533,8 +587,27 @@ async fn record(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Stri
     let surprise = line.surprise();
     let verified_now = line.verified;
     let kill = line.kill.clone();
+    // A measured comparison between ideas: this line's score against every
+    // other verified, scored line testing a rated idea.
+    let (idea, own) = (line.idea.clone(), line.score);
+    let goal_max = m.ext.charter.as_ref().map(|c| c.metric_goal != "min").unwrap_or(true);
+    let rivals: Vec<(String, f64)> = if score.is_some() && !idea.is_empty() {
+        m.ext.lines.iter().filter(|l| l.verified && !l.idea.is_empty() && l.idea != idea && !l.name.eq_ignore_ascii_case(&name)).filter_map(|l| l.score.map(|s| (l.idea.clone(), s))).collect()
+    } else {
+        Vec::new()
+    };
     m.ext.record("line", "agent", &format!("line \"{name}\" result: {} · posterior {posterior:.2}{}", crate::tools::truncate_text(&result, 160), if verified_now { "" } else { " (unverified)" }));
     m.touch();
+    drop(guard);
+    let weight = ctx.runtime.loaded.settings.org.experiment_games();
+    let mut games = 0;
+    if let Some(own) = own {
+        for (rival, theirs) in &rivals {
+            let outcomes = super::ratings::record_experiment(&org.path(), &idea, rival, own, *theirs, goal_max, weight, org.cycle);
+            super::track::record_all(&ctx.cwd, outcomes);
+            games += 1;
+        }
+    }
     let mut out = format!(
         "Recorded for \"{name}\": prior → posterior {} ({}).",
         surprise.map(|s| format!("moved {s:.2}")).unwrap_or_default(),
@@ -542,6 +615,9 @@ async fn record(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Stri
     );
     if let Some(v) = score {
         out.push_str(&format!(" Meccha measured the metric: {v}."));
+    }
+    if games > 0 {
+        out.push_str(&format!(" The idea's rating now includes {games} measured comparison{} (they override judged ones).", if games == 1 { "" } else { "s" }));
     }
     if !problems.is_empty() {
         out.push_str(&format!(" Unconfirmed proof: {}.", problems.join("; ")));

@@ -258,12 +258,13 @@ pub enum CliCommand {
     /// Record a lesson, or turn a session into a reusable skill
     #[command(after_help = EVOLVE_EXAMPLES)]
     Evolve(EvolveArgs),
-    /// Rebuild Meccha from its source tree and reinstall it
+    /// Update Meccha to the latest release (downloads a prebuilt binary)
     #[command(after_help = UPDATE_EXAMPLES)]
     Update {
-        /// Meccha source directory [default: where this binary was built]
-        #[arg(long, value_name = "DIR")]
-        source: Option<PathBuf>,
+        /// Build from a source checkout instead of downloading [default DIR:
+        /// $MECCHA_SOURCE, else where this binary was built]
+        #[arg(long, value_name = "DIR", num_args = 0..=1)]
+        source: Option<Option<PathBuf>>,
     },
     /// Run missions in the background, without a terminal
     #[command(after_help = DAEMON_EXAMPLES)]
@@ -476,8 +477,12 @@ Examples:
 
 const UPDATE_EXAMPLES: &str = "\
 Examples:
-  meccha update                          Rebuild from the tree this binary came from
-  meccha update --source ~/src/meccha    Rebuild from another checkout";
+  meccha update                          Download and install the latest release
+  meccha update --source                 Build the checkout this binary came from
+  meccha update --source ~/src/meccha    Build another checkout
+
+The release is read from GitHub (set GITHUB_TOKEN to lift the API rate
+limit) or from MECCHA_UPDATE_URL when set.";
 
 const EVOLVE_EXAMPLES: &str = "\
 Examples:

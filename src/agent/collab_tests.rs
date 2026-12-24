@@ -1,0 +1,421 @@
+//! The collaboration mechanisms end to end against the mock model server:
+//! execution-first selection, the merge-gate reviewer, bounded
+//! falsification, aggregation, Consult. Requests are routed by a marker in
+//! their system prompt or first message, so concurrent runs each get their
+//! own script.
+
+use super::*;
+use crate::mock_server::{MockServer, Reply};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+fn tool(name: &str, input: Value) -> Reply {
+    Reply::Tool { name: name.into(), input }
+}
+
+fn text(t: &str) -> Reply {
+    Reply::Text(t.into())
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn repo_at(dir: &Path, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join(".gitignore"), ".meccha/\n.meccha-test/\n").unwrap();
+    for (path, body) in files {
+        std::fs::write(dir.join(path), body).unwrap();
+    }
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    repo_at(dir.path(), files);
+    dir
+}
+
+/// Route requests by marker; each marker's replies are served in order,
+/// the last one repeating.
+fn route(server: &MockServer, scripts: Vec<(&str, Vec<Reply>)>) -> Arc<Mutex<Vec<(String, String)>>> {
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut queues: HashMap<String, VecDeque<Reply>> = scripts.into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+    let keys: Vec<String> = queues.keys().cloned().collect();
+    let log = seen.clone();
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        let system = body.get("system").map(|s| s.to_string()).unwrap_or_default();
+        let first = body["messages"].get(0).map(|m| m.to_string()).unwrap_or_default();
+        let model = body["model"].as_str().unwrap_or("").to_string();
+        let key = keys.iter().find(|k| system.contains(k.as_str()) || first.contains(k.as_str()) || model == **k)?.clone();
+        log.lock().unwrap().push((key.clone(), body.to_string()));
+        let q = queues.get_mut(&key)?;
+        if q.len() > 1 { q.pop_front() } else { q.front().cloned() }
+    }));
+    seen
+}
+
+fn bodies_for(seen: &Arc<Mutex<Vec<(String, String)>>>, key: &str) -> Vec<String> {
+    seen.lock().unwrap().iter().filter(|(k, _)| k == key).map(|(_, b)| b.clone()).collect()
+}
+
+fn steward(dir: &Path, url: &str, org: crate::org::OrgSettings) -> Agent {
+    crate::daemon::notify::silence_for_tests();
+    let mut runtime = crate::tools::tests::test_runtime(dir, url, 200_000, usize::MAX);
+    {
+        let rt = Arc::get_mut(&mut runtime).expect("fresh runtime");
+        rt.unattended = true;
+        rt.loaded.settings.org = org;
+    }
+    let mut agent = Agent::build(
+        runtime.clone(),
+        runtime.permissions.clone(),
+        Arc::new(AppState::default()),
+        None,
+        format!("collab-test-{}", uuid::Uuid::new_v4().simple()),
+        dir.join(".meccha-test/session"),
+        Vec::new(),
+        Arc::new(crate::ui::DenyPrompter),
+        false,
+        0,
+        usize::MAX,
+        "You are the steward under test.".to_string(),
+        "test".to_string(),
+        None,
+        Vec::new(),
+    );
+    agent.max_turns = 14;
+    agent
+}
+
+fn results(agent: &Agent) -> Vec<(String, bool)> {
+    agent
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { content, is_error, .. } => Some((content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn org_of(agent: &Agent) -> crate::org::OrgState {
+    agent.state.mission.lock().unwrap().as_ref().and_then(|m| m.ext.org.clone()).expect("an organization")
+}
+
+/// A tool context on the mock server with a live mission whose charter has
+/// these oracles.
+fn ctx_with_mission(dir: &Path, url: &str, oracles: &[&str]) -> crate::tools::ToolContext {
+    let mut ctx = crate::tools::tests::test_context(dir);
+    ctx.runtime = crate::tools::tests::test_runtime(dir, url, 200_000, 20);
+    ctx.permissions = ctx.runtime.permissions.clone();
+    let mut m = crate::harness::Mission::new("Add a cache to the service");
+    m.ext.charter = Some(crate::mission::Charter { oracles: oracles.iter().map(|o| o.to_string()).collect(), ..Default::default() });
+    *ctx.state.mission.lock().unwrap() = Some(m);
+    ctx
+}
+
+fn store_question(worktrees: Vec<(String, String)>) -> crate::mission::PendingQuestion {
+    crate::mission::PendingQuestion {
+        id: "Q1".into(),
+        header: "Store".into(),
+        question: "Which store should the cache use?".into(),
+        options: vec![
+            crate::mission::QOption { label: "Postgres".into(), description: "the existing db".into(), reversible: Some(false) },
+            crate::mission::QOption { label: "SQLite".into(), description: "a local file".into(), reversible: Some(true) },
+        ],
+        default: "SQLite".into(),
+        worktrees,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn prepared_options_are_decided_by_the_charters_checks_before_any_adviser_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("opt-1"), dir.path().join("opt-2"));
+    repo_at(&a, &[("ok.txt", "ready\n")]);
+    repo_at(&b, &[("other.txt", "x\n")]);
+    let server = MockServer::start(vec![text("CHOICE: SQLite\nWHY: never asked")]).await;
+    let ctx = ctx_with_mission(dir.path(), &server.url, &["test -e ok.txt"]);
+    let q = store_question(vec![("Postgres".into(), a.to_string_lossy().to_string()), ("SQLite".into(), b.to_string_lossy().to_string())]);
+    let record = crate::mission::collective::decide(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
+    assert_eq!((record.method.as_str(), record.decision.as_str()), ("evidence", "Postgres"), "{}", record.judge);
+    assert!(record.votes.is_empty(), "no adviser ran");
+    assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no model call at all");
+    assert_eq!(record.readout, vec!["oracle `test -e ok.txt`: Postgres pass · SQLite FAIL".to_string()]);
+    assert!(record.judge.contains("Postgres beat SQLite"), "{}", record.judge);
+}
+
+#[tokio::test]
+async fn when_the_checks_tie_blind_distinguishers_propose_a_command_meccha_runs_in_each_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("opt-1"), dir.path().join("opt-2"));
+    repo_at(&a, &[("ok.txt", "x\n"), ("impl.txt", "fast\n")]);
+    repo_at(&b, &[("ok.txt", "x\n"), ("impl.txt", "fast\nfast\nfast\n")]);
+    let server = MockServer::start(vec![text("unrouted")]).await;
+    let seen = route(
+        &server,
+        vec![
+            ("distinguisher 1 of 2", vec![text("COMMAND: `grep -c fast impl.txt`\nBETTER: higher\nWHY: more fast paths")]),
+            ("distinguisher 2 of 2", vec![text("COMMAND: `rm -rf /`\nBETTER: exit 0")]),
+        ],
+    );
+    let ctx = ctx_with_mission(dir.path(), &server.url, &["test -e ok.txt"]);
+    // Only plain read-only commands may run without asking.
+    ctx.permissions.set_mode(crate::config::PermissionMode::Default);
+    let q = store_question(vec![("Postgres".into(), a.to_string_lossy().to_string()), ("SQLite".into(), b.to_string_lossy().to_string())]);
+    let record = crate::mission::collective::decide(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
+    assert_eq!((record.method.as_str(), record.decision.as_str()), ("evidence", "SQLite"), "{} {:?}", record.judge, record.readout);
+    assert!(record.readout.iter().any(|r| r.contains("(same everywhere: dropped)")), "the oracle could not split them: {:?}", record.readout);
+    assert!(record.readout.iter().any(|r| r.starts_with("distinguishing command `grep -c fast impl.txt`")), "{:?}", record.readout);
+    assert!(!record.readout.iter().any(|r| r.contains("rm -rf")), "an unsafe proposal is never run");
+    // Each distinguisher saw both directories and not the other's command.
+    for key in ["distinguisher 1 of 2", "distinguisher 2 of 2"] {
+        let bodies = bodies_for(&seen, key);
+        assert!(!bodies.is_empty() && bodies.iter().all(|b| b.contains("opt-1") && b.contains("opt-2")));
+    }
+    assert!(!bodies_for(&seen, "distinguisher 2 of 2").iter().any(|b| b.contains("grep -c fast")));
+    let track = crate::org::track::load(dir.path());
+    assert_eq!(crate::org::track::counts(&track, "test", crate::org::track::role::DISTINGUISHER), (1, 0));
+}
+
+#[tokio::test]
+async fn a_reviewers_confirmed_finding_sends_the_task_back_and_the_next_attempt_fixes_it() {
+    let dir = repo(&[("README.md", "# project\n")]);
+    let root = dir.path();
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"goal": "Write the alpha file", "criteria": [{"text": "alpha.txt says alpha"}], "charter": {"mode": "organized", "oracles": ["test -e alpha.txt"]}})),
+        tool("Board", json!({"action": "post", "tasks": [{"title": "Write alpha", "detail": "alpha.txt with the word alpha", "writes": true, "scope": ["alpha.txt"]}]})),
+        tool("Board", json!({"action": "run"})),
+        tool("Board", json!({"action": "run"})),
+        text("Alpha is merged."),
+    ])
+    .await;
+    let seen = route(
+        &server,
+        vec![
+            (
+                "Assigned task: T1 ",
+                vec![
+                    tool("Write", json!({"file_path": "alpha.txt", "content": "alpah\n"})),
+                    tool("Talk", json!({"action": "post", "handoff": {"did": "wrote alpha.txt"}})),
+                    text("T1 done."),
+                    tool("Write", json!({"file_path": "alpha.txt", "content": "alpha\n"})),
+                    tool("Talk", json!({"action": "post", "handoff": {"did": "fixed the spelling"}})),
+                    text("T1 fixed."),
+                ],
+            ),
+            (
+                "Assigned task: Reviewer of T1",
+                vec![
+                    text("FINDING: alpha.txt misspells the word | HUNK: alpha.txt:1 | REPRO: `grep -q alpha alpha.txt`\nFINDING: the file could use a header | HUNK: alpha.txt:1"),
+                    text("NO FINDINGS"),
+                ],
+            ),
+        ],
+    );
+    let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), contract: Some(false), ..Default::default() });
+    let _ = agent.run_turn("Write the alpha file", &None).await;
+    let r = results(&agent);
+    let first = r.iter().find(|(t, _)| t.contains("T1 re-queued · review:")).map(|(t, _)| t.clone()).expect("the first run was sent back");
+    assert!(first.contains("misspells") && first.contains("fails when Meccha runs it"), "{first}");
+    assert_eq!(first.matches("T1 re-queued").count() + first.matches("T1 done ·").count(), 1, "not re-run within the same Board run: {first}");
+    let org = org_of(&agent);
+    let t1 = crate::org::board::get(&org.path(), "T1").unwrap();
+    assert_eq!(t1.status, "done", "{t1:?}");
+    assert!(!t1.merged.is_empty() && t1.findings.is_empty(), "{t1:?}");
+    assert_eq!(std::fs::read_to_string(root.join("alpha.txt")).unwrap(), "alpha\n");
+    // The second worker was told what the reviewer found, with Meccha's
+    // confirmation; the opinion-only finding stayed advisory.
+    let worker = bodies_for(&seen, "Assigned task: T1 ");
+    let blocking: Vec<&str> = worker.iter().filter_map(|b| b.split("reviewer found these").nth(1)).map(|rest| rest.split("\\n\\n").next().unwrap_or(rest)).collect();
+    assert!(blocking.iter().any(|s| s.contains("misspells")), "the next attempt saw the finding");
+    assert!(!blocking.iter().any(|s| s.contains("could use a header")), "the opinion-only finding stayed advisory");
+    // The advisory one reached the next attempt as a finding on Talk.
+    assert!(worker.iter().any(|b| b.contains("<findings>") && b.contains("could use a header")), "advisory findings go to the findings board");
+    // The reviewer never had write tools.
+    for b in bodies_for(&seen, "Assigned task: Reviewer of T1") {
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let tools: Vec<&str> = v["tools"].as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect()).unwrap_or_default();
+        assert!(!tools.iter().any(|t| matches!(*t, "Write" | "Edit" | "MultiEdit")), "{tools:?}");
+    }
+    let track = crate::org::track::load(root);
+    assert_eq!(crate::org::track::counts(&track, "test", crate::org::track::role::REVIEWER), (1, 0));
+}
+
+#[tokio::test]
+async fn investigations_get_one_falsification_round_decided_by_the_checks_meccha_runs() {
+    let dir = repo(&[("cache.txt", ""), ("lexer.rs", "fn lex() { fast_loop() }\n")]);
+    let root = dir.path();
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"goal": "Find why parsing is slow", "charter": {"mode": "organized"}})),
+        tool("Board", json!({"action": "investigate", "hypotheses": ["H-ALPHA the cache is never filled", "H-BETA the lexer loop is slow"]})),
+        text("Noted."),
+    ])
+    .await;
+    let seen = route(
+        &server,
+        vec![
+            ("Assigned task: Investigator 1 of 2", vec![text("FOR: ADVOCATE-CASE-ONE\nVERDICT: supported\nPREDICTION: the cache file is empty | CHECK: `test ! -s cache.txt` | EXPECT: exit 0")]),
+            ("Assigned task: Investigator 2 of 2", vec![text("FOR: ADVOCATE-CASE-TWO\nVERDICT: supported\nPREDICTION: the lexer has a slow loop | AT: lexer.rs:1 | QUOTE: \"slow_loop\"")]),
+            ("Assigned task: Falsifier 1 of 2", vec![text("NONE")]),
+            ("Assigned task: Falsifier 2 of 2", vec![text("REFUTE: P1 | CHECK: `grep -q fast_loop lexer.rs` | EXPECT: exit 0")]),
+        ],
+    );
+    let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), contract: Some(false), ..Default::default() });
+    agent.max_turns = 4;
+    let _ = agent.run_turn("Find why parsing is slow", &None).await;
+    let r = results(&agent);
+    let out = r.iter().find(|(t, _)| t.contains("Competing hypotheses")).map(|(t, _)| t.clone()).expect("an investigation");
+    let alpha = out.find("1. H-ALPHA").expect("H-ALPHA ranks first");
+    let beta = out.find("2. H-BETA").expect("H-BETA second");
+    assert!(alpha < beta);
+    assert!(out.contains("1 of 1 predictions held, 0 refuted") && out.contains("0 of 1 predictions held, 1 refuted · dead end"), "{out}");
+    // The falsifier saw the hypothesis and its predictions, not the case.
+    let falsifier = bodies_for(&seen, "Assigned task: Falsifier 2 of 2");
+    assert!(falsifier.iter().any(|b| b.contains("P1: the lexer has a slow loop")));
+    assert!(!falsifier.iter().any(|b| b.contains("ADVOCATE-CASE-TWO") || b.contains("ADVOCATE-CASE-ONE")));
+    // The refuted hypothesis is a dead end, kept for later.
+    let dead = crate::memory::registers::dead_ends(&crate::memory::project_root(root));
+    assert!(dead.iter().any(|d| d.tried.contains("H-BETA")), "{dead:?}");
+    let org = org_of(&agent);
+    assert!(std::fs::read_to_string(org.path().join("refuted.jsonl")).unwrap().contains("H-BETA"));
+    let track = crate::org::track::load(root);
+    assert_eq!(crate::org::track::counts(&track, "test", crate::org::track::role::ADVOCATE), (1, 1));
+    assert_eq!(crate::org::track::counts(&track, "test", crate::org::track::role::FALSIFIER), (1, 0));
+}
+
+#[tokio::test]
+async fn a_question_nothing_can_run_is_answered_by_aggregating_independent_drafts() {
+    let dir = repo(&[("README.md", "# project\n")]);
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"goal": "Speed up the build", "charter": {"mode": "organized"}})),
+        tool("Board", json!({"action": "aggregate", "question": "Why is the build slow?"})),
+        text("Noted."),
+    ])
+    .await;
+    let seen = route(
+        &server,
+        vec![
+            ("draft 1 of 3", vec![text("DRAFT-ONE the linker")]),
+            ("draft 2 of 3", vec![text("DRAFT-TWO debug info")]),
+            ("draft 3 of 3", vec![text("DRAFT-THREE proc macros")]),
+            ("aggregating independent drafts", vec![text("RECOMBINED the linker on debug info")]),
+            ("most consistent with the others", vec![text("PICK: 1\nWHY: the others agree")]),
+        ],
+    );
+    let mut agent = steward(dir.path(), &server.url, crate::org::OrgSettings { maintenance: Some(false), contract: Some(false), ..Default::default() });
+    agent.max_turns = 4;
+    let _ = agent.run_turn("Speed up the build", &None).await;
+    let out = results(&agent).into_iter().find(|(t, _)| t.contains("Aggregated from")).map(|(t, _)| t).expect("an answer");
+    assert!(out.contains("RECOMBINED the linker on debug info"), "{out}");
+    // Drafts never saw each other; each aggregator saw a subset of two.
+    for (i, key) in ["draft 1 of 3", "draft 2 of 3", "draft 3 of 3"].iter().enumerate() {
+        for b in bodies_for(&seen, key) {
+            for (j, marker) in ["DRAFT-ONE", "DRAFT-TWO", "DRAFT-THREE"].iter().enumerate() {
+                assert!(i == j || !b.contains(marker), "{key} saw {marker}");
+            }
+        }
+    }
+    let agg = bodies_for(&seen, "aggregating independent drafts");
+    assert_eq!(agg.len(), 3);
+    assert!(agg.iter().all(|b| ["DRAFT-ONE", "DRAFT-TWO", "DRAFT-THREE"].iter().filter(|m| b.contains(*m)).count() == 2));
+}
+
+fn consult_agent(dir: &Path, url: &str, consult: Option<&str>) -> Agent {
+    crate::daemon::notify::silence_for_tests();
+    let mut runtime = crate::tools::tests::test_runtime(dir, url, 200_000, usize::MAX);
+    Arc::get_mut(&mut runtime).unwrap().loaded.settings.models.consult = consult.map(str::to_string);
+    let mut agent = Agent::build(
+        runtime.clone(),
+        runtime.permissions.clone(),
+        Arc::new(AppState::default()),
+        None,
+        format!("consult-test-{}", uuid::Uuid::new_v4().simple()),
+        dir.join(".meccha-test/session"),
+        Vec::new(),
+        Arc::new(crate::ui::DenyPrompter),
+        false,
+        0,
+        usize::MAX,
+        "You are a test agent.".to_string(),
+        "test".to_string(),
+        None,
+        Vec::new(),
+    );
+    agent.max_turns = 4;
+    agent
+}
+
+#[tokio::test]
+async fn consult_exists_only_with_a_different_model_and_sends_the_conversation_as_its_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![tool("Consult", json!({"question": "Is the lexer or the parser wrong?"})), text("Following the advice.")]).await;
+    let seen = route(&server, vec![("big-model", vec![text("CONSULT-ANSWER: the lexer")])]);
+    let mut agent = consult_agent(dir.path(), &server.url, Some("big-model"));
+    let _ = agent.run_turn("PARSER-BUG-MARKER fix the parser", &None).await;
+    let bodies = server.bodies.lock().unwrap().clone();
+    let main_tools: Vec<String> = bodies[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+    assert!(main_tools.iter().any(|t| t == "Consult"));
+    let consulted = bodies_for(&seen, "big-model");
+    assert_eq!(consulted.len(), 1);
+    let c: Value = serde_json::from_str(&consulted[0]).unwrap();
+    assert!(c.get("tools").is_none() || c["tools"].as_array().is_some_and(|a| a.is_empty()), "the consult has no tools");
+    assert!(consulted[0].contains("PARSER-BUG-MARKER") && consulted[0].contains("Is the lexer or the parser wrong?"), "it sees the caller's conversation");
+    assert!(results(&agent).iter().any(|(t, e)| !e && t.contains("CONSULT-ANSWER: the lexer")));
+    // Without a consult model, or with the session's own, there is no tool.
+    for consult in [None, Some("test")] {
+        let server = MockServer::start(vec![text("ok")]).await;
+        let mut agent = consult_agent(dir.path(), &server.url, consult);
+        let _ = agent.run_turn("hello", &None).await;
+        let body = server.bodies.lock().unwrap()[0].clone();
+        assert!(!body["tools"].as_array().unwrap().iter().any(|t| t["name"] == "Consult"), "{consult:?}");
+    }
+}
+
+#[tokio::test]
+async fn measured_results_of_lines_become_rating_games_that_outweigh_the_judges() {
+    let dir = repo(&[("README.md", "# project\n"), ("score.txt", "score 5\n")]);
+    let root = dir.path();
+    let line = |name: &str, idea: &str, parent: &str| {
+        json!({"action": "open_line", "name": name, "prediction": format!("{name} raises the score"), "budget": "1h", "kill": "no gain", "experiment": "run the bench", "prior": 0.5, "idea": idea, "parent": parent})
+    };
+    let server = MockServer::start(vec![
+        tool("GoalUpdate", json!({"goal": "Raise the score", "charter": {"mode": "discovery", "metric": "cat score.txt"}})),
+        tool("Board", line("line-a", "IA", "")),
+        tool("Board", json!({"action": "record", "name": "line-a", "result": "score 5", "posterior": 0.4, "proof": [{"file": "README.md"}]})),
+        tool("Bash", json!({"command": "echo 'score 9' > score.txt"})),
+        tool("Board", line("line-b", "IB", "no-such-line")),
+        tool("Board", line("line-b", "IB", "line-a")),
+        tool("Board", json!({"action": "record", "name": "line-b", "result": "score 9", "posterior": 0.8, "proof": [{"file": "README.md"}]})),
+        text("Two lines measured."),
+    ])
+    .await;
+    let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
+    agent.max_turns = 9;
+    let _ = agent.run_turn("Raise the score", &None).await;
+    let r = results(&agent);
+    assert!(r.iter().any(|(t, e)| *e && t.contains("'parent' names no line")), "{r:?}");
+    let recorded = r.iter().filter(|(t, _)| t.starts_with("Recorded for \"line-b\"")).map(|(t, _)| t.clone()).next().expect("line-b recorded");
+    assert!(recorded.contains("measured the metric: 9") && recorded.contains("1 measured comparison"), "{recorded}");
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    let b = mission.ext.lines.iter().find(|l| l.name == "line-b").unwrap();
+    assert_eq!((b.parent.as_str(), b.idea.as_str()), ("line-a", "IB"));
+    let org = mission.ext.org.clone().unwrap();
+    let records = crate::org::ratings::load(&org.path());
+    assert!(
+        records.iter().any(|r| matches!(r, crate::org::ratings::Record::Game { a, b, score, weight, source, .. } if a == "IB" && b == "IA" && *score == 1.0 && *weight == 5.0 && source == "experiment")),
+        "{records:?}"
+    );
+    // The steward's context suggests which line to extend next.
+    let context = agent.turn_context();
+    assert!(context.contains("Line to extend next"), "{context}");
+}

@@ -95,6 +95,17 @@ pub fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>> {
     Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
+/// The branch's diff against where it left `base` (no colour, no
+/// external diff driver).
+pub fn diff(dir: &Path, base: &str) -> Result<String> {
+    git(dir, &["-c", "diff.external=", "diff", "--no-color", "--no-ext-diff", &format!("{base}...HEAD")])
+}
+
+/// Files git tracks in `dir` (empty outside git).
+pub fn tracked_files(dir: &Path) -> Vec<String> {
+    git(dir, &["ls-files"]).map(|o| o.lines().map(str::to_string).collect()).unwrap_or_default()
+}
+
 /// Rebase the worktree's branch onto `base`. On conflict the rebase is
 /// aborted and the conflicting files are returned.
 pub fn rebase(dir: &Path, base: &str) -> std::result::Result<(), Vec<String>> {

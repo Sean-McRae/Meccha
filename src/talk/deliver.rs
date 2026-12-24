@@ -125,21 +125,25 @@ pub fn inbox_block(store: &Store, who: &str, items: &[InboxItem]) -> String {
 /// in your scope (one-way; no reply expected).
 pub fn findings_block(items: &[InboxItem]) -> String {
     let mut out = String::from("<findings>\nFacts other agents found about files in your scope (agent-claimed; check before relying on them):\n");
-    for i in items {
-        if let Some(Data::Finding { kind, paths, evidence, untrusted }) = &i.msg.data {
-            out.push_str(&format!(
-                "- m{} {kind} · {} · @{}{}{}: {}\n",
-                i.msg.id,
-                paths.join(", "),
-                i.msg.author,
-                if evidence.is_empty() { String::new() } else { format!(" · evidence {}", evidence.join(", ")) },
-                if *untrusted { " · untrusted source" } else { "" },
-                escape_inline(&i.msg.text)
-            ));
-        }
+    for i in items.iter().filter(|i| matches!(i.msg.data, Some(Data::Finding { .. }))) {
+        out.push_str(&format!("- {}\n", finding_line(&i.msg)));
     }
     out.push_str("</findings>");
     out
+}
+
+/// One finding on one line: id, kind, paths, author, evidence, text.
+pub fn finding_line(m: &Message) -> String {
+    let Some(Data::Finding { kind, paths, evidence, untrusted }) = &m.data else { return escape_inline(&m.text) };
+    format!(
+        "m{} {kind} · {} · @{}{}{}: {}",
+        m.id,
+        paths.join(", "),
+        m.author,
+        if evidence.is_empty() { String::new() } else { format!(" · evidence {}", evidence.join(", ")) },
+        if *untrusted { " · untrusted source" } else { "" },
+        escape_inline(&m.text)
+    )
 }
 
 // ───────────────────────────── waking and spawning ─────────────────────────────

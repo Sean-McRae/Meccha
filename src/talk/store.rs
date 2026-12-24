@@ -724,7 +724,10 @@ impl Store {
     pub fn wants_run(&self, who: &str) -> bool {
         self.read(|f| {
             f.inbox(who, false).iter().any(|i| {
-                i.for_you() || matches!(i.msg.data, Some(Data::Steer | Data::Answer { .. })) || i.reasons.contains(&Reason::Started)
+                // A finding alone is a one-way fact: it waits for the
+                // reader's next run instead of starting one.
+                let only_finding = i.reasons.iter().all(|r| *r == Reason::Finding) && matches!(i.msg.data, Some(Data::Finding { .. }));
+                (i.for_you() && !only_finding) || matches!(i.msg.data, Some(Data::Steer | Data::Answer { .. })) || i.reasons.contains(&Reason::Started)
             } && f.deliveries.get(&(who.to_string(), i.msg.id)).map(|d| d.runs.len()).unwrap_or(0) < MAX_RUNS)
         })
     }
@@ -958,6 +961,13 @@ pub fn resolve_mentions(f: &Folded, author: &str, to: &[String], text: &str) -> 
         let members = expand(f, author, &name);
         if members.is_empty() {
             if explicit {
+                // A name not on the store yet stays addressed: it gets the
+                // message when it joins (a worker whose run has not started,
+                // an outside agent joining later). Broadcast words never.
+                let can_join = !name.contains(char::is_whitespace) && !super::is_group_word(&name) && name != "my-workers";
+                if can_join && name != author && !out.contains(&name) {
+                    out.push(name.clone());
+                }
                 unknown.push(name);
             }
             continue;
