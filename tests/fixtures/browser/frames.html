@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frames host</title>
+<iframe id="f" width="400" height="200" style="position:absolute;left:50px;top:50px"></iframe>
+<script>
+// src comes from ?child=<url> so the test can point at a different-origin server
+document.getElementById('f').src = new URLSearchParams(location.search).get('child') || 'frame_child.html';
+</script>
