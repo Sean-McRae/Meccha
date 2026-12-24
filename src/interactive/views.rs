@@ -1454,7 +1454,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
     let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
-    let window = agent.runtime.context_window.max(1);
+    let window = agent.runtime.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);
     let model_listed = models

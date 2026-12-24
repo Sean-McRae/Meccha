@@ -1,0 +1,4 @@
+# args: {"command": "ls", "timeout": 5}
+# repaired: trailing_comma
+---
+{"command": "ls", "timeout": 5,}

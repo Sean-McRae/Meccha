@@ -1,0 +1,4 @@
+# name: Bash
+# args: {"command": "make"}
+---
+<tool_call name="Bash"><arg key="command">make</arg></tool_call>

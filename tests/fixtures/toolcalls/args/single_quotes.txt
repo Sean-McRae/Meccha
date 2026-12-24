@@ -1,0 +1,4 @@
+# args: {"command": "ls"}
+# repaired: single_quotes
+---
+{'command': 'ls'}

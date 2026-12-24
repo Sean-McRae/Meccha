@@ -113,7 +113,7 @@ pub fn is_outage(err: &ProviderError) -> bool {
     match err {
         ProviderError::Connect(_) | ProviderError::Network(_) | ProviderError::Stream(_) => true,
         ProviderError::Http { status, .. } => *status >= 500,
-        ProviderError::Invalid(_) => false,
+        ProviderError::Invalid(_) | ProviderError::Overflow { .. } => false,
     }
 }
 

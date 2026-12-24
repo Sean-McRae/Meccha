@@ -44,7 +44,7 @@ const GLOB_PAGE: usize = 500;
 /// inline for this context window (so its output is never spilled to a
 /// file and previewed instead), within `cap`, leaving room for the footer.
 fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
-    crate::compaction::inline_output_limit(ctx.runtime.context_window).min(cap).saturating_sub(400).max(1_000)
+    ctx.runtime.inline_output_limit().min(cap).saturating_sub(400).max(1_000)
 }
 
 /// `line`, cut to `max` characters with a note saying how long it was.

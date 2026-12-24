@@ -1010,7 +1010,7 @@ pub(crate) async fn handle_slash(
         }
         "status" => {
             let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
-            let window = agent.runtime.context_window.max(1);
+            let window = agent.runtime.window().max(1);
             let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
             let mode = agent.permissions.current_mode();
             let sub_count = agent.state.subagents.lock().unwrap().len();
@@ -1066,6 +1066,7 @@ pub(crate) async fn handle_slash(
             if sub_count > 0 {
                 rows.push(("subagents", format!("{sub_count} · /subagents to browse")));
             }
+            rows.push(("adaptivity", model_adaptivity_line(agent)));
             if theme::active_theme_name() != "default" {
                 rows.push(("theme", theme::theme_display()));
             }
@@ -1317,7 +1318,7 @@ pub(crate) async fn handle_slash(
         "context" => {
             let system_prompt = agent.effective_system_prompt();
             let estimate = estimate_tokens(&system_prompt, &agent.messages);
-            let window = agent.runtime.context_window.max(1);
+            let window = agent.runtime.window().max(1);
             let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
             out_heading("Context", color);
             let mut rows: Vec<(&str, String)> = vec![
@@ -1901,6 +1902,34 @@ pub(crate) async fn handle_slash(
         }
     }
     Ok(false)
+}
+
+
+/// `/status`'s model line: the profile's server and window basis, the
+/// prompt tier, effort, and prompt-cache health.
+fn model_adaptivity_line(agent: &crate::agent::Agent) -> String {
+    let models = &agent.runtime.provider.models;
+    let resolved = models.resolve(&agent.model);
+    let p = &resolved.profile;
+    let plan = &agent.runtime.plan;
+    let mut parts = vec![p.server.clone().unwrap_or_else(|| "server not recognized".to_string())];
+    parts.push(format!("window {}", p.limits.window_basis()));
+    if !plan.tier.name().is_empty() {
+        parts.push(format!("tier {}", plan.tier.name()));
+    }
+    if let Some(effort) = plan.effort {
+        parts.push(format!("effort {}", effort.as_str()));
+    }
+    if let Some(cache) = models.cache_status(&agent.model).filter(|c| c.reports_cache && c.last_expected > 0) {
+        let share = (cache.last_reported as f64 / cache.last_expected as f64 * 100.0).round().min(100.0);
+        parts.push(format!("cache {share}% of expected"));
+    }
+    let rejected = models.rejected();
+    if !rejected.is_empty() {
+        parts.push(format!("refused {}", rejected.join(", ")));
+    }
+    parts.push("meccha doctor --model for details".to_string());
+    parts.join(" · ")
 }
 
 #[cfg(test)]

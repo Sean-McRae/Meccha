@@ -227,7 +227,7 @@ fn save_full_output(ctx: &ToolContext, output: &str) -> Option<std::path::PathBu
 /// Most characters of command output returned inline: what the agent keeps
 /// inline for this context window, at most 30,000.
 fn inline_budget(ctx: &ToolContext) -> usize {
-    crate::compaction::inline_output_limit(ctx.runtime.context_window).min(30_000).saturating_sub(600).max(2_000)
+    ctx.runtime.inline_output_limit().min(30_000).saturating_sub(600).max(2_000)
 }
 
 /// The signal that ended a process, if one did.

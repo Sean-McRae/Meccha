@@ -1953,6 +1953,9 @@ pub(crate) mod tests {
         let mut provider = ProviderClient::new(provider_config.clone()).unwrap();
         provider.retry.base_delay = std::time::Duration::from_millis(5);
         provider.retry.max_delay = std::time::Duration::from_millis(20);
+        // The tier follows the window, as at a real session start.
+        let resolved = provider.models.resolve("test");
+        let (plan, _) = crate::models::session::fit(resolved, context_window, 1.0, "test", &builtin_tool_defs());
         let loaded = LoadedContext {
             settings: Default::default(),
             memory: String::new(),
@@ -2001,6 +2004,7 @@ pub(crate) mod tests {
             session_start_context: None,
             add_dirs: vec![],
             initial_permission_mode: PermissionMode::BypassPermissions,
+            plan: Arc::new(plan),
         })
     }
 

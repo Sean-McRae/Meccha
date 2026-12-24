@@ -1,0 +1,117 @@
+{
+  "cache_prompt": true,
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "id_slot": 1,
+  "max_tokens": 4096,
+  "messages": [
+    {
+      "content": "You are Meccha.",
+      "role": "system"
+    },
+    {
+      "content": "first task",
+      "role": "user"
+    },
+    {
+      "content": "done",
+      "reasoning_content": "old reasoning",
+      "role": "assistant"
+    },
+    {
+      "content": "second task",
+      "role": "user"
+    },
+    {
+      "content": null,
+      "reasoning_content": "current reasoning",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"a.rs\"}",
+            "name": "Read"
+          },
+          "id": "nfMYw5KVK",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "fn main() {}",
+      "role": "tool",
+      "tool_call_id": "nfMYw5KVK"
+    },
+    {
+      "content": "<think>\nrun it\n</think>\n\nRunning it.",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"command\":\"cargo run\"}",
+            "name": "Bash"
+          },
+          "id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "ok",
+      "role": "tool",
+      "tool_call_id": "toolu_01AbCdEfGhIjKlMnOpQrStUv"
+    }
+  ],
+  "min_p": 0.0,
+  "model": "/models/Qwen3-30B-A3B-Q4_K_M.gguf",
+  "parallel_tool_calls": true,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "temperature": 0.6,
+  "tools": [
+    {
+      "function": {
+        "description": "Read a file. Returns its lines.",
+        "name": "Read",
+        "parameters": {
+          "properties": {
+            "file_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run a shell command.",
+        "name": "Bash",
+        "parameters": {
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ],
+  "top_k": 20,
+  "top_p": 0.95
+}

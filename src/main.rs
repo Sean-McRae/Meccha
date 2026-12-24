@@ -78,7 +78,7 @@ fn split_tool_patterns(values: &[String]) -> Vec<String> {
     out
 }
 
-async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
+async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Prepared> {
     let process_cwd = std::env::current_dir().context("getting current directory")?;
     let cwd = resolve_cwd(cli)?;
     // Auxiliary CLI paths are relative to the directory the user invoked
@@ -95,7 +95,16 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         .map(|p| resolve_user_path(&p.to_string_lossy(), &process_cwd))
         .collect();
 
-    let resolved = resolve_provider(&provider_overrides(cli))?;
+    let mut resolved = resolve_provider(&provider_overrides(cli))?;
+    if let Some(effort) = &cli.effort {
+        let Some(level) = meccha::models::Effort::parse(effort) else {
+            return Err(anyhow!("--effort takes off, low, medium, high or max, not '{effort}'"));
+        };
+        // As a profile patch: it outranks MECCHA_EFFORT and the config file.
+        let mut patch = resolved.config.profile.take().filter(|p| p.is_object()).unwrap_or_else(|| json!({}));
+        patch["effort"]["default"] = json!(level.as_str());
+        resolved.config.profile = Some(patch);
+    }
     meccha::render::set_key_env(resolved.config.key_env_name());
     let app: AppConfigFile = load_app_config().unwrap_or_default();
 
@@ -122,19 +131,26 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         mcp_configs: cli.mcp_configs.clone(),
         bare: cli.bare,
     });
-    let mcp = Arc::new(McpManager::connect_all(&loaded.mcp_servers, &cwd).await);
-    loaded.warnings.extend(mcp.warnings.clone());
-
     let model = cli
         .model
         .clone()
         .or_else(|| loaded.settings.model.clone())
         .unwrap_or_else(|| resolved.config.model.clone());
+    let provider = ProviderClient::new(resolved.config.clone())?;
+    // The passive model probe (model list, server props; cached a few
+    // minutes) runs while MCP servers connect.
+    let (mcp, _) = tokio::join!(McpManager::connect_all(&loaded.mcp_servers, &cwd), async {
+        if probe_model {
+            meccha::models::session::probe(&provider, &model).await;
+        }
+    });
+    let mcp = Arc::new(mcp);
+    loaded.warnings.extend(mcp.warnings.clone());
     let small_model = cli
         .small_model
         .clone()
         .or_else(|| resolved.config.small_model.clone());
-    let max_tokens = cli.max_tokens.unwrap_or(resolved.config.max_tokens).max(1);
+    let explicit_max_tokens = cli.max_tokens.or(Some(resolved.config.max_tokens)).filter(|m| *m > 0);
     let auto_verify = if cli.no_auto_verify {
         false
     } else if cli.auto_verify {
@@ -304,16 +320,19 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         memory_extra: hook_context.as_deref(),
     });
     let agents = loaded.agents.clone();
-    let provider = ProviderClient::new(resolved.config.clone())?;
+    let mut tool_defs = meccha::tools::builtin_tool_defs();
+    tool_defs.extend(mcp.tool_defs());
+    let start = meccha::models::session::plan(&provider, &model, explicit_max_tokens, &system_prompt, &tool_defs);
+    let system_prompt = start.system_prompt;
     let runtime = Arc::new(Runtime {
         provider,
         provider_source: resolved.source.clone(),
-        server_version: None,
+        server_version: start.server_version,
         model: model.clone(),
         small_model,
         fallback_model: cli.fallback_model.clone().or(app.fallback_model.clone()),
-        max_tokens,
-        context_window: resolved.config.context_window,
+        max_tokens: start.max_tokens,
+        context_window: start.plan.window,
         cwd: cwd.clone(),
         config_dir: config_dir(),
         loaded,
@@ -333,6 +352,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         session_start_context: hook_context,
         add_dirs,
         initial_permission_mode: mode,
+        plan: start.plan,
     });
 
     Ok(Prepared {
@@ -512,12 +532,10 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
 
 fn provider_rows(summary: &Value) -> Vec<(&'static str, String)> {
     let s = |k: &str| summary.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let n = |k: &str| {
-        summary
-            .get(k)
-            .and_then(|v| v.as_u64())
-            .map(|v| theme::format_number(v as usize))
-            .unwrap_or_else(|| "—".to_string())
+    let n = |k: &str| match summary.get(k) {
+        Some(Value::Number(v)) => v.as_u64().map(|v| theme::format_number(v as usize)).unwrap_or_else(|| v.to_string()),
+        Some(Value::String(v)) if !v.is_empty() => v.clone(),
+        _ => "—".to_string(),
     };
     let auth = match s("auth").as_str() {
         "configured" => "API key set".to_string(),
@@ -1087,6 +1105,52 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             "{}",
             theme::status_err(&format!("Not ready · {} failed", plural(failed.max(1), "check")), color)
         );
+    }
+    Ok(ok)
+}
+
+/// `meccha doctor --model`: the resolved model profile with the source of
+/// each setting, the probe, the tier, and what earlier sessions observed;
+/// `--probe` adds short live tests, `--reset-ledger` forgets observations.
+async fn run_doctor_model(prepared: &Prepared, probe: bool, reset_ledger: bool, json_out: bool, color: bool) -> Result<bool> {
+    let runtime = &prepared.runtime;
+    let provider = &runtime.provider;
+    if reset_ledger {
+        let removed = meccha::models::ledger::reset(provider.models.base_url(), Some(&runtime.model));
+        if !json_out {
+            println!("  {}", cli_out::muted(&format!("Forgot {removed} ledger file{} for {}", if removed == 1 { "" } else { "s" }, runtime.model), color));
+        }
+    }
+    let (rows, mut report) = meccha::models::doctor::report(runtime);
+    let ok = provider.models.probe_report().map(|p| p.listed).unwrap_or(true);
+    let mut findings = Vec::new();
+    if probe {
+        let spin = cli_out::Spinner::start("Probing the model (a few short requests)", color && !json_out);
+        findings = meccha::models::doctor::probe(provider, &runtime.model).await;
+        spin.stop();
+        report["live"] = json!(findings);
+    }
+    if json_out {
+        print_json(&report);
+        return Ok(ok);
+    }
+    println!(
+        "  {} {}",
+        theme::paint_bold(theme::TEXT, "Model", color),
+        cli_out::muted(&format!("· {} · {}", runtime.model, provider.endpoint()), color)
+    );
+    println!();
+    let shown: Vec<(&str, String)> = rows.iter().map(|(k, v)| (*k, v.clone())).collect();
+    print!("{}", theme::kv_rows(&shown, color));
+    if !findings.is_empty() {
+        println!();
+        for finding in &findings {
+            let state = if finding.ok { cli_out::Check::Ok } else { cli_out::Check::Warn };
+            print!("{}", cli_out::check_row(state, finding.name, None, &finding.detail, color));
+        }
+    } else if !probe {
+        println!();
+        println!("{}", cli_out::muted("    Run `meccha doctor --model --probe` to also test parallel calls, reasoning and escapes live", color));
     }
     Ok(ok)
 }
@@ -1816,12 +1880,25 @@ async fn run(mut cli: Cli) -> Result<i32> {
         }
         _ => {}
     }
+    // A bare `--model` (no id) asks `doctor` for the model report.
+    let model_report = cli.model.as_deref() == Some("");
+    if model_report {
+        if !matches!(command, Some(CliCommand::Doctor { .. })) {
+            return Err(anyhow!("--model needs a model id"));
+        }
+        cli.model = None;
+    }
     let start_session = command.is_none();
-    let prepared = prepare(&cli, start_session).await?;
+    let probe_model = start_session || matches!(command, Some(CliCommand::Doctor { .. }));
+    let prepared = prepare(&cli, start_session, probe_model).await?;
 
     if let Some(command) = command {
         return match command {
-            CliCommand::Doctor { json, full } => {
+            CliCommand::Doctor { json, full, probe, reset_ledger } => {
+                if model_report || probe || reset_ledger {
+                    let ok = run_doctor_model(&prepared, probe, reset_ledger, json, color).await?;
+                    return Ok(if ok { 0 } else { 1 });
+                }
                 let ok = run_doctor(&prepared, full, json, color).await?;
                 Ok(if ok { 0 } else { 1 })
             }

@@ -1,0 +1,4 @@
+# name: Bash
+# args: {"command": "cargo test"}
+---
+<|python_tag|>{"name": "Bash", "parameters": {"command": "cargo test"}}

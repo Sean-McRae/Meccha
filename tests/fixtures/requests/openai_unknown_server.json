@@ -1,0 +1,109 @@
+{
+  "max_tokens": 4096,
+  "messages": [
+    {
+      "content": "You are Meccha.",
+      "role": "system"
+    },
+    {
+      "content": "first task",
+      "role": "user"
+    },
+    {
+      "content": "done",
+      "role": "assistant"
+    },
+    {
+      "content": "second task",
+      "role": "user"
+    },
+    {
+      "content": null,
+      "reasoning_content": "current reasoning",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"a.rs\"}",
+            "name": "Read"
+          },
+          "id": "nfMYw5KVK",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "fn main() {}",
+      "role": "tool",
+      "tool_call_id": "nfMYw5KVK"
+    },
+    {
+      "content": "<think>\nrun it\n</think>\n\nRunning it.",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"command\":\"cargo run\"}",
+            "name": "Bash"
+          },
+          "id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "ok",
+      "role": "tool",
+      "tool_call_id": "toolu_01AbCdEfGhIjKlMnOpQrStUv"
+    }
+  ],
+  "model": "my-model",
+  "parallel_tool_calls": true,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "temperature": 0.7,
+  "tools": [
+    {
+      "function": {
+        "description": "Read a file. Returns its lines.",
+        "name": "Read",
+        "parameters": {
+          "properties": {
+            "file_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Run a shell command.",
+        "name": "Bash",
+        "parameters": {
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ],
+  "top_p": 0.95
+}

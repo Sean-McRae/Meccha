@@ -1,0 +1,129 @@
+{
+  "max_tokens": 4096,
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "first task",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "text": "done",
+          "type": "text"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "text": "second task",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "signature": "sig",
+          "thinking": "current reasoning",
+          "type": "thinking"
+        },
+        {
+          "id": "nfMYw5KVK",
+          "input": {
+            "file_path": "a.rs"
+          },
+          "name": "Read",
+          "type": "tool_use"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "content": "fn main() {}",
+          "is_error": false,
+          "tool_use_id": "nfMYw5KVK",
+          "type": "tool_result"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "text": "<think>\nrun it\n</think>\n\nRunning it.",
+          "type": "text"
+        },
+        {
+          "id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
+          "input": {
+            "command": "cargo run"
+          },
+          "name": "Bash",
+          "type": "tool_use"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "content": "ok",
+          "is_error": false,
+          "tool_use_id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
+          "type": "tool_result"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "crucible",
+  "stream": true,
+  "system": "You are Meccha.",
+  "temperature": 0.7,
+  "tools": [
+    {
+      "description": "Read a file. Returns its lines.",
+      "input_schema": {
+        "properties": {
+          "file_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "type": "object"
+      },
+      "name": "Read"
+    },
+    {
+      "description": "Run a shell command.",
+      "input_schema": {
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "name": "Bash"
+    }
+  ],
+  "top_p": 0.95
+}

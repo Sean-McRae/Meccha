@@ -1,0 +1,4 @@
+# args: {"command": "ls"}
+# repaired: double_encoded
+---
+"{\"command\": \"ls\"}"
