@@ -1,6 +1,8 @@
 [workspace]
 members = ["crates/browser"]
 default-members = [".", "crates/browser"]
+# Worktrees kept inside the checkout are checkouts of their own.
+exclude = [".claude", ".meccha"]
 
 [workspace.package]
 version = "0.10.0"
