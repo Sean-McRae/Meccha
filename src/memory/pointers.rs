@@ -23,7 +23,9 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// The pointer block for `brief`, or `None` when nothing relevant is known.
-pub fn for_brief(ctx: &ToolContext, brief: &str) -> Option<String> {
+/// Memory comes from the parent's project (`ctx`); the code map from the
+/// child's working directory (`code_cwd`, a worktree for isolated agents).
+pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> Option<String> {
     let mut sections: Vec<String> = Vec::new();
     let corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
     let (hits, _) = search::rank_corpus(&corpus, brief, &Options { kinds: None, limit: MEMORY_HITS, window: Default::default() });
@@ -43,7 +45,7 @@ pub fn for_brief(ctx: &ToolContext, brief: &str) -> Option<String> {
     if !lines.is_empty() {
         sections.push(format!("Memory that matches the brief (MemorySearch for more; cite the ids):\n{}", lines.join("\n")));
     }
-    let files = codemap::scan(&ctx.cwd);
+    let files = codemap::scan(code_cwd);
     let focus = codemap::Focus::from_text(brief, &files);
     if !focus.is_empty() {
         let map = codemap::map_of(&files, &focus, MAP_TOKENS);
@@ -58,8 +60,8 @@ pub fn for_brief(ctx: &ToolContext, brief: &str) -> Option<String> {
 }
 
 /// The brief a fresh subagent receives: the parent's text, then pointers.
-pub fn brief_with_pointers(ctx: &ToolContext, brief: &str) -> String {
-    match for_brief(ctx, brief) {
+pub fn brief_with_pointers(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> String {
+    match for_brief(ctx, code_cwd, brief) {
         Some(block) => format!("{brief}\n\n{block}"),
         None => brief.to_string(),
     }
@@ -80,13 +82,13 @@ mod tests {
         super::super::registers::dead_end(&root, "raising the pool size to 64", "postgres max_connections is 50 on staging", &[], "main", Trust::Trusted).unwrap();
         let ctx = crate::tools::tests::test_context(cwd);
         let brief = "Find why ConnectionPool runs out of connections under load; the pool size seems wrong.";
-        let block = for_brief(&ctx, brief).expect("pointers");
+        let block = for_brief(&ctx, cwd, brief).expect("pointers");
         assert!(block.starts_with(HEADING), "{block}");
         assert!(block.contains("[d1] dead end") && block.contains("max_connections"), "{block}");
         assert!(block.contains("src/pool.rs") && block.contains("ConnectionPool"), "{block}");
         assert!(block.len() < (MEMORY_CHARS + MAP_TOKENS * 4) + 400);
         // Nothing known about it: no block at all.
-        assert!(for_brief(&ctx, "Write a haiku about autumn").is_none());
-        assert_eq!(brief_with_pointers(&ctx, "Write a haiku about autumn"), "Write a haiku about autumn");
+        assert!(for_brief(&ctx, cwd, "Write a haiku about autumn").is_none());
+        assert_eq!(brief_with_pointers(&ctx, cwd, "Write a haiku about autumn"), "Write a haiku about autumn");
     }
 }
