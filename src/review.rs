@@ -253,7 +253,8 @@ pub fn ending_block(mission: &Mission, review: Option<&Review>, width: usize, co
     if total > 0 {
         let mut text = format!("{met} of {total} criteria (observed)");
         if let Some(checks) = report_line(&mission.outcome, "Checks re-run at the audit: ") {
-            text.push_str(&format!(" · {} checks passed at the audit", checks.replace('/', " of ")));
+            let checks = checks.trim_end_matches(" passed").replace('/', " of ");
+            text.push_str(&format!(" · {checks} checks passed at the audit"));
         }
         rows.push(("Verified".into(), text));
     }
@@ -261,7 +262,7 @@ pub fn ending_block(mission: &Mission, review: Option<&Review>, width: usize, co
     if decided > 0 {
         rows.push(("Decided".into(), format!("{decided} without you · /mission decisions")));
     }
-    if let Some(next) = next_step(&mission.outcome) {
+    if let Some(next) = report_line(&mission.outcome, "Next: ").map(str::to_string).or_else(|| next_step(&mission.outcome)) {
         rows.push(("Next".into(), format!("{next} (auditor)")));
     }
     let mut out = vec![format!("{} {}", theme::paint_hex(hex, "●", color), theme::paint_bold(theme::TEXT, &head_text, color))];

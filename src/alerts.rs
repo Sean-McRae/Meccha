@@ -519,6 +519,27 @@ fn deliver(notifier: &mut Notifier, alerts: Vec<Alert>) -> Vec<Alert> {
     alerts
 }
 
+/// `/notify test`: deliver one notification now, whatever the presence.
+/// False when notifications are not configured.
+pub fn test() -> bool {
+    let mut guard = NOTIFIER.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(n) = guard.as_mut() else { return false };
+    let project = n.project.clone();
+    let alert = Alert {
+        id: "test".into(),
+        class: AlertClass::Done,
+        title: format!("Meccha · {project}"),
+        body: "Notifications work in this terminal".into(),
+        kind: "test".into(),
+        mission: String::new(),
+        cwd: String::new(),
+        options: Vec::new(),
+        reply: None,
+    };
+    deliver(n, vec![alert]);
+    true
+}
+
 /// The user viewed item `id`: close its notification where possible.
 pub fn cleared(id: &str) {
     let bytes = {
@@ -541,7 +562,9 @@ pub fn tick() -> Vec<Alert> {
     let project = n.project.clone();
     let decision = n.gate.tick(&items, presence::local(), presence::idle(), Instant::now(), &project, &n.prefs);
     for id in &decision.appeared {
-        if let Some(item) = items.iter().find(|i| &i.id == id) {
+        // Another process's item (a daemon mission) shows above the idle
+        // composer; this session's own are already in its footer.
+        if let Some(item) = items.iter().find(|i| &i.id == id && !i.mission.is_empty()) {
             n.announcements.push(announcement(item));
         }
     }

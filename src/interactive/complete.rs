@@ -25,6 +25,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/copy [n|all]", "Copy the last answer or one of its code blocks"),
     ("Session", "/export [path]", "Save this session as Markdown"),
     ("Session", "/theme [name|bg #hex]", "Pick a theme or set a background color"),
+    ("Session", "/notify [test]", "How Meccha tells you something needs you"),
     ("Session", "/exit", "Quit Meccha"),
     ("Model & permissions", "/model [id]", "Pick a model, or switch to one by id"),
     ("Model & permissions", "/provider", "Connect a provider: API key or local server"),
@@ -49,7 +50,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/org [start|journal]", "The organization running a big mission: board, specialists, cycle, lines"),
     ("Workflow", "/answer [Q1 answer]", "Answer the questions a mission is waiting on"),
     ("Workflow", "/quick <request>", "A side request; a running mission resumes after it (alias /btw)"),
-    ("Workflow", "/digest", "What the daemon's missions did since you last read it"),
+    ("Workflow", "/digest [all]", "What the daemon's missions did since you last read it"),
     ("Workflow", "/catchup [since]", "What changed while you were away, from the records"),
     ("Workflow", "/pause all", "Pause every mission, here and in the daemon"),
     ("Workflow", "/resume all", "Resume every paused mission"),
@@ -1645,7 +1646,7 @@ impl ConditionalEventHandler for KeyHandler {
             Key::Up | Key::Down => {
                 // ↓ on an empty composer opens the agents still running in
                 // the background (the footer says so).
-                if matches!(self.key, Key::Down) && line.is_empty() && crate::panel::running_agents() > 0 {
+                if matches!(self.key, Key::Down) && line.is_empty() && (crate::panel::running_agents() > 0 || crate::attention::summary_now(&[]).asleep > 0) {
                     let mut state = shared.state.lock().unwrap();
                     state.action = Some(ComposerAction::Agents);
                     state.saved_input = Some((String::new(), 0));
@@ -2013,6 +2014,8 @@ fn paint_above_composer(shared: &Shared, ended: &[(String, String)]) -> bool {
         return false;
     }
     let Some(row) = background_finished_line(ended, state.width, shared.color) else { return true };
+    // Away from the terminal: a done-class notification too.
+    crate::alerts::background_finished(&crate::viewer::lines::strip_ansi(&row).trim().to_string());
     let cols = real_cols();
     let line = &state.last_line;
     let pos = state.last_pos.min(line.len());

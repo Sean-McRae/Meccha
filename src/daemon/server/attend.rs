@@ -10,15 +10,26 @@ use crate::attention::{DaemonMission, Item};
 const PAUSED_BY_YOU: &str = "paused by you";
 
 impl Daemon {
-    /// A mission's ledger: the live agent's, or the saved one.
-    fn ledger(&self, record: &MissionRecord) -> Option<crate::harness::Mission> {
+    /// A mission's ledger: the live agent's, or the saved one (cached by
+    /// the state file's modification time: this runs about once a second).
+    pub(super) fn ledger(&self, record: &MissionRecord) -> Option<crate::harness::Mission> {
         let live = self.live.lock().unwrap().get(&record.id).cloned();
         if let Some(live) = live {
             if let Some(state) = live.state.lock().unwrap().as_ref() {
                 return state.mission.lock().unwrap().clone();
             }
         }
-        record.session_dir.as_deref().and_then(|d| crate::harness::SessionState::load(d).mission)
+        let dir = record.session_dir.as_deref()?;
+        saved_ledger(dir)
+    }
+
+    /// `progress <at> <what>`: the last observed progress, for the panel
+    /// (which shows its age).
+    pub(super) fn progress_notice(&self, record: &MissionRecord) -> Option<SubagentEntry> {
+        let ledger = self.ledger(record)?;
+        let progress = ledger.measured.last_progress?;
+        // Its own kind: the session view does not draw it, the panel reads it.
+        Some(SubagentEntry::new("progress", None, format!("progress {} {}", progress.at, progress.what), false))
     }
 
     /// Everything that needs the human (and finished missions ready for
@@ -149,6 +160,19 @@ impl Daemon {
         ids.len()
     }
 
+    /// Pause one mission (`meccha daemon pause <id>`).
+    pub fn pause_one(self: &Arc<Self>, id: &str) -> Result<()> {
+        let record = self.mission(id).ok_or_else(|| anyhow!("no mission '{id}'"))?;
+        if record.status.is_finished() {
+            return Err(anyhow!("that mission already ended"));
+        }
+        if let Some(live) = self.live.lock().unwrap().remove(id) {
+            live.abort.abort();
+        }
+        self.update(id, |r| r.set_status(Status::Stopped, PAUSED_BY_YOU));
+        Ok(())
+    }
+
     /// Resume every mission `pause_all` paused. Returns how many.
     pub fn resume_all(self: &Arc<Self>) -> usize {
         let ids: Vec<String> = self.missions().into_iter().filter(paused_by_you).map(|m| m.id).collect();
@@ -179,6 +203,7 @@ impl Daemon {
                 self.held(id, &field("h"), approve).map(|_| json!({"ok": true})).unwrap_or_else(err)
             }
             "pause_all" => json!({"ok": true, "count": self.pause_all()}),
+            "pause" => self.pause_one(id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume_all" => json!({"ok": true, "count": self.resume_all()}),
             "reviewed" => self.reviewed(id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             // Sent on a subscription; harmless on its own.
@@ -223,6 +248,25 @@ fn git_changed(record: &MissionRecord) -> bool {
     };
     let head = git(&["rev-parse", "HEAD"]).unwrap_or_default();
     head != base || git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty())
+}
+
+/// A saved ledger, re-read only when its file changed.
+fn saved_ledger(dir: &Path) -> Option<crate::harness::Mission> {
+    type Cache = HashMap<PathBuf, (Option<std::time::SystemTime>, Option<crate::harness::Mission>)>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    let stamp = std::fs::read_dir(dir)
+        .ok()
+        .and_then(|entries| entries.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max());
+    let mut guard = CACHE.lock().unwrap();
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some((at, mission)) = cache.get(dir) {
+        if *at == stamp && stamp.is_some() {
+            return mission.clone();
+        }
+    }
+    let mission = crate::harness::SessionState::load(dir).mission;
+    cache.insert(dir.to_path_buf(), (stamp, mission.clone()));
+    mission
 }
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1);

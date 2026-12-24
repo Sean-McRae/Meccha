@@ -456,6 +456,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
         if let Some(line) = background_finished_line(&ended, composer_width(), color) {
             fox.before_output();
             write_out(&format!("\n{line}\n"));
+            crate::alerts::background_finished(crate::viewer::lines::strip_ansi(&line).trim());
         }
         watched = running_background(&agent).into_iter().map(|t| t.id).collect();
         // Back after a while, and long-running work changed.

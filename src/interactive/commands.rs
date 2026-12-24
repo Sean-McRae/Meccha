@@ -1306,6 +1306,7 @@ pub(crate) async fn handle_slash(
         }
         "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
         "catchup" => supervise::catchup_command(agent, args, color),
+        "notify" | "notifications" => supervise::notify_command(args, color),
         "pause" if args.trim() == "all" => supervise::all_missions(agent, true, verbose, color).await?,
         "pause" => out_err_hint("Usage: /pause all", "/mission pause pauses this session's mission", color),
         "resume" if args.trim() == "all" => supervise::all_missions(agent, false, verbose, color).await?,
@@ -1443,27 +1444,7 @@ pub(crate) async fn handle_slash(
                 }
             }
         }
-        "digest" => {
-            let state_dir = crate::daemon::state_dir();
-            match crate::daemon::digest::latest(&state_dir) {
-                Some(path) => {
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    crate::daemon::digest::mark_seen(&state_dir, &path);
-                    for line in text.lines() {
-                        let shown = if let Some(h) = line.strip_prefix("## ") {
-                            theme::paint_bold(theme::TEXT, h, color)
-                        } else if let Some(h) = line.strip_prefix("# ") {
-                            theme::paint_bold(theme::TEXT, h, color)
-                        } else {
-                            line.to_string()
-                        };
-                        write_out(&format!("  {shown}\n"));
-                    }
-                    out_note(&format!("Saved at {}", path.display()), color);
-                }
-                None => out_note("No digest yet · the daemon writes one each day its missions changed (meccha daemon start)", color),
-            }
-        }
+        "digest" => supervise::digest_command(args, color),
         "transcript" => {
             let records = agent.state.subagents.lock().unwrap().clone();
             let log = agent.session.as_ref().map(|s| s.path.as_path());
@@ -2010,8 +1991,30 @@ fn permissions_menu(agent: &Agent, color: bool) {
         },
     )];
     rows.extend(entries.iter().map(|e| (e.rule.clone(), e.detail.clone())));
+    // What you approved most this session, not yet a rule: one key to make
+    // it a project rule.
+    let habits: Vec<crate::approvals::Habit> =
+        crate::approvals::approved_most().into_iter().filter(|h| !entries.iter().any(|e| e.rule == h.rule)).take(5).collect();
+    rows.extend(habits.iter().map(|h| (format!("Approved most: {}", h.rule), format!("{} · enter to allow in this project", crate::approvals::describe(h)))));
     match pick("Permissions", &rows, None, color) {
         Picked::Chosen(0) => pick_permission_mode(agent, color),
+        Picked::Chosen(index) if index > entries.len() => {
+            let habit = &habits[index - 1 - entries.len()];
+            let question = format!("Allow {} in this project?", habit.rule);
+            let options = vec![
+                ("Yes, allow it in this project".to_string(), "Saved to .meccha/settings.local.json".to_string()),
+                ("No".to_string(), String::new()),
+            ];
+            if let Picked::Chosen(0) = pick_with("Allow rule", Some(&question), &options, None, color) {
+                match crate::approvals::allow_in_project(&agent.runtime.cwd, &habit.rule) {
+                    Ok(path) => {
+                        agent.permissions.add_rule(crate::permissions::RuleKind::Allow, &habit.rule);
+                        out_ok(&format!("Allowed {} · saved to {}", habit.rule, theme::display_path(&path.to_string_lossy(), &agent.runtime.cwd)), color);
+                    }
+                    Err(err) => out_err(&format!("Could not save the rule: {err:#}"), color),
+                }
+            }
+        }
         Picked::Chosen(index) => {
             let entry = &entries[index - 1];
             let question = format!("Remove {}?", entry.rule);

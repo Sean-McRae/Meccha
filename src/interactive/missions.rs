@@ -117,6 +117,12 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         if mission.sealed_checks > 0 {
             dot_row(&format!("{} sealed check{} · run by Meccha at the audit", mission.sealed_checks, if mission.sealed_checks == 1 { "" } else { "s" }), color);
         }
+        // The last harness-observed progress (accounting, never a stop rule).
+        if let Some(progress) = mission.measured.last_progress.as_ref() {
+            if let Some(age) = crate::harness::progress_age(progress, chrono::Utc::now()) {
+                dot_row(&format!("Last progress  {age} · {}", progress.what), color);
+            }
+        }
     }
     let pending = mission.ext.pending_questions();
     if !pending.is_empty() {

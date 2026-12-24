@@ -65,6 +65,24 @@ pub(super) struct LiveView {
     scrolled_at: Option<Instant>,
     /// How far the transcript can scroll up (from the last frame).
     max_scroll: usize,
+    /// `· Since you last looked (14m) · 23 tool calls · …`, under the header.
+    since: Option<String>,
+}
+
+/// The "since you last looked" row for the next view of agent `id`.
+static SINCE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// Set by the panel before it opens an agent the user looked at before.
+pub fn set_since_note(id: &str, note: Option<String>) {
+    *SINCE.lock().unwrap_or_else(|p| p.into_inner()) = note.map(|n| (id.to_string(), n));
+}
+
+fn take_since_note(id: &str) -> Option<String> {
+    let mut guard = SINCE.lock().unwrap_or_else(|p| p.into_inner());
+    match guard.take() {
+        Some((for_id, note)) if for_id == id => Some(note),
+        _ => None,
+    }
 }
 
 impl LiveView {
@@ -90,6 +108,7 @@ impl LiveView {
             cwd: cwd.to_path_buf(),
             scrolled_at: None,
             max_scroll: 0,
+            since: take_since_note(&record.id),
         }
     }
 
@@ -132,6 +151,9 @@ impl LiveView {
         let mut screen = screen.lock().unwrap_or_else(|p| p.into_inner());
         let running = screen.is_running();
         let mut out = vec![self.header(record, &screen, cols, color)];
+        if let Some(note) = self.since.as_ref().filter(|_| rows >= super::SPACED_ROWS) {
+            out.push(theme::paint_hex(theme::MUTED, &theme::truncate_visible(note, width), color));
+        }
         if rows >= super::SPACED_ROWS {
             out.push(String::new());
         }

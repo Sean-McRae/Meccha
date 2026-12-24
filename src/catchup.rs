@@ -542,6 +542,162 @@ pub fn take_ready() -> Option<(Vec<Row>, Duration)> {
     STATE.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|s| s.ready.take())
 }
 
+// ── Digest v2: for you, bottom line first ───────────────────────────────
+
+/// What the digest leads with across missions: one summary line, then what
+/// needs the human, what is ready for review, and what is at risk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForYou {
+    /// `2 need you · 1 ready for review · 3 running · 1 asleep · $4.10 today`.
+    pub summary: String,
+    /// (glyph, mission name, text) rows per section.
+    pub needs: Vec<(String, String, String)>,
+    pub review: Vec<(String, String, String)>,
+    pub at_risk: Vec<(String, String, String)>,
+}
+
+/// Without observed progress for this long, a running mission is at risk.
+const STALL_SECS: i64 = 6 * 3600;
+/// The "for you" block stays short: people read the first lines.
+const FOR_YOU_WORDS: usize = 100;
+
+fn words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+/// The "for you" block for the daemon's missions (harness facts only).
+pub fn for_you(missions: &[MissionRecord], ledgers: &[(String, Mission)], usd_today: f64, now: DateTime<Utc>) -> ForYou {
+    use crate::daemon::mission::Status;
+    let views: Vec<crate::attention::DaemonMission> = missions
+        .iter()
+        .map(|r| crate::attention::DaemonMission {
+            id: &r.id,
+            goal: &r.goal,
+            status: match r.status {
+                Status::NeedsHuman => "needs you",
+                Status::Done => "done",
+                Status::Parked => "parked",
+                Status::Stopped => "stopped",
+                _ => "running",
+            },
+            attention: r.attention.as_deref(),
+            updated_at: &r.updated_at,
+            cwd: r.cwd.to_str().unwrap_or(""),
+            ledger: ledgers.iter().find(|(id, _)| *id == r.id).map(|(_, l)| l.clone()),
+            held: r.session_dir.as_deref().map(crate::daemon::held::pending).unwrap_or_default(),
+            reviewed: r.events.iter().any(|e| e.kind == "reviewed"),
+        })
+        .collect();
+    let mut items = crate::attention::daemon_items(&views);
+    crate::attention::sort(&mut items);
+    let mut out = ForYou::default();
+    let mut budget = FOR_YOU_WORDS;
+    let mut push = |list: &mut Vec<(String, String, String)>, glyph: &str, name: String, text: String| {
+        let cost = words(&name) + words(&text);
+        if cost <= budget || list.is_empty() {
+            budget = budget.saturating_sub(cost);
+            list.push((glyph.to_string(), name, text));
+        }
+    };
+    for item in items.iter().filter(|i| i.needs_you()) {
+        let waited = item.since_time().map(|t| (now - t).num_seconds().max(0)).unwrap_or(0);
+        let mut text = item.headline(now);
+        if waited >= 60 {
+            text.push_str(&format!(" · waiting {}", crate::mission::short_duration(waited)));
+        }
+        if let Some(reply) = item.reply_command() {
+            text.push_str(&format!(" · ctrl+g or {reply}"));
+        }
+        push(&mut out.needs, "?", item.agent.clone(), text);
+    }
+    for item in items.iter().filter(|i| i.kind == crate::attention::Kind::Review) {
+        let ledger = ledgers.iter().find(|(id, _)| *id == item.mission).map(|(_, l)| l);
+        let mut text = item.title.clone();
+        if let Some(l) = ledger.filter(|l| !l.criteria.is_empty()) {
+            text.push_str(&format!(" · {} of {} met", l.criteria.iter().filter(|c| c.is_met()).count(), l.criteria.len()));
+        }
+        text.push_str(" · /diff mission");
+        push(&mut out.review, crate::theme::glyph::CHECK, item.agent.clone(), text);
+    }
+    for record in missions.iter().filter(|m| matches!(m.status, Status::Running | Status::Parked | Status::Queued)) {
+        let ledger = ledgers.iter().find(|(id, _)| *id == record.id).map(|(_, l)| l);
+        let started = DateTime::parse_from_rfc3339(&record.created_at).map(|t| t.with_timezone(&Utc)).unwrap_or(now);
+        let last = ledger
+            .and_then(|l| l.measured.last_progress.as_ref())
+            .and_then(|p| DateTime::parse_from_rfc3339(&p.at).ok())
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or(started);
+        let quiet = (now - last).num_seconds();
+        let crashes = record.events.iter().filter(|e| e.kind == "crash").count();
+        let mut parts = Vec::new();
+        if record.status == Status::Running && quiet >= STALL_SECS {
+            parts.push(format!("no observed progress for {}", crate::mission::short_duration(quiet)));
+        }
+        if crashes > 0 {
+            parts.push(format!("{crashes} crash{}", if crashes == 1 { "" } else { "es" }));
+        }
+        if !parts.is_empty() {
+            parts.push("/mission".into());
+            push(&mut out.at_risk, "⚠", crate::attention::short_goal(&record.goal), parts.join(" · "));
+        }
+    }
+    let count = |s: Status| missions.iter().filter(|m| m.status == s).count();
+    let needs = items.iter().filter(|i| i.needs_you()).count();
+    let mut summary = Vec::new();
+    if needs > 0 {
+        summary.push(format!("{needs} need{} you", if needs == 1 { "s" } else { "" }));
+    }
+    if !out.review.is_empty() {
+        summary.push(format!("{} ready for review", items.iter().filter(|i| i.kind == crate::attention::Kind::Review).count()));
+    }
+    for (n, word) in [(count(Status::Running), "running"), (count(Status::Parked), "asleep"), (count(Status::Done), "done")] {
+        if n > 0 {
+            summary.push(format!("{n} {word}"));
+        }
+    }
+    if usd_today > 0.0 {
+        summary.push(format!("${usd_today:.2} today"));
+    }
+    out.summary = if summary.is_empty() { "Nothing running".to_string() } else { summary.join(" · ") };
+    out
+}
+
+impl ForYou {
+    /// As markdown, for the digest file.
+    pub fn markdown(&self) -> String {
+        let mut out = format!("{}\n", self.summary);
+        for (title, rows) in [("Needs you", &self.needs), ("Ready for review", &self.review), ("At risk", &self.at_risk)] {
+            if rows.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("\n## {title}\n"));
+            for (glyph, name, text) in rows {
+                out.push_str(&format!("- {glyph} {name} · {text}\n"));
+            }
+        }
+        out
+    }
+
+    /// Rendered rows (command output grammar), each cut to `width`.
+    pub fn render(&self, width: usize, color: bool) -> Vec<String> {
+        let mut out = vec![format!("  {}", theme::paint_hex(theme::TEXT, &theme::truncate_visible(&self.summary, width.saturating_sub(2)), color))];
+        let name_w = [&self.needs, &self.review, &self.at_risk].iter().flat_map(|l| l.iter()).map(|(_, n, _)| theme::str_width(n)).max().unwrap_or(0).min(16);
+        for (title, rows, hex) in [("Needs you", &self.needs, theme::LAVENDER), ("Ready for review", &self.review, theme::SUCCESS), ("At risk", &self.at_risk, theme::WARNING)] {
+            if rows.is_empty() {
+                continue;
+            }
+            out.push(String::new());
+            out.push(format!("  {}", theme::paint_bold(theme::TEXT, title, color)));
+            for (glyph, name, text) in rows {
+                let name = theme::pad_visible(&theme::paint_hex(theme::TEXT, &theme::truncate_visible(name, name_w), color), name_w);
+                let room = width.saturating_sub(4 + 2 + name_w + 2);
+                out.push(format!("    {} {name}  {}", theme::paint_hex(hex, glyph, color), theme::paint_hex(theme::MUTED, &theme::truncate_visible(text, room), color)));
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +799,33 @@ mod tests {
         let row = since_last_looked(&record, at, seen, Utc::now()).unwrap();
         assert_eq!(row, "· Since you last looked (14m) · 2 tool calls · edited lexer.rs, parser.rs");
         assert!(since_last_looked(&record, at, 5, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn the_digest_leads_with_what_needs_you_and_stays_short() {
+        use crate::daemon::mission::{MissionSpec, Status};
+        let dir = tempfile::tempdir().unwrap();
+        let spec = |goal: &str| MissionSpec { goal: goal.into(), cwd: dir.path().into(), ledger: false, ..Default::default() };
+        let mut stuck = MissionRecord::new(&spec("Port the renderer"));
+        stuck.set_status(Status::NeedsHuman, "crashed three times");
+        stuck.attention = Some("crashed three times".into());
+        let mut slow = MissionRecord::new(&spec("Speed up the parser"));
+        slow.created_at = (Utc::now() - chrono::Duration::hours(9)).to_rfc3339();
+        slow.set_status(Status::Running, "");
+        slow.event("crash", "panicked");
+        let now = Utc::now();
+        let view = for_you(&[stuck, slow], &[], 4.1, now);
+        assert_eq!(view.summary, "1 needs you · 1 running · $4.10 today");
+        assert_eq!(view.needs.len(), 1);
+        assert!(view.needs[0].2.starts_with("Needs you: crashed three times"), "{:?}", view.needs);
+        assert!(view.at_risk[0].2.starts_with("no observed progress for 9h · 1 crash"), "{:?}", view.at_risk);
+        let text = view.markdown();
+        let order: Vec<usize> = ["Needs you", "At risk"].iter().map(|h| text.find(&format!("## {h}")).unwrap()).collect();
+        assert!(order[0] < order[1], "{text}");
+        assert!(words(&text) <= FOR_YOU_WORDS + 20, "{text}");
+        // Rendered rows never wrap.
+        for row in view.render(40, false) {
+            assert!(crate::theme::str_width(&row) <= 40, "{row}");
+        }
     }
 }

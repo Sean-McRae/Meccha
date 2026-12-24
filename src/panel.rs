@@ -859,6 +859,14 @@ pub fn agent_rows(records: &[SubagentRecord]) -> (Vec<AgentRow>, usize) {
     (rows, done)
 }
 
+/// `progress <at> <what>` (a daemon record's notice) as `progress 12m ago`.
+fn progress_text(notice: &str) -> Option<String> {
+    let rest = notice.strip_prefix("progress ")?;
+    let at = rest.split_whitespace().next()?;
+    let progress = crate::harness::Progress { at: at.to_string(), what: String::new() };
+    crate::harness::progress_age(&progress, chrono::Utc::now()).map(|age| format!("progress {age}"))
+}
+
 /// Add what needs the user to the panel's rows: an agent waiting on a
 /// permission or a question reads `? lexer  Permission: Bash(cargo bench)`,
 /// daemon missions (attached) are listed with their state (needs you,
@@ -907,7 +915,7 @@ pub fn decorate(rows: &mut Vec<AgentRow>, records: &[SubagentRecord]) {
             .find(|e| e.kind == "tool")
             .map(|e| activity_phrase(e.name.as_deref().unwrap_or("Tool"), &e.text))
             .unwrap_or_default();
-        let progress = record.entries.iter().rev().find(|e| e.kind == "notice" && e.text.starts_with("progress ")).map(|e| e.text.clone());
+        let progress = record.entries.iter().rev().find(|e| e.kind == "progress").and_then(|e| progress_text(&e.text));
         rows.push(AgentRow {
             id: record.id.clone(),
             parent_id: String::new(),
@@ -1163,6 +1171,12 @@ pub fn open(target: &Target) -> bool {
         let state = state.clone();
         move || -> Vec<SubagentRecord> { state.subagents.lock().unwrap().clone() }
     };
+    // Opened before and moved on since: say what changed, from the record.
+    let record_of = |id: &str| state.subagents.lock().unwrap().iter().find(|r| r.id == id).cloned();
+    if let Target::Agent(id) = target {
+        let note = record_of(id).zip(crate::attention::last_seen(id)).and_then(|(record, (at, seen))| crate::catchup::since_last_looked(&record, at, seen, chrono::Utc::now()));
+        crate::viewer::set_since_note(id, note);
+    }
     let shown = match target {
         Target::Agent(id) => crate::viewer::open_live_subagent(Box::new(snapshot), id, &cwd, color),
         Target::Main => {
@@ -1181,6 +1195,13 @@ pub fn open(target: &Target) -> bool {
     VIEWER_OPEN.store(false, Ordering::SeqCst);
     if mouse && focused() {
         set_mouse(true);
+    }
+    // Looked at: no longer unread, and the next look starts from here.
+    if let Some(record) = match target {
+        Target::Agent(id) => record_of(id),
+        Target::Main => None,
+    } {
+        crate::attention::mark_agent_seen(&record);
     }
     shown
 }

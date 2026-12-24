@@ -6,6 +6,7 @@
 //! exactly on exit.
 
 pub mod lines;
+pub use live::set_since_note;
 mod live;
 pub mod pager;
 pub mod term;

@@ -669,7 +669,7 @@ impl Daemon {
         let live = self.live.lock().unwrap();
         let mut out = Vec::new();
         for record in self.missions() {
-            if record.status.is_finished() && !live.contains_key(&record.id) {
+            if record.status.is_finished() && !live.contains_key(&record.id) && !attend::paused_by_you(&record) {
                 // Finished missions stay listed for a day.
                 let recent = chrono::DateTime::parse_from_rfc3339(&record.updated_at)
                     .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() < 24)
@@ -682,6 +682,7 @@ impl Daemon {
                 Some(l) => {
                     let mut root = l.root.lock().unwrap().clone();
                     root.duration_ms = record.spend.wall_ms;
+                    root.entries.extend(self.progress_notice(&record));
                     out.push(root);
                     let session = l.session_id.lock().unwrap().clone().unwrap_or_default();
                     if let Some(state) = l.state.lock().unwrap().as_ref() {
@@ -704,6 +705,7 @@ impl Daemon {
                     for wait in &record.waits {
                         root.entries.push(SubagentEntry::new("notice", None, format!("Asleep · wakes {}", wait.condition.describe()), false));
                     }
+                    root.entries.extend(self.progress_notice(&record));
                     out.push(root);
                 }
             }

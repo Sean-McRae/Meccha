@@ -1873,6 +1873,22 @@ pub fn audit_feedback_prompt(report: &str) -> String {
 pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>, inputs: &AuditInputs) -> String {
     let mut out = format!("Mission report · {verdict}\n");
     let (met, unmet): (Vec<&Criterion>, Vec<&Criterion>) = mission.criteria.iter().partition(|c| c.is_met());
+    let more = audit_report
+        .and_then(|r| report_section(r, &["What more effort would buy", "More effort would buy", "What more effort", "More effort"]));
+    // The header a reviewer reads first; the sections below keep the detail.
+    if !mission.criteria.is_empty() {
+        out.push_str(&format!("Summary: {} of {} criteria verified (observed)\n", met.len(), mission.criteria.len()));
+    }
+    let decided = mission.ext.decisions.iter().filter(|d| d.overruled.is_empty()).count();
+    if decided > 0 {
+        out.push_str(&format!("Decided: {decided} without the human · /mission decisions\n"));
+    }
+    if let Some(next) = more.as_deref().and_then(|m| m.lines().map(|l| l.trim().trim_start_matches(['-', '*', ' '])).find(|l| !l.is_empty())) {
+        out.push_str(&format!("Next: {}\n", truncate_chars(next, 200)));
+    }
+    if !mission.base_commit.is_empty() {
+        out.push_str(&format!("Review: changes since base {} · /diff mission\n", mission.base_commit.chars().take(12).collect::<String>()));
+    }
     if !met.is_empty() {
         out.push_str("Verified (observed evidence):\n");
         for criterion in met {
@@ -1905,8 +1921,6 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
         out.push_str(&format!("Checks re-run at the audit: {passed}/{ran} passed\n"));
     }
     out.push_str(&format!("Measured: {}\n", mission.measured.summary_line(mission)));
-    let more = audit_report
-        .and_then(|r| report_section(r, &["What more effort would buy", "More effort would buy", "What more effort", "More effort"]));
     out.push_str("What more effort would buy: ");
     match more {
         Some(text) => {
@@ -2380,5 +2394,10 @@ mod tests {
         assert!(report.contains("auditor: speed on large inputs"), "{report}");
         assert!(report.contains("profiling the parser could reach 2x"), "{report}");
         assert!(!report.contains("Residual"), "{report}");
+        // The header comes first: the bottom line, then the next step.
+        let head: Vec<&str> = report.lines().take(3).collect();
+        assert_eq!(head[0], "Mission report · not met");
+        assert!(head[1].starts_with("Summary: 1 of 2 criteria verified"), "{report}");
+        assert_eq!(head[2], "Next: profiling the parser could reach 2x");
     }
 }

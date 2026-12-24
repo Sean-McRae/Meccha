@@ -212,6 +212,92 @@ pub(crate) fn catchup_command(agent: &Agent, args: &str, color: bool) {
     crate::catchup::mark_seen(mission.as_ref());
 }
 
+// ── /notify ─────────────────────────────────────────────────────────────
+
+/// `/notify [test]`: how Meccha reaches you when something needs you, and
+/// what this terminal supports.
+pub(crate) fn notify_command(args: &str, color: bool) {
+    if args.trim() == "test" {
+        if crate::alerts::test() {
+            out_ok("Sent a test notification", color);
+        } else {
+            out_note("Notifications are off in this session", color);
+        }
+        return;
+    }
+    let Some(terminal) = crate::alerts::terminal() else {
+        out_note("Notifications are off in this session", color);
+        return;
+    };
+    out_heading("Notifications", color);
+    let mut rows: Vec<(&str, String)> = vec![("Sends", crate::alerts::describe().unwrap_or_else(|| "off".into()))];
+    let mut how = vec![terminal.channel.label().to_string()];
+    if terminal.tmux {
+        how.push("through tmux".into());
+    }
+    if terminal.progress {
+        how.push("taskbar progress".into());
+    }
+    rows.push(("Terminal", how.join(" · ")));
+    rows.push(("Presence", if crate::presence::reporting() { "focus reports".to_string() } else { "keystrokes (no focus reports)".to_string() }));
+    out_kv(&rows, color);
+    write_out("\n");
+    out_note("notify.channel, notify.when (away, always, never), notify.kinds, notify.command in settings · /notify test", color);
+}
+
+// ── /digest ─────────────────────────────────────────────────────────────
+
+/// `/digest [all]`: bottom line first across the daemon's missions, since
+/// you last read it; `all` adds the per-mission detail. Rendered in the
+/// command-output grammar, built now (not only the 3 a.m. file).
+pub(crate) fn digest_command(args: &str, color: bool) {
+    let state_dir = crate::daemon::state_dir();
+    let missions = crate::daemon::mission::load_all(&state_dir);
+    if missions.is_empty() {
+        out_note("No digest yet · the daemon's missions appear here (meccha daemon start)", color);
+        return;
+    }
+    let read_path = crate::daemon::digest::digests_dir(&state_dir).join(".read");
+    let now = chrono::Utc::now();
+    let since = std::fs::read_to_string(&read_path)
+        .ok()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t.trim()).ok())
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|| now - chrono::Duration::days(1));
+    let ledgers: Vec<(String, crate::harness::Mission)> = missions
+        .iter()
+        .filter_map(|m| m.session_dir.as_deref().and_then(|d| crate::harness::SessionState::load(d).mission).map(|l| (m.id.clone(), l)))
+        .collect();
+    let local = chrono::Local::now();
+    let usd = crate::daemon::budget::DayLedger::load(&state_dir, local).total.usd;
+    let view = crate::catchup::for_you(&missions, &ledgers, usd, now);
+    let ago = crate::mission::short_duration((now - since).num_seconds().max(0));
+    out_heading_with("Meccha digest", &format!("{} · since you last read it ({ago})", local.format("%a %-d %b")), color);
+    let width = out_width();
+    for row in view.render(width, color) {
+        write_out(&format!("{row}\n"));
+    }
+    if args.trim() == "all" {
+        if let Some(detail) = crate::daemon::digest::build(&state_dir, &missions, since, local) {
+            let detail = detail.split_once("\n## Missions\n").map(|(_, rest)| rest.to_string()).unwrap_or(detail);
+            write_out("\n");
+            for line in crate::viewer::lines::markdown(&detail, width.saturating_sub(2), color) {
+                write_out(&format!("  {line}\n"));
+            }
+        } else {
+            out_note("No mission changed since you last read it", color);
+        }
+    } else {
+        write_out("\n");
+        out_note("… per-mission detail · /digest all", color);
+    }
+    let _ = std::fs::create_dir_all(crate::daemon::digest::digests_dir(&state_dir));
+    let _ = std::fs::write(&read_path, now.to_rfc3339());
+    if let Some(latest) = crate::daemon::digest::latest(&state_dir) {
+        crate::daemon::digest::mark_seen(&state_dir, &latest);
+    }
+}
+
 // ── /diff mission ───────────────────────────────────────────────────────
 
 /// The mission whose changes `/diff mission` shows: this session's, else
