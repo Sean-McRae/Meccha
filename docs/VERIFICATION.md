@@ -19,6 +19,22 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — browser timing
+
+Two live-Chrome tests failed now and then even when run alone. Both showed a real fault in `src/browser` (inherited from Pyris), a third was a wrong assumption in the test.
+
+- **Keys lost to a focus thief** (`browser_wp3::frames_keys_and_frame_act`: 10 of 15 alone, always `"4"` for `"5"`).
+  - Cause: `key_press` focused the frame, then waited out the release gap and read the landing report, and only then sent the keyDown. An ad frame that grabbed the focus in those 15 to 20 ms got the key. A trace of both frames' events shows every lost key arriving, trusted, in the ad: on the right session, in the wrong frame. In one case the steal came less than 1 ms before the key, so refocusing later is not enough. 14 of 240 presses in the nested-ad layout were lost.
+  - `frame_act` `input` never refocused at all: 13 of 20 texts typed next to a thief were cut short while the result reported the whole text as typed.
+  - Fix (`input/focus.rs`, `keys.rs`, `frames.rs`): refocus after the gap, and each refocus arms a guard in the isolated world that undoes a steal in a microtask, before the renderer can take the next key off its queue, until the key has arrived (at most 32 times). `input` holds the caret the same way, and follows the form's own focus moves. After: 0 of 600 presses lost, 0 of 50 texts cut.
+  - Test: `browser_wp3::a_relentless_focus_thief_gets_no_keys` (a thief every 10 ms; before the fix 0 of 22 presses arrived).
+- **Stale screenshots** (`browser_wp4::shot_rides_the_live_frame_store`: 15 of 15 alone here, 4 of 6 under a CPU load).
+  - Cause: a shot took the next frame Chrome pushed, or the one a re-armed cast brings, on the grounds that it arrived after the request. A change needs two to three animation frames to reach the cast, so that frame can show the page from before it. In the failing runs the shot was frame 1, still blank, so the blank fallback wrote `screenshot.png`. The test had its own copy of the frame store; the real one had the same rule and served 15 and 16 stale pictures of 40.
+  - Fix (`stream/screencast.rs`): a shot waits until four animation frames have run in the page and serves only a frame Chrome stamped after that, re-arming or capturing directly if none comes. If the page cannot paint (dialog, hidden, hung script) the old rule applies. A shot now takes about 60 ms on a repainting page and 110 ms on a quiet one (a direct capture: 80 to 100 ms); the tool texts said 30 ms and are corrected.
+  - Tests: `browser_wp5::a_frame_fed_shot_shows_the_change_made_just_before_it`; the wp4 test now runs on the daemon's own frame store.
+- **`browser_wp5::motion_finds_the_sprite_and_flags_full_repaints`** (28 of 34 alone): a test fault. It expected the sprite, at 3 px per animation frame, to move 40 px in 300 ms, which needs 45 fps. In the failing runs `motion` reported the 24 to 36 px it had really moved. The window is now the time the page needs for 90 px.
+- After the fixes, alone: 20 of 20 for each of the three. The whole wp3, wp4 and wp5 suites passed 3 times each (load 3 to 25). `cargo test -j 2`: 1167 lib (13 ignored), 8 bin, browser 10 + 9 + 6 + 7 + 10 + 9 + 8, daemon 5, sandbox 4, update 1 passed, none failed.
+
 ## Unreleased — security
 
 The security audit of 2026-12-23 (prompt injection, secrets and unattended operation; vulnerabilities V1–V14, upgrades U1–U14), implemented under the owner's rule: capability-preserving security, no hard-coded judgement gates; provenance, isolation, least-privilege defaults with a one-key grant, auditability and recovery, integrated with the permission modes (the user's own bypass stays a true bypass; a repository can never choose it). Design: `docs/DESIGN.md` "Security model"; code: `src/security/`. Every repro in the audit is a regression test, run against the mock provider with harmless `touch` payloads in scratch directories; no real attacker host is ever contacted (`.example` names are never resolved under test, and every exfiltration attempt is refused or held before a request is made). No live model runs.

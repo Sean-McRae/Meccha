@@ -62,7 +62,7 @@ Eyes:
   so a win/loss dialog swallowing your keystrokes is visible.
 - `shot` (GET /shot) — screenshot; the image comes back to you with the JSON (which also names
   its path, plus `blank_suspected`). A full-viewport shot is served from the live frame store in
-  ~30ms (a JPEG; the JSON's `frame` gives `age_ms`) — a direct capture costs ~200ms per call.
+  ~60-120ms, showing everything the page did before the call (a JPEG; the JSON's `frame` gives `age_ms`) — a direct capture costs ~200ms per call.
   `fresh: 1` forces a lossless PNG capture when exact pixels matter; add `quality` (1-100) to any
   direct capture (`fresh`, `clip`, `clip_index`) for a JPEG at that quality instead — several
   times cheaper than PNG when you need a current frame but not lossless bytes (tile colours,

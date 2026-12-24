@@ -18,6 +18,13 @@
 //!   capture: casts go quiet after navigations.
 //! - A scaled frame is never served as a screenshot.
 //!
+//! Deliberate fix (not in Pyris): a screenshot is only served from a frame
+//! Chrome captured after everything the page had done by the time of the
+//! call was on screen ([`painted_at`]). Pyris took the next frame pushed, or
+//! the one a re-arm brings; both can still show the page from before the
+//! change (or before the navigation), since a repaint takes two to three
+//! animation frames to get from the page into the cast.
+//!
 //! [`CdpClient::send_detached`]: crate::browser::CdpClient::send_detached
 
 use super::frames::{mean_box, region_box, round1};
@@ -563,32 +570,119 @@ pub async fn ensure_fresh_frame(state: &DaemonState, max_age_ms: Option<f64>) {
         return;
     }
     let before = ss.frames.id();
-    let rearm = async {
-        page.send_timeout("Page.stopScreencast", Value::Null, Duration::from_millis(500))
-            .await
-            .ok()?;
-        page.send_timeout("Page.startScreencast", cast_params(), Duration::from_millis(500))
-            .await
-            .ok()?;
+    if rearm(&page).await {
         ss.frames.wait_frame_after(before, Duration::from_millis(250)).await;
-        Some(())
-    };
-    let _ = rearm.await;
-    if ss.frames.id() != before {
-        return;
     }
-    if let Ok(r) = page
-        .send_timeout(
-            "Page.captureScreenshot",
-            json!({"format": "jpeg", "quality": 70}),
-            Duration::from_secs(1),
-        )
-        .await
-    {
-        if let Some(data) = r.get("data").and_then(Value::as_str) {
-            ss.frames.push(data.to_string(), ss.frames.meta());
+    if ss.frames.id() == before {
+        capture_into_store(&ss, &page).await;
+    }
+}
+
+/// How many animation frames a change needs to be on screen. Chrome starts
+/// the main frame of the 4th only after committing the 3rd, which waited for
+/// the 2nd to be activated, which waited for the 1st (the one holding the
+/// change) to be drawn. Measured on Chrome 1280x800 (240 changes, plain and
+/// 6x throttled): the last frame with the old picture was captured before
+/// the 3rd.
+const PAINT_FRAMES: u32 = 4;
+
+/// Longest wait for those animation frames, and for the cast to push.
+const PAINT_WAIT: Duration = Duration::from_secs(1);
+
+/// The time (ms since the epoch, Chrome's clock, as in the frame metadata's
+/// `timestamp`) by which everything the casting page has done so far is on
+/// screen. `None` when the page paints no frames: a dialog blocks it, it is
+/// hidden, or its script runs for over [`PAINT_WAIT`].
+async fn painted_at(state: &DaemonState) -> Option<f64> {
+    let page = stream_state(state).cast.target()?;
+    if crate::browser::input::pending_dialog(state, page.instance()).is_some() {
+        return None;
+    }
+    let work = async {
+        // An isolated world: the page may have replaced requestAnimationFrame.
+        let frame = page.main_frame_id().await.ok()?;
+        let world = page
+            .send("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "pyris-paint"}))
+            .await
+            .ok()?;
+        let js = format!(
+            "document.hidden ? null : new Promise((done) => {{ let n = {PAINT_FRAMES}; \
+const f = () => --n < 0 ? done(Date.now()) : requestAnimationFrame(f); f(); }})"
+        );
+        let r = page
+            .send(
+                "Runtime.evaluate",
+                json!({"expression": js, "contextId": world.get("executionContextId")?,
+                       "awaitPromise": true, "returnByValue": true}),
+            )
+            .await
+            .ok()?;
+        r.pointer("/result/value").and_then(Value::as_f64)
+    };
+    tokio::time::timeout(PAINT_WAIT, work).await.ok()?
+}
+
+/// Whether the latest frame was captured at or after `painted` (ms).
+fn captured_after(ss: &StreamState, painted: f64) -> bool {
+    ss.frames.has_data()
+        && ss
+            .frames
+            .meta()
+            .get("timestamp")
+            .and_then(Value::as_f64)
+            .is_some_and(|t| t * 1000.0 >= painted)
+}
+
+/// Wait up to `timeout` for a frame captured at or after `painted`.
+async fn wait_captured_after(ss: &StreamState, painted: f64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let seen = ss.frames.id();
+        if captured_after(ss, painted) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !ss.frames.wait_frame_after(seen, left).await {
+            return captured_after(ss, painted);
         }
     }
+}
+
+/// Make the latest frame one captured at or after `painted`: a repainting
+/// page pushes one itself, a quiet one is re-armed (Chrome then captures the
+/// current picture), else it is captured directly.
+async fn frame_painted_after(state: &DaemonState, painted: f64, repainting: bool) -> bool {
+    let ss = stream_state(state);
+    let Some(page) = ss.cast.target() else {
+        return false;
+    };
+    let own = Duration::from_millis(if repainting { 60 } else { 0 });
+    if wait_captured_after(&ss, painted, own).await {
+        return true;
+    }
+    if rearm(&page).await && wait_captured_after(&ss, painted, PAINT_WAIT).await {
+        return true;
+    }
+    capture_into_store(&ss, &page).await
+}
+
+/// Stop and start the cast (0.5 s each): Chrome then pushes the current
+/// picture even if nothing repaints.
+async fn rearm(page: &Page) -> bool {
+    let t = Duration::from_millis(500);
+    page.send_timeout("Page.stopScreencast", Value::Null, t).await.is_ok()
+        && page.send_timeout("Page.startScreencast", cast_params(), t).await.is_ok()
+}
+
+/// Capture directly (1 s) and push that with the last frame's metadata.
+async fn capture_into_store(ss: &StreamState, page: &Page) -> bool {
+    let params = json!({"format": "jpeg", "quality": 70});
+    let r = page.send_timeout("Page.captureScreenshot", params, Duration::from_secs(1)).await;
+    let Some(data) = r.ok().and_then(|r| r.get("data").and_then(Value::as_str).map(str::to_string)) else {
+        return false;
+    };
+    ss.frames.push(data, ss.frames.meta());
+    true
 }
 
 /// pyris: `_frame_capture()`: the full viewport from the frame store as
@@ -601,12 +695,26 @@ pub async fn frame_capture(state: &Arc<DaemonState>) -> Option<(Vec<u8>, Value)>
         return None;
     }
     let ss = stream_state(state);
-    let live = ss.frames.has_data() && ss.frames.age_ms() <= SHOT_FRAME_LIVE_MS;
-    if !live {
-        ensure_fresh_frame(state, Some(SHOT_FRAME_LIVE_MS)).await;
-    } else {
-        let seen = ss.frames.id();
-        ss.frames.wait_next(seen, 0.06).await;
+    let before = ss.frames.id();
+    match painted_at(state).await {
+        Some(painted) => {
+            // Pushed at least twice meanwhile: more frames are on their way.
+            let repainting = ss.frames.id() >= before + 2 && ss.frames.age_ms() <= SHOT_FRAME_LIVE_MS;
+            if !frame_painted_after(state, painted, repainting).await {
+                return None;
+            }
+        }
+        // The page cannot repaint now (a dialog blocks it, it is hidden or
+        // its script hangs), so what is on screen is current: Pyris's rule.
+        None => {
+            let live = ss.frames.has_data() && ss.frames.age_ms() <= SHOT_FRAME_LIVE_MS;
+            if !live {
+                ensure_fresh_frame(state, Some(SHOT_FRAME_LIVE_MS)).await;
+            } else {
+                let seen = ss.frames.id();
+                ss.frames.wait_next(seen, 0.06).await;
+            }
+        }
     }
     let snap = ss.frames.latest().ok()??;
     if snap.scale() != 1.0 {

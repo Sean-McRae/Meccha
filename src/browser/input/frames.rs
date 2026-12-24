@@ -21,6 +21,7 @@ use super::super::cdp::CdpClient;
 use super::super::pyfmt::{py_json, py_repr, py_str, truthy};
 use super::super::session::{BrowserInstance, Page};
 use super::super::traits::{ActionCtx, ActionError, ActionResult, IndexSource, SyntheticEntry};
+use super::focus::key_session_at_caret;
 use super::keys::raw_key;
 use super::mouse::{combined_mods_value, mod_bit};
 use super::num::PyNum;
@@ -508,17 +509,32 @@ pub async fn frame_act(ctx: &ActionCtx, name: &str, params: &Map<String, Value>)
     .await?;
     let mut report = json!({"x": x, "y": y, "frame_id": frame_id, "selector": selector});
     if name == "input" {
+        // Deliberate fix (not in Pyris): hold the caret in the clicked
+        // element, or a focus-stealing ad gets part of the text.
+        let caret = key_session_at_caret(ctx, frame_id, selector).await;
+        let (cdp, sid) = match &caret {
+            Some(ks) => (ks.cdp.clone(), ks.session_id.clone()),
+            None => (cdp, sid),
+        };
+        let hold = || async {
+            if let Some(ks) = &caret {
+                let _ = ks.refocus_for(2).await;
+            }
+        };
         if params.get("clear").is_none_or(truthy) {
             let select_all = if cfg!(target_os = "macos") {
                 mod_bit("meta").unwrap_or(4)
             } else {
                 mod_bit("ctrl").unwrap_or(2)
             };
+            hold().await;
             raw_key(&cdp, &sid, "a", select_all, Some(&["selectAll"])).await?;
+            hold().await;
             raw_key(&cdp, &sid, "delete", 0, None).await?;
         }
         let text = params.get("text").map(py_str).unwrap_or_default();
         for ch in text.chars() {
+            hold().await;
             // One unmappable character must not abort the rest.
             let _ = raw_key(&cdp, &sid, &ch.to_string(), 0, None).await;
         }
