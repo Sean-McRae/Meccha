@@ -151,22 +151,42 @@ async fn a_pending_question_returns_at_once_and_its_default_applies_at_the_deadl
     let server = MockServer::start(vec![
         goal(&["store chosen"]),
         tool("AskUserQuestion", store_question("SQLite", json!({}))),
-        // Keeps working while the question waits.
+        // Keeps working while the question waits. The sleep outlasts the
+        // deadline, so it has passed before the last step however busy the
+        // machine is (load only makes the gap longer).
         tool("Bash", json!({"command": "sleep 1.3"})),
-        // Deadline passed: three advisers and a judge, none with a usable answer.
-        text("hard to say"),
-        text("no idea"),
-        text("could be anything"),
-        text("unclear"),
         text("Using SQLite as decided."),
     ])
     .await;
+    // Deadline passed: three advisers and a judge, none with a usable
+    // answer. Routed by their prompts, not by arrival order: when the
+    // deadline is noticed depends on the machine's speed.
+    *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
+        let first = body["messages"].get(0).map(|m| m.to_string()).unwrap_or_default();
+        if first.contains("You are adviser") {
+            Some(text("hard to say"))
+        } else if first.contains("You are the judge") {
+            Some(text("unclear"))
+        } else {
+            None
+        }
+    }));
     let mut agent = agent_with(dir.path(), &server.url, false, settings);
-    let started = Instant::now();
     agent.run_turn("Add a cache.", &None).await;
     let results = results(&agent);
     assert!(results[1].0.contains("does not wait for an answer") && results[1].0.contains("Q1 pending"), "{:?}", results[1]);
-    assert!(started.elapsed().as_secs() < 30);
+    // It returned at once: the call's result says the question is pending,
+    // and the decision arrives later in the history, applied by the loop at
+    // the deadline (whether before or after the Bash step depends on the
+    // machine's speed). Events, not a wall-clock limit: a loaded machine
+    // exceeded the old 30 s one.
+    let pending = agent
+        .messages
+        .iter()
+        .position(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("Q1 pending"))))
+        .expect("the pending result");
+    let decided = agent.messages.iter().position(|m| m.text().contains("<question-decided id=\"Q1\"")).expect("the decision");
+    assert!(decided > pending, "decided at message {decided}, pending result at {pending}");
     let mission = agent.state.mission.lock().unwrap().clone().unwrap();
     let q = &mission.ext.questions[0];
     assert_eq!((q.status.as_str(), q.answer.as_str(), q.answered_by.as_str()), ("decided", "SQLite", "collective"));
