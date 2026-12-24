@@ -119,7 +119,7 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
     }
     let doubtful: Vec<&notes::NoteInfo> = states
         .values()
-        .filter(|n| (n.stale || n.suspect) && n.status != Status::Superseded && !n.dormant && !n.is_rollup() && !n.is_feedback() && !index.lines().any(|l| line_mentions(l, n)))
+        .filter(|n| (n.stale || n.suspect) && n.status != Status::Superseded && !n.dormant && !n.is_rollup() && !n.is_fieldnote() && !n.is_feedback() && !index.lines().any(|l| line_mentions(l, n)))
         .collect();
     for n in doubtful.iter().take(cap) {
         pinned.push(format!("- {} {} · re-check before relying on it", n.rel, n.flags()));
@@ -141,7 +141,7 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
     let used = usage::load(root);
     let mut others: Vec<(&notes::NoteInfo, Option<f64>)> = states
         .values()
-        .filter(|n| n.status != Status::Superseded && !n.dormant && !n.is_rollup() && !n.is_feedback() && !doubtful.iter().any(|d| d.rel == n.rel))
+        .filter(|n| n.status != Status::Superseded && !n.dormant && !n.is_rollup() && !n.is_fieldnote() && !n.is_feedback() && !doubtful.iter().any(|d| d.rel == n.rel))
         .filter(|n| !index.lines().any(|l| line_mentions(l, n)))
         .map(|n| (n, used.get(&n.rel).and_then(|reads| usage::activation(reads, now))))
         .collect();

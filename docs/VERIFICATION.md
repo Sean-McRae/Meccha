@@ -40,7 +40,107 @@ Fourteen upgrades from the memory research (`/home/wsl/src-ref/wave3/memory.md`)
 
 Also: the tool schemas were kept short so a full tool list still fits an 8k window with history (the tiny-window test measures every request).
 
-Final state: `cargo test` 598 lib + 6 bin + 1 daemon process test passed, 2 ignored; `cargo build --release` warning-free; `cargo clippy --all-targets` reports no warning on any line this branch changed (the 79 it reports are in code it did not touch).
+Merged with ux-overhaul v0.8.0 (prompt polish, researcher stance, collaboration overhaul, browser WP0–WP4). Field notes fold into memory: MemorySearch indexes their sections as kind `fieldnote` (`fieldnote:<domain>/<topic>#n`, the ids the FieldNotes tool uses; `scope: notes` includes them) and the global view no longer lists `fieldnotes/` among its notes; `memory::search::tests::field_notes_are_searchable_as_their_own_kind_and_stay_out_of_the_view_list`, and `agent::tests::field_notes_recorded_in_one_session_are_recalled_in_the_next` now expects the `fieldnote` id. The memory tool schemas were trimmed again so the merged tool list still fits the 8k-window test (largest request 7,877 of 8,000 tokens).
+
+Final state: `cargo test` 735 lib + 6 bin + 10 + 10 browser + 1 daemon process test passed, 3 ignored; `cargo build --release` warning-free; `cargo clippy --all-targets` reports no warning on any line this branch changed.
+
+## v0.8.0 (2026-12-24)
+
+Prompt polish, the researcher stance, the collaboration overhaul, the live `/` menu in every composer, and the native browser's core layer (the `Browser` tool itself ships in a later release). Final state on the merged branch: `cargo test` 677 lib + 6 bin + 10 browser-core + 1 daemon process tests passed (2+1 ignored); release build warning-free. Live checks on the owner's local model: the `/` menu filters mid-turn; "make the stats thing better its kinda bad" was polished to "Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features." and produced a 41-line fix with no added features (the same prompt unpolished had produced an 81-line rewrite adding mode, variance, stdev and doctests); a research question was answered from the primary source in 46 s, while a trivial edit took 5 s with no research.
+
+### prompt polish
+
+- New `src/polish.rs` translates what is typed into a clear, proportionate prompt. It handles the mode, the skip rules, a word budget that scales with the task, the translator request, and reply checks. Those checks unwrap the reply, accept `UNCHANGED`, put held code back, reject inflated replies, headings, or a list for a small ask, and list any detail the rewrite dropped. It also builds the original block and the hook for other agents, `polish::polish_message`. `src/interactive/polish_ui.rs` adds the `Polishing…` row with Esc to send as typed, the `⎿  Polished · …` row, the preview dialog and `/polish [on|preview|off|plain]`. Wiring: `Agent::polish_original` adds the original as a second block of the prompt; steers and `/quick` requests are polished when they are delivered, and their original rides in its own block; daemon mission wake-up steers are polished too; there is a `/config` row and a `polish` config key. Research notes: `~/src-ref/wave3/prompt-polish.md`.
+- Unit tests (`polish::tests`, 14):
+  - Skip rules: commands, short replies, clean prompts and oversized messages are skipped, while vague or messy messages are polished however short (`make it better`, `try harder`).
+  - Proportion: a tiny fix scales Small with a one-sentence rule, and a big vague ask scales Large with a compact list. The budget grows tiny < medium < big < long brief. An inflated spec for a tiny ask is rejected and the one-sentence reply accepted.
+  - Live-trial regression fixture: `make the stats thing better its kinda bad` in a repo with stats.py. The context names stats.py and the rule is one or two sentences; the scoped reply is accepted. The mode/variance/stdev/doctests scope creep is rejected, a reply with headings is rejected, and an open question is allowed.
+  - Request construction: the context holds the conversation tail and tool targets, and the original is inside `<message>`. Steer and agent-ask framing are covered, and `for_agent` keeps the original verbatim.
+  - Concrete details (backtick code, paths, URLs, mentions, numbers) are kept or appended. Fenced code is held out and restored, and a dropped code block or paste chip is rejected.
+  - Reply unwrapping: think blocks, fences and lead-in lines are stripped; `UNCHANGED` and an echo of the original both count as unchanged.
+  - Settings, and collapsed rows.
+  - Mock server: a polish reply comes back with the original in the request. A 401 and a server that never answers (300 ms timeout) both fall back to the original, with the note `Sent as typed · polish failed`. Off and clean messages make no model call, and `steers: false` is honored.
+- Integration tests against the mock server (`agent::polish_tests`, 4):
+  - A polished prompt reaches the agent with `<original_message>` verbatim, and `prompt_text` is the polished text.
+  - A steer is polished: the router answers only translator requests, the translator saw the conversation, and the agent got `<steer>polished</steer>` plus the original block.
+  - When the translator fails (HTTP 400), the steer is sent as typed.
+  - With `polish: off`, no translator request is made.
+- In unit tests polish is off unless a test sets it, so existing scripted mock conversations keep their replies. `cargo test -j 4`: 588 + 6 + 1 passed. `cargo build --release -j 4`: no warnings.
+- tmux check. Sessions `meccha-polish-a701` (100 columns) and `meccha-polish-a701b` (80 columns) ran the release build against a local Python SSE mock on a free port, which I started and later stopped by PID. The translator replies were delayed 2 to 2.5 s. `MECCHA_CONFIG_DIR` pointed at a temp directory and the project was a temp git repo with stats.py.
+  - `make it better` showed `✻ Polishing prompt… (1s · esc to send as typed)`, then `⎿  Polished · Improve the error messages in src/cli.rs: …`. The mock agent reported receiving the polished text with the original attached.
+  - `make the stats thing better its kinda bad` became the scoped one-sentence prompt.
+  - A clean prompt (`Refactor the config loader slowly.`) went straight through with no polish row.
+  - Esc while polishing showed `⎿  Sent as typed`, and the agent got the text as typed.
+  - `/polish` opened a picker (On ✓ / Preview / Off) and saved `"polish": "preview"` to the temp config.
+  - In preview, a big vague ask showed its whole polished text: four bullets and `Open question: Which area comes first?`. Then came `Send polished / Edit polished / Send as typed`.
+  - Edit put the text in the composer, and it was sent as edited with the original attached and no second polish.
+  - Esc in the preview dialog printed `Not sent · the prompt is back in the composer` and restored the typed text.
+  - `/polish off` sent `make it better` as typed.
+  - A steer typed mid-turn (`also do the docs thing pls`) was queued, delivered as `> also do the docs thing pls` / `⎿  Polished · Also update the README's install section …`, and the agent received the polished steer with the original.
+  - The transcript viewer (ctrl+o) showed each polished prompt and steer, each followed by `· Original message: <typed text>`.
+  - `/config` lists `Prompt polish · on`, and `/polish plain` printed a `Plain summary` block.
+  - Fixed from the check: a polished steer's original moved from inside `<steer>` to its own block, so the viewer labels it instead of showing raw tags. Cancelling the preview now says the prompt is back.
+- No live model was contacted. The coordinator offered one short live playtest against the owner's local server; I skipped it, because the brief forbids contacting that host or any real model API.
+
+### researcher stance
+
+The agent treats knowledge gaps as normal and closes them by research, in proportion to the task. Design: `docs/DESIGN.md` (Research: Researcher stance, Research playbook, Field notes). Sources and ranked techniques: `~/src-ref/wave3/researcher.md`.
+
+- **Prompt.** `# Autonomy, computer use, and research` is split into `# Autonomy and computer use` and `# Research like a scientist`. The new section is 2,047 bytes and replaces the three earlier research bullets. Every subagent gets `context::SUBAGENT_RESEARCH_NOTE`. The researcher def runs the loop and returns where prior work left off, and it has FieldNotes. The security auditor starts from seeds.
+- **Built-in skill.** `research` is embedded from `src/skills/research.md`, listed as built in, and loaded under `--bare` too. A skill file of the same name replaces it. `/research <question>` runs it.
+- **Field notes.** `src/fieldnotes.rs` adds the `FieldNotes` tool (record, search, read, list). Notes go to `<config>/memory/fieldnotes/<domain>/<topic>.md`. The prompt carries a domain map only when notes exist. Permissions treat the tool like Memory. The transcript shows `Field notes(record · domain/topic)`.
+- **Prefix size.** Measured on the bare default prompt with built-in agents, and on the built-in tool definitions (name, description and schema).
+
+  | | Before | After | Change |
+  |---|---|---|---|
+  | System prompt | 14,156 B | 15,716 B | +1,560 B |
+  | Tools | 28,232 B | 29,144 B | +912 B (the FieldNotes definition) |
+
+  The system-prompt growth breaks down as:
+  - +1,012 B: the stance, net of the bullets it replaced;
+  - +458 B: the `# Available skills` header and the research line (a bare prompt had no skills section before);
+  - +53 B: the delegation line;
+  - +37 B: the researcher description.
+
+  The whole cached prefix grows by 2,472 B, about 620 tokens or 5.8%, and it stays byte-stable within a session. The stance is the point of the change and was cut until each line carried a technique from the research. FieldNotes is the only no-approval write path for knowledge that spans projects, and it requires sources. The skill body (about 8 KB) loads only when used. Field notes add nothing to the prompt until some exist.
+- **Tests (new).**
+  - `context::tests::the_research_stance_is_in_the_prompt_and_both_stay_within_budget`: stance phrases including proportionality, stance ≤ 2,200 B, prompt ≤ 16,500 B, the skill and researcher lines.
+  - `context::tests::the_research_playbook_ships_in_the_binary_and_a_skill_file_replaces_it`
+  - `context::tests::the_researcher_runs_the_research_loop_and_records_field_notes`
+  - `agent::tests::every_delegated_agent_gets_the_research_stance_and_researchers_the_loop`
+  - `agent::tests::field_notes_recorded_in_one_session_are_recalled_in_the_next` (mock provider). FieldNotes is offered; a record in one session is found by search in a fresh session as `<untrusted-data>`, which taints that session; MemorySearch finds the same note.
+  - `fieldnotes::tests::*` (6): the tool definition stays at or under 1,100 B; slugs; dated sourced sections with URL-only frontmatter and untrusted marking, required key/note/source, the cap and condensed rewrite, BM25 ranking with a domain filter, and a prompt map that is compact, capped and byte-stable.
+  - `interactive::commands::tests::slash_research_runs_the_built_in_playbook_on_the_question`
+- **Live playtests.** Owner's local server and model, release binary, `MECCHA_CONFIG_DIR` set to a scratch copy of the owner's config, so nothing in `~/.config/meccha` changed. Each run had a 300 s cap.
+  1. Unfamiliar domain: "find new bugs in a small C library using the approach Google's Big Sleep used: what was it, where did that work leave off, one concrete next step?"
+     - Finished in 46 s (3 turns, 2.0k output tokens). It researched inline with 3 WebSearch calls and 1 WebFetch of the primary Project Zero post, with a WebFetch prompt asking for the approach and its limitations.
+     - The answer followed the loop: the prior approach (variant analysis seeded by commit diffs, a tool loop, sanitizer and crash validation); where it left off (the authors' own fuzzer caveat, dependence on curated context and on a crash oracle, weak on logic bugs); and a concrete extension (sanitizer build, then agent-driven variant analysis of recent commits).
+     - The citation check passed, but quotes sat in prose rather than on `claim — "quote" — URL` lines. Some later-work claims came from search snippets without URLs.
+     - It neither searched nor recorded FieldNotes. The empty store gives no map, so not searching is fine. Not recording led to one wording change: the stance now says to record reusable domain knowledge "before you finish".
+  2. Trivial task, the proportionality check: "Add a Python function reverse(s) to util.py that returns the string reversed, and check it once with python3" (`--permission-mode acceptEdits`, `Bash(python3:*)` allowed).
+     - Finished in 5.4 s (3 turns, 284 output tokens): one Write, one `python3 -c` check with asserts, and a two-line answer.
+     - No WebSearch, WebFetch, FieldNotes, Skill, plan or subagent: trivial work stays trivial.
+- `cargo test -j 4`: 582 lib, 6 bin and 1 daemon process test passed, 2 ignored. `cargo build -j 4 --release` is warning-free.
+
+### collaboration overhaul
+
+Branch `collab-overhaul` (from `ux-overhaul`). Collaboration mechanisms 1, 2, 5–15 of the wave-3 collaboration report, against `src/org/`, `src/mission.rs`, `src/evidence.rs`. No new crates. All verification used the mock provider (`src/mock_server.rs`) and temp directories; no real model API was contacted.
+
+- **1 Execution-first selection** (`src/org/readout.rs`): probe matrix over candidates (oracles, sealed checks, criterion checks, metric, claim re-checks, distinguishing commands from blind agents), cheapest and most trusted first, only across unbeaten candidates, early stop, Pareto ranking, same-everywhere probes dropped. Used by collective decisions over option worktrees, investigations and the digest's best lines. Unit: `org::readout::tests::*` (early stop, dropped probes and undecided ties, beaten candidates not probed, budget cap, per-candidate claim probes, expectation parsing). Integration: `agent::collab_tests::prepared_options_are_decided_by_the_charters_checks_before_any_adviser_is_asked` (zero model calls), `when_the_checks_tie_blind_distinguishers_propose_a_command_meccha_runs_in_each_option` (an unsafe proposal is never run; the distinguisher's track record counts the split).
+- **2 Validation contract and reviewer** (`src/org/review.rs`, gate in `src/org/dispatch.rs`, `harness::add_sealed_named`, `worktree::diff`): a blind contract writer before the first plan, executable assertions sealed; a clean-context read-only reviewer after the oracles, findings only, blocking only with a failing repro Meccha re-ran or a contract assertion at a changed line. Unit: `org::review::tests::*`. Integration: `agent::org_tests::a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_next_cycle_as_a_shift` (contract sealed, never shown to workers; reviewer saw the diff, not the worker's account), `agent::collab_tests::a_reviewers_confirmed_finding_sends_the_task_back_and_the_next_attempt_fixes_it` (re-queued once, not re-run in the same Board run, the next worker saw the confirmed finding only, the reviewer had no write tools, its track record counts the repro).
+- **5 Collective rebuild** (`src/mission/collective.rs`, types in `src/mission.rs`, citations in `src/evidence.rs`): evidence first, lens-partitioned advisers with checked claims, a divergence audit over contested claims with no labels or counts (`Auditor` trait, `FreshAuditor` built in), measured weights, recombination, reversibility, default. Unit: `mission::collective::tests::*`, `mission::tests::votes_carry_claims_*`, `advisers_never_see_each_other_*`, `evidence::tests::citations_in_structured_replies_parse_and_check_against_the_workspace`. Integration: `agent::mission_tests::the_collective_decides_independently_and_an_overrule_rolls_back` (three lenses, the auditor never saw votes or reasons, the audit decided, the register holds the audit, the overrule rolls back and teaches the track record).
+- **6 Track record** (`src/org/track.rs`): `.meccha/track.jsonl`, Beta posteriors per model and role, Thompson sampling for model choice, `(s+2)/(n+4)` vote weights, first-try pass. Unit: `org::track::tests::*`.
+- **7 Bounded falsification** (`src/org/falsify.rs`; spec non-goal amended): one direction, one round, decided by checks Meccha runs; refuted hypotheses to the dead-end register. Unit: `org::falsify::tests::*`. Integration: `agent::collab_tests::investigations_get_one_falsification_round_decided_by_the_checks_meccha_runs`.
+- **8 Overlapping writers and contract-first tasks** (`board::runnable`, `board::scopes_overlap`, kind `contract`). Unit: `org::board::tests::writers_whose_scopes_overlap_take_turns_and_contracts_go_first`, `writers_posted_with_a_contract_on_their_scope_wait_for_it`.
+- **9 Width from the board** (`src/org/shape.rs`): fan-out = runnable ∧ slots ∧ span of control; shape line; tokens per merge, one worker against several. Unit: `org::shape::tests::*`.
+- **10 Recursive self-aggregation** (`src/org/aggregate.rs`): `Board aggregate`, brainstorm recombination, collective residue. Unit: `org::aggregate::tests::*`. Integration: `agent::collab_tests::a_question_nothing_can_run_is_answered_by_aggregating_independent_drafts`, recombination in `agent::org_tests::blind_brainstorm_generators_never_see_each_other_or_the_hypotheses`.
+- **11 Persistent ratings** (`src/org/ratings.rs`): Bradley–Terry with a virtual draw, Swiss pairing, both presentation orders, measured games outweigh and replace judged ones. Unit: `org::ratings::tests::*`. Integration: the brainstorm test (every game a draw for a first-position judge), `agent::collab_tests::measured_results_of_lines_become_rating_games_that_outweigh_the_judges`.
+- **12 Parent sampling and model bandit** (`discovery::parent_weights`, `sample_parent`, `ModelBandit`; `LineOfWork.parent`/`idea`). Unit: `org::discovery::tests::good_lines_with_few_children_are_extended_and_models_are_tried_by_ucb`.
+- **13 Lessons** (`src/org/lessons.rs`): meta-review at `Board cycle` (≥2 instances, ≥2 cited per lesson, ≤3), worker prompts by scope, dormancy. Unit: `org::lessons::tests::*`, `org::dispatch::tests::workers_get_the_contract_and_live_lessons_for_their_scope`. Integration: the steward cycle test (lesson in the journal and `lessons.jsonl`).
+- **14 Measured cycle progress** (`src/org/progress.rs`): journal, cycle result and steward context; no threshold. Unit: `org::progress::tests::*`. Integration: the steward cycle test.
+- **15 Consult** (`src/org/consult.rs`, `models.consult` in settings): the tool only with a different configured model, the caller's conversation as context, no tools. Integration: `agent::collab_tests::consult_exists_only_with_a_different_model_and_sends_the_conversation_as_its_context`; `agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text` also checks there is no Consult tool.
+- Findings-board seam for the talk layer: `src/org/findings.rs` (`publish`, `for_scope`, no-ops until it lands).
+- Final state: `cargo test` 613 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice (one earlier run on the loaded machine failed the existing timing test `envsnap::tests::the_snapshot_is_deterministic_and_bounded` at 1.87 s against its 1.5 s bound; it passes alone and in both final runs); `cargo build --release` warning-free; `cargo clippy --all-targets` reports nothing on any added or changed line. Ordinary turns are unchanged: no Board, no Consult tool and no organization text without an organization (`agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text`). With one or two pool slots every new fan-out (contract writer, reviewer, distinguishers, advisers, auditor, advocates, falsifiers, drafts, judges) runs one agent at a time.
 
 ## v0.7.0 (2026-12-23)
 

@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>normal page</title>
+<div id="result">loading</div>
+<script>
+fetch('/normal_data.json').then(function (r) { return r.json(); }).then(function (d) {
+  document.getElementById('result').textContent = d.value;
+});
+</script>

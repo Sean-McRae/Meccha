@@ -1,5 +1,6 @@
 //! Built-in tool definitions, shared tool state, checkpoints, and dispatch.
 
+pub mod browser;
 pub mod fs_tools;
 pub mod shell;
 pub mod web;
@@ -754,6 +755,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
         "History" => crate::memory::history::history_tool(ctx, &value),
         "CodeMap" => crate::memory::codemap::codemap_tool(ctx, &value),
+        "FieldNotes" => crate::fieldnotes::run(ctx, &value),
         "Write" => fs_tools::write_file(ctx, &value),
         "Edit" => fs_tools::edit_file(ctx, &value),
         "MultiEdit" => fs_tools::multi_edit_file(ctx, &value),
@@ -789,6 +791,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "AskUserQuestion" => handle_ask_user(ctx, &value),
         "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
         "Board" => crate::org::board_tool(ctx, &value).await,
+        "Consult" => crate::org::consult::consult_tool(ctx, &value).await,
         "EnterPlanMode" => {
             ctx.permissions.set_mode(PermissionMode::Plan);
             ToolOutcome::ok(
@@ -1330,7 +1333,9 @@ fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
     let mut out = String::new();
     out.push_str(&format!("<skill_content name=\"{}\">\n", skill.name));
-    out.push_str(&format!("Base directory: {}\n", skill.base_dir.display()));
+    if !skill.builtin {
+        out.push_str(&format!("Base directory: {}\n", skill.base_dir.display()));
+    }
     if !args.trim().is_empty() {
         out.push_str(&format!("Arguments: {}\n", args.trim()));
     }
@@ -1339,7 +1344,11 @@ fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     out.push_str("\n");
     out.push_str(&skill.body);
-    out.push_str("\n\nPaths inside this skill (scripts/, references/, assets/) resolve from the base directory above.\n</skill_content>");
+    if skill.builtin {
+        out.push_str("\n</skill_content>");
+    } else {
+        out.push_str("\n\nPaths inside this skill (scripts/, references/, assets/) resolve from the base directory above.\n</skill_content>");
+    }
     ToolOutcome::ok(out)
 }
 
@@ -1431,10 +1440,13 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let mut defs = core_tool_defs();
     defs.extend(crate::memory::tool::tool_defs());
+    defs.push(crate::fieldnotes::tool_def());
     // Offered only to unattended runs (see `Agent::tool_definitions`).
     defs.push(crate::daemon::wake::tool_def());
     // Offered only while an organization runs (see `Agent::tool_definitions`).
     defs.push(crate::org::tool_def());
+    // Offered only when a different consult model is configured.
+    defs.push(crate::org::consult::tool_def());
     defs
 }
 

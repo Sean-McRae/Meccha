@@ -43,6 +43,7 @@ mod prompter;
 mod views;
 mod missions;
 mod org;
+mod polish_ui;
 pub use prompter::InteractivePrompter;
 use commands::*;
 use provider_setup::*;
@@ -50,6 +51,7 @@ use complete::*;
 #[allow(unused_imports)]
 use views::*;
 use missions::*;
+use polish_ui::*;
 
 /// Run one model turn with the live renderer. Returns true when the user
 /// interrupted it.
@@ -406,6 +408,9 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     // and not after `/help` or `!ls`.
     let mut turn = 0usize;
     let mut pending: Option<(String, usize)> = None;
+    // Set when the composer holds a polished prompt the person chose to
+    // edit (preview mode): what they originally typed.
+    let mut polish_edit: Option<String> = None;
     let mut failure: Option<anyhow::Error> = None;
     // The open-work strip last printed. It is printed again after every model
     // turn, but after a command or a cleared screen only when it changed, so
@@ -585,9 +590,26 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                 // Drop requests left over from an earlier turn.
                 let _ = crate::input::take_queued_commands();
                 let _ = crate::input::take_leftover();
+                // Translate it into a clear prompt (`crate::polish`).
+                let prompt = match polish_prompt(&agent, &shown, polish_edit.take(), true, color).await {
+                    PolishDecision::Send { prompt, original } => {
+                        agent.polish_original = original;
+                        prompt
+                    }
+                    PolishDecision::Edit { text, original } => {
+                        polish_edit = Some(original);
+                        pending = Some((text.clone(), text.len()));
+                        continue;
+                    }
+                    PolishDecision::Restore(text) => {
+                        pending = Some((text.clone(), text.len()));
+                        continue;
+                    }
+                };
                 // The turn reports on its own commands.
                 watched.clear();
-                let mut interrupted = run_one_interactive_turn(&mut agent, trimmed, verbose, color).await;
+                let mut interrupted = run_one_interactive_turn(&mut agent, &prompt, verbose, color).await;
+                agent.polish_original = None;
                 turn += 1;
                 strip_due = true;
                 // Messages queued after the model's last step run next, as
@@ -604,7 +626,15 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                             pending = Some((draft.clone(), draft.len()));
                         }
                         write_out(&user_echo(&next, theme::glyph::USER, theme::MUTED, color));
-                        interrupted = run_one_interactive_turn(&mut agent, &expand_pastes(&next), verbose, color).await;
+                        let prompt = match polish_prompt(&agent, &next, None, false, color).await {
+                            PolishDecision::Send { prompt, original } => {
+                                agent.polish_original = original;
+                                prompt
+                            }
+                            _ => expand_pastes(&next),
+                        };
+                        interrupted = run_one_interactive_turn(&mut agent, &prompt, verbose, color).await;
+                        agent.polish_original = None;
                         turn += 1;
                         continue;
                     }

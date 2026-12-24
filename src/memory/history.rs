@@ -584,18 +584,16 @@ pub fn sessions(logs: &[Log]) -> String {
 pub fn tool_def() -> crate::provider::ToolDef {
     crate::provider::ToolDef::new(
         "History",
-        "The exact messages of this project's sessions, nothing summarized away. Summaries and cleared outputs cite h:<session>:<n> (message n) and call:<id> (a tool result). grep: regex over messages, tool inputs and outputs; show: one id, or h:<s>:<a>-<b> one line each; sessions: list them.",
+        "Exact messages of this project's sessions, never summarized: h:<session>:<n> is message n, call:<id> a tool result. grep (regex; since, until), show (an id or h:<s>:<a>-<b>), sessions.",
         serde_json::json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["grep", "show", "sessions"]},
-                "pattern": {"type": "string", "description": "Regex; case-insensitive unless it has capitals."},
+                "pattern": {"type": "string"},
                 "id": {"type": "string"},
-                "session": {"type": "string", "description": "current (default), all, or an id prefix."},
-                "since": {"type": "string", "description": "Date or time."},
-                "until": {"type": "string"},
-                "offset": {"type": "integer", "minimum": 0, "description": "grep: first match; show: first character."},
-                "limit": {"type": "integer", "minimum": 1}
+                "session": {"type": "string", "description": "current, all, or an id prefix"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"}
             },
             "required": ["action"]
         }),

@@ -436,12 +436,12 @@ pub fn map_of(files: &BTreeMap<String, FileTags>, focus: &Focus, tokens: usize) 
 pub fn tool_def() -> crate::provider::ToolDef {
     crate::provider::ToolDef::new(
         "CodeMap",
-        "A ranked map of the definitions most related to a focus (files, identifiers), with line numbers, within a token budget, built from the files on disk. Find where things are before reading.",
+        "Ranked map of the definitions related to a focus (files, identifiers), with line numbers, within a token budget.",
         serde_json::json!({
             "type": "object",
             "properties": {
-                "focus": {"type": "array", "items": {"type": "string"}, "description": "Paths and identifiers; empty for the whole project."},
-                "tokens": {"type": "integer", "minimum": 128, "maximum": 8192, "description": "Default 1024."}
+                "focus": {"type": "array", "items": {"type": "string"}, "description": "empty: whole project"},
+                "tokens": {"type": "integer"}
             }
         }),
     )

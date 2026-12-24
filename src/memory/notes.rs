@@ -173,6 +173,11 @@ impl NoteInfo {
         self.rel.starts_with("rollups/")
     }
 
+    /// Field notes (global store): the prompt's domain map lists them.
+    pub fn is_fieldnote(&self) -> bool {
+        self.rel.starts_with(&format!("{}/", crate::fieldnotes::DIR))
+    }
+
     pub fn stem(&self) -> &str {
         let name = self.rel.rsplit('/').next().unwrap_or(&self.rel);
         name.strip_suffix(".md").unwrap_or(name)

@@ -1,0 +1,1521 @@
+//! Browser lifetime, targets and pages.
+//!
+//! - [`Browser`]: the lazily started handle. One per Meccha process
+//!   ([`Browser::global`]), shareable as `Arc<Browser>`; nothing launches
+//!   until the first [`Browser::start`] (or `new_page`, `pages`, ...).
+//!   If the browser dies, calls on its pages fail with
+//!   [`BrowserError::BrowserDead`] and the next `start` launches a new one.
+//! - [`BrowserInstance`]: one running Chrome: its CDP connection, process,
+//!   profile and target registry. Killed (process group, SIGKILL) when the
+//!   last `Arc` drops, on [`BrowserInstance::shutdown`] (gracefully first),
+//!   and at process exit.
+//! - [`Page`]: one tab, addressed through its flattened CDP session.
+//!
+//! A background *target manager* task keeps the registry current from
+//! `Target.*` events and prepares every attached target (Pyris/browser-use
+//! parity: OOPIF auto-attach, `Page`/lifecycle/`Network` domains, the
+//! viewport, focus emulation, the window-geometry stealth script, then the
+//! registered [`AttachHook`]s). It runs on its own task and spawns one task
+//! per target, so a slow target never holds up the connection or another
+//! target.
+
+use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, SessionId};
+use super::error::{BrowserError, Result};
+use super::launch::{self, LaunchConfig, ProfileDir, StderrTail};
+use futures_util::future::BoxFuture;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+/// Bound on each preparation step of a newly attached target.
+const SETUP_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on each [`AttachHook`].
+const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a page waits for its target to be attached and prepared.
+const ATTACH_WAIT: Duration = Duration::from_secs(15);
+
+// ---------------------------------------------------------------------------
+// Targets
+
+/// A CDP target as the registry knows it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TargetInfo {
+    pub target_id: String,
+    /// `page`, `iframe`, `worker`, `service_worker`, `browser`, ...
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: String,
+    pub title: String,
+    pub opener_id: Option<String>,
+    pub browser_context_id: Option<String>,
+    /// Our flattened session to it, once attached.
+    pub session_id: Option<SessionId>,
+    /// The session the attach event arrived on: `None` for targets the
+    /// browser attached (tabs), the page's session for its OOPIFs.
+    pub parent_session_id: Option<SessionId>,
+    /// Attached and prepared; commands sent now see the full setup.
+    pub ready: bool,
+    /// The renderer crashed (`Inspector.targetCrashed`).
+    pub crashed: bool,
+}
+
+impl TargetInfo {
+    /// Pyris's tab id: the last 4 characters of the target id.
+    pub fn tab_id(&self) -> String {
+        tab_id(&self.target_id)
+    }
+    pub fn is_page(&self) -> bool {
+        self.kind == "page"
+    }
+
+    fn from_cdp(info: &Value) -> Option<TargetInfo> {
+        let s = |k: &str| info.get(k).and_then(Value::as_str).map(str::to_string);
+        Some(TargetInfo {
+            target_id: s("targetId")?,
+            kind: s("type").unwrap_or_default(),
+            url: s("url").unwrap_or_default(),
+            title: s("title").unwrap_or_default(),
+            opener_id: s("openerId"),
+            browser_context_id: s("browserContextId"),
+            session_id: None,
+            parent_session_id: None,
+            ready: false,
+            crashed: false,
+        })
+    }
+
+    fn merge_cdp(&mut self, other: TargetInfo) {
+        self.kind = other.kind;
+        self.url = other.url;
+        self.title = other.title;
+        self.opener_id = other.opener_id;
+        self.browser_context_id = other.browser_context_id;
+    }
+}
+
+/// Pyris's tab id for a target id.
+pub fn tab_id(target_id: &str) -> String {
+    let n = target_id.chars().count();
+    target_id.chars().skip(n.saturating_sub(4)).collect()
+}
+
+/// The live set of targets, kept by the target manager.
+#[derive(Default)]
+pub struct TargetRegistry {
+    targets: Mutex<HashMap<String, TargetInfo>>,
+    version: watch::Sender<u64>,
+}
+
+impl TargetRegistry {
+    pub fn snapshot(&self) -> Vec<TargetInfo> {
+        let mut v: Vec<_> = self.targets.lock().unwrap().values().cloned().collect();
+        v.sort_by(|a, b| a.target_id.cmp(&b.target_id));
+        v
+    }
+    pub fn get(&self, target_id: &str) -> Option<TargetInfo> {
+        self.targets.lock().unwrap().get(target_id).cloned()
+    }
+    /// The target attached through `session_id`.
+    pub fn by_session(&self, session_id: &str) -> Option<TargetInfo> {
+        self.targets
+            .lock()
+            .unwrap()
+            .values()
+            .find(|t| t.session_id.as_deref() == Some(session_id))
+            .cloned()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut HashMap<String, TargetInfo>)) {
+        f(&mut self.targets.lock().unwrap());
+        self.version.send_modify(|v| *v += 1);
+    }
+
+    /// Wait until `pred` holds for the target (or it is known gone).
+    async fn wait_for(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+        pred: impl Fn(&TargetInfo) -> bool,
+    ) -> Option<TargetInfo> {
+        let mut rx = self.version.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            rx.borrow_and_update();
+            if let Some(t) = self.get(target_id) {
+                if pred(&t) {
+                    return Some(t);
+                }
+            }
+            if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+/// What an [`AttachHook`] receives for each attached target.
+#[derive(Clone, Debug)]
+pub struct AttachedTarget {
+    pub cdp: CdpClient,
+    pub session_id: SessionId,
+    pub target: TargetInfo,
+}
+
+/// Runs for every target attached from now on (tabs, popups, OOPIFs,
+/// workers), after the built-in preparation and before the target is marked
+/// ready. Runs on its own task, bounded to 10 s; it may send commands and
+/// await them. Register with [`Browser::on_attach`] before the first launch
+/// to also cover the initial tab.
+pub type AttachHook = Arc<dyn Fn(AttachedTarget) -> BoxFuture<'static, ()> + Send + Sync>;
+
+type Hooks = Arc<Mutex<Vec<AttachHook>>>;
+
+/// Settings the target manager applies to each page.
+#[derive(Clone)]
+struct PageSetup {
+    viewport: Option<(u32, u32)>,
+    init_scripts: Vec<String>,
+    stealth_all_tabs: bool,
+}
+
+/// Lifecycle signals, the hook points browser-use's watchdogs hang off.
+/// Delivered on a broadcast channel ([`BrowserInstance::events`]); a
+/// receiver that falls more than 1024 events behind sees `Lagged`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowserEvent {
+    /// A new tab (page target) exists.
+    TabCreated { target_id: String, url: String },
+    /// A tab went away.
+    TabClosed { target_id: String },
+    /// A target (tab, popup, OOPIF, worker) was attached and prepared.
+    TargetAttached { target: TargetInfo, session_id: SessionId },
+    /// [`Page::navigate`] finished (loaded or not).
+    NavigationComplete { target_id: String, url: String, loaded: bool },
+    /// [`BrowserInstance::set_focus`] moved the agent focus.
+    FocusChanged { target_id: String },
+    /// The browser process ended (crash, kill or shutdown).
+    BrowserStopped { reason: String },
+}
+
+type EventTx = tokio::sync::broadcast::Sender<BrowserEvent>;
+
+async fn target_manager(
+    cdp: CdpClient,
+    mut events: EventStream,
+    registry: Arc<TargetRegistry>,
+    setup: PageSetup,
+    hooks: Hooks,
+    bus: EventTx,
+) {
+    while let Some(ev) = events.recv().await {
+        let p = &ev.params;
+        match ev.method.as_str() {
+            "Target.targetCreated" | "Target.targetInfoChanged" => {
+                if let Some(info) = p.get("targetInfo").and_then(TargetInfo::from_cdp) {
+                    if ev.method == "Target.targetCreated" && info.is_page() {
+                        let _ = bus.send(BrowserEvent::TabCreated {
+                            target_id: info.target_id.clone(),
+                            url: info.url.clone(),
+                        });
+                    }
+                    registry.update(|m| match m.get_mut(&info.target_id) {
+                        Some(t) => t.merge_cdp(info),
+                        None => {
+                            m.insert(info.target_id.clone(), info);
+                        }
+                    });
+                }
+            }
+            "Target.targetDestroyed" => {
+                if let Some(id) = p.get("targetId").and_then(Value::as_str) {
+                    let mut was_page = false;
+                    registry.update(|m| {
+                        was_page = m.remove(id).is_some_and(|t| t.is_page());
+                    });
+                    if was_page {
+                        let _ = bus.send(BrowserEvent::TabClosed {
+                            target_id: id.to_string(),
+                        });
+                    }
+                }
+            }
+            "Target.attachedToTarget" => {
+                let Some(info) = p.get("targetInfo").and_then(TargetInfo::from_cdp) else {
+                    continue;
+                };
+                let Some(sid) = p.get("sessionId").and_then(Value::as_str).map(str::to_string)
+                else {
+                    continue;
+                };
+                let waiting = p
+                    .get("waitingForDebugger")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let parent = ev.session_id.clone();
+                let mut snapshot = info.clone();
+                registry.update(|m| {
+                    let t = m.entry(info.target_id.clone()).or_insert(info);
+                    t.session_id = Some(sid.clone());
+                    t.parent_session_id = parent;
+                    t.ready = false;
+                    snapshot = t.clone();
+                });
+                tokio::spawn(prepare_target(
+                    cdp.clone(),
+                    registry.clone(),
+                    snapshot,
+                    sid,
+                    waiting,
+                    setup.clone(),
+                    hooks.clone(),
+                    bus.clone(),
+                ));
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(sid) = p.get("sessionId").and_then(Value::as_str) {
+                    registry.update(|m| {
+                        for t in m.values_mut() {
+                            if t.session_id.as_deref() == Some(sid) {
+                                t.session_id = None;
+                                t.ready = false;
+                            }
+                        }
+                    });
+                }
+            }
+            "Inspector.targetCrashed" => {
+                if let Some(sid) = ev.session_id.as_deref() {
+                    registry.update(|m| {
+                        for t in m.values_mut() {
+                            if t.session_id.as_deref() == Some(sid) {
+                                t.crashed = true;
+                            }
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn step(cdp: &CdpClient, sid: &str, method: &str, params: Value) {
+    if let Err(e) = cdp
+        .send_timeout(method, params, Some(sid), SETUP_STEP_TIMEOUT)
+        .await
+    {
+        log::debug!("browser: target setup {method} failed: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one spawned task's whole context
+async fn prepare_target(
+    cdp: CdpClient,
+    registry: Arc<TargetRegistry>,
+    target: TargetInfo,
+    sid: SessionId,
+    waiting: bool,
+    setup: PageSetup,
+    hooks: Hooks,
+    bus: EventTx,
+) {
+    let auto_attach = json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true});
+    match target.kind.as_str() {
+        "page" => {
+            step(&cdp, &sid, "Target.setAutoAttach", auto_attach).await;
+            step(&cdp, &sid, "Page.enable", Value::Null).await;
+            step(&cdp, &sid, "Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
+            step(&cdp, &sid, "Network.enable", Value::Null).await;
+            if let Some((w, h)) = setup.viewport {
+                step(
+                    &cdp,
+                    &sid,
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({"width": w, "height": h, "deviceScaleFactor": 1.0, "mobile": false}),
+                )
+                .await;
+            }
+            let stealth = setup
+                .stealth_all_tabs
+                .then(|| launch::WINDOW_GEOMETRY_STEALTH_JS.to_string());
+            if setup.stealth_all_tabs {
+                step(&cdp, &sid, "Emulation.setFocusEmulationEnabled", json!({"enabled": true})).await;
+            }
+            for source in stealth.into_iter().chain(setup.init_scripts.iter().cloned()) {
+                step(
+                    &cdp,
+                    &sid,
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"source": source, "runImmediately": true}),
+                )
+                .await;
+            }
+        }
+        "iframe" => {
+            step(&cdp, &sid, "Target.setAutoAttach", auto_attach).await;
+            step(&cdp, &sid, "Page.enable", Value::Null).await;
+            step(&cdp, &sid, "Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
+        }
+        _ => {}
+    }
+    let hooks: Vec<AttachHook> = hooks.lock().unwrap().clone();
+    for hook in hooks {
+        let fut = hook(AttachedTarget {
+            cdp: cdp.clone(),
+            session_id: sid.clone(),
+            target: target.clone(),
+        });
+        if tokio::time::timeout(HOOK_TIMEOUT, fut).await.is_err() {
+            log::warn!("browser: an attach hook ran past {HOOK_TIMEOUT:?} and was dropped");
+        }
+    }
+    if waiting {
+        step(&cdp, &sid, "Runtime.runIfWaitingForDebugger", Value::Null).await;
+    }
+    let mut ready = None;
+    registry.update(|m| {
+        if let Some(t) = m.get_mut(&target.target_id) {
+            if t.session_id.as_deref() == Some(sid.as_str()) {
+                t.ready = true;
+                ready = Some(t.clone());
+            }
+        }
+    });
+    if let Some(target) = ready {
+        let _ = bus.send(BrowserEvent::TargetAttached {
+            target,
+            session_id: sid,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The running browser
+
+#[derive(Default)]
+struct ProcessState {
+    exited: Mutex<Option<String>>,
+    exit_tx: watch::Sender<bool>,
+}
+
+/// One running Chrome.
+pub struct BrowserInstance {
+    cdp: CdpClient,
+    pid: u32,
+    chrome_path: PathBuf,
+    headless: bool,
+    version: Value,
+    profile: ProfileDir,
+    data_dir: PathBuf,
+    registry: Arc<TargetRegistry>,
+    process: Arc<ProcessState>,
+    stderr: StderrTail,
+    shut_down: Mutex<bool>,
+    bus: EventTx,
+    focused: Mutex<Option<String>>,
+    extension_dirs: Vec<PathBuf>,
+    stealth_all: bool,
+}
+
+impl std::fmt::Debug for BrowserInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserInstance")
+            .field("pid", &self.pid)
+            .field("chrome", &self.chrome_path)
+            .field("headless", &self.headless)
+            .field("alive", &self.is_alive())
+            .finish()
+    }
+}
+
+impl BrowserInstance {
+    /// Find Chrome, start it, connect, and set up target tracking.
+    #[cfg(unix)]
+    pub async fn launch(config: &LaunchConfig, hooks_: Vec<AttachHook>) -> Result<Arc<Self>> {
+        Self::launch_with_hooks(config, Arc::new(Mutex::new(hooks_))).await
+    }
+
+    #[cfg(unix)]
+    async fn launch_with_hooks(config: &LaunchConfig, hooks: Hooks) -> Result<Arc<Self>> {
+        let chrome = launch::find_chrome(config.chrome_path.as_deref())?;
+        let headless = launch::resolve_headless(config.headless, |k| std::env::var(k).ok());
+        std::fs::create_dir_all(&config.data_dir)?;
+        std::fs::create_dir_all(config.downloads_dir())?;
+        let user_agent = match (&config.user_agent, headless) {
+            (Some(ua), _) => Some(ua.clone()),
+            (None, true) => launch::chrome_major_version(&chrome)
+                .await
+                .map(launch::headless_user_agent),
+            (None, false) => None,
+        };
+        let extension_dirs = if config.extensions {
+            super::extensions::ensure_default_extensions(&config.extension_cache).await
+        } else {
+            Vec::new()
+        };
+        let profile = launch::prepare_profile(&config.profile)?;
+        let args = launch::build_args(
+            config,
+            headless,
+            &profile.path,
+            user_agent.as_deref(),
+            launch::in_container(),
+            config.extensions.then_some(extension_dirs.as_slice()),
+        );
+        let spawned = match launch::spawn_chrome(&chrome, &args) {
+            Ok(s) => s,
+            Err(e) => {
+                if profile.owned {
+                    let _ = std::fs::remove_dir_all(&profile.path);
+                }
+                return Err(e);
+            }
+        };
+        let pid = spawned.pid;
+        launch::register_spawned(pid, profile.owned.then(|| profile.path.clone()));
+        let cdp = CdpClient::connect_with_timeout(
+            spawned.from_chrome,
+            spawned.to_chrome,
+            config.command_timeout,
+        );
+
+        let (bus, _) = tokio::sync::broadcast::channel(1024);
+        // Reap the child, then clean up any helper left in its group.
+        let process = Arc::new(ProcessState::default());
+        {
+            let process = process.clone();
+            let cdp = cdp.clone();
+            let bus: EventTx = bus.clone();
+            let mut child = spawned.child;
+            tokio::spawn(async move {
+                let status = child.wait().await;
+                launch::kill_group(pid);
+                let text = match status {
+                    Ok(s) => format!("Chrome (pid {pid}) exited: {s}"),
+                    Err(e) => format!("Chrome (pid {pid}) could not be waited on: {e}"),
+                };
+                *process.exited.lock().unwrap() = Some(text.clone());
+                process.exit_tx.send_replace(true);
+                cdp.set_exit_note(text.clone());
+                cdp.close("the browser process exited");
+                let _ = bus.send(BrowserEvent::BrowserStopped { reason: text });
+            });
+        }
+
+        let registry = Arc::new(TargetRegistry::default());
+        // Subscribe before anything can attach.
+        let events = cdp.subscribe(EventFilter::methods(["Target.*", "Inspector.targetCrashed"]));
+        tokio::spawn(target_manager(
+            cdp.clone(),
+            events,
+            registry.clone(),
+            PageSetup {
+                viewport: config.viewport,
+                init_scripts: config.init_scripts.clone(),
+                stealth_all_tabs: config.stealth_all_tabs,
+            },
+            hooks,
+            bus.clone(),
+        ));
+
+        let instance = Arc::new(BrowserInstance {
+            cdp: cdp.clone(),
+            pid,
+            chrome_path: chrome.clone(),
+            headless,
+            version: Value::Null,
+            profile: profile.clone(),
+            data_dir: config.data_dir.clone(),
+            registry,
+            process,
+            stderr: spawned.stderr,
+            shut_down: Mutex::new(false),
+            bus,
+            focused: Mutex::new(None),
+            extension_dirs,
+            stealth_all: config.stealth_all_tabs,
+        });
+        // From here, dropping `instance` on error kills Chrome and removes
+        // the profile.
+        let version = match cdp
+            .send_timeout("Browser.getVersion", Value::Null, None, config.launch_timeout)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // Let the waiter record the exit, if that is what happened.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let mut msg = format!("{} did not answer: {e}", chrome.display());
+                if let Some(exit) = instance.exit_status() {
+                    msg.push_str(&format!("; {exit}"));
+                }
+                let tail = instance.stderr_tail();
+                if !tail.is_empty() {
+                    msg.push_str(&format!("; stderr: {}", tail.join(" | ")));
+                }
+                return Err(BrowserError::Launch(msg));
+            }
+        };
+        let setup = async {
+            cdp.send(
+                "Target.setDiscoverTargets",
+                json!({"discover": true, "filter": [{"type": "page"}, {"type": "iframe"}]}),
+                None,
+            )
+            .await?;
+            cdp.send(
+                "Target.setAutoAttach",
+                json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+                None,
+            )
+            .await?;
+            // browser-use's PermissionsWatchdog default grant, all origins.
+            cdp.send(
+                "Browser.grantPermissions",
+                json!({"permissions": ["clipboardReadWrite", "notifications"]}),
+                None,
+            )
+            .await?;
+            cdp.send(
+                "Browser.setDownloadBehavior",
+                json!({"behavior": "allow",
+                       "downloadPath": config.downloads_dir().to_string_lossy(),
+                       "eventsEnabled": true}),
+                None,
+            )
+            .await?;
+            Ok::<(), CdpError>(())
+        };
+        if let Err(e) = setup.await {
+            return Err(BrowserError::Launch(format!("browser setup failed: {e}")));
+        }
+        // Make sure every page that already exists is attached (auto-attach
+        // normally covers them; this is the belt to its braces).
+        if let Ok(list) = cdp.send("Target.getTargets", Value::Null, None).await {
+            for t in list
+                .get("targetInfos")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if t.get("type").and_then(Value::as_str) == Some("page")
+                    && t.get("attached").and_then(Value::as_bool) == Some(false)
+                {
+                    if let Some(id) = t.get("targetId").and_then(Value::as_str) {
+                        let _ = cdp
+                            .send("Target.attachToTarget", json!({"targetId": id, "flatten": true}), None)
+                            .await;
+                    }
+                }
+            }
+        }
+        // Safe: nothing else holds the Arc yet besides us.
+        let mut instance = instance;
+        if let Some(inst) = Arc::get_mut(&mut instance) {
+            inst.version = version;
+        }
+        instance.initial_focus().await?;
+        Ok(instance)
+    }
+
+    /// browser-use's startup: new-tab pages become `about:blank`, a tab is
+    /// created if none exists, focus goes to the first; then Pyris's /start
+    /// steps 15-16 on it: `ensure_foreground` and the window-geometry script.
+    async fn initial_focus(self: &Arc<Self>) -> Result<()> {
+        let mut pages: Vec<TargetInfo> = self
+            .refresh_targets()
+            .await?
+            .into_iter()
+            .filter(TargetInfo::is_page)
+            .collect();
+        if pages.is_empty() {
+            let page = self.new_page(None).await?;
+            pages = page.info().into_iter().collect();
+        }
+        for t in &pages {
+            if t.url.starts_with("chrome://newtab") || t.url.starts_with("chrome://new-tab-page") {
+                if let Ok(p) = self.page(&t.target_id).await {
+                    let _ = p
+                        .send("Page.navigate", json!({"url": "about:blank"}))
+                        .await;
+                }
+            }
+        }
+        let Some(first) = pages.first() else {
+            return Ok(());
+        };
+        let page = self.page(&first.target_id).await?;
+        self.set_focus(page.target_id());
+        let _ = page.bring_to_front().await;
+        if !self.config_stealth_all_tabs() {
+            let _ = page
+                .send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"source": launch::WINDOW_GEOMETRY_STEALTH_JS, "runImmediately": true}),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    fn config_stealth_all_tabs(&self) -> bool {
+        // Recorded via the hook setup; the instance does not keep the config.
+        self.stealth_all
+    }
+
+    /// Lifecycle signals ([`BrowserEvent`]). Subscribe before triggering.
+    pub fn events(&self) -> tokio::sync::broadcast::Receiver<BrowserEvent> {
+        self.bus.subscribe()
+    }
+
+    /// Unpacked extension directories loaded into this browser.
+    pub fn extension_dirs(&self) -> &[PathBuf] {
+        &self.extension_dirs
+    }
+
+    /// The agent-focused tab (browser-use `agent_focus_target_id`).
+    pub fn focused_target(&self) -> Option<String> {
+        let id = self.focused.lock().unwrap().clone()?;
+        self.registry.get(&id).filter(TargetInfo::is_page).map(|t| t.target_id)
+    }
+
+    /// Move the agent focus (emits [`BrowserEvent::FocusChanged`]).
+    /// Does not foreground the tab in Chrome; [`Page::bring_to_front`] does.
+    pub fn set_focus(&self, target_id: &str) {
+        let changed = {
+            let mut f = self.focused.lock().unwrap();
+            let changed = f.as_deref() != Some(target_id);
+            *f = Some(target_id.to_string());
+            changed
+        };
+        if changed {
+            let _ = self.bus.send(BrowserEvent::FocusChanged {
+                target_id: target_id.to_string(),
+            });
+        }
+    }
+
+    /// The focused tab as a [`Page`]; falls back to the first open tab (and
+    /// focuses it) when the focused one is gone.
+    pub async fn focused_page(self: &Arc<Self>) -> Result<Page> {
+        if let Some(id) = self.focused_target() {
+            if let Ok(p) = self.page(&id).await {
+                return Ok(p);
+            }
+        }
+        let first = match self.pages().await?.into_iter().next() {
+            Some(p) => p,
+            None => self.new_page(None).await?,
+        };
+        self.set_focus(first.target_id());
+        Ok(first)
+    }
+
+    #[cfg(not(unix))]
+    pub async fn launch(_config: &LaunchConfig, _hooks: Vec<AttachHook>) -> Result<Arc<Self>> {
+        Err(BrowserError::Launch(
+            "the native browser needs a Unix-like system (pipe transport)".into(),
+        ))
+    }
+
+    #[cfg(not(unix))]
+    async fn launch_with_hooks(config: &LaunchConfig, _hooks: Hooks) -> Result<Arc<Self>> {
+        Self::launch(config, Vec::new()).await
+    }
+
+    /// The connection, for anything this module does not wrap.
+    pub fn cdp(&self) -> &CdpClient {
+        &self.cdp
+    }
+    /// Chrome's main process id (also its process group id).
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+    pub fn chrome_path(&self) -> &Path {
+        &self.chrome_path
+    }
+    pub fn headless(&self) -> bool {
+        self.headless
+    }
+    /// `Browser.getVersion` (`product`, `userAgent`, `protocolVersion`, ...).
+    pub fn version(&self) -> &Value {
+        &self.version
+    }
+    pub fn user_data_dir(&self) -> &Path {
+        &self.profile.path
+    }
+    /// Whether the profile is a temporary one removed at shutdown.
+    pub fn profile_is_temporary(&self) -> bool {
+        self.profile.owned
+    }
+    /// `PYRIS_DATA_DIR`: HAR, screenshots, uploads.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.data_dir.join("downloads")
+    }
+    pub fn registry(&self) -> &Arc<TargetRegistry> {
+        &self.registry
+    }
+
+    /// The process is running and the connection is open.
+    pub fn is_alive(&self) -> bool {
+        self.process.exited.lock().unwrap().is_none() && !self.cdp.is_closed()
+    }
+    /// How the process ended, once it has.
+    pub fn exit_status(&self) -> Option<String> {
+        self.process.exited.lock().unwrap().clone()
+    }
+    /// Resolves when the Chrome process has exited.
+    pub async fn wait_exit(&self) {
+        let mut rx = self.process.exit_tx.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+    /// Chrome's last stderr lines.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// The registry's targets (all types).
+    pub fn targets(&self) -> Vec<TargetInfo> {
+        self.registry.snapshot()
+    }
+    /// Our session to a target (tab or OOPIF), if attached.
+    pub fn session_for_target(&self, target_id: &str) -> Option<SessionId> {
+        self.registry.get(target_id).and_then(|t| t.session_id)
+    }
+    /// Chrome's own target list (`Target.getTargets`), merged with our
+    /// sessions.
+    pub async fn refresh_targets(&self) -> Result<Vec<TargetInfo>> {
+        self.ensure_alive()?;
+        let list = self.cdp.send("Target.getTargets", Value::Null, None).await?;
+        Ok(list
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(TargetInfo::from_cdp)
+            .map(|mut t| {
+                if let Some(known) = self.registry.get(&t.target_id) {
+                    t.session_id = known.session_id;
+                    t.parent_session_id = known.parent_session_id;
+                    t.ready = known.ready;
+                    t.crashed = known.crashed;
+                }
+                t
+            })
+            .collect())
+    }
+
+    /// Attach a new flattened session to any target (`Target.attachToTarget`).
+    /// Normally unnecessary: auto-attach already gave every tab and OOPIF a
+    /// session ([`BrowserInstance::session_for_target`]).
+    pub async fn attach(&self, target_id: &str) -> Result<SessionId> {
+        self.ensure_alive()?;
+        let r = self
+            .cdp
+            .send(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+                None,
+            )
+            .await?;
+        r.get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| BrowserError::TargetGone {
+                target_id: target_id.into(),
+                reason: "attachToTarget returned no session".into(),
+            })
+    }
+
+    /// Open a tab (`about:blank` when `url` is `None`) and return it once
+    /// attached and prepared. Does not wait for `url` to load; use
+    /// [`Page::navigate`] for that.
+    pub async fn new_page(self: &Arc<Self>, url: Option<&str>) -> Result<Page> {
+        self.ensure_alive()?;
+        let r = self
+            .cdp
+            .send(
+                "Target.createTarget",
+                json!({"url": url.unwrap_or("about:blank")}),
+                None,
+            )
+            .await
+            .map_err(|e| self.dead_or(e.into()))?;
+        let target_id = r
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::Launch("createTarget returned no targetId".into()))?
+            .to_string();
+        self.page(&target_id).await
+    }
+
+    /// A [`Page`] for an existing page target, once attached and prepared.
+    pub async fn page(self: &Arc<Self>, target_id: &str) -> Result<Page> {
+        self.ensure_alive()?;
+        let ready = self
+            .registry
+            .wait_for(target_id, ATTACH_WAIT, |t| t.ready && t.session_id.is_some())
+            .await;
+        let info = match ready {
+            Some(t) => t,
+            None => {
+                // Not auto-attached (or slow): attach explicitly.
+                let known = self.registry.get(target_id);
+                if known.is_none() {
+                    let all = self.refresh_targets().await?;
+                    if !all.iter().any(|t| t.target_id == target_id) {
+                        return Err(BrowserError::TargetGone {
+                            target_id: target_id.into(),
+                            reason: "no such target".into(),
+                        });
+                    }
+                }
+                self.attach(target_id).await?;
+                self.registry
+                    .wait_for(target_id, ATTACH_WAIT, |t| t.ready && t.session_id.is_some())
+                    .await
+                    .ok_or_else(|| BrowserError::Timeout(format!(
+                        "target {target_id} was not attached within {ATTACH_WAIT:?}"
+                    )))?
+            }
+        };
+        if !info.is_page() {
+            return Err(BrowserError::TargetGone {
+                target_id: target_id.into(),
+                reason: format!("target is a {}, not a page", info.kind),
+            });
+        }
+        Ok(Page {
+            instance: self.clone(),
+            target_id: target_id.to_string(),
+            session_id: info.session_id.unwrap_or_default(),
+        })
+    }
+
+    /// Every open tab, in target-id order.
+    pub async fn pages(self: &Arc<Self>) -> Result<Vec<Page>> {
+        let mut out = Vec::new();
+        for t in self.refresh_targets().await? {
+            if t.is_page() {
+                if let Ok(p) = self.page(&t.target_id).await {
+                    out.push(p);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Close Chrome: `Browser.close`, then SIGKILL its process group if it
+    /// lingers; then remove a temporary profile. Idempotent.
+    pub async fn shutdown(&self) -> Result<()> {
+        {
+            let mut done = self.shut_down.lock().unwrap();
+            if *done {
+                return Ok(());
+            }
+            *done = true;
+        }
+        if self.is_alive() {
+            let _ = self
+                .cdp
+                .send_timeout("Browser.close", Value::Null, None, Duration::from_secs(3))
+                .await;
+            if tokio::time::timeout(Duration::from_secs(5), self.wait_exit())
+                .await
+                .is_err()
+            {
+                launch::kill_group(self.pid);
+            }
+        }
+        if self.exit_status().is_none() {
+            launch::kill_group(self.pid);
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.wait_exit()).await;
+        }
+        self.cdp.close("the browser was shut down");
+        let _ = self.bus.send(BrowserEvent::BrowserStopped {
+            reason: "shut down".into(),
+        });
+        launch::unregister_spawned(self.pid);
+        if self.profile.owned {
+            let _ = std::fs::remove_dir_all(&self.profile.path);
+        }
+        Ok(())
+    }
+
+    fn ensure_alive(&self) -> Result<()> {
+        if self.is_alive() {
+            return Ok(());
+        }
+        Err(BrowserError::BrowserDead(self.death_reason()))
+    }
+
+    fn death_reason(&self) -> String {
+        if *self.shut_down.lock().unwrap() {
+            return "it was shut down".into();
+        }
+        self.exit_status()
+            .or_else(|| self.cdp.close_reason())
+            .unwrap_or_else(|| "the connection closed".into())
+    }
+
+    /// Turn a connection-closed error into [`BrowserError::BrowserDead`].
+    fn dead_or(&self, e: BrowserError) -> BrowserError {
+        if e.is_browser_dead() {
+            BrowserError::BrowserDead(self.death_reason())
+        } else {
+            e
+        }
+    }
+}
+
+impl Drop for BrowserInstance {
+    fn drop(&mut self) {
+        if self.exit_status().is_none() {
+            launch::kill_group(self.pid);
+        }
+        self.cdp.close("the browser was dropped");
+        launch::unregister_spawned(self.pid);
+        if self.profile.owned {
+            let _ = std::fs::remove_dir_all(&self.profile.path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+
+/// When [`Page::navigate_with`] counts a page as loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitUntil {
+    /// `Page.navigate` returned (the navigation committed).
+    Commit,
+    DomContentLoaded,
+    #[default]
+    Load,
+    NetworkIdle,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NavigateOptions {
+    pub wait_until: WaitUntil,
+    /// How long to wait for the load signal after `Page.navigate` returns.
+    /// `None`: browser-use's rule, 3 s within the same host, 8 s otherwise.
+    pub timeout: Option<Duration>,
+    /// Bound on `Page.navigate` itself (default 20 s).
+    pub nav_timeout: Option<Duration>,
+    pub referrer: Option<String>,
+}
+
+/// What a navigation did.
+#[derive(Debug, Clone, Serialize)]
+pub struct Navigation {
+    pub url: String,
+    pub frame_id: String,
+    /// `None` for same-document navigations (fragment, History API).
+    pub loader_id: Option<String>,
+    /// The wanted signal was seen. `false` means the wait ran out; the page
+    /// is usually still usable (`note` says what was seen).
+    pub loaded: bool,
+    pub note: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+/// Options for [`Page::evaluate_with`].
+#[derive(Debug, Clone)]
+pub struct EvalOptions {
+    pub await_promise: bool,
+    pub return_by_value: bool,
+    pub user_gesture: bool,
+    /// Run in this execution context (a frame's world) instead of the main
+    /// frame's default one.
+    pub context_id: Option<i64>,
+    /// Defaults to the connection's command timeout.
+    pub timeout: Option<Duration>,
+}
+
+impl Default for EvalOptions {
+    fn default() -> Self {
+        EvalOptions {
+            await_promise: true,
+            return_by_value: true,
+            user_gesture: false,
+            context_id: None,
+            timeout: None,
+        }
+    }
+}
+
+/// One tab. Cheap to clone; clones address the same tab.
+#[derive(Clone)]
+pub struct Page {
+    instance: Arc<BrowserInstance>,
+    target_id: String,
+    session_id: SessionId,
+}
+
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page")
+            .field("target_id", &self.target_id)
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
+impl Page {
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+    /// Pyris's 4-character tab id.
+    pub fn tab_id(&self) -> String {
+        tab_id(&self.target_id)
+    }
+    /// The flattened session this page is driven through.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    pub fn cdp(&self) -> &CdpClient {
+        &self.instance.cdp
+    }
+    pub fn instance(&self) -> &Arc<BrowserInstance> {
+        &self.instance
+    }
+    /// The registry's view of this tab (url, title, crashed, ...).
+    pub fn info(&self) -> Option<TargetInfo> {
+        self.instance.registry.get(&self.target_id)
+    }
+    /// The tab is gone (closed, detached or the browser died).
+    pub fn is_closed(&self) -> bool {
+        !self.instance.is_alive()
+            || self
+                .info()
+                .is_none_or(|t| t.session_id.as_deref() != Some(self.session_id.as_str()))
+    }
+
+    /// A command on this page's session with the default deadline.
+    pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
+        self.send_timeout(method, params, self.instance.cdp.default_timeout())
+            .await
+    }
+
+    /// A command on this page's session with an explicit deadline.
+    pub async fn send_timeout(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.check()?;
+        self.instance
+            .cdp
+            .send_timeout(method, params, Some(&self.session_id), timeout)
+            .await
+            .map_err(|e| self.classify(e))
+    }
+
+    /// Events from this page's session only (`filter`'s scope is replaced).
+    pub fn subscribe(&self, filter: EventFilter) -> EventStream {
+        self.instance.cdp.subscribe(filter.session(self.session_id.clone()))
+    }
+
+    /// Navigate and wait for `load` (browser-use's default timeouts).
+    pub async fn navigate(&self, url: &str) -> Result<Navigation> {
+        self.navigate_with(url, NavigateOptions::default()).await
+    }
+
+    pub async fn navigate_with(&self, url: &str, opts: NavigateOptions) -> Result<Navigation> {
+        let started = Instant::now();
+        let timeout = opts.timeout.unwrap_or_else(|| {
+            let current = self.info().map(|t| t.url).unwrap_or_default();
+            if host_of(url).is_some() && host_of(url) == host_of(&current) {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(8)
+            }
+        });
+        // Subscribe first so the load event cannot slip past.
+        let mut lifecycle = self.subscribe(EventFilter::method("Page.lifecycleEvent"));
+        let mut params = json!({"url": url, "transitionType": "address_bar"});
+        if let Some(r) = &opts.referrer {
+            params["referrer"] = Value::String(r.clone());
+        }
+        let nav_timeout = opts.nav_timeout.unwrap_or(Duration::from_secs(20));
+        let r = self.send_timeout("Page.navigate", params, nav_timeout).await?;
+        if let Some(err) = r.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Err(BrowserError::Navigation {
+                url: url.into(),
+                reason: err.into(),
+            });
+        }
+        let frame_id = r
+            .get("frameId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let loader_id = r.get("loaderId").and_then(Value::as_str).map(str::to_string);
+        let done = |loaded: bool, note: Option<String>| Navigation {
+            url: url.to_string(),
+            frame_id: frame_id.clone(),
+            loader_id: loader_id.clone(),
+            loaded,
+            note,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        };
+        let Some(loader) = loader_id.clone() else {
+            return Ok(done(true, Some("same-document navigation".into())));
+        };
+        let accept: &[&str] = match opts.wait_until {
+            WaitUntil::Commit => return Ok(done(true, None)),
+            WaitUntil::DomContentLoaded => &["DOMContentLoaded", "load", "networkIdle"],
+            WaitUntil::Load => &["load", "networkIdle"],
+            WaitUntil::NetworkIdle => &["networkIdle"],
+        };
+        let mut seen: Vec<String> = Vec::new();
+        let got = lifecycle
+            .wait_for(timeout, |ev| {
+                let p = &ev.params;
+                let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+                let same_loader = p.get("loaderId").and_then(Value::as_str) == Some(loader.as_str());
+                let same_frame = p.get("frameId").and_then(Value::as_str) == Some(frame_id.as_str());
+                if same_loader && same_frame {
+                    if seen.len() < 12 {
+                        seen.push(name.to_string());
+                    }
+                    return accept.contains(&name);
+                }
+                false
+            })
+            .await
+            .map_err(|e| self.classify(e))?;
+        let nav = match got {
+            Some(_) => done(true, None),
+            None => done(
+                false,
+                Some(format!(
+                    "timeout after {:?} waiting for {:?} (saw: {})",
+                    timeout,
+                    opts.wait_until,
+                    if seen.is_empty() { "nothing".to_string() } else { seen.join(", ") }
+                )),
+            ),
+        };
+        let _ = self.instance.bus.send(BrowserEvent::NavigationComplete {
+            target_id: self.target_id.clone(),
+            url: nav.url.clone(),
+            loaded: nav.loaded,
+        });
+        Ok(nav)
+    }
+
+    /// `Runtime.evaluate` with `returnByValue` and `awaitPromise`: the
+    /// expression's value as JSON (`undefined` is `null`; `NaN`, `Infinity`,
+    /// `-0` and bigints come back as their string form). A thrown exception
+    /// or rejected promise is [`BrowserError::Js`].
+    pub async fn evaluate(&self, expression: &str) -> Result<Value> {
+        self.evaluate_with(expression, EvalOptions::default()).await
+    }
+
+    pub async fn evaluate_with(&self, expression: &str, opts: EvalOptions) -> Result<Value> {
+        let mut params = json!({
+            "expression": expression,
+            "returnByValue": opts.return_by_value,
+            "awaitPromise": opts.await_promise,
+        });
+        if opts.user_gesture {
+            params["userGesture"] = Value::Bool(true);
+        }
+        if let Some(ctx) = opts.context_id {
+            params["contextId"] = json!(ctx);
+        }
+        let timeout = opts
+            .timeout
+            .unwrap_or_else(|| self.instance.cdp.default_timeout());
+        let r = self.send_timeout("Runtime.evaluate", params, timeout).await?;
+        remote_value(&r, opts.return_by_value)
+    }
+
+    /// `Page.getFrameTree` (the main frame and its in-process children;
+    /// OOPIFs are separate targets, see [`BrowserInstance::targets`]).
+    pub async fn frame_tree(&self) -> Result<Value> {
+        let r = self.send("Page.getFrameTree", Value::Null).await?;
+        Ok(r.get("frameTree").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn main_frame_id(&self) -> Result<String> {
+        let tree = self.frame_tree().await?;
+        tree.pointer("/frame/id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| BrowserError::TargetGone {
+                target_id: self.target_id.clone(),
+                reason: "no main frame".into(),
+            })
+    }
+
+    /// The live URL (`location.href` through CDP's frame tree, no page JS).
+    pub async fn url(&self) -> Result<String> {
+        let tree = self.frame_tree().await?;
+        Ok(tree
+            .pointer("/frame/url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// Make this the tab Chrome treats as visible and focused (Pyris's
+    /// `ensure_foreground`: `Page.bringToFront` plus focus emulation).
+    pub async fn bring_to_front(&self) -> Result<()> {
+        self.send("Page.bringToFront", Value::Null).await?;
+        self.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}))
+            .await?;
+        Ok(())
+    }
+
+    /// Close the tab and wait (briefly) for Chrome to confirm it is gone.
+    pub async fn close(&self) -> Result<()> {
+        if !self.instance.is_alive() {
+            return Ok(());
+        }
+        let registry = self.instance.registry.clone();
+        let mut rx = registry.version.subscribe();
+        self.instance
+            .cdp
+            .send("Target.closeTarget", json!({"targetId": self.target_id}), None)
+            .await
+            .map_err(|e| self.classify(e))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            rx.borrow_and_update();
+            let gone = registry
+                .get(&self.target_id)
+                .is_none_or(|t| t.session_id.is_none());
+            if gone {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        self.instance.ensure_alive()?;
+        match self.info() {
+            None => Err(BrowserError::TargetGone {
+                target_id: self.target_id.clone(),
+                reason: "the tab was closed".into(),
+            }),
+            Some(t) if t.crashed => Err(BrowserError::TargetGone {
+                target_id: self.target_id.clone(),
+                reason: "the tab crashed".into(),
+            }),
+            Some(t) if t.session_id.as_deref() != Some(self.session_id.as_str()) => {
+                Err(BrowserError::TargetGone {
+                    target_id: self.target_id.clone(),
+                    reason: "the tab was detached".into(),
+                })
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn classify(&self, e: CdpError) -> BrowserError {
+        match &e {
+            CdpError::Closed(_) => BrowserError::BrowserDead(self.instance.death_reason()),
+            CdpError::Protocol { message, .. }
+                if message.contains("Session with given id not found")
+                    || message.contains("No target with given id") =>
+            {
+                BrowserError::TargetGone {
+                    target_id: self.target_id.clone(),
+                    reason: message.clone(),
+                }
+            }
+            _ => BrowserError::Cdp(e),
+        }
+    }
+}
+
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    Some(rest.split(['/', '?', '#']).next().unwrap_or(""))
+}
+
+/// Unwrap a `Runtime.evaluate`/`callFunctionOn` result: the value, or the
+/// exception as [`BrowserError::Js`]. Public for the layers that call
+/// `Runtime.callFunctionOn` themselves.
+pub fn remote_value(result: &Value, by_value: bool) -> Result<Value> {
+    if let Some(ex) = result.get("exceptionDetails") {
+        let text = ex
+            .pointer("/exception/description")
+            .and_then(Value::as_str)
+            .or_else(|| ex.pointer("/exception/value").and_then(Value::as_str))
+            .or_else(|| ex.get("text").and_then(Value::as_str))
+            .unwrap_or("uncaught exception")
+            .to_string();
+        return Err(BrowserError::Js {
+            text,
+            details: Box::new(ex.clone()),
+        });
+    }
+    let obj = result.get("result").cloned().unwrap_or(Value::Null);
+    if !by_value {
+        return Ok(obj);
+    }
+    if let Some(u) = obj.get("unserializableValue").and_then(Value::as_str) {
+        return Ok(Value::String(u.to_string()));
+    }
+    Ok(obj.get("value").cloned().unwrap_or(Value::Null))
+}
+
+// ---------------------------------------------------------------------------
+// The lazy handle
+
+/// The browser a Meccha process drives: launched on first use, relaunched
+/// on the next use after it dies, shut down by [`Browser::shutdown`], when
+/// the last reference to its instance drops, or at process exit.
+pub struct Browser {
+    config: LaunchConfig,
+    live: Mutex<Option<Arc<BrowserInstance>>>,
+    start_lock: tokio::sync::Mutex<()>,
+    hooks: Hooks,
+}
+
+impl std::fmt::Debug for Browser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Browser")
+            .field("instance", &self.instance())
+            .finish()
+    }
+}
+
+static GLOBAL: OnceLock<Arc<Browser>> = OnceLock::new();
+
+impl Browser {
+    pub fn new(config: LaunchConfig) -> Arc<Browser> {
+        Arc::new(Browser {
+            config,
+            live: Mutex::new(None),
+            start_lock: tokio::sync::Mutex::new(()),
+            hooks: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    /// The process-wide browser, configured by [`LaunchConfig::from_env`]
+    /// the first time this is called. Not launched until used.
+    pub fn global() -> Arc<Browser> {
+        GLOBAL
+            .get_or_init(|| Browser::new(LaunchConfig::from_env()))
+            .clone()
+    }
+
+    pub fn config(&self) -> &LaunchConfig {
+        &self.config
+    }
+
+    /// Run `hook` for every target attached from now on (see [`AttachHook`]).
+    pub fn on_attach(&self, hook: AttachHook) {
+        self.hooks.lock().unwrap().push(hook);
+    }
+
+    /// The running instance, launching (or relaunching after a crash) as
+    /// needed. Concurrent callers share one launch.
+    pub async fn start(&self) -> Result<Arc<BrowserInstance>> {
+        if let Some(i) = self.instance() {
+            return Ok(i);
+        }
+        let _guard = self.start_lock.lock().await;
+        if let Some(i) = self.instance() {
+            return Ok(i);
+        }
+        let stale = self.live.lock().unwrap().take();
+        if let Some(old) = stale {
+            let _ = old.shutdown().await;
+        }
+        let inst = BrowserInstance::launch_with_hooks(&self.config, self.hooks.clone()).await?;
+        *self.live.lock().unwrap() = Some(inst.clone());
+        Ok(inst)
+    }
+
+    /// The running instance, without launching; `None` if not started or
+    /// dead.
+    pub fn instance(&self) -> Option<Arc<BrowserInstance>> {
+        self.live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|i| i.is_alive())
+            .cloned()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.instance().is_some()
+    }
+
+    /// The last instance launched, alive or not (to report how it died).
+    pub fn last_instance(&self) -> Option<Arc<BrowserInstance>> {
+        self.live.lock().unwrap().clone()
+    }
+
+    /// Open a new tab (starting the browser if needed).
+    pub async fn new_page(&self) -> Result<Page> {
+        self.start().await?.new_page(None).await
+    }
+
+    /// The agent-focused tab (the first tab after launch), or a new one if
+    /// none is open.
+    pub async fn first_page(&self) -> Result<Page> {
+        self.start().await?.focused_page().await
+    }
+
+    /// Every open tab (starting the browser if needed).
+    pub async fn pages(&self) -> Result<Vec<Page>> {
+        self.start().await?.pages().await
+    }
+
+    /// Close the browser if one is running. The handle stays usable: the
+    /// next call launches a fresh browser.
+    pub async fn shutdown(&self) -> Result<()> {
+        let _guard = self.start_lock.lock().await;
+        let inst = self.live.lock().unwrap().take();
+        if let Some(i) = inst {
+            i.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_values() {
+        assert_eq!(remote_value(&json!({"result": {"type": "number", "value": 2}}), true).unwrap(), json!(2));
+        assert_eq!(remote_value(&json!({"result": {"type": "undefined"}}), true).unwrap(), Value::Null);
+        assert_eq!(
+            remote_value(&json!({"result": {"type": "number", "unserializableValue": "NaN"}}), true).unwrap(),
+            json!("NaN")
+        );
+        let err = remote_value(
+            &json!({"result": {}, "exceptionDetails": {"text": "Uncaught", "exception": {"description": "Error: boom\n    at x"}}}),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BrowserError::Js { ref text, .. } if text.starts_with("Error: boom")));
+    }
+
+    #[test]
+    fn ids_and_hosts() {
+        assert_eq!(tab_id("ABCDEF123456"), "3456");
+        assert_eq!(tab_id("ab"), "ab");
+        assert_eq!(host_of("http://127.0.0.1:80/x?y"), Some("127.0.0.1:80"));
+        assert_eq!(host_of("about:blank"), None);
+    }
+}

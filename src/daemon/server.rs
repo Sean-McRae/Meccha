@@ -427,6 +427,17 @@ impl Daemon {
             .map(|r| r.pending_steers.clone())
             .unwrap_or_default();
         self.update(&id, |r| r.pending_steers.clear());
+        // Messages to a sleeping mission are polished like any steer; the
+        // original rides along verbatim (`crate::polish`).
+        let mut polished_steers = Vec::with_capacity(steers.len());
+        for steer in steers {
+            let outcome = crate::polish::polish_message(&agent.runtime, &agent.model, crate::polish::PolishKind::Steer, &steer, &agent.messages).await;
+            polished_steers.push(match outcome.polished() {
+                Some(polished) => crate::polish::for_agent(polished, &steer),
+                None => steer,
+            });
+        }
+        let steers = polished_steers;
         *agent.state.daemon.pace.lock().unwrap() = self.pace(&id);
         let prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),

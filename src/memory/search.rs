@@ -46,7 +46,7 @@ pub struct Doc {
     /// `h:<session8>:<n>`.
     pub id: String,
     /// `episode`, `note`, `question`, `dead_end`, `decision`, `claim`,
-    /// `conflict`, `research`, `inbox`, `history`.
+    /// `conflict`, `research`, `inbox`, `history`, `fieldnote`.
     pub kind: &'static str,
     pub text: String,
     pub ts: String,
@@ -217,6 +217,15 @@ fn docs_for(root: &Path, scope: Scope, rel: &str, path: &Path, episodes: &dyn Fn
     let mut out = Indexed::default();
     let Ok(text) = std::fs::read_to_string(path) else { return out };
     let kind = kind_of_rel(rel);
+    // Field notes (global store): one document per dated section.
+    if scope == Scope::Global && rel.starts_with(&format!("{}/", crate::fieldnotes::DIR)) && rel.ends_with(".md") {
+        for (id, body, note) in crate::fieldnotes::documents_of(path, &text) {
+            let trust = if note.untrusted { Trust::Untrusted } else { Trust::Trusted };
+            let key = format!("{id} {}/{} {}", note.domain, note.topic, note.summary);
+            out.push(Doc::new(id, "fieldnote", body, note.updated.clone(), trust), &key, "");
+        }
+        return out;
+    }
     match kind {
         Kind::Episode => {
             for line in text.lines() {
@@ -1029,5 +1038,24 @@ mod tests {
         let out = search(&corpus, "helm", None, 5);
         assert!(out.contains("[h:abcdef12:2]"), "{out}");
         assert!(search(&corpus, "kubeconfig", None, 5).contains("h:abcdef12:1"), "earlier messages kept");
+    }
+
+    #[test]
+    fn field_notes_are_searchable_as_their_own_kind_and_stay_out_of_the_view_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("proj");
+        let cfg = dir.path().join("cfg");
+        let notes = crate::fieldnotes::root(&cfg);
+        let sources = vec!["cmd:cargo fuzz run parser#0".to_string()];
+        let entry = crate::fieldnotes::Entry { domain: "Fuzzing", topic: "libfuzzer corpus", summary: "", note: "Seed the corpus with minimized crash inputs before long runs.", sources: &sources, replace: false, tainted: false };
+        crate::fieldnotes::record(&notes, &entry, chrono::Utc::now()).unwrap();
+        let corpus = Corpus::for_project(&cwd, &cfg);
+        let out = search(&corpus, "minimized crash inputs corpus", None, 5);
+        assert!(out.contains("[fieldnote:fuzzing/libfuzzer-corpus#") && out.contains("fieldnote"), "{out}");
+        assert!(!out.contains("global:note:fieldnotes/"), "indexed once, as a field note: {out}");
+        assert!(search(&corpus, "minimized crash inputs", Some(&["fieldnote"]), 5).contains("fieldnote:"));
+        let limits = crate::memory::MemorySettings::default().limits();
+        let view = crate::memory::view::render(&crate::memory::global_root(&cfg), Scope::Global, &limits, chrono::Utc::now()).unwrap_or_default();
+        assert!(!view.contains("fieldnotes/"), "{view}");
     }
 }
