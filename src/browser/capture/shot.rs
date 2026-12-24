@@ -54,9 +54,15 @@ pub fn parse_scale(raw: Option<&str>) -> f64 {
 /// over white, re-encoded as PNG; unchanged when there is no alpha (JPEG
 /// frames pass through) or when the bytes do not decode.
 pub fn flatten_png(data: Vec<u8>) -> Vec<u8> {
+    flatten_opened(data).0
+}
+
+/// [`flatten_png`], with the picture it decoded when that is still what the
+/// bytes hold, so the caller need not decode them again.
+fn flatten_opened(data: Vec<u8>) -> (Vec<u8>, Option<img::Opened>) {
     match img::open(&data) {
-        Ok(o) if o.needs_flatten() => img::encode_png(&o.flatten(), PngLevel::Default),
-        _ => data,
+        Ok(o) if o.needs_flatten() => (img::encode_png(&o.flatten(), PngLevel::Default), None),
+        o => (data, o.ok()),
     }
 }
 
@@ -108,7 +114,11 @@ fn unhex(s: &str) -> Vec<u8> {
 /// decode, leaving the state untouched. The fingerprint is kept hex-encoded
 /// in `S['visual']['fp']`.
 pub fn visual_track(state: &DaemonState, data: &[u8]) -> Option<Value> {
-    let o = img::open(data).ok()?;
+    Some(track_opened(state, &img::open(data).ok()?))
+}
+
+/// [`visual_track`] of a decoded picture.
+fn track_opened(state: &DaemonState, o: &img::Opened) -> Value {
     let fp = img::resample(&o.luma(), 128, 80, Filter::Bilinear).data;
     let mut v = state.visual.lock().unwrap();
     let mut changed = true;
@@ -125,11 +135,11 @@ pub fn visual_track(state: &DaemonState, data: &[u8]) -> Option<Value> {
     } else {
         v.unchanged_shots += 1;
     }
-    Some(json!({
+    json!({
         "changed_since_last_shot": changed,
         "unchanged_shots": v.unchanged_shots,
         "actions_since_visual_change": v.acts.saturating_sub(v.acts_at_change),
-    }))
+    })
 }
 
 /// pyris: `_active_url()`: `location.href` of the focused tab, `''` on any
@@ -216,14 +226,16 @@ pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Re
             }
         }
     };
-    data = flatten_png(data);
+    let opened;
+    (data, opened) = flatten_opened(data);
     // Full-viewport shots feed the stagnation tracker, before upscale/marks
     // so fingerprints compare like with like; clips are too partial.
-    let visual = if clip.is_none() {
-        visual_track(&state, &data)
-    } else {
-        None
+    let visual = match (&clip, &opened) {
+        (Some(_), _) => None,
+        (None, Some(o)) => Some(track_opened(&state, o)),
+        (None, None) => visual_track(&state, &data),
     };
+    drop(opened);
     if scale != 1.0 {
         data = upscale(data, scale);
     }
