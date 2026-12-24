@@ -1320,10 +1320,9 @@ impl Page {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             rx.borrow_and_update();
-            let gone = registry
-                .get(&self.target_id)
-                .is_none_or(|t| t.session_id.is_none());
-            if gone {
+            // Chrome detaches a closing tab before it destroys it; until then
+            // the tab is still listed.
+            if registry.get(&self.target_id).is_none() {
                 return Ok(());
             }
             if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {

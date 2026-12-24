@@ -89,6 +89,7 @@ Full suite in four parts side by side at load 20 to 26: 1456 passed, 2 failed, 1
 - Each release platform now builds and uploads on its own (`release-platform.yml`); for 0.10.0 the finished Linux builds waited for a queued Apple silicon machine and were uploaded by hand from the run's artifacts. Not run yet: the next release is its first use.
 - GitHub had no Apple silicon machine for the 0.10.0 build (cancelled after 15 minutes without starting). The next release cross-compiles it on an Intel machine, so that binary is not started before upload; `platforms.yml` checks that target on every push.
 - Output a shell command downloaded is recorded as untrusted in the episode log, and a learning written after reading it is untrusted too; other commands of the session keep their trust (`memory::consolidate::tests::what_a_command_fetched_never_becomes_a_trusted_learning`).
+- Closing a tab waits until Chrome has destroyed it, not only detached it, so it is no longer listed for a moment afterwards. `tools::browser::tests::each_agent_drives_its_own_tab_on_one_lazily_started_browser` failed 3 of 12 before, under load.
 
 ## v0.10.0 (2026-12-24)
 
