@@ -80,6 +80,16 @@ pub fn pending(session_dir: &Path) -> Vec<HeldAction> {
     list(session_dir).into_iter().filter(|a| a.status == "held").collect()
 }
 
+/// The human allowed this exact call once from another terminal (`meccha
+/// approve`, the panel, `ctrl+g`): consume the allowance. True when the
+/// call may run now.
+pub fn take_allowed(session_dir: &Path, tool: &str, input: &serde_json::Value) -> bool {
+    let Some(action) = list(session_dir).into_iter().find(|a| a.status == "allowed" && a.tool == tool && a.input == *input) else {
+        return false;
+    };
+    resolve(session_dir, &action.id, "approved")
+}
+
 /// Record the human's answer (`approved` or `rejected`).
 pub fn resolve(session_dir: &Path, id: &str, status: &str) -> bool {
     let Some(mut action) = list(session_dir).into_iter().find(|a| a.id == id) else { return false };

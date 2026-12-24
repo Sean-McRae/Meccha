@@ -1102,6 +1102,33 @@ pub fn open_transcript(
     true
 }
 
+/// `/diff mission`: the review's files as collapsible blocks grouped by
+/// directory (enter expands a file). False when the terminal cannot host it.
+pub fn open_review(review: &crate::review::Review, cwd: &Path, color: bool) -> bool {
+    if !available() || review.files.iter().all(|f| f.body.is_empty()) {
+        return false;
+    }
+    let mut events = Vec::new();
+    for (dir, files) in crate::review::groups(&review.files) {
+        events.push(Event::Notice(format!("{dir}/ · {} file{}", files.len(), if files.len() == 1 { "" } else { "s" })));
+        for file in files.into_iter().filter(|f| !f.body.is_empty() && !f.noise) {
+            let flag = file.protected.map(|k| format!(" · {k} file, guarded by the tamper diff")).unwrap_or_default();
+            events.push(Event::Tool(lines::ToolCall {
+                name: "Edit".into(),
+                input: serde_json::json!({"file_path": cwd.join(&file.path).to_string_lossy()}),
+                result: Some(format!("Updated {}{flag}\n{}", file.path, file.body)),
+                ..Default::default()
+            }));
+        }
+    }
+    let mut app = App::new(Vec::new(), cwd, color);
+    let mut view = DocView::new(DocKind::Transcript, events);
+    view.sel = view.events.iter().position(|e| matches!(e, Event::Tool(_)));
+    app.stack.push(View::Doc(view));
+    run(app);
+    true
+}
+
 /// Open the subagent browser, optionally straight into one subagent (by its
 /// index in `records`). Returns false when the terminal cannot host it.
 pub fn open_subagents(records: Vec<SubagentRecord>, focus: Option<usize>, cwd: &Path, color: bool) -> bool {

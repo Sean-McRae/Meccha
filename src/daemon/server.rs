@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
+mod attend;
+
 pub type RuntimeFuture = Pin<Box<dyn Future<Output = Result<Arc<Runtime>>> + Send>>;
 /// Builds the runtime a mission's agent runs on (provider, context, tools,
 /// permissions) for its working directory and pinned model.
@@ -693,6 +695,9 @@ impl Daemon {
                 }
                 None => {
                     let mut root = root_record(&record);
+                    if attend::paused_by_you(&record) {
+                        root.entries.push(SubagentEntry::new("notice", None, "Paused by you · /resume all".to_string(), false));
+                    }
                     if let Some(why) = &record.attention {
                         root.entries.push(SubagentEntry::new("notice", None, format!("Needs you: {why}"), false));
                     }
@@ -820,6 +825,9 @@ impl Daemon {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
+        if let Some(answer) = self.handle_attend(op, &id, &request) {
+            return answer;
+        }
         match op {
             "ping" => json!({"ok": true, "pid": std::process::id(), "version": crate::config::VERSION}),
             "status" => self.status_json(),
@@ -856,14 +864,31 @@ impl Daemon {
             };
             if request.get("op").and_then(Value::as_str) == Some("subscribe") {
                 let (tx, mut rx) = unbounded_channel::<String>();
-                let first = json!({"type": "records", "records": self.records()}).to_string();
+                let first = json!({"type": "records", "records": self.records(), "attention": self.attention()}).to_string();
                 let _ = tx.send(first);
                 self.subscribers.lock().unwrap().push(tx);
-                while let Some(line) = rx.recv().await {
-                    if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                        break;
+                // The client reports whether its user is present.
+                let client = attend::connection_id();
+                loop {
+                    tokio::select! {
+                        line = rx.recv() => {
+                            let Some(line) = line else { break };
+                            if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = lines.next_line() => {
+                            let Ok(Some(incoming)) = incoming else { break };
+                            if let Ok(report) = serde_json::from_str::<Value>(incoming.trim()) {
+                                if report.get("op").and_then(Value::as_str) == Some("presence") {
+                                    let state = report.get("state").and_then(Value::as_str).and_then(crate::presence::Presence::parse);
+                                    crate::presence::set_remote(client, state);
+                                }
+                            }
+                        }
                     }
                 }
+                crate::presence::set_remote(client, None);
                 return;
             }
             let response = self.handle(request).await;
@@ -876,12 +901,26 @@ impl Daemon {
     /// Push record snapshots to subscribers when anything changed.
     async fn broadcaster(self: Arc<Self>) {
         let mut seen = 0u64;
+        let mut ticks = 0u64;
+        let mut attention = String::new();
         loop {
             tokio::time::sleep(Duration::from_millis(300)).await;
+            ticks += 1;
+            if self.subscribers.lock().unwrap().is_empty() {
+                continue;
+            }
             let now = self.version.load(Ordering::SeqCst);
-            if now != seen && !self.subscribers.lock().unwrap().is_empty() {
+            // Questions and held actions live in the ledgers: look about
+            // once a second even when no record changed.
+            if now == seen && ticks % 3 != 0 {
+                continue;
+            }
+            let items = serde_json::to_value(self.attention()).unwrap_or(Value::Null);
+            let text = items.to_string();
+            if now != seen || text != attention {
                 seen = now;
-                self.broadcast(json!({"type": "records", "records": self.records()}).to_string());
+                attention = text;
+                self.broadcast(json!({"type": "records", "records": self.records(), "attention": items}).to_string());
             }
         }
     }

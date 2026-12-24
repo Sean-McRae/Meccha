@@ -180,6 +180,9 @@ impl TurnResult {
     }
 }
 
+/// Marks the user's approval note among a call's context lines.
+const APPROVAL_NOTE: &str = "\u{1}approval-note:";
+
 #[derive(Clone)]
 struct PreparedCall {
     id: String,
@@ -678,6 +681,9 @@ impl Agent {
     }
 
     pub fn persist_harness_state(&self) -> Result<()> {
+        if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+            mission.note_progress();
+        }
         self.harness_state().save(&self.session_dir)
     }
 
@@ -1411,6 +1417,13 @@ impl Agent {
                     announced: false,
                     stops_turn: false,
                 };
+                if !self.interactive
+                    && self.state.daemon.in_daemon()
+                    && (crate::daemon::held::take_allowed(&self.session_dir, name, &input) || crate::daemon::held::take_allowed(&self.root_session_dir(), name, &input))
+                {
+                    // The human allowed this exact call once.
+                    return call(None, input, pre_context);
+                }
                 if !self.interactive && self.state.daemon.in_daemon() {
                     // Unattended daemon agent: hold it for the human.
                     let mission = self.state.daemon.mission_id.lock().unwrap().clone();
@@ -1487,6 +1500,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         self.permissions.remember_session(name, &input);
                         call(None, input, pre_context)
                     }
+                    PermissionChoice::AllowWithNote { note, always } => {
+                        if always && name != "ExitPlanMode" {
+                            self.permissions.remember_session(name, &input);
+                        }
+                        let mut context = pre_context;
+                        context.push(format!("{APPROVAL_NOTE}{note}"));
+                        call(None, input, context)
+                    }
                     PermissionChoice::Deny => {
                         call(Some(ToolOutcome::err(crate::ui::denial_message(name, None))), input, pre_context)
                     }
@@ -1540,6 +1561,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let permissions = self.permissions.clone();
         let reason = crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p))?;
         let root = self.root_session_dir();
+        // The human allowed this exact call once (from another terminal).
+        if crate::daemon::held::take_allowed(&root, name, input) {
+            return None;
+        }
         let already = self
             .state
             .mission
@@ -1673,6 +1698,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
         }
         for context in &prepared.context {
+            // The user's note on their approval leads the result.
+            if let Some(note) = context.strip_prefix(APPROVAL_NOTE) {
+                outcome.output = format!("{} {note}\n\n{}", crate::ui::USER_APPROVED_NOTE_PREFIX, outcome.output);
+                continue;
+            }
             outcome
                 .output
                 .push_str(&format!("\n\nHook context: {context}"));

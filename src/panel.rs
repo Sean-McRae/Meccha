@@ -33,16 +33,31 @@ pub enum Phase {
     Waiting,
     /// Finished (shown briefly with ✓/✗, then collapses).
     Done { ok: bool },
+    /// Waits on the human: the item's headline (`Q3 Store: … · default
+    /// SQLite in 3m`, `Held: git push …`, `Permission: Bash(cargo bench)`).
+    NeedsYou(String),
+    /// Finished with changes to look at (`Ready for review · /diff mission`).
+    Review(String),
+    /// Paused by the human (`Paused by you · /resume all`).
+    Paused(String),
+    /// A parked mission (`Asleep · wakes when job bg_3 ends`).
+    Asleep(String),
 }
 
 impl Phase {
     /// Relevance when the panel cannot show everyone: lower shows first.
+    /// Sorted by who must act: needs you, ready for review, working,
+    /// paused, asleep, done.
     fn rank(&self) -> u8 {
         match self {
-            Phase::Running => 0,
-            Phase::Waiting => 1,
-            Phase::Done { .. } => 2,
-            Phase::Queued(_) => 3,
+            Phase::NeedsYou(_) => 0,
+            Phase::Review(_) => 1,
+            Phase::Running => 2,
+            Phase::Waiting => 3,
+            Phase::Paused(_) => 4,
+            Phase::Asleep(_) => 5,
+            Phase::Done { .. } => 6,
+            Phase::Queued(_) => 7,
         }
     }
 }
@@ -59,6 +74,8 @@ pub struct AgentRow {
     pub activity: String,
     pub elapsed_secs: u64,
     pub tokens: usize,
+    /// Finished blocks the user has not seen (the name is bold).
+    pub unread: bool,
 }
 
 /// What a panel row opens.
@@ -320,11 +337,35 @@ pub fn layout(
     frame: usize,
     color: bool,
 ) -> Layout {
+    layout_with_peek(agents, finished, budget, width, selected, focused, frame, color, None)
+}
+
+/// [`layout`] with a peek open under one row (`space` in the panel): its
+/// rows count against `budget`, never below one agent row.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_peek(
+    agents: &[AgentRow],
+    finished: usize,
+    budget: usize,
+    width: usize,
+    selected: Option<&Target>,
+    focused: bool,
+    frame: usize,
+    color: bool,
+    peek: Option<(&Target, &[String])>,
+) -> Layout {
     let mut out = Layout::default();
+    // `main` waiting on the human is drawn on the `● main` row.
+    let main_note = agents.iter().find(|a| a.id == crate::attention::MAIN).map(|a| a.phase.clone());
+    let agents: Vec<AgentRow> = agents.iter().filter(|a| a.id != crate::attention::MAIN).cloned().collect();
+    let agents = agents.as_slice();
     if agents.is_empty() {
         return out;
     }
+    let peek_len = peek.map(|(_, rows)| rows.len()).unwrap_or(0);
     let budget = budget.max(2);
+    let peek_len = peek_len.min(budget.saturating_sub(2));
+    let budget = budget - peek_len;
     let order = tree_order(agents);
     // Rows for agents: everything but `main`; one more goes to the summary
     // when not everyone fits.
@@ -380,13 +421,33 @@ pub fn layout(
     };
     // main
     let main_sel = is_sel(&Target::Main);
-    out.rows.push(format!(
-        "{}{} {}",
-        lead(main_sel),
-        theme::paint_hex(theme::BRAND, glyph::BULLET, color),
-        label("main", main_sel, theme::TEXT)
-    ));
+    let main_row = match &main_note {
+        Some(Phase::NeedsYou(text)) => {
+            let room = width.saturating_sub(4 + name_w.max(4) + 2);
+            format!(
+                "{}{} {}{}  {}",
+                lead(main_sel),
+                theme::paint_hex(theme::LAVENDER, "?", color),
+                label("main", main_sel, theme::TEXT),
+                " ".repeat(name_w.max(4).saturating_sub(4)),
+                theme::paint_hex(theme::LAVENDER, &theme::truncate_visible(text, room), color)
+            )
+        }
+        _ => format!("{}{} {}", lead(main_sel), theme::paint_hex(theme::BRAND, glyph::BULLET, color), label("main", main_sel, theme::TEXT)),
+    };
+    out.rows.push(theme::truncate_visible(&main_row, width));
     out.targets.push(Some(Target::Main));
+    let push_peek = |out: &mut Layout, target: &Target| {
+        if let Some((at, rows)) = peek {
+            if at == target {
+                for row in rows.iter().take(peek_len) {
+                    out.rows.push(theme::truncate_visible(row, width));
+                    out.targets.push(None);
+                }
+            }
+        }
+    };
+    push_peek(&mut out, &Target::Main);
     let spinner = glyph::SPINNER;
     for ((index, depth), name) in shown.iter().zip(&names) {
         let agent = &agents[*index];
@@ -398,6 +459,10 @@ pub fn layout(
             Phase::Waiting => (glyph::AGENT_IDLE, theme::MUTED),
             Phase::Done { ok: true } => (glyph::CHECK, theme::SUCCESS),
             Phase::Done { ok: false } => (glyph::CROSS, theme::ERROR),
+            Phase::NeedsYou(_) => ("?", theme::LAVENDER),
+            Phase::Review(_) => (glyph::CHECK, theme::SUCCESS),
+            Phase::Paused(_) => ("⏸", theme::MUTED),
+            Phase::Asleep(_) => (glyph::AGENT_IDLE, theme::MUTED),
         };
         let indent = " ".repeat(2 * depth.min(&3));
         let name_cell = format!("{indent}{name}");
@@ -428,12 +493,22 @@ pub fn layout(
                 if agent.activity.is_empty() { "Waiting for model".to_string() } else { agent.activity.clone() },
                 theme::MUTED,
             ),
+            Phase::NeedsYou(text) => (text.clone(), theme::LAVENDER),
+            Phase::Review(text) => (text.clone(), theme::MUTED),
+            Phase::Paused(text) | Phase::Asleep(text) => (text.clone(), theme::MUTED),
         };
         let name_hex = if matches!(agent.phase, Phase::Queued(_)) { theme::MUTED } else { theme::TEXT };
+        let label = |text: &str, sel: bool, hex: &str| {
+            if agent.unread && !sel {
+                theme::paint_bold(hex, text, color)
+            } else {
+                label(text, sel, hex)
+            }
+        };
         let left_plain_w = 2 + 2 + theme::str_width(&name_cell) + pad + 2;
         // Right column: elapsed and tokens; tokens drop first when narrow.
         let mut right = String::new();
-        if !matches!(agent.phase, Phase::Queued(_)) {
+        if !matches!(agent.phase, Phase::Queued(_) | Phase::Review(_)) {
             let elapsed = short_elapsed(agent.elapsed_secs);
             let full = if agent.tokens > 0 {
                 format!("{elapsed} · ↓ {} tokens", theme::format_tokens(agent.tokens))
@@ -468,7 +543,8 @@ pub fn layout(
             row.push_str(&theme::paint_hex(theme::SUBTLE, &right, color));
         }
         out.rows.push(theme::truncate_visible(&row, width));
-        out.targets.push(Some(target));
+        out.targets.push(Some(target.clone()));
+        push_peek(&mut out, &target);
     }
     if !hidden.is_empty() {
         let count = |f: &dyn Fn(&Phase) -> bool| hidden.iter().filter(|(i, _)| f(&agents[*i].phase)).count();
@@ -476,7 +552,15 @@ pub fn layout(
         let waiting = count(&|p| matches!(p, Phase::Waiting));
         let queued = count(&|p| matches!(p, Phase::Queued(_)));
         let done = finished + count(&|p| matches!(p, Phase::Done { .. }));
+        let needs = count(&|p| matches!(p, Phase::NeedsYou(_)));
+        let asleep = count(&|p| matches!(p, Phase::Asleep(_) | Phase::Paused(_)));
         let mut parts: Vec<String> = Vec::new();
+        if needs > 0 {
+            parts.push(format!("{needs} need{} you", if needs == 1 { "s" } else { "" }));
+        }
+        if asleep > 0 {
+            parts.push(format!("{asleep} asleep"));
+        }
         if running > 0 {
             parts.push(format!("{running} running"));
         }
@@ -515,6 +599,10 @@ struct Nav {
     /// Live-region geometry when the cursor report was requested:
     /// (line index of the first visible row, visible rows).
     click_geometry: Option<(usize, usize)>,
+    /// The row whose peek is open (`space`).
+    peek: Option<Target>,
+    /// `ctrl+x` pressed once on this agent, and when.
+    stop_armed: Option<(String, std::time::Instant)>,
 }
 
 static NAV: Mutex<Option<Nav>> = Mutex::new(None);
@@ -587,8 +675,59 @@ pub fn focus() -> bool {
 pub fn unfocus() {
     with_nav(|nav| {
         nav.focused = false;
+        nav.peek = None;
+        nav.stop_armed = None;
     });
     set_mouse(false);
+}
+
+/// `space`: open the selected row's peek, or close it.
+pub fn toggle_peek() {
+    with_nav(|nav| {
+        nav.peek = match (&nav.peek, &nav.selected) {
+            (Some(open), Some(sel)) if open == sel => None,
+            (_, sel) => sel.clone(),
+        };
+    });
+}
+
+pub fn close_peek() {
+    with_nav(|nav| nav.peek = None);
+}
+
+/// The open peek, while the panel has focus.
+pub fn peek_target() -> Option<Target> {
+    with_nav(|nav| if nav.focused { nav.peek.clone() } else { None })
+}
+
+/// `ctrl+x` on the selected agent: the first press arms (`Press ctrl+x
+/// again to stop perf`), a second within 1.5 s stops it. Returns the agent
+/// stopped, if any.
+pub fn stop_key() -> Option<String> {
+    let Some(Target::Agent(id)) = selected() else { return None };
+    let stop = with_nav(|nav| match &nav.stop_armed {
+        Some((armed, at)) if *armed == id && at.elapsed() < crate::interactive::complete::ARMED_FOR => {
+            nav.stop_armed = None;
+            true
+        }
+        _ => {
+            nav.stop_armed = Some((id.clone(), std::time::Instant::now()));
+            false
+        }
+    });
+    if stop {
+        crate::agent_control::stop(&id);
+        return Some(id);
+    }
+    None
+}
+
+/// The name `ctrl+x` is armed to stop, while armed.
+pub fn stop_armed() -> Option<String> {
+    with_nav(|nav| match &nav.stop_armed {
+        Some((id, at)) if at.elapsed() < crate::interactive::complete::ARMED_FOR => Some(id.clone()),
+        _ => None,
+    })
 }
 
 /// Move the selection by `delta` rows. Moving up past `main` returns focus
@@ -711,10 +850,226 @@ pub fn agent_rows(records: &[SubagentRecord]) -> (Vec<AgentRow>, usize) {
                 .unwrap_or_default(),
             elapsed_secs: crate::viewer::lines::record_duration(r) / 1000,
             tokens: 0,
+            unread: false,
         })
         .collect();
     let done = records.len() - rows.len();
+    let mut rows = rows;
+    decorate(&mut rows, records);
     (rows, done)
+}
+
+/// Add what needs the user to the panel's rows: an agent waiting on a
+/// permission or a question reads `? lexer  Permission: Bash(cargo bench)`,
+/// daemon missions (attached) are listed with their state (needs you,
+/// ready for review, paused, asleep), and `main` gets its own note when it
+/// waits on the human. Unread agents are marked. With no attention items
+/// and no daemon missions nothing changes.
+pub fn decorate(rows: &mut Vec<AgentRow>, records: &[SubagentRecord]) {
+    let items = crate::attention::items();
+    for row in rows.iter_mut() {
+        if let Some(item) = items.iter().find(|i| i.agent_id == row.id) {
+            row.phase = match item.kind {
+                crate::attention::Kind::Review => Phase::Review(review_text(item)),
+                _ => Phase::NeedsYou(item.headline(chrono::Utc::now())),
+            };
+        }
+        if let Some(record) = records.iter().find(|r| r.id == row.id) {
+            row.unread = crate::attention::unread(record);
+        }
+    }
+    // Daemon missions (roots, attached) not drawn yet.
+    for record in records.iter().filter(|r| r.agent_type == "mission" && r.parent_id.is_empty() && crate::daemon::client::is_remote(&r.id)) {
+        if rows.iter().any(|row| row.id == record.id) {
+            continue;
+        }
+        let item = items.iter().find(|i| i.agent_id == record.id);
+        let phase = match (item, record.status.as_str()) {
+            (Some(item), _) if item.kind == crate::attention::Kind::Review => Phase::Review(review_text(item)),
+            (Some(item), _) => Phase::NeedsYou(item.headline(chrono::Utc::now())),
+            (None, "running") => Phase::Running,
+            (None, "parked" | "stopped") => {
+                let why = record.entries.iter().rev().find(|e| e.kind == "notice" && e.text.starts_with("Asleep")).map(|e| e.text.clone());
+                if record.entries.iter().any(|e| e.kind == "notice" && e.text.starts_with("Paused")) {
+                    Phase::Paused("Paused by you · /resume all".to_string())
+                } else if record.status == "parked" {
+                    Phase::Asleep(why.unwrap_or_else(|| "Asleep".to_string()))
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        let activity = record
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.kind == "tool")
+            .map(|e| activity_phrase(e.name.as_deref().unwrap_or("Tool"), &e.text))
+            .unwrap_or_default();
+        let progress = record.entries.iter().rev().find(|e| e.kind == "notice" && e.text.starts_with("progress ")).map(|e| e.text.clone());
+        rows.push(AgentRow {
+            id: record.id.clone(),
+            parent_id: String::new(),
+            agent_type: record.agent_type.clone(),
+            description: record.description.split_whitespace().collect::<Vec<_>>().join(" "),
+            phase,
+            activity: match progress {
+                Some(p) if !activity.is_empty() => format!("{activity} · {p}"),
+                Some(p) => p,
+                None => activity,
+            },
+            elapsed_secs: crate::viewer::lines::record_duration(record) / 1000,
+            tokens: 0,
+            unread: crate::attention::unread(record),
+        });
+    }
+    // `main` waits on the human: only alongside other rows (alone, the
+    // mission rows above the composer already say it).
+    if !rows.is_empty() {
+        if let Some(item) = items.iter().find(|i| i.agent_id == crate::attention::MAIN && i.needs_you()) {
+            rows.push(AgentRow {
+                id: crate::attention::MAIN.to_string(),
+                parent_id: String::new(),
+                agent_type: String::new(),
+                description: String::new(),
+                phase: Phase::NeedsYou(item.headline(chrono::Utc::now())),
+                activity: String::new(),
+                elapsed_secs: 0,
+                tokens: 0,
+                unread: false,
+            });
+        }
+    }
+}
+
+fn review_text(item: &crate::attention::Item) -> String {
+    if item.mission.is_empty() {
+        "Ready for review · /diff mission".to_string()
+    } else {
+        "Ready for review · enter to view".to_string()
+    }
+}
+
+/// [`decorate`] with the session's records, read in place.
+pub fn decorate_live(rows: &mut Vec<AgentRow>) {
+    let state = SOURCE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.state.clone());
+    match state {
+        Some(state) => {
+            let records = state.subagents.lock().unwrap();
+            decorate(rows, &records);
+        }
+        None => decorate(rows, &[]),
+    }
+}
+
+/// The short name the panel gives agent `id` (for `Press ctrl+x again to
+/// stop perf`).
+pub fn name_of(id: &str) -> String {
+    GIVEN_NAMES.lock().unwrap().iter().find(|((given, _), _)| given == id).map(|(_, n)| n.clone()).unwrap_or_else(|| "this agent".to_string())
+}
+
+/// The records the panel reads (this session's subagents, daemon missions
+/// when attached).
+pub fn records() -> Vec<SubagentRecord> {
+    SOURCE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.state.subagents.lock().unwrap().clone()).unwrap_or_default()
+}
+
+/// The rows of the open peek for `target`, at `width`.
+pub fn peek_rows(target: &Target, width: usize, color: bool) -> Vec<String> {
+    let id = match target {
+        Target::Main => crate::attention::MAIN.to_string(),
+        Target::Agent(id) => id.clone(),
+    };
+    let record = records().into_iter().find(|r| r.id == id);
+    peek_lines(crate::attention::for_agent(&id).as_ref(), record.as_ref(), width, color)
+}
+
+/// What a peek shows: a question with its numbered options, a held
+/// action's whole command and why, or an agent's last activity.
+pub fn peek_lines(item: Option<&crate::attention::Item>, record: Option<&SubagentRecord>, width: usize, color: bool) -> Vec<String> {
+    use crate::attention::Kind;
+    let indent = "      ";
+    let room = width.saturating_sub(indent.len() + 1).max(10);
+    let text = |t: &str, hex: &str| format!("{indent}{}", theme::paint_hex(hex, &theme::truncate_visible(t, room), color));
+    let hint = |parts: &[(&str, &str)]| format!("  {}", theme::key_hints(parts, color));
+    let mut out = Vec::new();
+    match item {
+        Some(item) if item.kind == Kind::Question => {
+            for line in theme::wrap_plain(&item.detail, room).into_iter().take(3) {
+                out.push(text(&line, theme::TEXT));
+            }
+            let label_w = item.options.iter().map(|o| theme::str_width(&o.label)).max().unwrap_or(0).min(24);
+            for (n, option) in item.options.iter().enumerate().take(9) {
+                let default = if option.label == item.default { " (default)" } else { "" };
+                let pad = " ".repeat(label_w.saturating_sub(theme::str_width(&option.label)));
+                let line = format!("{}. {}{pad}   {}{default}", n + 1, option.label, option.description);
+                out.push(text(&line, theme::TEXT));
+            }
+            if !item.reason.is_empty() {
+                out.push(text(&item.reason, theme::MUTED));
+            }
+            let span = format!("1-{}", item.options.len().clamp(1, 9));
+            let mut keys: Vec<(&str, &str)> = Vec::new();
+            if !item.options.is_empty() {
+                keys.push((span.as_str(), "to answer"));
+            }
+            keys.extend([("enter", "to view"), ("space", "to close"), ("esc", "to go back")]);
+            out.push(hint(&keys));
+        }
+        Some(item) if matches!(item.kind, Kind::Held | Kind::Permission) => {
+            let lines = theme::wrap_plain(&item.detail, room);
+            let whole = lines.len() <= 3;
+            for line in lines.iter().take(3) {
+                out.push(text(line, theme::TEXT));
+            }
+            if !item.reason.is_empty() {
+                out.push(text(&item.reason, theme::MUTED));
+            }
+            if whole && item.kind == Kind::Held {
+                out.push(hint(&[("y", "to approve"), ("n", "to deny"), ("space", "to close")]));
+            } else {
+                out.push(hint(&[("enter", "to view"), ("space", "to close")]));
+            }
+        }
+        Some(item) => {
+            for line in theme::wrap_plain(&item.detail, room).into_iter().take(2) {
+                out.push(text(&line, theme::TEXT));
+            }
+            let open = if item.kind == Kind::Review { "/diff mission" } else { "enter to view" };
+            out.push(text(open, theme::MUTED));
+            out.push(hint(&[("enter", "to view"), ("space", "to close")]));
+        }
+        None => {
+            let recent: Vec<String> = record
+                .map(|r| {
+                    let mut tools: Vec<String> = r
+                        .entries
+                        .iter()
+                        .rev()
+                        .filter(|e| e.kind == "tool")
+                        .take(3)
+                        .map(|e| activity_phrase(e.name.as_deref().unwrap_or("Tool"), &e.text))
+                        .collect();
+                    tools.reverse();
+                    tools
+                })
+                .unwrap_or_default();
+            if recent.is_empty() {
+                out.push(text("No activity yet", theme::MUTED));
+            }
+            for line in recent {
+                out.push(text(&format!("⎿ {line}"), theme::MUTED));
+            }
+            if let Some(id) = record.map(|r| r.id.as_str()) {
+                if let Some(last) = crate::agent_control::queued(id).last() {
+                    out.push(text(&format!("↳ queued: {last}"), theme::MUTED));
+                }
+            }
+            out.push(hint(&[("enter", "to view"), ("space", "to close")]));
+        }
+    }
+    out
 }
 
 // ── Viewer source ───────────────────────────────────────────────────────────
@@ -742,6 +1097,21 @@ pub fn set_source(state: Arc<AppState>, cwd: &Path, color: bool, log: Option<&Pa
         log: log.map(Path::to_path_buf),
         messages: messages.to_vec(),
     });
+}
+
+/// Whether the session paints colour (for dialogs the input thread opens).
+pub fn color() -> bool {
+    SOURCE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.color).unwrap_or(false)
+}
+
+/// (id, status) of every subagent record, for attention counts.
+pub fn agent_statuses() -> Vec<(String, String)> {
+    SOURCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|s| s.state.subagents.lock().unwrap().iter().map(|r| (r.id.clone(), r.status.clone())).collect())
+        .unwrap_or_default()
 }
 
 /// Subagents still running (background agents after a turn ends).
@@ -839,6 +1209,7 @@ mod tests {
             activity: "Reading php_uri.c".into(),
             elapsed_secs: 63,
             tokens: 12_100,
+            unread: false,
         }
     }
 

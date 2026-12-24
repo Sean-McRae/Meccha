@@ -36,7 +36,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Context & memory", "/compact", "Summarize history to free context"),
     ("Context & memory", "/memory [index|open|search|consolidate|inbox]", "Memory files, index, registers, and search"),
     ("Context & memory", "/cost", "Show token usage for this session"),
-    ("Code", "/diff [path]", "Show the working-tree diff"),
+    ("Code", "/diff [path|mission|since <ref>]", "Show the working-tree diff, or a mission's changes"),
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
     ("Code", "/ux [focus]", "Audit the interface with the ux-reviewer"),
     ("Code", "/init", "Create or update MECCHA.md for this repo"),
@@ -49,7 +49,10 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/org [start|journal]", "The organization running a big mission: board, specialists, cycle, lines"),
     ("Workflow", "/answer [Q1 answer]", "Answer the questions a mission is waiting on"),
     ("Workflow", "/quick <request>", "A side request; a running mission resumes after it (alias /btw)"),
-    ("Workflow", "/digest", "Show the daemon's latest digest: what its missions did"),
+    ("Workflow", "/digest", "What the daemon's missions did since you last read it"),
+    ("Workflow", "/catchup [since]", "What changed while you were away, from the records"),
+    ("Workflow", "/pause all", "Pause every mission, here and in the daemon"),
+    ("Workflow", "/resume all", "Resume every paused mission"),
     ("Workflow", "/spec <task>", "Write a spec with acceptance criteria"),
     ("Workflow", "/research <question>", "Research the web and report with citations"),
     ("Workflow", "/verify [focus]", "Run focused checks and report evidence"),
@@ -77,9 +80,19 @@ pub(crate) struct SlashEntry {
     pub(crate) subcommands: Subcommands,
 }
 
+/// A top-level command with this name is built in (`/inbox`).
+pub(crate) fn command_exists(name: &str) -> bool {
+    BUILTIN_COMMANDS.iter().any(|(_, usage, _)| usage.split_whitespace().next() == Some(name))
+}
+
+const DIFF_SUBCOMMANDS: Subcommands = &[("mission", "The current or last mission's changes since its base commit"), ("since <ref>", "Changes since a commit, grouped by directory")];
+const PAUSE_SUBCOMMANDS: Subcommands = &[("all", "Every mission, here and in the daemon")];
+
 /// The subcommand table kept next to each command's dispatcher.
 pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
     match command {
+        "/diff" => DIFF_SUBCOMMANDS,
+        "/pause" | "/resume" => PAUSE_SUBCOMMANDS,
         "/mission" | "/goal" => super::missions::SUBCOMMANDS,
         "/org" => super::org::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
@@ -649,6 +662,11 @@ pub(crate) enum ComposerAction {
     ClearDraft,
     /// Ctrl+Z: stop until `fg`, then bring the draft back.
     Suspend,
+    /// Ctrl+G: open the oldest thing that needs the user.
+    Attention,
+    /// The user came back and things changed: print the catch-up above the
+    /// composer, then bring the draft back.
+    CatchUp,
 }
 
 pub(crate) struct ComposerState {
@@ -667,6 +685,8 @@ pub(crate) struct ComposerState {
     pub(crate) exit_armed: bool,
     /// First Esc on a non-empty draft: a second one clears it (same rule).
     pub(crate) esc_armed: bool,
+    /// Ctrl+G with nothing pending: `Nothing needs you` for [`ARMED_FOR`].
+    pub(crate) nothing_needs_you: bool,
     /// Bumped on every arming, so a stale expiry timer does nothing.
     pub(crate) armed_gen: u64,
     /// rustyline is reading the composer (the footer is on screen).
@@ -714,6 +734,7 @@ impl Default for ComposerState {
             show_shortcuts: false,
             exit_armed: false,
             esc_armed: false,
+            nothing_needs_you: false,
             armed_gen: 0,
             reading: false,
             last_pos: 0,
@@ -997,6 +1018,13 @@ fn footer(state: &ComposerState, line: &str, color: bool) -> String {
             theme::paint_hex(theme::MODE_MEMORY, "memory mode", color),
             theme::paint_hex(theme::MUTED, " · enter to remember", color)
         )
+    } else if state.nothing_needs_you && line.is_empty() {
+        theme::paint_hex(theme::MUTED, "Nothing needs you", color)
+    } else if let Some(text) = line.is_empty().then(attention_footer).flatten() {
+        // `1 needs you · ctrl+g to go · 2 running · ↓ to view`, the count
+        // in LAVENDER.
+        let (count, rest) = text.split_once(" · ").unwrap_or((&text, ""));
+        format!("{}{}", theme::paint_hex(theme::LAVENDER, count, color), theme::paint_hex(theme::MUTED, &format!(" · {rest}"), color))
     } else if line.is_empty() {
         match crate::panel::running_agents() {
             0 => theme::paint_hex(theme::MUTED, "? for shortcuts", color),
@@ -1447,6 +1475,7 @@ enum Key {
     CtrlO,
     CtrlR,
     CtrlZ,
+    CtrlG,
     Backspace,
     PasteStart,
     PasteEnd,
@@ -1488,6 +1517,26 @@ impl ConditionalEventHandler for KeyHandler {
         let line = ctx.line();
         let pos = ctx.pos();
         let shared = &self.shared;
+        // Coming back (focus regained, or the first key after a long idle
+        // stretch) while long-running work changed: the catch-up.
+        let returning = crate::presence::idle() >= crate::presence::away_after();
+        let focus_in = matches!(evt.get(0), Some(KeyEvent(KeyCode::UnknownEscSeq, _))) && FOCUS_RETURNED.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if !matches!(evt.get(0), None | Some(KeyEvent(KeyCode::UnknownEscSeq, _))) {
+            crate::presence::note_key();
+        }
+        if (focus_in || (returning && matches!(self.key, Key::Other))) && shared.state.lock().unwrap().paste.is_none() && crate::catchup::due_now() {
+            let mut state = shared.state.lock().unwrap();
+            // A typed character is kept in the draft.
+            let (text, at) = match evt.get(0) {
+                Some(KeyEvent(KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT)) if !focus_in => {
+                    (format!("{}{c}{}", &line[..pos], &line[pos..]), pos + c.len_utf8())
+                }
+                _ => (line.to_string(), pos),
+            };
+            state.saved_input = Some((text, at));
+            state.action = Some(ComposerAction::CatchUp);
+            return Some(Cmd::Interrupt);
+        }
         // Inside a bracketed paste every key is text: collect it, show nothing
         // until the paste ends (a huge paste never floods the screen).
         {
@@ -1518,7 +1567,7 @@ impl ConditionalEventHandler for KeyHandler {
                         return None;
                     }
                     Key::Backspace | Key::Question | Key::CtrlR => {}
-                    Key::Esc | Key::CtrlC => {
+                    Key::Esc | Key::CtrlC | Key::CtrlG => {
                         state.searching = false;
                         return Some(Cmd::Abort);
                     }
@@ -1683,6 +1732,20 @@ impl ConditionalEventHandler for KeyHandler {
                 state.esc_armed = false;
                 Some(Cmd::ReverseSearchHistory)
             }
+            Key::CtrlG => {
+                let mut state = shared.state.lock().unwrap();
+                state.exit_armed = false;
+                state.esc_armed = false;
+                state.show_shortcuts = false;
+                if crate::attention::oldest().is_none() {
+                    state.nothing_needs_you = true;
+                    arm_expiry(shared, &mut state);
+                    return Some(Cmd::Repaint);
+                }
+                state.action = Some(ComposerAction::Attention);
+                state.saved_input = Some((line.to_string(), pos));
+                Some(Cmd::Interrupt)
+            }
             Key::CtrlL | Key::CtrlO | Key::CtrlZ => {
                 let mut state = shared.state.lock().unwrap();
                 state.action = Some(match self.key {
@@ -1717,11 +1780,38 @@ impl log::Log for UnknownSeqLog {
         }
         let text = record.args().to_string();
         if let Some(seq) = text.strip_prefix("unsupported esc sequence: \\E[") {
+            // Focus reports (`CSI I` / `CSI O`) while the idle composer reads.
+            if let Some(focused) = focus_from_log(seq) {
+                crate::presence::set_focused(focused);
+                if focused {
+                    FOCUS_RETURNED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                return;
+            }
             *UNKNOWN_SEQ.lock().unwrap_or_else(|p| p.into_inner()) = Some(seq.to_string());
         }
     }
 
     fn flush(&self) {}
+}
+
+/// A focus-in report arrived; the key handler sees it next (as the
+/// `UnknownEscSeq` key rustyline makes of it).
+static FOCUS_RETURNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// rustyline names a focus report `'I'` or `'O'` (a debug-printed char).
+fn focus_from_log(seq: &str) -> Option<bool> {
+    match seq.trim_matches('\'') {
+        "I" => Some(true),
+        "O" => Some(false),
+        _ => None,
+    }
+}
+
+/// The idle footer's attention text, when something needs the user.
+fn attention_footer() -> Option<String> {
+    let items = crate::attention::items();
+    crate::attention::footer_text(&crate::attention::summary_now(&items))
 }
 
 /// Listen for the sequences rustyline gives up on (see [`UnknownSeqLog`]).
@@ -1798,16 +1888,18 @@ fn arm_expiry(shared: &Arc<Shared>, state: &mut ComposerState) {
 /// row count does not change, so rustyline's layout stays valid.
 fn expire_armed(shared: &Shared, generation: u64) {
     let mut state = shared.state.lock().unwrap();
-    if state.armed_gen != generation || !(state.exit_armed || state.esc_armed) {
+    if state.armed_gen != generation || !(state.exit_armed || state.esc_armed || state.nothing_needs_you) {
         return;
     }
+    let nothing = std::mem::take(&mut state.nothing_needs_you);
     state.exit_armed = false;
     state.esc_armed = false;
     if !state.reading || state.searching || state.paste.is_some() {
         return;
     }
     // Only when the footer (not a menu or usage line) shows the hint.
-    if !strip_ansi(&state.last_hint).contains(" again to ") {
+    let shown = strip_ansi(&state.last_hint);
+    if !(shown.contains(" again to ") || (nothing && shown.contains("Nothing needs you"))) {
         return;
     }
     let line = state.last_line.clone();
@@ -1935,6 +2027,27 @@ fn paint_above_composer(shared: &Shared, ended: &[(String, String)]) -> bool {
     true
 }
 
+/// Write one styled line into the spacer row above the idle composer's top
+/// rule (a daemon item that appeared). False when the composer is not
+/// reading or the row is off screen.
+pub(crate) fn paint_line_above_composer(shared: &Shared, row: &str) -> bool {
+    let state = shared.state.lock().unwrap();
+    if !state.reading || state.searching || state.paste.is_some() {
+        return false;
+    }
+    let cols = real_cols();
+    let line = &state.last_line;
+    let pos = state.last_pos.min(line.len());
+    let pos = if line.is_char_boundary(pos) { pos } else { line.len() };
+    let up = layout_end_row(&format!("{RAW_PROMPT}{}", &line[..pos]), cols) + 2;
+    if up >= crate::input::terminal_height() {
+        return false;
+    }
+    let text = theme::paint_canvas(&theme::paint_hex(theme::MUTED, &theme::truncate_visible(row, state.width.saturating_sub(2)), shared.color), shared.color);
+    write_tty(format!("\x1b7\x1b[{up}A\r\x1b[2K  {text}\x1b[0m\x1b8").as_bytes());
+    true
+}
+
 /// One `write()` to the terminal, so it never interleaves with other writers.
 fn write_tty(bytes: &[u8]) {
     let mut done = 0;
@@ -2015,6 +2128,7 @@ pub(crate) fn bind_composer_keys(
     bind(KeyEvent::ctrl('O'), Key::CtrlO);
     bind(KeyEvent::ctrl('R'), Key::CtrlR);
     bind(KeyEvent::ctrl('Z'), Key::CtrlZ);
+    bind(KeyEvent::ctrl('G'), Key::CtrlG);
     bind(KeyEvent(KeyCode::Backspace, Modifiers::NONE), Key::Backspace);
     bind(KeyEvent(KeyCode::BracketedPasteStart, Modifiers::NONE), Key::PasteStart);
     bind(KeyEvent(KeyCode::BracketedPasteEnd, Modifiers::NONE), Key::PasteEnd);

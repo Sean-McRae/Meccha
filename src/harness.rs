@@ -27,6 +27,34 @@ fn default_criterion_status() -> String {
     "pending".to_string()
 }
 
+/// The number of passing tests a test run reports (`test result: ok. 41
+/// passed`, `41 passed`, `Tests: 41 passed`), summed over every summary
+/// line in the output.
+fn passed_count(output: &str) -> Option<u64> {
+    let mut total = None;
+    for line in output.lines() {
+        let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|w| !w.is_empty()).collect();
+        for pair in words.windows(2) {
+            if pair[1].trim_end_matches('.') == "passed" {
+                if let Ok(n) = pair[0].parse::<u64>() {
+                    total = Some(total.unwrap_or(0) + n);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// `git commit …` (not `--dry-run`).
+fn is_commit(command: &str) -> bool {
+    command.split(['&', ';', '|']).any(|part| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let at = words.iter().position(|w| *w == "git");
+        at.is_some_and(|i| words.get(i + 1..).is_some_and(|rest| rest.iter().find(|w| !w.starts_with('-')) == Some(&"commit")))
+            && !part.contains("--dry-run")
+    })
+}
+
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -227,6 +255,28 @@ pub struct MeasuredRecord {
     pub untrusted_sources: Vec<String>,
     #[serde(default)]
     pub shifts: u64,
+    /// The last observed progress (a test passing more, a failing check now
+    /// passing, a commit, a criterion met). Display only: shown to the
+    /// human beside the agent, never a stop rule or a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<Progress>,
+    /// Criteria met when progress was last noted (to see new ones).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met_seen: Vec<String>,
+}
+
+/// One observed progress event.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub at: String,
+    pub what: String,
+}
+
+/// `progress 12m ago`, `C2 met 2h ago`: how long since `progress`.
+pub fn progress_age(progress: &Progress, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(&progress.at).ok()?.with_timezone(&chrono::Utc);
+    let secs = (now - at).num_seconds().max(0);
+    Some(if secs < 60 { "just now".to_string() } else { format!("{} ago", crate::mission::short_duration(secs)) })
 }
 
 const RECENT_COMMANDS: usize = 30;
@@ -273,11 +323,25 @@ impl MeasuredRecord {
                     }
                 };
                 entry.runs += 1;
+                let was_failing = entry.last_exit.is_some_and(|e| e != 0);
                 if observation.exit_code == Some(0) {
                     entry.passes += 1;
                 }
                 entry.last_exit = observation.exit_code;
                 entry.at = observation.at.clone();
+                let passing = observation.exit_code == Some(0);
+                let more = passing
+                    && passed_count(&observation.excerpt).zip(self.best_passed(command)).is_some_and(|(now, best)| now > best);
+                if passing && (was_failing || more) {
+                    let short = truncate_chars(command, 60);
+                    self.progress(&observation.at, &format!("{short} passing"));
+                }
+                if let Some(n) = passed_count(&observation.excerpt).filter(|_| passing) {
+                    self.note_passed(command, n);
+                }
+            }
+            if !failed && observation.exit_code.is_some() && is_commit(command) {
+                self.progress(&observation.at, "commit");
             }
         }
         if observation.untrusted && !observation.source.is_empty() && !self.untrusted_sources.contains(&observation.source) {
@@ -304,8 +368,35 @@ impl MeasuredRecord {
         }
     }
 
+    /// Note observed progress (display only).
+    pub fn progress(&mut self, at: &str, what: &str) {
+        let at = if at.is_empty() { now_iso() } else { at.to_string() };
+        self.last_progress = Some(Progress { at, what: what.to_string() });
+    }
+
+    fn best_passed(&self, command: &str) -> Option<u64> {
+        let key = format!("passed:{}", truncate_chars(command, 300));
+        self.recent_commands.iter().rev().find(|c| c.command == key).and_then(|c| c.excerpt.parse().ok())
+    }
+
+    /// The highest pass count seen for a test command (kept among the
+    /// recent commands under a `passed:` key, so the ledger format stays).
+    fn note_passed(&mut self, command: &str, n: u64) {
+        if self.best_passed(command).is_some_and(|best| best >= n) {
+            return;
+        }
+        let key = format!("passed:{}", truncate_chars(command, 300));
+        self.recent_commands.retain(|c| c.command != key);
+        self.recent_commands.push(CommandRecord { command: key, exit_code: Some(0), call_id: String::new(), at: now_iso(), excerpt: n.to_string() });
+        cap_front(&mut self.recent_commands, RECENT_COMMANDS);
+    }
+
     /// Keep the latest run of each check.
     pub fn record_check(&mut self, run: CheckRun) {
+        if run.passed && self.checks.iter().any(|c| c.label == run.label && !c.passed && c.skipped.is_empty()) {
+            let label: String = run.label.chars().take(60).collect();
+            self.progress(&run.at, &format!("{label} now passes"));
+        }
         self.checks.retain(|c| c.label != run.label);
         self.checks.push(run);
         cap_front(&mut self.checks, MAX_CHECKS);
@@ -456,6 +547,16 @@ impl Mission {
     pub fn touch(&mut self) {
         self.updated_at = now_iso();
         self.revisions += 1;
+    }
+
+    /// A criterion newly met is observed progress (display only).
+    pub fn note_progress(&mut self) {
+        let met: Vec<String> = self.criteria.iter().filter(|c| c.is_met()).map(|c| if c.id.is_empty() { truncate_chars(&c.text, 40) } else { c.id.clone() }).collect();
+        if let Some(first) = met.iter().find(|m| !self.measured.met_seen.contains(m)) {
+            let what = format!("{first} met");
+            self.measured.progress("", &what);
+        }
+        self.measured.met_seen = met;
     }
 
     pub fn take_id(&mut self, prefix: &str) -> String {

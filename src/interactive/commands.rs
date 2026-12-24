@@ -1301,7 +1301,14 @@ pub(crate) async fn handle_slash(
                 apply_theme(agent, trimmed, line.trim(), color)?;
             }
         }
+        "diff" if args.trim() == "mission" || args.trim() == "since" || args.trim().starts_with("since ") => {
+            supervise::diff_review(agent, args.trim(), color)
+        }
         "diff" => print_git_diff(&agent.runtime.cwd, args.trim(), color),
+        "catchup" => supervise::catchup_command(agent, args, color),
+        "pause" if args.trim() == "all" => supervise::all_missions(agent, true, verbose, color).await?,
+        "pause" => out_err_hint("Usage: /pause all", "/mission pause pauses this session's mission", color),
+        "resume" if args.trim() == "all" => supervise::all_missions(agent, false, verbose, color).await?,
         "doctor" => print_doctor(agent, color).await,
         "ux" => {
             let focus = if args.is_empty() {

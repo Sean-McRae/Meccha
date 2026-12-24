@@ -1387,7 +1387,9 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let Some(mission) = guard.as_mut() else {
             return ToolOutcome::err("The mission ended; make a reasonable assumption and continue.");
         };
-        let unattended = ctx.runtime.unattended || mission.ext.unattended;
+        // Attended means present: focused or typing, or an attached client
+        // that is, for daemon missions.
+        let unattended = !crate::presence::attended_for_question(ctx.runtime.unattended, mission.ext.unattended, ctx.state.daemon.in_daemon());
         let before = mission.ext.questions.len();
         let text = crate::mission::ask(mission, questions, settings.deadline_secs(unattended), unattended);
         let shown: Vec<String> = mission.ext.questions[before..]
@@ -1411,7 +1413,7 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         crate::daemon::notify::notify(crate::daemon::notify::Kind::Question, "Meccha has a question", &shown.join("\n"));
         if let Some(tx) = &ctx.event_tx {
             for line in &shown {
-                let _ = tx.send(AgentEvent::Notice(format!("Question pending · {line} · /answer to reply")));
+                let _ = tx.send(AgentEvent::Notice(format!("Question pending · {line} · ctrl+g to answer")));
             }
         }
     }

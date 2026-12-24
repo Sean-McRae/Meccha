@@ -110,6 +110,10 @@ pub struct MissionSettings {
     /// ending its turn (default 3600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inline_wait_secs: Option<u64>,
+    /// Seconds without focus or a key after which the user counts as away:
+    /// questions then follow the unattended rule (default 600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away_after_secs: Option<u64>,
 }
 
 impl MissionSettings {
@@ -129,7 +133,14 @@ impl MissionSettings {
         if other.max_inline_wait_secs.is_some() {
             self.max_inline_wait_secs = other.max_inline_wait_secs;
         }
+        if other.away_after_secs.is_some() {
+            self.away_after_secs = other.away_after_secs;
+        }
     }
+    pub fn away_after(&self) -> u64 {
+        self.away_after_secs.unwrap_or(600)
+    }
+    /// `unattended`: no one is present (see `presence::attended_for_question`).
     pub fn deadline_secs(&self, unattended: bool) -> u64 {
         if unattended {
             self.unattended_deadline_secs.unwrap_or(0)
@@ -1458,6 +1469,12 @@ pub fn live_command(message: &str) -> Option<Result<(), String>> {
             control_main(control);
             Some(Ok(()))
         }
+        // Mid-turn `/pause all` pauses this session's mission too (the
+        // daemon's are paused when the turn ends).
+        "/pause" | "/resume" if words.next().is_some_and(|w| w.eq_ignore_ascii_case("all")) => {
+            control_main(if head == "/pause" { Control::Pause } else { Control::Resume });
+            None
+        }
         "/answer" => {
             let rest: Vec<&str> = words.collect();
             match rest.as_slice() {
@@ -1511,11 +1528,11 @@ pub fn view_rows(mission: &Mission) -> Vec<String> {
             let left = q.remaining_secs();
             if left > 0 { format!("default {} in {}", q.default, short_duration(left)) } else { format!("deciding · default {}", q.default) }
         };
-        rows.push(format!("? {} {}: {} · {when} · /answer to reply", q.id, q.header, clip(&q.question, 80)));
+        rows.push(format!("? {} {}: {} · {when} · ctrl+g to answer", q.id, q.header, clip(&q.question, 80)));
     }
     let held = mission.ext.pending_held().len();
     if held > 0 {
-        rows.push(format!("⏸ {held} action{} held for you · /mission held", if held == 1 { "" } else { "s" }));
+        rows.push(format!("⏸ {held} action{} held for you · ctrl+g to decide", if held == 1 { "" } else { "s" }));
     }
     rows
 }

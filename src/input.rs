@@ -126,6 +126,8 @@ pub fn restore_terminal() {
         }
         seq.push_str("\x1b[0m\x1b[?2026l");
         seq.push_str(crate::panel::mouse_off_sequence());
+        seq.push_str(crate::presence::off_sequence());
+        seq.push_str(&crate::term_status::restore_sequence());
         if PASTE_ON.load(Ordering::SeqCst) {
             seq.push_str("\x1b[?2004l");
         }
@@ -306,6 +308,16 @@ const SEQ_GAP_MS: i32 = 75;
 /// Decode one key whose first byte is `first`. `next(timeout_ms)` returns the
 /// following byte, or `None` when nothing arrives in time. A lone Esc is told
 /// apart from an escape sequence by the short gap after it.
+/// [`decode_key`], noting a person's key for presence (terminal replies and
+/// focus reports are not keys).
+fn decode_input(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
+    let key = decode_key(first, next);
+    if !matches!(key, Key::Unknown | Key::CursorPos { .. }) {
+        crate::presence::note_key();
+    }
+    key
+}
+
 fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
     // A lone Esc interrupts the turn, so be generous before deciding an Esc
     // stands alone (75ms is still well below what a person perceives as lag).
@@ -465,6 +477,11 @@ fn decode_csi(next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
             params.push(byte as char);
         }
     };
+    // Focus reports (`CSI I` / `CSI O`, asked for with `CSI ?1004h`).
+    if let Some(focused) = crate::presence::focus_report(&params, final_byte) {
+        crate::presence::set_focused(focused);
+        return Key::Unknown;
+    }
     let first_param = params.split(';').next().unwrap_or("");
     if let Some(mouse) = params.strip_prefix('<') {
         let nums: Vec<usize> = mouse.split(';').filter_map(|n| n.parse().ok()).collect();
@@ -613,7 +630,7 @@ fn read_key_stoppable(stop: Option<&AtomicBool>) -> KeyInput {
                     RawRead::Byte(b) => Some(b),
                     _ => None,
                 };
-                return KeyInput::Key(decode_key(first, &mut next));
+                return KeyInput::Key(decode_input(first, &mut next));
             }
         }
     }
@@ -637,7 +654,7 @@ fn read_key_timeout(timeout: Duration) -> Result<Option<Key>, ()> {
                 RawRead::Byte(b) => Some(b),
                 _ => None,
             };
-            Ok(Some(decode_key(first, &mut next)))
+            Ok(Some(decode_input(first, &mut next)))
         }
     }
 }
@@ -713,6 +730,8 @@ impl SessionState {
             }
             // Ctrl+L clears the screen; the live region is redrawn at the top.
             Key::Ctrl('l') => clear_screen_live(),
+            // Ctrl+G opens the oldest thing that needs the user.
+            Key::Ctrl('g') => crate::interactive::supervise_attend_live(crate::panel::color()),
             _ if !self.steer_enabled.load(Ordering::SeqCst) => {}
             Key::Enter => {
                 let message = {
@@ -821,6 +840,7 @@ impl SessionState {
             }
             return false;
         }
+        let color = crate::panel::color();
         match key {
             Key::Up => {
                 crate::panel::step(-1);
@@ -828,6 +848,23 @@ impl SessionState {
             Key::Down => {
                 crate::panel::step(1);
             }
+            // Peek at the selected row; in a question's peek digits answer,
+            // in a held action's `y`/`n` decide.
+            Key::Char(' ') => crate::panel::toggle_peek(),
+            Key::Char(d @ '1'..='9') if crate::panel::peek_target().is_some() => {
+                crate::interactive::supervise_peek_answer(*d as usize - '0' as usize, color);
+            }
+            Key::Char(c @ ('y' | 'n')) if crate::panel::peek_target().is_some() => {
+                if !crate::interactive::supervise_peek_decide(*c == 'y', color) {
+                    crate::panel::unfocus();
+                    return false;
+                }
+            }
+            // Ctrl+X twice stops the selected agent.
+            Key::Ctrl('x') => {
+                crate::panel::stop_key();
+            }
+            Key::Ctrl('g') => crate::interactive::supervise_attend_live(color),
             Key::Enter | Key::Right => {
                 if let Some(target) = crate::panel::selected() {
                     crate::panel::open(&target);
@@ -867,6 +904,11 @@ impl SessionState {
 
 /// `/command` lines typed during a turn, in order.
 static QUEUED_COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Run `/command` after the turn ends (a held approval from the panel).
+pub fn queue_command(command: &str) {
+    QUEUED_COMMANDS.lock().unwrap().push(command.to_string());
+}
 
 /// Drain the `/command` lines typed during the turn, oldest first.
 pub fn take_queued_commands() -> Vec<String> {
@@ -1128,6 +1170,7 @@ pub fn suspend() -> bool {
         return false;
     }
     crate::panel::unfocus();
+    let mut focus_was_on = false;
     {
         let mut out = std::io::stdout().lock();
         let mut live = LIVE.lock().unwrap();
@@ -1141,6 +1184,11 @@ pub fn suspend() -> bool {
         }
         buf.push_str("\x1b[0m");
         buf.push_str(crate::panel::mouse_off_sequence());
+        if crate::presence::reporting() {
+            focus_was_on = true;
+            buf.push_str(crate::presence::off_sequence());
+        }
+        buf.push_str(&crate::term_status::restore_sequence());
         if PASTE_ON.load(Ordering::SeqCst) {
             buf.push_str("\x1b[?2004l");
         }
@@ -1179,6 +1227,9 @@ pub fn suspend() -> bool {
     }
     if PASTE_ON.load(Ordering::SeqCst) {
         write_stdout_raw("\x1b[?2004h");
+    }
+    if focus_was_on {
+        crate::presence::enable_reporting();
     }
     AT_LINE_START.store(true, Ordering::SeqCst);
     SUSPENDED.store(false, Ordering::SeqCst);

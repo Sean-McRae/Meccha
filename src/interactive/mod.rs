@@ -43,6 +43,15 @@ mod prompter;
 mod views;
 mod missions;
 mod org;
+mod supervise;
+pub(crate) use supervise::{attend_live as supervise_attend_live, peek_answer as supervise_peek_answer, peek_decide as supervise_peek_decide};
+
+/// A diff since `base` as plain parts (path, status, adds, dels, binary,
+/// hunks), and how many untracked files were left out: `/diff mission`.
+pub(crate) fn diff_since(cwd: &std::path::Path, base: &str) -> std::result::Result<(Vec<(String, char, usize, usize, bool, String)>, usize), String> {
+    let (files, hidden) = views::working_tree_diff_since(cwd, base, "")?;
+    Ok((files.into_iter().map(|f| (f.path, f.status, f.adds, f.dels, f.binary, f.body)).collect(), hidden))
+}
 pub use prompter::InteractivePrompter;
 use commands::*;
 use provider_setup::*;
@@ -73,6 +82,10 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     let log = agent.session.as_ref().map(|s| s.path.clone());
     let snapshot: &[crate::provider::Message] = if log.is_some() { &[] } else { &agent.messages };
     crate::panel::set_source(agent.state.clone(), &agent.runtime.cwd, color, log.as_deref(), snapshot);
+    supervise::turn_started(prompt);
+    supervise::note_mission_status(agent);
+    let started = std::time::Instant::now();
+    let mut failed = false;
     let interrupted = {
         let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
@@ -81,14 +94,20 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         if let Some(input) = input.as_ref() {
             let session = input.session();
             tokio::select! {
-                result = &mut run => interrupted = result.subtype == "interrupted",
+                result = &mut run => {
+                    interrupted = result.subtype == "interrupted";
+                    failed = result.is_error && !interrupted;
+                }
                 _ = session.wait_interrupt() => {
                     interrupted = true;
                 }
             }
         } else {
             tokio::select! {
-                result = &mut run => interrupted = result.subtype == "interrupted",
+                result = &mut run => {
+                    interrupted = result.subtype == "interrupted";
+                    failed = result.is_error && !interrupted;
+                }
                 _ = tokio::signal::ctrl_c() => {
                     interrupted = true;
                 }
@@ -117,6 +136,11 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     }
     // The turn may have created `.meccha/` (notes, skills, agent memory).
     crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
+    // A turn that finished the mission ends review first.
+    if let Some(block) = supervise::mission_ending(agent, color) {
+        write_out(&format!("\n{block}"));
+    }
+    supervise::turn_ended(agent, started.elapsed(), failed);
     interrupted
 }
 
@@ -393,12 +417,14 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     let mut fox = print_banner(&agent, color);
     print_config_warnings(&agent, color, &mut fox);
     // A running daemon's missions and agents join this session's views.
-    if crate::daemon::client::attach(agent.state.clone()) {
-        let log = agent.session.as_ref().map(|s| s.path.clone());
-        crate::panel::set_source(agent.state.clone(), &agent.runtime.cwd, color, log.as_deref(), &[]);
-    }
-    if crate::daemon::digest::unseen(&crate::daemon::state_dir()).is_some() {
-        let text = theme::status_note("The daemon wrote a digest of its missions · /digest to read it", color);
+    let log = agent.session.as_ref().map(|s| s.path.clone());
+    crate::panel::set_source(agent.state.clone(), &agent.runtime.cwd, color, log.as_deref(), &[]);
+    crate::daemon::client::attach(agent.state.clone());
+    // Presence, notifications, the title; the catch-up when you come back.
+    let _watcher = supervise::start(&agent, shared.clone());
+    // Daemon missions changed since you last looked: the catch-up, or the
+    // digest notice.
+    if let Some(text) = supervise::opening_note(&agent, color) {
         write_out(&text);
         fox.printed(&text);
     }
@@ -432,6 +458,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
             write_out(&format!("\n{line}\n"));
         }
         watched = running_background(&agent).into_iter().map(|t| t.id).collect();
+        // Back after a while, and long-running work changed.
+        if crate::catchup::due(agent.state.mission.lock().unwrap().clone().as_ref()) {
+            if let Some(block) = supervise::catchup_block(&agent, color) {
+                fox.before_output();
+                write_out(&format!("\n{block}"));
+            }
+        }
         let strip = workflow_strip(&agent, color);
         if strip_due || strip != shown_strip {
             if let Some(strip) = &strip {
@@ -680,6 +713,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                     Some(ComposerAction::Suspend) => {
                         crate::input::suspend();
                     }
+                    Some(ComposerAction::Attention) => match supervise::attend(&mut agent, verbose, color).await {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(err) => out_failure(&err, color),
+                    },
+                    // Printed at the top of the loop.
+                    Some(ComposerAction::CatchUp) => {}
                     Some(ComposerAction::Reenter) | None => {}
                 }
             }

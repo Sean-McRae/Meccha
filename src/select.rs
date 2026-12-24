@@ -136,7 +136,13 @@ pub struct SelectSpec<'a> {
     /// its text (natural for questions). When false, only hotkeys reach an
     /// editable row, so stray typing can never answer the dialog (approvals).
     pub type_to_edit: bool,
+    /// `tab` on a plain row opens a note under it (approve with a note);
+    /// the outcome carries the note as its text. Off: tab moves down.
+    pub note_on_tab: bool,
 }
+
+/// Placeholder of the note row `tab` opens (see `SelectSpec::note_on_tab`).
+pub const NOTE_ON_TAB_PLACEHOLDER: &str = "Add a note for Meccha";
 
 /// How long after opening a dialog ignores answer keys (see `is_type_ahead`).
 const TYPE_AHEAD_GUARD: Duration = Duration::from_millis(350);
@@ -175,6 +181,7 @@ impl<'a> SelectSpec<'a> {
             hints: Vec::new(),
             color,
             type_to_edit: true,
+            note_on_tab: false,
         }
     }
 }
@@ -451,6 +458,8 @@ struct State {
     scroll: usize,
     /// Body rows visible in the expanded view, from the last render.
     page: usize,
+    /// Plain rows whose note `tab` opened.
+    notes: Vec<bool>,
 }
 
 impl State {
@@ -463,11 +472,12 @@ impl State {
             expanded: false,
             scroll: 0,
             page: 1,
+            notes: vec![false; n],
         }
     }
 
     fn editing(&self, spec: &SelectSpec) -> bool {
-        spec.choices.get(self.focus).map(|c| c.input.is_some()).unwrap_or(false)
+        spec.choices.get(self.focus).map(|c| c.input.is_some()).unwrap_or(false) || self.notes.get(self.focus).copied().unwrap_or(false)
     }
 
     fn text(&self, index: usize) -> String {
@@ -535,9 +545,22 @@ impl State {
         let n = spec.choices.len();
         match key {
             Key::Ctrl('c') => return Some(SelectOutcome::Interrupted),
-            Key::Esc => return Some(SelectOutcome::Cancelled),
+            Key::Esc if !(self.notes.get(self.focus).copied().unwrap_or(false) && self.editors[self.focus].text.is_empty()) => {
+                return Some(SelectOutcome::Cancelled)
+            }
             Key::Ctrl('d') if !editing || self.editors[self.focus].text.is_empty() => {
                 return Some(SelectOutcome::Cancelled)
+            }
+            // Tab on a plain row opens a note under it.
+            Key::Tab if spec.note_on_tab && !spec.multi && spec.choices[self.focus].input.is_none() && !self.notes[self.focus] => {
+                self.notes[self.focus] = true;
+            }
+            // Esc or an emptied note closes it again.
+            Key::Esc if self.notes.get(self.focus).copied().unwrap_or(false) && self.editors[self.focus].text.is_empty() => {
+                self.notes[self.focus] = false;
+            }
+            Key::Backspace if self.notes.get(self.focus).copied().unwrap_or(false) && self.editors[self.focus].text.is_empty() => {
+                self.notes[self.focus] = false;
             }
             Key::Up | Key::BackTab | Key::Ctrl('p') => self.focus = (self.focus + n - 1) % n,
             Key::Down | Key::Tab | Key::Ctrl('n') => self.focus = (self.focus + 1) % n,
@@ -681,6 +704,12 @@ fn render_choice(spec: &SelectSpec, state: &State, index: usize, width: usize) -
     if let Some(description) = &choice.description {
         for part in theme::wrap_plain(description, text_w) {
             lines.push(format!("{indent}{}", theme::paint_hex(theme::MUTED, &part, color)));
+        }
+    }
+    if state.notes.get(index).copied().unwrap_or(false) && choice.input.is_none() {
+        let editor = &state.editors[index];
+        for piece in input_lines(&editor.text, editor.cursor, focused, NOTE_ON_TAB_PLACEHOLDER, text_w, color) {
+            lines.push(format!("{indent}{piece}"));
         }
     }
     if let Some(input) = &choice.input {

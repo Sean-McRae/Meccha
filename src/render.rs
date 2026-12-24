@@ -4574,6 +4574,7 @@ impl InteractiveUi {
                 },
                 elapsed_secs: if view.done_at.is_some() { view.final_secs } else { self.since(view.started).as_secs() },
                 tokens: view.tokens.unwrap_or(view.seen_chars / 4),
+                unread: false,
             })
             .collect()
     }
@@ -4590,13 +4591,21 @@ impl InteractiveUi {
 
     fn panel_rows(&mut self, width: usize, budget: usize) -> crate::panel::Layout {
         self.prune_finished();
-        if self.subagents.is_empty() {
+        // What needs the user (and attached daemon missions) joins the
+        // turn's own agents; with neither, there is no panel.
+        let mut agents = self.panel_agents();
+        crate::panel::decorate_live(&mut agents);
+        if agents.is_empty() {
             return crate::panel::Layout::default();
         }
         let (focused, selected) = crate::panel::focus_state();
         let frame = (self.since(self.turn_started).as_millis() / 120) as usize;
-        let mut layout = crate::panel::layout(
-            &self.panel_agents(),
+        let peek = crate::panel::peek_target().map(|t| {
+            let rows = crate::panel::peek_rows(&t, width, self.color);
+            (t, rows)
+        });
+        let mut layout = crate::panel::layout_with_peek(
+            &agents,
             self.finished_agents,
             budget,
             width,
@@ -4604,6 +4613,7 @@ impl InteractiveUi {
             focused,
             frame,
             self.color,
+            peek.as_ref().map(|(t, rows)| (t, rows.as_slice())),
         );
         layout.rows.insert(0, String::new());
         layout.targets.insert(0, None);
@@ -4663,8 +4673,15 @@ impl InteractiveUi {
         }
         // Questions waiting for the user and actions held for them: they
         // can answer any time, mid-turn included.
-        for row in crate::mission::view() {
-            rows.push(theme::paint_hex(theme::WARNING, &clip(&row, width.saturating_sub(2)), color));
+        let local = crate::mission::view();
+        for row in &local {
+            rows.push(theme::paint_hex(theme::WARNING, &clip(row, width.saturating_sub(2)), color));
+        }
+        // What waits elsewhere (attached daemon missions, a background
+        // agent's dialog): one line.
+        let elsewhere: Vec<crate::attention::Item> = crate::attention::needs_you().into_iter().filter(|i| !i.mission.is_empty()).collect();
+        if let Some(line) = crate::attention::styled_line(&elsewhere, chrono::Utc::now(), color) {
+            rows.push(theme::truncate_visible(&line, width.saturating_sub(2)));
         }
         let show_cursor = false;
         // The agent panel sits under the composer and gets what is left of
@@ -4676,9 +4693,16 @@ impl InteractiveUi {
         let panel = if steer.is_some() { self.panel_rows(width, budget) } else { crate::panel::Layout::default() };
         let (focused, _) = crate::panel::focus_state();
         if let Some((buffer, cursor_at, queued)) = steer {
+            let armed = crate::panel::stop_armed().map(|id| format!("Press ctrl+x again to stop {}", crate::panel::name_of(&id)));
+            let idle = buffer.is_empty() && queued == 0;
+            let attention = idle && !focused && crate::attention::oldest().is_some();
             let hint = if focused {
-                Some("↑↓ select · enter to view · esc to go back")
-            } else if panel.rows.len() > 2 && buffer.is_empty() && queued == 0 {
+                armed.as_deref().or(Some("↑↓ select · space to peek · enter to view · esc to go back"))
+            } else if attention && panel.rows.len() > 2 {
+                Some("ctrl+g to go · ↓ to view agents")
+            } else if attention {
+                Some("ctrl+g to go")
+            } else if panel.rows.len() > 2 && idle {
                 Some("↓ to view agents")
             } else {
                 None

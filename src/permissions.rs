@@ -755,6 +755,16 @@ impl PermissionEngine {
     }
 
     /// Drop a configured rule for the rest of this session.
+    /// Add a rule for the rest of the session (and what is configured).
+    pub fn add_rule(&self, kind: RuleKind, raw: &str) -> bool {
+        let mut rules = self.rules(kind).write().unwrap();
+        if rules.iter().any(|r| r.raw.trim() == raw.trim()) {
+            return false;
+        }
+        rules.push(Rule::parse(raw));
+        true
+    }
+
     pub fn remove_rule(&self, kind: RuleKind, raw: &str) -> bool {
         let mut rules = self.rules(kind).write().unwrap();
         let before = rules.len();
