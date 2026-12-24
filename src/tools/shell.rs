@@ -373,7 +373,47 @@ fn format_process_output(
     }
 }
 
+/// Where a command runs: the session's working directory or, when that was
+/// removed or renamed (a cleanup, a pruned worktree, a command), a stand-in
+/// directory of the session's, with a note saying so. Spawning in a missing
+/// directory fails with "No such file or directory", which read as if bash
+/// were missing, and then no command could run at all, not even the
+/// `mkdir -p` that recovers. The stand-in is not an ancestor of the missing
+/// directory: relative paths there would reach files the command never
+/// meant (`rm -rf build` one level up).
+fn run_dir(ctx: &ToolContext) -> Result<(std::path::PathBuf, Option<String>), ToolOutcome> {
+    if ctx.cwd.is_dir() {
+        return Ok((ctx.cwd.clone(), None));
+    }
+    let stand_in = ctx.session_dir.join("missing-cwd");
+    if fs::create_dir_all(&stand_in).is_err() || !stand_in.is_dir() {
+        return Err(ToolOutcome::err(format!(
+            "The working directory {} no longer exists (removed or renamed), so no command can start. Recreate it, for example by writing a file inside it with Write.",
+            ctx.cwd.display()
+        )));
+    }
+    let note = format!(
+        "[The working directory {} no longer exists; this command ran in a stand-in directory ({}), so relative paths did not reach your files. Recreate it (mkdir -p {}) or use absolute paths.]",
+        ctx.cwd.display(),
+        stand_in.display(),
+        ctx.cwd.display()
+    );
+    Ok((stand_in, Some(note)))
+}
+
 pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let (dir, dir_note) = match run_dir(ctx) {
+        Ok(found) => found,
+        Err(outcome) => return outcome,
+    };
+    let mut outcome = run_bash_in(ctx, input, &dir).await;
+    if let Some(note) = dir_note {
+        outcome.output = format!("{note}\n{}", outcome.output);
+    }
+    outcome
+}
+
+async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) -> ToolOutcome {
     let Some(command) = input.get("command").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("Bash requires 'command' as a string.");
     };
@@ -419,13 +459,13 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         };
         let child = if managed {
             drop((log_file, stderr_file));
-            crate::daemon::jobs::spawn_managed(&ctx.session_dir, &ctx.cwd, &ctx.session_id, &id, command, &description, &output_path)
+            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, &description, &output_path)
                 .map(|(child, _)| child)
         } else {
             Command::new("bash")
                 .arg("-lc")
                 .arg(command)
-                .current_dir(&ctx.cwd)
+                .current_dir(dir)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
                 .envs(crate::security::shell_env(command, &ctx.cwd))
@@ -542,7 +582,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     command_builder
         .arg("-lc")
         .arg(command)
-        .current_dir(&ctx.cwd)
+        .current_dir(dir)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
         // Read-only runs neutralize repository config that runs programs;

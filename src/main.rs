@@ -2038,6 +2038,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
             run_init(&resolve_cwd(&cli)?, color)?;
             return Ok(0);
         }
+        Some(CliCommand::Bench { action }) => {
+            return meccha::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone()).await;
+        }
         Some(CliCommand::Daemon { .. }) | Some(CliCommand::Mission { .. }) => {
             quiet_broken_pipes();
             return match command {
@@ -2175,6 +2178,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             | CliCommand::Mission { .. }
             | CliCommand::Trust { .. }
             | CliCommand::Audit { .. }
+            | CliCommand::Bench { .. }
             | CliCommand::Version
             | CliCommand::Init
             | CliCommand::Sessions { .. }

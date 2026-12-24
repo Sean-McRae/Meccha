@@ -1,12 +1,15 @@
 pub mod agent;
 pub mod agent_control;
 pub mod browser;
+pub mod autonomy;
+pub mod bench;
 pub mod cli;
 pub mod clipboard;
 pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod daemon;
+pub mod durable;
 pub mod envsnap;
 pub mod evolve;
 pub mod evidence;
@@ -31,6 +34,8 @@ pub mod polish;
 pub mod provider;
 pub mod render;
 pub mod research;
+#[cfg(test)]
+mod robustness;
 pub mod runtime;
 pub mod schema;
 pub mod security;

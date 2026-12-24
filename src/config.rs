@@ -428,31 +428,61 @@ pub fn config_file() -> PathBuf {
 }
 
 pub fn load_app_config() -> Result<AppConfigFile> {
-    let path = config_file();
+    load_app_config_at(&config_file())
+}
+
+/// The config file at `path` (a missing file is the default config; one
+/// that cannot be read or parsed is an error, never an empty config).
+pub fn load_app_config_at(path: &Path) -> Result<AppConfigFile> {
     if !path.exists() {
         return Ok(AppConfigFile::default());
     }
-    let text = std::fs::read_to_string(&path)
+    let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config {}", path.display()))?;
     serde_json::from_str(&text)
         .with_context(|| format!("parsing config {} (expected JSON)", path.display()))
 }
 
 pub fn save_app_config(config: &AppConfigFile) -> Result<()> {
-    let path = config_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    save_app_config_at(&config_file(), config)
+}
+
+/// Replace the config at `path` atomically: a crash or a full disk leaves
+/// the old file whole, and the file (it may hold a literal API key) is
+/// private to the user from its first byte.
+pub fn save_app_config_at(path: &Path, config: &AppConfigFile) -> Result<()> {
     let text = serde_json::to_string_pretty(config)?;
-    std::fs::write(&path, format!("{text}\n"))
-        .with_context(|| format!("writing config {}", path.display()))?;
-    // The file may hold a literal API key: keep it private to the user.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    crate::durable::write_atomic(path, format!("{text}\n").as_bytes(), Some(0o600))
+        .with_context(|| format!("writing config {}", path.display()))
+}
+
+/// Change some settings in the config file and save it, keeping everything
+/// else. Sessions in other terminals may do the same at the same moment:
+/// the read-modify-write holds an exclusive lock, so neither change is
+/// lost. A config that does not parse is left alone (the error says so)
+/// rather than replaced by defaults.
+pub fn update_app_config(change: impl FnOnce(&mut AppConfigFile)) -> Result<()> {
+    update_app_config_at(&config_file(), change)
+}
+
+pub fn update_app_config_at(path: &Path, change: impl FnOnce(&mut AppConfigFile)) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!(".{name}.lock")))
+        .with_context(|| format!("locking {}", path.display()))?;
+    // SAFETY: flock on a descriptor we own; released when `lock` drops.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", path.display()));
     }
-    Ok(())
+    let mut config = load_app_config_at(path).context("the config was left unchanged; fix or remove it first")?;
+    change(&mut config);
+    save_app_config_at(path, &config)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {

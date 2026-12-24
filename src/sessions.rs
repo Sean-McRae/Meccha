@@ -7,8 +7,7 @@ use crate::provider::{Block, Message};
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -216,53 +215,57 @@ pub fn append_log_snapshot(path: &Path, messages: &[Message]) -> Result<()> {
     append_line(path, &RecordRef::Snapshot { messages })
 }
 
+/// One record as one line, in one write, torn-line safe like
+/// [`append_log_record`] (`durable::append_line`).
 fn append_line(path: &Path, record: &impl Serialize) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     // Private to the user, with secrets as stand-ins (security, V7/U5).
+    ensure_private(path);
     let text = serde_json::to_string(record)?;
-    let mut line = crate::security::secrets::redact_persisted(&text).into_owned().into_bytes();
-    line.push(b'\n');
-    let mut file = private_append(path)?;
-    file.write_all(&line)?;
-    Ok(())
+    crate::durable::append_line(path, &crate::security::secrets::redact_persisted(&text), false)
+        .with_context(|| format!("appending to {}", path.display()))
 }
 
 /// Append-only message log of a subagent (no metadata record): message and
 /// snapshot records, written as the subagent works so a crash loses nothing.
 pub const SUBAGENT_LOG: &str = "transcript.jsonl";
 
+/// Append one record as one line, in one write. A line torn by a crash or a
+/// full disk is left on its own line, so the next record is never glued to
+/// it and lost (`durable::append_line`).
 pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = private_append(path)?;
-    writeln!(file, "{}", record_line(record)?)?;
-    Ok(())
+    ensure_private(path);
+    crate::durable::append_line(path, &record_line(record)?, false)
+        .with_context(|| format!("appending to {}", path.display()))
 }
 
-/// Open a transcript for appending, readable by this user only (V7).
-fn private_append(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = OpenOptions::new();
+/// A transcript is readable by this user only (V7): a new one is created
+/// `0600`, and Meccha's own folders above it up to its config dir are made
+/// private (never a workspace a log happens to sit in).
+fn ensure_private(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut options = fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let new = !path.exists();
-    let file = options.open(path)?;
-    if new {
-        crate::security::paths::make_private(path);
-        // Meccha's own folders up to its config dir (never a workspace a
-        // log happens to sit in).
-        let config = crate::config::config_dir();
-        for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&config) && *d != config.as_path()) {
-            crate::security::paths::make_private(dir);
-        }
+    if options.open(path).is_err() {
+        return;
     }
-    Ok(file)
+    crate::security::paths::make_private(path);
+    let config = crate::config::config_dir();
+    for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&config) && *d != config.as_path()) {
+        crate::security::paths::make_private(dir);
+    }
 }
 
 /// One transcript line, with secrets replaced by their stand-ins (U5).
@@ -442,15 +445,8 @@ impl SessionStore {
             summary: None,
         };
         let path = session_file(cwd, &id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = private_append(&path).with_context(|| format!("creating session {}", path.display()))?;
-        writeln!(
-            file,
-            "{}",
-            serde_json::to_string(&SessionRecord::Meta { meta: meta.clone() })?
-        )?;
+        append_log_record(&path, &SessionRecord::Meta { meta: meta.clone() })
+            .with_context(|| format!("creating session {}", path.display()))?;
         Ok(Self { meta, path, resumed_mid_turn: false })
     }
 
@@ -572,12 +568,7 @@ impl SessionStore {
     }
 
     fn append_record(&self, record: &SessionRecord) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = private_append(&self.path).with_context(|| format!("opening session {}", self.path.display()))?;
-        writeln!(file, "{}", record_line(record)?)?;
-        Ok(())
+        append_log_record(&self.path, record)
     }
 
     pub fn files_dir(&self) -> PathBuf {
@@ -869,7 +860,59 @@ pub fn close_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
         }
         index += 1;
     }
+    orphan_results_to_text(messages);
     closed
+}
+
+/// Results whose call is not in the message just before them: the call's
+/// line was lost (a torn write, a damaged log, a history edited elsewhere).
+/// Providers reject such a request outright (Anthropic: "unexpected
+/// tool_use_id"), and a session that cannot send a request can never
+/// continue, so each one becomes plain text carrying what it said, and a
+/// message left empty is dropped.
+fn orphan_results_to_text(messages: &mut Vec<Message>) {
+    const KEEP: usize = 2000;
+    let mut index = 0;
+    while index < messages.len() {
+        if messages[index].role != "user" || !messages[index].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+            index += 1;
+            continue;
+        }
+        let calls: Vec<String> = index
+            .checked_sub(1)
+            .map(|prev| &messages[prev])
+            .filter(|prev| prev.role == "assistant")
+            .map(|prev| {
+                prev.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::ToolUse { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut seen: Vec<String> = Vec::new();
+        for block in messages[index].content.iter_mut() {
+            let Block::ToolResult { tool_use_id, content, .. } = block else { continue };
+            // A second result for the same call is as invalid as one for
+            // no call at all.
+            if calls.contains(tool_use_id) && !seen.contains(tool_use_id) {
+                seen.push(tool_use_id.clone());
+                continue;
+            }
+            let shown: String = content.chars().take(KEEP).collect();
+            let more = if content.chars().count() > KEEP { "\n[…]" } else { "" };
+            *block = Block::Text {
+                text: format!("[Output of an earlier tool call whose request is missing from the saved history]\n{shown}{more}"),
+            };
+        }
+        if messages[index].content.is_empty() {
+            messages.remove(index);
+        } else {
+            index += 1;
+        }
+    }
 }
 
 /// Real user prompts (not tool results or injected context) with the time
@@ -984,7 +1027,8 @@ mod tests {
 
         // A process killed mid-write leaves a snapshot cut off: it changes
         // nothing, and the snapshot before it still counts.
-        let mut file = OpenOptions::new().append(true).open(&store.path).unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&store.path).unwrap();
         writeln!(file, "{{\"type\":\"snapshot\",\"messages\":[{{\"role\":\"user\",\"cont").unwrap();
         drop(file);
         store.append_message(&Message::assistant_text("last")).unwrap();
