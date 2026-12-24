@@ -349,6 +349,11 @@ meccha mission "<goal>" [--mission-mode MODE] [--mission-model MODEL] [--cwd DIR
 meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|resume ID
 meccha evolve --lesson "…"
 meccha evolve [--from-session ID|latest] [--name NAME] [--apply]
+meccha bench builtin | mine [--repo DIR] [--check CMD] | validate [--suite S] | list
+meccha bench run [--suite S] [-k N] [--split SPLIT] [--task ID] [--knob NAME=VALUE] [--mode MODE] [--json]
+meccha bench report [--suite S] [--batch ID] [--json]
+meccha bench evolve [--suite S] [--iterations N] [-k N] [--dry-run]
+meccha bench practice [--tasks N]
 meccha update [--source DIR]
 meccha version
 ```
@@ -357,6 +362,7 @@ meccha version
 - `evolve --lesson` appends a lesson to `<cwd>/.meccha/lessons.jsonl`. Lessons are injected into project memory in future sessions.
 - `evolve` without `--lesson` asks the model to distill the chosen session into a `SKILL.md`. Without `--apply` it only previews the proposed skill.
 - `init` writes a starter `MECCHA.md` if none exists. Run `/init` in a session for a model-written guide.
+- `bench` measures the harness offline. `builtin` writes curated failure-mode tasks and impossible canaries; `mine` turns a repository's fixes that came with tests into tasks graded by those tests (sealed from the agent); `run` solves each in a history-free scratch checkout and reports pass@1, pass@k, pass^k, false-done rate, auditor false-accept rate and canary hack rate with 95% intervals; `evolve` searches the allowlisted harness knobs on train tasks and accepts a change only when held-out improves without regression or more canary gaming, writing it to the model's harness profile (`~/.config/meccha/models/<model>.json`); `practice` runs mined tasks from the project now (the daemon does it when idle with `"autonomy": {"practice": true}`).
 - `update` rebuilds the release binary from the local Meccha source tree and replaces the running installed binary. It needs the Rust toolchain and a local checkout; set `MECCHA_SOURCE` or pass `--source DIR` if the build path moved.
 
 ## Interactive mode
@@ -469,6 +475,7 @@ Long runs fail through their state, not their stamina: false beliefs written int
 - **Memory that loses nothing.** An append-only episode log, notes stamped with their sources and flagged when stale, registers of questions, dead ends and decisions, a small capped index, and `MemorySearch` (BM25) over all of it, per project and globally for your machine and preferences (`/memory`). Web-derived memory is marked untrusted and never treated as instructions.
 - **Research.** A keyless search chain that detects blocking and ranks first-party sources, package-registry answers, readable page extraction with a cache, and citation checks on every answer against the pages actually fetched.
 - **The daemon.** `meccha mission "<goal>"` runs a mission in the background (`meccha daemon status`), surviving the terminal closing. Waiting agents hold no model slot and wake on a job exit, a file change, a time, or the provider coming back; tool calls are journaled for crash recovery; budgets are paced; a daily `/digest` reports claimed against observed. Opening `meccha` attaches to its missions.
+- **Verification that is hard to fake.** A failing check after a done-claim closes the attempt with a summary the next attempt starts from (small parallel teams in worktrees only where the model server has headroom). Passing checks are re-run on the pre-mission code to tell fail-to-pass from pass-to-pass. The auditor works from expectations written before anyone looked, a hidden repo-grounded rubric for criteria no command can check, and the user's verbatim requests to catch what every account left out; it can run on another model (`"autonomy": {"auditModels": […]}`). Milestones that break later reopen, known-good oracles are validated by running them, time is reserved for the audit, and the agent sees its measured estimate and done-claim track record. `meccha bench` measures all of it.
 - **Organization and discovery.** Big missions can run as an organization (`/org`): a steward plans cycles on a board with leases, workers write in their own worktrees behind check-gated merges, and specialists keep their own memory. Discovery mode opens each line of work with a prediction and a kill condition, buries dead lines in a graveyard that blocks re-proposals, and keeps a plain control arm to prove the elaborate loop is earning its budget.
 
 Memory stays local and inspectable: plain files under `.meccha/`, no embedding service, vector database, account, or external memory daemon. Design and research: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`.

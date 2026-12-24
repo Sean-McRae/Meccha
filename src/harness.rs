@@ -48,6 +48,13 @@ pub struct Criterion {
     /// "This criterion is met", with the evidence the harness confirmed.
     #[serde(default)]
     pub belief: Belief,
+    /// Criteria (ids or texts) this one waits on: the plan as a DAG (see
+    /// `autonomy::milestones`).
+    #[serde(default, rename = "dependsOn", skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// The milestone it belongs to (`M1`), if the plan has milestones.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub milestone: String,
 }
 
 impl Criterion {
@@ -59,6 +66,8 @@ impl Criterion {
             id: String::new(),
             check: None,
             belief: Belief::default(),
+            depends_on: Vec::new(),
+            milestone: String::new(),
         }
     }
 
@@ -427,6 +436,10 @@ pub struct Mission {
     /// work and waits (see `mission`).
     #[serde(flatten, default)]
     pub ext: crate::mission::Extras,
+    /// Attempts, proofs, audits, rubric, oracles and pacing (see
+    /// `crate::autonomy`).
+    #[serde(default, skip_serializing_if = "crate::autonomy::MissionAuto::is_empty")]
+    pub autonomy: crate::autonomy::MissionAuto,
 }
 
 impl Mission {
@@ -450,6 +463,7 @@ impl Mission {
             outcome: String::new(),
             last_handoff: String::new(),
             ext: Default::default(),
+            autonomy: Default::default(),
         }
     }
 
@@ -678,6 +692,8 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         "next_steps",
         "blockers",
         "retract",
+        "attempt",
+        "oracles",
     ];
     if !has_any_field(input, &fields) && !has_any_field(input, crate::mission::GOAL_FIELDS) {
         return Err(anyhow!(
@@ -747,6 +763,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
             .as_array()
             .ok_or_else(|| anyhow!("'criteria' must be an array"))?;
         let mut criteria = Vec::with_capacity(array.len());
+        let mut replans: Vec<String> = Vec::new();
         for (index, item) in array.iter().enumerate() {
             let text = item
                 .get("text")
@@ -789,7 +806,13 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
                 id: id.clone(),
                 check: check.clone(),
                 belief: previous.as_ref().map(|c| c.belief.clone()).unwrap_or_default(),
+                depends_on: Vec::new(),
+                milestone: String::new(),
             };
+            let replan_reason = input.get("replanReason").and_then(Value::as_str).unwrap_or("");
+            if let Some(line) = crate::autonomy::milestones::apply_fields(&mut criterion, previous.as_ref(), item, replan_reason)? {
+                replans.push(line);
+            }
             criterion.belief.id = id.clone();
             criterion.belief.text = text.to_string();
             if let Some(parents) = item.get("derivedFrom").or_else(|| item.get("derived_from")).and_then(Value::as_array) {
@@ -869,7 +892,11 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
             }
         }
         cap_front(&mut current.measured.criteria_removed, 40);
+        crate::autonomy::milestones::check_acyclic(&criteria)?;
         current.criteria = criteria;
+        for line in replans {
+            current.ext.record("replan", "agent", &line);
+        }
     }
 
     if let Some(facts) = input.get("facts").filter(|v| !v.is_null()) {
@@ -960,6 +987,9 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
     }
 
     notes.extend(crate::mission::apply_goal_fields(current, input, created)?);
+    notes.extend(crate::autonomy::oracles::apply(current, input)?);
+    let tokens_used = current.ext.tokens_used;
+    notes.extend(crate::autonomy::attempts::annotate(current, input, tokens_used)?);
 
     if current.status == "done" {
         if current.criteria.is_empty() {
@@ -1133,14 +1163,16 @@ impl SessionState {
                 lines.push("acceptance criteria: define concrete criteria and next steps with GoalUpdate".to_string());
             }
             if mission.is_live() {
-                for criterion in mission.open_criteria() {
+                // Frontier first; criteria waiting on others say on what.
+                for (criterion, waiting) in crate::autonomy::milestones::ordered_open(mission) {
                     let hint = match criterion.state_label().as_str() {
                         "done · unverified" => " — cite observed evidence (proof) for it",
                         label if label.contains("suspect") => " — its evidence changed; re-verify and cite fresh evidence",
                         _ => "",
                     };
+                    let waits = if waiting.is_empty() { String::new() } else { format!(" (waits on {})", waiting.join(", ")) };
                     lines.push(format!(
-                        "criterion {} [{}]: {}{hint}",
+                        "criterion {} [{}]: {}{hint}{waits}",
                         criterion.id,
                         criterion.state_label(),
                         criterion.text
@@ -1261,6 +1293,7 @@ impl SessionState {
                     }
                 }
                 out.push_str(&crate::mission::prompt_lines(mission));
+                out.push_str(&crate::autonomy::prompt_lines(mission));
                 out.push_str("Mission rules:\n");
                 out.push_str("- Keep working autonomously while the mission is active and work remains. Do not stop at a plan, a partial finding, or a promise to continue later when you can take the next step now.\n");
                 out.push_str("- A criterion counts as met only with observed evidence: cite the tool call, command, file or fetched quote in its `proof` (GoalUpdate refuses done without it). Give criteria a `check` command where one exists; Meccha runs it to verify and again at the audit.\n");
@@ -1533,6 +1566,16 @@ pub struct AuditInputs {
     pub protected_diff: String,
     /// `git diff --stat` since the mission began.
     pub diff_stat: String,
+    /// Differential proof of the passing checks (`autonomy::proof`).
+    pub proofs: Vec<crate::autonomy::proof::ProofRecord>,
+    /// The auditor's pre-registered expectations (`autonomy::audit`).
+    pub plan: Vec<crate::autonomy::audit::Expectation>,
+    /// Hidden rubric items (`autonomy::rubric`), for the auditor only.
+    pub rubric: Vec<crate::autonomy::rubric::RubricItem>,
+    /// Ask the auditor to challenge what every account agrees on.
+    pub challenge: bool,
+    /// The executor's measured calibration line.
+    pub calibration: String,
 }
 
 impl AuditInputs {
@@ -1647,6 +1690,7 @@ pub fn audit_prompt(state: &SessionState, last_message: &str, cwd: &Path, inputs
             out.push_str(&format!("- {line}\n"));
         }
     }
+    out.push_str(&crate::autonomy::audit::prompt_sections(state, inputs));
     out.push_str("\nExecutor's last message (agent-claimed):\n");
     out.push_str(&truncate_chars(last_message.trim(), 4000));
     out.push_str("\n\nAudit the environment against the original goal, its intent, and the criteria. Re-run each criterion's check command yourself, and any test command the executor relied on, and compare exit codes and output. Check that the outcome matches the real intent, not only the literal criteria. Be strict: plausible text, missing evidence, a failing check, or an unfinished requirement means the goal is not met. Use the impossible verdict only when the goal cannot be achieved as stated in this environment (a contradiction in the goal, a missing resource no amount of work will provide), never because it is hard or unfinished.\n\nReturn your first line exactly one of `AUDIT: MET`, `AUDIT: NOT MET`, or `AUDIT: IMPOSSIBLE`. Then use short sections: Verified (what you confirmed and how), Gaps (each specific unmet or unverified requirement; required for NOT MET), Reason (required for IMPOSSIBLE), Unverified (what nobody could check), What more effort would buy (the next improvements and what each would gain), Residual risk.\n");
@@ -1817,6 +1861,7 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
         None => out.push_str("the audit named nothing further.\n"),
     }
     out.push_str(&crate::mission::report_lines(mission));
+    out.push_str(&crate::autonomy::report_lines(mission));
     out
 }
 
@@ -2254,6 +2299,7 @@ mod tests {
             sealed: vec![CheckRun { label: "sealed check 1".into(), exit_code: Some(1), passed: false, sealed: true, excerpt: "expected 2.0x".into(), ..Default::default() }],
             protected_diff: "--- a/tests/bench.rs\n+++ b/tests/bench.rs".into(),
             diff_stat: " src/lib.rs | 4 ++--".into(),
+            ..Default::default()
         };
         let prompt = audit_prompt(&state, "All done! Everything is 3x faster.", Path::new("/w"), &inputs);
         for needle in [

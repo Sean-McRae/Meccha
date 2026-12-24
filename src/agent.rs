@@ -1140,7 +1140,7 @@ impl Agent {
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
         let context_window = self.runtime.context_window.max(8_000);
-        let mut split = if trigger == "cycle" { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
+        let mut split = if matches!(trigger, "cycle" | "attempt") { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
         if split <= 1 {
             split = self.messages.len();
         }
@@ -2340,6 +2340,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     break;
                 }
             }
+            // Rubric, oracles, milestone re-validation, pacing, a pending
+            // attempt shift (root agent of a live mission only).
+            if self.depth == 0 {
+                self.autonomy_tick(tx).await;
+            }
             // A criterion newly met is a milestone: start a fresh shift from
             // ground truth (when open work remains and the history is big
             // enough for a fresh start to matter).
@@ -2634,7 +2639,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         .await
                     {
                         MissionGateAction::Continue(feedback) => {
-                            let feedback = Message::user_text(feedback);
+                            let feedback = Message::user_text(self.before_continue(tx, feedback).await);
                             self.messages.push(feedback.clone());
                             self.persist_message(&feedback);
                             self.emit_tx(tx, AgentEvent::UserMessage(feedback));
@@ -3213,6 +3218,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 current.sealed_checks = mission.sealed_checks;
             }
         }
+        self.extend_audit_inputs(&mut inputs).await;
         let _ = self.persist_harness_state();
         inputs
     }
@@ -3222,14 +3228,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
         tx: &Option<UnboundedSender<AgentEvent>>,
         final_text: &str,
         inputs: &harness::AuditInputs,
+        model: Option<String>,
     ) -> Option<String> {
         let state = self.harness_state();
         let prompt = harness::audit_prompt(&state, final_text, &self.runtime.cwd, inputs);
-        let input = json!({
+        let mut input = json!({
             "description": "Audit long-horizon mission",
             "prompt": prompt,
             "subagent_type": "test-runner",
         });
+        if let Some(model) = model {
+            input["model"] = json!(model);
+        }
         let review = Box::pin(run_subagent_from_agent(self, &input));
         match review.await {
             Ok(report) if !report.trim().is_empty() => Some(report),
@@ -3264,6 +3274,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 current.touch();
             }
         }
+        if matches!(status, "done" | "impossible" | "stopped") {
+            self.on_mission_settled();
+        }
         let _ = self.persist_harness_state();
     }
 
@@ -3287,14 +3300,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
             return MissionGateAction::Finish;
         }
         let open = state.open_work_lines();
-        // Tightened by the user, or the charter's budget used up: no more
-        // continuations; finish with the final report.
-        if mission.is_live() && (mission.ext.tighten || crate::mission::over_budget(mission)) && !open.is_empty() {
+        let knobs = self.knobs();
+        // Tightened by the user, or the charter's working budget used up
+        // (the budget less the time reserved for the audit): no more
+        // continuations; finish with the final report, audited inside the
+        // reserve when there is one.
+        let spent = crate::mission::over_budget(mission) || crate::autonomy::pacing::working_budget_spent(mission);
+        if mission.is_live() && (mission.ext.tighten || spent) && !open.is_empty() {
             let why = if mission.ext.tighten { "tightened by the user: wrapped up with open work" } else { "the charter's budget is used up: wrapped up with open work" };
-            let report = harness::final_report(mission, why, None, &harness::AuditInputs::default());
-            self.settle_mission("stopped", Some(report.clone()));
-            self.emit_tx(tx, AgentEvent::Notice(format!("Mission finished · {why}")));
-            return MissionGateAction::FinishWithNote(report);
+            return self.wrap_up(tx, final_text, why, audits).await;
         }
         // Everything left waits on the human: never idle. Prepare each
         // pending question's options in their own worktrees, then keep
@@ -3317,15 +3331,19 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 *last_open = signature;
                 *nudges = 0;
             }
-            if *nudges < 3 {
+            if *nudges < knobs.continuations {
                 *nudges += 1;
+                if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
+                    m.autonomy.continuations += 1;
+                }
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(format!(
-                        "Goal not met yet · {} open item{} · continuing ({} of 3)",
+                        "Goal not met yet · {} open item{} · continuing ({} of {})",
                         open.len(),
                         if open.len() == 1 { "" } else { "s" },
-                        *nudges
+                        *nudges,
+                        knobs.continuations
                     )),
                 );
                 return MissionGateAction::Continue(state.continuation_prompt(&open));
@@ -3345,42 +3363,78 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
             return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&open));
         }
-        if *audits >= 2 {
+        let rounds = knobs.audit_rounds.max(1);
+        if *audits >= rounds {
             return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&[
                 "Completion was not confirmed by the independent audit budget.".to_string(),
             ]));
         }
-        *audits += 1;
         let inputs = self.gather_audit_inputs(tx).await;
+        // Criteria met early with time to spare and weak verification: one
+        // round strengthening it before the audit (measured, once).
+        if knobs.strengthen_on_slack {
+            let strengthen = {
+                let mut guard = self.state.mission.lock().unwrap();
+                match guard.as_mut() {
+                    Some(m) if crate::autonomy::pacing::should_strengthen(m) => {
+                        m.autonomy.strengthened = true;
+                        Some(crate::autonomy::pacing::strengthen_prompt(m))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(prompt) = strengthen {
+                let _ = self.persist_harness_state();
+                self.emit_tx(tx, AgentEvent::Notice("Criteria met with time to spare · one round strengthening weak verification before the audit".to_string()));
+                return MissionGateAction::Continue(prompt);
+            }
+        }
+        *audits += 1;
         self.emit_tx(
             tx,
             AgentEvent::Notice(format!(
-                "Checking the goal is met · independent audit (round {} of 2)",
+                "Checking the goal is met · independent audit (round {} of {rounds})",
                 *audits
             )),
         );
-        let Some(report) = self.run_mission_audit(tx, final_text, &inputs).await else {
+        let started = Instant::now();
+        let Some((report, audit_model)) = self.audited(tx, final_text, &inputs, *audits - 1).await else {
             return MissionGateAction::Finish;
         };
         let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
+        // Gaps the harness reads from the report itself: pre-registered
+        // expectations failed or untested, requirements every account left out.
+        let (report_gaps, assertions, omitted) = crate::autonomy::audit::report_gaps(&report, &inputs);
+        let auditor_said = harness::parse_audit_verdict(&report);
+        let auditor_label = autonomy::verdict_label(&auditor_said);
         // The auditor's "met" counts only if the harness sees no gap: every
-        // criterion with current observed evidence, every check passing.
-        let verdict = match harness::parse_audit_verdict(&report) {
-            harness::AuditVerdict::Met => {
-                let gaps = inputs.gaps(&current);
+        // criterion with current observed evidence, every check passing,
+        // every pre-registered expectation passed.
+        let verdict = match auditor_said.clone() {
+            AuditVerdict::Met => {
+                let mut gaps = inputs.gaps(&current);
+                gaps.extend(report_gaps.clone());
                 if gaps.is_empty() {
                     AuditVerdict::Met
                 } else {
+                    self.record_audit(*audits, started, &audit_model, auditor_label, "not_met", gaps.len(), assertions, omitted);
                     let report = format!(
                         "AUDIT: NOT MET\nThe auditor reported the goal met, but the harness's own checks disagree:\n{}\n\nAuditor's report:\n{}",
                         gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
                         report.trim()
                     );
-                    return self.audit_not_met(tx, &report, *audits, &current, &inputs);
+                    return self.audit_not_met(tx, &report, *audits, rounds, &current, &inputs, final_text);
                 }
             }
             other => other,
         };
+        let final_label = match &verdict {
+            AuditVerdict::Met => "met",
+            AuditVerdict::Impossible(_) => "impossible",
+            _ => "not_met",
+        };
+        self.record_audit(*audits, started, &audit_model, auditor_label, final_label, report_gaps.len() + inputs.gaps(&current).len(), assertions, omitted);
+        let current = self.harness_state().mission.unwrap_or(current);
         match verdict {
             AuditVerdict::Met => {
                 let summary = harness::final_report(&current, "goal met, confirmed by an independent audit", Some(&report), &inputs);
@@ -3405,7 +3459,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 );
                 MissionGateAction::FinishWithNote(summary)
             }
-            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, *audits, &current, &inputs),
+            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, *audits, rounds, &current, &inputs, final_text),
         }
     }
 
@@ -3464,18 +3518,24 @@ Do not retry this call or a variant that changes the same things; use an allowed
 
     /// The audit found gaps: back to work with its findings, or, after the
     /// last round, finish with the report.
+    #[allow(clippy::too_many_arguments)]
     fn audit_not_met(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         report: &str,
         audits: usize,
+        rounds: usize,
         mission: &harness::Mission,
         inputs: &harness::AuditInputs,
+        final_text: &str,
     ) -> MissionGateAction {
         if mission.status == "done" {
             self.settle_mission("active", None);
         }
-        if audits >= 2 {
+        // Failing checks after the done claim close the attempt; the next
+        // one starts as a shift with the attempt summaries.
+        let retry = self.close_attempt_after_audit(inputs, final_text);
+        if audits >= rounds {
             self.emit_tx(
                 tx,
                 AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
@@ -3493,7 +3553,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 "The audit found gaps · continuing with its findings".to_string(),
             ),
         );
-        MissionGateAction::Continue(harness::audit_feedback_prompt(report))
+        match retry {
+            Some(retry) => MissionGateAction::Continue(format!("{}\n\n{retry}", harness::audit_feedback_prompt(report))),
+            None => MissionGateAction::Continue(harness::audit_feedback_prompt(report)),
+        }
     }
 
     pub fn start_fresh_session(&mut self) -> Result<()> {
@@ -4744,6 +4807,10 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 
 #[cfg(test)]
 mod mission_tests;
+mod autonomy;
+#[cfg(test)]
+mod autonomy_tests;
+pub use autonomy::bench_agent;
 #[cfg(test)]
 mod org_tests;
 

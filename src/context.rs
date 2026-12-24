@@ -143,6 +143,9 @@ pub struct Settings {
     /// Missions and the absent human (`"missions": {"questionDeadlineSecs": 300, ...}`).
     #[serde(default)]
     pub missions: crate::mission::MissionSettings,
+    /// Audit models, harness knobs and practice (`"autonomy": {"auditModels": [...], ...}`).
+    #[serde(default)]
+    pub autonomy: crate::autonomy::AutonomySettings,
 }
 
 impl Settings {
@@ -174,6 +177,7 @@ impl Settings {
         self.memory.merge(other.memory);
         self.missions.merge(other.missions);
         self.org.merge(other.org);
+        self.autonomy.merge(other.autonomy);
     }
 }
 

@@ -74,6 +74,8 @@ pub struct GroundTruth {
     pub checks: Vec<String>,
     /// One lesson per failed attempt.
     pub lessons: Vec<String>,
+    /// Summaries of attempts closed by a failing check (`autonomy::attempts`).
+    pub attempts: Vec<String>,
     pub open: Vec<String>,
     /// What re-checking changed (beliefs now suspect, or current again).
     pub rechecked: Vec<String>,
@@ -170,6 +172,7 @@ pub fn gather(state: &SessionState, cwd: &Path) -> GroundTruth {
         ground.checks.push(line);
     }
     ground.lessons = lessons(&mission.measured);
+    ground.attempts = crate::autonomy::attempts::ground_lines(mission, mission.autonomy.carry.unwrap_or(3));
     ground.open = state.open_work_lines();
     ground
 }
@@ -252,6 +255,7 @@ pub fn render(ground: &GroundTruth) -> String {
     section(&mut out, "Measured progress", &ground.measured);
     section(&mut out, "Latest check results", &ground.checks);
     section(&mut out, "Lessons from failed attempts", &ground.lessons);
+    section(&mut out, "Attempt summaries (closed by a failing check; observed parts are Meccha's, claimed parts the agent's)", &ground.attempts);
     section(&mut out, "Open items", &ground.open);
     if !ground.diff_stat.is_empty() {
         out.push_str(&format!("Workspace changes (git diff --stat{}):\n{}\n", if ground.goal.is_empty() { "" } else { " since the mission began" }, ground.diff_stat));

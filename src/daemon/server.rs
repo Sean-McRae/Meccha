@@ -635,6 +635,40 @@ impl Daemon {
             self.activate(&record.id, Activation::Wake(fired));
         }
         self.housekeeping();
+        self.practice_when_idle();
+    }
+
+    /// Idle-time practice (`"autonomy": {"practice": true}`): with no
+    /// mission live or waiting to start, run a practice cycle on the most
+    /// recent mission's project (see `crate::bench::practice`).
+    fn practice_when_idle(self: &Arc<Self>) {
+        if !self.live.lock().unwrap().is_empty() || !crate::bench::practice::check_due() {
+            return;
+        }
+        let missions = self.missions();
+        if missions.iter().any(|m| matches!(m.status, Status::Queued | Status::Running)) {
+            return;
+        }
+        let Some(recent) = missions.into_iter().max_by(|a, b| a.updated_at.cmp(&b.updated_at)) else { return };
+        let factory = self.factory.clone();
+        tokio::spawn(async move {
+            let Ok(runtime) = factory(recent.cwd.clone(), recent.clone()).await else { return };
+            let settings = runtime.loaded.settings.autonomy.clone();
+            let root = crate::bench::tasks::bench_root(&runtime.config_dir);
+            if !settings.practice_enabled() || !crate::bench::practice::due(&root, &recent.cwd, settings.practice_interval_secs()) {
+                return;
+            }
+            let config_dir = runtime.config_dir.clone();
+            let cwd = recent.cwd.clone();
+            let bench: crate::bench::run::Factory = Arc::new(move |cwd: PathBuf| {
+                let (factory, record) = (factory.clone(), recent.clone());
+                Box::pin(async move { Ok(factory(cwd.clone(), record).await?.with_cwd(cwd, Vec::new())) })
+            });
+            match crate::bench::practice::cycle(&cwd, &config_dir, &bench, settings.practice_batch()).await {
+                Ok(report) => log::info!("practice: {} ran · {} proposed", report.ran.len(), report.proposed),
+                Err(err) => log::info!("practice skipped: {err:#}"),
+            }
+        });
     }
 
     fn housekeeping(&self) {
