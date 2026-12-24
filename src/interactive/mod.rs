@@ -2,7 +2,7 @@
 //! question prompts, and slash commands.
 
 use crate::agent::{estimate_tokens, Agent, AgentEvent};
-use crate::config::{load_app_config, save_app_config, PermissionMode, VERSION};
+use crate::config::{PermissionMode, VERSION};
 use crate::evolve;
 use crate::permissions::permission_target;
 use crate::render::{render_events, OutputFormat, RenderOptions};
