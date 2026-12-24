@@ -423,13 +423,7 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
         }
     }
     // Save without touching the rest of the user's settings.
-    let saved = match load_app_config() {
-        Ok(mut app) => {
-            app.provider = Some(config.clone());
-            save_app_config(&app)
-        }
-        Err(err) => Err(err),
-    };
+    let saved = crate::config::update_app_config(|app| app.provider = Some(config.clone()));
     if let Err(err) = saved {
         out_err_hint(
             &format!("Could not save the config: {err:#}"),

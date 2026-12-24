@@ -486,10 +486,10 @@ fn apply_theme(agent: &Agent, trimmed: &str, echo: &str, color: bool) -> Result<
             return Ok(false);
         };
     let had_background = theme::active_background().is_some();
-    let mut app = load_app_config().unwrap_or_default();
-    app.theme = if name == "default" { None } else { Some(name.clone()) };
-    app.background = background.clone();
-    save_app_config(&app)?;
+    crate::config::update_app_config(|app| {
+        app.theme = if name == "default" { None } else { Some(name.clone()) };
+        app.background = background.clone();
+    })?;
     theme::set_theme(&name, background.as_deref());
     if color && (had_background || background.is_some()) {
         theme::clear_screen(color);
@@ -904,12 +904,12 @@ async fn swarm_command(agent: &mut Agent, args: &str, color: bool) -> Result<()>
             };
             swarm::set_limit(limit);
             swarm::prepare(&config, &agent.model);
-            let mut app = load_app_config().unwrap_or_default();
-            app.max_parallel_agents = match limit {
-                Limit::Auto => None,
-                Limit::Fixed(_) => Some(limit.to_value()),
-            };
-            save_app_config(&app)?;
+            crate::config::update_app_config(|app| {
+                app.max_parallel_agents = match limit {
+                    Limit::Auto => None,
+                    Limit::Fixed(_) => Some(limit.to_value()),
+                };
+            })?;
             let snap = swarm::snapshot();
             match limit {
                 Limit::Fixed(n) => out_ok(

@@ -1,0 +1,660 @@
+//! Reading a model's reply off the wire: framing (SSE or a whole JSON body),
+//! the Anthropic and OpenAI event grammars, and when a reply counts as
+//! complete. Pure state machines fed with bytes, so every chunking of the
+//! same reply (split at any byte, one byte at a time, all at once) parses to
+//! the same result, and tests can drive them without a network.
+
+use super::{
+    http_status_is_transient, incomplete_arguments, merge_anthropic_usage, merge_llama_timings, merge_openai_usage,
+    parse_anthropic_message, parse_openai_completion, Block, Delta, DeltaCallback, LlmResponse, ProviderError, Usage,
+};
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+
+/// The longest single SSE line (one event's data) or whole JSON body kept in
+/// memory. Far beyond any real delta; a server that streams without ever
+/// ending a line is broken, and is not allowed to exhaust memory.
+pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Incremental SSE decoder. Collects `data:` lines until a blank line, then
+/// emits the joined payload. Linear in the bytes fed, however they are
+/// split: a line is scanned for its end once.
+#[derive(Default, Debug)]
+pub struct SseDecoder {
+    pending: Vec<u8>,
+    /// Bytes at the start of `pending` already known to hold no newline.
+    scanned: usize,
+    data_lines: Vec<String>,
+    saw_data: bool,
+    started: bool,
+}
+
+impl SseDecoder {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.try_push(chunk).unwrap_or_default()
+    }
+
+    /// `push`, failing when one line grows past [`MAX_LINE_BYTES`].
+    pub fn try_push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
+        self.pending.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        let mut start = 0;
+        let mut search = self.scanned;
+        while let Some(off) = self.pending[search..].iter().position(|b| *b == b'\n') {
+            let end = search + off;
+            let line = String::from_utf8_lossy(&self.pending[start..end]).into_owned();
+            self.line(line.strip_suffix('\r').unwrap_or(&line), &mut events);
+            start = end + 1;
+            search = start;
+        }
+        self.pending.drain(..start);
+        self.scanned = self.pending.len();
+        if self.pending.len() > MAX_LINE_BYTES {
+            return Err(ProviderError::Invalid(format!("the server sent a line over {} MiB without ending it", MAX_LINE_BYTES >> 20)));
+        }
+        Ok(events)
+    }
+
+    fn line(&mut self, line: &str, events: &mut Vec<String>) {
+        // A byte order mark may open the stream.
+        let line = if self.started { line } else { line.trim_start_matches('\u{feff}') };
+        self.started = true;
+        if line.is_empty() {
+            if !self.data_lines.is_empty() {
+                events.push(self.data_lines.join("\n"));
+                self.data_lines.clear();
+            }
+            self.saw_data = false;
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            self.saw_data = true;
+            self.data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        } else if line == "data" {
+            // A field name alone is the field with an empty value.
+            self.saw_data = true;
+            self.data_lines.push(String::new());
+        } else if line.starts_with(':') || line.starts_with("event:") || line.starts_with("id:") || line.starts_with("retry:") {
+            // metadata
+        } else if line.trim_start().starts_with('{') && !self.saw_data {
+            // Tolerate servers that send raw JSON lines without SSE framing.
+            events.push(line.to_string());
+        }
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        let mut events = Vec::new();
+        if !self.pending.is_empty() {
+            let line = String::from_utf8_lossy(&self.pending).trim().to_string();
+            self.pending.clear();
+            self.scanned = 0;
+            if let Some(rest) = line.strip_prefix("data:") {
+                self.data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            } else if line.starts_with('{') {
+                events.push(line);
+            }
+        }
+        if !self.data_lines.is_empty() {
+            events.push(self.data_lines.join("\n"));
+            self.data_lines.clear();
+        }
+        events
+    }
+}
+
+/// An error a server reported inside a 200 response (an SSE `error` event,
+/// or an `error` object). Most are passing trouble (overloaded, an internal
+/// error) and are retried; some say the request itself is wrong (too long
+/// for the context, malformed, unauthorized, unknown model), and retrying
+/// those would repeat the same refusal forever, so they carry the status
+/// they stand for and fail like that HTTP status would.
+pub fn stream_error(error: &Value) -> ProviderError {
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error.as_str())
+        .unwrap_or("the provider reported an error")
+        .to_string();
+    let words = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let (kind, code_text) = (words("type"), words("code"));
+    let numeric = error
+        .get("code")
+        .and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.trim().parse().ok())))
+        .or_else(|| error.get("status").and_then(Value::as_u64))
+        .filter(|c| (400..600).contains(c))
+        .map(|c| c as u16);
+    let named = [kind.as_str(), code_text.as_str()].iter().find_map(|word| {
+        let w = word.replace(['_', '-', ' '], "");
+        if w.is_empty() {
+            None
+        } else if w.contains("contextlength") || w.contains("invalidrequest") || w.contains("badrequest") {
+            Some(400)
+        } else if w.contains("authentication") || w.contains("invalidapikey") || w.contains("unauthorized") {
+            Some(401)
+        } else if w.contains("permission") || w.contains("forbidden") {
+            Some(403)
+        } else if w.contains("notfound") {
+            Some(404)
+        } else if w.contains("requesttoolarge") {
+            Some(413)
+        } else if w.contains("ratelimit") {
+            Some(429)
+        } else if w.contains("overloaded") {
+            Some(529)
+        } else {
+            None
+        }
+    });
+    match numeric.or(named) {
+        Some(status) => ProviderError::Http { status, body: message, retryable: http_status_is_transient(status), retry_after: None },
+        None => ProviderError::Stream(message),
+    }
+}
+
+fn bad_json(payload: &str, err: serde_json::Error) -> ProviderError {
+    ProviderError::Invalid(format!("bad SSE JSON: {err}: {}", payload.chars().take(200).collect::<String>()))
+}
+
+/// One protocol's grammar for a reply.
+pub trait ReplyGrammar {
+    /// One SSE payload (or JSON line). Returns whether it was progress (not
+    /// a keep-alive).
+    fn event(&mut self, payload: &str, on_delta: DeltaCallback<'_>) -> Result<bool>;
+    /// The reply said it is finished (a terminal event or a stop reason).
+    fn complete(&self) -> bool;
+    /// A whole JSON reply (the server ignored `stream: true`).
+    fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse>;
+    /// The streamed reply, assembled.
+    fn into_response(self) -> LlmResponse;
+}
+
+/// How a body is framed: decided once, from the Content-Type or the first
+/// bytes, never per chunk (a later chunk can begin anywhere, even inside a
+/// `data:` line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    Undecided,
+    Sse,
+    Json,
+}
+
+const SSE_FIELDS: [&str; 5] = ["data:", "event:", "id:", "retry:", ":"];
+
+/// Bytes in, one reply out.
+pub struct ReplyReader<G> {
+    grammar: G,
+    framing: Framing,
+    decoder: SseDecoder,
+    body: Vec<u8>,
+    saw_event: bool,
+}
+
+impl<G: ReplyGrammar> ReplyReader<G> {
+    pub fn new(grammar: G, content_type: &str) -> Self {
+        let framing = if content_type.to_ascii_lowercase().contains("text/event-stream") { Framing::Sse } else { Framing::Undecided };
+        Self { grammar, framing, decoder: SseDecoder::default(), body: Vec::new(), saw_event: false }
+    }
+
+    /// Feed the next bytes. Returns whether they made progress: a complete
+    /// event that was not a keep-alive (SSE), or more of a JSON body.
+    pub fn feed(&mut self, chunk: &[u8], on_delta: DeltaCallback<'_>) -> Result<bool> {
+        if self.framing == Framing::Undecided {
+            self.body.extend_from_slice(chunk);
+            let text = String::from_utf8_lossy(&self.body);
+            let lead = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if lead.is_empty() || SSE_FIELDS.iter().any(|f| f.len() > lead.len() && f.starts_with(lead)) {
+                if self.body.len() > MAX_LINE_BYTES {
+                    return Err(ProviderError::Invalid("the server sent only whitespace".to_string()).into());
+                }
+                return Ok(false);
+            }
+            self.framing = if SSE_FIELDS.iter().any(|f| lead.starts_with(f)) { Framing::Sse } else { Framing::Json };
+            let buffered = std::mem::take(&mut self.body);
+            return self.feed(&buffered, on_delta);
+        }
+        match self.framing {
+            Framing::Sse => {
+                let mut progress = false;
+                for payload in self.decoder.try_push(chunk)? {
+                    progress |= self.event(&payload, on_delta)?;
+                }
+                Ok(progress)
+            }
+            _ => {
+                self.body.extend_from_slice(chunk);
+                if self.body.len() > MAX_BODY_BYTES {
+                    return Err(ProviderError::Invalid(format!("the reply is over {} MiB", MAX_BODY_BYTES >> 20)).into());
+                }
+                Ok(!chunk.is_empty())
+            }
+        }
+    }
+
+    fn event(&mut self, payload: &str, on_delta: DeltaCallback<'_>) -> Result<bool> {
+        if payload.trim().is_empty() {
+            return Ok(false);
+        }
+        self.saw_event = true;
+        self.grammar.event(payload, on_delta)
+    }
+
+    /// The body ended: the reply, or why there is none.
+    pub fn finish(mut self, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
+        match self.framing {
+            Framing::Undecided if self.body.iter().all(|b| b.is_ascii_whitespace()) => {
+                // Nothing at all is a lost connection, not a model that chose
+                // to say nothing.
+                Err(ProviderError::Stream("the server closed the connection without a reply".to_string()).into())
+            }
+            Framing::Undecided | Framing::Json => self.finish_json(on_delta),
+            Framing::Sse => {
+                // What is left was never terminated: a payload that does not
+                // parse was cut by the connection ending, not malformed.
+                for payload in self.decoder.finish() {
+                    if let Err(err) = self.event(&payload, on_delta) {
+                        if matches!(err.downcast_ref::<ProviderError>(), Some(ProviderError::Invalid(_))) {
+                            return Err(ProviderError::Stream("the response stream ended in the middle of an event".to_string()).into());
+                        }
+                        return Err(err);
+                    }
+                }
+                if !self.grammar.complete() {
+                    return Err(ProviderError::Stream("the response stream ended before the reply was complete".to_string()).into());
+                }
+                Ok(self.grammar.into_response())
+            }
+        }
+    }
+
+    fn finish_json(mut self, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
+        let body = std::mem::take(&mut self.body);
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => {
+                if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+                    return Err(stream_error(error).into());
+                }
+                self.grammar.whole(&value, on_delta)
+            }
+            Err(err) => {
+                // Newline-delimited JSON events (no SSE framing at all).
+                let text = String::from_utf8_lossy(&body);
+                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                if lines.len() > 1 && lines.iter().all(|l| serde_json::from_str::<serde::de::IgnoredAny>(l).is_ok()) {
+                    for line in lines {
+                        self.event(line, on_delta)?;
+                    }
+                    if !self.grammar.complete() {
+                        return Err(ProviderError::Stream("the response stream ended before the reply was complete".to_string()).into());
+                    }
+                    return Ok(self.grammar.into_response());
+                }
+                if err.is_eof() {
+                    // Valid so far, then it stopped: the connection ended.
+                    return Err(ProviderError::Stream(format!("the reply ended midway ({err})")).into());
+                }
+                Err(ProviderError::Invalid(format!("bad JSON response: {err}")).into())
+            }
+        }
+    }
+}
+
+// ── Anthropic ──────────────────────────────────────────────────────────────
+
+#[derive(Debug)]
+enum Partial {
+    Text(String),
+    Thinking(String, Option<String>),
+    ToolUse { id: String, name: String, initial: Value, args: String },
+    /// A block type this client does not use (server tools, redacted
+    /// thinking, future kinds): its deltas are skipped, the rest of the
+    /// reply is kept.
+    Skipped,
+}
+
+pub struct AnthropicReply {
+    blocks: BTreeMap<usize, Partial>,
+    usage: Usage,
+    stop_reason: String,
+    model: String,
+    terminal: bool,
+}
+
+impl AnthropicReply {
+    pub fn new(model: &str) -> Self {
+        Self { blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false }
+    }
+}
+
+fn index_of(value: &Value) -> usize {
+    value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
+fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+impl ReplyGrammar for AnthropicReply {
+    fn event(&mut self, payload: &str, on_delta: DeltaCallback<'_>) -> Result<bool> {
+        if payload.trim() == "[DONE]" {
+            self.terminal = true;
+            return Ok(true);
+        }
+        let value: Value = serde_json::from_str(payload).map_err(|e| bad_json(payload, e))?;
+        match str_at(&value, "type") {
+            "message_start" => {
+                if let Some(message) = value.get("message") {
+                    if let Some(model) = message.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+                        self.model = model.to_string();
+                    }
+                    if let Some(u) = message.get("usage") {
+                        merge_anthropic_usage(&mut self.usage, u);
+                    }
+                }
+            }
+            "content_block_start" => {
+                let index = index_of(&value);
+                let block = value.get("content_block").cloned().unwrap_or(Value::Null);
+                let partial = match str_at(&block, "type") {
+                    "text" => {
+                        let text = str_at(&block, "text").to_string();
+                        if !text.is_empty() {
+                            on_delta(Delta::Text(text.clone()));
+                        }
+                        Partial::Text(text)
+                    }
+                    "thinking" => {
+                        let thinking = str_at(&block, "thinking").to_string();
+                        if !thinking.is_empty() {
+                            on_delta(Delta::Thinking(thinking.clone()));
+                        }
+                        Partial::Thinking(thinking, block.get("signature").and_then(Value::as_str).map(str::to_string))
+                    }
+                    "tool_use" => Partial::ToolUse {
+                        id: block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("toolu_{index}")),
+                        name: str_at(&block, "name").to_string(),
+                        initial: block.get("input").cloned().filter(Value::is_object).unwrap_or_else(|| json!({})),
+                        args: String::new(),
+                    },
+                    other => {
+                        log::debug!("skipping a content block of type '{other}'");
+                        Partial::Skipped
+                    }
+                };
+                self.blocks.insert(index, partial);
+            }
+            "content_block_delta" => {
+                let index = index_of(&value);
+                let delta = value.get("delta").cloned().unwrap_or(Value::Null);
+                if matches!(self.blocks.get(&index), Some(Partial::Skipped)) {
+                    return Ok(true);
+                }
+                match str_at(&delta, "type") {
+                    "text_delta" => {
+                        let text = str_at(&delta, "text");
+                        if !text.is_empty() {
+                            on_delta(Delta::Text(text.to_string()));
+                            match self.blocks.get_mut(&index) {
+                                Some(Partial::Text(existing)) => existing.push_str(text),
+                                _ => {
+                                    self.blocks.insert(index, Partial::Text(text.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    "thinking_delta" => {
+                        let thinking = str_at(&delta, "thinking");
+                        if !thinking.is_empty() {
+                            on_delta(Delta::Thinking(thinking.to_string()));
+                            match self.blocks.get_mut(&index) {
+                                Some(Partial::Thinking(existing, _)) => existing.push_str(thinking),
+                                _ => {
+                                    self.blocks.insert(index, Partial::Thinking(thinking.to_string(), None));
+                                }
+                            }
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(Partial::Thinking(_, signature)) = self.blocks.get_mut(&index) {
+                            signature.get_or_insert_with(String::new).push_str(str_at(&delta, "signature"));
+                        }
+                    }
+                    "input_json_delta" => {
+                        let part = str_at(&delta, "partial_json");
+                        if let Some(Partial::ToolUse { args, .. }) = self.blocks.get_mut(&index) {
+                            args.push_str(part);
+                        }
+                        if !part.is_empty() {
+                            on_delta(Delta::ToolInput(part.chars().count()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = value.get("delta").and_then(|d| d.get("stop_reason")).and_then(Value::as_str) {
+                    self.stop_reason = reason.to_string();
+                }
+                if let Some(u) = value.get("usage") {
+                    merge_anthropic_usage(&mut self.usage, u);
+                }
+            }
+            "message_stop" => self.terminal = true,
+            "error" => return Err(stream_error(value.get("error").unwrap_or(&Value::Null)).into()),
+            // An error object without the event type (proxies, gateways).
+            "" if value.get("error").is_some_and(|e| !e.is_null()) => return Err(stream_error(&value["error"]).into()),
+            "ping" => return Ok(false),
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn complete(&self) -> bool {
+        self.terminal || !self.stop_reason.is_empty()
+    }
+
+    fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
+        let mut parsed = parse_anthropic_message(value)?;
+        parsed.model = value.get("model").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.model.clone());
+        for block in &parsed.content {
+            match block {
+                Block::Text { text } => on_delta(Delta::Text(text.clone())),
+                Block::Thinking { thinking, .. } => on_delta(Delta::Thinking(thinking.clone())),
+                _ => {}
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn into_response(self) -> LlmResponse {
+        let mut content = Vec::new();
+        for (_, partial) in self.blocks {
+            match partial {
+                Partial::Text(text) if !text.is_empty() => content.push(Block::Text { text }),
+                Partial::Text(_) | Partial::Skipped => {}
+                Partial::Thinking(thinking, signature) => content.push(Block::Thinking { thinking, signature }),
+                Partial::ToolUse { id, name, initial, args } => {
+                    let trimmed = args.trim();
+                    let input = if trimmed.is_empty() { initial } else { incomplete_arguments(trimmed) };
+                    content.push(Block::ToolUse { id, name, input });
+                }
+            }
+        }
+        let stop_reason = if self.stop_reason.is_empty() { "end_turn".to_string() } else { self.stop_reason };
+        LlmResponse { content, stop_reason, usage: self.usage, model: self.model }
+    }
+}
+
+// ── OpenAI-compatible ──────────────────────────────────────────────────────
+
+#[derive(Default, Debug)]
+struct CallPart {
+    id: String,
+    name: String,
+    args: String,
+}
+
+pub struct OpenAiReply {
+    text: String,
+    thinking: String,
+    calls: BTreeMap<usize, CallPart>,
+    /// The call a wire index currently stands for: servers that give every
+    /// call index 0 (or none) start a new call with a new id.
+    alias: HashMap<usize, usize>,
+    usage: Usage,
+    stop_reason: String,
+    model: String,
+    terminal: bool,
+}
+
+impl OpenAiReply {
+    pub fn new(model: &str) -> Self {
+        Self {
+            text: String::new(),
+            thinking: String::new(),
+            calls: BTreeMap::new(),
+            alias: HashMap::new(),
+            usage: Usage::default(),
+            stop_reason: String::new(),
+            model: model.to_string(),
+            terminal: false,
+        }
+    }
+
+    fn call_delta(&mut self, pos: usize, call: &Value, on_delta: DeltaCallback<'_>) {
+        let wire = call.get("index").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(pos);
+        let id = str_at(call, "id");
+        let mut key = self.alias.get(&wire).copied().unwrap_or(wire);
+        // A different id at an index already in use is a new call.
+        if !id.is_empty() && self.calls.get(&key).is_some_and(|c| !c.id.is_empty() && c.id != id) {
+            key = self.calls.keys().next_back().map_or(0, |k| k + 1).max(wire);
+            self.alias.insert(wire, key);
+        }
+        let entry = self.calls.entry(key).or_default();
+        if !id.is_empty() {
+            entry.id = id.to_string();
+        }
+        let Some(function) = call.get("function") else { return };
+        let name = str_at(function, "name");
+        // Names arrive whole in the first piece; some servers repeat them
+        // in every piece, or send them cumulatively.
+        if !name.is_empty() && name != entry.name {
+            if name.starts_with(entry.name.as_str()) {
+                entry.name = name.to_string();
+            } else {
+                entry.name.push_str(name);
+            }
+        }
+        let before = entry.args.len();
+        match function.get("arguments") {
+            Some(Value::String(s)) => entry.args.push_str(s),
+            Some(Value::Null) | None => {}
+            Some(other) => entry.args.push_str(&other.to_string()),
+        }
+        if entry.args.len() > before {
+            on_delta(Delta::ToolInput(entry.args[before..].chars().count()));
+        }
+    }
+}
+
+impl ReplyGrammar for OpenAiReply {
+    fn event(&mut self, payload: &str, on_delta: DeltaCallback<'_>) -> Result<bool> {
+        if payload.trim() == "[DONE]" {
+            self.terminal = true;
+            return Ok(true);
+        }
+        let value: Value = serde_json::from_str(payload).map_err(|e| bad_json(payload, e))?;
+        if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
+            return Err(stream_error(err).into());
+        }
+        if let Some(model) = value.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+            self.model = model.to_string();
+        }
+        if let Some(u) = value.get("usage").filter(|u| !u.is_null()) {
+            merge_openai_usage(&mut self.usage, u);
+        }
+        merge_llama_timings(&mut self.usage, &value);
+        let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
+            return Ok(true);
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.stop_reason = match reason {
+                "tool_calls" | "function_call" => "tool_use".to_string(),
+                "length" => "max_tokens".to_string(),
+                "stop" => "end_turn".to_string(),
+                other => other.to_string(),
+            };
+        }
+        let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
+            return Ok(true);
+        };
+        match delta.get("content") {
+            Some(Value::String(s)) if !s.is_empty() => {
+                on_delta(Delta::Text(s.clone()));
+                self.text.push_str(s);
+            }
+            Some(Value::Array(parts)) => {
+                for s in parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).filter(|s| !s.is_empty()) {
+                    on_delta(Delta::Text(s.to_string()));
+                    self.text.push_str(s);
+                }
+            }
+            _ => {}
+        }
+        let reasoning = ["reasoning_content", "reasoning", "thinking"].iter().find_map(|k| delta.get(*k).and_then(Value::as_str));
+        if let Some(reasoning) = reasoning.filter(|r| !r.is_empty()) {
+            on_delta(Delta::Thinking(reasoning.to_string()));
+            self.thinking.push_str(reasoning);
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for (pos, call) in calls.iter().enumerate() {
+                self.call_delta(pos, call, on_delta);
+            }
+        }
+        Ok(true)
+    }
+
+    fn complete(&self) -> bool {
+        self.terminal || !self.stop_reason.is_empty()
+    }
+
+    fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
+        let mut parsed = parse_openai_completion(value)?;
+        parsed.model = value.get("model").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.model.clone());
+        for block in &parsed.content {
+            match block {
+                Block::Text { text } => on_delta(Delta::Text(text.clone())),
+                Block::Thinking { thinking, .. } => on_delta(Delta::Thinking(thinking.clone())),
+                _ => {}
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn into_response(self) -> LlmResponse {
+        let mut content = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(Block::Thinking { thinking: self.thinking, signature: None });
+        }
+        if !self.text.is_empty() {
+            content.push(Block::Text { text: self.text });
+        }
+        let mut stop_reason = if self.stop_reason.is_empty() { "end_turn".to_string() } else { self.stop_reason };
+        // A piece with neither a name nor arguments is no call at all.
+        let calls: Vec<(usize, CallPart)> =
+            self.calls.into_iter().filter(|(_, c)| !c.name.is_empty() || !c.args.trim().is_empty()).collect();
+        // Calls cut off by the output limit keep `max_tokens`, so the agent
+        // knows the last one is incomplete.
+        if !calls.is_empty() && stop_reason != "max_tokens" {
+            stop_reason = "tool_use".to_string();
+        }
+        for (index, call) in calls {
+            let id = if call.id.is_empty() { format!("call_{index}") } else { call.id };
+            let trimmed = call.args.trim();
+            let input = if trimmed.is_empty() { json!({}) } else { incomplete_arguments(trimmed) };
+            content.push(Block::ToolUse { id, name: call.name, input });
+        }
+        LlmResponse { content, stop_reason, usage: self.usage, model: self.model }
+    }
+}

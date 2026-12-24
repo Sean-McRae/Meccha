@@ -1066,17 +1066,19 @@ impl SessionState {
     /// file is kept beside it for inspection rather than overwritten.
     pub fn load_reporting(session_dir: &Path) -> (Self, Option<String>) {
         let path = state_path(session_dir);
-        let Ok(text) = fs::read_to_string(&path) else {
+        // Bytes, not text: a stray invalid byte is damage to recover from,
+        // not a missing ledger.
+        let Ok(text) = fs::read(&path) else {
             return (Self::default(), None);
         };
-        let (mut state, notice) = match serde_json::from_str::<Self>(&text) {
+        let (mut state, notice) = match serde_json::from_slice::<Self>(&text) {
             Ok(state) => (state, None),
             Err(err) => {
                 let kept = session_dir.join(format!("{STATE_FILE}.damaged"));
                 let _ = fs::rename(&path, &kept);
-                let backup = fs::read_to_string(backup_path(session_dir))
+                let backup = fs::read(backup_path(session_dir))
                     .ok()
-                    .and_then(|text| serde_json::from_str::<Self>(&text).ok());
+                    .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok());
                 let notice = match &backup {
                     Some(_) => format!(
                         "The saved mission and tasks could not be read ({err}); restored the previous good copy. The damaged file is at {}.",
@@ -1100,26 +1102,17 @@ impl SessionState {
         fs::create_dir_all(session_dir)
             .with_context(|| format!("creating state directory {}", session_dir.display()))?;
         let path = state_path(session_dir);
-        let temp = session_dir.join(format!("{STATE_FILE}.tmp"));
         let body = serde_json::to_string_pretty(self)?;
-        // Durable replace: the new bytes reach the disk before the rename
-        // publishes them, and the rename itself is flushed, so a crash or
-        // power cut leaves either the old ledger or the new one, never a
-        // truncated file. The previous good copy is kept as a backup.
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
-            file.write_all(body.as_bytes()).with_context(|| format!("writing {}", temp.display()))?;
-            file.sync_all().with_context(|| format!("flushing {}", temp.display()))?;
-        }
-        if fs::read_to_string(&path).is_ok_and(|text| serde_json::from_str::<Self>(&text).is_ok()) {
+        // Durable replace (`durable::write_atomic`): the new bytes reach the
+        // disk before the rename publishes them, each writer has its own
+        // temporary file, and a crash, power cut or full disk leaves either
+        // the old ledger or the new one, never a truncated file. The
+        // previous good copy is kept as a backup.
+        if fs::read(&path).is_ok_and(|bytes| serde_json::from_slice::<Self>(&bytes).is_ok()) {
             let _ = fs::copy(&path, backup_path(session_dir));
         }
-        fs::rename(&temp, &path)
+        crate::durable::write_atomic(&path, body.as_bytes(), None)
             .with_context(|| format!("replacing {}", path.display()))?;
-        if let Ok(dir) = fs::File::open(session_dir) {
-            let _ = dir.sync_all();
-        }
         Ok(())
     }
 
@@ -1456,10 +1449,13 @@ fn hex_encode(text: &str) -> String {
 }
 
 fn hex_decode(hex: &str) -> Option<String> {
+    // By bytes: a damaged file may hold non-ASCII text, and slicing it two
+    // bytes at a time could split a character.
     if hex.len() % 2 != 0 {
         return None;
     }
-    let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect();
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let bytes: Option<Vec<u8>> = hex.as_bytes().chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect();
     String::from_utf8(bytes?).ok()
 }
 
@@ -1485,14 +1481,8 @@ fn save_sealed(session_dir: &Path, checks: &[SealedCheck]) -> Result<()> {
     let stored: Vec<StoredSealed> =
         checks.iter().map(|c| StoredSealed { name: c.name.clone(), command_hex: hex_encode(&c.command) }).collect();
     let path = dir.join(SEALED_FILE);
-    let temp = dir.join(format!("{SEALED_FILE}.tmp"));
-    {
-        use std::io::Write;
-        let mut file = fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
-        file.write_all(serde_json::to_string_pretty(&stored)?.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&temp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    crate::durable::write_atomic(&path, serde_json::to_string_pretty(&stored)?.as_bytes(), None)
+        .with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
