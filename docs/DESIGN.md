@@ -2393,8 +2393,10 @@ own `{action, params}` shape and each `batch` step;
 `agent::mission_tests::u9_after_reading_pages_ordinary_browsing_never_asks`
 drives the agent's own path, `security::tests::u9_a_tainted_session_browses_clicks_and_types_without_asking`
 the gate). Tools that run a command (Terminal, Repl, Monitor) are judged
-as that command, as the permission engine does. The OS sandbox and
-the egress proxy are the execution-tools team's; the proxy will call
+as that command, as the permission engine does. The OS sandbox
+(`src/tools/sandbox.rs`, opt-in) and the egress proxy are the
+execution-tools team's: a call the sandbox auto-allows still passes the
+egress gate, and the proxy will call
 `security::broker::CredentialBroker::inject`.
 
 **Settings (user scope only).** `security` in `<config>/settings.json`:
