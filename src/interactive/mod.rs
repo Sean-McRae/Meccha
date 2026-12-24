@@ -825,7 +825,7 @@ fn remember(agent: &mut Agent, lesson: &str, color: bool) {
         write_out(&result_block(&[theme::paint_hex(theme::MUTED, "Type a lesson after #, e.g. # run tests with cargo nextest", color)], color));
         return;
     }
-    match evolve::record_lesson(&agent.runtime.cwd, lesson) {
+    match evolve::record_lesson_in(&agent.runtime.cwd, lesson, &agent.session_id, &agent.state.memory) {
         Ok(_) => {
             agent
                 .system_prompt

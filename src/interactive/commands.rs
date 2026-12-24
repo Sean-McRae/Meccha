@@ -106,16 +106,25 @@ fn memory_command(agent: &mut Agent, color: bool) {
         }
     }
     files.retain(|p| *p != lessons_file && p.is_file());
+    // Skills and notes whose record is poor, though they load on demand.
+    let credit = crate::memory::credit::entries(&cwd, &crate::memory::credit::project_skills(&cwd));
+    let mut poor: Vec<_> = credit.iter().filter(|e| e.tally.suggests_removal() && e.path != lessons_file).collect();
+    poor.dedup_by(|a, b| a.path == b.path);
     if files.is_empty() && lessons.is_empty() {
         out_note("No memory yet · /init writes MECCHA.md · # <lesson> remembers one thing", color);
         return;
     }
     let mut entries: Vec<MemoryEntry> = files.iter().cloned().map(MemoryEntry::File).collect();
     entries.extend(lessons.iter().rev().cloned().map(MemoryEntry::Lesson));
+    entries.extend(poor.iter().map(|e| MemoryEntry::File(e.path.clone())));
     let width = crate::select::body_width(theme::terminal_width()).saturating_sub(5 + entries.len().to_string().len());
     let rows: Vec<(String, String)> = entries
         .iter()
         .map(|entry| match entry {
+            MemoryEntry::File(path) if poor.iter().any(|e| e.path == *path) => {
+                let record = poor.iter().find(|e| e.path == *path).map(|e| e.tally.line()).unwrap_or_default();
+                (theme::fit_path(&nice_path(path, &cwd), width), format!("consider removing · {record}"))
+            }
             MemoryEntry::File(path) => {
                 let lines = std::fs::read_to_string(path).map(|t| t.lines().count()).unwrap_or(0);
                 (
@@ -123,10 +132,16 @@ fn memory_command(agent: &mut Agent, color: bool) {
                     format!("{} · {}", memory_kind(path, &cwd), pluralize(lines, "line")),
                 )
             }
-            MemoryEntry::Lesson(lesson) => (
-                format!("# {}", shorten(lesson.lesson.trim(), width.saturating_sub(3))),
-                format!("lesson · {}", relative_time(&lesson.created_at)),
-            ),
+            MemoryEntry::Lesson(lesson) => {
+                let id = crate::memory::credit::lesson_id(&lesson.lesson);
+                let record = credit.iter().find(|e| e.id == id && e.tally.cited() > 0).map(|e| {
+                    format!(" · {}{}", if e.tally.suggests_removal() { "consider removing · " } else { "" }, e.tally.line())
+                });
+                (
+                    format!("# {}", shorten(lesson.lesson.trim(), width.saturating_sub(3))),
+                    format!("lesson · {}{}", relative_time(&lesson.created_at), record.unwrap_or_default()),
+                )
+            }
         })
         .collect();
     if !picker_available() {
@@ -237,6 +252,7 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("search <words>", "Search notes and registers"),
     ("consolidate", "Merge learnings from this session"),
     ("inbox", "Memory proposals from subagents"),
+    ("credit", "How checks went with each lesson, skill and note"),
     ("adopt <skill>", "Adopt a learned-skill proposal"),
 ];
 
@@ -343,7 +359,7 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
     }
 }
 
-/// `/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]`.
+/// `/memory [index|open|search <words>|consolidate|inbox|credit|adopt <skill>]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
@@ -415,6 +431,14 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_memory_text(&text, color);
             }
         }
+        "credit" => match memory::credit::report(&cwd, &memory::credit::project_skills(&cwd)) {
+            Some(text) => {
+                out_memory_text(&text, color);
+                write_out("\n");
+                out_note(memory::credit::COARSE, color);
+            }
+            None => out_note("No lessons, skills or notes in this project yet · # <lesson> remembers one thing", color),
+        },
         "adopt" => {
             if rest.is_empty() {
                 let pending = memory::skills::pending_lines(&cwd);
@@ -1956,7 +1980,7 @@ pub(crate) async fn handle_slash(
             if args.trim().is_empty() {
                 out_usage("/learn <lesson>", color);
             } else {
-                evolve::record_lesson(&agent.runtime.cwd, args)?;
+                evolve::record_lesson_in(&agent.runtime.cwd, args, &agent.session_id, &agent.state.memory)?;
                 agent
                     .system_prompt
                     .push_str(&format!("\n- Learned lesson: {}\n", args.trim()));

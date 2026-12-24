@@ -1112,7 +1112,19 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         };
         let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
         let mut mission = ctx.state.mission.lock().unwrap();
+        let met = |m: &Option<harness::Mission>| -> Vec<String> { m.iter().flat_map(|m| &m.criteria).filter(|c| c.is_met()).map(|c| c.text.clone()).collect() };
+        let met_before = met(&mission);
         let result = harness::apply_goal_update(&mut mission, input, &grounding);
+        if ctx.depth == 0 {
+            // What settled, for `memory::credit`: the checks Meccha ran, and
+            // criteria newly met with observed evidence.
+            for run in runs.iter().filter(|r| r.exit_code.is_some()) {
+                ctx.state.memory.note_outcome(run.command.as_deref().unwrap_or(""), run.exit_code == Some(0), "");
+            }
+            for text in met(&mission).iter().filter(|t| !met_before.contains(t)) {
+                ctx.state.memory.note_outcome(text, true, "");
+            }
+        }
         if let Some(mission) = mission.as_mut() {
             if mission.base_commit.is_empty() {
                 mission.base_commit = crate::shift::head_commit(&ctx.cwd).unwrap_or_else(|| "none".to_string());

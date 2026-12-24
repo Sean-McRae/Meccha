@@ -1170,6 +1170,79 @@ marked `dormant:` (a later read wakes them); finished months get a
 rollup; the code map cache is warmed. A pass that did something is a
 `maintenance` episode.
 
+Credit (`credit.rs`): when a root agent's turn completes and a check
+settled in it, the harness appends one line to `.credit.jsonl`: passed or
+failed, and which entries were in context. What settles: the last test
+command that ran (its exit code; `cargo test | tail` passing does not
+count, a command that could not start does not count), a check Meccha ran
+for a criterion, an audit or a milestone, a criterion newly met with
+observed evidence. Every check must last have passed for the turn to
+count as a pass. In context means: lessons whose row is in the system
+prompt, and notes and skills whose loaded text is still in the
+conversation (not cleared, compacted away, or edited by the agent since).
+Helped, hurt and cited counts are folded from the log; the model cannot
+write it (it is refused like every harness file) and nothing goes into
+the prompt or the lesson files. An entry's id is a hash of its text
+(`lesson:3fa9c1e2`, `note:notes/auth.md@…`, `skill:deploy@…`), so old
+lessons have one unchanged and an edited entry starts afresh. Its source:
+the `lesson` episode logged when the user records it, a note's or skill's
+`derived_from`, the episodes a learning cites; for older lessons, their
+date.
+
+Attribution is coarse: every entry in context shares the turn's result,
+and `/memory credit` says so. A tally alone misleads in both directions
+(arXiv 2610.18427: a rule tagged helpful 123 times and harmful never sat
+in a block that cost 32 points; in a hard project every entry collects
+failures), so each entry is compared with the project's settled turns
+*without* it. `consider removing` needs 10 turns with it in 3 sessions,
+more failed than passed, 10 turns without it, and a one-sided Fisher exact
+test under 0.001 (strict because it is looked at after every turn and a
+session's turns go together). An entry that is always in context has
+nothing to compare with and is never suggested. Lessons are loaded in
+every session, so theirs is a before/after comparison: a project that got
+harder at the same time looks the same. Suggestions show in `/memory`,
+`/memory credit` and the digest; removing is up to the user, or an
+explicit edit.
+
+Checking notes while idle (`verify.rs`, `memory.verifyWhenIdle`, default
+on): the daemon looks every ten minutes for notes in doubt, in projects it
+has had missions in: a listed source changed, or the note was in context
+of a turn whose checks failed. Lessons, decisions, rollups and notes
+already flagged are left alone. That look reads files only; without a
+note in doubt whose evidence is new since its last check
+(`.verified.json`) no runtime is built and no model called. Otherwise at
+most four notes, one short call each without tools, one pass a day per
+project, and only while no mission is live or queued, nobody is at an
+attached session, no session log of any project changed for ten minutes,
+the provider's circuit is closed and the day's budget is not used up. A
+call in flight is dropped within a second or so when that changes. Tokens
+are charged to the day under `memory`.
+
+The harness picks the evidence: per statement the best-matching commands
+with their output and the user's own prompts, what the note cites, the
+failure it was in context of, and the matching lines of its changed
+sources (inside the project, where Read is allowed, redacted). The answer
+is `confirm` (sources re-hashed, `(stale?)` goes), `correct` (one to three
+replacements), `suspect`, or `unclear` (nothing changes), and the harness
+holds it to these rules:
+
+- Only events logged as `clean` count: the session had taken in no web or
+  third-party content (events from before this field, and any from a
+  session resumed without that knowledge, do not count; the user's own
+  words always do). A note's `trust` never rises.
+- An event older than the note cannot refute it (the note may record the
+  change), unless the note cites it or its own session saw it.
+- Each edit's `old` occurs exactly once, `new` adds no lines, and every
+  figure or identifier in it appears in the cited evidence or the note.
+  A correction that fails this marks the note `suspect` instead.
+- Writes go through the same guard as the model's. The index line is
+  corrected with a trusted note where it repeats the same words, and only
+  if it gets no longer than the `(stale?)` it loses.
+
+Each change is a `memory_check` episode with old text, new text and
+evidence ids, and a line in the digest; the open question upkeep asked
+about the note is settled with it.
+
 `/memory` shows everything that loads into every session in one picker:
 files (`MECCHA.md · project instructions · 12 lines`) and lessons
 (`# run tests with nextest · lesson · 2d ago`). Enter on a file opens it in
@@ -1180,7 +1253,8 @@ Subcommands: `/memory index` prints the views a new session loads,
 `/memory open` every register (open items first), `/memory search <words>`
 the MemorySearch results, `/memory consolidate` and `/memory inbox` run
 those steps and print one `✓` line with what changed (the inbox also lists
-learned-skill proposals), `/memory adopt [skill]` lists or adopts them.
+learned-skill proposals), `/memory credit` every lesson, skill and used
+note with its id, source and record, `/memory adopt [skill]` lists or adopts them.
 
 ## Phase 0 — speed
 

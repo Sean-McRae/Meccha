@@ -13,7 +13,7 @@ use super::{notes, registers, usage, Limits, Scope, Status, Trust};
 use chrono::{DateTime, Utc};
 use std::path::Path;
 
-fn line_mentions(line: &str, note: &notes::NoteInfo) -> bool {
+pub(super) fn line_mentions(line: &str, note: &notes::NoteInfo) -> bool {
     let stem = note.stem();
     if stem.is_empty() {
         return false;
