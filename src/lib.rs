@@ -1,5 +1,8 @@
 pub mod agent;
 pub mod agent_control;
+pub mod browser;
+pub mod autonomy;
+pub mod bench;
 pub mod cli;
 pub mod code;
 pub mod clipboard;
@@ -7,9 +10,11 @@ pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod daemon;
+pub mod durable;
 pub mod envsnap;
 pub mod evolve;
 pub mod evidence;
+pub mod fieldnotes;
 pub mod harness;
 pub mod hooks;
 pub mod input;
@@ -18,15 +23,21 @@ pub mod interactive;
 pub mod mcp;
 pub mod memory;
 pub mod mission;
+pub mod models;
 pub mod org;
 #[cfg(test)]
 pub mod mock_server;
 pub mod textcalls;
 pub mod panel;
+#[cfg(test)]
+mod perf_tests;
 pub mod permissions;
+pub mod polish;
 pub mod provider;
 pub mod render;
 pub mod research;
+#[cfg(test)]
+mod robustness;
 pub mod runtime;
 pub mod schema;
 pub mod select;
@@ -39,4 +50,5 @@ pub mod swarm;
 pub mod theme;
 pub mod tools;
 pub mod ui;
+pub mod update;
 pub mod viewer;

@@ -1,0 +1,4 @@
+# args: {"file_path": "C:\\Users\\me\\data.txt"}
+# repaired: escape
+---
+{"file_path": "C:\Users\me\data.txt"}

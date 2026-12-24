@@ -580,7 +580,7 @@ fn replay_summary_block(text: &str, width: usize, color: bool) -> Vec<String> {
     if lines.len() > PREVIEW {
         rows.push(theme::paint_hex(
             theme::MUTED,
-            &format!("{} +{} lines (ctrl+o to expand)", theme::glyph::ELLIPSIS, lines.len() - PREVIEW),
+            &format!("{} (ctrl+o to expand)", theme::more_lines(lines.len() - PREVIEW)),
             color,
         ));
     }
@@ -900,7 +900,7 @@ pub(crate) fn print_workflow_overview(color: bool) {
         .collect();
     out_list(&list, color);
     write_out("\n");
-    out_note("Every station is optional. Use them in any order, or not at all.", color);
+    out_note("Every station is optional · use them in any order, or not at all", color);
 }
 
 /// Background commands still running, oldest first.
@@ -1454,7 +1454,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
     let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
-    let window = agent.runtime.context_window.max(1);
+    let window = agent.runtime.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);
     let model_listed = models
@@ -1529,6 +1529,11 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
                 }
             ),
         ),
+        ("sandbox", {
+            let status = crate::tools::sandbox::current_status();
+            let text = status.trim_start_matches("sandbox: ").to_string();
+            format!("{} {text}", check(!text.starts_with("unavailable")))
+        }),
     ];
     out_kv(&rows, color);
     let hint = match (&problem, &models) {
@@ -1690,6 +1695,9 @@ pub(crate) fn expand_command_body(body: &str, args: &str) -> String {
 }
 
 pub(crate) fn skill_invocation_prompt(skill: &crate::context::Skill, args: &str) -> String {
+    if skill.builtin {
+        return format!("<skill_content name=\"{}\">\nArguments: {}\n\n{}\n</skill_content>", skill.name, args.trim(), skill.body);
+    }
     format!(
         "<skill_content name=\"{}\">\nBase directory: {}\nArguments: {}\n\n{}\n\nPaths inside this skill resolve from the base directory above.\n</skill_content>",
         skill.name,
@@ -1806,10 +1814,18 @@ pub(crate) fn wrap_styled(text: &str, width: usize) -> Vec<String> {
 /// instead of being cut into noise.
 const STACK_BELOW: usize = 60;
 
+/// A description column narrower than this wraps instead of being cut, so
+/// a 60-80 column terminal still reads whole descriptions.
+const WRAP_DESC_BELOW: usize = 40;
+
 /// Two-column `name  description` rows; `marker` is an optional styled
 /// one-column prefix (e.g. `●`). Descriptions are cut to one line, or, on
 /// narrow terminals, wrapped on their own indented lines under the name.
 pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
+    write_out(&list_rows(rows, out_width(), color));
+}
+
+fn list_rows(rows: &[(String, String, String)], width: usize, color: bool) -> String {
     let has_marker = rows.iter().any(|(m, _, _)| !m.is_empty());
     let lead = if has_marker { 6 } else { 4 };
     let prefix_for = |marker: &String| {
@@ -1820,13 +1836,13 @@ pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
         }
     };
     let mut out = String::new();
-    if out_width() < STACK_BELOW {
-        let room = out_width().saturating_sub(lead + 3).max(12);
+    if width < STACK_BELOW {
+        let room = width.saturating_sub(lead + 3).max(12);
         for (marker, name, desc) in rows {
             out.push_str(&format!(
                 "{}{}\n",
                 prefix_for(marker),
-                theme::truncate_visible(name.trim_end(), out_width().saturating_sub(lead + 1))
+                theme::truncate_visible(name.trim_end(), width.saturating_sub(lead + 1))
             ));
             if !desc.is_empty() {
                 for part in theme::wrap_plain(desc, room) {
@@ -1838,26 +1854,28 @@ pub(crate) fn out_list(rows: &[(String, String, String)], color: bool) {
                 }
             }
         }
-        write_out(&out);
-        return;
+        return out;
     }
     let name_w = rows
         .iter()
         .map(|(_, n, _)| theme::visible_width(n))
         .max()
         .unwrap_or(0)
-        .min(out_width() / 2);
-    let avail = out_width().saturating_sub(lead + name_w + 2);
+        .min(width / 2);
+    let avail = width.saturating_sub(lead + name_w + 2);
     for (marker, name, desc) in rows {
         let name_cell = theme::pad_visible(&theme::truncate_visible(name, name_w), name_w);
-        let desc = if avail >= 12 && !desc.is_empty() {
-            format!("  {}", theme::paint_hex(theme::MUTED, &theme::truncate_visible(desc, avail), color))
-        } else {
-            String::new()
-        };
-        out.push_str(&format!("{}{name_cell}{desc}\n", prefix_for(marker)));
+        if desc.is_empty() || avail < 12 {
+            out.push_str(&format!("{}{}\n", prefix_for(marker), name_cell.trim_end()));
+            continue;
+        }
+        let parts = if avail < WRAP_DESC_BELOW { theme::wrap_plain(desc, avail) } else { vec![theme::truncate_visible(desc, avail)] };
+        for (i, part) in parts.iter().enumerate() {
+            let cell = if i == 0 { format!("{}{name_cell}", prefix_for(marker)) } else { " ".repeat(lead + name_w) };
+            out.push_str(&format!("{cell}  {}\n", theme::paint_hex(theme::MUTED, part, color)));
+        }
     }
-    write_out(&out);
+    out
 }
 
 /// A muted note, wrapped, two-space indent.
@@ -1939,6 +1957,23 @@ pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_description_columns_wrap_instead_of_cutting() {
+        let rows = vec![
+            (String::new(), "/review [focus]".to_string(), "Review the current diff with an independent reviewer".to_string()),
+            (String::new(), "/diff".to_string(), "Show the working-tree diff".to_string()),
+        ];
+        let out = list_rows(&rows, 60, false);
+        assert_eq!(
+            out,
+            "    /review [focus]  Review the current diff with an\n                     independent reviewer\n    /diff            Show the working-tree diff\n"
+        );
+        assert!(!out.contains('…'));
+        // Wide terminals keep one line per entry.
+        let wide = list_rows(&rows, 120, false);
+        assert_eq!(wide.lines().count(), 2, "{wide}");
+    }
 
     #[test]
     fn progress_strip_keeps_the_next_todo_at_every_width() {

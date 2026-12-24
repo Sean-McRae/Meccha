@@ -1,0 +1,4 @@
+# name: Bash
+# args: {"command": "ls"}
+---
+<tool_call>functions.Bash:{"command": "ls"}</tool_call>

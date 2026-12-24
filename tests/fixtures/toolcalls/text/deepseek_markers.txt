@@ -1,0 +1,7 @@
+# name: Bash
+# args: {"command": "pwd"}
+---
+<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>Bash
+```json
+{"command": "pwd"}
+```<｜tool▁call▁end｜><｜tool▁calls▁end｜>

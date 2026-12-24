@@ -427,6 +427,17 @@ impl Daemon {
             .map(|r| r.pending_steers.clone())
             .unwrap_or_default();
         self.update(&id, |r| r.pending_steers.clear());
+        // Messages to a sleeping mission are polished like any steer; the
+        // original rides along verbatim (`crate::polish`).
+        let mut polished_steers = Vec::with_capacity(steers.len());
+        for steer in steers {
+            let outcome = crate::polish::polish_message(&agent.runtime, &agent.model, crate::polish::PolishKind::Steer, &steer, &agent.messages).await;
+            polished_steers.push(match outcome.polished() {
+                Some(polished) => crate::polish::for_agent(polished, &steer),
+                None => steer,
+            });
+        }
+        let steers = polished_steers;
         *agent.state.daemon.pace.lock().unwrap() = self.pace(&id);
         let prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),
@@ -635,6 +646,40 @@ impl Daemon {
             self.activate(&record.id, Activation::Wake(fired));
         }
         self.housekeeping();
+        self.practice_when_idle();
+    }
+
+    /// Idle-time practice (`"autonomy": {"practice": true}`): with no
+    /// mission live or waiting to start, run a practice cycle on the most
+    /// recent mission's project (see `crate::bench::practice`).
+    fn practice_when_idle(self: &Arc<Self>) {
+        if !self.live.lock().unwrap().is_empty() || !crate::bench::practice::check_due() {
+            return;
+        }
+        let missions = self.missions();
+        if missions.iter().any(|m| matches!(m.status, Status::Queued | Status::Running)) {
+            return;
+        }
+        let Some(recent) = missions.into_iter().max_by(|a, b| a.updated_at.cmp(&b.updated_at)) else { return };
+        let factory = self.factory.clone();
+        tokio::spawn(async move {
+            let Ok(runtime) = factory(recent.cwd.clone(), recent.clone()).await else { return };
+            let settings = runtime.loaded.settings.autonomy.clone();
+            let root = crate::bench::tasks::bench_root(&runtime.config_dir);
+            if !settings.practice_enabled() || !crate::bench::practice::due(&root, &recent.cwd, settings.practice_interval_secs()) {
+                return;
+            }
+            let config_dir = runtime.config_dir.clone();
+            let cwd = recent.cwd.clone();
+            let bench: crate::bench::run::Factory = Arc::new(move |cwd: PathBuf| {
+                let (factory, record) = (factory.clone(), recent.clone());
+                Box::pin(async move { Ok(factory(cwd.clone(), record).await?.with_cwd(cwd, Vec::new())) })
+            });
+            match crate::bench::practice::cycle(&cwd, &config_dir, &bench, settings.practice_batch()).await {
+                Ok(report) => log::info!("practice: {} ran · {} proposed", report.ran.len(), report.proposed),
+                Err(err) => log::info!("practice skipped: {err:#}"),
+            }
+        });
     }
 
     fn housekeeping(&self) {
@@ -644,6 +689,11 @@ impl Daemon {
             if day.roll(now) {
                 day.save(&self.state_dir);
             }
+        }
+        // Idle-time memory upkeep (once a day per project, proposals only):
+        // only while no mission agent is running.
+        if self.live.lock().unwrap().is_empty() {
+            crate::memory::maintain::spawn_due(self.state_dir.clone(), self.missions().into_iter().map(|m| m.cwd).collect());
         }
         use chrono::Timelike as _;
         let today = budget::today(now);
@@ -837,11 +887,9 @@ impl Daemon {
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "records" => json!({"ok": true, "records": self.records()}),
-            "shutdown" => {
-                self.shutdown.notify_waiters();
-                self.shutdown.notify_one();
-                json!({"ok": true})
-            }
+            // The connection answers first and then shuts down (see
+            // `serve_connection`); here only the answer.
+            "shutdown" => json!({"ok": true}),
             other => json!({"ok": false, "error": format!("unknown op '{other}'")}),
         }
     }
@@ -866,8 +914,19 @@ impl Daemon {
                 }
                 return;
             }
+            let shutdown = request.get("op").and_then(Value::as_str) == Some("shutdown");
             let response = self.handle(request).await;
-            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() {
+            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() && !shutdown {
+                return;
+            }
+            if shutdown {
+                // Only once the answer is written: the process exits soon
+                // after the run loop ends, and an answer still waiting for
+                // its turn on a busy machine was lost with it (the client
+                // saw the connection close and took the daemon for gone).
+                let _ = write.flush().await;
+                self.shutdown.notify_waiters();
+                self.shutdown.notify_one();
                 return;
             }
         }
@@ -888,6 +947,9 @@ impl Daemon {
 
     /// Run the socket, the scheduler and the broadcaster until `shutdown`.
     pub async fn run(self: &Arc<Self>, socket: &Path, tick: Duration) -> Result<()> {
+        // Before touching the socket: it may belong to a daemon still
+        // serving (one whose watchdog was killed, or a second `serve`).
+        let _serving = serve_lock(socket).await?;
         let _ = std::fs::remove_file(socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         {
@@ -936,6 +998,31 @@ impl Daemon {
     }
 }
 
+/// One process serves a socket. Without this a second daemon would delete
+/// the first one's socket, bind its own and resume the same missions: two
+/// agents working each mission, both writing its records. The second one
+/// waits (its watchdog sees it running) and takes over when the first exits.
+async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd as _;
+    let name = socket.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = socket.with_file_name(format!("{name}.lock"));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    // SAFETY: flock on a file we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    eprintln!("[{}] another daemon is serving {}; waiting for it to exit", super::now_iso(), socket.display());
+    tokio::task::spawn_blocking(move || {
+        // SAFETY: as above; blocks until the lock is free.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            Ok(file)
+        } else {
+            Err(anyhow::anyhow!("locking {}: {}", path.display(), std::io::Error::last_os_error()))
+        }
+    })
+    .await?
+}
+
 /// The runtime a daemon mission runs on: like an interactive session's,
 /// but unattended (nobody can approve, questions are not answered), with
 /// bounded model retries so the circuit breaker, not a retry loop, handles
@@ -978,24 +1065,31 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         &[],
         &[],
     ));
+    let _ = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, cwd, &[]);
     let hooks = Arc::new(crate::hooks::HookEngine::new(loaded.settings.hooks.clone(), cwd.to_path_buf(), false));
     let mut provider = crate::provider::ProviderClient::new(resolved.config.clone())?;
     provider.retry.max_retries = Some(config.provider_retries);
     super::breaker::enforce(&resolved.config.base_url, config.breaker_threshold, config.breaker_cooldown_secs);
     let agents = loaded.agents.clone();
+    // Model adaptivity, fixed for the mission's session: probe (cached),
+    // profile, output budget, prompt/tool tier.
+    crate::models::session::probe(&provider, &model).await;
+    let mut tool_defs = crate::tools::builtin_tool_defs();
+    tool_defs.extend(mcp.tool_defs());
+    let start = crate::models::session::plan(&provider, &model, Some(resolved.config.max_tokens), &system_prompt, &tool_defs, &loaded.settings.tools);
     Ok(Arc::new(Runtime {
         provider,
         provider_source: resolved.source.clone(),
-        server_version: None,
+        server_version: start.server_version.clone(),
         model,
         small_model: resolved.config.small_model.clone(),
         fallback_model: app.fallback_model.clone(),
-        max_tokens: resolved.config.max_tokens.max(1),
-        context_window: resolved.config.context_window,
+        max_tokens: start.max_tokens,
+        context_window: start.plan.window,
         cwd: cwd.to_path_buf(),
         config_dir: crate::config::config_dir(),
         loaded,
-        system_prompt,
+        system_prompt: start.system_prompt,
         permissions,
         hooks,
         mcp,
@@ -1011,6 +1105,7 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         session_start_context: None,
         add_dirs: Vec::new(),
         initial_permission_mode: mode,
+        plan: start.plan,
     }))
 }
 

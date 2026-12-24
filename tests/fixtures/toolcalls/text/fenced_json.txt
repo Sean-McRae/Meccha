@@ -1,0 +1,6 @@
+# name: Glob
+# args: {"pattern": "**/*.rs"}
+---
+```json
+{"tool": "Glob", "args": {"pattern": "**/*.rs"}}
+```

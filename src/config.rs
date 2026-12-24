@@ -115,12 +115,23 @@ impl FromStr for PermissionMode {
     }
 }
 
+/// Output budget when neither the config nor the model profile sets one.
 pub fn default_max_tokens() -> u32 {
     8192
 }
 
+/// The context window recorded when none is known (older configs wrote
+/// this); 0 in a config means "from the model profile and the server".
 pub fn default_context_window() -> usize {
     200_000
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -166,9 +177,12 @@ pub struct ProviderConfig {
     pub model: String,
     #[serde(default)]
     pub small_model: Option<String>,
-    #[serde(default = "default_max_tokens")]
+    /// Output budget per reply. 0 (unset): the model profile's.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_tokens: u32,
-    #[serde(default = "default_context_window")]
+    /// Context window in tokens. 0 (unset): the model profile's, capped by
+    /// what the server reports it serves. A set value is also capped by it.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub context_window: usize,
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -197,6 +211,16 @@ pub struct ProviderConfig {
     /// common prefix on their own and may reject fields they do not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    /// Reasoning effort for the session: off | low | medium | high | max,
+    /// mapped to request fields by the model profile. `MECCHA_EFFORT`
+    /// overrides it. Unset: the profile's default (often: the server's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// A model-profile patch applied last (same schema as
+    /// `assets/models.json` profiles), e.g. `{"sampling": {"mode":
+    /// "server_default"}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<serde_json::Value>,
 }
 
 /// Sampling sent to servers whose own default may be greedy: the range open
@@ -214,14 +238,16 @@ impl Default for ProviderConfig {
             auth: None,
             model: "default".to_string(),
             small_model: None,
-            max_tokens: default_max_tokens(),
-            context_window: default_context_window(),
+            max_tokens: 0,
+            context_window: 0,
             headers: HashMap::new(),
             pricing: None,
             max_retries: None,
             temperature: None,
             top_p: None,
             prompt_cache: None,
+            effort: None,
+            profile: None,
         }
     }
 }
@@ -345,8 +371,9 @@ impl ProviderConfig {
             "base_url": self.base_url,
             "model": self.model,
             "small_model": self.small_model,
-            "max_tokens": self.max_tokens,
-            "context_window": self.context_window,
+            "max_tokens": if self.max_tokens == 0 { serde_json::json!("auto") } else { serde_json::json!(self.max_tokens) },
+            "context_window": if self.context_window == 0 { serde_json::json!("auto") } else { serde_json::json!(self.context_window) },
+            "effort": self.effort,
             "auth": if self.resolved_api_key().is_some() { "configured" } else { "keyless" },
             "pricing": self.pricing,
             "endpoint": self.endpoint(),
@@ -381,6 +408,15 @@ pub struct AppConfigFile {
     /// Daemon settings (`crate::daemon::DaemonSettings`), kept as raw JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon: Option<serde_json::Value>,
+    /// Native browser settings (`crate::browser::LaunchConfig::from_sources`:
+    /// chrome_path, headless, profile_dir, data_dir, extra_args, ...), kept as
+    /// raw JSON. The `PYRIS_*` environment variables win over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<serde_json::Value>,
+    /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
+    /// object, kept as raw JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -419,31 +455,61 @@ pub fn config_file() -> PathBuf {
 }
 
 pub fn load_app_config() -> Result<AppConfigFile> {
-    let path = config_file();
+    load_app_config_at(&config_file())
+}
+
+/// The config file at `path` (a missing file is the default config; one
+/// that cannot be read or parsed is an error, never an empty config).
+pub fn load_app_config_at(path: &Path) -> Result<AppConfigFile> {
     if !path.exists() {
         return Ok(AppConfigFile::default());
     }
-    let text = std::fs::read_to_string(&path)
+    let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config {}", path.display()))?;
     serde_json::from_str(&text)
         .with_context(|| format!("parsing config {} (expected JSON)", path.display()))
 }
 
 pub fn save_app_config(config: &AppConfigFile) -> Result<()> {
-    let path = config_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    save_app_config_at(&config_file(), config)
+}
+
+/// Replace the config at `path` atomically: a crash or a full disk leaves
+/// the old file whole, and the file (it may hold a literal API key) is
+/// private to the user from its first byte.
+pub fn save_app_config_at(path: &Path, config: &AppConfigFile) -> Result<()> {
     let text = serde_json::to_string_pretty(config)?;
-    std::fs::write(&path, format!("{text}\n"))
-        .with_context(|| format!("writing config {}", path.display()))?;
-    // The file may hold a literal API key: keep it private to the user.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    crate::durable::write_atomic(path, format!("{text}\n").as_bytes(), Some(0o600))
+        .with_context(|| format!("writing config {}", path.display()))
+}
+
+/// Change some settings in the config file and save it, keeping everything
+/// else. Sessions in other terminals may do the same at the same moment:
+/// the read-modify-write holds an exclusive lock, so neither change is
+/// lost. A config that does not parse is left alone (the error says so)
+/// rather than replaced by defaults.
+pub fn update_app_config(change: impl FnOnce(&mut AppConfigFile)) -> Result<()> {
+    update_app_config_at(&config_file(), change)
+}
+
+pub fn update_app_config_at(path: &Path, change: impl FnOnce(&mut AppConfigFile)) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!(".{name}.lock")))
+        .with_context(|| format!("locking {}", path.display()))?;
+    // SAFETY: flock on a descriptor we own; released when `lock` drops.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("locking {}", path.display()));
     }
-    Ok(())
+    let mut config = load_app_config_at(path).context("the config was left unchanged; fix or remove it first")?;
+    change(&mut config);
+    save_app_config_at(path, &config)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {

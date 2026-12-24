@@ -6,7 +6,6 @@ use std::fs;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 /// Lines of a running command shown live (and kept when it is interrupted).
 const LIVE_TAIL_LINES: usize = 5;
@@ -22,7 +21,7 @@ static PARTIAL_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 /// Every group still alive is stopped when Meccha exits, however it exits.
 static COMMAND_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-fn register_group(pid: Option<u32>) -> Option<i32> {
+pub(crate) fn register_group(pid: Option<u32>) -> Option<i32> {
     let pgid = pid? as i32;
     COMMAND_GROUPS.lock().unwrap_or_else(|p| p.into_inner()).push(pgid);
     Some(pgid)
@@ -227,7 +226,7 @@ fn save_full_output(ctx: &ToolContext, output: &str) -> Option<std::path::PathBu
 /// Most characters of command output returned inline: what the agent keeps
 /// inline for this context window, at most 30,000.
 fn inline_budget(ctx: &ToolContext) -> usize {
-    crate::compaction::inline_output_limit(ctx.runtime.context_window).min(30_000).saturating_sub(600).max(2_000)
+    ctx.runtime.inline_output_limit().min(30_000).saturating_sub(600).max(2_000)
 }
 
 /// The signal that ended a process, if one did.
@@ -373,7 +372,47 @@ fn format_process_output(
     }
 }
 
+/// Where a command runs: the session's working directory or, when that was
+/// removed or renamed (a cleanup, a pruned worktree, a command), a stand-in
+/// directory of the session's, with a note saying so. Spawning in a missing
+/// directory fails with "No such file or directory", which read as if bash
+/// were missing, and then no command could run at all, not even the
+/// `mkdir -p` that recovers. The stand-in is not an ancestor of the missing
+/// directory: relative paths there would reach files the command never
+/// meant (`rm -rf build` one level up).
+fn run_dir(ctx: &ToolContext) -> Result<(std::path::PathBuf, Option<String>), ToolOutcome> {
+    if ctx.cwd.is_dir() {
+        return Ok((ctx.cwd.clone(), None));
+    }
+    let stand_in = ctx.session_dir.join("missing-cwd");
+    if fs::create_dir_all(&stand_in).is_err() || !stand_in.is_dir() {
+        return Err(ToolOutcome::err(format!(
+            "The working directory {} no longer exists (removed or renamed), so no command can start. Recreate it, for example by writing a file inside it with Write.",
+            ctx.cwd.display()
+        )));
+    }
+    let note = format!(
+        "[The working directory {} no longer exists; this command ran in a stand-in directory ({}), so relative paths did not reach your files. Recreate it (mkdir -p {}) or use absolute paths.]",
+        ctx.cwd.display(),
+        stand_in.display(),
+        ctx.cwd.display()
+    );
+    Ok((stand_in, Some(note)))
+}
+
 pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let (dir, dir_note) = match run_dir(ctx) {
+        Ok(found) => found,
+        Err(outcome) => return outcome,
+    };
+    let mut outcome = run_bash_in(ctx, input, &dir).await;
+    if let Some(note) = dir_note {
+        outcome.output = format!("{note}\n{}", outcome.output);
+    }
+    outcome
+}
+
+async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) -> ToolOutcome {
     let Some(command) = input.get("command").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("Bash requires 'command' as a string.");
     };
@@ -419,13 +458,12 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         };
         let child = if managed {
             drop((log_file, stderr_file));
-            crate::daemon::jobs::spawn_managed(&ctx.session_dir, &ctx.cwd, &ctx.session_id, &id, command, &description, &output_path)
+            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, &description, &output_path)
                 .map(|(child, _)| child)
         } else {
-            Command::new("bash")
-                .arg("-lc")
-                .arg(command)
-                .current_dir(&ctx.cwd)
+            crate::tools::sandbox::bash(ctx, command, input)
+                .0
+                .current_dir(dir)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
                 .stdin(Stdio::null())
@@ -537,11 +575,10 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         (Ok(o), Ok(e)) => (o, e),
         (Err(err), _) | (_, Err(err)) => return ToolOutcome::err(format!("Cannot create output files: {err}")),
     };
-    let mut command_builder = Command::new("bash");
+    let (mut command_builder, sandboxed) = crate::tools::sandbox::bash(ctx, command, input);
+    let denial_mark = crate::tools::sandbox::denial_mark();
     command_builder
-        .arg("-lc")
-        .arg(command)
-        .current_dir(&ctx.cwd)
+        .current_dir(dir)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
         .stdin(Stdio::null())
@@ -611,7 +648,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             let _ = fs::remove_file(path);
         }
     }
-    match waited {
+    let mut out = match waited {
         Ok(Ok(status)) => {
             let mut out = format_process_output(ctx, command, &stdout, &stderr, status.code(), &kept);
             if let Some(note) = termination_note(&status, command) {
@@ -631,7 +668,16 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             out.is_error = true;
             out
         }
+    };
+    if let Some(label) = sandboxed {
+        if out.is_error {
+            if let Some(hint) = crate::tools::sandbox::denial_hint(&label, &format!("{stdout}\n{stderr}"), denial_mark) {
+                out.output.push_str(&format!("\n\n{hint}"));
+            }
+        }
+        out.output.push_str(&format!("\n[sandbox: {label}]"));
     }
+    out
 }
 
 /// The longest a foreground command may run.

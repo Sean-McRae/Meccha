@@ -1,0 +1,4 @@
+# args: {"pattern": "\\d+\\.\\w"}
+# repaired: escape
+---
+{"pattern": "\d+\.\w"}

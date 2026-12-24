@@ -1,0 +1,4 @@
+# args: {"command": "ls"}
+# repaired: unquoted_key
+---
+{command: "ls"}

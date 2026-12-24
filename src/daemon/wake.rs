@@ -33,8 +33,14 @@ pub struct FileStamp {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Condition {
-    /// A point in time (RFC 3339, UTC).
-    Time { at: String },
+    /// A point in time (RFC 3339, UTC). A relative wait (`after_secs`) also
+    /// records when it is due on the boot clock, which the wall clock being
+    /// set back (NTP, a VM resuming) cannot move.
+    Time {
+        at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot: Option<BootDeadline>,
+    },
     /// A 5-field cron schedule (minute hour day-of-month month day-of-week,
     /// local time); `next` is the next matching minute.
     Cron { schedule: String, next: String },
@@ -59,6 +65,37 @@ pub enum Condition {
     Provider { base_url: String },
     /// A budget window resets.
     BudgetReset { at: String, scope: String },
+}
+
+/// A deadline on `CLOCK_BOOTTIME` (seconds since boot, counting suspend),
+/// valid only within the boot that recorded it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootDeadline {
+    pub boot_id: String,
+    pub due_secs: u64,
+}
+
+/// This boot's id and the seconds since it, when the system can tell.
+pub fn boot_clock() -> Option<(String, u64)> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string();
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes into the timespec we own.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 || id.is_empty() {
+        return None;
+    }
+    Some((id, ts.tv_sec.max(0) as u64))
+}
+
+impl BootDeadline {
+    pub fn after(secs: u64) -> Option<Self> {
+        let (boot_id, now) = boot_clock()?;
+        Some(Self { boot_id, due_secs: now + secs })
+    }
+
+    /// Passed on this boot's clock (never, on another boot).
+    pub fn passed(&self, clock: Option<&(String, u64)>) -> bool {
+        clock.is_some_and(|(id, now)| *id == self.boot_id && *now >= self.due_secs)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -91,7 +128,7 @@ impl Condition {
     /// One phrase: what will wake the agent.
     pub fn describe(&self) -> String {
         match self {
-            Condition::Time { at } => match DateTime::parse_from_rfc3339(at) {
+            Condition::Time { at, .. } => match DateTime::parse_from_rfc3339(at) {
                 Ok(t) => format!("at {}", t.with_timezone(&Local).format("%Y-%m-%d %H:%M")),
                 Err(_) => format!("at {at}"),
             },
@@ -163,13 +200,13 @@ pub fn parse_condition(raw: &Value, cwd: &Path, session_dir: &Path, base_url: &s
                     return Err("`after_secs` must be between 1 second and a year.".into());
                 }
                 let at = now + chrono::Duration::milliseconds((secs * 1000.0) as i64);
-                return Ok(Condition::Time { at: at.to_rfc3339() });
+                return Ok(Condition::Time { at: at.to_rfc3339(), boot: BootDeadline::after(secs.ceil() as u64) });
             }
             let Some(at) = text("at") else {
                 return Err("A time wait needs `after_secs` (or `minutes`/`hours`) or `at` (RFC 3339 or local HH:MM).".into());
             };
             let parsed = parse_time(&at, now).ok_or_else(|| format!("Cannot read the time '{at}': use RFC 3339 (2026-12-24T09:00:00Z) or local HH:MM."))?;
-            Ok(Condition::Time { at: parsed.to_rfc3339() })
+            Ok(Condition::Time { at: parsed.to_rfc3339(), boot: None })
         }
         "cron" | "schedule" => {
             let schedule = text("schedule").or_else(|| text("cron")).ok_or("A cron wait needs `schedule`, e.g. \"*/30 * * * *\".")?;
@@ -328,7 +365,9 @@ pub struct CheckEnv<'a> {
 /// A command check runs the command (bounded): only when it is due.
 pub fn due(wait: &Wait, now: i64) -> bool {
     match &wait.condition {
-        Condition::Command { every_secs, .. } => now - wait.last_checked >= *every_secs as i64,
+        // A clock set back (now before the last poll) must not postpone the
+        // next poll until the clock catches up: poll now.
+        Condition::Command { every_secs, .. } => now < wait.last_checked || now - wait.last_checked >= *every_secs as i64,
         _ => true,
     }
 }
@@ -340,7 +379,12 @@ pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
     let now = env.now;
     wait.last_checked = now.timestamp();
     match &mut wait.condition {
-        Condition::Time { at } | Condition::Cron { next: at, .. } | Condition::BudgetReset { at, .. } => {
+        Condition::Time { at, boot } => {
+            let wall = DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Utc) <= now).unwrap_or(true);
+            let due = wall || boot.as_ref().is_some_and(|b| b.passed(boot_clock().as_ref()));
+            due.then(|| format!("The time came ({})", local_short(at)))
+        }
+        Condition::Cron { next: at, .. } | Condition::BudgetReset { at, .. } => {
             let due = DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Utc) <= now).unwrap_or(true);
             due.then(|| format!("The time came ({})", local_short(at)))
         }

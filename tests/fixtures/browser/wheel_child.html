@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>wheel child</title>
+<style>
+  /* Tall content with no overflow override: the child's own <html> is the
+     scroll container (document.scrollingElement), matching issue #26's repro
+     of a same-origin iframe whose own document scrolls. */
+  body { margin: 0; height: 3000px; }
+</style>
+<p>scrollable child content</p>
+<pre id="xlog" hidden></pre>
+<script>
+// Oracle for cross-world reads (see frame_child.html): record trusted wheel
+// events into the DOM, not a JS global, so /js{frame_id} (isolated world)
+// can read it back even for a genuinely cross-process OOPIF.
+window.__pyrisWheel = [];
+const log = document.getElementById('xlog');
+window.addEventListener('wheel', (e) => {
+  window.__pyrisWheel.push({isTrusted: e.isTrusted, deltaY: e.deltaY, deltaX: e.deltaX});
+  log.textContent = JSON.stringify(window.__pyrisWheel);
+}, true);
+</script>

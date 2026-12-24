@@ -1091,7 +1091,7 @@ fn result_body(call: &ToolCall, result: &str, ctx: &RenderCtx) -> Vec<String> {
 pub const COLLAPSED_LINES: usize = 8;
 
 fn collapse_hint(hidden: usize, color: bool) -> String {
-    theme::paint_hex(theme::MUTED, &format!("{} +{hidden} lines (enter to expand)", glyph::ELLIPSIS), color)
+    theme::paint_hex(theme::MUTED, &format!("{} (enter to expand)", theme::more_lines(hidden)), color)
 }
 
 /// Result lines of a tool call under `⎿`. Returns the lines and whether the
@@ -1489,12 +1489,24 @@ pub fn list_row(record: &SubagentRecord, depth: usize, selected: bool, width: us
         .map(|d| format!("{}/", d.display()))
         .unwrap_or_default();
     let detail_src = if cwd_prefix.len() > 1 { detail_src.replace(&cwd_prefix, "") } else { detail_src.to_string() };
-    let detail_line = sanitize(&detail_src)
+    let source_lines: Vec<String> = sanitize(&detail_src)
         .lines()
         .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with("[agent_id:"))
+        .collect();
+    let detail_line = if record.report.trim().is_empty() {
         // Skip headings, rules, and table rows: the first sentence says more.
-        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('|') && !l.starts_with("---"))
-        .unwrap_or_default();
+        source_lines
+            .iter()
+            .find(|l| !l.starts_with('#') && !l.starts_with('|') && !l.starts_with("---"))
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        // The same line the finished `Task(…)` block shows: the report's
+        // first sentence of substance, past filler like "I have everything
+        // I need."
+        crate::render::report_preview(&source_lines).unwrap_or_default()
+    };
     let mut out = vec![theme::truncate_visible(&row, width)];
     let pad = format!("  {indent}  ");
     let room = width.saturating_sub(pad.len() + 5).max(8);
@@ -1608,7 +1620,7 @@ mod tests {
         let messages = vec![
             Message::user_text("list files"),
             Message::assistant_blocks(vec![
-                Block::Thinking { thinking: "plan".into(), signature: None },
+                Block::Thinking { thinking: "plan".into(), signature: None, field: None, raw: None },
                 Block::Text { text: "Sure.".into() },
                 Block::ToolUse { id: "t1".into(), name: "Agent".into(), input: json!({"description": "scan", "prompt": "go"}) },
             ]),
@@ -1950,5 +1962,32 @@ mod tests {
         let narrow = list_row(&record, 0, false, 40, false);
         assert!(theme::visible_width(&narrow[0]) <= 40, "{}", narrow[0]);
         assert!(narrow[0].contains("Audit error"), "{}", narrow[0]);
+    }
+
+    #[test]
+    fn list_rows_preview_the_report_like_the_finished_block() {
+        // The `⎿` line skips filler, as the `● Task(…)` block does.
+        let record = SubagentRecord {
+            id: "a".into(),
+            agent_type: "Explore".into(),
+            description: "Audit parser for bugs".into(),
+            model: "m".into(),
+            parent_id: "main".into(),
+            status: "done".into(),
+            started_at: String::new(),
+            duration_ms: 17_000,
+            turns: 2,
+            tool_calls: 1,
+            thinking: String::new(),
+            report: "I have everything I need.\n\nThe parser has no memory bugs; every buffer is bounds-checked.".into(),
+            entries: Vec::new(),
+            prompt: "audit the parser".into(),
+            session_dir: String::new(),
+        };
+        let row = list_row(&record, 0, false, 100, false);
+        assert_eq!(row[1].trim(), "⎿  The parser has no memory bugs; every buffer is bounds-checked.");
+        // Without a report the prompt is shown.
+        let queued = SubagentRecord { report: String::new(), ..record };
+        assert_eq!(list_row(&queued, 0, false, 100, false)[1].trim(), "⎿  audit the parser");
     }
 }

@@ -18,6 +18,15 @@ pub const SUMMARY_CLOSE: &str = "</conversation_summary>";
 const REQUESTS_HEADING: &str = "## User requests (verbatim, oldest first)";
 const FILES_HEADING: &str = "## Files edited this session";
 pub const SUMMARY_HEADING: &str = "## Summary";
+pub const HISTORY_HEADING: &str = "## History (exact messages in the session log; History(action=\"show\", id=…) reads one, History(action=\"grep\", pattern=…) searches them)";
+const MAX_HISTORY_LINES: usize = 24;
+/// Opens the instruction appended to the history for a cache-sharing
+/// summary request (see [`compaction_instruction`]).
+pub const COMPACTION_OPEN: &str = "<compaction_request>";
+pub const COMPACTION_CLOSE: &str = "</compaction_request>";
+/// Opens the harness block re-attached after a compaction.
+pub const REHYDRATED_OPEN: &str = "<rehydrated_context>";
+pub const REHYDRATED_CLOSE: &str = "</rehydrated_context>";
 
 /// Requests kept verbatim: the first few (the original task) and the latest.
 const KEEP_FIRST_REQUESTS: usize = 4;
@@ -60,10 +69,14 @@ pub fn tail_start(messages: &[Message], budget_tokens: usize) -> usize {
 fn section<'a>(text: &'a str, heading: &str) -> Option<&'a str> {
     let start = text.find(heading)? + heading.len();
     let rest = &text[start..];
-    let end = rest
-        .find("\n## ")
-        .or_else(|| rest.find(SUMMARY_CLOSE))
-        .unwrap_or(rest.len());
+    // The model-written summary is the last section and may hold `## `
+    // headings of its own: it runs to the closing tag.
+    let end = if heading == SUMMARY_HEADING {
+        rest.find(SUMMARY_CLOSE)
+    } else {
+        rest.find("\n## ").or_else(|| rest.find(SUMMARY_CLOSE))
+    }
+    .unwrap_or(rest.len());
     Some(rest[..end].trim())
 }
 
@@ -183,6 +196,13 @@ fn request_lines(requests: &[String]) -> String {
 
 /// The message that replaces compacted history.
 pub fn summary_message(number: usize, requests: &[String], files: &[String], summary: &str) -> Message {
+    summary_message_with(number, requests, files, &[], summary)
+}
+
+/// [`summary_message`] with the citable history lines (see
+/// [`history_line`]): which exact messages each compaction covered, kept
+/// by the harness so the ids survive whatever the model writes.
+pub fn summary_message_with(number: usize, requests: &[String], files: &[String], history: &[String], summary: &str) -> Message {
     let mut text = format!(
         "{SUMMARY_OPEN}\nThis summary replaces earlier messages (compaction {number}). Treat it as accurate context. The persisted mission, todos and tasks in the <turn_context> block are the source of truth for open work; the most recent messages follow verbatim.\n\n"
     );
@@ -201,6 +221,15 @@ pub fn summary_message(number: usize, requests: &[String], files: &[String], sum
         }
         for file in files.iter().skip(skip) {
             text.push_str(&format!("- {file}\n"));
+        }
+        text.push('\n');
+    }
+    if !history.is_empty() {
+        text.push_str(HISTORY_HEADING);
+        text.push('\n');
+        let skip = history.len().saturating_sub(MAX_HISTORY_LINES);
+        for line in history.iter().skip(skip) {
+            text.push_str(&format!("- {line}\n"));
         }
         text.push('\n');
     }
@@ -323,12 +352,16 @@ fn saved_output_path(content: &str) -> Option<String> {
     None
 }
 
-/// The stub left in place of a cleared tool result.
-fn mask_stub(tool: &str, input: &serde_json::Value, content: &str, is_error: bool) -> String {
-    let rerun = if matches!(tool, "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit") {
-        "Read the file again to see its current text"
-    } else {
-        "Run the call again (or Read the saved file) to see it"
+/// The stub left in place of a cleared tool result. With `history` the
+/// exact bytes stay citable in the session log (`call:<id>`), so the stub
+/// points there instead of asking for a re-run that may not reproduce it.
+fn mask_stub(id: &str, tool: &str, input: &serde_json::Value, content: &str, is_error: bool, history: bool) -> String {
+    let file_tool = matches!(tool, "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit");
+    let rerun = match (history, file_tool) {
+        (false, true) => "Read the file again to see its current text".to_string(),
+        (false, false) => "Run the call again (or Read the saved file) to see it".to_string(),
+        (true, true) => format!("Read the file again for its current text, or History(action=\"show\", id=\"call:{id}\") for exactly what it showed then"),
+        (true, false) => format!("History(action=\"show\", id=\"call:{id}\") shows exactly what it returned; run it again only for the current state"),
     };
     let mut stub = format!(
         "{MASKED_PREFIX} {} {} {} chars over {} lines. {rerun}.",
@@ -344,12 +377,24 @@ fn mask_stub(tool: &str, input: &serde_json::Value, content: &str, is_error: boo
     stub
 }
 
+/// A background task's report while it still runs: it shows only output
+/// new since the last check, so it cannot be produced again.
+fn is_running_task_report(tool: &str, content: &str) -> bool {
+    tool == "BashOutput" && content.lines().next().is_some_and(|l| l.starts_with("Task ") && l.contains(" [running "))
+}
+
 /// Observation masking: replace the bodies of reproducible tool results
 /// in `messages[..keep_from]` (everything older than the verbatim tail)
 /// with a short stub naming the call, so the model can re-run or re-read
 /// it. Calls, the model's own text and small results stay. Returns how
 /// many results were cleared and the characters freed.
 pub fn mask_old_observations(messages: &mut [Message], keep_from: usize) -> (usize, usize) {
+    mask_old_observations_with(messages, keep_from, false)
+}
+
+/// [`mask_old_observations`]; `history` says the session log keeps every
+/// message, so stubs cite `call:<id>` for the exact output.
+pub fn mask_old_observations_with(messages: &mut [Message], keep_from: usize, history: bool) -> (usize, usize) {
     let calls: std::collections::HashMap<String, (String, serde_json::Value)> = messages
         .iter()
         .flat_map(|m| &m.content)
@@ -367,10 +412,10 @@ pub fn mask_old_observations(messages: &mut [Message], keep_from: usize) -> (usi
                 continue;
             }
             let Some((tool, input)) = calls.get(tool_use_id.as_str()) else { continue };
-            if !is_reproducible(tool) {
+            if !is_reproducible(tool) || is_running_task_report(tool, content) {
                 continue;
             }
-            let stub = mask_stub(tool, input, content, *is_error);
+            let stub = mask_stub(tool_use_id, tool, input, content, *is_error, history);
             if stub.len() >= content.len() {
                 continue;
             }
@@ -380,6 +425,30 @@ pub fn mask_old_observations(messages: &mut [Message], keep_from: usize) -> (usi
         }
     }
     (masked, freed)
+}
+
+/// Where the verbatim tail starts when the last `keep` tool uses must stay
+/// unmasked: the assistant message holding the `keep`-th newest call (0
+/// when there are fewer calls, so nothing is masked).
+pub fn keep_from_tool_uses(messages: &[Message], keep: usize) -> usize {
+    if keep == 0 {
+        return messages.len();
+    }
+    let mut seen = 0;
+    for index in (0..messages.len()).rev() {
+        seen += messages[index].content.iter().filter(|b| matches!(b, Block::ToolUse { .. })).count();
+        if seen >= keep {
+            return index;
+        }
+    }
+    0
+}
+
+/// The fewest tokens a masking pass must free to be worth it: every pass
+/// invalidates the prompt cache from the first changed message onward.
+/// `max(5% of the window, min(4k, 10% of the window))` unless configured.
+pub fn mask_min_free_tokens(context_window: usize, configured: Option<usize>) -> usize {
+    configured.unwrap_or_else(|| (context_window * 5 / 100).max(4_000.min(context_window / 10)))
 }
 
 /// Last-resort shrink: cut every tool result longer than `max_chars` to a
@@ -437,6 +506,256 @@ pub fn spill_tool_output(session_dir: &Path, tool: &str, output: &str, limit: us
         shown.head_lines + 1
     );
     Some((preview, path))
+}
+
+// ───────────────────────── cache-sharing compaction ─────────────────────────
+
+/// How hard a summary request asks the model to compress. Tiers run in
+/// order and the last one is deterministic, so compaction always ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// Preserve details (the normal summary).
+    Detailed,
+    /// Bullet points at about half the length.
+    Bullets,
+}
+
+/// The largest summary worth keeping for `prefix_chars` of history: a
+/// summary over half its input is not compressing anything.
+pub fn summary_char_budget(prefix_chars: usize) -> usize {
+    (prefix_chars / 2).clamp(1_500, 24_000)
+}
+
+/// The instruction appended (as the final user text) to the unchanged
+/// history for a summary request that shares the prompt cache with normal
+/// turns: same system prompt, same tools, same messages, plus this.
+pub fn compaction_instruction(state_block: &str, tier: Tier, budget_chars: usize) -> String {
+    let words = (budget_chars / 6).max(150);
+    let mut out = format!("{COMPACTION_OPEN}\nThe conversation above is about to be compacted. Do not continue the task and do not call any tools: write the handoff summary now.\n\n{SUMMARIZER_SYSTEM}\n\n{}", crate::shift::HANDOFF_RULES);
+    if !state_block.trim().is_empty() {
+        out.push_str("\n\nPersisted state to carry forward:\n");
+        out.push_str(state_block.trim());
+    }
+    match tier {
+        Tier::Detailed => out.push_str(&format!("\n\nLength: at most about {words} words.")),
+        Tier::Bullets => out.push_str(&format!(
+            "\n\nThe previous attempt was too long or empty. Use terse bullet points only, about half the length: at most {} words.",
+            words / 2
+        )),
+    }
+    out.push_str("\nReply with the summary only, as plain Markdown.\n");
+    out.push_str(COMPACTION_CLOSE);
+    out
+}
+
+/// The flattened-transcript request text (the fallback when the history
+/// itself cannot be sent, e.g. the server rejected it).
+pub fn transcript_instruction(transcript: &str, tier: Tier, budget_chars: usize) -> String {
+    let length = match tier {
+        Tier::Detailed => format!("at most about {} words", (budget_chars / 6).max(150)),
+        Tier::Bullets => format!("terse bullet points only, at most about {} words", (budget_chars / 12).max(80)),
+    };
+    format!("Summarize this conversation for continuity so the work can continue without the full transcript ({length}):\n\n{transcript}")
+}
+
+/// Whether a block is the compaction instruction (so the provider does not
+/// read it as a new user prompt when deciding which thinking to replay).
+pub fn is_compaction_instruction(text: &str) -> bool {
+    text.starts_with(COMPACTION_OPEN)
+}
+
+/// Cut a summary that is still too long after the model tiers to
+/// `budget_chars`, at a line boundary (the deterministic last tier).
+pub fn clip_summary(text: &str, budget_chars: usize) -> String {
+    if text.chars().count() <= budget_chars {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        if out.chars().count() + line.chars().count() + 1 > budget_chars.saturating_sub(80) {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        out = text.chars().take(budget_chars.saturating_sub(80)).collect();
+        out.push('\n');
+    }
+    out.push_str("[summary cut to fit; the full history is in the session log]");
+    out
+}
+
+/// History lines carried by an earlier summary in `messages`.
+pub fn history_lines(messages: &[Message]) -> Vec<String> {
+    let Some(summary) = messages.iter().find(|m| is_summary(m)) else { return Vec::new() };
+    let text = summary.text();
+    let Some(list) = section(&text, HISTORY_HEADING) else { return Vec::new() };
+    list.lines().filter_map(|l| l.strip_prefix("- ")).map(str::to_string).collect()
+}
+
+/// One history line: which log messages compaction `number` covers, and
+/// the ones carrying failures and the user's words.
+pub fn history_line(number: usize, session8: &str, covers: (u64, u64), failures: &[u64], user: &[u64]) -> String {
+    let ids = |ns: &[u64]| -> String {
+        let skip = ns.len().saturating_sub(12);
+        ns.iter().skip(skip).map(|n| format!("h:{session8}:{n}")).collect::<Vec<_>>().join(", ")
+    };
+    let mut line = format!("compaction {number} covers h:{session8}:{}–{}", covers.0, covers.1);
+    if !failures.is_empty() {
+        line.push_str(&format!(" · failures {}", ids(failures)));
+    }
+    if !user.is_empty() {
+        line.push_str(&format!(" · user messages {}", ids(user)));
+    }
+    line
+}
+
+// ───────────────────────────── rehydration ─────────────────────────────
+
+/// What to put back after a compaction besides the files the summarized
+/// part used.
+pub struct Rehydrate<'a> {
+    pub cwd: &'a Path,
+    /// Total characters the block may use.
+    pub budget_chars: usize,
+    /// A skill's body by name.
+    pub skill_body: &'a dyn Fn(&str) -> Option<String>,
+    /// Instructions loaded on demand earlier (label, text).
+    pub instructions: Vec<(String, String)>,
+    /// A small code map seeded with the same files.
+    pub code_map: Option<String>,
+}
+
+const REHYDRATE_FILES: usize = 5;
+const REHYDRATE_FILE_CHARS: usize = 20_000;
+const REHYDRATE_SKILL_CHARS: usize = 20_000;
+
+fn tool_path(name: &str, input: &serde_json::Value) -> Option<String> {
+    let key = match name {
+        "Read" | "Edit" | "MultiEdit" | "Write" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        _ => return None,
+    };
+    input.get(key).and_then(|v| v.as_str()).map(str::to_string).filter(|p| !p.trim().is_empty())
+}
+
+/// Files most recently read or edited in `messages`, newest first.
+pub fn recent_files(messages: &[Message]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for message in messages.iter().rev() {
+        for block in message.content.iter().rev() {
+            if let Block::ToolUse { name, input, .. } = block {
+                if let Some(path) = tool_path(name, input) {
+                    if !out.contains(&path) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn skills_used(messages: &[Message]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for message in messages.iter().rev() {
+        for block in &message.content {
+            if let Block::ToolUse { name, input, .. } = block {
+                if name == "Skill" {
+                    if let Some(skill) = input.get("skill").and_then(|v| v.as_str()) {
+                        if !out.iter().any(|s| s == skill) {
+                            out.push(skill.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The block re-attached once after a compaction: the current text of up
+/// to five files the summarized part read or edited (not already in the
+/// tail), the skills it invoked, instructions it loaded on demand, and a
+/// small code map. `None` when there is nothing to put back.
+pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> Option<String> {
+    let in_tail = recent_files(tail);
+    let tail_skills = skills_used(tail);
+    let tail_text: String = tail.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect();
+    let mut left = r.budget_chars;
+    let mut parts: Vec<String> = Vec::new();
+    for raw in recent_files(prefix).into_iter().filter(|p| !in_tail.contains(p)).take(REHYDRATE_FILES) {
+        if left < 400 {
+            break;
+        }
+        let path = crate::config::resolve_user_path(&raw, r.cwd);
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        if bytes.len() > 4_000_000 || bytes.iter().take(4096).any(|b| *b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let shown_path = crate::tools::fs_tools::rel_display(r.cwd, &path);
+        let total = text.lines().count();
+        let head = format!(
+            "### File {shown_path} · file:{shown_path}@{} · {} lines, re-read now\n",
+            crate::memory::content_hash(&bytes),
+            crate::tools::thousands(total)
+        );
+        let cap = REHYDRATE_FILE_CHARS.min(left.saturating_sub(head.len() + 200));
+        let mut body = String::new();
+        let mut shown = 0;
+        for (i, line) in text.lines().enumerate() {
+            let row = format!("{:>6}\t{}\n", i + 1, line);
+            if body.len() + row.len() > cap {
+                break;
+            }
+            body.push_str(&row);
+            shown += 1;
+        }
+        if shown == 0 {
+            continue;
+        }
+        if shown < total {
+            body.push_str(&format!(
+                "[showing lines 1–{shown} of {}; Read(file_path=\"{shown_path}\", offset={}) for the rest]\n",
+                crate::tools::thousands(total),
+                shown + 1
+            ));
+        }
+        let part = format!("{head}{body}");
+        left = left.saturating_sub(part.len());
+        parts.push(part);
+    }
+    for skill in skills_used(prefix).into_iter().filter(|s| !tail_skills.contains(s)) {
+        if left < 400 {
+            break;
+        }
+        let Some(body) = (r.skill_body)(&skill) else { continue };
+        let body = clip(body.trim(), REHYDRATE_SKILL_CHARS.min(left.saturating_sub(200)));
+        let part = format!("### Skill {skill} (invoked before the cut)\n{body}\n");
+        left = left.saturating_sub(part.len());
+        parts.push(part);
+    }
+    for (label, text) in &r.instructions {
+        if left < 200 || tail_text.contains(label.as_str()) {
+            continue;
+        }
+        let body = clip(text.trim(), left.saturating_sub(label.len() + 20));
+        let part = format!("### {label}\n{body}\n");
+        left = left.saturating_sub(part.len());
+        parts.push(part);
+    }
+    if let Some(map) = r.code_map.as_ref().filter(|m| !m.trim().is_empty() && m.len() + 40 < left) {
+        parts.push(format!("### Code map (definitions most related to the files above)\n{}\n", map.trim()));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{REHYDRATED_OPEN}\nRe-attached by the harness after compaction (read just now, not recalled): the files, skills and instructions the summarized part was using.\n\n{}{REHYDRATED_CLOSE}",
+        parts.join("\n")
+    ))
 }
 
 #[cfg(test)]

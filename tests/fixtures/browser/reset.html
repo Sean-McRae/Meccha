@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>status0 shell</title>
+<!-- Issue #20: fires a fetch at a same-origin route that closes the TCP
+     connection outright instead of responding (see conftest.py's "/reset"
+     route on _FixtureHandler) -- a genuine network-level reset, the same
+     signature confirmed live against bestbuy.com's Akamai-fronted GraphQL
+     gateway (status: 0 in the HAR). The fetch always rejects; the result
+     div just proves the page itself kept running. -->
+<div id="result">loading</div>
+<script>
+fetch('/reset').then(function (r) {
+  document.getElementById('result').textContent = 'status:' + r.status;
+}).catch(function () {
+  document.getElementById('result').textContent = 'network-error';
+});
+</script>
