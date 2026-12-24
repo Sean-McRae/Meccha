@@ -19,6 +19,53 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — fast updates
+
+`meccha update` (and `mech update`) used to run `cargo build --release` on the local checkout, building whatever branch was checked out. With thin LTO and one codegen unit on a single 110k-line crate, that took 6 minutes or more. It now downloads the prebuilt release binary for its own target triple and installs it in seconds. The old source build is still available as `meccha update --source [DIR]`.
+
+- `src/update.rs` (library) holds:
+  - The release endpoint: the GitHub `releases/latest` API for `CARGO_PKG_REPOSITORY`, or `MECCHA_UPDATE_URL`. `GITHUB_TOKEN`/`GH_TOKEN` is attached only for `https://api.github.com`, retried without the token on a 401, and never printed.
+  - SemVer-style version comparison.
+  - Asset selection by target triple. `build.rs` records `TARGET` as `MECCHA_TARGET`. On glibc Linux, the static musl build of the same architecture is the fallback.
+  - SHA-256 checks with `ring`: the `.sha256` sidecar and GitHub's asset `digest` field must both match when present, and an archive with neither is refused.
+  - In-memory extraction of `.tar.gz`/`.tgz`/`.tar` (ustar, GNU long names, pax paths, header checksums) and `.zip` (stored or deflated, read through the central directory) with `flate2`. Both `ring` and `flate2` were already in the dependency tree, so no new crates were added.
+  - The `--version` probe (with a timeout, retried on ETXTBSY), and staging beside the installed binary followed by an atomic rename. On Windows, the running `.exe` is first moved aside to `meccha.exe.old` (removed by the next update) and moved back if the swap fails.
+  - The installed path is canonicalized, so a `mech` symlink updates the real file and stays a link.
+  - Each compatible archive is tried in turn until one verifies, runs, and reports the release's version.
+- `src/main.rs` shows a `Checking for updates…` spinner, then an in-place `Downloading meccha 0.9.0… 3.1 MB / 8.4 MB (37%)` line on a TTY (a single `Downloading <asset> (size)` line when piped), and finishes with `✓ Updated meccha 0.8.0 → 0.9.0 (downloaded in 1.8s) <path>`, `✓ meccha 0.8.0 is already the latest release`, or `… is newer than the latest release`. When there is no platform build, the machine is offline, or GitHub rate-limits the request (403/429 with `x-ratelimit-remaining: 0`, with the reset time), it prints one `✗` line on stderr ending ``· build from source with `meccha update --source` ``. `--source` (no value: `MECCHA_SOURCE`, then the build tree) first prints `Building meccha from <dir> · branch <b> @ <sha>[, tag <t>][ + uncommitted changes]`, so it is clear that the checkout is built as it is.
+- `.github/workflows/release.yml` runs on a pushed `v*` tag, on `release: published`, and on `workflow_dispatch` with a tag (to backfill an old release). A meta job checks that the tag matches the Cargo.toml version. Builds:
+  - x86_64 Linux gnu and musl on ubuntu-22.04 (glibc 2.35, the same as this machine). musl is `continue-on-error`.
+  - aarch64 Linux gnu on ubuntu-22.04-arm.
+  - x86_64 and aarch64 macOS on macos-latest; the Intel build is cross-compiled; `MACOSX_DEPLOYMENT_TARGET=11.0`.
+  - x86_64 Windows MSVC on windows-latest, with a static CRT.
+
+  Each build runs `cargo build --release --locked`, is packaged as `meccha-<version>-<target>.tar.gz`/`.zip` with a `.sha256`, and is smoke-tested with `--version` where it runs natively. A publish job (`contents: write`, default `GITHUB_TOKEN` only) checks every `.sha256` and creates the release only if it is missing, without touching existing notes. It then runs `gh release upload --clobber`. Actions are pinned by tag: `actions/checkout@v7.0.1`, `Swatinem/rust-cache@v2.9.3`, `actions/upload-artifact@v7.0.2`, `actions/download-artifact@v8.0.2`; these were looked up as the current releases on 2026-12-24. Rust comes from rustup, installed if the image lacks it. The file parses with PyYAML 6.0.1 (`on` has push/release/workflow_dispatch; jobs are meta, build and publish). Expressions, matrix `include`, `continue-on-error`, `concurrency`, outputs and step `env` were reviewed against the Actions syntax by hand. It has not run on GitHub yet, because nothing was pushed.
+- `scripts/upload-release-asset.sh <tag> [binary]` checks that the binary's `--version` is `meccha <tag version>` and warns if HEAD is not the tag. It requires that the release already exists. It then packages `meccha-<version>-<host triple>.tar.gz` in the CI layout with a `.sha256` and uploads both with `gh release upload --clobber`. It was tried with a fake `gh` on `PATH`: the argument checks and refusals worked, the uploaded pair passed `sha256sum -c`, and `tar -tzv` showed `meccha-9.9.9-x86_64-unknown-linux-gnu/{meccha,LICENSE,README.md}`.
+- Unit tests (`update::tests`, 16; none of them contact GitHub):
+  - Version ordering: numeric parts, `v` prefixes, missing parts, pre-release ordering, build metadata, and junk.
+  - Compatible targets: gnu → musl, including gnueabihf.
+  - Asset selection over the full CI asset set: the exact triple comes first, then musl. `gnux32`, sidecars, other tools and "Source code" are never picked, `.zip` wins on Windows, and no match returns an empty list.
+  - The release URL is derived from the repository; the token host rule.
+  - SHA-256: known vectors, the sidecar formats (`sha256sum`, `*binary`, paths, bare digests, multi-file lists), the GitHub `digest` field, mismatch, and a missing digest.
+  - Archives: our ustar, Python-written GNU long-name tar, pax tar and deflated zip fixtures; a missing binary, a corrupt tar header and an unknown archive type.
+  - Byte and wait formatting.
+  - Against a tokio `TcpListener` mock serving release JSON, tarballs and sidecars:
+    - Already latest (only the metadata is fetched; the token is not sent to a non-GitHub host) and ahead.
+    - A full update: downloaded, verified, probed and swapped. The exact triple was fetched, not musl, and no staging file was left. It took **33 ms**.
+    - The digest field alone verifies; no digest is refused before the archive is fetched.
+    - A checksum mismatch leaves the installed binary untouched.
+    - A gnu build that exits with a glibc error falls back to musl, and the reason is reported. With no fallback, the cause is named.
+    - A binary that reports a different version is refused.
+    - No platform build lists what exists.
+    - The 403 rate limit (with reset) and 429 are reported, as are a plain 403, 404, garbage JSON, a non-version tag, and a closed port (offline).
+    - Staging, swap and probe edge cases.
+- Process test (`tests/update_cli.rs`, Unix): a copy of the built binary runs through a `mech` symlink against a mock release server. An already-current release prints `✓ meccha 0.8.0 is already the latest release` in **44 ms**. A release with no build for the platform, a rate limit, and offline each give one `✗` line offering `meccha update --source`, and exit 1. A newer release prints `✓ Updated meccha 0.8.0 → 99.0.0 (downloaded in 32ms)`. Afterwards the real file is replaced, `mech` is still a symlink, and no staging file is left. The whole process took **156 ms**.
+- Manual timing with the debug build:
+  - A Python mock served a 31.5 MB archive of random data, the size of a real release. Piped, `mech update` printed `Downloading meccha-0.9.0-x86_64-unknown-linux-gnu.tar.gz (31.5 MB)` and then `✓ Updated meccha 0.8.0 → 0.9.0 (downloaded in 2.2s)`, with a wall time of 2.32 s. Under a pseudo-TTY (`script`), the spinner, the in-place progress line (`0 B / 31.5 MB (0%)` → `31.5 MB / 31.5 MB (100%)`) and the final line rendered in 1.8 s. The debug build gunzips unoptimized, so a release build is faster.
+  - `--source` was tried with a fake `cargo` on `PATH`. It printed `Building meccha from …/fakesrc · branch feature-x @ 95322a8 + uncommitted changes`, then built, swapped the file through the symlink, and printed `Updated meccha 0.8.0 → 0.9.1`. A bare `--source` used `MECCHA_SOURCE`. A plain `update` ignores `MECCHA_SOURCE` and downloads.
+- Not run here, on the coordinator's instruction: `cargo build --release` and clippy. The local musl build was not tried either; CI treats it as optional.
+- Transition: binaries installed before this change still build from source when told to update. Run `meccha update --source` once, or install a release binary, to get the fast updater. Downloads only start working once a release built by the workflow (or by the helper script) has assets. v0.8.0 has none yet; the workflow's manual run can backfill it.
+
 ## v0.8.0 (2026-12-24)
 
 Prompt polish, the researcher stance, the collaboration overhaul, the live `/` menu in every composer, and the native browser's core layer (the `Browser` tool itself ships in a later release). Final state on the merged branch: `cargo test` 677 lib + 6 bin + 10 browser-core + 1 daemon process tests passed (2+1 ignored); release build warning-free. Live checks on the owner's local model: the `/` menu filters mid-turn; "make the stats thing better its kinda bad" was polished to "Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features." and produced a 41-line fix with no added features (the same prompt unpolished had produced an 81-line rewrite adding mode, variance, stdev and doctests); a research question was answered from the primary source in 46 s, while a trivial edit took 5 s with no research.
