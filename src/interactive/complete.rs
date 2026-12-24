@@ -37,7 +37,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Context & memory", "/compact", "Summarize history to free context"),
     ("Context & memory", "/memory [index|open|search|consolidate|inbox]", "Memory files, index, registers, and search"),
     ("Context & memory", "/cost", "Show token usage for this session"),
-    ("Code", "/diff [path|mission|since <ref>]", "Show the working-tree diff, or a mission's changes"),
+    ("Code", "/diff [mission|since <ref>|<path>]", "Show the working-tree diff, or a mission's changes"),
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
     ("Code", "/ux [focus]", "Audit the interface with the ux-reviewer"),
     ("Code", "/init", "Create or update MECCHA.md for this repo"),
@@ -688,6 +688,9 @@ pub(crate) struct ComposerState {
     pub(crate) esc_armed: bool,
     /// Ctrl+G with nothing pending: `Nothing needs you` for [`ARMED_FOR`].
     pub(crate) nothing_needs_you: bool,
+    /// The footer row last drawn under an empty composer (empty when a
+    /// menu, usage line or text is there), for in-place attention updates.
+    pub(crate) footer_row: String,
     /// Bumped on every arming, so a stale expiry timer does nothing.
     pub(crate) armed_gen: u64,
     /// rustyline is reading the composer (the footer is on screen).
@@ -736,6 +739,7 @@ impl Default for ComposerState {
             exit_armed: false,
             esc_armed: false,
             nothing_needs_you: false,
+            footer_row: String::new(),
             armed_gen: 0,
             reading: false,
             last_pos: 0,
@@ -1245,6 +1249,10 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     } else {
         vec![footer(&state, line, color)]
     };
+    state.footer_row = match below.as_slice() {
+        [row] if line.is_empty() && menu.is_none() && !state.show_shortcuts => row.clone(),
+        _ => String::new(),
+    };
     for row in below {
         out.push('\n');
         out.push_str(&theme::truncate_visible(&row, width));
@@ -1526,17 +1534,19 @@ impl ConditionalEventHandler for KeyHandler {
             crate::presence::note_key();
         }
         if (focus_in || (returning && matches!(self.key, Key::Other))) && shared.state.lock().unwrap().paste.is_none() && crate::catchup::due_now() {
-            let mut state = shared.state.lock().unwrap();
-            // A typed character is kept in the draft.
-            let (text, at) = match evt.get(0) {
-                Some(KeyEvent(KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT)) if !focus_in => {
-                    (format!("{}{c}{}", &line[..pos], &line[pos..]), pos + c.len_utf8())
+            // Came back with a key: the block would cut into what they
+            // type (keys read ahead would be lost, a ctrl+d eaten), so one
+            // line above the composer says what changed and the key goes
+            // on. Focus-in is no key at all: the block.
+            if !focus_in {
+                if let Some((rows, away)) = crate::catchup::take_ready() {
+                    paint_line_above_composer(shared, &crate::catchup::one_line(&rows, away));
                 }
-                _ => (line.to_string(), pos),
-            };
-            state.saved_input = Some((text, at));
-            state.action = Some(ComposerAction::CatchUp);
-            return Some(Cmd::Interrupt);
+            } else {
+                shared.state.lock().unwrap().saved_input = Some((line.to_string(), pos));
+                shared.state.lock().unwrap().action = Some(ComposerAction::CatchUp);
+                return Some(Cmd::Interrupt);
+            }
         }
         // Inside a bracketed paste every key is text: collect it, show nothing
         // until the paste ends (a huge paste never floods the screen).
@@ -2030,6 +2040,23 @@ fn paint_above_composer(shared: &Shared, ended: &[(String, String)]) -> bool {
     true
 }
 
+/// The attention footer changed while the idle composer waits (a daemon
+/// item came or went): repaint the footer row in place, as `expire_armed`
+/// does. Nothing happens while text, a menu or a search is on screen.
+pub(crate) fn refresh_footer(shared: &Shared) {
+    let mut state = shared.state.lock().unwrap();
+    if !state.reading || state.searching || state.paste.is_some() || !state.last_line.is_empty() || state.footer_row.is_empty() {
+        return;
+    }
+    let row = footer(&state, "", shared.color);
+    if row == state.footer_row {
+        return;
+    }
+    let bytes = footer_repaint(&row, "", 0, real_cols(), state.width, shared.color);
+    state.footer_row = row;
+    write_tty(bytes.as_bytes());
+}
+
 /// Write one styled line into the spacer row above the idle composer's top
 /// rule (a daemon item that appeared). False when the composer is not
 /// reading or the row is off screen.
@@ -2311,7 +2338,8 @@ mod tests {
             let words: Vec<&str> = entry.subcommands.iter().map(|(n, _)| n.split_whitespace().next().unwrap()).collect();
             let args = entry.args().trim_matches(|c| c == '[' || c == ']');
             if args.contains('|') {
-                for alt in args.split('|') {
+                // `<path>` is a placeholder, not a literal.
+                for alt in args.split('|').filter(|a| !a.trim_start().starts_with('<')) {
                     let alt = alt.split_whitespace().next().unwrap();
                     assert!(words.contains(&alt), "{} lacks {alt}", entry.command());
                 }

@@ -1551,7 +1551,9 @@ built from harness records; no surface makes a model call.
 - The `Notification` hook runs for every delivered alert with
   `{message, title, notification_type}`.
 - A daemon item that appears while the idle composer waits is painted
-  once in the spacer row above it.
+  once in the spacer row above it (several at once: `? 3 things need you
+  · ctrl+g to go`; what already waited when the REPL opened is only in
+  the footer), and the footer's count is repainted in place.
 
 ### Ambient status (`src/term_status.rs`)
 
@@ -1578,12 +1580,20 @@ built from harness records; no surface makes a model call.
      … timeline of 41 events · /catchup
 ```
 
-- Printed when you come back (focus regained, or the first key after
-  `awayAfterSecs`) and something long-running changed; on open it
-  replaces the digest notice when daemon missions changed. Rows in this
-  order, each cut with `…`, never wrapped; agent prose only in the
+- Printed when you come back (focus regained) and something
+  long-running changed; on open it replaces the digest notice when daemon
+  missions changed since a saved look (a first open has nothing to
+  compare with, and what needs you is already in the footer). Rows in
+  this order, each cut with `…`, never wrapped; agent prose only in the
   `/catchup` timeline, labelled `(agent-claimed)`. What you last saw is
   kept per session and, for daemon missions, in `daemon/seen.json`.
+- Coming back with a key (no focus reports, or the first key after
+  `awayAfterSecs`) folds it to one line above the composer, and the key
+  goes on: the block never cuts into typing, eats a `ctrl+d` or drops
+  keys read ahead.
+  `✻ While you were away · 2h 14m · needs you, met, changed · /catchup`
+- The timeline leaves out what you did yourself (answers, approvals,
+  pauses, resumes, steers, reviews) and status changes that repeat a wake.
 - `/catchup [since]` prints it with the timeline (`/catchup 2h`).
 
 ### Questions while you are here or away

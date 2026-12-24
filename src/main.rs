@@ -2226,7 +2226,7 @@ mod tests {
             ..Default::default()
         };
         let text = meccha::viewer::lines::strip_ansi(&inbox_text(&[question, held], now, false));
-        assert!(text.starts_with("Inbox · 2 need you"), "{text}");
+        assert!(text.trim_start().starts_with("Inbox · 2 need you"), "{text}");
         assert!(text.contains("? perf     Q3 Store: SQLite or Postgres · waits for you · waiting 3h"), "{text}");
         assert!(text.contains("meccha answer 3f2a9c01 Q3 <answer>"), "{text}");
         assert!(text.contains("meccha approve a81b7700 H1 · or deny"), "{text}");

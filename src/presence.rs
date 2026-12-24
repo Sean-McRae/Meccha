@@ -130,13 +130,14 @@ pub fn note_key() {
     let before = LAST_KEY_MS.swap(now, Ordering::Relaxed);
     let last = if before == 0 { started_ms() } else { before };
     // The first key after a long stretch is a return, like focus-in.
-    if now - last >= RECENT_KEY.as_millis() as i64 {
+    let stretch = RECENT_KEY.min(away_after()).as_millis() as i64;
+    if now - last >= stretch {
         let unfocused = match (FOCUS.load(Ordering::Relaxed), FOCUS_CHANGED_MS.load(Ordering::Relaxed)) {
             (2, at) if at != 0 => now - at,
             _ => 0,
         };
         // A focus-in already counted this return; the key only extends it.
-        if FOCUS.load(Ordering::Relaxed) != 1 || since_focus_ms(now) > RECENT_KEY.as_millis() as i64 {
+        if FOCUS.load(Ordering::Relaxed) != 1 || since_focus_ms(now) > stretch {
             LAST_AWAY_MS.store((now - last).max(unfocused), Ordering::Relaxed);
             RETURNS.fetch_add(1, Ordering::Relaxed);
         }

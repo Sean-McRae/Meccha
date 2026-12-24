@@ -460,7 +460,10 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
         }
         watched = running_background(&agent).into_iter().map(|t| t.id).collect();
         // Back after a while, and long-running work changed.
-        if crate::catchup::due(agent.state.mission.lock().unwrap().clone().as_ref()) {
+        // (The ledger is cloned first: building the rows reads attention,
+        // which takes the mission lock.)
+        let mission = agent.state.mission.lock().unwrap().clone();
+        if crate::catchup::due(mission.as_ref()) {
             if let Some(block) = supervise::catchup_block(&agent, color) {
                 fox.before_output();
                 write_out(&format!("\n{block}"));

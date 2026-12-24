@@ -964,7 +964,8 @@ pub fn decorate_live(rows: &mut Vec<AgentRow>) {
     let state = SOURCE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.state.clone());
     match state {
         Some(state) => {
-            let records = state.subagents.lock().unwrap();
+            // Cloned: decorating reads attention, which takes other locks.
+            let records = state.subagents.lock().unwrap().clone();
             decorate(rows, &records);
         }
         None => decorate(rows, &[]),
@@ -1044,8 +1045,9 @@ pub fn peek_lines(item: Option<&crate::attention::Item>, record: Option<&Subagen
             for line in theme::wrap_plain(&item.detail, room).into_iter().take(2) {
                 out.push(text(&line, theme::TEXT));
             }
-            let open = if item.kind == Kind::Review { "/diff mission" } else { "enter to view" };
-            out.push(text(open, theme::MUTED));
+            if item.kind == Kind::Review {
+                out.push(text("/diff mission to review its changes", theme::MUTED));
+            }
             out.push(hint(&[("enter", "to view"), ("space", "to close")]));
         }
         None => {
@@ -1375,7 +1377,7 @@ mod tests {
         assert!(l[at("docs")].contains("✓ docs") && l[at("port")].contains("⏸ port") && l[at("bench")].contains("◯ bench"), "{l:#?}");
         // Unread names are bold when coloured.
         let coloured = layout(&rows, 0, 12, 100, None, false, 0, true);
-        assert!(coloured.rows.iter().any(|r| r.contains("\x1b[1m") && crate::viewer::lines::strip_ansi(r).contains("perf")), "{:#?}", coloured.rows);
+        assert!(coloured.rows.iter().any(|r| (r.contains("\x1b[1m") || r.contains("\x1b[1;")) && crate::viewer::lines::strip_ansi(r).contains("perf")), "{:#?}", coloured.rows);
         // A peek on the question: numbered options and the keys.
         let item = crate::attention::tests::question("Q3", "2026-12-23T10:00:00Z");
         let peek = peek_lines(Some(&item), None, 100, false);

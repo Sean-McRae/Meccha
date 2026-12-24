@@ -200,7 +200,10 @@ pub fn build(seen: &Seen, now: &Now) -> Vec<Row> {
     if tokens > 0 || wall >= 60_000 {
         let hours = wall as f64 / 3_600_000.0;
         let time = if hours >= 1.0 { format!("{hours:.1}h") } else { crate::mission::short_duration((wall / 1000) as i64) };
-        rows.push(Row { label: "Spent", text: format!("{time} · {} tokens", theme::format_tokens(tokens as usize)) });
+        let tokens = format!("{} tokens", theme::format_tokens(tokens as usize));
+        // Under a minute of work is not worth a number.
+        let text = if wall >= 60_000 { format!("{time} · {tokens}") } else { tokens };
+        rows.push(Row { label: "Spent", text });
     }
     // Only a timeline is not worth a block.
     if rows.is_empty() {
@@ -231,12 +234,21 @@ pub fn timeline(seen: &Seen, now: &Now) -> Vec<String> {
     }
     for m in now.missions {
         let name = crate::attention::short_goal(&m.goal);
-        for e in m.events.iter().filter(|e| after(&e.at)) {
+        for e in m.events.iter().filter(|e| after(&e.at) && !yours_or_churn(&e.kind, &e.text)) {
             out.push((e.at.clone(), format!("{} {name} {}: {}", crate::mission::clock(&e.at), e.kind, clip(&e.text, 100))));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out.into_iter().map(|(_, line)| line).collect()
+}
+
+/// What the user did themselves (answered, approved, paused, resumed,
+/// steered, opened the review) is not news on coming back, and a status
+/// change to running repeats the wake beside it.
+fn yours_or_churn(kind: &str, text: &str) -> bool {
+    matches!(kind, "answer" | "held" | "reviewed" | "steer")
+        || (kind == "status" && (text.starts_with("running") || text.contains("paused by you")))
+        || (kind == "wake" && text.starts_with("The human "))
 }
 
 /// `7 files · +412 −96 · 3 commits on meccha/perf · /diff mission`.
@@ -361,6 +373,24 @@ struct State {
     offered_at_return: u64,
     /// Rows built for the composer to print (see [`due`]).
     ready: Option<(Vec<Row>, Duration)>,
+    /// A saved look at the daemon's missions existed at start (a first
+    /// open has nothing to compare with).
+    baseline: bool,
+}
+
+/// What changed since the saved look at the daemon's missions, for the
+/// block on open: only with a saved look, and only when something besides
+/// what needs you (the footer says that) and the spend changed.
+pub fn opening_rows(mission: Option<&Mission>) -> Option<(Vec<Row>, Duration)> {
+    let baseline = STATE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.baseline);
+    if !baseline {
+        return None;
+    }
+    let rows = rows_now(mission)?;
+    if !rows.iter().any(|r| !matches!(r.label, "Needs you" | "Spent" | "")) {
+        return None;
+    }
+    Some((rows, seen_age().unwrap_or_default()))
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -397,12 +427,14 @@ fn seen_path() -> PathBuf {
 pub fn start(mission: Option<&Mission>, cwd: &Path) {
     let (missions, _) = daemon_missions();
     let mut seen = snapshot(mission, &missions, head(cwd), Utc::now());
-    if let Some(saved) = crate::daemon::read_durable::<Seen>(&seen_path()) {
+    let saved = crate::daemon::read_durable::<Seen>(&seen_path());
+    let baseline = saved.is_some();
+    if let Some(saved) = saved {
         seen.missions = saved.missions;
         seen.at = saved.at;
     }
     *STATE.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(State { seen, cwd: cwd.to_path_buf(), offered_at_return: crate::presence::returns(), ready: None });
+        Some(State { seen, cwd: cwd.to_path_buf(), offered_at_return: crate::presence::returns(), ready: None, baseline });
 }
 
 /// The user looked: everything up to now is seen.
@@ -414,7 +446,7 @@ pub fn mark_seen(mission: Option<&Mission>) {
     state.ready = None;
     if !missions.is_empty() {
         if let Ok(bytes) = serde_json::to_vec(&state.seen) {
-            let _ = crate::daemon::write_durable(&seen_path(), &bytes);
+            state.baseline = crate::daemon::write_durable(&seen_path(), &bytes).is_ok() || state.baseline;
         }
     }
 }
@@ -538,6 +570,15 @@ pub fn parse_span(text: &str) -> Option<Duration> {
 }
 
 /// The block [`due`] built, taken once.
+/// The block folded to one line, for when the user came back typing (the
+/// block would cut into what they type): `✻ While you were away · 2h ·
+/// needs you, met, changed · /catchup`.
+pub fn one_line(rows: &[Row], away: Duration) -> String {
+    let labels: Vec<String> = rows.iter().filter(|r| !r.label.is_empty() && r.label != "Spent").map(|r| r.label.to_lowercase()).collect();
+    let what = if labels.is_empty() { "spend".to_string() } else { labels.join(", ") };
+    format!("✻ While you were away · {} · {what} · /catchup", crate::mission::short_duration(away.as_secs() as i64))
+}
+
 pub fn take_ready() -> Option<(Vec<Row>, Duration)> {
     STATE.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|s| s.ready.take())
 }
@@ -708,6 +749,18 @@ mod tests {
     }
 
     #[test]
+    fn coming_back_typing_gets_one_line_that_names_what_changed() {
+        let rows = vec![
+            Row { label: "Needs you", text: "Q3 Store · ctrl+g".into() },
+            Row { label: "Changed", text: "4 files · +120 −8".into() },
+            Row { label: "Spent", text: "12k tokens".into() },
+            Row { label: "", text: "… timeline of 3 events · /catchup".into() },
+        ];
+        let line = one_line(&rows, Duration::from_secs(7500));
+        assert_eq!(line, "✻ While you were away · 2h 5m · needs you, changed · /catchup");
+    }
+
+    #[test]
     fn nothing_changed_means_no_block() {
         let mission = Mission::new("Speed up the parser");
         let seen = snapshot(Some(&mission), &[], None, Utc::now());
@@ -767,6 +820,30 @@ mod tests {
         assert!(rows[0].text.starts_with("C1 cargo test -p lexer failing since"), "{rows:?}");
         assert_eq!(shortstat(" 7 files changed, 412 insertions(+), 96 deletions(-)").unwrap(), "7 files · +412 −96");
         assert_eq!(shortstat(" 1 file changed, 3 insertions(+)").unwrap(), "1 file · +3 −0");
+    }
+
+    #[test]
+    fn the_timeline_leaves_out_what_you_did_yourself() {
+        use crate::daemon::mission::{Event, MissionSpec};
+        let mut record = MissionRecord::new(&MissionSpec { goal: "Speed up the parser".into(), cwd: "/tmp".into(), ..Default::default() });
+        let seen = snapshot(None, &[], None, Utc::now() - chrono::Duration::minutes(30));
+        let at = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let event = |kind: &str, text: &str| Event { at: at.clone(), kind: kind.into(), text: text.into() };
+        record.events = vec![
+            event("status", "stopped: paused by you"),
+            event("wake", "The human resumed the mission"),
+            event("status", "running: woken"),
+            event("answer", "Q1 answered by the human: SQLite"),
+            event("wake", "timer fired"),
+            event("status", "needs you: its turn ended with the goal still open"),
+        ];
+        let records = [record];
+        let cwd = PathBuf::from("/nonexistent");
+        let mut now = now(None, &[], &cwd);
+        now.missions = &records;
+        let lines = timeline(&seen, &now);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].ends_with("wake: timer fired") && lines[1].contains("status: needs you"), "{lines:#?}");
     }
 
     #[test]

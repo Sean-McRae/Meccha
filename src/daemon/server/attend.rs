@@ -24,10 +24,10 @@ impl Daemon {
     }
 
     /// `progress <at> <what>`: the last observed progress, for the panel
-    /// (which shows its age).
-    pub(super) fn progress_notice(&self, record: &MissionRecord) -> Option<SubagentEntry> {
-        let ledger = self.ledger(record)?;
-        let progress = ledger.measured.last_progress?;
+    /// (which shows its age). Takes the ledger, because `records` holds
+    /// the live map's lock while it builds.
+    pub(super) fn progress_notice(ledger: Option<crate::harness::Mission>) -> Option<SubagentEntry> {
+        let progress = ledger?.measured.last_progress?;
         // Its own kind: the session view does not draw it, the panel reads it.
         Some(SubagentEntry::new("progress", None, format!("progress {} {}", progress.at, progress.what), false))
     }
@@ -251,7 +251,7 @@ fn git_changed(record: &MissionRecord) -> bool {
 }
 
 /// A saved ledger, re-read only when its file changed.
-fn saved_ledger(dir: &Path) -> Option<crate::harness::Mission> {
+pub(super) fn saved_ledger(dir: &Path) -> Option<crate::harness::Mission> {
     type Cache = HashMap<PathBuf, (Option<std::time::SystemTime>, Option<crate::harness::Mission>)>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let stamp = std::fs::read_dir(dir)

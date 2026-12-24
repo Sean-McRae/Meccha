@@ -157,6 +157,8 @@ struct DocView {
     sel: Option<usize>,
     toggled: HashSet<usize>,
     search: Search,
+    /// A title and right-hand note in place of `Transcript` (a review).
+    heading: Option<(String, String)>,
 }
 
 impl DocView {
@@ -174,6 +176,7 @@ impl DocView {
             sel: None,
             toggled: HashSet::new(),
             search: Search::default(),
+            heading: None,
         }
     }
 
@@ -465,6 +468,10 @@ impl App {
     fn doc_frame(&self, view: &DocView, cols: usize, body_h: usize) -> Frame {
         let color = self.color;
         let (title, right) = match view.kind {
+            DocKind::Transcript if view.heading.is_some() => {
+                let (title, right) = view.heading.clone().unwrap_or_default();
+                (theme::paint_bold(theme::TEXT, &title, color), theme::paint_hex(theme::MUTED, &right, color))
+            }
             DocKind::Transcript => {
                 let tools = view.events.iter().filter(|e| matches!(e, Event::Tool(_))).count();
                 let turns = view.events.iter().filter(|e| matches!(e, Event::User(_))).count();
@@ -1125,6 +1132,9 @@ pub fn open_review(review: &crate::review::Review, cwd: &Path, color: bool) -> b
     let mut app = App::new(Vec::new(), cwd, color);
     let mut view = DocView::new(DocKind::Transcript, events);
     view.sel = view.events.iter().position(|e| matches!(e, Event::Tool(_)));
+    // A review reads from the top, under its own heading.
+    view.pin_end = false;
+    view.heading = Some(("Review".into(), crate::review::summary(review)));
     app.stack.push(View::Doc(view));
     run(app);
     true

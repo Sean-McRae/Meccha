@@ -67,7 +67,8 @@ pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
         crate::term_status::configure(&settings.terminal, &terminal);
     }
     attention::set_session(&agent.state, &agent.runtime.cwd);
-    crate::catchup::start(agent.state.mission.lock().unwrap().as_ref(), &agent.runtime.cwd);
+    let mission = agent.state.mission.lock().unwrap().clone();
+    crate::catchup::start(mission.as_ref(), &agent.runtime.cwd);
     crate::presence::enable_reporting();
     let stop = Arc::new(AtomicBool::new(false));
     let handle = std::io::stdout().is_terminal().then(|| {
@@ -79,6 +80,7 @@ pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
         let runtime = tokio::runtime::Handle::try_current().ok();
         std::thread::spawn(move || {
             let mut sent: Option<crate::presence::Presence> = None;
+            let mut first = true;
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
                 let delivered = crate::alerts::tick();
@@ -101,10 +103,21 @@ pub(crate) fn start(agent: &Agent, shared: Arc<complete::Shared>) -> Watcher {
                 let needs = attention::needs_you().len();
                 let criteria = state.mission.lock().unwrap().as_ref().filter(|m| m.is_live()).map(|m| (m.done_criteria(), m.criteria.len()));
                 crate::term_status::apply(needs, criteria);
-                // New daemon items: one muted line above the composer.
-                for line in crate::alerts::take_announcements() {
-                    complete::paint_line_above_composer(&shared, &line);
+                // New daemon items: one muted line above the composer (what
+                // was already waiting when the REPL opened is in the footer).
+                let lines = crate::alerts::take_announcements();
+                match lines.as_slice() {
+                    _ if first => {}
+                    [] => {}
+                    [one] => {
+                        complete::paint_line_above_composer(&shared, one);
+                    }
+                    many => {
+                        complete::paint_line_above_composer(&shared, &format!("? {} things need you · ctrl+g to go", many.len()));
+                    }
                 }
+                first = false;
+                complete::refresh_footer(&shared);
                 // Daemon missions: tell the daemon whether someone is here.
                 let now = crate::presence::local();
                 if sent != Some(now) && crate::daemon::client::attached() {
@@ -152,7 +165,8 @@ pub(crate) fn turn_ended(agent: &Agent, took: Duration, failed: bool) {
     crate::term_status::turn_ended(failed, (long && !present).then_some(took));
     // Watching the turn is looking: the catch-up starts from here.
     if present {
-        crate::catchup::mark_seen(agent.state.mission.lock().unwrap().as_ref());
+        let mission = agent.state.mission.lock().unwrap().clone();
+        crate::catchup::mark_seen(mission.as_ref());
     }
 }
 
@@ -162,7 +176,8 @@ pub(crate) fn turn_ended(agent: &Agent, took: Duration, failed: bool) {
 pub(crate) fn catchup_block(agent: &Agent, color: bool) -> Option<String> {
     let (rows, away) = crate::catchup::take_ready()?;
     let text = crate::catchup::render(&rows, away, composer_width(), color);
-    crate::catchup::mark_seen(agent.state.mission.lock().unwrap().as_ref());
+    let mission = agent.state.mission.lock().unwrap().clone();
+    crate::catchup::mark_seen(mission.as_ref());
     Some(text)
 }
 
@@ -170,8 +185,7 @@ pub(crate) fn catchup_block(agent: &Agent, color: bool) -> Option<String> {
 /// else the digest notice.
 pub(crate) fn opening_note(agent: &Agent, color: bool) -> Option<String> {
     let mission = agent.state.mission.lock().unwrap().clone();
-    if let Some(rows) = crate::catchup::rows_now(mission.as_ref()).filter(|rows| rows.iter().any(|r| r.label != "Spent")) {
-        let away = crate::catchup::seen_age().unwrap_or_default();
+    if let Some((rows, away)) = crate::catchup::opening_rows(mission.as_ref()) {
         let text = crate::catchup::render(&rows, away, composer_width(), color);
         crate::catchup::mark_seen(mission.as_ref());
         return Some(format!("\n{text}"));
@@ -259,11 +273,11 @@ pub(crate) fn digest_command(args: &str, color: bool) {
     }
     let read_path = crate::daemon::digest::digests_dir(&state_dir).join(".read");
     let now = chrono::Utc::now();
-    let since = std::fs::read_to_string(&read_path)
+    let read = std::fs::read_to_string(&read_path)
         .ok()
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t.trim()).ok())
-        .map(|t| t.with_timezone(&chrono::Utc))
-        .unwrap_or_else(|| now - chrono::Duration::days(1));
+        .map(|t| t.with_timezone(&chrono::Utc));
+    let since = read.unwrap_or_else(|| now - chrono::Duration::days(1));
     let ledgers: Vec<(String, crate::harness::Mission)> = missions
         .iter()
         .filter_map(|m| m.session_dir.as_deref().and_then(|d| crate::harness::SessionState::load(d).mission).map(|l| (m.id.clone(), l)))
@@ -272,7 +286,8 @@ pub(crate) fn digest_command(args: &str, color: bool) {
     let usd = crate::daemon::budget::DayLedger::load(&state_dir, local).total.usd;
     let view = crate::catchup::for_you(&missions, &ledgers, usd, now);
     let ago = crate::mission::short_duration((now - since).num_seconds().max(0));
-    out_heading_with("Meccha digest", &format!("{} · since you last read it ({ago})", local.format("%a %-d %b")), color);
+    let window = if read.is_some() { format!("since you last read it ({ago})") } else { "the last 24h".to_string() };
+    out_heading_with("Meccha digest", &format!("{} · {window}", local.format("%a %-d %b")), color);
     let width = out_width();
     for row in view.render(width, color) {
         write_out(&format!("{row}\n"));
@@ -611,7 +626,7 @@ pub(crate) async fn all_missions(agent: &mut Agent, pause: bool, verbose: bool, 
     if count == 0 {
         out_note(if pause { "No mission is running" } else { "No mission is paused" }, color);
     } else if pause {
-        out_ok_hint(&format!("⏸ Paused {count} {}", noun(count)), "/resume all", color);
+        out_ok_hint(&format!("Paused {count} {}", noun(count)), "/resume all", color);
     } else {
         out_ok(&format!("Resumed {count} {}", noun(count)), color);
     }

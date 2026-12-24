@@ -682,7 +682,8 @@ impl Daemon {
                 Some(l) => {
                     let mut root = l.root.lock().unwrap().clone();
                     root.duration_ms = record.spend.wall_ms;
-                    root.entries.extend(self.progress_notice(&record));
+                    let ledger = l.state.lock().unwrap().as_ref().and_then(|s| s.mission.lock().unwrap().clone());
+                    root.entries.extend(Self::progress_notice(ledger));
                     out.push(root);
                     let session = l.session_id.lock().unwrap().clone().unwrap_or_default();
                     if let Some(state) = l.state.lock().unwrap().as_ref() {
@@ -705,7 +706,7 @@ impl Daemon {
                     for wait in &record.waits {
                         root.entries.push(SubagentEntry::new("notice", None, format!("Asleep · wakes {}", wait.condition.describe()), false));
                     }
-                    root.entries.extend(self.progress_notice(&record));
+                    root.entries.extend(Self::progress_notice(record.session_dir.as_deref().and_then(attend::saved_ledger)));
                     out.push(root);
                 }
             }
@@ -1278,6 +1279,80 @@ mod tests {
         let woke = server.bodies.lock().unwrap().last().unwrap().to_string();
         assert!(woke.contains("also update the changelog"), "{woke}");
         assert!(daemon.records().iter().any(|r| r.id == record.id && r.agent_type == "mission"));
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn questions_and_held_actions_are_answered_from_any_client_and_pause_all_pauses() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let ask = json!({"questions": [{"question": "Which store?", "header": "Store", "options": [{"label": "SQLite", "description": "one file"}, {"label": "Postgres", "description": "a server"}], "default": "SQLite", "impact": "divergent"}]});
+        let push = json!({"command": "git push origin main", "description": "Publish"});
+        let wait = json!({"condition": {"type": "time", "after_secs": 3600}, "reason": "waiting for the answer"});
+        let server = MockServer::start(vec![
+            Reply::Tool { name: "AskUserQuestion".into(), input: ask },
+            Reply::Tool { name: "Bash".into(), input: push.clone() },
+            Reply::Tool { name: "Wait".into(), input: wait.clone() },
+            // Woken by the approval: the same call runs once, then sleeps again.
+            Reply::Tool { name: "Bash".into(), input: push },
+            Reply::Tool { name: "Wait".into(), input: wait },
+        ])
+        .await;
+        let url = server.url.clone();
+        let factory: RuntimeFactory = Arc::new(move |cwd: PathBuf, _record: MissionRecord| {
+            let url = url.clone();
+            Box::pin(async move {
+                let runtime = crate::tools::tests::test_runtime(&cwd, &url, 100_000, usize::MAX);
+                let mut runtime = Arc::try_unwrap(runtime).ok().expect("fresh runtime");
+                runtime.unattended = true;
+                runtime.provider.retry.max_retries = Some(1);
+                // Questions wait for the human instead of going to advisers.
+                runtime.loaded.settings.missions.unattended_deadline_secs = Some(3600);
+                Ok(Arc::new(runtime))
+            }) as RuntimeFuture
+        });
+        let daemon = Daemon::new(state.path().into(), test_config(), factory, crate::swarm::Pool::new(1));
+        let mut wanted = spec(work.path());
+        wanted.ledger = true;
+        let record = daemon.submit(wanted).unwrap();
+        // The records snapshot never blocks while the mission is live.
+        for _ in 0..20 {
+            let records = tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking({
+                let daemon = daemon.clone();
+                move || daemon.records().len()
+            }))
+            .await;
+            assert!(records.is_ok(), "records() blocked while a mission was live");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        let items = daemon.attention();
+        let question = items.iter().find(|i| i.kind == crate::attention::Kind::Question).expect("the question");
+        let held = items.iter().find(|i| i.kind == crate::attention::Kind::Held).expect("the held push");
+        assert_eq!(question.mission, record.id);
+        assert!(held.title.contains("git push origin main"), "{held:?}");
+        assert!(held.reply_command().unwrap().starts_with(&format!("meccha approve {}", &record.id[..8])));
+        // Approve from a shell: allowed once, the mission wakes and runs it.
+        let handled = daemon.handle_attend("held", &record.id, &json!({"h": held.local_id, "decision": "approve"})).unwrap();
+        assert_eq!(handled["ok"], json!(true), "{handled}");
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        let session_dir = daemon.mission(&record.id).unwrap().session_dir.unwrap();
+        let list = super::super::held::list(&session_dir);
+        assert!(list.iter().any(|a| a.status == "approved"), "the allowance was used: {list:?}");
+        assert!(!daemon.attention().iter().any(|i| i.kind == crate::attention::Kind::Held && i.local_id == held.local_id));
+        // Answer the question from a shell.
+        let answered = daemon.handle_attend("answer", &record.id, &json!({"q": question.local_id, "text": "Postgres"})).unwrap();
+        assert_eq!(answered["ok"], json!(true), "{answered}");
+        // Pause everything, then resume what was paused.
+        until(&daemon, &record.id, Status::Parked, 30).await;
+        assert_eq!(daemon.pause_all(), 1);
+        let paused = daemon.mission(&record.id).unwrap();
+        assert_eq!(paused.status, Status::Stopped);
+        assert!(attend::paused_by_you(&paused));
+        assert!(daemon.records().iter().any(|r| r.id == record.id && r.entries.iter().any(|e| e.text.starts_with("Paused by you"))));
+        assert_eq!(daemon.resume_all(), 1);
+        assert_ne!(daemon.mission(&record.id).unwrap().status, Status::Stopped);
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 }
