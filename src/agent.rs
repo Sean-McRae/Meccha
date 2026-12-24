@@ -594,7 +594,9 @@ impl Agent {
         // Agent is not available to read-only built-in subagents because their
         // allow-lists do not include it.
         // AgentWait goes wherever Agent goes.
+        let loaded = self.state.loaded_tools.lock().unwrap().clone();
         defs.into_iter()
+            .filter(|def| crate::code::offered(&def.name, &self.model, &self.runtime.loaded.settings.code, &loaded, &self.allowed_tools))
             .filter(|def| {
                 let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
                 // Wait is for unattended runs only: an attended session
@@ -2278,6 +2280,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let mut stop_reason: Option<String> = None;
         let mut reviewed_this_turn = false;
         let mut citations_checked = false;
+        let mut tests_suggested = false;
         let turn_start = self.messages.len();
         let mut mission_nudges = 0usize;
         let mut mission_open_seen = String::new();
@@ -2518,6 +2521,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     self.persist_message(&feedback);
                     self.emit_tx(tx, AgentEvent::UserMessage(feedback));
                     continue;
+                }
+                // Once per turn: source edits with no test run since name
+                // the tests they most likely affect (see code::test_impact).
+                if self.depth == 0 && !tests_suggested {
+                    tests_suggested = true;
+                    if let Some(note) = crate::code::test_impact::verification_note(&self.state, &self.runtime.cwd, &self.session_id, &self.runtime.loaded.settings.code).await {
+                        let feedback = Message::user_text(note);
+                        self.messages.push(feedback.clone());
+                        self.persist_message(&feedback);
+                        self.emit_tx(tx, AgentEvent::UserMessage(feedback));
+                        continue;
+                    }
                 }
                 let stop = self
                     .runtime

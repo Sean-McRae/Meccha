@@ -735,7 +735,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
     let value = value.clone();
     // A specialist's or task's file scope (organizations only; a map lookup
     // otherwise).
-    if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+    if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "SymbolEdit") {
         if let Some(raw) = value.get("file_path").or_else(|| value.get("notebook_path")).and_then(|v| v.as_str()) {
             if let Some(refused) = crate::org::check_write(&ctx.state, &ctx.session_id, &resolve(ctx, raw)) {
                 return ToolOutcome::err(refused);
@@ -746,12 +746,14 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Read" => fs_tools::read_file(ctx, &value),
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
-        "Write" => fs_tools::write_file(ctx, &value),
-        "Edit" => fs_tools::edit_file(ctx, &value),
-        "MultiEdit" => fs_tools::multi_edit_file(ctx, &value),
-        "NotebookEdit" => fs_tools::notebook_edit(ctx, &value),
+        // With post-edit checks (placeholders, whitespace, format, diagnostics).
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => crate::code::checks::edit_tool(ctx, name, &value).await,
         "Glob" => fs_tools::glob_files(ctx, &value),
         "Grep" => fs_tools::grep_files(ctx, &value),
+        // `apply_patch <<'EOF'` from models trained on the shell form.
+        "Bash" if value.get("command").and_then(|v| v.as_str()).and_then(crate::code::patch::from_shell_command).is_some() => {
+            crate::code::patch::apply(ctx, value["command"].as_str().unwrap_or("")).await
+        }
         "Bash" => shell::run_bash(ctx, &value).await,
         "WebFetch" => web::web_fetch(ctx, &value).await,
         "WebSearch" => web::web_search(ctx, &value).await,
@@ -796,6 +798,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
             }
         }
         "ToolSearch" => handle_tool_search(ctx, &value),
+        code if crate::code::handles(code) => crate::code::dispatch(ctx, code, &value).await,
         "ListMcpResourcesTool" => {
             let filter = value.get("server").and_then(|v| v.as_str());
             match ctx.runtime.mcp.list_resources(filter).await {
@@ -1427,6 +1430,11 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     defs.push(crate::daemon::wake::tool_def());
     // Offered only while an organization runs (see `Agent::tool_definitions`).
     defs.push(crate::org::tool_def());
+    // Code intelligence, loaded on demand (see `crate::code::offered`).
+    defs.extend(crate::code::tool_defs());
+    if let Some(search) = defs.iter_mut().find(|d| d.name == "ToolSearch") {
+        search.description.push_str(crate::code::catalog_note());
+    }
     defs
 }
 

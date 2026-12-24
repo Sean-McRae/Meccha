@@ -209,7 +209,8 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
             let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
             is_read_only_bash(command)
         }
-        _ => false,
+        // Code intelligence lookups (Lsp, CodeSearch, dry-run AstGrep, ...).
+        other => crate::code::is_read_only_call(other, input),
     }
 }
 
@@ -941,6 +942,13 @@ impl PermissionEngine {
         if is_edit_tool(tool) {
             let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
             if raw.is_some_and(|raw| !raw.is_empty() && self.in_scratch(&resolve_user_path(raw, &self.cwd))) {
+                return Decision::Allow;
+            }
+        }
+        // Code tools that write known files (SymbolEdit, ApplyPatch, AstGrep
+        // rewrites): like Edit for accept-edits mode and the scratch dir.
+        if let Some(targets) = crate::code::edit_targets(tool, input, &self.cwd).filter(|t| !t.is_empty()) {
+            if targets.iter().all(|p| self.in_scratch(p)) || (mode == PermissionMode::AcceptEdits && targets.iter().all(|p| self.within_workspace(p))) {
                 return Decision::Allow;
             }
         }

@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod agent_control;
 pub mod cli;
+pub mod code;
 pub mod clipboard;
 pub mod compaction;
 pub mod config;

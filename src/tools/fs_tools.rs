@@ -1291,13 +1291,15 @@ mod tests {
         assert!(gone.output.contains("(directory lib does not exist)") && gone.output.contains("Glob(pattern=\"**/x.rs\")"), "{}", gone.output);
         let dir_read = execute_tool(&ctx, "Read", &json!({"file_path": "src"})).await;
         assert!(dir_read.output.contains("Glob(pattern=\"*\""), "{}", dir_read.output);
-        // An Edit whose text differs only in indentation says where it is.
-        let edit = execute_tool(
-            &ctx,
-            "Edit",
-            &json!({"file_path": "src/Main.rs", "old_string": "fn main() {\n    let x = 1;", "new_string": "y"}),
-        )
-        .await;
+        // An Edit whose text differs only in indentation is applied there
+        // (code.whitespaceTolerantEdit); with that off the error says where.
+        let edit_input = json!({"file_path": "src/Main.rs", "old_string": "fn main() {\n    let x = 1;", "new_string": "y"});
+        let edit = execute_tool(&ctx, "Edit", &edit_input).await;
+        assert!(edit.output.contains("applied to the whitespace-equivalent lines 1–2"), "{}", edit.output);
+        std::fs::write(dir.path().join("src/Main.rs"), "fn main() {\n        let x = 1;\n}\n").unwrap();
+        let mut strict = test_context(dir.path());
+        std::sync::Arc::get_mut(&mut strict.runtime).unwrap().loaded.settings.code = serde_json::from_value(json!({"whitespaceTolerantEdit": false})).unwrap();
+        let edit = execute_tool(&strict, "Edit", &edit_input).await;
         assert!(edit.output.contains("different whitespace or indentation is at lines 1–2"), "{}", edit.output);
         let regex = execute_tool(&ctx, "Grep", &json!({"pattern": "fn main("})).await;
         assert!(regex.is_error && regex.output.contains("Escape special characters"), "{}", regex.output);

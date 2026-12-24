@@ -1773,7 +1773,33 @@ fn edit_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     // terminal exactly leaves the cursor in the pending-wrap state, and
     // some terminals then drop its trailing (band) cells.
     result.extend(render_diff(&rows, ctx.width.saturating_sub(1), max, color));
+    result.extend(check_rows(ctx, out));
     result
+}
+
+/// What the post-edit checks found (`crate::code::checks`): new errors in
+/// the warning color with the first few, and a format note; a clean check
+/// shows nothing.
+fn check_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    let lines: Vec<&str> = out.lines().collect();
+    if let Some(line) = lines.iter().find(|l| l.starts_with("Formatted ")) {
+        rows.push(ctx.muted(line.split(';').next().unwrap_or(line)));
+    }
+    if let Some(at) = lines.iter().position(|l| l.starts_with("Checks: ") && !l.starts_with("Checks: no new problems")) {
+        let summary = lines[at].trim_start_matches("Checks: ");
+        let mut chars = summary.chars();
+        let summary: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+        rows.push(theme::paint_hex(theme::WARNING, &clip(&summary, ctx.width), ctx.color));
+        let problems: Vec<&&str> = lines[at + 1..].iter().filter(|l| !l.trim().is_empty()).collect();
+        for problem in problems.iter().take(3) {
+            rows.push(ctx.muted(problem.trim()));
+        }
+        if problems.len() > 3 {
+            rows.push(ctx.muted(&format!("… +{} more", problems.len() - 3)));
+        }
+    }
+    rows
 }
 
 /// A background task check: its state (`running · 0m 12s elapsed · 2 KB
@@ -5266,6 +5292,18 @@ mod tests {
         assert_eq!(rows[0], "Updated src/a.rs with 2 additions and 1 removal");
         assert!(rows[1].contains("1   x"), "{:?}", rows);
         assert!(rows[2].contains("2 - y"), "{:?}", rows);
+    }
+
+    #[test]
+    fn edit_rows_show_new_errors_from_the_checks_and_nothing_when_clean() {
+        let input = serde_json::json!({"file_path": "/w/src/a.rs"});
+        let ctx = ResultCtx { name: "Edit", input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
+        let out = "Updated src/a.rs.\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-y\n+z\nChecks: 1 new error via rust-analyzer\nsrc/a.rs:1:1 error[E0425] cannot find value `z`";
+        let rows = edit_rows(&ctx, out);
+        assert_eq!(rows[rows.len() - 2], "1 new error via rust-analyzer");
+        assert_eq!(rows[rows.len() - 1], "src/a.rs:1:1 error[E0425] cannot find value `z`");
+        let clean = edit_rows(&ctx, "Updated src/a.rs.\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-y\n+z\nChecks: no new problems via rust-analyzer");
+        assert_eq!(clean.len(), 3, "{clean:?}");
     }
 
     #[test]
