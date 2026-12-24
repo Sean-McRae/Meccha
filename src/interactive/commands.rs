@@ -243,7 +243,7 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 /// `/tasks` subcommands.
 pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a background command")];
 
-/// `/memory [index|open|search <words>|consolidate|inbox]`.
+/// `/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));

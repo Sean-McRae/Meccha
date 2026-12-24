@@ -903,7 +903,7 @@ Two places, one list:
   `~/.config/meccha/MECCHA.md`) holds instructions people write: `/init`
   creates the project one, it is meant to be committed.
 - `.meccha/` is Meccha's private per-project state: `#` lessons
-  (`.meccha/lessons.jsonl`), topic notes the model keeps
+  (`.meccha/memory/notes/feedback.md`), topic notes the model keeps
   (`.meccha/memory/INDEX.md` loads; topics load on demand), skills, and
   subagent memory. When `.meccha/` exists inside a git work tree and
   nothing ignores it, Meccha adds `.meccha/` to the repository's
@@ -929,8 +929,12 @@ Inside a store:
   harness (root agent): commands with exit codes (successful read-only
   inspections are skipped), `fail_to_pass` transitions, edits, subagent
   reports, ledger updates, the user's prompts and steers, register writes,
-  learnings, and, before every compaction, the transcript it summarizes.
-  Ids are `<session8>-<n>`, cited as `ep:<id>`.
+  learnings, skill uses, merges, upkeep, and, before every compaction, a
+  pointer to the exact messages it covers (`covers: {from, to}` in the
+  session log, the user's requests, the calls made, failures). Ids are
+  `<session8>-<n>`, cited as `ep:<id>`. A failed command also stores a
+  normalized error signature (`sig`, `sig_text`). An event given a
+  timestamp keeps it (imports, tests).
 - topic notes (`*.md`, `notes/*.md`): every Write/Edit/MultiEdit is stamped
   with frontmatter `updated` (harness clock), `sources` (re-hashed as
   `path@hash`), `derived_from`, `trust`, `status`. A note is `(stale?)` when
@@ -943,11 +947,25 @@ Inside a store:
   dormant; supported/refuted need evidence), `deadends.jsonl`,
   `claims.jsonl`, `conflicts.jsonl`, `decisions/NNNN-title.md` (Nygard;
   superseding rewrites only the old record's `Status:` line). JSONL files
-  are event logs folded on read.
+  are event logs folded on read. Claims are bitemporal: `ts` is when a
+  value was recorded, `observed_at` when its evidence was observed (the
+  newest cited episode's time or source file's mtime), `supersedes` the
+  value it replaced; every earlier value stays searchable.
+- feedback: the user's lessons (`#`, `/learn`, `meccha evolve --lesson`)
+  are `- text (YYYY-MM-DD)` rows of `notes/feedback.md` (`type:
+  feedback`). An old `.meccha/lessons.jsonl` is moved there once and
+  renamed `lessons.jsonl.migrated`.
+- `rollups/YYYY-MM.md`: monthly digests written by idle upkeep;
+  searchable, never listed in the view.
 - `inbox/`: subagents' Memory calls (and their note proposals) land here;
   the root merges them (`Memory action=merge_inbox`, `/memory inbox`,
   consolidation). A claim that disagrees with the recorded value becomes an
-  open `CONFLICT` entry, never last-write-wins.
+  open `CONFLICT` entry, never last-write-wins. Every merge is a `merge`
+  episode with its inputs, outputs and rule; `Memory action=unmerge
+  id=ep:…` reverses one by appending (old claim value back or the key
+  withdrawn, its conflicts closed, dead ends withdrawn, decisions marked
+  retracted, questions dormant, proposals back in the inbox).
+  `inbox/skills/<name>/SKILL.md` holds learned-skill proposals.
 - `INDEX.md`: the only file the model curates for the prompt. Capped at 120
   lines / 10,000 bytes (settings `memory.indexMaxLines`/`indexMaxBytes`);
   a write over the cap that grows the file is refused with "merge or drop".
@@ -964,20 +982,95 @@ Loaded view (system prompt, once per session, no timestamps): INDEX.md
 with flags appended to lines naming doubtful notes, then `### Open items`
 (open questions, open conflicts, accepted/proposed decision titles, pending
 inbox, doubtful notes, dead-end count; 12 per kind, `memory.viewPinned`),
-then `### Notes not in the index (most used first)` (8,
-`memory.viewNotes`). Falling out of the view never deletes anything.
+then `### Lessons from the user (notes/feedback.md; follow unless the user
+overrides them)` (the newest 30, `memory.viewFeedback`, within the index
+byte cap, with a count of older ones), then `### Notes not in the index
+(most used first)` (8, `memory.viewNotes`; dormant notes, rollups and
+feedback are not listed). Falling out of the view never deletes anything.
 
 Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
 built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
-registers, inbox and `.meccha/research/`, cached per file by size and
-mtime; `Memory` holds every register action in one schema.
+registers, inbox and `.meccha/research/`, plus the project's session logs
+with `scope: history`. Each file's documents and postings are cached by
+size and mtime (session logs are extended incrementally) and scoring walks
+the postings without copying the corpus. Long events and notes are indexed
+in chunks citing their record; the key field (id, path, title, register
+key) counts twice; a conservative suffix stem (`ing`, `ed`, `es`, `s`,
+ASCII only, four letters kept) joins inflections; learnings, dead ends,
+claims and fail→pass events are also found by the words of the events
+they cite. Superseded values and decisions rank at half weight, labelled
+`(superseded 2026-11-20 → "6543")`, unless the query looks back in time.
+Dates in the query (`2026-11`, `since 2026-12-01`, `before …`, `as of …`)
+or `since`/`until`/`as_of` filter by time; `as_of` returns the claim
+value current then. Hits scoring at least half the best are re-ranked by
+reciprocal rank fusion (k 60) with activation (note reads, recency;
+weight 0.25); near-duplicates (shingle Jaccard ≥ 0.8) fold into one hit
+with `(+N similar: ids)`. `Memory` holds every register action in one
+schema, including `unmerge` and `adopt_skill`. `History` (grep, show,
+sessions) reads the session logs: message n of a session is
+`h:<session8>:<n>`, a call's result `call:<tool_use_id>`; `show` returns
+the exact bytes, `grep` groups hits by the compaction that covered them
+and never inlines untrusted tool output. `CodeMap` ranks the project's
+definitions around a focus (files, identifiers): pure-Rust regex tags for
+Rust, Python, JS/TS, Go, Java/Kotlin/Scala/C#/Swift/Dart, C/C++, Ruby,
+PHP, shell, Lua, Elixir, Haskell and Zig, referencer→definer edges
+weighted as Aider's repo map, personalized PageRank, binary-searched to a
+token budget (default 1,024); tags are cached by size and mtime in
+`.meccha/cache/codemap.json`. No tree-sitter and no C toolchain.
+
+Just in time: rules with a `paths:` frontmatter no longer load at
+startup; they, and `MECCHA.md`/`AGENTS.md` in subdirectories below the
+working directory, are appended to the first tool result that touches a
+matching file (Read/Write/Edit paths, Grep/Glob paths, existing paths in a
+Bash command) as `[Instructions for src/db/ (src/db/MECCHA.md) — loaded
+because you touched src/db/pool.rs]`, once per agent session, and are
+re-attached after compaction. Opening a file a note lists in `sources:`
+adds `memory: notes/auth.md covers this file (Read it if it matters
+here)` with its flags, once. A failed command whose error signature (last
+error lines, paths cut to file names, numbers and hex masked) matches an
+earlier failure that was resolved adds one factual line, once per error
+per session: `Seen before: ep:a1b2c3d4-7 failed the same way (2026-11-02);
+it passed after ep:a1b2c3d4-9: $ cargo build --release`, or the dead end
+that cites it. Near matches use shingle similarity at
+`memory.recallSimilarity` (0.8). It states what the log shows and never
+advises.
 
 Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
 default on) and `/memory consolidate`. It merges the inbox, then asks the
 model for at most three learnings only when there are unconsolidated
 verified outcomes (a prompt or steer after the agent acted, or a
 fail→pass); each learning must cite one of them and goes to
-`notes/learnings.md`. Nothing new means no model call.
+`notes/learnings.md`. Nothing new means no model call. The prompt skips
+anything derivable from the code, git history or instruction files, and
+the harness drops a learning already contained in `MECCHA.md`/`AGENTS.md`
+(normalized). With `memory.disableOnExternalContext` (default off) a
+session that took in web or third-party content writes no learnings.
+
+Learned skills: `meccha evolve` and `/evolve` need a verified outcome in
+the session (a fail→pass, or a criterion the harness verified); without
+one they say so and make no model call. The skill is written as a
+proposal, `inbox/skills/<name>/SKILL.md` with `derived_from:` the evidence
+ids and the session's trust; `/memory adopt <name>` (the user) or `Memory
+action=adopt_skill` (the main agent, trusted proposals only) moves it to
+`.meccha/skills/`. Each Skill call is a `skill` episode; a learned skill
+unused for `memory.skillDormantSessions` (10) sessions leaves the prompt's
+skill list (the Skill tool still loads it).
+
+Subagent briefs: a fresh subagent's first message is the parent's brief
+plus `## Memory and code pointers for this task (harness, not the
+parent)`: the best trusted MemorySearch hits for the brief (ids and
+one-line snippets, about 1.5k tokens, hits under 30% of the best dropped)
+and, when the brief names files or identifiers the code map knows, a code
+map around them (about 1k tokens). Resumed subagents get nothing extra.
+
+Idle upkeep (daemon housekeeping, only while no mission agent runs, once
+a day per mission project, no model calls, proposals only): notes whose
+sources changed get an open question proposed; open questions that read
+alike get a proposal naming the pair; notes unread and unchanged for
+`memory.dormantAfterDays` (45), not in INDEX.md and not feedback, are
+marked `dormant:` (a later read wakes them); finished months get a
+rollup; the code map cache is warmed. A pass that did something is a
+`maintenance` episode.
 
 `/memory` shows everything that loads into every session in one picker:
 files (`MECCHA.md · project instructions · 12 lines`) and lessons
@@ -988,7 +1081,8 @@ session's prompt. Without a terminal it prints the same list.
 Subcommands: `/memory index` prints the views a new session loads,
 `/memory open` every register (open items first), `/memory search <words>`
 the MemorySearch results, `/memory consolidate` and `/memory inbox` run
-those steps and print one `✓` line with what changed.
+those steps and print one `✓` line with what changed (the inbox also lists
+learned-skill proposals), `/memory adopt [skill]` lists or adopts them.
 
 ## Phase 0 — speed
 
@@ -1027,14 +1121,41 @@ tool result tells the model exactly how to get more.
   prompt (`Message::prompt_text`).
 - **Observation masking.** When a request would pass 80% of the window,
   reproducible tool results (Read, Grep, Glob, Bash, BashOutput, edits,
-  web and MCP calls; never subagent reports, answers or skills) older than
-  the verbatim tail (a fifth of the window) and at least 600 characters
-  long become `[Output cleared to save context: Bash(command="cargo test")
-  returned 12,345 chars over 310 lines. Run the call again (or Read the
-  saved file) to see it. Full output: …]`. If that brings the request
-  under 60% of the window, nothing is summarized (notice: `Context trimmed
-  · cleared N old tool outputs`); otherwise the unmasked history is
-  summarized as before.
+  web and MCP calls; never subagent reports, answers, skills or a running
+  task's report) older than both the verbatim tail (a fifth of the window)
+  and the newest `memory.maskKeepToolUses` (3) calls, and at least 600
+  characters long, become `[Output cleared to save context:
+  Bash(command="cargo test") returned 12,345 chars over 310 lines.
+  History(action="show", id="call:toolu_…") shows exactly what it
+  returned; run it again only for the current state]` (file tools: Read
+  the file again for its current text, or History for what it showed
+  then). A pass must free at least `memory.maskMinFreeTokens` (default
+  max(5% of the window, min(4,000, 10%))) or it is not made, so the cache
+  is not broken for a little room. If it brings the request under 60% of
+  the window, nothing is summarized (`Context trimmed · cleared N old tool
+  outputs`). When the prompt cache has gone cold (idle past
+  `memory.cacheColdAfterSecs`: 3,600 s for a local server, 300 s hosted,
+  or a resumed session's first request) old outputs are cleared before the
+  request whatever the fill, since nothing cached is lost: `Context
+  trimmed · the prompt cache had expired, so N old tool outputs were
+  cleared for free`.
+- **Compaction shares the cache.** The summary request is the normal
+  request (same system prompt, same tools, same messages up to the cut)
+  with the instruction appended to the last user message inside
+  `<compaction_request>`, so the server reads the prefix from its cache;
+  it is used when it fits the window with room for the reply, otherwise
+  the transcript is flattened as before. Tiers terminate: a reply that
+  calls tools or a rejected request falls back to the flattened request,
+  an empty or over-budget summary is retried once as terse bullets
+  (budget half the summarized characters, 1,500–24,000), and a still-long
+  one is cut with `[summary cut to fit; the full history is in the session
+  log]`. The summary starts with a harness-written `## History` section
+  (`compaction N covers h:s8:a–b · failures … · user messages …`, carried
+  across compactions) so every earlier message stays addressable. After
+  compaction the files the summarized part read or edited (up to 5,
+  re-read now with a content hash, 20k characters each), the skills it
+  invoked, instructions loaded on demand and a small code map are attached
+  once in `<rehydrated_context>`, within 40% of the window.
 - **Truncation footers.** Cut-off output always ends with what was shown
   and the exact next call: `[showing lines 1–400 of 2,310; use offset=401
   to continue]` (Read), `[showing matching lines 1–200 of 3,140; use

@@ -21,28 +21,28 @@ fn memory_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "MemorySearch",
-            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (with every earlier value, marked superseded) and conflicts, and the research cache; scope history searches the full session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (2026-11, since 2026-12-01, as of 2026-11-02) or since/until/as_of narrow it in time. Search before redoing work, retrying an approach, or researching again.",
+            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (with superseded values) and conflicts, and the research cache; scope history: the session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (2026-11, since 2026-12-01, as of …) narrow it in time. Search before redoing work, retrying an approach, or researching again.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Words to look for."},
-                    "scope": {"type": "string", "enum": ["all", "notes", "episodes", "registers", "research", "history"], "description": "Limit the search (default all; history: the full session logs of this project)."},
+                    "scope": {"type": "string", "enum": ["all", "notes", "episodes", "registers", "research", "history"], "description": "Limit the search (default all)."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum results (default 8)."},
-                    "since": {"type": "string", "description": "Only entries from this date or time on (2026-12-01)."},
-                    "until": {"type": "string", "description": "Only entries up to this date or time."},
-                    "as_of": {"type": "string", "description": "What was true at this date or time: claims show the value then current."}
+                    "since": {"type": "string"},
+                    "until": {"type": "string"},
+                    "as_of": {"type": "string", "description": "What was true then."}
                 },
                 "required": ["query"]
             }),
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals; logged with what it wrote), unmerge (id of a logged merge, ep:…: puts its proposals back in the inbox and withdraws what it wrote), adopt_skill (name of a learned-skill proposal listed by merge_inbox), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals; logged), unmerge (id=ep:… of a merge: reverses it), adopt_skill (name of a learned-skill proposal), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "resolve", "propose", "merge_inbox", "unmerge", "adopt_skill", "list"]},
-                    "id": {"type": "string", "description": "Question or conflict id to update (q3, c1), or the merge to reverse (ep:…)."},
+                    "id": {"type": "string", "description": "Question or conflict id to update (q3, c1), or a merge (ep:…)."},
                     "text": {"type": "string", "description": "Question or proposal text."},
                     "state": {"type": "string", "enum": ["open", "under_test", "supported", "refuted", "dormant"]},
                     "evidence": {"type": "array", "items": {"type": "string"}, "description": "Evidence ids: ep:<event>, file:<path>, cmd:<command>#<exit>, a URL, or a register id."},
@@ -54,7 +54,7 @@ fn memory_defs() -> Vec<ToolDef> {
                     "consequences": {"type": "string"},
                     "supersedes": {"type": "integer", "minimum": 1},
                     "key": {"type": "string", "description": "Claim key, e.g. db.port."},
-                    "name": {"type": "string", "description": "Learned-skill proposal to adopt."},
+                    "name": {"type": "string"},
                     "value": {"type": "string"},
                     "sources": {"type": "array", "items": {"type": "string"}}
                 },

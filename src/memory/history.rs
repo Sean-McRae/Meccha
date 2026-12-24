@@ -584,18 +584,18 @@ pub fn sessions(logs: &[Log]) -> String {
 pub fn tool_def() -> crate::provider::ToolDef {
     crate::provider::ToolDef::new(
         "History",
-        "Read the exact, complete history of past and current sessions (nothing here was summarized away). Summaries and cleared tool outputs cite ids: h:<session>:<n> is message n of a session, call:<id> a tool call's result. Actions: grep (regex over every message, tool input and output; hits grouped by the compaction that summarized them), show (one id in full, or a range h:<s>:<a>-<b> one line per message), sessions (list this project's sessions). Read-only.",
+        "The exact messages of this project's sessions, nothing summarized away. Summaries and cleared outputs cite h:<session>:<n> (message n) and call:<id> (a tool result). grep: regex over messages, tool inputs and outputs; show: one id, or h:<s>:<a>-<b> one line each; sessions: list them.",
         serde_json::json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["grep", "show", "sessions"]},
-                "pattern": {"type": "string", "description": "grep: a regular expression (case-insensitive unless it has capitals)."},
-                "id": {"type": "string", "description": "show: h:<session>:<n>, h:<session>:<a>-<b>, or call:<tool_use_id>."},
-                "session": {"type": "string", "description": "grep: current (default), all, or a session id prefix."},
-                "since": {"type": "string", "description": "grep: only messages at or after this date/time (2026-12-01 or RFC 3339)."},
-                "until": {"type": "string", "description": "grep: only messages up to this date/time."},
-                "offset": {"type": "integer", "minimum": 0, "description": "grep: first match to show; show: first character to show."},
-                "limit": {"type": "integer", "minimum": 1, "description": "grep: matches per page (default 30); show: characters (default: the inline output limit)."}
+                "pattern": {"type": "string", "description": "Regex; case-insensitive unless it has capitals."},
+                "id": {"type": "string"},
+                "session": {"type": "string", "description": "current (default), all, or an id prefix."},
+                "since": {"type": "string", "description": "Date or time."},
+                "until": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0, "description": "grep: first match; show: first character."},
+                "limit": {"type": "integer", "minimum": 1}
             },
             "required": ["action"]
         }),
