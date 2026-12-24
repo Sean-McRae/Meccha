@@ -108,6 +108,7 @@ async fn sleep_s(s: f64) {
 /// `straight`, when there is no known position yet, or when the curve
 /// yields nothing (within 1 px). Always dispatches at least one
 /// `mouseMoved`; records the new position.
+#[allow(clippy::too_many_arguments)] // Pyris's `_move_to` signature, one to one
 pub async fn move_to(
     ctx: &ActionCtx,
     cdp: &super::super::cdp::CdpClient,
@@ -263,7 +264,7 @@ pub async fn mouse_up(
 
 /// `a + (b - a) * i / steps` with Python's typing (and ZeroDivisionError).
 fn lerp(a: PyNum, b: PyNum, i: i64, steps: i64) -> Result<PyNum, ActionError> {
-    b.sub(a).mul(PyNum::Int(i)).div(PyNum::Int(steps)).map(|d| a.add(d))
+    b.py_sub(a).py_mul(PyNum::Int(i)).py_div(PyNum::Int(steps)).map(|d| a.py_add(d))
 }
 
 /// pyris: `mouse_drag`: approach the start, press, then a WindMouse curve
@@ -372,7 +373,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
         .await?;
         let dirx = if ex.f() >= sx.f() { 1 } else { -1 };
         let diry = if ey.f() >= sy.f() { 1 } else { -1 };
-        let (mx, my) = (sx.add(PyNum::Int(dirx * 15)), sy.add(PyNum::Int(diry * 15)));
+        let (mx, my) = (sx.py_add(PyNum::Int(dirx * 15)), sy.py_add(PyNum::Int(diry * 15)));
         for i in 1..=3 {
             let px = lerp(sx, mx, i, 3)?;
             let py = lerp(sy, my, i, 3)?;
@@ -486,8 +487,8 @@ pub async fn mouse_wheel(ctx: &ActionCtx, x: PyNum, y: PyNum, dx: PyNum, dy: PyN
                 Ok((psid, _)) => {
                     if psid != sid {
                         target_sid = psid;
-                        tx = x.sub(bx.x);
-                        ty = y.sub(bx.y);
+                        tx = x.py_sub(bx.x);
+                        ty = y.py_sub(bx.y);
                         frame_id = Some(cand);
                     }
                 }

@@ -29,8 +29,8 @@ pub async fn touch_swipe(
     )
     .await?;
     for i in 1..=steps.max(2) {
-        let px = x1.add(x2.sub(x1).mul(PyNum::Int(i)).div(PyNum::Int(steps))?);
-        let py = y1.add(y2.sub(y1).mul(PyNum::Int(i)).div(PyNum::Int(steps))?);
+        let px = x1.py_add(x2.py_sub(x1).py_mul(PyNum::Int(i)).py_div(PyNum::Int(steps))?);
+        let py = y1.py_add(y2.py_sub(y1).py_mul(PyNum::Int(i)).py_div(PyNum::Int(steps))?);
         touch(
             &cdp,
             &sid,

@@ -25,8 +25,6 @@ struct Inner {
     mouse_pos: Option<(PyNum, PyNum)>,
     /// pyris: `_pyris_held_mods`: modifier bits held via `key_down`.
     held_mods: i64,
-    /// pyris: `make_tools`'s `_shot_seq` (one tool registry per /start).
-    shot_seq: u64,
 }
 
 /// The per-session raw input state.
@@ -73,12 +71,4 @@ pub fn set_held_mods(ctx: &ActionCtx, bits: i64) {
 /// The held modifiers of `instance` (for a daemon-side reader).
 pub fn held_mods_for(state: &DaemonState, instance: &Arc<BrowserInstance>) -> i64 {
     input_state(state).with(instance, |s| s.held_mods)
-}
-
-/// pyris: `_shot_seq['n'] += 1`, returning the new value.
-pub fn next_shot_seq(ctx: &ActionCtx) -> u64 {
-    input_state(&ctx.state).with(&ctx.instance, |s| {
-        s.shot_seq += 1;
-        s.shot_seq
-    })
 }

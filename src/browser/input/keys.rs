@@ -348,7 +348,7 @@ fn modifier_names(modifiers: Option<&Value>) -> Vec<String> {
 
 /// `min(max(float(v), 0.0), 1000.0) / 1000.0`: a millisecond param in s.
 fn ms_param(v: f64) -> f64 {
-    v.max(0.0).min(1000.0) / 1000.0
+    v.clamp(0.0, 1000.0) / 1000.0
 }
 
 async fn key_event_send(cdp: &CdpClient, sid: &str, p: &Map<String, Value>) -> Result<(), ActionError> {

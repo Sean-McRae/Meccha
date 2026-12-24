@@ -8,14 +8,21 @@
 //!   Pyris error string, the OOPIF frame-owner offset and the viewport clamp.
 //! - [`ensure_foreground`], [`main_viewport`], [`scroll_offset`]: exported
 //!   helpers the daemon side (WP7, WP4) also calls.
+//! - [`InputBoxResolver`], [`link_capture`]: `_resolve_target(index=N)` as
+//!   WP4's `/shot?clip_index=` and Set-of-Mark calibration use it, synthetic
+//!   indices included.
 
+use super::super::capture::{self, BoxResolver, CaptureLinks};
 use super::super::cdp::{CdpClient, CdpError};
+use super::super::daemon_state::DaemonState;
 use super::super::error::BrowserError;
 use super::super::session::Page;
 use super::super::traits::{ActionCtx, ActionError, EnhancedNode, IndexSource, SYNTHETIC_BASE};
 use super::frames::{frame_target, synthetic_entry};
 use super::num::PyNum;
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// pyris: `Target`: the aim point (`cx`, `cy`; clamped into the viewport for
 /// index and frame targets) and the element's true border box in viewport
@@ -47,8 +54,8 @@ impl BoxRect {
         Some(BoxRect {
             x: x0,
             y: y0,
-            w: x1.sub(x0),
-            h: y1.sub(y0),
+            w: x1.py_sub(x0),
+            h: y1.py_sub(y0),
         })
     }
 
@@ -324,6 +331,39 @@ pub async fn resolve_target_ctx(
     resolve_target(&ctx.page, ctx.index.as_ref(), index, x, y, frame_id, selector).await
 }
 
+/// pyris: `_resolve_target(session, index=N).box` for WP4's capture
+/// handlers: the element's true (unclamped) viewport border box `[x, y, w,
+/// h]`, scrolled into view first. Engine indices are measured exactly as
+/// the raw input actions measure them (OOPIF owner offset included);
+/// synthetic indices (>= 100000) go through `_frame_target`.
+pub struct InputBoxResolver {
+    pub index: Arc<dyn IndexSource>,
+}
+
+impl BoxResolver for InputBoxResolver {
+    fn resolve_index<'a>(&'a self, page: &'a Page, index: i64) -> BoxFuture<'a, Result<[f64; 4], ActionError>> {
+        Box::pin(async move {
+            let t = resolve_target(page, self.index.as_ref(), Some(index), None, None, None, None).await?;
+            // An index target always carries its box (`None` is raw x,y only).
+            let b = t.box_.ok_or_else(|| ActionError::new("AttributeError", "'NoneType' object has no attribute 'x'"))?;
+            Ok([b.x.f(), b.y.f(), b.w.f(), b.h.f()])
+        })
+    }
+}
+
+/// Set WP4's capture links with WP3's resolver: `links.resolver` is filled
+/// with an [`InputBoxResolver`] over `links.index` unless one is given. The
+/// control plane (WP7) calls this where it would call [`capture::link`],
+/// and again whenever the index source changes.
+pub fn link_capture(state: &DaemonState, mut links: CaptureLinks) {
+    if links.resolver.is_none() {
+        if let Some(index) = links.index.clone() {
+            links.resolver = Some(Arc::new(InputBoxResolver { index }));
+        }
+    }
+    capture::link(state, links);
+}
+
 fn gone(index: i64, e: &ActionError) -> ActionError {
     ActionError::value(format!(
         "element for index {index} is gone (detached since last /state): {}. Call /state to re-index.",
@@ -386,13 +426,13 @@ async fn index_target(page: &Page, index_src: &dyn IndexSource, index: i64) -> R
             }
             .await;
             if let Ok((ox, oy)) = offset {
-                bx.x = bx.x.add(ox);
-                bx.y = bx.y.add(oy);
+                bx.x = bx.x.py_add(ox);
+                bx.y = bx.y.py_add(oy);
             }
         }
     }
-    let cx = bx.x.add(bx.w.half());
-    let cy = bx.y.add(bx.h.half());
+    let cx = bx.x.py_add(bx.w.half());
+    let cy = bx.y.py_add(bx.h.half());
     let (vw, vh) = main_viewport(page).await?;
     Ok(Target {
         cx: PyNum::clamp_viewport(cx, vw - 1),

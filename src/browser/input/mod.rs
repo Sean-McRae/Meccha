@@ -11,11 +11,10 @@
 //! | [`frames`] | `_OOPIF_PROBE`, `_OOPIF_SESSIONS`, `_frame_world`, `frame_interactive`, `_synthetic_entry`, `_frame_target`, `_descendant_frame_ids`, `_frame_box`, `_deepest_frame_at`, `frame_act` |
 //! | [`focus`] | `_key_session`, `_FOCUS_SUMMARY_JS`, `_focus_summary`, `_key_landing_report` |
 //! | [`dialogs`] | `DIALOG_AUTO_ACCEPT`, `install_dialog_handler`, `reassert_dialog_handler`, `dialog_mode`, `resolve_dialog` |
-//! | [`actions`] | `make_tools`' 24 registry entries (`screenshot`/`evaluate` overrides, `batch`) |
+//! | [`actions`] | `make_tools`' 24 registry entries (`evaluate` override, `batch`; the `screenshot` slot is WP4's [`ScreenshotAction`](crate::browser::capture::shot::ScreenshotAction)) |
 //! | [`stealth_timer`] | `reset_stealth_timer`, `_report_stealth_delay` |
-//! | [`state`] | `_pyris_mouse_pos`, `_pyris_held_mods`, `_shot_seq` |
+//! | [`state`] | `_pyris_mouse_pos`, `_pyris_held_mods` |
 //! | [`num`] | Python int/float arithmetic for result text |
-//! | [`capture_hook`] | the seam to WP4 capture used by `screenshot` / `wait_for_visual_change` |
 
 pub mod keys;
 pub mod windmouse;
@@ -29,10 +28,8 @@ pub mod actions;
 pub mod stealth_timer;
 pub mod state;
 pub mod num;
-pub mod capture_hook;
 
 pub use actions::{pyris_actions, PyrisAction, PYRIS_ACTION_NAMES, WINDMOUSE_ACTIONS};
-pub use capture_hook::{set_capture_hook, CaptureHook};
 pub use dialogs::{
     clear_pending_dialog, closed_popup_messages, install_dialog_handler, last_dialog, pending_dialog,
     reassert_dialog_handler,
@@ -40,4 +37,4 @@ pub use dialogs::{
 pub use frames::{frame_act, frame_interactive, frame_world};
 pub use keys::valid_keys;
 pub use stealth_timer::{reset_stealth_timer, StealthAccumulator};
-pub use targeting::{ensure_foreground, main_viewport, resolve_target, scroll_offset, Target};
+pub use targeting::{ensure_foreground, link_capture, main_viewport, resolve_target, scroll_offset, InputBoxResolver, Target};

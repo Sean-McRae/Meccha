@@ -368,11 +368,11 @@ pub async fn frame_target(page: &Page, frame_id: &Value, selector: &Value) -> Re
         }
     };
     let (vx, vy) = (num_field(&v, "x")?, num_field(&v, "y")?);
-    let (x, y) = (fx.add(vx), fy.add(vy));
+    let (x, y) = (fx.py_add(vx), fy.py_add(vy));
     let (vw_, vh_) = (num_field(&v, "w")?, num_field(&v, "h")?);
     let bx = BoxRect {
-        x: fx.add(vx).sub(vw_.half()),
-        y: fy.add(vy).sub(vh_.half()),
+        x: fx.py_add(vx).py_sub(vw_.half()),
+        y: fy.py_add(vy).py_sub(vh_.half()),
         w: vw_,
         h: vh_,
     };
@@ -451,9 +451,9 @@ pub async fn deepest_frame_at(
         let Some(b) = frame_box(cdp, sid, &frame_id).await else {
             continue;
         };
-        let inside = b.x.le(x) && x.le(b.x.add(b.w)) && b.y.le(y) && y.le(b.y.add(b.h));
+        let inside = b.x.le(x) && x.le(b.x.py_add(b.w)) && b.y.le(y) && y.le(b.y.py_add(b.h));
         if inside {
-            let area = b.w.mul(b.h);
+            let area = b.w.py_mul(b.h);
             if best.as_ref().is_none_or(|(_, _, a, _)| area.lt(*a)) {
                 best = Some((frame_id, is_oopif, area, b));
             }

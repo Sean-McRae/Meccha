@@ -80,19 +80,19 @@ impl PyNum {
         }
     }
 
-    pub fn add(self, other: PyNum) -> PyNum {
+    pub fn py_add(self, other: PyNum) -> PyNum {
         self.arith(other, i64::checked_add, |a, b| a + b)
     }
-    pub fn sub(self, other: PyNum) -> PyNum {
+    pub fn py_sub(self, other: PyNum) -> PyNum {
         self.arith(other, i64::checked_sub, |a, b| a - b)
     }
-    pub fn mul(self, other: PyNum) -> PyNum {
+    pub fn py_mul(self, other: PyNum) -> PyNum {
         self.arith(other, i64::checked_mul, |a, b| a * b)
     }
 
     /// `a / b`: always a float; `ZeroDivisionError` like Python (`division
     /// by zero` for int / 0, `float division by zero` for float / 0).
-    pub fn div(self, other: PyNum) -> Result<PyNum, ActionError> {
+    pub fn py_div(self, other: PyNum) -> Result<PyNum, ActionError> {
         if other.f() == 0.0 {
             let msg = if self.is_int() && other.is_int() {
                 "division by zero"
@@ -191,13 +191,13 @@ mod tests {
     fn python_typing_rules() {
         let i = PyNum::Int(7);
         let f = PyNum::Float(2.5);
-        assert_eq!(i.add(PyNum::Int(1)), PyNum::Int(8));
-        assert_eq!(i.add(f), PyNum::Float(9.5));
+        assert_eq!(i.py_add(PyNum::Int(1)), PyNum::Int(8));
+        assert_eq!(i.py_add(f), PyNum::Float(9.5));
         assert_eq!(i.half(), PyNum::Float(3.5));
         assert_eq!(PyNum::Int(8).half().repr(), "4.0");
-        assert_eq!(PyNum::Int(1).div(PyNum::Int(0)).unwrap_err().to_string(), "ZeroDivisionError: division by zero");
+        assert_eq!(PyNum::Int(1).py_div(PyNum::Int(0)).unwrap_err().to_string(), "ZeroDivisionError: division by zero");
         assert_eq!(
-            PyNum::Float(1.0).div(PyNum::Int(0)).unwrap_err().message,
+            PyNum::Float(1.0).py_div(PyNum::Int(0)).unwrap_err().message,
             "float division by zero"
         );
         // First-wins ties.

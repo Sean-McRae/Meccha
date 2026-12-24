@@ -13,13 +13,12 @@ use super::frames::py_type as py_type_name;
 use super::super::traits::{
     ActDispatch, Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec, SYNTHETIC_BASE,
 };
-use super::capture_hook::capture_hook;
+use super::super::capture::{img, shot::ScreenshotAction};
 use super::dialogs::{note_dismissed_by_stop_loading, dialog_mode, resolve_dialog};
 use super::frames::synthetic_entry;
 use super::keys::{key_down, key_hold, key_press, key_up, type_paced};
 use super::mouse::{drag_native, mouse_click, mouse_down, mouse_drag, mouse_hold, mouse_move, mouse_up, mouse_wheel, TargetArgs};
 use super::num::PyNum;
-use super::state::next_shot_seq;
 use super::targeting::{main_viewport, node_for_index, resolve_target_ctx, scroll_offset, send};
 use super::touch::{touch_swipe, touch_tap};
 use futures_util::future::BoxFuture;
@@ -116,8 +115,8 @@ fn coerce(kind: ParamKind, name: &str, v: &Value) -> Result<Value, &'static str>
         (ParamKind::Str, _) => Err("Input should be a valid string"),
         (ParamKind::Bool, Value::Bool(_)) => Ok(v.clone()),
         (ParamKind::Bool, Value::Number(n)) => match n.as_f64() {
-            Some(f) if f == 0.0 => Ok(json!(false)),
-            Some(f) if f == 1.0 => Ok(json!(true)),
+            Some(0.0) => Ok(json!(false)),
+            Some(1.0) => Ok(json!(true)),
             _ => Err("Input should be a valid boolean"),
         },
         (ParamKind::Bool, Value::String(s)) => match s.to_lowercase().as_str() {
@@ -247,7 +246,8 @@ pub const STOP_LOADING_DESCRIPTION: &str = "Recover a wedged session WITHOUT res
 pub const STOP_LOADING_PARAMS: &[ParamSpec] = &[
 ];
 
-/// pyris: `screenshot`'s description, verbatim.
+/// pyris: `screenshot`'s description, verbatim (the slot is served by WP4's
+/// action; `registry_order_and_flags` checks it still matches).
 pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~30ms) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
 pub const SCREENSHOT_PARAMS: &[ParamSpec] = &[
     p("file_name", ParamKind::Str, true, Some("null")),
@@ -523,96 +523,8 @@ pub async fn stop_loading(ctx: &ActionCtx) -> Result<ActionResult, ActionError> 
 }
 
 // ---------------------------------------------------------------------------
-// screenshot
-
-/// `time.monotonic_ns()` (CLOCK_MONOTONIC, as CPython uses on Linux).
-pub fn monotonic_ns() -> u128 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime writes one timespec through a valid pointer.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    if rc != 0 {
-        return 0;
-    }
-    ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128
-}
-
-/// browser-use `FileSystem.sanitize_filename`: basename; a name without a
-/// dot is returned as is; else spaces become hyphens, anything but
-/// `[A-Za-z0-9_\-.()]` and CJK is dropped, hyphen runs collapse, leading and
-/// trailing `-`/`.` are stripped (empty becomes `file`), and the extension
-/// is lowercased.
-pub fn sanitize_filename(file_name: &str) -> String {
-    static INVALID: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_\-\.\(\)\x{4e00}-\x{9fff}]").unwrap());
-    static HYPHENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-{2,}").unwrap());
-    let base = file_name.rsplit('/').next().unwrap_or("");
-    let Some((name, ext)) = base.rsplit_once('.') else {
-        return base.to_string();
-    };
-    let name = name.replace(' ', "-");
-    let name = INVALID.replace_all(&name, "");
-    let name = HYPHENS.replace_all(&name, "-");
-    let name = name.trim_matches(|c| c == '-' || c == '.');
-    let name = if name.is_empty() { "file" } else { name };
-    format!("{name}.{}", ext.to_lowercase())
-}
-
-/// pyris: the `screenshot` override: ALWAYS persists a file (a
-/// collision-proof `screenshot_<monotonic_ns>_<n>.<ext>` when no name is
-/// given), served from the live frame store (a JPEG) when one is running,
-/// else a fresh capture. An explicitly named `.png` stays a real PNG.
-///
-/// Live frames come from [`FrameSource::frame_capture`](super::super::traits::FrameSource);
-/// the capture and the JPEG->PNG conversion go through the
-/// [`CaptureHook`](super::capture_hook::CaptureHook) (WP4). If the hook
-/// cannot convert a live JPEG for a `.png` name, a fresh lossless capture
-/// is saved instead (without the live-frame note).
-pub async fn screenshot(ctx: &ActionCtx, file_name: Option<&str>) -> Result<ActionResult, ActionError> {
-    let hook = capture_hook(&ctx.state);
-    let live = match &ctx.frames {
-        Some(f) => f.frame_capture().await,
-        None => None,
-    };
-    let mut note = String::new();
-    let want_png = file_name.is_some_and(|f| !f.is_empty() && f.to_lowercase().ends_with(".png"));
-    let mut bytes: Option<Vec<u8>> = None;
-    if let Some((data, stamp)) = live {
-        let age = stamp.get("age_ms").map(py_str).ok_or_else(|| ActionError::new("KeyError", "'age_ms'"))?;
-        if want_png {
-            if let Some(png) = hook.to_png_rgb(&data) {
-                note = format!(" (live frame, {age}ms old)");
-                bytes = Some(png);
-            }
-        } else {
-            note = format!(" (live frame, {age}ms old)");
-            bytes = Some(data);
-        }
-    }
-    let bytes = match bytes {
-        Some(b) => b,
-        None => hook.take_screenshot(ctx).await?,
-    };
-    let ext = if bytes.starts_with(&[0xff, 0xd8]) { "jpg" } else { "png" };
-    let mut name = match file_name.filter(|f| !f.is_empty()) {
-        Some(f) => f.to_string(),
-        None => format!("screenshot_{}_{}.{ext}", monotonic_ns(), next_shot_seq(ctx)),
-    };
-    let lower = name.to_lowercase();
-    if ![".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
-        name = format!("{name}.{ext}");
-    }
-    let name = sanitize_filename(&name);
-    std::fs::create_dir_all(&ctx.file_system_dir).map_err(|e| ActionError::new("OSError", e.to_string()))?;
-    let path = ctx.file_system_dir.join(&name);
-    std::fs::write(&path, &bytes).map_err(|e| ActionError::new("OSError", e.to_string()))?;
-    let path_s = path.display().to_string();
-    Ok(ActionResult {
-        extracted_content: Some(format!("Screenshot saved to {path_s}{note}")),
-        long_term_memory: Some(format!("Screenshot saved to {name}. Full path: {path_s}")),
-        attachments: vec![path_s],
-        ..Default::default()
-    })
-}
+// screenshot: WP4's [`ScreenshotAction`] fills this registry slot (see
+// [`pyris_actions`]).
 
 // ---------------------------------------------------------------------------
 // evaluate
@@ -814,8 +726,8 @@ pub async fn element_bounds(ctx: &ActionCtx, index: i64) -> Result<ActionResult,
         "y": b.y.to_json(),
         "w": b.w.to_json(),
         "h": b.h.to_json(),
-        "cx": b.x.add(b.w.half()).to_json(),
-        "cy": b.y.add(b.h.half()).to_json(),
+        "cx": b.x.py_add(b.w.half()).to_json(),
+        "cy": b.y.py_add(b.h.half()).to_json(),
         "frame_target_id": opt(node.as_ref().and_then(|n| n.target_id.as_ref())),
         "frame_id": match &entry {
             Some(e) => json!(e.frame_id),
@@ -827,6 +739,21 @@ pub async fn element_bounds(ctx: &ActionCtx, index: i64) -> Result<ActionResult,
         payload["selector"] = json!(e.selector);
     }
     Ok(ActionResult::content(py_json(&payload)))
+}
+
+/// Pyris's `_sample()` reduction: the capture decoded (WP4's Pillow-exact
+/// decoder) and converted to RGB, then each channel's mean over all pixels.
+fn mean_rgb(data: &[u8]) -> Result<[f64; 3], ActionError> {
+    let o = img::open(data).map_err(|e| ActionError::new(e.type_name, e.message))?;
+    let px = o.rgb();
+    let mut sum = [0f64; 3];
+    for p in px.data.chunks_exact(px.channels.max(1)) {
+        for (c, v) in sum.iter_mut().zip(p.iter()) {
+            *c += f64::from(*v);
+        }
+    }
+    let n = (u64::from(px.width) * u64::from(px.height)).max(1) as f64;
+    Ok(sum.map(|c| c / n))
 }
 
 /// pyris: `wait_for_visual_change`: block until the average color at a
@@ -868,18 +795,16 @@ pub async fn wait_for_visual_change(
     let (cdp, sid) = (ctx.page.cdp(), ctx.page.session_id());
     let (sx, sy) = scroll_offset(cdp, sid).await?;
     let clip = json!({
-        "x": PyNum::py_max(PyNum::Int(0), cx.sub(w.half())).add(sx).to_json(),
-        "y": PyNum::py_max(PyNum::Int(0), cy.sub(h.half())).add(sy).to_json(),
+        "x": PyNum::py_max(PyNum::Int(0), cx.py_sub(w.half())).py_add(sx).to_json(),
+        "y": PyNum::py_max(PyNum::Int(0), cy.py_sub(h.half())).py_add(sy).to_json(),
         "width": w.to_json(),
         "height": h.to_json(),
         "scale": 1,
     });
-    let hook = capture_hook(&ctx.state);
     let sample = || async {
         let r = send(cdp, "Page.captureScreenshot", json!({"format": "png", "clip": clip}), Some(sid)).await?;
         let png = super::super::cdp::decode_base64_field(&r, "data").map_err(|e| ActionError::new("KeyError", e))?;
-        hook.mean_rgb(&png)
-            .ok_or_else(|| ActionError::new("UnidentifiedImageError", "cannot identify image file"))
+        mean_rgb(&png)
     };
     let baseline = sample().await?;
     let start = Instant::now();
@@ -981,7 +906,6 @@ macro_rules! run_fn {
 
 run_fn!(run_viewport_size, |ctx, _a| viewport_size(ctx).await);
 run_fn!(run_stop_loading, |ctx, _a| stop_loading(ctx).await);
-run_fn!(run_screenshot, |ctx, a| screenshot(ctx, a.str("file_name")).await);
 run_fn!(run_evaluate, |ctx, a| evaluate(ctx, a.required_str("code")).await);
 run_fn!(run_element_bounds, |ctx, a| element_bounds(ctx, a.int("index").unwrap_or(0)).await);
 run_fn!(run_mouse_move, |ctx, a| {
@@ -1148,7 +1072,9 @@ pub fn pyris_actions() -> Vec<Arc<dyn Action>> {
     vec![
         entry("viewport_size", VIEWPORT_SIZE_DESCRIPTION, VIEWPORT_SIZE_PARAMS, run_viewport_size),
         entry("stop_loading", STOP_LOADING_DESCRIPTION, STOP_LOADING_PARAMS, run_stop_loading),
-        entry("screenshot", SCREENSHOT_DESCRIPTION, SCREENSHOT_PARAMS, run_screenshot),
+        // The built-in slot, filled by WP4's action (Pyris's override: same
+        // name, description and params).
+        Arc::new(ScreenshotAction),
         Arc::new(PyrisAction {
             name: "evaluate",
             description: EVALUATE_DESCRIPTION,
@@ -1227,6 +1153,10 @@ mod tests {
         assert_eq!(term, vec!["evaluate"]);
         assert!(VIEWPORT_SIZE_DESCRIPTION.starts_with("Report viewport size in pixels"));
         assert!(EVALUATE_DESCRIPTION.contains("not just \"Uncaught\""));
+        let shot = a.iter().find(|x| x.name() == "screenshot").unwrap();
+        assert_eq!(shot.description(), SCREENSHOT_DESCRIPTION);
+        let names = |p: &[ParamSpec]| p.iter().map(|p| (p.name, p.optional, p.default)).collect::<Vec<_>>();
+        assert_eq!(names(shot.params()), names(SCREENSHOT_PARAMS));
         let click: Vec<&str> = MOUSE_CLICK_PARAMS.iter().map(|p| p.name).collect();
         assert_eq!(
             click,
@@ -1247,16 +1177,6 @@ mod tests {
         let e = Args::new("mouse_click", MOUSE_CLICK_PARAMS, m(json!({"x": 5.5}))).err().unwrap();
         assert!(e.message.starts_with("Invalid parameters {'x': 5.5} for action mouse_click:"), "{e}");
         assert!(Args::new("key_press", KEY_PRESS_PARAMS, Map::new()).is_err());
-    }
-
-    #[test]
-    fn sanitize_like_browser_use() {
-        assert_eq!(sanitize_filename("my shot.PNG"), "my-shot.png");
-        assert_eq!(sanitize_filename("../x/a<b>c.jpg"), "abc.jpg");
-        assert_eq!(sanitize_filename("noext"), "noext");
-        assert_eq!(sanitize_filename("--.png"), "file.png");
-        assert_eq!(sanitize_filename("a  -- b.Jpeg"), "a-b.jpeg");
-        assert_eq!(sanitize_filename("截图.png"), "截图.png");
     }
 
     #[test]

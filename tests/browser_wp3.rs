@@ -1105,6 +1105,21 @@ async fn frames_keys_and_frame_act() {
     assert_eq!(b["selector"], "#btn");
     assert_eq!(b["frame_id"], json!(ofid));
     assert_eq!(b["frame_target_id"], Value::Null);
+    // WP4's /shot clip_index and marks resolve the same synthetic index
+    // through WP3's resolver once linked.
+    let links = meccha::browser::capture::CaptureLinks {
+        index: Some(rig.index.lock().unwrap().clone()),
+        ..Default::default()
+    };
+    let unlinked = links.resolver().unwrap();
+    let e = unlinked.resolve_index(&rig.page, 100000).await.unwrap_err();
+    assert!(e.message.contains("not linked"), "{e}");
+    input::link_capture(&rig.state, links);
+    let resolver = meccha::browser::capture::links(&rig.state).resolver().unwrap();
+    let bx = resolver.resolve_index(&rig.page, 100000).await.unwrap();
+    for (got, key) in bx.iter().zip(["x", "y", "w", "h"]) {
+        assert!((got - f(&b[key])).abs() < 0.5, "{bx:?} vs {b}");
+    }
     assert!((f(&b["x"]) - 72.0).abs() <= 3.0, "{b}");
     let e = rig.act("mouse_click", json!({"index": 100001})).await.unwrap_err();
     assert!(e.message.starts_with("stale synthetic index 100001: cross-origin frames were re-indexed"), "{e}");
@@ -1318,28 +1333,49 @@ async fn visual_change_screenshot_and_batch() {
     assert_eq!(r.long_term_memory.unwrap(), format!("Screenshot saved to {name}. Full path: {path}"));
     assert_eq!(r.attachments, vec![path.clone()]);
     let png = std::fs::read(&path).unwrap();
-    let (w, h, px) = input::capture_hook::png_to_rgb(&png).unwrap();
-    let at = |x: u32, y: u32| px[(y * w + x) as usize];
+    let px = meccha::browser::capture::img::open(&png).unwrap().rgb();
+    let (w, h) = (px.width, px.height);
+    let at = |x: u32, y: u32| {
+        let i = ((y * w + x) as usize) * px.channels;
+        [px.data[i], px.data[i + 1], px.data[i + 2]]
+    };
     assert_eq!(at(w / 2, h / 4), [0xd7, 0x26, 0x3d], "top half is #d7263d");
     assert_eq!(at(w / 2, h * 3 / 4), [0x1b, 0x98, 0xe0], "bottom half is #1b98e0");
     let r2 = rig.act("screenshot", json!({})).await.unwrap();
     assert!(r2.ends_with("_2.png") && r2 != text, "{r2}");
     let r3 = rig.act("screenshot", json!({"file_name": "My Shot"})).await.unwrap();
     assert!(r3.ends_with("/My-Shot.png"), "{r3}");
-    // A live frame (JPEG) is saved as is, with its age.
+    // A live frame (JPEG) is saved as is, with its age; an explicit .png
+    // name gets it re-encoded as a real PNG (WP4's action fills the slot).
+    let jpeg = {
+        let r = rig
+            .page
+            .send("Page.captureScreenshot", json!({"format": "jpeg", "quality": 80}))
+            .await
+            .unwrap();
+        meccha::browser::cdp::decode_base64_field(&r, "data").unwrap()
+    };
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
     *rig.frames.lock().unwrap() = Some(Arc::new(FakeFrames {
-        capture: Some((b"\xff\xd8\xff\xe0fake-jpeg".to_vec(), json!({"id": 3, "age_ms": 12, "source": "screencast"}))),
+        capture: Some((jpeg.clone(), json!({"id": 3, "age_ms": 12, "source": "screencast"}))),
         ..Default::default()
     }));
     let r4 = rig.act("screenshot", json!({})).await.unwrap();
     assert!(r4.ends_with(".jpg (live frame, 12ms old)"), "{r4}");
     let p4 = r4.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
-    assert_eq!(std::fs::read(p4).unwrap(), b"\xff\xd8\xff\xe0fake-jpeg");
-    // Explicit .png with a live JPEG and no WP4 converter: a fresh PNG.
+    assert_eq!(std::fs::read(p4).unwrap(), jpeg);
     let r5 = rig.act("screenshot", json!({"file_name": "frame.png"})).await.unwrap();
-    assert!(r5.ends_with("/frame.png"), "{r5}");
-    let p5 = r5.strip_prefix("Screenshot saved to ").unwrap();
-    assert!(std::fs::read(p5).unwrap().starts_with(b"\x89PNG"));
+    assert!(r5.ends_with("/frame.png (live frame, 12ms old)"), "{r5}");
+    let p5 = r5.strip_prefix("Screenshot saved to ").unwrap().trim_end_matches(" (live frame, 12ms old)");
+    let png5 = std::fs::read(p5).unwrap();
+    assert!(png5.starts_with(b"\x89PNG"));
+    let top = meccha::browser::capture::img::open(&png5).unwrap().rgb();
+    let i = (((top.height / 4) * top.width + top.width / 2) as usize) * top.channels;
+    let near = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 8;
+    assert!(
+        near(top.data[i], 0xd7) && near(top.data[i + 1], 0x26) && near(top.data[i + 2], 0x3d),
+        "the re-encoded PNG is the live frame's pixels"
+    );
     *rig.frames.lock().unwrap() = None;
 
     // -- batch (test_batch_action)
