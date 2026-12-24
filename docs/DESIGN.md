@@ -983,7 +983,8 @@ Three stores, loaded global → project → local; where they disagree the
 project (and the code) wins:
 
 - global `<config dir>/memory/` (`MECCHA_CONFIG_DIR` honoured): user
-  preferences and machine facts only;
+  preferences and machine facts only, plus `fieldnotes/` (domain knowledge
+  from research, written by the FieldNotes tool; see Research);
 - project `.meccha/memory/`;
 - local `.meccha/memory.local/` (personal).
 
@@ -1121,11 +1122,90 @@ tool result tells the model exactly how to get more.
 
 WebSearch and WebFetch (`src/tools/web.rs`) do the deterministic work of
 research in Rust so every model, however slow, gets the same help
-(`src/research/`). Research runs inline by default; the prompt names the
-value-of-information triggers (unfamiliar API, crate or version; the same
-error after one failed fix; latest or current; choosing between libraries),
-says to check local sources first, and asks each research step to name the
-plan step it changes or say "no change".
+(`src/research/`). Research runs inline by default; each research step names
+the plan step it changes or says "no change".
+
+### Researcher stance
+
+The system prompt's `# Research like a scientist` section (about 2 KB, in
+the cached prefix; `context::tests` holds it to 2,200 bytes and the bare
+default prompt to 16,500) makes research the agent's normal way of closing
+gaps, in proportion:
+
+- Gaps are normal; the internet, the machine and subagents close them. Never
+  guess or settle for a shallower approach because something is unfamiliar.
+- Decide fast. Familiar, small or local work needs no research. Triggers are
+  observable signals, not felt confidence: an unfamiliar domain, API, tool or
+  version; exact numbers, dates or niche facts; the same error after one
+  failed fix; "latest" or "current"; a choice between approaches; novel
+  work; the model's own hedging. Local sources first (repo, lockfiles, docs,
+  MemorySearch, FieldNotes). Effort tiers: a lookup takes a few searches, a
+  comparison about ten, novel work as many as it needs; stop when more
+  reading stops changing the answer.
+- Unfamiliar or novel work: start from the closest solved instance (a paper,
+  a prior fix, a reference implementation), survey prior art, read the best
+  primary sources in full, reproduce a known result, find where that work
+  left off, then extend, combine or adapt it.
+- A claim counts once a real check backs it (a test, a reproduced crash, a
+  measurement). Build on and credit prior work; search before calling
+  anything new.
+- When research taught something reusable about a domain, record it with
+  FieldNotes before finishing; when a capability keeps missing, build it (a
+  script, a tool, a skill in `.meccha/skills/`).
+
+No gate enforces any of this: the harness adds no research triggers,
+detectors or nudges. Every subagent's prompt gets one line of the same
+stance (`context::SUBAGENT_RESEARCH_NOTE`: research instead of guessing,
+build on prior work, report sources and where it left off), which reaches
+org workers, brainstorm generators and investigators. The researcher
+subagent runs the loop on one question and returns the answer, the plan step
+it changes, findings as `claim — "quote" — URL`, where prior work left off
+and the most promising extensions, caveats and open questions; it has
+FieldNotes. The security auditor starts from seeds: advisories, past bugs
+and their fix commits, sibling code paths. Sources and ranking:
+`~/src-ref/wave3/researcher.md`.
+
+### Research playbook
+
+The `research` skill ships in the binary (`src/skills/research.md`, embedded
+with `include_str!`; listed as `- research (built in): …`, loaded under
+`--bare` too, replaced by any skill file named `research`). It is
+model-invocable (`Skill research`) and is what `/research <question>` runs,
+with the question and the report format. Sections: start from what is known
+(recall, gaps, query shape and subagent briefs), bootstrap the domain
+(vocabulary, closest solved instance, primary sources, source red flags, a
+working toolchain), map the literature (backward and forward references;
+supported, contradicted and no-evidence kept apart; a stop rule), replicate
+then extend (top-down plan, a known result with its hit rate, cheap
+iterations, where prior work stops, extension and combination, the model
+writing inputs for classical tools), a hypothesis log on the Memory
+question and dead-end registers (checks the agent did not write for the
+occasion, never weakened; three hypotheses when stuck), novelty checks by
+purpose, mechanism and evaluation, domain starting points (security, games
+and 3D, ML, systems, math), field notes, building missing capabilities
+(`{skills_dir}` is filled with the user's skills directory), and reporting.
+
+### Field notes
+
+`src/fieldnotes.rs` and the `FieldNotes` tool (record, search, read, list;
+no approval needed, like Memory) keep what research learned about a domain
+across projects: `<config dir>/memory/fieldnotes/<domain>/<topic>.md`, keys
+slugged (`V8 JIT / type confusion` → `v8-jit-type-confusion`, at most 48
+characters). A file has the memory store's note frontmatter (`domain`,
+`topic`, `summary`, `updated`, `sources` with URLs only, `trust`, `status`)
+and one `## YYYY-MM-DD` section per record ending in `Sources: …` (every
+source; at least one is required). A URL source or a tainted session makes
+the note `untrusted`; search and read return untrusted text inside
+`<untrusted-data>` and taint the session. A topic is capped at 12,000
+bytes; past it, record asks for a condensed rewrite (`replace=true`).
+Search is BM25 over sections (`fieldnote:<domain>/<topic>#n`), optionally by
+domain. Because the files are store notes, MemorySearch already finds them
+(`global:note:fieldnotes/…`). The prompt's memory part gets a
+`## Field notes (<dir>)` map of domains and their topics (8 per domain,
+1,500 bytes; nothing when there are none), without dates, so it stays
+byte-stable. TODO after the memory rework merges: a `fieldnote` kind in
+MemorySearch via `fieldnotes::documents`, and the global view skipping
+`fieldnotes/` (it can list them among notes not in the index today).
 
 - **Search backends.** A configured SearXNG instance or keyed API (Brave,
   Tavily, Exa) goes first, then the keyless chain Bing RSS, DuckDuckGo HTML,
