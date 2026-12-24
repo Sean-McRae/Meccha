@@ -1,15 +1,319 @@
-//! WP7 Control plane (spec Part A; Part C §8c-§8d, §11; Part G Part 5). Composes `dispatch::Router` from every package's handlers.
+//! WP7 Control plane (spec Part A; Part C §8c-§8d, §11; Part G Part 5):
+//! `/start`, `/act`, `/stop`, the owner lock, `bounded_read`, memory and
+//! history, and the composition of every package's handlers into one
+//! [`Router`] ([`compose`]).
 //!
-//! Stub module: declared by the WP0 core so parallel branches only edit
-//! their own files.
+//! # How the other packages plug in
+//!
+//! Routes: each package installs its handlers on the router from its own
+//! module; [`compose`] calls those installers (the commented lines there are
+//! where WP1-WP6 land) and then wraps every route: `bounded_read` for the
+//! routes Pyris bounds, panic and "raised" handling for the rest, and the
+//! owner lock in front of everything.
+//!
+//! Everything else the control plane needs from another package is a hook
+//! on [`Wiring`] (per daemon, `state.ext::<Wiring>()`), empty until the
+//! package sets it. Each hook names the Pyris function it stands for:
+//!
+//! | Hook | Pyris | Package |
+//! |---|---|---|
+//! | [`Wiring::add_action_source`] / [`Wiring::set_registry_builder`] | `make_tools` (registry at /start) | WP2, WP3 |
+//! | [`Wiring::set_frame_act`] | `frame_act` | WP3 |
+//! | [`Wiring::set_index`] | `session._pyris_frame_index`, `get_element_by_index` | WP1 |
+//! | [`Wiring::set_frames`] | the pushed-frame store | WP5 |
+//! | [`Wiring::set_stealth_scope`] | `reset_stealth_timer` | WP3 |
+//! | [`Wiring::add_before_dispatch`] | `ensure_foreground` | WP3 |
+//! | [`Wiring::add_after_dispatch`] | `_screencast_retarget` | WP5 |
+//! | [`Wiring::add_teardown`] | `_teardown_screencast` (and the HAR flush) | WP5, WP6 |
+//! | [`Wiring::add_on_start`] | console capture, `install_dialog_handler`, HAR | WP6, WP3 |
+//! | [`Wiring::set_dialog`] | `_pyris_pending_dialog` | WP3 |
+//! | [`Wiring::set_keys`] | `valid_keys` | WP3 |
+//! | [`Wiring::set_stream_client`] | the `stream_client` recipe | WP5 |
+//! | [`Wiring::set_stream_op`] | `/stream` ops for the in-process tool | WP5 |
+//! | [`Wiring::set_ws_handler`] | `/screencast`, `/stream` upgrades over HTTP | WP5 |
 
-pub mod start;
 pub mod act;
-pub mod lock;
 pub mod bounded;
-pub mod memory;
-pub mod history;
-pub mod signals;
-pub mod stop;
 pub mod docs;
+pub mod history;
 pub mod http;
+pub mod lock;
+pub mod memory;
+pub mod signals;
+pub mod start;
+pub mod stop;
+#[cfg(test)]
+mod live_tests;
+#[cfg(test)]
+pub(crate) mod testkit;
+
+use super::daemon_state::DaemonState;
+use super::dispatch::{handler, Request, Response, Router, ROUTES};
+use super::session::BrowserInstance;
+use super::traits::{Action, ActionCtx, ActionError, ActionResult, FrameSource, IndexSource};
+use futures_util::future::BoxFuture;
+use serde_json::{Map, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+pub use act::{dispatcher, ActionRegistry, SimpleRegistry};
+
+/// A source of registry actions (WP2 builtins first, then WP3's Pyris
+/// actions, which replace same-named builtins in place).
+pub type ActionSource = Arc<dyn Fn() -> Vec<Arc<dyn Action>> + Send + Sync>;
+/// Builds the session's registry (Pyris `make_tools`) from the sources.
+pub type RegistryBuilder = Arc<dyn Fn(&[ActionSource]) -> Arc<dyn ActionRegistry> + Send + Sync>;
+/// pyris: `frame_act(session, name, params)`.
+pub type FrameAct =
+    Arc<dyn Fn(ActionCtx, String, Map<String, Value>) -> BoxFuture<'static, Result<ActionResult, ActionError>> + Send + Sync>;
+/// The last `/state`'s index for this daemon.
+pub type IndexProvider = Arc<dyn Fn(&Arc<DaemonState>) -> Arc<dyn IndexSource> + Send + Sync>;
+/// The pushed-frame store, when one is running.
+pub type FramesProvider = Arc<dyn Fn(&Arc<DaemonState>) -> Option<Arc<dyn FrameSource>> + Send + Sync>;
+/// pyris: `reset_stealth_timer`: run the future inside a fresh stealth
+/// accumulator and return the intentional delay it reported, in seconds.
+pub type StealthScope = Arc<dyn Fn(BoxFuture<'static, ()>) -> BoxFuture<'static, f64> + Send + Sync>;
+/// A best-effort step over the live daemon.
+pub type SessionHook = Arc<dyn Fn(Arc<DaemonState>) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Run after a successful launch: `(state, browser, har path)`.
+pub type StartHook = Arc<dyn Fn(Arc<DaemonState>, Arc<BrowserInstance>, Option<String>) -> BoxFuture<'static, ()> + Send + Sync>;
+/// pyris: `valid_keys`.
+pub type KeysFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// The `stream_client` text: `(host of the HTTP listener if any, owner)`.
+pub type StreamClientFn = Arc<dyn Fn(Option<&str>, &str) -> String + Send + Sync>;
+/// One `/stream` op for an in-process caller: `(state, client id, message
+/// {op, ...params})` -> the reply the socket would send.
+pub type StreamOpFn = Arc<dyn Fn(Arc<DaemonState>, String, Value) -> BoxFuture<'static, Value> + Send + Sync>;
+
+/// WP3's pending-dialog state, as /act's staleness rule needs it.
+#[derive(Clone)]
+pub struct DialogHooks {
+    /// `session._pyris_pending_dialog is not None`.
+    pub pending: Arc<dyn Fn(&DaemonState) -> bool + Send + Sync>,
+    /// `session._pyris_pending_dialog = None`.
+    pub clear: Arc<dyn Fn(&DaemonState) + Send + Sync>,
+}
+
+/// The hooks other packages set on the control plane (see the module docs).
+#[derive(Default)]
+pub struct Wiring {
+    action_sources: Mutex<Vec<ActionSource>>,
+    registry_builder: Mutex<Option<RegistryBuilder>>,
+    frame_act: Mutex<Option<FrameAct>>,
+    index: Mutex<Option<IndexProvider>>,
+    frames: Mutex<Option<FramesProvider>>,
+    stealth_scope: Mutex<Option<StealthScope>>,
+    before_dispatch: Mutex<Vec<SessionHook>>,
+    after_dispatch: Mutex<Vec<SessionHook>>,
+    teardown: Mutex<Vec<SessionHook>>,
+    on_start: Mutex<Vec<StartHook>>,
+    dialog: Mutex<Option<DialogHooks>>,
+    keys: Mutex<Option<KeysFn>>,
+    stream_client: Mutex<Option<StreamClientFn>>,
+    stream_op: Mutex<Option<StreamOpFn>>,
+    ws: Mutex<Option<http::WsHandler>>,
+}
+
+macro_rules! getter {
+    ($get:ident, $set:ident, $field:ident, $t:ty) => {
+        pub fn $set(&self, v: $t) {
+            *self.$field.lock().unwrap() = Some(v);
+        }
+        pub fn $get(&self) -> Option<$t> {
+            self.$field.lock().unwrap().clone()
+        }
+    };
+}
+
+macro_rules! list {
+    ($get:ident, $add:ident, $field:ident, $t:ty) => {
+        pub fn $add(&self, v: $t) {
+            self.$field.lock().unwrap().push(v);
+        }
+        pub fn $get(&self) -> Vec<$t> {
+            self.$field.lock().unwrap().clone()
+        }
+    };
+}
+
+impl Wiring {
+    list!(action_sources, add_action_source, action_sources, ActionSource);
+    list!(before_dispatch, add_before_dispatch, before_dispatch, SessionHook);
+    list!(after_dispatch, add_after_dispatch, after_dispatch, SessionHook);
+    list!(teardown, add_teardown, teardown, SessionHook);
+    list!(on_start, add_on_start, on_start, StartHook);
+    getter!(registry_builder, set_registry_builder, registry_builder, RegistryBuilder);
+    getter!(frame_act, set_frame_act, frame_act, FrameAct);
+    getter!(index_provider, set_index, index, IndexProvider);
+    getter!(frames_provider, set_frames, frames, FramesProvider);
+    getter!(stealth_scope, set_stealth_scope, stealth_scope, StealthScope);
+    getter!(dialog, set_dialog, dialog, DialogHooks);
+    getter!(keys, set_keys, keys, KeysFn);
+    getter!(stream_client, set_stream_client, stream_client, StreamClientFn);
+    getter!(stream_op, set_stream_op, stream_op, StreamOpFn);
+    getter!(ws_handler, set_ws_handler, ws, http::WsHandler);
+
+    /// The session registry from the sources (Pyris `make_tools`).
+    pub fn build_registry(&self) -> Arc<dyn ActionRegistry> {
+        let sources = self.action_sources();
+        match self.registry_builder() {
+            Some(b) => b(&sources),
+            None => Arc::new(SimpleRegistry::from_sources(&sources)),
+        }
+    }
+
+    /// The index of the last `/state` (empty until WP1 is wired).
+    pub fn index(&self, state: &Arc<DaemonState>) -> Arc<dyn IndexSource> {
+        match self.index_provider() {
+            Some(p) => p(state),
+            None => Arc::new(super::traits::FakeIndex::default()),
+        }
+    }
+
+    pub fn frames(&self, state: &Arc<DaemonState>) -> Option<Arc<dyn FrameSource>> {
+        self.frames_provider().and_then(|p| p(state))
+    }
+}
+
+/// Run `fut` inside the stealth accumulator (if one is wired): its output
+/// and the intentional delay it reported, in seconds.
+pub async fn with_stealth<T, F>(w: &Wiring, fut: F) -> (T, f64)
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    match w.stealth_scope() {
+        None => (fut.await, 0.0),
+        Some(scope) => {
+            let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+            let s2 = slot.clone();
+            let secs = scope(Box::pin(async move {
+                let v = fut.await;
+                *s2.lock().unwrap() = Some(v);
+            }))
+            .await;
+            let v = slot.lock().unwrap().take();
+            match v {
+                Some(v) => (v, secs),
+                // The scope must run the future to completion.
+                None => panic!("stealth scope dropped the future it was given"),
+            }
+        }
+    }
+}
+
+/// How this daemon names the temporary profiles it creates.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProfileNaming {
+    /// In-process (the Meccha tool): the core's per-process directories
+    /// (`browser-use-user-data-dir-meccha-<pid>-…`), swept by pid liveness,
+    /// so many Meccha processes can share a machine.
+    #[default]
+    Process,
+    /// The loopback daemon on a port: Pyris's port-scoped marker
+    /// `browser-use-user-data-dir-pyris-<PORT>-` and its startup sweep.
+    Port(u16),
+}
+
+/// WP7's own per-daemon state (`state.ext::<ControlState>()`).
+#[derive(Default)]
+pub struct ControlState {
+    /// `S['tools']`: the registry built by the last successful /start.
+    pub tools: RwLock<Option<Arc<dyn ActionRegistry>>>,
+    /// `host:port` of the loopback listener (the contract's `stream_client`).
+    pub listen_host: Mutex<Option<String>>,
+    pub naming: Mutex<ProfileNaming>,
+    /// Pyris `PROJECT_DIR` (the upload allowlist's second root): the agent's
+    /// working directory in the tool, the current directory over HTTP.
+    pub project_dir: Mutex<Option<PathBuf>>,
+}
+
+impl ControlState {
+    pub fn tools(&self) -> Option<Arc<dyn ActionRegistry>> {
+        self.tools.read().unwrap().clone()
+    }
+}
+
+/// Install WP7's own routes.
+pub fn install(r: &mut Router) {
+    r.set("POST", "/start", handler(start::start));
+    r.set("POST", "/act", handler(act::act));
+    r.set("POST", "/observer_note", handler(act::observer_note));
+    r.set("POST", "/handoff", handler(lock::handoff));
+    r.set("POST", "/heartbeat", handler(lock::heartbeat));
+    r.set("GET", "/memory", handler(memory::memory));
+    r.set("POST", "/memory", handler(memory::memory));
+    r.set("GET", "/history", handler(history::history));
+    r.set("POST", "/stop", handler(stop::stop));
+}
+
+/// The full daemon router: WP7's routes, every package's routes as they
+/// land (501 stubs until then), Pyris's `bounded_read` on the routes it
+/// bounds, and the owner lock in front.
+pub fn compose() -> Router {
+    let mut r = Router::with_stubs();
+    install(&mut r);
+    // The other packages' routes plug in here as they merge, e.g.:
+    //   crate::browser::dom::install(&mut r);      // WP1: GET /state
+    //   crate::browser::capture::install(&mut r);  // WP4: /shot /decode /diff /align
+    //   crate::browser::stream::install(&mut r);   // WP5: /screencast /stream
+    //   crate::browser::net::install(&mut r);      // WP6: /apis /downloads /console /fetch
+    //   crate::browser::pages::install(&mut r);    // WP6: /js /tabs /frames /focus
+    wrap_routes(&mut r);
+    r.set_middleware(lock::middleware());
+    r
+}
+
+/// Wrap every installed handler: `bounded_read` where Pyris bounds the
+/// route; otherwise a handler that raised (or panicked) becomes aiohttp's
+/// HTML 500, as an exception escaping a Pyris handler does.
+pub fn wrap_routes(r: &mut Router) {
+    let inner = r.clone();
+    for route in ROUTES {
+        let inner = inner.clone();
+        let bounded = route.bounded_read;
+        let route = *route;
+        r.set(
+            route.method,
+            route.path,
+            handler(move |st: Arc<DaemonState>, req: Request| {
+                let inner = inner.clone();
+                async move {
+                    if bounded {
+                        bounded::bounded_read(st, req, move |st, req| {
+                            Box::pin(async move { inner.dispatch(st, req).await })
+                        })
+                        .await
+                    } else {
+                        bounded::unbounded(st, req, move |st, req| {
+                            Box::pin(async move { inner.dispatch(st, req).await })
+                        })
+                        .await
+                    }
+                }
+            }),
+        );
+        let _ = route;
+    }
+}
+
+/// A daemon over `state` with the composed router: what the Meccha tool
+/// and the HTTP listener both drive.
+#[derive(Clone)]
+pub struct Daemon {
+    pub state: Arc<DaemonState>,
+    pub router: Router,
+}
+
+impl Daemon {
+    pub fn new(state: Arc<DaemonState>) -> Self {
+        Daemon {
+            state,
+            router: compose(),
+        }
+    }
+
+    pub async fn call(&self, req: Request) -> Response {
+        self.router.dispatch(self.state.clone(), req).await
+    }
+}

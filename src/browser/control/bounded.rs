@@ -1,3 +1,269 @@
-//! `bounded_read(handler)`: 25 s, `best_effort_stop_loading` (Page.stopLoading + Runtime.terminateExecution), the 504 body.
+//! `bounded_read` (Part A §4, Part C §9): every read endpoint answers
+//! within `?timeout=` seconds (default 25) with a JSON 504, and any failure
+//! is a JSON 500, both after an automatic `stop_loading` so a jammed page
+//! does not wedge every later route.
 //!
-//! TODO(WP7): not implemented yet.
+//! A handler signals "Pyris's handler would have raised here" by returning
+//! [`raised`]; under `bounded_read` that becomes Pyris's JSON 500, on other
+//! routes aiohttp's HTML 500 (see [`unbounded`]). A panic counts the same.
+
+use super::super::daemon_state::DaemonState;
+use super::super::dispatch::{Body, Request, Response};
+use super::super::pyfmt::{py_float, py_round};
+use super::super::traits::ActionError;
+use super::act::dead_browser_note;
+use super::signals::log_latency;
+use super::{with_stealth, Wiring};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The JSON key a [`raised`] response carries its exception under.
+pub const RAISED_KEY: &str = "__raised__";
+
+/// pyris: `DEFAULT_READ_TIMEOUT` (`PYRIS_READ_TIMEOUT`, default 25).
+pub fn default_read_timeout() -> f64 {
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(|| env_f64("PYRIS_READ_TIMEOUT", 25.0))
+}
+
+/// pyris: `STATE_SUBSTEP_TIMEOUT` (`PYRIS_STATE_SUBSTEP_TIMEOUT`, default 2).
+pub fn state_substep_timeout() -> f64 {
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(|| env_f64("PYRIS_STATE_SUBSTEP_TIMEOUT", 2.0))
+}
+
+pub(crate) fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| py_float(&Value::String(v)))
+        .unwrap_or(default)
+}
+
+/// What a handler returns where its Pyris original raised `e`.
+pub fn raised(e: impl Into<ActionError>) -> Response {
+    let e = e.into();
+    Response::json(
+        500,
+        json!({"ok": false, RAISED_KEY: {"type": e.type_name, "message": e.message}}),
+    )
+}
+
+/// The exception a [`raised`] response carries.
+pub fn raised_error(resp: &Response) -> Option<ActionError> {
+    if resp.status != 500 {
+        return None;
+    }
+    let v = resp.json_value()?.get(RAISED_KEY)?;
+    Some(ActionError::new(
+        v.get("type").and_then(Value::as_str).unwrap_or("Exception"),
+        v.get("message").and_then(Value::as_str).unwrap_or(""),
+    ))
+}
+
+/// A bound in seconds as a sleep: `None` for no bound (`inf`, `nan`).
+pub(crate) fn bound(t: f64) -> Option<Duration> {
+    if t.is_finite() {
+        Some(Duration::from_secs_f64(t.max(0.0)))
+    } else {
+        None
+    }
+}
+
+/// Run `fut` under an optional deadline, on the caller's task (so task
+/// locals such as the stealth accumulator reach it). `Err(None)` is the
+/// deadline (the future is dropped, as `wait_for` cancels), `Err(Some(msg))`
+/// a panic.
+pub(crate) async fn run_bounded<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+    limit: Option<Duration>,
+) -> Result<T, Option<String>> {
+    use futures_util::FutureExt;
+    let fut = std::panic::AssertUnwindSafe(fut).catch_unwind();
+    let joined = match limit {
+        Some(d) => match tokio::time::timeout(d, fut).await {
+            Ok(j) => j,
+            Err(_) => return Err(None),
+        },
+        None => fut.await,
+    };
+    joined.map_err(|p| {
+        Some(
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "handler panicked".into()),
+        )
+    })
+}
+
+/// pyris: `_best_effort_stop_loading`: `Page.stopLoading` then
+/// `Runtime.terminateExecution` on the focused tab, each bounded at 5 s,
+/// never failing.
+pub async fn best_effort_stop_loading(state: &DaemonState) {
+    let Some(inst) = state.instance() else {
+        return;
+    };
+    let five = Duration::from_secs(5);
+    let Ok(Ok(page)) = tokio::time::timeout(five, inst.focused_page()).await else {
+        return;
+    };
+    let _ = page.send_timeout("Page.stopLoading", json!({}), five).await;
+    let _ = page.send_timeout("Runtime.terminateExecution", json!({}), five).await;
+}
+
+/// The 504 body (`{t:.0f}` rounds half to even; the dashes are U+2014).
+pub fn timeout_body(method: &str, path: &str, t: f64) -> Value {
+    let secs = if t.is_finite() { format!("{:.0}", py_round(t, 0)) } else { format!("{t}") };
+    json!({"ok": false, "error": "timeout",
+           "message": format!(
+               "{method} {path} exceeded {secs}s \u{2014} the browser was likely blocked by an in-flight \
+                navigation to an unresponsive page, or by the page's own script hogging its JS thread \
+                (heavy ad/tracking JS). A stop_loading was issued automatically to recover the session; \
+                retry now. If the page is just genuinely heavy, recovery can still take real wall-clock \
+                time (its script has to actually finish or yield) \u{2014} keep retrying rather than \
+                assuming one retry must succeed. Pass ?timeout=N if the page is merely slow.")})
+}
+
+/// The 500 body for an exception in a read (with the dead-browser note).
+pub fn failure_body(state: &DaemonState, method: &str, path: &str, e: &ActionError) -> Value {
+    let error = e.to_string();
+    let mut out = json!({"ok": false, "error": error,
+        "message": format!("{method} {path} failed: {error}. A stop_loading was issued automatically in \
+                            case the browser session was left in a bad state; retry now.")});
+    if let Some(note) = dead_browser_note(state, &error) {
+        out["browser_dead"] = json!(true);
+        out["message"] = json!(format!("{method} {path} failed: {note}"));
+    }
+    out
+}
+
+/// pyris: `bounded_read(handler)`.
+pub async fn bounded_read<F>(state: Arc<DaemonState>, req: Request, inner: F) -> Response
+where
+    F: FnOnce(Arc<DaemonState>, Request) -> BoxFuture<'static, Response> + Send + 'static,
+{
+    let t = req
+        .query_get("timeout")
+        .and_then(|v| py_float(&Value::String(v.to_string())))
+        .unwrap_or_else(default_read_timeout);
+    let (method, path) = (req.method.clone(), req.path.clone());
+    let wiring = state.ext::<Wiring>();
+    let t0 = Instant::now();
+    let st = state.clone();
+    let (outcome, stealth_s) = with_stealth(&wiring, run_bounded(inner(st, req), bound(t))).await;
+    let resp = match outcome {
+        Ok(resp) => match raised_error(&resp) {
+            None => resp,
+            Some(e) => {
+                best_effort_stop_loading(&state).await;
+                Response::json(500, failure_body(&state, &method, &path, &e))
+            }
+        },
+        Err(None) => {
+            best_effort_stop_loading(&state).await;
+            Response::json(504, timeout_body(&method, &path, t))
+        }
+        Err(Some(panic)) => {
+            best_effort_stop_loading(&state).await;
+            let e = ActionError::new("PanicException", panic);
+            Response::json(500, failure_body(&state, &method, &path, &e))
+        }
+    };
+    log_latency(
+        &state.paths.latency_log,
+        &path,
+        None,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        stealth_s * 1000.0,
+    );
+    resp
+}
+
+/// A route Pyris does not bound: a raise or a panic is aiohttp's HTML 500.
+pub async fn unbounded<F>(state: Arc<DaemonState>, req: Request, inner: F) -> Response
+where
+    F: FnOnce(Arc<DaemonState>, Request) -> BoxFuture<'static, Response> + Send + 'static,
+{
+    match run_bounded(inner(state, req), None).await {
+        Ok(resp) => match raised_error(&resp) {
+            None => resp,
+            Some(e) => server_error_with(&e),
+        },
+        Err(e) => server_error_with(&ActionError::new("PanicException", e.unwrap_or_default())),
+    }
+}
+
+/// aiohttp's HTML 500, with the exception appended so a caller is not left
+/// guessing (Pyris logs it to the daemon's stderr instead).
+pub fn server_error_with(e: &ActionError) -> Response {
+    eprintln!("pyris: unhandled {e}");
+    let base = Response::server_error();
+    match base.body {
+        Body::Text(t) => Response::text(500, format!("{t}\n\n{e}")),
+        _ => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::launch::LaunchConfig;
+
+    #[test]
+    fn timeout_message_text() {
+        let v = timeout_body("GET", "/state", 0.001);
+        let m = v["message"].as_str().unwrap();
+        assert!(m.starts_with("GET /state exceeded 0s \u{2014} the browser was likely blocked"));
+        assert!(m.contains("stop_loading"));
+        assert!(m.ends_with("Pass ?timeout=N if the page is merely slow."));
+        assert!(timeout_body("GET", "/x", 2.5)["message"].as_str().unwrap().contains("exceeded 2s"));
+        assert!(timeout_body("GET", "/x", 3.5)["message"].as_str().unwrap().contains("exceeded 4s"));
+    }
+
+    #[tokio::test]
+    async fn bounds_raises_and_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = DaemonState::for_config(LaunchConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..LaunchConfig::default()
+        });
+        let slow = |_st: Arc<DaemonState>, _r: Request| -> BoxFuture<'static, Response> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Response::ok(json!({"ok": true}))
+            })
+        };
+        let r = bounded_read(st.clone(), Request::get("/state").with_query("timeout", "0.05"), slow).await;
+        assert_eq!(r.status, 504);
+        assert_eq!(r.json_value().unwrap()["error"], "timeout");
+        let boom = |_st: Arc<DaemonState>, _r: Request| -> BoxFuture<'static, Response> {
+            Box::pin(async { raised(ActionError::value("bad frame_id")) })
+        };
+        let r = bounded_read(st.clone(), Request::post("/js", json!({})), boom).await;
+        assert_eq!(r.status, 500);
+        let v = r.json_value().unwrap();
+        assert_eq!(v["error"], "ValueError: bad frame_id");
+        assert!(v["message"].as_str().unwrap().starts_with("POST /js failed: ValueError: bad frame_id."));
+        let dead = |_st: Arc<DaemonState>, _r: Request| -> BoxFuture<'static, Response> {
+            Box::pin(async { raised(ActionError::runtime("Client is stopping")) })
+        };
+        let r = bounded_read(st.clone(), Request::get("/tabs"), dead).await;
+        let v = r.json_value().unwrap();
+        assert_eq!(v["browser_dead"], true);
+        assert!(v["message"].as_str().unwrap().contains("POST /stop, then POST /start"));
+        assert!(st.session.lock().unwrap().browser_dead);
+        let panics = |_st: Arc<DaemonState>, _r: Request| -> BoxFuture<'static, Response> {
+            Box::pin(async { panic!("kaboom") })
+        };
+        let r = bounded_read(st.clone(), Request::get("/frames"), panics).await;
+        assert_eq!(r.status, 500);
+        assert!(r.json_value().unwrap()["error"].as_str().unwrap().contains("kaboom"));
+        let r = unbounded(st.clone(), Request::post("/memory", json!([])), boom).await;
+        assert!(matches!(r.body, Body::Text(ref t) if t.starts_with("500 Internal Server Error")));
+        let log = std::fs::read_to_string(dir.path().join("latency.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 4, "one latency record per bounded read");
+        assert!(log.lines().all(|l| l.contains("\"action\": null")));
+    }
+}

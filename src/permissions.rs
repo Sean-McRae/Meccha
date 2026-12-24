@@ -209,6 +209,8 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
             let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
             is_read_only_bash(command)
         }
+        // Looking at the page (state, shot, tabs, ...); acting on it asks.
+        "Browser" => crate::tools::browser::is_read_only(input),
         _ => false,
     }
 }
@@ -489,6 +491,7 @@ pub fn permission_target(tool: &str, input: &Value) -> String {
             .to_string(),
         "WebFetch" => input.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "WebSearch" => input.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        "Browser" => crate::tools::browser::call_label(input),
         "Agent" => format!(
             "{}: {}",
             input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("general-purpose"),
