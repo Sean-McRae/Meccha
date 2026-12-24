@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "=1.0.95"
 base64 = "=0.22.1"
+# Browser stream (WP5): BLAKE2b-64 region hashes (Pyris `blake2b(digest_size=8)`).
+blake2 = "=0.10.6"
 bytes = "=1.10.0"
 chrono = { version = "=0.4.39", features = ["serde"] }
 clap = { version = "=4.5.23", features = ["derive", "env", "wrap_help"] }
@@ -20,6 +22,8 @@ dirs = "=5.0.1"
 futures-util = "=0.3.31"
 globset = "=0.4.15"
 ignore = "=0.4.23"
+# Browser stream (WP5): decode screencast JPEG frames, encode region crops as PNG.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Ordered maps: Pyris JSON key order is part of its contract.
 indexmap = { version = "=2.7.0", features = ["serde"] }
 libc = "=0.2.192"
@@ -30,9 +34,13 @@ miniz_oxide = "=0.9.1"
 rand = "=0.10.5"
 regex = "=1.11.1"
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# Browser reflex (WP5): sandboxed JavaScript (QuickJS) for the frame-speed policy a model writes.
+rquickjs = "=0.15.0"
 rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }
 serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order"] }
+# Browser stream (WP5): the WebSocket handshake accept key (RFC 6455).
+sha1 = "=0.10.6"
 similar = "=2.6.0"
 thiserror = "=2.0.9"
 unicode-width = "=0.1.14"
