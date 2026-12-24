@@ -31,6 +31,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Model & permissions", "/config", "Open settings: provider, model, permissions, theme"),
     ("Model & permissions", "/permissions [mode]", "Permission mode, rules, and session grants"),
     ("Model & permissions", "/plan [task]", "Enter plan mode, or plan a task"),
+    ("Model & permissions", "/polish [on|preview|off|plain]", "Translate what you type into a clear prompt"),
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),
     ("Context & memory", "/compact", "Summarize history to free context"),
@@ -66,11 +67,33 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Learning", "/evolve [name]", "Turn this session into a reusable skill"),
 ];
 
+pub(crate) type Subcommands = &'static [(&'static str, &'static str)];
+
 #[derive(Clone)]
 pub(crate) struct SlashEntry {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) group: String,
+    /// Subcommands its dispatcher knows (name and arguments, description).
+    pub(crate) subcommands: Subcommands,
+}
+
+/// The subcommand table kept next to each command's dispatcher.
+pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
+    match command {
+        "/mission" | "/goal" => super::missions::SUBCOMMANDS,
+        "/org" => super::org::SUBCOMMANDS,
+        "/polish" => super::polish_ui::SUBCOMMANDS,
+        "/memory" => super::commands::MEMORY_SUBCOMMANDS,
+        "/tasks" => super::commands::TASKS_SUBCOMMANDS,
+        _ => &[],
+    }
+}
+
+/// `/memory [index|open|search <words>|…]` from a subcommand table.
+pub(crate) fn subcommand_usage(command: &str, subcommands: Subcommands) -> String {
+    let subs: Vec<&str> = subcommands.iter().map(|(name, _)| *name).collect();
+    format!("{command} [{}]", subs.join("|"))
 }
 
 impl SlashEntry {
@@ -98,6 +121,7 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
             name: name.to_string(),
             description: desc.to_string(),
             group: group.to_string(),
+            subcommands: builtin_subcommands(name.split_whitespace().next().unwrap_or("")),
         })
         .collect();
     let mut custom: Vec<SlashEntry> = agent
@@ -113,6 +137,7 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
                 command.description.clone()
             },
             group: "Custom commands".to_string(),
+            subcommands: &[],
         })
         .collect();
     custom.sort_by(|a, b| a.name.cmp(&b.name));
@@ -131,6 +156,7 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
                 skill.description.clone()
             },
             group: "Skills".to_string(),
+            subcommands: &[],
         })
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -209,22 +235,199 @@ mod file_tests {
 
 // ── Matching ────────────────────────────────────────────────────────────────
 
-/// Indices of commands matching `query` (without the slash): prefix matches in
-/// registry order first, then substring matches.
-pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize> {
+/// How well `query` (lowercase) matches a name and its description, best
+/// first: name prefix, name substring, name fuzzy (the query's letters in
+/// order), then a word of the description: the whole word, then its start. Queries shorter
+/// than three characters match name prefixes only: one or two letters would
+/// match nearly everything anywhere else. `None` is no match.
+fn match_rank(query: &str, name: &str, description: &str) -> Option<u8> {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with(query) {
+        return Some(0);
+    }
+    if query.chars().count() < 3 {
+        return None;
+    }
+    if name.contains(query) {
+        return Some(1);
+    }
+    if is_subsequence(query, &name) {
+        return Some(2);
+    }
+    let description = description.to_ascii_lowercase();
+    let mut words = description.split(|c: char| !c.is_alphanumeric());
+    if words.clone().any(|word| word == query) {
+        return Some(3);
+    }
+    words.any(|word| word.starts_with(query)).then_some(4)
+}
+
+/// Indices of `names` matching `query`, best rank first, keeping list order
+/// within a rank.
+fn rank_matches<'a>(query: &str, names: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<usize> {
     let q = query.to_ascii_lowercase();
-    let mut prefix = Vec::new();
-    let mut contains = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let name = entry.command_plain().to_ascii_lowercase();
-        if name.starts_with(&q) {
-            prefix.push(index);
-        } else if q.len() >= 3 && name.contains(&q) {
-            contains.push(index);
+    let mut hits: Vec<(u8, usize)> = names
+        .enumerate()
+        .filter_map(|(index, (name, description))| match_rank(&q, name, description).map(|rank| (rank, index)))
+        .collect();
+    hits.sort();
+    hits.into_iter().map(|(_, index)| index).collect()
+}
+
+/// Indices of commands matching `query` (without the slash), best first:
+/// prefix matches in registry order, then substring and fuzzy matches on the
+/// name, then matches in the description.
+pub(crate) fn filter_commands(entries: &[SlashEntry], query: &str) -> Vec<usize> {
+    rank_matches(query, entries.iter().map(|e| (e.command_plain(), e.description.as_str())))
+}
+
+/// Indices of subcommands matching `query`, ranked like commands.
+pub(crate) fn filter_subcommands(subcommands: Subcommands, query: &str) -> Vec<usize> {
+    rank_matches(
+        query,
+        subcommands.iter().map(|(name, description)| (name.split_whitespace().next().unwrap_or(""), *description)),
+    )
+}
+
+/// The command menu for a composer line: `/que` lists matching commands;
+/// `/mission pa` lists matching subcommands of a command that has them.
+/// `None` once the line is no longer a command being named (it has a
+/// newline, a second word, or a complete subcommand).
+pub(crate) fn slash_menu(entries: &[SlashEntry], line: &str) -> Option<Menu> {
+    let rest = line.strip_prefix('/')?;
+    if line.contains('\n') {
+        return None;
+    }
+    let Some((name, arg)) = rest.split_once(char::is_whitespace) else {
+        let items = filter_commands(entries, rest)
+            .into_iter()
+            .map(|i| {
+                let entry = &entries[i];
+                MenuItem {
+                    label: entry.command().to_string(),
+                    description: entry.description.clone(),
+                    replacement: entry.command().to_string(),
+                    // A command that needs an argument completes instead of
+                    // running bare (it would only print its usage).
+                    runs: !entry.args().starts_with('<'),
+                }
+            })
+            .collect();
+        return Some(Menu { kind: MenuKind::Slash, key: line.to_string(), items });
+    };
+    if arg.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let entry = entries.iter().find(|e| e.command_plain().eq_ignore_ascii_case(name))?;
+    if entry.subcommands.is_empty() {
+        return None;
+    }
+    let word = |sub: &str| sub.split_whitespace().next().unwrap_or("").to_string();
+    if entry.subcommands.iter().any(|(sub, _)| word(sub).eq_ignore_ascii_case(arg)) {
+        return None;
+    }
+    let items = filter_subcommands(entry.subcommands, arg)
+        .into_iter()
+        .map(|i| {
+            let (sub, description) = entry.subcommands[i];
+            MenuItem {
+                label: sub.to_string(),
+                description: description.to_string(),
+                replacement: format!("{} {}", entry.command(), word(sub)),
+                runs: false,
+            }
+        })
+        .collect::<Vec<_>>();
+    // Nothing to suggest: the word is free text (`/mission deploy`) or an
+    // `@` mention, which gets the file menu.
+    (!items.is_empty()).then(|| Menu { kind: MenuKind::Argument, key: line.to_string(), items })
+}
+
+/// Which item of a live menu is selected, and which menu Esc dismissed:
+/// the same rules for the idle composer and the one live during a turn.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MenuNav {
+    pub(crate) key: String,
+    pub(crate) index: usize,
+    pub(crate) dismissed: Option<String>,
+}
+
+impl MenuNav {
+    pub(crate) fn selected(&self, menu: &Menu) -> usize {
+        if self.key == menu.key {
+            self.index.min(menu.items.len().saturating_sub(1))
+        } else {
+            0
         }
     }
-    prefix.extend(contains);
-    prefix
+
+    pub(crate) fn is_dismissed(&self, menu: &Menu) -> bool {
+        self.dismissed.as_deref() == Some(menu.key.as_str())
+    }
+
+    /// `menu` if it is on screen: it has items and Esc did not dismiss it.
+    pub(crate) fn visible(&self, menu: Option<Menu>) -> Option<Menu> {
+        menu.filter(|menu| !menu.items.is_empty() && !self.is_dismissed(menu))
+    }
+
+    pub(crate) fn dismiss(&mut self, menu: &Menu) {
+        self.dismissed = Some(menu.key.clone());
+    }
+
+    /// ↑/↓, wrapping around.
+    pub(crate) fn step(&mut self, menu: &Menu, up: bool) {
+        let count = menu.items.len().max(1);
+        let selected = self.selected(menu);
+        self.index = if up { (selected + count - 1) % count } else { (selected + 1) % count };
+        self.key = menu.key.clone();
+    }
+
+    /// Follow the line after an edit: a different menu starts at its first
+    /// item, and a dismissal lasts only while the line still holds it.
+    pub(crate) fn follow(&mut self, line: &str, menu: Option<&Menu>) {
+        if let Some(menu) = menu {
+            if self.key != menu.key {
+                self.key = menu.key.clone();
+                self.index = 0;
+            }
+        }
+        if let Some(dismissed) = &self.dismissed {
+            if !line.starts_with(dismissed.as_str()) && !line.contains(dismissed.as_str()) {
+                self.dismissed = None;
+            }
+        }
+    }
+}
+
+/// The commands the composer offers, for the composer that stays live
+/// during a turn (it has no agent to ask). Set with the idle composer's.
+static COMMANDS: Mutex<Vec<SlashEntry>> = Mutex::new(Vec::new());
+
+pub(crate) fn publish_commands(entries: &[SlashEntry]) {
+    *COMMANDS.lock().unwrap() = entries.to_vec();
+}
+
+/// The live-turn composer's menu for `line`, after following the edit:
+/// (menu, selected index), or `None` when none is on screen.
+pub(crate) fn turn_menu(line: &str, nav: &mut MenuNav) -> Option<(Menu, usize)> {
+    let menu = slash_menu(&COMMANDS.lock().unwrap(), line);
+    nav.follow(line, menu.as_ref());
+    let menu = nav.visible(menu)?;
+    let selected = nav.selected(&menu);
+    Some((menu, selected))
+}
+
+/// What Enter does on an open command menu: `Some(text)` submits `text`,
+/// `None` completes the selection into the composer instead. An exact
+/// command (or `/mission ` with no subcommand typed yet) submits as typed;
+/// a partial one runs the selected command, unless it needs an argument.
+pub(crate) fn menu_enter(line: &str, menu: &Menu, selected: usize) -> Option<String> {
+    let item = menu.items.get(selected)?;
+    let typed = line.trim_end();
+    if item.replacement.eq_ignore_ascii_case(typed) || (menu.kind == MenuKind::Argument && line.ends_with(char::is_whitespace)) {
+        return Some(typed.to_string());
+    }
+    item.runs.then(|| item.replacement.clone())
 }
 
 /// Directories that hold the given files, each with a trailing `/`.
@@ -459,9 +662,7 @@ pub(crate) struct ComposerState {
     pub(crate) placeholder_short: Option<String>,
     /// Right-side context warning: (text, color).
     pub(crate) context_note: Option<(String, &'static str)>,
-    pub(crate) menu_key: String,
-    pub(crate) menu_index: usize,
-    pub(crate) menu_dismissed: Option<String>,
+    pub(crate) nav: MenuNav,
     pub(crate) show_shortcuts: bool,
     /// Ctrl+C on an empty line: the footer says `Press ctrl+c again to
     /// exit` until another key is pressed or [`ARMED_FOR`] passes.
@@ -511,9 +712,7 @@ impl Default for ComposerState {
             placeholder: String::new(),
             placeholder_short: None,
             context_note: None,
-            menu_key: String::new(),
-            menu_index: 0,
-            menu_dismissed: None,
+            nav: MenuNav::default(),
             show_shortcuts: false,
             exit_armed: false,
             esc_armed: false,
@@ -578,6 +777,8 @@ pub(crate) struct Shared {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MenuKind {
     Slash,
+    /// Subcommands of a typed command (`/mission pa`).
+    Argument,
     File,
 }
 
@@ -587,6 +788,8 @@ pub(crate) struct MenuItem {
     pub(crate) description: String,
     /// Text that replaces the token when the item is chosen.
     pub(crate) replacement: String,
+    /// Enter runs it (a command that needs no argument).
+    pub(crate) runs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -604,24 +807,8 @@ impl Shared {
             return None;
         }
         let before = &line[..pos];
-        if line.starts_with('/') && !line.chars().any(char::is_whitespace) {
-            let query = &line[1..];
-            let items: Vec<MenuItem> = filter_commands(&self.commands, query)
-                .into_iter()
-                .map(|i| {
-                    let entry = &self.commands[i];
-                    MenuItem {
-                        label: entry.command().to_string(),
-                        description: entry.description.clone(),
-                        replacement: entry.command().to_string(),
-                    }
-                })
-                .collect();
-            return Some(Menu {
-                kind: MenuKind::Slash,
-                key: line.to_string(),
-                items,
-            });
+        if let Some(menu) = slash_menu(&self.commands, line) {
+            return Some(menu);
         }
         if let Some((at, query)) = at_token(before) {
             let files = self.files.lock().unwrap();
@@ -636,6 +823,7 @@ impl Shared {
                     replacement: if path.ends_with('/') { format!("@{path}") } else { format!("@{path} ") },
                     label: path,
                     description: String::new(),
+                    runs: false,
                 })
                 .collect();
             return Some(Menu {
@@ -652,12 +840,8 @@ impl Shared {
         if self.state.lock().unwrap().history_line.as_deref() == Some(line) {
             return None;
         }
-        let menu = self.menu(line, pos)?;
-        let state = self.state.lock().unwrap();
-        if state.menu_dismissed.as_deref() == Some(menu.key.as_str()) || menu.items.is_empty() {
-            return None;
-        }
-        Some(menu)
+        let menu = self.menu(line, pos);
+        self.state.lock().unwrap().nav.visible(menu)
     }
 
     /// An `@query` that matches nothing (and was not dismissed with Esc).
@@ -667,19 +851,14 @@ impl Shared {
         }
         match self.menu(line, pos) {
             Some(menu) if menu.kind == MenuKind::File && menu.items.is_empty() => {
-                self.state.lock().unwrap().menu_dismissed.as_deref() != Some(menu.key.as_str())
+                !self.state.lock().unwrap().nav.is_dismissed(&menu)
             }
             _ => false,
         }
     }
 
     fn selected_index(&self, menu: &Menu) -> usize {
-        let state = self.state.lock().unwrap();
-        if state.menu_key == menu.key {
-            state.menu_index.min(menu.items.len().saturating_sub(1))
-        } else {
-            0
-        }
+        self.state.lock().unwrap().nav.selected(menu)
     }
 }
 
@@ -955,6 +1134,7 @@ pub(crate) fn menu_footer(kind: &MenuKind, position: Option<&str>, width: usize,
             hints.push(("enter", "to run"));
             hints.push(("tab", "to complete"));
         }
+        MenuKind::Argument => hints.push(("tab", "to complete")),
         MenuKind::File => hints.push(("tab", "to insert")),
     }
     let mut position = position;
@@ -967,7 +1147,7 @@ pub(crate) fn menu_footer(kind: &MenuKind, position: Option<&str>, width: usize,
                 theme::paint_hex(theme::SUBTLE, " · ", color)
             );
         }
-        if 2 + theme::visible_width(&line) <= width || (position.is_none() && hints.len() <= 2) {
+        if 2 + theme::visible_width(&line) <= width || (position.is_none() && hints.len() <= 1) {
             return format!("  {line}");
         }
         if position.is_some() {
@@ -998,17 +1178,7 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
         state.show_shortcuts = false;
         state.exit_armed = false;
     }
-    if let Some(menu) = &menu {
-        if state.menu_key != menu.key {
-            state.menu_key = menu.key.clone();
-            state.menu_index = 0;
-        }
-    }
-    if let Some(dismissed) = &state.menu_dismissed {
-        if !line.starts_with(dismissed.as_str()) && !line.contains(dismissed.as_str()) {
-            state.menu_dismissed = None;
-        }
-    }
+    state.nav.follow(line, menu.as_ref());
     if state.last_line != line {
         state.esc_armed = false;
     }
@@ -1044,16 +1214,7 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     } else if let Some(usage) = slash_usage(&shared.commands, line, width, color) {
         vec![usage]
     } else if let Some(guess) = unknown_command(&shared.commands, line) {
-        let mut text = format!("  {}", theme::paint_hex(theme::MUTED, "No matching commands", color));
-        if let Some(guess) = guess {
-            text.push_str(&theme::paint_hex(theme::MUTED, " · did you mean ", color));
-            text.push_str(&theme::paint_bold(theme::BRAND, &guess, color));
-            text.push_str(&theme::paint_hex(theme::MUTED, "? tab to use it", color));
-        } else if width >= 50 {
-            // Nothing close: say where the list is instead of a dead end.
-            text.push_str(&theme::paint_hex(theme::MUTED, " · /help lists every command", color));
-        }
-        vec![text]
+        vec![no_command_row(guess.as_deref(), width, color)]
     } else {
         vec![footer(&state, line, color)]
     };
@@ -1068,6 +1229,30 @@ pub(crate) fn compose_hint(shared: &Shared, line: &str, pos: usize, color: bool)
     let out = theme::paint_prompt_canvas(out, color);
     state.last_hint = out.clone();
     out
+}
+
+/// `No matching commands · did you mean /help? tab to use it`.
+pub(crate) fn no_command_row(guess: Option<&str>, width: usize, color: bool) -> String {
+    let mut text = format!("  {}", theme::paint_hex(theme::MUTED, "No matching commands", color));
+    if let Some(guess) = guess {
+        text.push_str(&theme::paint_hex(theme::MUTED, " · did you mean ", color));
+        text.push_str(&theme::paint_bold(theme::BRAND, guess, color));
+        text.push_str(&theme::paint_hex(theme::MUTED, "? tab to use it", color));
+    } else if width >= 50 {
+        // Nothing close: say where the list is instead of a dead end.
+        text.push_str(&theme::paint_hex(theme::MUTED, " · /help lists every command", color));
+    }
+    text
+}
+
+/// [`unknown_command`] for the live-turn composer. Nothing is unknown
+/// before the commands are published.
+pub(crate) fn turn_unknown_command(line: &str) -> Option<Option<String>> {
+    let commands = COMMANDS.lock().unwrap();
+    if commands.is_empty() {
+        return None;
+    }
+    unknown_command(&commands, line)
 }
 
 /// For `/xyz` that matches no command at all: `Some(suggestion)`.
@@ -1123,7 +1308,11 @@ impl MecchaHelper {
         Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(ComposerState::default()),
-                commands: all_slash_entries(agent),
+                commands: {
+                    let entries = all_slash_entries(agent);
+                    publish_commands(&entries);
+                    entries
+                },
                 files: Mutex::new(collect_project_files(&agent.runtime.cwd)),
                 color,
             }),
@@ -1383,7 +1572,7 @@ impl ConditionalEventHandler for KeyHandler {
             }
             Key::Esc => {
                 if let Some(menu) = shared.open_menu(line, pos) {
-                    shared.state.lock().unwrap().menu_dismissed = Some(menu.key);
+                    shared.state.lock().unwrap().nav.dismiss(&menu);
                     return Some(Cmd::Repaint);
                 }
                 let mut state = shared.state.lock().unwrap();
@@ -1419,16 +1608,7 @@ impl ConditionalEventHandler for KeyHandler {
                     shared.state.lock().unwrap().pending_history = true;
                     return None;
                 };
-                let selected = shared.selected_index(&menu);
-                let count = menu.items.len();
-                let next = if matches!(self.key, Key::Up) {
-                    (selected + count - 1) % count
-                } else {
-                    (selected + 1) % count
-                };
-                let mut state = shared.state.lock().unwrap();
-                state.menu_key = menu.key.clone();
-                state.menu_index = next;
+                shared.state.lock().unwrap().nav.step(&menu, matches!(self.key, Key::Up));
                 Some(Cmd::Repaint)
             }
             Key::Tab => {
@@ -1462,16 +1642,17 @@ impl ConditionalEventHandler for KeyHandler {
                 }
                 let menu = shared.open_menu(line, pos)?;
                 let selected = shared.selected_index(&menu);
-                match menu.kind {
-                    MenuKind::File => Some(complete_cmd(shared, line, pos, &menu, selected)),
-                    MenuKind::Slash => {
-                        let item = &menu.items[selected];
-                        if !item.replacement.eq_ignore_ascii_case(line) {
-                            shared.state.lock().unwrap().accept_override =
-                                Some(item.replacement.clone());
+                if menu.kind == MenuKind::File {
+                    return Some(complete_cmd(shared, line, pos, &menu, selected));
+                }
+                match menu_enter(line, &menu, selected) {
+                    Some(text) => {
+                        if text != line {
+                            shared.state.lock().unwrap().accept_override = Some(text);
                         }
                         Some(Cmd::AcceptLine)
                     }
+                    None => Some(complete_cmd(shared, line, pos, &menu, selected)),
                 }
             }
             Key::Backspace => {
@@ -1786,10 +1967,13 @@ fn finish_paste(text: String) -> Cmd {
 /// The input after choosing `selected`: (new line, new cursor byte offset).
 pub(crate) fn apply_completion(line: &str, pos: usize, menu: &Menu, selected: usize) -> (String, usize) {
     let item = &menu.items[selected];
-    let text = match menu.kind {
-        MenuKind::Slash => format!("{} ", item.replacement),
-        MenuKind::File => item.replacement.clone(),
-    };
+    if menu.kind != MenuKind::File {
+        // A command menu is about the whole line (`/mission pa`).
+        let text = format!("{} ", item.replacement);
+        let end = text.len();
+        return (text, end);
+    }
+    let text = item.replacement.clone();
     let pos = pos.min(line.len());
     let start = pos.saturating_sub(menu.key.len());
     let start = if line.is_char_boundary(start) { start } else { pos };
@@ -1896,8 +2080,145 @@ mod tests {
                 name: n.to_string(),
                 description: d.to_string(),
                 group: g.to_string(),
+                subcommands: builtin_subcommands(n.split_whitespace().next().unwrap()),
             })
             .collect()
+    }
+
+    fn labels(menu: &Menu) -> Vec<&str> {
+        menu.items.iter().map(|item| item.label.as_str()).collect()
+    }
+
+    #[test]
+    fn commands_rank_prefix_then_name_then_description() {
+        let e = entries();
+        let names = |q: &str| filter_commands(&e, q).into_iter().map(|i| e[i].command()).collect::<Vec<_>>();
+        // Prefix matches keep registry order and come first.
+        assert_eq!(names("re")[..3], ["/rename", "/resume", "/review"]);
+        // One or two letters match name prefixes only.
+        assert!(names("mi").iter().all(|n| n.starts_with("/mi")), "{:?}", names("mi"));
+        // Substring, then fuzzy on the name, then the description.
+        let hits = names("view");
+        assert_eq!(hits[0], "/review");
+        assert_eq!(names("chkp")[0], "/checkpoints");
+        let save = names("save");
+        assert_eq!(save[..2], ["/export", "/learn"], "a whole word before a word start");
+        assert!(save.contains(&"/resume"), "{save:?}");
+        let commit = names("commit");
+        assert_eq!(commit, ["/ship"]);
+        // Nothing anywhere.
+        assert!(names("xyz").is_empty());
+        assert!(names("qqqqqq").is_empty());
+    }
+
+    #[test]
+    fn slash_menu_lists_commands_then_subcommands() {
+        let e = entries();
+        let all = slash_menu(&e, "/").unwrap();
+        assert_eq!(all.kind, MenuKind::Slash);
+        assert_eq!(all.items.len(), e.len());
+        let mi = slash_menu(&e, "/mi").unwrap();
+        assert_eq!(labels(&mi), ["/mission"]);
+        // An empty item list: the footer says nothing matches instead.
+        assert!(slash_menu(&e, "/xyz").unwrap().items.is_empty());
+        // `/mission ` lists every subcommand from the dispatcher's table.
+        let subs = slash_menu(&e, "/mission ").unwrap();
+        assert_eq!(subs.kind, MenuKind::Argument);
+        assert_eq!(subs.items.len(), super::super::missions::SUBCOMMANDS.len());
+        let pa = slash_menu(&e, "/mission pa").unwrap();
+        assert_eq!(labels(&pa), ["pause"]);
+        assert_eq!(pa.items[0].replacement, "/mission pause");
+        assert_eq!(labels(&slash_menu(&e, "/goal st").unwrap())[..2], ["status", "stop"]);
+        assert_eq!(labels(&slash_menu(&e, "/memory s").unwrap()), ["search <words>"]);
+        // A complete subcommand, free text, a second word, a command without
+        // subcommands, or a newline: no menu.
+        for line in ["/mission pause", "/mission deploy", "/mission edit goal", "/model x", "/mi\nx", "/review @ap"] {
+            assert!(slash_menu(&e, line).is_none(), "{line}");
+        }
+        assert!(slash_menu(&e, "hello /mi").is_none());
+    }
+
+    #[test]
+    fn enter_runs_completes_or_submits() {
+        let e = entries();
+        let he = slash_menu(&e, "/he").unwrap();
+        assert_eq!(menu_enter("/he", &he, 0).as_deref(), Some("/help"));
+        let exact = slash_menu(&e, "/rename").unwrap();
+        assert_eq!(menu_enter("/rename", &exact, 0).as_deref(), Some("/rename"));
+        // `/rename <name>` would only print its usage: complete instead.
+        let ren = slash_menu(&e, "/ren").unwrap();
+        assert_eq!(menu_enter("/ren", &ren, 0), None);
+        assert_eq!(apply_completion("/ren", 4, &ren, 0), ("/rename ".to_string(), 8));
+        // `/mission ` + Enter is plain `/mission`; a partial subcommand completes.
+        let subs = slash_menu(&e, "/mission ").unwrap();
+        assert_eq!(menu_enter("/mission ", &subs, 3).as_deref(), Some("/mission"));
+        let st = slash_menu(&e, "/mission st").unwrap();
+        assert_eq!(menu_enter("/mission st", &st, 1), None);
+        assert_eq!(apply_completion("/mission st", 11, &st, 1).0, "/mission stop ");
+    }
+
+    #[test]
+    fn menu_nav_wraps_resets_and_forgets_dismissals() {
+        let e = entries();
+        let mut nav = MenuNav::default();
+        let re = slash_menu(&e, "/re").unwrap();
+        nav.follow("/re", Some(&re));
+        assert_eq!(nav.selected(&re), 0);
+        nav.step(&re, true);
+        assert_eq!(nav.selected(&re), re.items.len() - 1, "↑ from the top wraps");
+        nav.step(&re, false);
+        nav.step(&re, false);
+        assert_eq!(nav.selected(&re), 1);
+        // Typing more starts the new menu at its first item.
+        let rev = slash_menu(&e, "/rev").unwrap();
+        nav.follow("/rev", Some(&rev));
+        assert_eq!(nav.selected(&rev), 0);
+        // Esc hides this menu while the line still holds it.
+        nav.dismiss(&rev);
+        assert!(nav.visible(Some(rev.clone())).is_none());
+        nav.follow("/revi", slash_menu(&e, "/revi").as_ref());
+        assert!(nav.dismissed.is_some());
+        nav.follow("", None);
+        assert!(nav.dismissed.is_none());
+        assert!(nav.visible(Some(rev)).is_some());
+        assert!(nav.visible(slash_menu(&e, "/xyz")).is_none(), "an empty menu is never shown");
+    }
+
+    #[test]
+    fn subcommand_tables_match_usage_and_signatures() {
+        assert_eq!(
+            subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
+            "/memory [index|open|search <words>|consolidate|inbox]"
+        );
+        // Every literal in a registry signature's `a|b|c` list has a row in
+        // the dispatcher's table, so the two cannot drift apart.
+        for entry in entries().iter().filter(|e| !e.subcommands.is_empty()) {
+            let words: Vec<&str> = entry.subcommands.iter().map(|(n, _)| n.split_whitespace().next().unwrap()).collect();
+            let args = entry.args().trim_matches(|c| c == '[' || c == ']');
+            if args.contains('|') {
+                for alt in args.split('|') {
+                    let alt = alt.split_whitespace().next().unwrap();
+                    assert!(words.contains(&alt), "{} lacks {alt}", entry.command());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subcommand_menus_render_within_width() {
+        let e = entries();
+        let menu = slash_menu(&e, "/mission ").unwrap();
+        for width in [40usize, 60, 120] {
+            let rows = render_menu(&menu, 0, width, true);
+            assert_eq!(rows.len(), MENU_ROWS + 1, "bounded height");
+            for row in &rows {
+                assert!(theme::visible_width(row) <= width, "{width}: {row}");
+            }
+            assert!(rows[0].contains("status"));
+        }
+        assert_eq!(menu_footer(&MenuKind::Argument, None, 80, false), "  ↑↓ to navigate · tab to complete");
+        let narrow = render_menu(&slash_menu(&e, "/mi").unwrap(), 0, 30, false);
+        assert!(narrow.iter().all(|r| theme::visible_width(r) <= 30), "{narrow:#?}");
     }
 
     #[test]
@@ -2062,7 +2383,7 @@ mod tests {
         let menu = Menu {
             kind: MenuKind::File,
             key: "@ma".into(),
-            items: vec![MenuItem { label: "src/main.rs".into(), description: String::new(), replacement: "@src/main.rs ".into() }],
+            items: vec![MenuItem { label: "src/main.rs".into(), description: String::new(), replacement: "@src/main.rs ".into(), runs: false }],
         };
         let (line, pos) = apply_completion("see @ma now", 7, &menu, 0);
         assert_eq!(line, "see @src/main.rs  now");
@@ -2080,6 +2401,7 @@ mod tests {
                     label: e.command().into(),
                     description: e.description.clone(),
                     replacement: e.command().into(),
+                    runs: true,
                 })
                 .collect(),
         };

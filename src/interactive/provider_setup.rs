@@ -492,6 +492,7 @@ pub(crate) async fn config_menu(agent: &mut Agent, color: bool) -> Result<()> {
         ("Model", model, "/model"),
         ("Permissions", mode_name(agent.permissions.current_mode()).to_string(), "/permissions"),
         ("Theme", theme::active_theme_name(), "/theme"),
+        ("Prompt polish", polish_setting_line(agent), "/polish"),
         ("Memory", "MECCHA.md and lessons".to_string(), "/memory"),
         ("Questions", mission_settings_line(agent), "/mission config"),
     ];

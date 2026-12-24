@@ -227,6 +227,19 @@ fn short_memory_paths(text: &str, cwd: &Path, config_dir: &Path) -> String {
     out
 }
 
+/// `/memory` subcommands (name and arguments, description): the usage line
+/// and the composer's argument menu both come from here.
+pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("index", "What loads into a new session"),
+    ("open", "Questions, dead ends, decisions, and claims"),
+    ("search <words>", "Search notes and registers"),
+    ("consolidate", "Merge learnings from this session"),
+    ("inbox", "Memory proposals from subagents"),
+];
+
+/// `/tasks` subcommands.
+pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a background command")];
+
 /// `/memory [index|open|search <words>|consolidate|inbox]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
@@ -288,7 +301,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_memory_text(&text, color);
             }
         }
-        _ => out_usage("/memory [index|open|search <words>|consolidate|inbox]", color),
+        _ => out_usage(&subcommand_usage("/memory", MEMORY_SUBCOMMANDS), color),
     }
 }
 
@@ -1204,10 +1217,7 @@ pub(crate) async fn handle_slash(
             if args.trim().is_empty() {
                 out_usage("/research <question>", color);
             } else {
-                let prompt = format!(
-                    "Research this question thoroughly and return a concise, evidence-based report:\n{}\n\nMethod:\n- Break the question into 2-4 focused sub-questions.\n- Use WebSearch to find sources; prefer primary sources (papers, official docs, original data).\n- Use WebFetch to read the most relevant pages directly. Use the researcher Agent when isolated web research would keep context clean.\n- Cross-check key claims across independent sources when possible.\n- Cite every external claim inline with its URL. Never invent sources, titles, dates, numbers, or quotes.\n- If a search backend fails or returns weak results, retry with simpler terms or fetch known authoritative URLs (for example arXiv, Wikipedia, or official documentation).\n- Separate established evidence from inference and open questions.\n\nReturn: a short summary, key findings grouped by theme, caveats/open questions, and a numbered Sources list with URLs.",
-                    args.trim()
-                );
+                let prompt = research_command_prompt(agent.runtime.loaded.skills.get("research"), args.trim());
                 run_one_interactive_turn(agent, &prompt, verbose, color).await;
             }
         }
@@ -1264,6 +1274,7 @@ pub(crate) async fn handle_slash(
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
+        "polish" => polish_command(agent, args, color).await?,
         "swarm" | "parallel" => swarm_command(agent, args, color).await?,
         "theme" | "appearance" | "background" | "bg" => {
             let trimmed = args.trim();
@@ -1533,7 +1544,7 @@ pub(crate) async fn handle_slash(
             match words.next() {
                 None | Some("list") => print_tasks(agent, color),
                 Some("stop" | "kill") => stop_background_task(agent, words.next(), color).await,
-                Some(_) => out_usage("/tasks · /tasks stop <id>", color),
+                Some(_) => out_usage(&subcommand_usage("/tasks", TASKS_SUBCOMMANDS), color),
             }
         }
         "undo" => {
@@ -1890,9 +1901,30 @@ pub(crate) async fn handle_slash(
     Ok(false)
 }
 
+
+/// The turn `/research <question>` runs: the research playbook (built in,
+/// or a `research` skill file that replaces it) applied to the question.
+pub(crate) fn research_command_prompt(skill: Option<&crate::context::Skill>, question: &str) -> String {
+    let playbook = skill.map(|s| format!("{}\n\n", skill_invocation_prompt(s, question))).unwrap_or_default();
+    format!(
+        "{playbook}Research this question and return a concise, evidence-based report:\n{question}\n\nUse as much of the research playbook as the question needs: a factual lookup takes a few searches, an open or novel question gets the literature map and, where it can be tested here, an experiment. Split broad questions into 2-4 sub-questions (researcher subagents in the background for independent parts). Prefer primary sources, read the best ones directly with WebFetch, and cross-check key claims. Never invent sources, titles, dates, numbers, or quotes.\n\nReturn: a short answer, key findings grouped by theme (each as claim — \"short verbatim quote\" — URL, from pages you fetched), where prior work left off and the most promising next steps, caveats and open questions, and a numbered Sources list. Record durable domain knowledge with FieldNotes."
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_research_runs_the_built_in_playbook_on_the_question() {
+        let skills = crate::context::builtin_skills(std::path::Path::new("/cfg"));
+        let prompt = research_command_prompt(skills.iter().find(|s| s.name == "research"), "How do V8 JIT bugs get found?");
+        assert!(prompt.starts_with("<skill_content name=\"research\">"), "{prompt}");
+        assert!(prompt.contains("## 4. Replicate, then extend") && prompt.contains("/cfg/skills/<name>/SKILL.md"));
+        assert!(!prompt.contains("Base directory"), "a built-in skill has no directory on disk");
+        assert!(prompt.contains("How do V8 JIT bugs get found?") && prompt.contains("where prior work left off"));
+        // Without the skill (replaced and then removed) the question still runs.
+        assert!(research_command_prompt(None, "q").starts_with("Research this question"));
+    }
 
     #[test]
     fn revert_messages_are_parsed_and_deduped() {
@@ -2059,7 +2091,7 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
 }
 
 /// The text of the last answer: the newest assistant message with text.
-fn last_answer(agent: &Agent) -> Option<String> {
+pub(crate) fn last_answer(agent: &Agent) -> Option<String> {
     agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
         let text: Vec<&str> = message
             .content
