@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A session unused this long is stopped on the next call.
@@ -205,11 +205,10 @@ struct SessionInbox {
     pending: Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>,
     state: Mutex<State>,
     changed: tokio::sync::watch::Sender<u64>,
-    framed: OnceLock<Weak<Framed>>,
 }
 
 impl Inbox for SessionInbox {
-    fn message(&self, message: Value) {
+    fn message(&self, from: &Framed, message: Value) {
         match message.get("type").and_then(Value::as_str) {
             Some("response") => {
                 let seq = message.get("request_seq").and_then(Value::as_i64).unwrap_or(-1);
@@ -269,15 +268,13 @@ impl Inbox for SessionInbox {
                 // launches ask for the internal console.
                 let seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
                 let command = message.get("command").and_then(Value::as_str).unwrap_or("");
-                if let Some(framed) = self.framed.get().and_then(Weak::upgrade) {
-                    let _ = framed.send(&json!({"seq": 0, "type": "response", "request_seq": seq, "success": false, "command": command, "message": "not supported by this client"}));
-                }
+                let _ = from.send(&json!({"seq": 0, "type": "response", "request_seq": seq, "success": false, "command": command, "message": "not supported by this client"}));
             }
             _ => {}
         }
     }
 
-    fn closed(&self) {
+    fn closed(&self, _stderr: &str) {
         let mut state = self.state.lock().unwrap();
         if state.ended.is_none() {
             state.ended = Some("the debug adapter exited".into());
@@ -305,7 +302,7 @@ struct Session {
 impl Session {
     async fn start(adapter: &Adapter, cwd: &Path) -> Result<Arc<Session>, String> {
         let (tx, _rx) = tokio::sync::watch::channel(0u64);
-        let inbox = Arc::new(SessionInbox { pending: Mutex::new(HashMap::new()), state: Mutex::new(State::default()), changed: tx, framed: OnceLock::new() });
+        let inbox = Arc::new(SessionInbox { pending: Mutex::new(HashMap::new()), state: Mutex::new(State::default()), changed: tx });
         let framed = if adapter.tcp {
             let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
             let args: Vec<String> = adapter.args.iter().map(|a| a.replace("{port}", &port.to_string())).collect();
@@ -321,7 +318,6 @@ impl Session {
             let spawn = Spawn { program: adapter.program.clone(), args: adapter.args.clone(), cwd: cwd.to_path_buf(), env: adapter.env.clone() };
             Framed::spawn(&spawn, inbox.clone()).map_err(|e| format!("could not start {}: {e}", adapter.name))?
         };
-        let _ = inbox.framed.set(Arc::downgrade(&framed));
         let session = Arc::new(Session {
             framed,
             inbox,
