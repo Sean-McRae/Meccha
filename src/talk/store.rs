@@ -756,7 +756,10 @@ impl Store {
         let pid = std::process::id() as i32;
         self.write(|tx| {
             if let Some(live) = tx.f.live(who) {
-                if live.session != session && live.pid != pid && !force {
+                // In this process too, while that session still speaks as it:
+                // a daemon runs every mission of a project.
+                let speaking = live.pid != pid || super::session_of(self, who).is_some_and(|s| s == live.session);
+                if live.session != session && speaking && !force {
                     bail!("{who} already has a live session ({} in process {}); one identity speaks with one voice", live.session, live.pid);
                 }
             }

@@ -64,6 +64,90 @@ pub struct Checkpoint {
     pub backup: Option<PathBuf>,
     pub existed: bool,
     pub created_at: String,
+    /// What the file was right after Meccha's change ([`fingerprint`]), so
+    /// undoing never takes a later change by someone else with it. `None`
+    /// when the change was never seen to finish.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// What undoing one change came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reverted {
+    Restored(PathBuf),
+    /// Deleted: it was created by the change.
+    Removed(PathBuf),
+    /// Nothing to do: the file is already gone.
+    Gone(PathBuf),
+    /// Left alone: it changed after Meccha's edit.
+    Kept(PathBuf),
+}
+
+/// The result of `/undo`, `/rewind` and the Checkpoint tool.
+#[derive(Clone, Debug, Default)]
+pub struct Undone {
+    pub steps: Vec<Reverted>,
+    /// Contents that were replaced on request, and where a copy is.
+    pub copies: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Undone {
+    /// Changes undone (not those left alone).
+    pub fn count(&self) -> usize {
+        self.steps.iter().filter(|s| !matches!(s, Reverted::Kept(_))).count()
+    }
+
+    /// Each file put back, once, and whether it was deleted.
+    pub fn files(&self) -> Vec<(PathBuf, bool)> {
+        let mut out: Vec<(PathBuf, bool)> = Vec::new();
+        for step in &self.steps {
+            let (path, removed) = match step {
+                Reverted::Restored(p) => (p, false),
+                Reverted::Removed(p) => (p, true),
+                _ => continue,
+            };
+            out.retain(|(p, _)| p != path);
+            out.push((path.clone(), removed));
+        }
+        out
+    }
+
+    /// Files left alone because they changed after Meccha's edit.
+    pub fn kept(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for step in &self.steps {
+            if let Reverted::Kept(path) = step {
+                if !out.contains(path) {
+                    out.push(path.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for Undone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut lines: Vec<String> = Vec::new();
+        for step in &self.steps {
+            lines.push(match step {
+                Reverted::Restored(p) => format!("Restored {}", p.display()),
+                Reverted::Removed(p) => format!("Removed newly created file {}", p.display()),
+                Reverted::Gone(p) => format!("Nothing to restore for {}", p.display()),
+                Reverted::Kept(_) => continue,
+            });
+        }
+        for path in self.kept() {
+            lines.push(format!("Left alone {}: it changed after Meccha's edit (by the user or another program), so undoing would lose that change", path.display()));
+        }
+        for (path, copy) in &self.copies {
+            lines.push(format!("The replaced contents of {} are kept in {}", path.display(), copy.display()));
+        }
+        match lines.len() {
+            0 => write!(f, "No file checkpoints to undo."),
+            _ => write!(f, "Rewound {} checkpoint(s):\n- {}", self.count(), lines.join("\n- ")),
+        }
+    }
 }
 
 pub struct BackgroundTask {
@@ -169,6 +253,10 @@ pub struct AppState {
     /// Where the list above is kept, so a resumed session can still undo
     /// (the root session's; its subagents' changes are in it too).
     pub checkpoint_index: Mutex<Option<PathBuf>>,
+    /// Shell commands the user answered a permission prompt about this
+    /// session, and whether they allowed them: what Meccha may run itself
+    /// as a check (`security::check_gate`).
+    pub decided_commands: Mutex<HashMap<String, bool>>,
     pub read_files: Mutex<HashSet<PathBuf>>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
@@ -194,6 +282,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             mission: Mutex::new(None),
+            decided_commands: Mutex::new(HashMap::new()),
             todos: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             next_task_id: AtomicU64::new(1),
@@ -221,6 +310,39 @@ impl AppState {
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
+        self.seal_checkpoint(path);
+    }
+
+    /// Record what `path` is now as the outcome of its newest change.
+    pub fn seal_checkpoint(&self, path: &std::path::Path) {
+        let mut list = self.checkpoints.lock().unwrap();
+        let Some(checkpoint) = list.iter_mut().rev().find(|c| c.path == path) else { return };
+        checkpoint.after = Some(fingerprint(path));
+        drop(list);
+        save_checkpoints(self);
+    }
+
+    /// This turn's edited files still as Meccha left them. Taken before the
+    /// hooks that follow a tool call: a formatter they run is part of the
+    /// change, and [`Self::reseal_changed`] records it as such.
+    pub fn sealed_edits(&self) -> Vec<(PathBuf, String)> {
+        let edited = self.edited_this_turn_snapshot();
+        let list = self.checkpoints.lock().unwrap();
+        edited
+            .into_iter()
+            .filter_map(|path| {
+                let after = list.iter().rev().find(|c| c.path == path)?.after.clone()?;
+                (fingerprint(&path) == after).then_some((path, after))
+            })
+            .collect()
+    }
+
+    pub fn reseal_changed(&self, sealed: &[(PathBuf, String)]) {
+        for (path, before) in sealed {
+            if fingerprint(path) != *before {
+                self.seal_checkpoint(path);
+            }
+        }
     }
 
     pub fn take_edited_this_turn(&self) -> Vec<PathBuf> {
@@ -486,6 +608,14 @@ pub struct ToolContext {
     pub event_tx: Option<UnboundedSender<AgentEvent>>,
 }
 
+impl ToolContext {
+    /// A live mission nobody is attending.
+    pub fn unattended_mission(&self) -> bool {
+        let mission = self.state.mission.lock().unwrap_or_else(|p| p.into_inner());
+        mission.as_ref().filter(|m| m.is_live()).is_some_and(|m| self.runtime.unattended || m.ext.unattended)
+    }
+}
+
 /// Bring a tool call's arguments in line with the tool's JSON Schema where
 /// the intent is unambiguous: `"true"`/`"False"` for a boolean, `"30"` for a
 /// number, a JSON-encoded string for an object or array. Models (and
@@ -653,9 +783,27 @@ pub fn checkpoint_file(ctx: &ToolContext, path: &std::path::Path) -> anyhow::Res
         backup,
         existed,
         created_at: chrono::Utc::now().to_rfc3339(),
+        after: None,
     });
     save_checkpoints(&ctx.state);
     Ok(())
+}
+
+/// Files up to this size are compared by content, larger ones by size and
+/// modification time.
+const FINGERPRINT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What a file is right now: its content (or, when large, its size and
+/// time), or that there is none.
+pub fn fingerprint(path: &std::path::Path) -> String {
+    let Ok(meta) = fs::metadata(path) else { return "absent".into() };
+    if meta.len() <= FINGERPRINT_BYTES {
+        if let Ok(bytes) = fs::read(path) {
+            return crate::evidence::sha256_hex(&bytes);
+        }
+    }
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}:{modified}", meta.len())
 }
 
 /// Write the session's list of file changes beside their backups.
@@ -682,31 +830,47 @@ pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
     *state.checkpoint_index.lock().unwrap() = Some(index);
 }
 
-pub fn undo_last_checkpoint(ctx: &ToolContext) -> anyhow::Result<String> {
-    let checkpoint = ctx.state.checkpoints.lock().unwrap().pop();
-    let Some(checkpoint) = checkpoint else {
-        return Ok("No file checkpoints to undo.".to_string());
-    };
-    save_checkpoints(&ctx.state);
-    restore_checkpoint(&checkpoint)
+/// Undo the newest file change. `force` also undoes one whose file changed
+/// since, keeping a copy of what it replaces.
+pub fn undo_last_checkpoint(ctx: &ToolContext, force: bool) -> anyhow::Result<Undone> {
+    revert_checkpoints(ctx, 1, force)
 }
 
-/// Roll back the last `count` file mutations, newest first.
-pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<String> {
-    let count = count.max(1);
-    let mut restored = Vec::new();
-    for _ in 0..count {
-        let checkpoint = ctx.state.checkpoints.lock().unwrap().pop();
-        let Some(checkpoint) = checkpoint else {
-            break;
-        };
-        restored.push(restore_checkpoint(&checkpoint)?);
+/// Roll back the last `count` file mutations, newest first. A file that
+/// changed after Meccha's edit is left alone.
+pub fn rewind_checkpoints(ctx: &ToolContext, count: usize) -> anyhow::Result<Undone> {
+    revert_checkpoints(ctx, count.max(1), false)
+}
+
+/// A change leaves the list only once it is undone: one left alone, or that
+/// failed (a read-only file), can be tried again.
+fn revert_checkpoints(ctx: &ToolContext, count: usize, force: bool) -> anyhow::Result<Undone> {
+    let mut done = Undone::default();
+    let mut failed = None;
+    {
+        let mut list = ctx.state.checkpoints.lock().unwrap();
+        let start = list.len().saturating_sub(count);
+        for index in (start..list.len()).rev() {
+            match restore_checkpoint(&list[index], &ctx.session_dir, force, &mut done.copies) {
+                Ok(step) => {
+                    if !matches!(step, Reverted::Kept(_)) {
+                        list.remove(index);
+                    }
+                    done.steps.push(step);
+                }
+                Err(err) => {
+                    failed = Some(err.context(format!("cannot restore {}", list[index].path.display())));
+                    break;
+                }
+            }
+        }
     }
     save_checkpoints(&ctx.state);
-    if restored.is_empty() {
-        return Ok("No file checkpoints to rewind.".to_string());
+    match failed {
+        None => Ok(done),
+        Some(err) if done.count() == 0 => Err(err),
+        Some(err) => Err(err.context(format!("{done}\nThen stopped"))),
     }
-    Ok(format!("Rewound {} checkpoint(s):\n- {}", restored.len(), restored.join("\n- ")))
 }
 
 pub fn list_checkpoints(ctx: &ToolContext) -> String {
@@ -726,22 +890,39 @@ pub fn list_checkpoints(ctx: &ToolContext) -> String {
     lines.join("\n")
 }
 
-fn restore_checkpoint(checkpoint: &Checkpoint) -> anyhow::Result<String> {
-    if checkpoint.existed {
-        let backup = checkpoint
-            .backup
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("checkpoint has no backup file"))?;
-        if let Some(parent) = checkpoint.path.parent() {
-            fs::create_dir_all(parent)?;
+fn restore_checkpoint(checkpoint: &Checkpoint, session_dir: &std::path::Path, force: bool, copies: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<Reverted> {
+    let path = &checkpoint.path;
+    let now = fingerprint(path);
+    let backup = match (checkpoint.existed, &checkpoint.backup) {
+        (true, None) => anyhow::bail!("checkpoint has no backup file"),
+        (true, Some(backup)) => Some(backup),
+        (false, _) => None,
+    };
+    let target = backup.map_or_else(|| "absent".to_string(), |b| fingerprint(b));
+    if now != "absent" && now != target && checkpoint.after.as_ref() != Some(&now) {
+        if !force {
+            return Ok(Reverted::Kept(path.clone()));
         }
-        fs::copy(backup, &checkpoint.path)?;
-        Ok(format!("Restored {}", checkpoint.path.display()))
-    } else if checkpoint.path.exists() {
-        fs::remove_file(&checkpoint.path)?;
-        Ok(format!("Removed newly created file {}", checkpoint.path.display()))
-    } else {
-        Ok(format!("Nothing to restore for {}", checkpoint.path.display()))
+        let dir = session_dir.join("checkpoints").join("replaced");
+        fs::create_dir_all(&dir)?;
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let copy = dir.join(format!("{}-{name}", chrono::Local::now().format("%Y%m%d-%H%M%S%3f")));
+        fs::copy(path, &copy)?;
+        copies.push((path.clone(), copy));
+    }
+    match backup {
+        Some(backup) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(backup, path)?;
+            Ok(Reverted::Restored(path.clone()))
+        }
+        None if path.exists() => {
+            fs::remove_file(path)?;
+            Ok(Reverted::Removed(path.clone()))
+        }
+        None => Ok(Reverted::Gone(path.clone())),
     }
 }
 
@@ -1124,8 +1305,7 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut runs = Vec::new();
     let mut ran_for = Vec::new();
     for (index, (text, command)) in wanted.iter().enumerate() {
-        let probe = json!({"command": command});
-        if matches!(ctx.permissions.check("Bash", &probe), crate::permissions::Decision::Allow) {
+        if crate::security::check_gate(&ctx.permissions, &ctx.state, &ctx.cwd, command, ctx.unattended_mission()).await.is_ok() {
             let id = format!("check:{}:{index}", uuid::Uuid::new_v4().simple());
             runs.push(harness::run_check_command(&ctx.cwd, command, harness::check_timeout_secs(), &id).await);
             ran_for.push(text.clone());
@@ -1993,12 +2173,16 @@ pub(crate) mod tests {
         fs::write(&a, "a2").unwrap();
         fs::write(&b, "b2").unwrap();
         fs::write(&new, "x").unwrap();
+        for path in [&a, &b, &new] {
+            ctx.state.mark_edited(path);
+        }
         // Another process resumes the session and edits again.
         let again = ToolContext { state: Arc::new(AppState::default()), ..ctx.clone() };
         open_checkpoints(&again.state, &again.session_dir);
         assert_eq!(again.state.checkpoints.lock().unwrap().len(), 3);
         checkpoint_file(&again, &a).unwrap();
         fs::write(&a, "a3").unwrap();
+        again.state.mark_edited(&a);
         rewind_checkpoints(&again, 2).unwrap();
         assert_eq!((fs::read_to_string(&a).unwrap().as_str(), new.exists()), ("a2", false));
         // What was undone stays undone at the next resume.
@@ -2169,9 +2353,55 @@ pub(crate) mod tests {
         assert!(!edit.is_error, "{}", edit.output);
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\nthree\n");
 
-        let undo = undo_last_checkpoint(&ctx).unwrap();
+        let undo = undo_last_checkpoint(&ctx, false).unwrap().to_string();
         assert!(undo.contains("Restored"));
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn undoing_never_takes_a_later_change_by_someone_else_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        open_checkpoints(&ctx.state, &ctx.session_dir);
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        fs::write(&a, "one\n").unwrap();
+        assert!(!execute_tool(&ctx, "Read", &json!({"file_path": "a.txt"})).await.is_error);
+        assert!(!execute_tool(&ctx, "Edit", &json!({"file_path": "a.txt", "old_string": "one", "new_string": "two"})).await.is_error);
+        assert!(!execute_tool(&ctx, "Write", &json!({"file_path": "b.txt", "content": "made\n"})).await.is_error);
+        // The person edits one of them, and the session is resumed.
+        fs::write(&a, "two\nmine\n").unwrap();
+        let again = ToolContext { state: Arc::new(AppState::default()), ..ctx.clone() };
+        open_checkpoints(&again.state, &again.session_dir);
+        let undone = rewind_checkpoints(&again, 2).unwrap();
+        assert_eq!((undone.count(), undone.kept(), undone.files()), (1, vec![a.clone()], vec![(b.clone(), true)]));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "two\nmine\n");
+        assert!(undone.to_string().contains("Left alone"), "{undone}");
+        // Still there to undo on purpose, and then what it replaces is kept.
+        assert_eq!(undo_last_checkpoint(&again, false).unwrap().kept(), vec![a.clone()]);
+        let forced = undo_last_checkpoint(&again, true).unwrap();
+        assert_eq!(fs::read_to_string(&a).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(&forced.copies[0].1).unwrap(), "two\nmine\n");
+        assert!(again.state.checkpoints.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_formatter_run_by_a_hook_is_part_of_the_change_and_a_failed_undo_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let a = dir.path().join("a.txt");
+        assert!(!execute_tool(&ctx, "Write", &json!({"file_path": "a.txt", "content": "x\n"})).await.is_error);
+        let sealed = ctx.state.sealed_edits();
+        fs::write(&a, "x formatted\n").unwrap();
+        ctx.state.reseal_changed(&sealed);
+        // A folder now has the file's name: the undo fails, the entry stays.
+        fs::remove_file(&a).unwrap();
+        fs::create_dir_all(a.join("inside")).unwrap();
+        assert!(undo_last_checkpoint(&ctx, true).is_err());
+        assert_eq!(ctx.state.checkpoints.lock().unwrap().len(), 1);
+        fs::remove_dir_all(&a).unwrap();
+        fs::write(&a, "x formatted\n").unwrap();
+        assert_eq!(undo_last_checkpoint(&ctx, false).unwrap().files(), vec![(a.clone(), true)]);
+        assert!(!a.exists());
     }
 
     #[tokio::test]
@@ -2187,7 +2417,7 @@ pub(crate) mod tests {
         let write2 = execute_tool(&ctx, "Write", &json!({"file_path": "b.txt", "content": "new\n"})).await;
         assert!(!write2.is_error, "{}", write2.output);
         assert!(list_checkpoints(&ctx).contains("a.txt"));
-        let rewind = rewind_checkpoints(&ctx, 3).unwrap();
+        let rewind = rewind_checkpoints(&ctx, 3).unwrap().to_string();
         assert!(rewind.contains("Rewound 3"), "{rewind}");
         assert!(!dir.path().join("b.txt").exists());
         // Rewinding all three also removes the originally created a.txt.

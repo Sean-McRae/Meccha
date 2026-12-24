@@ -1351,6 +1351,15 @@ fn source_lines(source: &str) -> Vec<String> {
     lines
 }
 
+/// Write a changed notebook, with a checkpoint of what it was before.
+fn save_notebook(ctx: &ToolContext, path: &PathBuf, notebook: &Value) -> Result<(), ToolOutcome> {
+    checkpoint_file(ctx, path).map_err(|err| ToolOutcome::err(format!("Cannot checkpoint notebook: {err}")))?;
+    let text = serde_json::to_string_pretty(notebook).unwrap_or_default() + "\n";
+    fs::write(path, text).map_err(|err| ToolOutcome::err(format!("Cannot write notebook: {err}")))?;
+    ctx.state.mark_edited(path);
+    Ok(())
+}
+
 pub fn notebook_edit(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let path = match path_arg(ctx, input, "notebook_path") {
         Ok(p) => p,
@@ -1401,6 +1410,9 @@ pub fn notebook_edit(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 return ToolOutcome::err("Cell not found for delete. Provide a valid cell_id or cell_number.");
             };
             cells.remove(index);
+            if let Err(outcome) = save_notebook(ctx, &path, &notebook) {
+                return outcome;
+            }
             ToolOutcome::ok(format!("Deleted cell {index} from {}.", rel_display(&ctx.cwd, &path)))
         }
         "insert" => {
@@ -1426,9 +1438,9 @@ pub fn notebook_edit(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 cells.len()
             };
             cells.insert(insert_at, cell);
-            let _ = fs::write(&path, serde_json::to_string_pretty(&notebook).unwrap_or_default() + "\n");
-            let _ = checkpoint_file(ctx, &path);
-            ctx.state.mark_edited(&path);
+            if let Err(outcome) = save_notebook(ctx, &path, &notebook) {
+                return outcome;
+            }
             ToolOutcome::ok(format!(
                 "Inserted {} cell at index {insert_at} in {}.",
                 requested_type,
@@ -1461,14 +1473,9 @@ pub fn notebook_edit(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     }
                 }
             }
-            let output = serde_json::to_string_pretty(&notebook).unwrap_or_default() + "\n";
-            if let Err(err) = checkpoint_file(ctx, &path) {
-                return ToolOutcome::err(format!("Cannot checkpoint notebook: {err}"));
+            if let Err(outcome) = save_notebook(ctx, &path, &notebook) {
+                return outcome;
             }
-            if let Err(err) = fs::write(&path, output) {
-                return ToolOutcome::err(format!("Cannot write notebook: {err}"));
-            }
-            ctx.state.mark_edited(&path);
             ToolOutcome::ok(format!(
                 "Replaced cell {index} in {}.",
                 rel_display(&ctx.cwd, &path)
@@ -1798,7 +1805,7 @@ mod tests {
         assert!(ok.output.contains("+ALPHA"), "{}", ok.output);
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "ALPHA\nBETA\ngamma\n");
 
-        let undo = crate::tools::undo_last_checkpoint(&ctx).unwrap();
+        let undo = crate::tools::undo_last_checkpoint(&ctx, false).unwrap().to_string();
         assert!(undo.contains("Restored"));
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "alpha\nbeta\ngamma\n");
     }
@@ -1816,5 +1823,30 @@ mod tests {
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("a.ipynb")).unwrap()).unwrap();
         assert_eq!(saved["cells"].as_array().unwrap().len(), 2);
         assert_eq!(saved["cells"][0]["source"][0], "x = 2");
+    }
+
+    #[tokio::test]
+    async fn every_notebook_edit_is_written_and_can_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let path = dir.path().join("n.ipynb");
+        let cell = |id: &str| json!({"cell_type": "markdown", "id": id, "metadata": {}, "source": [id]});
+        fs::write(&path, json!({"cells": [cell("a"), cell("b")], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}).to_string()).unwrap();
+        let ids = || -> Vec<String> {
+            let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            v["cells"].as_array().unwrap().iter().map(|c| c["source"][0].as_str().unwrap().to_string()).collect()
+        };
+        assert!(!crate::tools::execute_tool(&ctx, "Read", &json!({"file_path": "n.ipynb"})).await.is_error);
+        for (edit, after) in [
+            (json!({"notebook_path": "n.ipynb", "edit_mode": "delete", "cell_id": "a"}), vec!["b"]),
+            (json!({"notebook_path": "n.ipynb", "edit_mode": "insert", "cell_id": "a", "cell_type": "markdown", "new_source": "new"}), vec!["a", "new", "b"]),
+            (json!({"notebook_path": "n.ipynb", "edit_mode": "replace", "cell_id": "b", "new_source": "changed"}), vec!["a", "changed"]),
+        ] {
+            let out = crate::tools::execute_tool(&ctx, "NotebookEdit", &edit).await;
+            assert!(!out.is_error, "{}", out.output);
+            assert_eq!(ids(), after, "{edit}");
+            crate::tools::undo_last_checkpoint(&ctx, false).unwrap();
+            assert_eq!(ids(), ["a", "b"], "undo of {edit}");
+        }
     }
 }

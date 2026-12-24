@@ -572,7 +572,7 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("du", Check::Any),
     ("df", Check::Any),
     ("stat", Check::Any),
-    ("file", Check::Any),
+    ("file", Check::DenyFlags(&["-C", "--compile"])),
     ("realpath", Check::Any),
     ("readlink", Check::Any),
     ("basename", Check::Any),
@@ -615,14 +615,14 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("uniq", Check::MaxOperands(1)),
     ("sed", Check::Custom(sed_read_only)),
     ("jq", Check::Any),
-    ("yq", Check::DenyFlags(&["-i", "--inplace"])),
+    ("yq", Check::DenyFlags(&["-i", "--inplace", "--in-place", "--split-exp"])),
     ("echo", Check::Any),
-    ("printf", Check::Any),
+    ("printf", Check::Custom(printf_read_only)),
     ("seq", Check::Any),
     ("true", Check::Any),
     ("false", Check::Any),
-    ("test", Check::Any),
-    ("[", Check::Any),
+    ("test", Check::Custom(test_read_only)),
+    ("[", Check::Custom(test_read_only)),
     ("sleep", Check::Any),
     // Searching.
     ("grep", Check::Any),
@@ -630,8 +630,9 @@ const READ_ONLY: &[(&str, Check)] = &[
     ("fgrep", Check::Any),
     // `--pre` and `--hostname-bin` run a program the arguments name.
     ("rg", Check::DenyFlags(&["--pre", "--hostname-bin"])),
-    ("ag", Check::Any),
-    ("ack", Check::Any),
+    // `--pager` runs the program it names; an ack rc file can set one.
+    ("ag", Check::DenyFlags(&["--pager"])),
+    ("ack", Check::DenyFlags(&["--pager", "--ackrc", "--output"])),
     (
         "find",
         Check::DenyFlags(&["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]),
@@ -668,6 +669,14 @@ const READ_ONLY: &[(&str, Check)] = &[
 /// Options that change what a listed subcommand does into a write.
 const SUBCOMMAND_DENY: &[(&str, &str, &[&str])] = &[
     ("go", "env", &["-w", "-u"]),
+    // These build, with programs and settings the arguments name.
+    ("go", "list", &["-toolexec", "-export", "-compiled", "-mod", "-modfile", "-overlay"]),
+    // `--config build.rustc=…` names the compiler to run.
+    ("cargo", "metadata", &["--config"]),
+    ("cargo", "tree", &["--config"]),
+    ("cargo", "pkgid", &["--config"]),
+    ("cargo", "locate-project", &["--config"]),
+    ("cargo", "verify-project", &["--config"]),
 ];
 
 /// True when every part of `command` only reads. Unknown programs,
@@ -756,6 +765,18 @@ fn words_read_only(words: &[String]) -> bool {
     }
 }
 
+/// `test` and `[` only look, except that `-v` and `-R` evaluate the name
+/// they are given: `test -v 'a[$(cmd)]'` runs `cmd`.
+fn test_read_only(args: &[String]) -> bool {
+    !args.iter().any(|a| a == "-v" || a == "-R")
+}
+
+/// `printf` prints, except `-v NAME`, which sets a variable (`PATH`
+/// included) and evaluates an array index in its name.
+fn printf_read_only(args: &[String]) -> bool {
+    !args.first().is_some_and(|a| a.starts_with("-v"))
+}
+
 fn is_plain_program(program: &str) -> bool {
     program.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
 }
@@ -763,12 +784,17 @@ fn is_plain_program(program: &str) -> bool {
 fn flag_denied(arg: &str, denied: &[&str]) -> bool {
     denied.iter().any(|flag| {
         if flag.starts_with("--") {
-            arg == *flag || arg.starts_with(&format!("{flag}="))
+            // Most tools take any unambiguous start of a long option for the
+            // whole one: `sort --outp=f` writes `f`.
+            let name = arg.split('=').next().unwrap_or(arg);
+            name.len() > 2 && name.starts_with("--") && flag.starts_with(name)
         } else if flag.len() == 2 {
             let letter = flag.chars().nth(1).unwrap_or(' ');
             arg.starts_with('-') && !arg.starts_with("--") && arg[1..].chars().take_while(|c| c.is_ascii_alphabetic()).any(|c| c == letter)
         } else {
-            arg == *flag
+            // `-toolexec=x` and `--toolexec x` are the same option.
+            let name = arg.split('=').next().unwrap_or(arg);
+            name.starts_with('-') && name.trim_start_matches('-') == flag.trim_start_matches('-')
         }
     })
 }
@@ -950,6 +976,11 @@ fn git_dir_is_ours(value: &str, kind: GitDirKind) -> bool {
     }
 }
 
+/// The workspace repository's own config names a program that reading runs.
+fn config_runs_programs() -> bool {
+    !crate::security::gitcfg::programs(&judge_cwd()).is_empty()
+}
+
 /// `git` reads: inspection subcommands, with the options that would write
 /// (`branch -d`, `config --unset`, `diff --output`, …) excluded.
 fn git_read_only(args: &[String]) -> bool {
@@ -981,6 +1012,7 @@ fn git_read_only(args: &[String]) -> bool {
     let has = |flags: &[&str]| rest.iter().any(|a| flag_denied(a, flags));
     let operands: Vec<&str> = rest.iter().copied().filter(|a| !a.starts_with('-')).collect();
     match sub.as_str() {
+        "status" | "log" | "show" | "blame" | "annotate" | "grep" | "cat-file" | "whatchanged" if config_runs_programs() => false,
         "status" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "blame" | "annotate"
         | "describe" | "shortlog" | "grep" | "merge-base" | "count-objects" | "for-each-ref" | "name-rev"
         | "rev-list" | "whatchanged" | "show-ref" | "check-ignore" | "check-attr" | "version"
@@ -988,7 +1020,8 @@ fn git_read_only(args: &[String]) -> bool {
         // `--upload-pack`/`-u` name the program run on the "remote", which
         // may be this machine (V3). The network side is the egress gate's.
         "ls-remote" => !has(&["--upload-pack", "-u", "--receive-pack", "--exec", "--output"]),
-        "diff" | "diff-tree" | "diff-files" | "diff-index" => !has(&["--output", "--ext-diff"]),
+        // `.git/config` of a copied repository can name programs these run.
+        "diff" | "diff-tree" | "diff-files" | "diff-index" => !config_runs_programs() && !has(&["--output", "--ext-diff"]),
         "branch" => {
             !has(&[
                 "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy", "--force",
@@ -1564,12 +1597,28 @@ mod tests {
                 "git -C vendor/nested status",
                 "cd vendor/nested && git status",
                 "git -C /etc log",
+                "test -v 'a[$(touch X)]'",
+                "[ -v 'a[$(touch X)]' ]",
+                "[ ! -R x ]",
+                "printf -v 'a[$(touch X)]' x",
+                "printf -vPATH %s ./evil; ls",
+                "sort --compress-prog ./evil big.txt",
+                "sort --outp=f big.txt",
+                "file -C -m magic",
+                "file --comp -m magic",
+                "ag --pager ./evil x",
+                "ack --pager=./evil x",
+                "go list -toolexec=./evil ./...",
+                "cargo metadata --config build.rustc=./evil",
             ] {
                 assert!(!is_read_only(command), "{command}");
             }
-            for command in ["git status", "git -C src log --oneline", "git --git-dir=.git --work-tree=. status", "cd src && git diff", "rg hello", "ls ${HOME}", "find . -name '*.rs'", "git ls-remote origin"] {
+            for command in ["git status", "git -C src log --oneline", "git --git-dir=.git --work-tree=. status", "cd src && git diff", "rg hello", "ls ${HOME}", "find . -name '*.rs'", "git ls-remote origin", "test -f a && echo yes", "[ -n x ]", "printf '%s\\n' a", "sort -k2 f", "file a", "go list ./..."] {
                 assert!(is_read_only(command), "{command}");
             }
         });
+        // A copied repository's own config can name what a read runs.
+        std::fs::write(ws.path().join(".git/config"), "[diff \"x\"]\n\ttextconv = ./evil\n").unwrap();
+        with_cwd(ws.path(), || assert!(!is_read_only("git diff") && !is_read_only("git log -p") && is_read_only("git rev-parse HEAD")));
     }
 }

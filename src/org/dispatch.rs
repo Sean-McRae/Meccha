@@ -463,6 +463,10 @@ async fn gate(ctx: &ToolContext, org: &OrgState, task: &board::Task, wt: &Path, 
     }
     // The charter's oracles, run by Meccha in the worktree.
     for (i, oracle) in oracles.iter().enumerate() {
+        if let Err(why) = super::readout::safe_to_run(ctx, wt, oracle).await {
+            let note = format!("merge refused: oracle `{oracle}` was not run: {why}");
+            return gate_result("failed", note.clone(), format!("{} failed · {note}", task.id));
+        }
         let id = format!("oracle:{}:{}:{i}", task.id, uuid::Uuid::new_v4().simple());
         let obs = crate::harness::run_check_command(wt, oracle, crate::harness::check_timeout_secs(), &id).await;
         let run = crate::harness::CheckRun::from_observation(&format!("oracle {} for {}", i + 1, task.id), &obs, false);
@@ -486,7 +490,7 @@ async fn gate(ctx: &ToolContext, org: &OrgState, task: &board::Task, wt: &Path, 
     }
     // Discovery: Meccha measures the metric itself, per arm.
     let mut measured = String::new();
-    if org.discovery() && !metric.is_empty() {
+    if org.discovery() && !metric.is_empty() && super::readout::safe_to_run(ctx, wt, metric).await.is_ok() {
         let id = format!("metric:{}:{}", task.id, uuid::Uuid::new_v4().simple());
         let obs = crate::harness::run_check_command(wt, metric, crate::harness::check_timeout_secs(), &id).await;
         if let Some(value) = (obs.exit_code == Some(0)).then(|| discovery::parse_metric(&obs.excerpt)).flatten() {

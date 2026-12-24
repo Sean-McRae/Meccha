@@ -59,12 +59,20 @@ enum Outcome {
     Done(String),
     NeedsHuman(String),
     Crash(String),
+    /// A budget ran out during the turn.
+    OverBudget,
 }
+
+/// Failed activations in a row, with nothing answered, before the user hears
+/// that the server is up but does not work.
+const MAX_OUTAGES: u32 = 12;
 
 struct Live {
     abort: tokio::task::AbortHandle,
     state: Mutex<Option<Arc<AppState>>>,
     session_id: Mutex<Option<String>>,
+    /// What the running turn has spent so far.
+    spent: Mutex<Option<Arc<dyn Fn() -> Spend + Send + Sync>>>,
     root: Arc<Mutex<SubagentRecord>>,
 }
 
@@ -149,18 +157,20 @@ fn apply_event(record: &mut SubagentRecord, event: &AgentEvent) {
     }
 }
 
-fn agent_spend(agent: &Agent, tokens_before: u64, wall: Duration) -> Spend {
-    let usage = agent.state.total_usage();
-    let usd = agent
-        .runtime
-        .provider
-        .config
-        .pricing
-        .as_ref()
-        .filter(|p| p.configured())
-        .map(|p| usage.cost_usd(p))
-        .unwrap_or(0.0);
+fn agent_spend(state: &crate::tools::AppState, pricing: Option<&crate::config::ProviderPricing>, tokens_before: u64, wall: Duration) -> Spend {
+    let usage = state.total_usage();
+    let usd = pricing.filter(|p| p.configured()).map(|p| usage.cost_usd(p)).unwrap_or(0.0);
     Spend { tokens: usage.total().saturating_sub(tokens_before), wall_ms: wall.as_millis() as u64, usd }
+}
+
+/// The first thing an audit that did not pass says is missing.
+fn first_gap(report: &str) -> Option<String> {
+    let after = &report[report.to_ascii_uppercase().find("AUDIT:")?..];
+    if crate::harness::parse_audit_verdict(after) != crate::harness::AuditVerdict::NotMet {
+        return None;
+    }
+    let gap = after.lines().skip(1).map(str::trim).find(|l| l.starts_with(['-', '*', '•']) || l.starts_with(|c: char| c.is_ascii_digit()))?;
+    Some(crate::tools::truncate_text(gap.trim_start_matches(|c: char| !c.is_alphabetic() && c != '`'), 200))
 }
 
 impl Daemon {
@@ -281,6 +291,7 @@ impl Daemon {
             abort: inner.abort_handle(),
             state: Mutex::new(None),
             session_id: Mutex::new(None),
+            spent: Mutex::new(None),
             root,
         });
         self.live.lock().unwrap().insert(id.to_string(), live);
@@ -313,15 +324,40 @@ impl Daemon {
         });
     }
 
-    fn budget_gate(&self, record: &MissionRecord) -> Option<MissionRecord> {
+    /// The budgets' word on `record`, with `more` spent since it was saved.
+    fn verdict(&self, record: &MissionRecord, more: &Spend) -> Verdict {
         let now = chrono::Local::now();
-        let day = {
+        let mut day = self.day.lock().unwrap().clone();
+        day.roll(now);
+        day.add(&record.id, more);
+        let mut spend = record.spend.clone();
+        spend.add(more);
+        budget::verdict(&self.config.budget, &spend, &day.mission(&record.id), &day, now)
+    }
+
+    fn add_spend(&self, id: &str, spend: &Spend) {
+        {
             let mut day = self.day.lock().unwrap();
-            day.roll(now);
-            day.clone()
-        };
-        let agent_today = day.mission(&record.id);
-        match budget::verdict(&self.config.budget, &record.spend, &agent_today, &day, now) {
+            day.roll(chrono::Local::now());
+            day.add(id, spend);
+            day.save(&self.state_dir);
+        }
+        self.update(id, |r| r.spend.add(spend));
+    }
+
+    /// Stop mission `id`'s agent now (a pause, a cancel, a shutdown); what
+    /// its turn spent so far still counts.
+    fn abort_live(&self, id: &str) {
+        let Some(live) = self.live.lock().unwrap().remove(id) else { return };
+        let spent = live.spent.lock().unwrap().take();
+        live.abort.abort();
+        if let Some(spent) = spent {
+            self.add_spend(id, &spent());
+        }
+    }
+
+    fn budget_gate(&self, record: &MissionRecord) -> Option<MissionRecord> {
+        match self.verdict(record, &Spend::default()) {
             Verdict::Within => None,
             Verdict::ParkUntil { at, scope, detail } => {
                 let mut r = record.clone();
@@ -446,6 +482,11 @@ impl Daemon {
         }
         let steers = polished_steers;
         *agent.state.daemon.pace.lock().unwrap() = self.pace(&id);
+        // Its own name on the project's Talk, before anything is said: what
+        // the user answers this mission reaches no other.
+        let store = crate::talk::store_for(&record.cwd);
+        let name = crate::talk::keep_steward(&store, &session_id, record.talk_name.as_deref());
+        self.update(&id, |r| r.talk_name = Some(name));
         let prompt = match &activation {
             Activation::Start if fresh => mission::start_prompt(&record.goal),
             Activation::Start => mission::restart_prompt(&record.goal, false, &recovered),
@@ -470,6 +511,23 @@ impl Daemon {
         let tokens_before = agent.state.total_usage().total();
         let started = Instant::now();
         self.turn_started.lock().unwrap().insert(id.clone(), started);
+        let spent: Arc<dyn Fn() -> Spend + Send + Sync> = {
+            // (Weak: the agent's state holds the budget check below.)
+            let state = Arc::downgrade(&agent.state);
+            let pricing = agent.runtime.provider.config.pricing.clone();
+            Arc::new(move || state.upgrade().map(|s| agent_spend(&s, pricing.as_ref(), tokens_before, started.elapsed())).unwrap_or_default())
+        };
+        if let Some(live) = self.live.lock().unwrap().get(&id) {
+            *live.spent.lock().unwrap() = Some(spent.clone());
+        }
+        *agent.state.daemon.spent.lock().unwrap() = Some({
+            let (me, id, spent) = (Arc::downgrade(&self), id.clone(), spent.clone());
+            Box::new(move || {
+                let Some(me) = me.upgrade() else { return false };
+                let Some(record) = me.mission(&id) else { return false };
+                !matches!(me.verdict(&record, &spent()), Verdict::Within)
+            })
+        });
         let result = agent.run_turn(&prompt, &Some(tx)).await;
         self.turn_started.lock().unwrap().remove(&id);
         let _ = forward.await;
@@ -478,15 +536,16 @@ impl Daemon {
         if let Ok(text) = serde_json::to_string(&agent.messages) {
             let _ = super::write_durable(&agent.session_dir.join("messages.json"), text.as_bytes());
         }
-        let spend = agent_spend(&agent, tokens_before, started.elapsed());
-        {
-            let mut day = self.day.lock().unwrap();
-            day.roll(chrono::Local::now());
-            day.add(&id, &spend);
-            day.save(&self.state_dir);
+        let over_budget = agent.state.daemon.over_budget();
+        let spend = spent();
+        if let Some(live) = self.live.lock().unwrap().get(&id) {
+            *live.spent.lock().unwrap() = None;
         }
+        self.add_spend(&id, &spend);
         self.update(&id, |r| {
-            r.spend.add(&spend);
+            if spend.tokens > 0 {
+                r.outages = 0;
+            }
             r.last_result = result.result.chars().take(4000).collect();
         });
         let waits = agent.state.daemon.take_waits();
@@ -495,7 +554,13 @@ impl Daemon {
             return Outcome::Park(waits, snap);
         }
         let base_url = agent.runtime.provider.config.base_url.clone();
-        if result.is_error && super::breaker::gate_open(&base_url) {
+        if result.is_error && super::breaker::trip(&base_url) {
+            // Up when asked, down for every request: waiting will not help.
+            let outages = self.update(&id, |r| r.outages += 1).map(|r| r.outages).unwrap_or(0);
+            if outages > MAX_OUTAGES {
+                self.update(&id, |r| r.outages = 0);
+                return Outcome::NeedsHuman(format!("the model server failed {outages} times in a row: {}", result.result.lines().next().unwrap_or("no answer")));
+            }
             return Outcome::ProviderDown(base_url);
         }
         match result.subtype.as_str() {
@@ -503,6 +568,10 @@ impl Daemon {
                 let done = !record.ledger || agent.harness_state().mission.map(|m| m.status == "done").unwrap_or(false);
                 if done {
                     Outcome::Done(result.result)
+                } else if over_budget {
+                    Outcome::OverBudget
+                } else if let Some(gap) = first_gap(&result.result) {
+                    Outcome::NeedsHuman(format!("the audit still finds something missing: {gap}"))
                 } else {
                     Outcome::NeedsHuman("its turn ended with the goal still open and nothing to wait on".to_string())
                 }
@@ -600,6 +669,11 @@ impl Daemon {
                     super::notify::notify(super::notify::Kind::Escalation, "Meccha mission needs you", &format!("{}: {why}", r.goal));
                 }
             }
+            Outcome::OverBudget => {
+                if let Some(parked) = self.mission(id).and_then(|r| self.budget_gate(&r)) {
+                    self.update(id, |r| *r = parked);
+                }
+            }
             Outcome::Crash(error) => self.handle_crash(id, error),
         }
     }
@@ -627,6 +701,7 @@ impl Daemon {
             let session_dir = record.session_dir.clone().unwrap_or_else(|| self.state_dir.clone());
             let cwd = record.cwd.clone();
             let mut waits = record.waits.clone();
+            let steward = record.steward().to_string();
             let checked = tokio::task::spawn_blocking(move || {
                 let env = wake::CheckEnv { session_dir: &session_dir, cwd: &cwd, now };
                 let mut fired = Vec::new();
@@ -640,7 +715,7 @@ impl Daemon {
                 // A mention of the parked mission's steward (or of an agent
                 // only it can start) wakes it, with every waiting item.
                 let talk = crate::talk::store_for(&cwd);
-                if talk.exists() && (talk.wants_run(crate::talk::STEWARD) || !crate::talk::deliver::wanted(&talk).is_empty()) {
+                if talk.exists() && (talk.wants_run(&steward) || !crate::talk::deliver::wanted(&talk).is_empty()) {
                     fired.push("Someone addressed this mission on Talk".to_string());
                 } else if talk.exists() {
                     // A press on one of this mission's held actions or
@@ -866,14 +941,20 @@ impl Daemon {
             let live = self.live.lock().unwrap().get(id).cloned();
             if live.as_ref().is_some_and(|l| l.session_id.lock().unwrap().is_some()) {
                 // Durable and acked: delivered before its next model call.
-                crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
+                crate::mission::steer(&record.cwd, record.steward(), text)?;
                 self.update(id, |r| r.event("steer", text.to_string()));
                 return Ok(());
             }
-            if record.status == Status::Stopped {
+            let paused = attend::paused_by_you(&record);
+            if record.status == Status::Stopped && !paused {
                 return Err(anyhow!("that mission was stopped; resume it first"));
             }
-            crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
+            crate::mission::steer(&record.cwd, record.steward(), text)?;
+            if paused {
+                // It reads this when it is resumed.
+                self.update(id, |r| r.event("steer", text.to_string()));
+                return Ok(());
+            }
             self.update(id, |r| {
                 r.event("steer", text.to_string());
                 if r.status == Status::NeedsHuman || r.status == Status::Done {
@@ -890,11 +971,14 @@ impl Daemon {
 
     pub fn stop(self: &Arc<Self>, id: &str) -> Result<()> {
         if self.mission(id).is_some() {
-            if let Some(live) = self.live.lock().unwrap().remove(id) {
-                live.abort.abort();
-            }
+            self.abort_live(id);
             self.update(id, |r| {
                 r.waits.clear();
+                // A paused one is stopped already: this one is for good, so
+                // `resume all` leaves it.
+                if r.status == Status::Stopped {
+                    r.event("status", "stopped: stopped by the human");
+                }
                 r.set_status(Status::Stopped, "stopped by the human");
             });
             return Ok(());
@@ -965,6 +1049,12 @@ impl Daemon {
         self.subscribers.lock().unwrap().retain(|tx| tx.send(line.clone()).is_ok());
     }
 
+    /// Is `session` (as `daemon_guard` names it) one of this daemon's agents?
+    fn is_ours(&self, session: &str) -> bool {
+        session == format!("in process {}", std::process::id())
+            || self.missions.lock().unwrap().values().filter_map(|m| m.session_id.as_deref()).any(|s| session == s || session.starts_with(&format!("{s}-sub-")))
+    }
+
     async fn handle(self: &Arc<Self>, request: Value, peer: &crate::security::daemon_guard::Peer) -> Value {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -972,6 +1062,16 @@ impl Daemon {
         if let Err(refused) = crate::security::daemon_guard::check_human(op, peer) {
             crate::security::audit::record("daemon-refused", op, &peer.describe(), &refused);
             return json!({"ok": false, "error": refused});
+        }
+        // A mission's own agent does not run the daemon it runs in: it could
+        // cancel the others, or itself out of an audit.
+        if matches!(op, "stop" | "pause" | "pause_all" | "freeze" | "resume" | "resume_all" | "shutdown") {
+            if let Some(session) = peer.agent_session.as_deref().filter(|s| self.is_ours(s)) {
+                let refused = format!("Refused: an agent of a background mission (session {session}) cannot {} missions. That is the user's to do.", op.replace('_', " "));
+                crate::security::audit::record("daemon-refused", op, &peer.describe(), &refused);
+                return json!({"ok": false, "error": refused});
+            }
+            crate::security::audit::record("daemon-control", op, &peer.describe(), &id);
         }
         if let Some(answer) = self.handle_attend(op, &id, &request) {
             return answer;
@@ -1178,9 +1278,7 @@ impl Daemon {
         // Missions mid-turn resume (warm, not counted as a crash) next time.
         let running: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
         for id in running {
-            if let Some(live) = self.live.lock().unwrap().remove(&id) {
-                live.abort.abort();
-            }
+            self.abort_live(&id);
             self.update(&id, |r| {
                 r.status = Status::Queued;
                 r.event("shutdown", "the daemon stopped mid-turn; it resumes when the daemon starts");
@@ -1363,6 +1461,22 @@ mod tests {
                 runtime.unattended = true;
                 runtime.provider.retry.max_retries = Some(1);
                 super::super::breaker::enforce(&url, 2, 1);
+                Ok(Arc::new(runtime))
+            }) as RuntimeFuture
+        })
+    }
+
+    /// [`factory`], where questions wait for the human instead of going to
+    /// advisers.
+    fn asking_factory(url: String) -> RuntimeFactory {
+        Arc::new(move |cwd: PathBuf, _record: MissionRecord| {
+            let url = url.clone();
+            Box::pin(async move {
+                let runtime = crate::tools::tests::test_runtime(&cwd, &url, 100_000, usize::MAX);
+                let mut runtime = Arc::try_unwrap(runtime).ok().expect("fresh runtime");
+                runtime.unattended = true;
+                runtime.provider.retry.max_retries = Some(1);
+                runtime.loaded.settings.missions.unattended_deadline_secs = Some(3600);
                 Ok(Arc::new(runtime))
             }) as RuntimeFuture
         })
@@ -1620,20 +1734,7 @@ mod tests {
             Reply::Tool { name: "Wait".into(), input: wait },
         ])
         .await;
-        let url = server.url.clone();
-        let factory: RuntimeFactory = Arc::new(move |cwd: PathBuf, _record: MissionRecord| {
-            let url = url.clone();
-            Box::pin(async move {
-                let runtime = crate::tools::tests::test_runtime(&cwd, &url, 100_000, usize::MAX);
-                let mut runtime = Arc::try_unwrap(runtime).ok().expect("fresh runtime");
-                runtime.unattended = true;
-                runtime.provider.retry.max_retries = Some(1);
-                // Questions wait for the human instead of going to advisers.
-                runtime.loaded.settings.missions.unattended_deadline_secs = Some(3600);
-                Ok(Arc::new(runtime))
-            }) as RuntimeFuture
-        });
-        let daemon = Daemon::new(state.path().into(), test_config(), factory, crate::swarm::Pool::new(1));
+        let daemon = Daemon::new(state.path().into(), test_config(), asking_factory(server.url.clone()), crate::swarm::Pool::new(1));
         let mut wanted = spec(work.path());
         wanted.ledger = true;
         let record = daemon.submit(wanted).unwrap();
@@ -1685,6 +1786,67 @@ mod tests {
         assert!(daemon.records().iter().any(|r| r.id == record.id && r.entries.iter().any(|e| e.text.starts_with("Paused by you"))));
         assert_eq!(daemon.handle(json!({"op": "resume_all"}), &me).await["count"], json!(1));
         assert_ne!(daemon.mission(&record.id).unwrap().status, Status::Stopped);
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[test]
+    fn a_failed_audit_names_the_first_thing_missing() {
+        let report = "Long-horizon note: …\n\nAUDIT: NOT MET\nGaps:\n- `cargo test` fails in parser::tests\n- no docs";
+        assert_eq!(first_gap(report).as_deref(), Some("`cargo test` fails in parser::tests"));
+        assert!(first_gap("AUDIT: MET\n- all good").is_none() && first_gap("done").is_none());
+    }
+
+    #[tokio::test]
+    async fn two_missions_in_one_project_get_their_own_answers_and_cancel_is_final() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let ask = json!({"questions": [{"question": "Which license?", "header": "License", "options": [{"label": "MIT", "description": "short"}, {"label": "GPL", "description": "copyleft"}], "default": "MIT", "impact": "divergent"}]});
+        let wait = json!({"condition": {"type": "time", "after_secs": 3600}, "reason": "waiting for the answer"});
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            replies.push(Reply::Tool { name: "AskUserQuestion".into(), input: ask.clone() });
+            replies.push(Reply::Tool { name: "Wait".into(), input: wait.clone() });
+        }
+        for _ in 0..4 {
+            replies.push(Reply::Tool { name: "Wait".into(), input: wait.clone() });
+        }
+        let server = MockServer::start(replies).await;
+        let daemon = Daemon::new(state.path().into(), test_config(), asking_factory(server.url.clone()), crate::swarm::Pool::new(1));
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut wanted = spec(work.path());
+            wanted.ledger = true;
+            let id = daemon.submit(wanted).unwrap().id;
+            until(&daemon, &id, Status::Parked, 30).await;
+            ids.push(id);
+        }
+        let names: Vec<String> = ids.iter().map(|id| daemon.mission(id).unwrap().steward().to_string()).collect();
+        assert_ne!(names[0], names[1]);
+        // Paused, both still say what they wait for, and take the answer.
+        assert_eq!(daemon.pause_all(), 2);
+        let asked: Vec<_> = daemon.attention().into_iter().filter(|i| i.kind == crate::attention::Kind::Question).collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked.iter().all(|i| ids.contains(&i.mission) && i.reply_command().is_some()));
+        for (id, answer) in ids.iter().zip(["MIT", "GPL"]) {
+            daemon.answer(id, "Q1", answer).unwrap();
+        }
+        assert_eq!(daemon.resume_all(), 2);
+        for (id, answer) in ids.iter().zip(["MIT", "GPL"]) {
+            until(&daemon, id, Status::Parked, 30).await;
+            let ledger = daemon.ledger(&daemon.mission(id).unwrap()).unwrap();
+            assert_eq!(ledger.ext.questions[0].answer, answer, "{id}");
+        }
+        // Cancelled while paused: `resume all` leaves it.
+        daemon.pause_all();
+        daemon.stop(&ids[0]).unwrap();
+        assert_eq!(daemon.resume_all(), 1);
+        assert_eq!(daemon.mission(&ids[0]).unwrap().status, Status::Stopped);
+        daemon.stop(&ids[1]).unwrap();
+        // An agent of a mission does not cancel missions.
+        let session = daemon.mission(&ids[1]).unwrap().session_id.unwrap();
+        let agent = crate::security::daemon_guard::Peer { agent_session: Some(session), ..Default::default() };
+        assert_eq!(daemon.handle(json!({"op": "stop", "id": ids[0]}), &agent).await["ok"], json!(false));
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 }

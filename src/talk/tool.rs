@@ -43,6 +43,23 @@ pub fn tool_def() -> ToolDef {
     )
 }
 
+/// The root agent this one works under: the chain of who brought it in, up
+/// to the mission's steward (there is one per mission in a project).
+fn steward_over(me: &super::Binding) -> String {
+    let mut name = me.name.clone();
+    for _ in 0..16 {
+        let Some(ident) = me.store.identity(&name) else { break };
+        if name == STEWARD || ident.roles.iter().any(|r| r == STEWARD) {
+            return name;
+        }
+        if ident.brought_in_by.is_empty() {
+            break;
+        }
+        name = ident.brought_in_by;
+    }
+    STEWARD.to_string()
+}
+
 fn s(input: &Value, key: &str) -> String {
     input.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string()
 }
@@ -462,17 +479,18 @@ fn proposal(ctx: &ToolContext, me: &Binding, input: &Value) -> Result<String> {
     let task = ctx.state.org.assignment(&ctx.session_id).map(|a| a.task).unwrap_or_default();
     let reply_to = num(input, "reply_to").or_else(|| if task.is_empty() { None } else { super::task_thread(&me.store, &task) });
     let seen = me.store.read(|f| reply_to.and_then(|r| f.messages.get(&r)).and_then(|m| f.threads.get(&m.thread)).and_then(|t| t.messages.last().copied()));
+    let steward = steward_over(me);
     let posted = me.store.post(Post {
         author: me.name.clone(),
         channel: default_channel(ctx),
         text: format!("Proposal ({kind}): {}", super::store::clip(&text, 300)),
-        to: vec![STEWARD.into()],
+        to: vec![steward.clone()],
         reply_to,
         seen,
         data: Some(Data::Proposal { kind, text, proof: p.get("proof").cloned().or_else(|| input.get("proof").cloned()).unwrap_or(Value::Null), task }),
         actions: vec![
-            Action { id: "promote".into(), label: "Promote to the ledger".into(), for_: vec![STEWARD.into()] },
-            Action { id: "dismiss".into(), label: "Dismiss".into(), for_: vec![STEWARD.into()] },
+            Action { id: "promote".into(), label: "Promote to the ledger".into(), for_: vec![steward.clone()] },
+            Action { id: "dismiss".into(), label: "Dismiss".into(), for_: vec![steward.clone()] },
         ],
         ..Default::default()
     })?;

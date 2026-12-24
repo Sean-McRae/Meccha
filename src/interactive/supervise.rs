@@ -509,6 +509,24 @@ fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String
     }
 }
 
+/// Go on with what was decided on another surface: a mission that paused for
+/// it resumes. False when nothing was decided there.
+pub(crate) async fn continue_with_decisions(agent: &mut Agent, verbose: bool, color: bool) -> bool {
+    if attention::waiting_decisions().is_empty() {
+        return false;
+    }
+    let status = agent.state.mission.lock().unwrap().as_ref().map(|m| (m.is_live(), m.status == "paused"));
+    match status {
+        Some((true, _)) => {}
+        Some((_, true)) => {
+            agent.apply_control(&None, crate::mission::Control::Resume);
+        }
+        _ => return false,
+    }
+    run_one_interactive_turn(agent, "<mission_resume>\nThe user answered what waited for them, from another terminal; it is delivered with this message. Continue the mission with it.\n</mission_resume>", verbose, color).await;
+    true
+}
+
 /// `ctrl+g` in the idle composer: open the oldest item that needs you.
 /// Local questions and held actions go through `/answer` and `/mission
 /// approve|deny` (the agent runs them between turns); daemon items are
@@ -516,8 +534,7 @@ fn outcome_text(item: &Item, resolution: &Resolution, routed: &Routed) -> String
 pub(crate) async fn attend(agent: &mut Agent, verbose: bool, color: bool) -> Result<bool> {
     let Some(item) = attention::oldest() else {
         // Decided on another surface: the mission goes on with it.
-        if !attention::waiting_decisions().is_empty() && agent.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
-            run_one_interactive_turn(agent, "<mission_resume>\nThe user answered what waited for them, from another terminal; it is delivered with this message. Continue the mission with it.\n</mission_resume>", verbose, color).await;
+        if continue_with_decisions(agent, verbose, color).await {
             return Ok(false);
         }
         out_note("Nothing needs you", color);

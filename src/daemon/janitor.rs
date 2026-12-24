@@ -52,7 +52,7 @@ const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_KEEP: usize = 3;
 
 fn git(repo: &Path, args: &[&str]) -> Option<(bool, String)> {
-    let out = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    let out = crate::security::gitcfg::command(repo).args(args).output().ok()?;
     Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 

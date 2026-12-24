@@ -295,7 +295,15 @@ impl<G: ReplyGrammar> ReplyReader<G> {
                     // Valid so far, then it stopped: the connection ended.
                     return Err(ProviderError::Stream(format!("the reply ended midway ({err})")).into());
                 }
-                Err(ProviderError::Invalid(format!("bad JSON response: {err}")).into())
+                // Not a model server's answer at all: say what came instead.
+                let start: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+                let lower = start.to_ascii_lowercase();
+                let what = if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+                    "the server answered with a web page, not a model reply; check the base URL (many servers need /v1 at the end)".to_string()
+                } else {
+                    format!("the server's answer is not JSON ({err}); it starts: {start}")
+                };
+                Err(ProviderError::Invalid(what).into())
             }
         }
     }

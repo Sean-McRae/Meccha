@@ -130,10 +130,10 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
             (Some(old), Some(meta)) if old.len == meta.len() && old.modified == meta.modified().ok() => {}
             (Some(old), _) => {
                 if let Some(blob) = &old.blob {
-                    checkpoints.push(Checkpoint { path: path.clone(), backup: Some(blob.clone()), existed: true, created_at: at.clone() });
+                    checkpoints.push(Checkpoint { path: path.clone(), backup: Some(blob.clone()), existed: true, created_at: at.clone(), after: Some(crate::tools::fingerprint(path)) });
                 }
             }
-            (None, Some(_)) => checkpoints.push(Checkpoint { path: path.clone(), backup: None, existed: false, created_at: at.clone() }),
+            (None, Some(_)) => checkpoints.push(Checkpoint { path: path.clone(), backup: None, existed: false, created_at: at.clone(), after: Some(crate::tools::fingerprint(path)) }),
             (None, None) => {}
         }
     }
@@ -169,7 +169,7 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(ws.join("made.txt").exists() && !ws.join("gone.txt").exists());
         assert_eq!(ctx.state.checkpoints.lock().unwrap().len(), 3);
-        let report = crate::tools::rewind_checkpoints(&ctx, 3).unwrap();
+        let report = crate::tools::rewind_checkpoints(&ctx, 3).unwrap().to_string();
         assert!(report.contains("Rewound 3"), "{report}");
         assert_eq!(std::fs::read_to_string(ws.join("keep.txt")).unwrap(), "original\n");
         assert_eq!(std::fs::read_to_string(ws.join("gone.txt")).unwrap(), "will be deleted\n");

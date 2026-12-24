@@ -83,7 +83,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 return ToolOutcome::err(err);
             }
             match crate::tools::rewind_checkpoints(ctx, count) {
-                Ok(report) => ToolOutcome::ok(report),
+                Ok(report) => ToolOutcome::ok(report.to_string()),
                 Err(err) => ToolOutcome::err(format!("Restore failed: {err}")),
             }
         }

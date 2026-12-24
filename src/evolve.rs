@@ -79,6 +79,11 @@ pub fn migrate_lessons(cwd: &Path) -> Result<usize> {
     let Ok(text) = fs::read_to_string(&legacy) else {
         return Ok(0);
     };
+    // A committed file is the repository's: moving it would change a tracked
+    // file and make its lessons read as this user's.
+    if crate::security::gitcfg::carried(&legacy) {
+        return Ok(0);
+    }
     let have = load_feedback(cwd);
     let mut rows = String::new();
     let mut moved = 0;

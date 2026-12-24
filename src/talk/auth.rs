@@ -145,6 +145,18 @@ pub fn parse(line: &str) -> Line<'_> {
 
 /// Whether `mac` proves `event` was written on this machine for the store
 /// at `binding` with sequence `seq` (constant-time).
+/// A MAC over `text` for a record of kind `what` outside Talk (an approval
+/// in the held queue), with the same key.
+pub fn seal(what: &str, text: &str) -> Option<String> {
+    let tag = hmac::sign(key()?, format!("meccha-{what}-v1\0{text}").as_bytes());
+    Some(tag.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn sealed(what: &str, text: &str, mac: &str) -> bool {
+    let (Some(key), Some(tag)) = (key(), decode_hex(mac)) else { return false };
+    hmac::verify(key, format!("meccha-{what}-v1\0{text}").as_bytes(), &tag).is_ok()
+}
+
 pub fn verify(binding: &str, seq: u64, event: &str, mac: &str) -> bool {
     let (Some(key), Some(tag)) = (key(), decode_hex(mac)) else { return false };
     hmac::verify(key, &message(binding, seq, event), &tag).is_ok()

@@ -54,6 +54,7 @@ impl Daemon {
                     Status::NeedsHuman => "needs you",
                     Status::Done => "done",
                     Status::Parked => "parked",
+                    Status::Stopped if paused_by_you(r) => "paused",
                     Status::Stopped => "stopped",
                     _ => "running",
                 },
@@ -79,7 +80,9 @@ impl Daemon {
         if text.is_empty() {
             return Err(anyhow!("an answer needs text: an option label or your own words"));
         }
-        if record.status == Status::Stopped {
+        // A paused mission takes the answer and reads it when it resumes.
+        let paused = paused_by_you(&record);
+        if record.status == Status::Stopped && !paused {
             return Err(anyhow!("that mission was stopped; resume it first"));
         }
         let session = record.session_id.clone().ok_or_else(|| anyhow!("that mission has not started yet"))?;
@@ -95,7 +98,7 @@ impl Daemon {
         // mission reads it at its next step, now or when it wakes); a
         // mission whose agent is bound here gets it the same way.
         let store = crate::talk::store_for(&record.cwd);
-        match crate::talk::question_thread(&store, &question.id, &question.asked_at) {
+        match crate::talk::question_thread_of(&store, Some(record.steward()), &question.id, &question.asked_at).or_else(|| crate::talk::question_thread(&store, &question.id, &question.asked_at)) {
             Some(thread) => {
                 store.post(crate::talk::Post {
                     author: crate::talk::YOU.into(),
@@ -110,7 +113,7 @@ impl Daemon {
             }
         }
         self.update(id, |r| r.event("answer", format!("{} answered by the human: {text}", question.id)));
-        if !self.live.lock().unwrap().contains_key(id) {
+        if !paused && !self.live.lock().unwrap().contains_key(id) {
             self.update(id, |r| {
                 if matches!(r.status, Status::NeedsHuman | Status::Done) {
                     r.status = Status::Parked;
@@ -180,9 +183,7 @@ impl Daemon {
     pub fn pause_all(self: &Arc<Self>) -> usize {
         let ids: Vec<String> = self.missions().into_iter().filter(|m| matches!(m.status, Status::Running | Status::Queued | Status::Parked)).map(|m| m.id).collect();
         for id in &ids {
-            if let Some(live) = self.live.lock().unwrap().remove(id) {
-                live.abort.abort();
-            }
+            self.abort_live(id);
             self.update(id, |r| r.set_status(Status::Stopped, PAUSED_BY_YOU));
         }
         ids.len()
@@ -194,9 +195,7 @@ impl Daemon {
         if record.status.is_finished() {
             return Err(anyhow!("that mission already ended"));
         }
-        if let Some(live) = self.live.lock().unwrap().remove(id) {
-            live.abort.abort();
-        }
+        self.abort_live(id);
         self.update(id, |r| r.set_status(Status::Stopped, PAUSED_BY_YOU));
         Ok(())
     }
@@ -271,7 +270,7 @@ fn git_changed(record: &MissionRecord) -> bool {
         return false;
     }
     let git = |args: &[&str]| {
-        std::process::Command::new("git").args(args).current_dir(&record.cwd).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        crate::security::gitcfg::command(&record.cwd).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     let head = git(&["rev-parse", "HEAD"]).unwrap_or_default();
     head != base || git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty())

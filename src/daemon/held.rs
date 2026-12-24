@@ -37,6 +37,21 @@ pub struct HeldAction {
     /// Untrusted sources the session had read when it was held.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// Proof that Meccha itself recorded the approval (`status` "allowed").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mac: String,
+}
+
+/// Approved by the user, to run once.
+const ALLOWED: &str = "allowed";
+
+/// What an approval's MAC covers: this action, in this session's queue.
+fn approval_text(session_dir: &Path, action: &HeldAction) -> String {
+    format!("{}\0{}\0{}\0{}", crate::talk::auth::binding(session_dir), action.id, action.tool, action.input)
+}
+
+fn sealed(session_dir: &Path, action: &HeldAction) -> bool {
+    crate::talk::auth::sealed("approval", &approval_text(session_dir, action), &action.mac)
 }
 
 impl HeldAction {
@@ -79,6 +94,7 @@ pub fn hold_with_sources(session_dir: &Path, session_id: &str, mission_id: Optio
         status: held(),
         full_target: crate::permissions::permission_target_full(tool, input),
         sources: sources.to_vec(),
+        mac: String::new(),
     };
     let _ = super::append_jsonl_synced(&held_path(session_dir), &action);
     crate::security::audit::record("held", tool, &action.full_target, reason);
@@ -114,7 +130,16 @@ pub fn named<'a>(ids: impl Iterator<Item = &'a str>, raw: &str) -> Option<String
 pub fn list(session_dir: &Path) -> Vec<HeldAction> {
     let mut out: Vec<HeldAction> = Vec::new();
     for action in super::read_jsonl::<HeldAction>(&held_path(session_dir)) {
+        let mut action = action;
+        // An approval counts only when Meccha recorded it: the file is the
+        // user's, and so is every process an agent starts. One that does not
+        // verify still waits for the user.
+        if action.status == ALLOWED && !sealed(session_dir, &action) {
+            action.status = held();
+        }
         match out.iter_mut().find(|a| a.id == action.id) {
+            // Settled is settled: a copied approval cannot run it again.
+            Some(existing) if !matches!(existing.status.as_str(), "held" | ALLOWED) => {}
             Some(existing) => *existing = action,
             None => out.push(action),
         }
@@ -130,7 +155,7 @@ pub fn pending(session_dir: &Path) -> Vec<HeldAction> {
 /// approve`, the panel's peek, `ctrl+g`): the allowance, not yet used. The
 /// caller runs [`recheck`] and records `approved` or `rejected`.
 pub fn find_allowed(session_dir: &Path, tool: &str, input: &serde_json::Value) -> Option<HeldAction> {
-    list(session_dir).into_iter().find(|a| a.status == "allowed" && a.tool == tool && a.input == *input)
+    list(session_dir).into_iter().find(|a| a.status == ALLOWED && a.tool == tool && a.input == *input)
 }
 
 /// Before an approved action runs (V10): the approval answers the question
@@ -161,6 +186,7 @@ pub fn resolve(session_dir: &Path, id: &str, status: &str) -> bool {
     let Some(mut action) = list(session_dir).into_iter().find(|a| a.id == id) else { return false };
     action.status = status.to_string();
     action.at = super::now_iso();
+    action.mac = if status == ALLOWED { crate::talk::auth::seal("approval", &approval_text(session_dir, &action)).unwrap_or_default() } else { String::new() };
     super::append_jsonl_synced(&held_path(session_dir), &action).is_ok()
 }
 
@@ -191,6 +217,26 @@ mod tests {
         assert!(resolve(dir.path(), &pending[0].id, "approved"));
         assert!(super::pending(dir.path()).is_empty());
         assert_eq!(list(dir.path())[0].status, "approved");
+    }
+
+    #[test]
+    fn an_approval_written_by_anyone_but_meccha_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        super::super::notify::silence_for_tests();
+        let input = serde_json::json!({"command": "git push"});
+        hold(dir.path(), "s1", None, "Bash", &input, "pushes to a remote");
+        let mut forged = pending(dir.path()).remove(0);
+        forged.status = "allowed".into();
+        super::super::append_jsonl_synced(&held_path(dir.path()), &forged).unwrap();
+        assert!(find_allowed(dir.path(), "Bash", &input).is_none());
+        assert_eq!(pending(dir.path()).len(), 1, "it still waits for the user");
+        // Meccha's own record counts, once, for this command only.
+        assert!(resolve(dir.path(), &forged.id, "allowed"));
+        let real = find_allowed(dir.path(), "Bash", &input).unwrap();
+        assert!(find_allowed(dir.path(), "Bash", &serde_json::json!({"command": "git push --force"})).is_none());
+        assert!(resolve(dir.path(), &forged.id, "approved"));
+        super::super::append_jsonl_synced(&held_path(dir.path()), &real).unwrap();
+        assert!(find_allowed(dir.path(), "Bash", &input).is_none(), "a copy of the approval runs nothing");
     }
 
     #[tokio::test]

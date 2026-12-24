@@ -440,17 +440,8 @@ pub fn matrix_lines(cands: &[Candidate], probes: &[Probe], m: &Matrix, r: &Reado
 
 /// Whether Meccha may run a command an agent proposed, without asking:
 /// the permission layer allows it outright and it has no external effect.
-pub fn safe_to_run(ctx: &ToolContext, dir: &Path, command: &str) -> Result<(), String> {
-    let input = json!({"command": command});
-    if !matches!(ctx.permissions.check("Bash", &input), crate::permissions::Decision::Allow) {
-        return Err("it would need approval to run".into());
-    }
-    let permissions = ctx.permissions.clone();
-    let inside = move |p: &Path| permissions.within_workspace(p);
-    if let Some(why) = crate::permissions::external_effect("Bash", &input, dir, &inside) {
-        return Err(format!("it has an external effect ({why})"));
-    }
-    Ok(())
+pub async fn safe_to_run(ctx: &ToolContext, dir: &Path, command: &str) -> Result<(), String> {
+    crate::security::check_gate(&ctx.permissions, &ctx.state, dir, command, ctx.unattended_mission()).await
 }
 
 /// Confirm one citation in `dir`: a file (and line and quote), a command
@@ -460,7 +451,7 @@ pub async fn verify(ctx: &ToolContext, dir: &Path, cited: &Cited) -> Result<Evid
     match cited {
         Cited::File { path, line, quote } => crate::evidence::check_file_cite(dir, path, *line, quote.as_deref()),
         Cited::Command(command) => {
-            safe_to_run(ctx, dir, command).map_err(|why| format!("`{}` was not re-run: {why}", crate::tools::truncate_text(command, 80)))?;
+            safe_to_run(ctx, dir, command).await.map_err(|why| format!("`{}` was not re-run: {why}", crate::tools::truncate_text(command, 80)))?;
             let id = format!("verify:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
             let obs = crate::harness::run_check_command(dir, command, crate::harness::check_timeout_secs().min(300), &id).await;
             if obs.exit_code == Some(0) {
@@ -488,7 +479,7 @@ pub async fn verify(ctx: &ToolContext, dir: &Path, cited: &Cited) -> Result<Evid
 /// Run an agent-proposed check (with its expectation) in `dir`, if it is
 /// safe to: the cell and the evidence of the run.
 pub async fn check(ctx: &ToolContext, dir: &Path, command: &str, expect: &Expect) -> (Cell, Option<Evidence>) {
-    if let Err(why) = safe_to_run(ctx, dir, command) {
+    if let Err(why) = safe_to_run(ctx, dir, command).await {
         return (Cell::Error(why), None);
     }
     let id = format!("check:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
@@ -544,7 +535,7 @@ pub async fn distinguishers(ctx: &ToolContext, question: &str, cands: &[Candidat
     let mut out = Vec::new();
     for (i, reply) in replies.iter().enumerate() {
         let Some((command, expect)) = parse_distinguisher(reply) else { continue };
-        if safe_to_run(ctx, &dir, &command).is_err() || out.iter().any(|p: &Probe| p.command == command) {
+        if safe_to_run(ctx, &dir, &command).await.is_err() || out.iter().any(|p: &Probe| p.command == command) {
             continue;
         }
         let agent = super::dispatch::resolved_model(ctx, models.get(i).map(String::as_str).unwrap_or(""));
@@ -610,7 +601,7 @@ pub fn differ(cands: &[Candidate]) -> bool {
 /// directory, as one digest (read-only: nothing is staged).
 pub fn tree_state(dir: &Path) -> String {
     let run = |args: &[&str]| -> String {
-        std::process::Command::new("git").args(args).current_dir(dir).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+        crate::security::gitcfg::command(dir).args(crate::security::gitcfg::args(args)).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
     };
     let head = run(&["rev-parse", "HEAD"]);
     if head.is_empty() {

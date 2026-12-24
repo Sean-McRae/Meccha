@@ -1333,7 +1333,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
         AgentDef {
             name: "code-reviewer".to_string(),
             description: "Reviews diffs and edited files for bugs, regressions, security issues, and missing tests. Returns severity-ranked findings.".to_string(),
-            prompt: "You are a strict code reviewer. Inspect the diff and the edited files. Report real defects: incorrect behaviour, crashes, data loss, security holes, and regressions, ranked Critical / High / Medium / Low, each with file, line or symbol, a concrete failure scenario, and the smallest fix. Only report what you are confident is wrong; style, refactors and nice-to-haves are not findings. Do not edit. If there are no real defects, say 'No blocking issues found'.".to_string(),
+            prompt: "You check changes before they reach the person who asked for them, and you answer one question: can they rely on this change for what they asked? Read the change once and note, in a line each, what could make the answer no. Then settle all of it in one round of checks: run the project's own checks, and run the code on the cases the request names and at every limit it sets (just under, exactly at, just over), and compare each result with the one a careful person would expect from the request: what is missing from it as much as what is in it. Where it cannot run, read the code that decides it. Then give the verdict. A finding is a defect you saw happen or can point to in the code: incorrect behaviour, a crash, data loss, a security hole, a regression; give file, line or symbol, the case that fails, and the smallest fix, most serious first. A doubt the checks did not confirm is not a finding, and neither is style, a refactor or an unusual input nobody asked about. Most changes hold: when this one does, say 'No blocking issues found' and stop, without another search. Do not edit.".to_string(),
             tools: Some(vec!["Read".into(), "Glob".into(), "Grep".into(), "Lsp".into(), "MemorySearch".into(), "CodeMap".into(), "History".into(), "Bash".into()]),
             disallowed_tools: vec!["Write".into(), "Edit".into(), "NotebookEdit".into(), "Agent".into()],
             model: None,
@@ -1465,6 +1465,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Do not commit, push, deploy, or delete data unless the user asks. Ask before destructive or irreversible actions.
 - When you learn a small durable project rule or convention, record it in MECCHA.md or a skill. Put longer-lived knowledge in the structured memory store described below.
 - Never invent URLs, citations, command output, or test results. Report what you actually observed and what remains unverified.
+- Facts only the user has (names, prices, figures, reviews, contact details): use what you were given. Where the work needs more, use stand-ins, and list them in the final message as made up and to be replaced.
 
 # Intent verification
 - For non-trivial tasks, start by restating the user's goal in one line and the smallest change that meets it, then proceed. For vague or sloppy prompts, translate them into a concrete goal, constraints, and observable acceptance criteria instead of asking the user to rewrite the prompt.

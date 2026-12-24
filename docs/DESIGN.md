@@ -128,7 +128,9 @@ terminals, drop backgrounds and color only the sign and text.
   `Interrupted` in `ERROR`), the report's first sentence of substance muted
   (headings and filler like "I have everything I need." are skipped), and the
   collapse hint. Auto-review (when enabled) runs once at the end of a turn
-  that changed two or more files and has no open todos, as an ordinary
+  that changed two or more files and has no open todos (the reviewer is
+  given the user's request and asked for a verdict, not for defects: asked
+  to find some, it kept searching correct changes for minutes), as an ordinary
   `● Task(Review changes) · code-reviewer` block. When it finds issues, a
   muted system note `· Auto-review findings` follows (live and on resume),
   never a `>` prompt; Stop hook feedback reads the same way. Their
@@ -703,7 +705,12 @@ show a live `✻ … (12s · esc to cancel)` row.
   n file changes.
 - The list of file changes and their backups live in the session's folder
   (`checkpoints/index.json`), so a resumed session (`meccha -c`) can `/undo`
-  and `/rewind` what it changed before.
+  and `/rewind` what it changed before. Each entry also records what the
+  file was right after Meccha's change (after any formatter hook): when the
+  file is something else now, someone else changed it, so it is left alone
+  and named (`Left app.py alone · changed since Meccha's edit, and undoing
+  would lose that`). `/undo force` undoes it anyway and keeps a copy under
+  `checkpoints/replaced/`. An entry goes only once it is undone.
 - `/diff` lists `M`/`A`/`D`/`R` for tracked changes and `?` (muted) for
   untracked files. Untracked binaries (git's rule: a NUL in the first 8000
   bytes) and files under a directory tagged with `CACHEDIR.TAG` are left out
@@ -1737,8 +1744,14 @@ one suspect too. Shifts and audits re-check the whole ledger.
 command, and a `belief`. It is met only when its status is `done` and its
 belief is observed and current. `GoalUpdate` refuses `done` (or `met`)
 without confirmed evidence and says how to cite it; marking a criterion
-done first runs its `check` (when the permission mode allows it without
-asking), and a failing check refuses it. The mission can be `done` only
+done first runs its `check`, and a failing check refuses it. An agent
+writes these commands, so every one Meccha runs itself (checks, oracles,
+metrics, proofs) passes `security::check_gate`: the permission rules and
+mode, the outgoing-data gate, and no external effect in any mode. What
+would ask runs only when the user approved that exact command this session
+or wrote it themselves (`/mission edit oracle`); otherwise the check is
+reported as not run, and the agent runs it with Bash, where the user can
+decide. The mission can be `done` only
 with at least one criterion and every criterion met. A refused update
 changes nothing. Criteria left out of an update are recorded as removed.
 Facts are strings (inferred) or `{text, proof, derivedFrom}`; `retract`
@@ -2384,7 +2397,8 @@ A new digest prints one muted line under the welcome:
   without pricing to 20M / 100M / 50M tokens. Hours are working time, not
   sleep. Pace goes into `turn_context()` (`Budget: 38% of this mission's
   budget used, day 2 of 7 · 12% of today's`). Over a daily budget the
-  mission sleeps until midnight; over the mission budget it waits for the
+  mission sleeps until midnight (checked between the steps of a turn, not
+  only between turns); over the mission budget it waits for the
   human. Both notify; nothing is killed.
 - Concurrency: `daemon.maxAgents`, default 2 on a local server (lowered by a
   measured throughput curve), the swarm's hosted fan-out (8) otherwise.
@@ -2790,6 +2804,13 @@ the agent is told why). A shell inside a Meccha session
 refuses it, and so does the daemon's `talk` op from the peer's
 credentials (audited as `daemon-refused`).
 
+Each mission has its own name on its project's Talk for as long as it is
+open, asleep or paused: the first is `@steward`, the next `@steward-2`. A
+restart in a fresh session keeps the name. Answers, approvals and steers
+are addressed to it, so two missions that both ask a Q1 each get their own.
+A paused mission still shows what it asks, takes the answer, and reads it
+when it resumes.
+
 Messages are short markdown with typed data validated in Rust and never
 parsed from text: `ask` (a mission question with its options, default,
 deadline, door and blast radius), `answer`, `decision` (the collective's
@@ -3156,7 +3177,14 @@ upload, or a request whose URL carries data: a token that reads as a
 credential or encoded value, or 64 or more characters that are cut-up
 opaque pieces or runs of three or more words this machine's content says
 in the same order (`egress::carried_data`). Private text reworded by the
-model is not recognized; registered secrets are, everywhere. The dialog's
+model is not recognized; registered secrets are, everywhere. Once untrusted content entered, a shell command that sends (a body or
+file, a credentials file it reads, another command's output in the address,
+`/dev/tcp`, a request made by a program on the command line) asks unless
+the user named the host: a page showing an address makes it safe to read,
+not to send to. A secret taken from the environment (`$NAME`) counts as the
+secret, and so does data in a host name (`egress::host_data`). All of this
+reads the command; a script file that opens its own connection is not
+seen, and only the sandbox's network rules stop one. The dialog's
 "don't ask again" grants the host (`SessionGrant::Domain`, shared with
 `WebFetch(domain:…)` rules) and lets the secrets in that call go there.
 With nobody attending a live mission, the step is held
@@ -3200,7 +3228,11 @@ Auto-allowed runs get environment overrides so a repository's config cannot
 turn them into running a program: `core.fsmonitor`, `core.hooksPath`,
 `core.pager`, `safe.bareRepository`, `protocol.ext.allow` for git;
 wrapper and `rustc` overrides for cargo (only where the user's own
-environment does not set them). Deny rules and the authority line see
+environment does not set them). Filters and diff drivers cannot be turned
+off that way, so in a repository whose own `.git/config` names one (an
+archive or copied folder can bring that file; a clone cannot) `git status`,
+`diff`, `log` and the like ask, and Meccha's own git calls run without them
+(`security::gitcfg`; `git-lfs` and other installed `git-…` tools are fine). Deny rules and the authority line see
 through `bash -c`, `eval`, `xargs`, `find -exec` and substitutions.
 
 **MCP (`security::mcp_pin`).** Each tool's name, description and schema
@@ -3227,7 +3259,7 @@ are snapshotted into the session directory; afterwards each file it
 changed, created or deleted is an ordinary checkpoint, so `/rewind` and
 `/undo` undo shell changes like edits. `meccha daemon freeze` (the same as
 `daemon pause`) stops every mission at once; `daemon resume all` brings
-back what it paused, and both are audited.
+back what it paused (never one cancelled since), and both are audited.
 
 **Quarantined reviewer (`security::reviewer`, off by default).** With
 `{"security": {"reviewer": {"enabled": true}}}` in the user's settings, a
@@ -3239,9 +3271,15 @@ protected files or changed MCP tools.
 
 **Daemon socket (`security::daemon_guard`).** The state directory is
 `0700` and the socket `0600`; every connection's peer is checked
-(`SO_PEERCRED`) and another user is refused. A peer that is a shell inside
-a Meccha agent keeps its capabilities, but its steers are tagged as not
-typed by the user and it cannot choose bypass mode. Bypass through the
+(`SO_PEERCRED`) and another user is refused. A peer that works for a
+Meccha agent (it carries `MECCHA_SESSION_ID`, or any process above it does
+or is a Meccha: monitors, REPLs and checks included) keeps its
+capabilities, but its steers are tagged as not typed by the user, and it
+cannot choose bypass mode, answer, approve, trust a folder or record a
+lesson; an agent of a background mission cannot pause, resume or cancel
+missions either. An approval in `held.jsonl` counts only with the machine
+key's MAC, once. A process that both drops the variable and detaches from
+its parents is not recognized: it has the user's own rights. Bypass through the
 socket needs the user's say: their daemon config (`permissionMode`, or
 `allowSocketBypass`), or a one-time token the interactive `meccha mission`
 mints at their terminal. Requests are rate limited per connection. A held

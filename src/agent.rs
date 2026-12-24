@@ -212,8 +212,12 @@ pub fn compacted_count(report: &str) -> Option<usize> {
 /// The notice when a turn ends with the goal still open: the work is saved
 /// and picks up again with the next message.
 fn stopped_with_open_goal(open: usize) -> String {
+    if open == 0 {
+        return "Stopped with the goal still open · progress is saved · send a message to continue".to_string();
+    }
+    // (Not "paused": `/pause` is something the user does, `/resume all` undoes.)
     format!(
-        "Paused with {open} open goal item{} · progress is saved · send a message to continue",
+        "Stopped with {open} open goal item{} · progress is saved · send a message to continue",
         if open == 1 { "" } else { "s" }
     )
 }
@@ -302,6 +306,9 @@ pub struct Agent {
     /// oldest first, keyed by the prompt's text: rewinding the conversation
     /// to before a prompt restores them too.
     pub prompt_states: Vec<(String, SessionState)>,
+    /// Why the transcript on disk is behind this conversation, while it is
+    /// (a full disk, a read-only folder).
+    pub unsaved: Option<String>,
     /// What the person typed when the next prompt is a polished version of
     /// it (`crate::polish`): sent alongside it, verbatim.
     pub polish_original: Option<String>,
@@ -371,8 +378,20 @@ enum Recovered {
 /// Prompt-overflow recoveries (compact, send again) in a row before the
 /// error is reported.
 const MAX_OVERFLOW_RECOVERIES: usize = 2;
+/// Steps an agent gets to finish what is in flight once its charter's budget
+/// is used up.
+const WRAP_UP_STEPS: usize = 4;
+
+/// Said of a reply that ended because it reached the output limit.
+pub fn cut_off_note(max_tokens: u32) -> String {
+    format!("The reply was cut off at the output limit ({max_tokens} tokens) · ask to continue, or raise it with --max-tokens")
+}
+
 /// Longest auto-review report handed back to the model.
 const AUTO_REVIEW_REPORT_CHARS: usize = 3_000;
+
+/// How much of the user's request the auto-reviewer is shown.
+const AUTO_REVIEW_REQUEST_CHARS: usize = 4_000;
 
 /// How many of a turn's successful shell commands the auto-reviewer is shown.
 const AUTO_REVIEW_COMMANDS: usize = 8;
@@ -586,6 +605,7 @@ impl Agent {
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
+            unsaved: None,
             polish_original: None,
             finished_results: std::sync::Mutex::new(Vec::new()),
             state_notice: None,
@@ -912,13 +932,42 @@ impl Agent {
         }
     }
 
-    fn persist_message(&mut self, message: &Message) {
-        if let Some(session) = &mut self.session {
-            let _ = session.append_message(message);
+    /// Append a message to the transcript. One that cannot be written is said
+    /// once, and the whole conversation is written as soon as it can be.
+    pub(crate) fn persist_message(&mut self, message: &Message) {
+        if self.session.is_some() {
+            if self.unsaved.is_some() {
+                // The whole conversation, this message (already in it) too.
+                self.save_unsaved();
+                return;
+            }
+            let Some(session) = &mut self.session else { return };
+            if let Err(err) = session.append_message(message) {
+                let why = err.root_cause().to_string();
+                let tx = self.event_tx.clone();
+                self.emit_tx(&tx, AgentEvent::Notice(format!("This conversation is not being saved: {why} · Meccha keeps trying")));
+                self.unsaved = Some(why);
+            }
         } else if self.depth > 0 {
             // Subagents log as they go, so a crash mid-run stays resumable.
             let _ = crate::sessions::append_log_message(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), message);
         }
+    }
+
+    /// Write a transcript that fell behind in full. True when it is up to
+    /// date (or was).
+    pub fn save_unsaved(&mut self) -> bool {
+        if self.unsaved.is_none() {
+            return true;
+        }
+        let Some(session) = &mut self.session else { return true };
+        if session.save_snapshot(&self.messages).is_err() {
+            return false;
+        }
+        self.unsaved = None;
+        let tx = self.event_tx.clone();
+        self.emit_tx(&tx, AgentEvent::Notice("This conversation is saved again".into()));
+        true
     }
 
     /// Deliver messages the user typed for this agent while it worked: the
@@ -946,6 +995,12 @@ impl Agent {
     pub(crate) async fn apply_steer(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            return;
+        }
+        // Meccha's own notices travel the same way: not the user's words, so
+        // neither reworded nor recorded as something they asked for.
+        if crate::mission::is_notice(trimmed) {
+            self.push_harness_message(tx, trimmed.to_string());
             return;
         }
         crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, trimmed, true);
@@ -1898,6 +1953,12 @@ impl Agent {
                 };
                 event_tx(tx, AgentEvent::PromptActive(false));
                 let choice_always = matches!(choice, PermissionChoice::AllowAlways);
+                // Their answer also settles whether Meccha may run the same
+                // command as a check of the work (`security::check_gate`).
+                if let Some(command) = input.get("command").and_then(Value::as_str).filter(|_| name == "Bash") {
+                    let allowed = matches!(choice, PermissionChoice::Allow | PermissionChoice::AllowAlways | PermissionChoice::AllowWithNote { .. });
+                    self.state.decided_commands.lock().unwrap_or_else(|p| p.into_inner()).insert(command.trim().to_string(), allowed);
+                }
                 let mut prepared = match choice {
                     PermissionChoice::Allow => call(None, input, pre_context),
                     PermissionChoice::AllowAlways if name == "ExitPlanMode" => {
@@ -1984,6 +2045,11 @@ impl Agent {
         let permissions = self.permissions.clone();
         let reason = crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p))?;
         self.hold_for_user(name, input, &reason)
+    }
+
+    /// May Meccha run this agent-written check itself (`security::check_gate`)?
+    pub(super) async fn may_check(&self, command: &str) -> Result<(), String> {
+        crate::security::check_gate(&self.permissions, &self.state, &self.runtime.cwd, command, self.unattended_mission()).await
     }
 
     /// A live mission nobody is attending.
@@ -2093,11 +2159,15 @@ impl Agent {
                     }),
                 )
             };
+            // What a hook does to the files just edited (a formatter) is part
+            // of the change, not a later edit by someone else.
+            let sealed = if self.runtime.hooks.has(event) { self.state.sealed_edits() } else { Vec::new() };
             let post = self
                 .runtime
                 .hooks
                 .run(event, &self.session_id, &mode, &payload, Some(&prepared.name))
                 .await;
+            self.state.reseal_changed(&sealed);
             for warning in &post.warnings {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Hook warning: {warning}")));
             }
@@ -2675,10 +2745,18 @@ impl Agent {
     async fn run_auto_review(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
+        request: &str,
         files: &[PathBuf],
         commands: &[String],
     ) -> Option<String> {
+        // What the change was for decides whether it is right, so the
+        // reviewer is always told, in the user's own words.
         let mut listing = String::new();
+        let request = request.trim();
+        if !request.is_empty() {
+            listing.push_str(&format!("The request this turn worked on:\n<request>\n{}\n</request>\n\n", request.chars().take(AUTO_REVIEW_REQUEST_CHARS).collect::<String>()));
+        }
+        listing.push_str("Files edited in this turn:\n");
         for file in files {
             let rel = crate::tools::fs_tools::rel_display(&self.runtime.cwd, file);
             listing.push_str(&format!("- {rel}\n"));
@@ -2692,7 +2770,7 @@ impl Agent {
             }
         }
         let prompt = format!(
-            "Files edited in this turn:\n{listing}\nReview these changes for real defects only: things that make the change wrong for what it was meant to do (incorrect behaviour, crashes, data loss, security holes, regressions). Read the edited files (and related files if needed); use Bash `git diff` if this is a git repository. Report at most the 3 most serious defects you are confident about (Critical or High only), most severe first, each in a few lines: file and line or symbol, a concrete failure scenario, and the smallest fix. Do not report style, naming, refactors, extra features, docs, test ideas, or minor issues: those are not defects. If there are no real defects, reply exactly 'No blocking issues found'."
+            "{listing}\nCan the user rely on this change for what they asked? Read it (`git diff` shows it), check it once, and give the verdict. If something makes it wrong for its purpose, report at most the 3 most serious defects, each in a few lines: file and line or symbol, the case that fails, and the smallest fix. If it holds, reply exactly 'No blocking issues found'."
         );
         // The subagent's own Task block shows the review; no extra notice.
         let input = json!({
@@ -2850,6 +2928,7 @@ impl Agent {
         let mut mission_nudges = 0usize;
         let mut mission_open_seen = String::new();
         let mut mission_audits = 0usize;
+        let mut steps_over_budget = 0usize;
         let mut mission_note: Option<String> = None;
         let mission_done_at_start = self
             .state
@@ -3172,6 +3251,15 @@ impl Agent {
                 }
                 final_text = response.text();
                 stop_reason = Some(response.stop_reason.clone());
+                if response.stop_reason == "max_tokens" {
+                    let note = cut_off_note(self.runtime.max_tokens);
+                    if self.depth == 0 {
+                        self.emit_tx(tx, AgentEvent::Notice(note));
+                    } else {
+                        // Whoever asked for the report must not take half of it for all.
+                        final_text.push_str(&format!("\n\n[{note}]"));
+                    }
+                }
                 if let Some(feedback) = self.citation_correction(&final_text, &mut citations_checked) {
                     self.messages.push(feedback.clone());
                     self.persist_message(&feedback);
@@ -3220,7 +3308,7 @@ impl Agent {
                     if edited.len() >= 2 && in_git_work_tree(&self.runtime.cwd) {
                         reviewed_this_turn = true;
                         let commands = succeeded_commands(&self.messages[turn_start.min(self.messages.len())..], &self.runtime.cwd);
-                        let report = self.run_auto_review(tx, &edited, &commands).await;
+                        let report = self.run_auto_review(tx, prompt, &edited, &commands).await;
                         // A clean review needs no reply: the turn is done.
                         let report = report.filter(|r| !r.contains("No blocking issues found"));
                         // The model acts on a short, bounded list: a long
@@ -3361,6 +3449,24 @@ impl Agent {
             // A parking Wait: end the turn so the daemon can release it.
             if crate::daemon::should_park(&self.state, self.depth, false) {
                 break;
+            }
+            // Budgets hold inside a turn too. The daemon's: stop here, the
+            // mission sleeps until it resets. The charter's: the agent has
+            // been told to finish what is in flight; past a few steps of
+            // that, Meccha writes the report itself.
+            if self.depth == 0 {
+                if self.state.daemon.over_budget() {
+                    self.emit_tx(tx, AgentEvent::Notice("A budget is used up · stopping here, the work so far is saved".to_string()));
+                    break;
+                }
+                let charter_spent = self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live() && crate::mission::over_budget(m));
+                steps_over_budget = if charter_spent { steps_over_budget + 1 } else { 0 };
+                if steps_over_budget > WRAP_UP_STEPS {
+                    if let MissionGateAction::FinishWithNote(note) = self.wrap_up(tx, &response.text(), "the charter's budget is used up: wrapped up with open work", &mut mission_audits).await {
+                        mission_note = Some(note);
+                    }
+                    break;
+                }
             }
         }
 
@@ -3798,9 +3904,9 @@ impl Agent {
         }
         let timeout = harness::check_timeout_secs();
         for (index, (label, command)) in checks.iter().enumerate() {
-            let run = match self.permissions.check("Bash", &json!({"command": command})) {
-                Decision::Deny(reason) => harness::CheckRun::skipped(label, command, &reason),
-                _ => {
+            let run = match self.may_check(command).await {
+                Err(reason) => harness::CheckRun::skipped(label, command, &reason),
+                Ok(()) => {
                     let observation = harness::run_check_command(&cwd, command, timeout, &format!("audit-check:{index}")).await;
                     harness::CheckRun::from_observation(label, &observation, false)
                 }

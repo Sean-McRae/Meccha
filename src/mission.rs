@@ -221,6 +221,10 @@ pub struct Charter {
     /// branch and a steward's `success` verdict.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oracles: Vec<String>,
+    /// The oracles and metric the user wrote themselves (`/mission edit`):
+    /// Meccha runs these without asking them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_commands: Vec<String>,
     /// A command whose output's last number is the charter's metric
     /// (discovery mode compares the loop with the control arm on it).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -848,14 +852,19 @@ pub fn edit_charter(mission: &mut Mission, field: &str, value: &str) -> Result<S
                 bail!("name the check command");
             }
             charter.oracles.push(value.to_string());
+            charter.user_commands.push(value.to_string());
             format!("oracle added: {value}")
         }
         "oracles" => {
             charter.oracles = if value.eq_ignore_ascii_case("none") { Vec::new() } else { value.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect() };
+            charter.user_commands.extend(charter.oracles.iter().cloned());
             format!("oracles: {}", if charter.oracles.is_empty() { "none".to_string() } else { charter.oracles.join("; ") })
         }
         "metric" => {
             charter.metric = if value.eq_ignore_ascii_case("none") { String::new() } else { value.to_string() };
+            if !charter.metric.is_empty() {
+                charter.user_commands.push(charter.metric.clone());
+            }
             format!("metric: {}", if charter.metric.is_empty() { "none" } else { value })
         }
         other => bail!("unknown charter field '{other}' (goal, budget, tokens, stop, nongoal, nongoals, estimate, unattended, mode, oracle, oracles, metric)"),
@@ -1449,7 +1458,7 @@ pub fn resolve_held(mission: &mut Mission, id: &str, approved: bool, result: &st
 // ───────────────────────────── option worktrees ─────────────────────────────
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    let out = crate::security::gitcfg::command(cwd).args(crate::security::gitcfg::args(args)).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -1532,6 +1541,15 @@ fn with_queues<T>(f: impl FnOnce(&mut Queues) -> T) -> T {
     f(guard.get_or_insert_with(Queues::default))
 }
 
+/// How a message from an agent's shell starts (`daemon_guard::tag_steer`).
+pub const FROM_AN_AGENT: &str = "[sent from a shell inside Meccha session";
+
+/// Delivered as a steer, but Meccha (or an agent's shell) wrote it.
+pub fn is_notice(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with(FROM_AN_AGENT) || (text.starts_with("<held-action ") && text.ends_with("</held-action>"))
+}
+
 /// Steer identity `to` (the mission's root is [`crate::talk::STEWARD`])
 /// of the project at `cwd`: a durable, acked message on Talk, delivered
 /// before its next model call (or when the daemon wakes it).
@@ -1549,7 +1567,7 @@ pub fn control(key: &str, control: Control) {
 /// is bound as `key`: a reply in the question's thread on Talk.
 pub fn answer(key: &str, id: &str, text: &str) -> Result<u64> {
     let binding = crate::talk::binding(key).ok_or_else(|| anyhow!("no mission is running here"))?;
-    let thread = crate::talk::question_thread(&binding.store, id, "").ok_or_else(|| anyhow!("no question {id}"))?;
+    let thread = crate::talk::question_thread_of(&binding.store, Some(&binding.name), id, "").ok_or_else(|| anyhow!("no question {id}"))?;
     let posted = binding.store.post(crate::talk::Post {
         author: crate::talk::YOU.into(),
         text: text.to_string(),

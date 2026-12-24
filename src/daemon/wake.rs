@@ -27,7 +27,10 @@ pub enum Until {
 pub struct FileStamp {
     pub exists: bool,
     pub len: u64,
-    pub modified_ms: i128,
+    /// Milliseconds. Not a 128-bit number: those cannot be read back inside
+    /// a tagged enum, and a mission waiting on a file lost its wait at every
+    /// restart.
+    pub modified_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -209,7 +212,7 @@ pub fn file_stamp(path: &Path) -> FileStamp {
                 .modified()
                 .ok()
                 .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i128)
+                .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
         },
         Err(_) => FileStamp { exists: false, len: 0, modified_ms: 0 },
@@ -290,7 +293,9 @@ pub fn parse_condition(raw: &Value, cwd: &Path, session_dir: &Path, base_url: &s
         }
         "mention" | "talk" => {
             let store = text("store").unwrap_or_else(|| crate::talk::store_for(cwd).dir.display().to_string());
-            let who = text("who").unwrap_or_else(|| crate::talk::STEWARD.to_string());
+            let who = text("who")
+                .or_else(|| crate::talk::binding(&session_dir.file_name()?.to_string_lossy()).map(|b| b.name))
+                .unwrap_or_else(|| crate::talk::STEWARD.to_string());
             let after = num("after").map(|n| n as u64).unwrap_or_else(|| crate::talk::Store::open(&store).read(|f| f.max_id()));
             Ok(Condition::Mention { store, who, after })
         }
@@ -672,6 +677,29 @@ mod tests {
 
     fn env<'a>(dir: &'a Path, now: DateTime<Utc>) -> CheckEnv<'a> {
         CheckEnv { session_dir: dir, cwd: dir, now }
+    }
+
+    #[test]
+    fn every_kind_of_wait_survives_a_restart() {
+        let at = Utc::now().to_rfc3339();
+        let all = vec![
+            Condition::Time { at: at.clone(), boot: Some(BootDeadline { boot_id: "boot".into(), due_secs: 5 }) },
+            Condition::Cron { schedule: "0 * * * *".into(), next: at.clone() },
+            Condition::File { path: "go.txt".into(), baseline: FileStamp { exists: true, len: 3, modified_ms: 1_790_000_000_123 } },
+            Condition::Process { pid: 7, start_time: Some(u64::MAX) },
+            Condition::Job { job: "bg_1".into() },
+            Condition::Command { command: "true".into(), until: Until::Change, every_secs: 60, baseline: Some("x".into()) },
+            Condition::Inbox { path: "inbox".into() },
+            Condition::Mention { store: "s".into(), who: "steward".into(), after: 4 },
+            Condition::Provider { base_url: "http://127.0.0.1:1".into() },
+            Condition::BudgetReset { at, scope: "daily".into() },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = crate::daemon::mission::MissionRecord::new(&crate::daemon::mission::MissionSpec { goal: "g".into(), cwd: dir.path().into(), ..Default::default() });
+        record.waits = all.into_iter().map(wait_on).collect();
+        crate::daemon::mission::save(dir.path(), &record).unwrap();
+        let back = crate::daemon::mission::load_all(dir.path()).remove(0);
+        assert_eq!(back.waits, record.waits);
     }
 
     fn wait_on(condition: Condition) -> Wait {

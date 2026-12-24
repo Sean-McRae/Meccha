@@ -107,6 +107,12 @@ pub fn project_sessions_dir(cwd: &Path) -> PathBuf {
     sessions_root().join(encode_project_dir(cwd))
 }
 
+/// The files folder of session `id`, whatever project it belongs to.
+pub fn files_dir_of(id: &str) -> Option<PathBuf> {
+    validate_id(id).ok()?;
+    fs::read_dir(sessions_root()).ok()?.flatten().map(|e| e.path().join(format!("{id}.files"))).find(|p| p.is_dir())
+}
+
 pub fn session_file(cwd: &Path, id: &str) -> PathBuf {
     project_sessions_dir(cwd).join(format!("{id}.jsonl"))
 }

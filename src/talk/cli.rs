@@ -118,7 +118,7 @@ pub fn refuse_as_human_from(op: &Op, agent_session: Option<&str>) -> Result<()> 
 /// Apply `op` through the daemon when it runs (`state_dir`), here
 /// otherwise.
 pub fn call(store: &Store, op: Op, state_dir: Option<&Path>) -> Result<Value> {
-    let session = std::env::var("MECCHA_SESSION_ID").ok().filter(|s| !s.is_empty());
+    let session = crate::security::daemon_guard::own_agent_session();
     refuse_as_human_from(&op, session.as_deref())?;
     if let Some(state) = state_dir {
         if crate::daemon::client::running(state) {

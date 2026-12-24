@@ -109,7 +109,7 @@ impl Agent {
         let timeout = harness::check_timeout_secs();
         let mut runs = Vec::new();
         for (i, (label, command)) in targets.iter().enumerate() {
-            if !matches!(self.permissions.check("Bash", &json!({"command": command})), Decision::Allow) {
+            if self.may_check(command).await.is_err() {
                 continue;
             }
             let obs = harness::run_check_command(&cwd, command, timeout, &format!("revalidate:{i}")).await;
@@ -174,9 +174,9 @@ impl Agent {
         let cwd = self.runtime.cwd.clone();
         let mut done = Vec::new();
         for mut o in pending {
-            if !matches!(self.permissions.check("Bash", &json!({"command": o.command})), Decision::Allow) {
+            if let Err(why) = self.may_check(&o.command).await {
                 o.status = "invalid".into();
-                o.note = "not run: the permission mode does not allow it unattended".into();
+                o.note = format!("not run: {why}");
             } else {
                 oracles::validate(&cwd, &self.session_dir, &base, &mut o, harness::check_timeout_secs()).await;
             }
@@ -296,6 +296,14 @@ impl Agent {
         for t in &trees {
             let mut runs = Vec::new();
             for (i, (label, command, sealed)) in checks.iter().enumerate() {
+                // The user's sealed checks are their own; the rest are the
+                // agent's.
+                if !sealed {
+                    if let Err(why) = self.may_check(command).await {
+                        runs.push(harness::CheckRun::skipped(label, command, &why));
+                        continue;
+                    }
+                }
                 let obs = harness::run_check_command(&t.path, command, timeout, &format!("team:{}:{i}", t.index)).await;
                 runs.push(harness::CheckRun::from_observation(label, &obs, *sealed));
             }

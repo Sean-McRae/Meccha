@@ -192,8 +192,8 @@ Skills, commands, and agents from every ancestor directory's `.meccha/` director
 Precedence, applied in order:
 
 1. Built-in defaults (Anthropic protocol, `https://api.anthropic.com`, `ANTHROPIC_API_KEY`).
-2. Environment: `MECCHA_CONFIG_DIR`, `MECCHA_PROTOCOL`, `MECCHA_MODEL`; protocol-specific variables such as `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`. If `ANTHROPIC_BASE_URL` is set, the protocol defaults to Anthropic; if only `OPENAI_BASE_URL` is set, it defaults to OpenAI unless `MECCHA_PROTOCOL` overrides it.
-3. Persistent `config.json` (`meccha config set-provider`).
+2. The standard vendor variables your shell exports: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`. They serve when no provider is saved. If `ANTHROPIC_BASE_URL` is set, the protocol defaults to Anthropic; if only `OPENAI_BASE_URL` is set, it defaults to OpenAI unless `MECCHA_PROTOCOL` overrides it.
+3. Persistent `config.json` (`meccha config set-provider`, `/provider`; its folder is `MECCHA_CONFIG_DIR`), then `MECCHA_MODEL` and `MECCHA_PROTOCOL` (another protocol than the saved one uses the shell's provider of that protocol).
 4. Command-line flags: `--provider`/`--protocol`, `--base-url`, `--api-key`, `--model`, `--small-model`, `--max-tokens`. These win and are reported as source `cli`.
 
 Endpoint building accepts a host root, a `/v1` root, or a full endpoint:
@@ -207,6 +207,7 @@ Auth styles:
 - `bearer` — `Authorization: Bearer <key>`.
 - `x-api-key` — `x-api-key: <key>` (default for Anthropic).
 - When `auth` is unset, Anthropic uses `x-api-key` and OpenAI uses `bearer`.
+- A key goes only to the server it was set for. A saved provider without a key gets the shell's `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` only when its address is that vendor's own API or the exported `…_BASE_URL`; for any other server, name the variable with `--api-key-env`. Saving a different host forgets the old host's key.
 - Prefer `api_key_env` or `--api-key` environment variables over literal keys in config. `doctor`, `config show`, and `/provider` never print secrets.
 
 `config.json` shape:
@@ -468,7 +469,7 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/hooks` | Configured hook events |
 | `/todos` | Current todo list |
 | `/tasks` | Background processes and managed tasks |
-| `/undo` | Restore the file from the last edit/write checkpoint |
+| `/undo [force]` | Undo the last file change. A file that changed after Meccha's edit is left alone; `force` undoes it anyway and keeps a copy |
 | `/rewind [N]` | Pick a prompt to rewind to: restore the conversation, the code changed since, or both; or undo the newest `N` file changes |
 | `/checkpoints` | List file checkpoints, grouped by prompt |
 | `/rename <NAME>` | Rename the current persisted session |
@@ -651,9 +652,10 @@ Settings can add rules and extra directories:
 ### Trust, untrusted content and secrets
 
 - **Folder trust.** A folder's own settings, hooks, MCP servers and agents take effect only after you trust it (`meccha trust`, `/security trust`, `--trust-project`). No folder can choose bypass mode for you.
-- **Requests that carry data.** Reading, searching and following links never ask. After web pages or other third-party content entered the session, a request asks when it carries this machine's text, something that reads as encoded, or an upload. A registered secret going to a host it is not set up for always asks.
+- **Requests that carry data.** Reading, searching and following links never ask. After web pages or other third-party content entered the session, a request asks when it carries this machine's text, something that reads as encoded, or an upload; so does an upload to an address only a page named. A registered secret going to a host it is not set up for always asks. This is a check of what a command says it does, not a wall: a program an agent wrote and you allowed can still send data itself. When that matters, limit the network with the [sandbox](docs/DESIGN.md#security-model).
 - **Files that run by themselves** (git hooks, shell startup files, CI workflows, project settings) ask before an edit, also in accept-edits mode.
 - **Messages are signed on this machine.** A `.meccha/talk` file that arrives with a repository is shown as unverified text and never acted on.
+- **Your decisions are yours.** An agent's commands cannot answer, approve, trust a folder or record a lesson for you. A check an agent writes for its own work passes the same permission rules as any other command, and never pushes, publishes or deploys.
 - **Audit log.** `meccha audit` shows trust changes, bypass use and refused requests, and checks that nothing in the log was changed.
 
 The bypass mode you choose yourself stays a bypass. The full model and its limits are in [`docs/DESIGN.md`](docs/DESIGN.md#security-model).
@@ -826,7 +828,7 @@ command-line flags and report concrete discrepancies with file paths.
 - `--agents` accepts a JSON object keyed by agent name with `description`, `prompt`, `tools`, `disallowedTools`, `model`, `permissionMode`, `maxTurns`, `skills`, and `memory`.
 - `--agent <NAME>` uses a definition for the **main** session: its `tools` restrict available built-in tools, its `disallowedTools` are denied, its body is prepended to the system prompt, and its `permissionMode` applies unless a CLI mode was set.
 
-Automatic review (`--auto-verify`, on by default): after a turn edits two or more distinct files, the main agent launches an isolated `code-reviewer` subagent with the edited file list, emits an `Auto-review: N files changed; running an isolated code-reviewer subagent…` notice, and injects the severity-ranked report into the turn as feedback.
+Automatic review (`--auto-verify`, on by default): after a turn edits two or more distinct files in a git repository, an isolated `code-reviewer` subagent gets your request, the edited files and the commands that worked, checks the change once by running it, and answers whether you can rely on it. Defects it confirmed go back into the turn to be fixed; a change that holds ends the turn.
 
 ## Skills
 
@@ -915,13 +917,13 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 ## Sessions, compaction, and checkpoints
 
 - Every agent session is appended as JSONL: a `meta` record, `message` records with timestamps, optional `title`, `summary`, and `snapshot` records.
-- Session ids are UUIDs. `--session-id` lets automation choose one for new sessions or forks; it must be a valid UUID.
+- Session ids are UUIDs. `--session-id` lets automation choose one for new sessions or forks (letters, digits, `-` and `_`; a UUID keeps them unique).
 - Titles default to the first user prompt (80 chars); `--name` overrides.
 - `--resume`/`--continue` load message history and continue appending to the same session. `--fork-session` copies history to a new id with `parent_id` set in the transcript metadata and session listings.
 - `--no-persist` keeps history in memory only. `/clear` ends the old transcript and creates a new session.
 - `/compact` calls the model with a transcript summary prompt (bounded by context window), emits `PreCompact`/`PostCompact` hooks, and replaces older history with a `<conversation_summary>` user message (the user's requests verbatim, the files edited, and the model's summary) followed by the most recent messages kept verbatim, then saves a snapshot/summary. It refuses to compact when there are 2 or fewer messages.
 - Auto-compaction runs before a model call when the estimated request (system prompt, history, and tool schemas) exceeds 80% of `context_window`. If the summary request fails, it falls back to dropping older messages without a model summary; long tool outputs are trimmed as a last resort. Subagents compact the same way.
-- Checkpoints: `Write`, `Edit`, `MultiEdit`, and `NotebookEdit` back up the previous file (or record a newly created file) under the session `.files/` directory. `/undo` restores the most recent checkpoint; `/rewind N` rolls back the newest `N` file checkpoints in reverse order; `/checkpoints` lists them. A file that did not exist before is removed.
+- Checkpoints: `Write`, `Edit`, `MultiEdit`, and `NotebookEdit` back up the previous file (or record a newly created file) under the session `.files/` directory. `/undo` restores the most recent checkpoint; `/rewind N` rolls back the newest `N` file checkpoints in reverse order; `/checkpoints` lists them. A file that did not exist before is removed. Files that changed after Meccha's edit (by you or another program) are left alone and named.
 
 ## Reliability and provider behavior
 
@@ -938,7 +940,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Legacy GET-only MCP SSE servers are not supported; use stdio or Streamable HTTP.
 - `type: "command"` and `type: "http"` hooks execute. `prompt`, `agent`, `mcp_tool`, and async hooks are not executed; unsupported action types produce warnings. Hook events not listed above (such as `PermissionRequest`, `FileChanged`, `ConfigChange`, `PreModelSwitch`) are not emitted.
 - `AskUserQuestion` is unavailable in non-interactive mode and returns a guidance error; the model should assume and continue.
-- File checkpoints live in memory for the current session (backups are on disk) and do not survive a process restart: after `meccha -r`, `/rewind` can still rewind the conversation but not files changed before the restart.
+- `/undo` and `/rewind` cover file changes made since 0.10.1; a session from an older version has no copies to restore. Files over 4 MB changed by a shell command are not restorable.
 - Memory and context estimates use a character-based heuristic, not a provider-specific tokenizer.
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.

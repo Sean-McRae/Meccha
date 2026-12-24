@@ -1278,9 +1278,8 @@ fn untracked_diff(cwd: &Path, path: &str) -> FileDiff {
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
+    let output = crate::security::gitcfg::command(cwd)
+        .args(crate::security::gitcfg::args(args))
         .output()
         .map_err(|err| format!("Could not run git: {err}"))?;
     if !output.status.success() {
@@ -1468,7 +1467,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         Some(problem) => Err(problem.summary()),
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
-    let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+    let estimate = agent.estimate_request_tokens();
     let window = agent.runtime.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);
@@ -1961,7 +1960,17 @@ pub(crate) fn relative_time(rfc3339: &str) -> String {
     let Ok(then) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {
         return rfc3339.to_string();
     };
-    let secs = (chrono::Utc::now() - then.with_timezone(&chrono::Utc)).num_seconds().max(0);
+    let then = then.with_timezone(&chrono::Utc);
+    // Only the day is known (notes keep a date): count days, not the hours
+    // since midnight.
+    if rfc3339.ends_with("T00:00:00Z") {
+        return match (chrono::Utc::now().date_naive() - then.date_naive()).num_days() {
+            ..=0 => "today".to_string(),
+            1 => "yesterday".to_string(),
+            days => format!("{days}d ago"),
+        };
+    }
+    let secs = (chrono::Utc::now() - then).num_seconds().max(0);
     match secs {
         0..=59 => "just now".to_string(),
         60..=3599 => format!("{}m ago", secs / 60),
@@ -1978,6 +1987,13 @@ pub(crate) fn nice_path(path: &Path, cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_date_without_a_time_reads_as_a_day() {
+        let day = |ago: i64| format!("{}T00:00:00Z", (chrono::Utc::now() - chrono::Duration::days(ago)).format("%Y-%m-%d"));
+        assert_eq!([0, 1, 5].map(|n| relative_time(&day(n))), ["today", "yesterday", "5d ago"]);
+        assert_eq!(relative_time(&chrono::Utc::now().to_rfc3339()), "just now");
+    }
 
     #[test]
     fn narrow_description_columns_wrap_instead_of_cutting() {
@@ -2041,7 +2057,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
-            Command::new("git").current_dir(root).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            std::process::Command::new("git").current_dir(root).args(args).output().map(|o| o.status.success()).unwrap_or(false)
         };
         if !git(&["init", "-q"]) {
             return; // git is not installed

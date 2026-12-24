@@ -571,8 +571,22 @@ pub(crate) async fn answer_command(agent: &mut Agent, args: &str, verbose: bool,
         }
         match agent.prompter.ask_question(&m::dialog_input(&waiting)) {
             Ok(text) => {
+                let store = crate::talk::store_for(&agent.runtime.cwd);
+                let mut settled = false;
                 for (q, answer) in waiting.iter().zip(m::dialog_answers(&text)) {
-                    answers.push((q.id.clone(), answer));
+                    // Answered elsewhere while this dialog was open: that
+                    // answer was accepted, so it stands.
+                    match store.exists().then(|| crate::talk::human_answer(&store, &q.id, &q.asked_at)).flatten() {
+                        Some(given) => {
+                            settled = true;
+                            out_note(&format!("{} was already answered: {given} · from another terminal · /answer {} <answer> changes it", q.id, q.id), color);
+                        }
+                        None => answers.push((q.id.clone(), answer)),
+                    }
+                }
+                if settled && answers.is_empty() {
+                    supervise::continue_with_decisions(agent, verbose, color).await;
+                    return Ok(());
                 }
             }
             Err(_) => return Ok(()),

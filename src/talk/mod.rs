@@ -167,29 +167,61 @@ pub fn session_of(store: &Store, name: &str) -> Option<String> {
 }
 
 /// Bind `session` (the root agent of a mission) as the steward, joining
-/// the identity the first time. When another live process already speaks
-/// as the steward (a second mission in this project), this one gets its
-/// own name so one identity never speaks with two minds.
+/// the identity the first time. One name is one mission's for as long as
+/// that mission is open, asleep and paused included: another mission in the
+/// project is `steward-2`, so its questions, approvals and steers never
+/// reach this one.
 pub fn ensure_steward(store: &Store, session: &str) -> String {
     if let Some(b) = binding(session).filter(|b| b.store == *store) {
         return b.name;
     }
     let mut name = STEWARD.to_string();
     ensure_agent(store, STEWARD, "The mission's root agent: plans, decides, answers its workers", "");
-    if store.claim(STEWARD, session, false).is_err() {
-        // The first free one: `steward-2`, `steward-3`, …
-        for n in 2..=100 {
+    for n in 1..=100 {
+        if n > 1 {
             name = format!("{STEWARD}-{n}");
             let mut ident = Identity::agent(&name, "The root agent of another mission in this project", "");
             ident.roles = vec![STEWARD.to_string()];
             let _ = store.join(ident);
-            if store.claim(&name, session, n == 100).is_ok() {
-                break;
-            }
+        }
+        if n < 100 && belongs_to_another(store, &name, session) {
+            continue;
+        }
+        if store.claim(&name, session, n == 100).is_ok() {
+            break;
         }
     }
     bind(session, store, &name);
     name
+}
+
+/// [`ensure_steward`] for a mission that already has a name: a restart in a
+/// fresh session goes on speaking (and being answered) as the same one.
+pub fn keep_steward(store: &Store, session: &str, name: Option<&str>) -> String {
+    let Some(name) = name.filter(|_| binding(session).is_none()) else { return ensure_steward(store, session) };
+    if let Some(old) = session_of(store, name).filter(|old| old != session) {
+        with_bindings(|b| b.remove(&old));
+    }
+    if store.identity(name).is_none() {
+        let mut ident = Identity::agent(name, "The root agent of a mission in this project", "");
+        ident.roles = vec![STEWARD.to_string()];
+        let _ = store.join(ident);
+    }
+    let _ = store.claim(name, session, true);
+    bind(session, store, name);
+    name.to_string()
+}
+
+/// Another session speaks as `name` here now, or did last and its mission
+/// is not over.
+fn belongs_to_another(store: &Store, name: &str, session: &str) -> bool {
+    let Some(last) = store.read(|f| f.sessions.get(name).map(|r| r.session.clone())).filter(|s| s != session) else { return false };
+    if session_of(store, name).is_some_and(|s| s == last) {
+        return true;
+    }
+    crate::sessions::files_dir_of(&last)
+        .and_then(|dir| crate::harness::SessionState::load(&dir).mission)
+        .is_some_and(|m| !matches!(m.status.as_str(), "done" | "stopped" | "impossible"))
 }
 
 /// Join `name` as an agent identity unless it exists.
@@ -344,11 +376,17 @@ pub fn findings_for(store: &Store, scope: &[String], after: MsgId) -> Vec<Messag
 
 /// The question's thread: `Data::Ask` for question `id` asked at `asked_at`.
 pub fn question_thread(store: &Store, id: &str, asked_at: &str) -> Option<ThreadId> {
+    question_thread_of(store, None, id, asked_at)
+}
+
+/// [`question_thread`], asked by `asker` (every mission numbers its own
+/// questions from Q1).
+pub fn question_thread_of(store: &Store, asker: Option<&str>, id: &str, asked_at: &str) -> Option<ThreadId> {
     store.read(|f| {
         f.messages
             .values()
             .rev()
-            .find(|m| matches!(&m.data, Some(Data::Ask { question }) if question.id.eq_ignore_ascii_case(id) && (asked_at.is_empty() || question.asked_at == asked_at)))
+            .find(|m| matches!(&m.data, Some(Data::Ask { question }) if asker.is_none_or(|a| m.author == a) && question.id.eq_ignore_ascii_case(id) && (asked_at.is_empty() || question.asked_at == asked_at)))
             .map(|m| m.thread)
     })
 }

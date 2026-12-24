@@ -254,7 +254,7 @@ fn yours_or_churn(kind: &str, text: &str) -> bool {
 /// `7 files · +412 −96 · 3 commits on meccha/perf · /diff mission`.
 pub fn git_changes(cwd: &Path, from: &str, to: &str) -> Option<String> {
     let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git").args(args).current_dir(cwd).stderr(std::process::Stdio::null()).output().ok()?;
+        let out = crate::security::gitcfg::command(cwd).args(crate::security::gitcfg::args(args)).stderr(std::process::Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let range = format!("{from}..{to}");
@@ -403,7 +403,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// The HEAD of `cwd`, when it is a git repository.
 pub fn head(cwd: &Path) -> Option<String> {
-    let out = std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(cwd).stderr(std::process::Stdio::null()).output().ok()?;
+    let out = crate::security::gitcfg::command(cwd).args(["rev-parse", "HEAD"]).stderr(std::process::Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 

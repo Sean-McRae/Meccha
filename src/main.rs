@@ -450,6 +450,9 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: b
     if !dir.is_dir() {
         return Err(anyhow!("{} is not a folder", dir.display()));
     }
+    // Whether a folder's own settings, hooks and servers run is the user's
+    // decision, not that of an agent working in it.
+    meccha::security::daemon_guard::refuse_from_agent("trust a folder").map_err(|e| anyhow!(e))?;
     if revoke {
         let removed = trust::revoke(&config, &dir)?;
         let line = if removed { format!("Stopped trusting {}", dir.display()) } else { format!("{} was not trusted", dir.display()) };
@@ -457,6 +460,7 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: b
         return Ok(0);
     }
     trust::trust(&config, &dir)?;
+    meccha::security::audit::record("trusted", "trust", &dir.display().to_string(), "");
     let files = trust::ignored_summary(&dir);
     print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Trusted {}", dir.display()), None, &format!("{} file{} of its own", files.len(), if files.len() == 1 { "" } else { "s" }), color));
     print!("{}", cli_out::follow_up("Its settings, hooks, MCP servers and agents load from now on · a change to them asks again", 4, color));
@@ -776,11 +780,14 @@ fn set_provider(args: SetProviderArgs, color: bool) -> Result<()> {
     // the user's other settings.
     let mut app = load_app_config().context("refusing to overwrite the existing config")?;
     let mut provider = app.provider.take().unwrap_or_default();
+    let previous_url = provider.base_url.clone();
+    let names_key = args.api_key.is_some() || args.api_key_env.is_some();
     if let Some(protocol) = args.protocol {
         provider.protocol = protocol;
     }
     if let Some(base_url) = args.base_url {
-        provider.base_url = base_url.trim_end_matches('/').to_string();
+        meccha::config::check_base_url(&base_url)?;
+        provider.base_url = base_url.trim().trim_end_matches('/').to_string();
     }
     if let Some(model) = args.model {
         provider.model = model;
@@ -833,6 +840,8 @@ fn set_provider(args: SetProviderArgs, color: bool) -> Result<()> {
         provider.api_key = None;
         provider.api_key_env = None;
     }
+    // The key saved for one server never follows to another.
+    let forgot_key = !names_key && provider.auth.as_deref() != Some("none") && provider.forget_key_of(&previous_url);
     app.provider = Some(provider);
     save_app_config(&app)?;
     print!(
@@ -850,6 +859,9 @@ fn set_provider(args: SetProviderArgs, color: bool) -> Result<()> {
                 color
             )
         );
+    }
+    if forgot_key {
+        println!("{}", cli_out::muted("    No key goes to this server: the one configured before was for another. Set its own with --api-key-env <VAR>", color));
     }
     Ok(())
 }
@@ -1361,6 +1373,8 @@ fn run_init(cwd: &Path, color: bool) -> Result<()> {
 async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Result<()> {
     let cwd = &prepared.runtime.cwd;
     if let Some(lesson) = args.lesson {
+        // A lesson is followed as the user's own words.
+        meccha::security::daemon_guard::refuse_from_agent("record a lesson").map_err(|e| anyhow!(e))?;
         let entry = record_lesson(cwd, &lesson)?;
         print!("{}", theme::status_ok(&format!("Lesson recorded: {}", entry.lesson), color));
         print!("{}", cli_out::follow_up("Loads into project memory in future sessions", 4, color));
@@ -1968,13 +1982,16 @@ fn inbox_text(items: &[meccha::attention::Item], now: chrono::DateTime<chrono::U
 
 fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, json_out: bool, color: bool) -> Result<i32> {
     use meccha::daemon::client;
+    if goal.trim().is_empty() {
+        return Err(anyhow!("say what the mission is for: meccha mission \"port the renderer to wgpu\""));
+    }
     let state_dir = meccha::daemon::state_dir();
     let (_, started) = client::start(&state_dir)?;
     let spec = meccha::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true };
     // Bypass through the socket needs the user's say (U13): a one-time
     // token, minted only here at their own terminal, never from inside a
     // Meccha session's shell.
-    let token = (mode == Some(PermissionMode::BypassPermissions) && std::io::stdin().is_terminal() && std::env::var_os("MECCHA_SESSION_ID").is_none())
+    let token = (mode == Some(PermissionMode::BypassPermissions) && std::io::stdin().is_terminal() && meccha::security::daemon_guard::own_agent_session().is_none())
         .then(|| meccha::security::daemon_guard::mint_token(&state_dir))
         .flatten();
     let mission = client::submit_with_token(&state_dir, &spec, token.as_deref())?;
@@ -2046,6 +2063,7 @@ async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions)
     // SIGTERM / SIGINT / SIGHUP stop the commands this run started, too.
     meccha::input::install_headless_exit_handlers();
     let (tx, rx) = unbounded_channel();
+    let warn_color = opts.color && std::io::stderr().is_terminal();
     // Plain `-p` is silent on stderr until the answer; on a terminal, show a
     // self-erasing status line so long runs do not look hung. stdout stays
     // byte-clean, and pipes or redirected stderr never see it.
@@ -2067,6 +2085,15 @@ async fn run_headless_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions)
     let result = agent.run_turn(prompt, &maybe_tx).await;
     drop(maybe_tx);
     let _ = renderer.await;
+    // What a script or a person reading the output must know is on stderr in
+    // every format.
+    if result.stop_reason.as_deref() == Some("max_tokens") {
+        eprintln!("{}", theme::status_warn(&meccha::agent::cut_off_note(agent.runtime.max_tokens), warn_color));
+    }
+    agent.save_unsaved();
+    if let Some(why) = &agent.unsaved {
+        eprintln!("{}", theme::status_warn(&format!("Session not fully saved: {why}"), warn_color));
+    }
     meccha::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     result
 }

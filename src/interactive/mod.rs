@@ -1,7 +1,7 @@
 //! Interactive terminal session: line editing, streaming output, permission and
 //! question prompts, and slash commands.
 
-use crate::agent::{estimate_tokens, Agent, AgentEvent};
+use crate::agent::{Agent, AgentEvent};
 use crate::config::{PermissionMode, VERSION};
 use crate::evolve;
 use crate::permissions::permission_target;
@@ -23,7 +23,6 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -382,7 +381,7 @@ fn placeholder(turn: usize, file: Option<&str>, workspace: Workspace, problem: O
 
 /// Context warning shown on the footer only when auto-compaction is near.
 fn context_note(agent: &Agent) -> Option<(String, &'static str)> {
-    let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+    let estimate = agent.estimate_request_tokens();
     let used = estimate as f64 / agent.runtime.window().max(1) as f64;
     let left = (((0.8 - used) / 0.8) * 100.0).clamp(0.0, 100.0).round() as usize;
     if left > 20 {
@@ -579,6 +578,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
                     erase_up(rows);
                 }
                 let _ = editor.add_history_entry(trimmed_raw.as_str());
+                keep_history(&mut editor, &history_path);
                 let shown = override_line.unwrap_or(trimmed_raw);
                 let expanded = expand_pastes(&shown);
                 let trimmed = expanded.as_str();
@@ -779,7 +779,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
             }
         }
     }
-    let _ = editor.save_history(&history_path);
+    keep_history(&mut editor, &history_path);
     let end = agent
         .runtime
         .hooks
@@ -801,6 +801,7 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     }
     // Say how to come back: sessions persist, which a new user can't know.
     crate::input::set_exit_note(None);
+    agent.save_unsaved();
     if let Some(line) = session_saved_line(&agent, false, color) {
         write_out(&format!("\n{line}\n"));
     }
@@ -811,6 +812,13 @@ pub async fn run_repl(mut agent: Agent, verbose: bool, color: bool, initial: Opt
     }
 }
 
+/// Add this session's new prompts to the history file, after those other
+/// terminals added meanwhile. Done as each is sent, so a session that is
+/// killed keeps its own.
+fn keep_history(editor: &mut Editor<MecchaHelper, DefaultHistory>, path: &Path) {
+    let _ = editor.append_history(path);
+}
+
 /// `  Session saved · meccha -r <id> · 12k tokens`, printed on every way
 /// out of the REPL once the session has messages.
 /// `turn_starting`: a prompt is about to be added, so count it as saved.
@@ -819,6 +827,10 @@ fn session_saved_line(agent: &Agent, turn_starting: bool, color: bool) -> Option
         return None;
     }
     let id: String = agent.session_id.chars().take(8).collect();
+    if let Some(why) = &agent.unsaved {
+        let line = format!("Session not fully saved: {why} · meccha -r {id} has it up to that point");
+        return Some(format!("  {}", theme::paint_hex(theme::WARNING, &line, color)));
+    }
     let tokens = agent.state.total_usage().total();
     let mut line = format!("Session saved · meccha -r {id}");
     if tokens > 0 {

@@ -306,9 +306,8 @@ async fn cycle(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Strin
     if verdict == "success" {
         let oracles = ctx.state.mission.lock().unwrap().as_ref().and_then(|m| m.ext.charter.clone()).map(|c| c.oracles).unwrap_or_default();
         for (i, oracle) in oracles.iter().enumerate() {
-            let probe = json!({"command": oracle});
-            if !matches!(ctx.permissions.check("Bash", &probe), crate::permissions::Decision::Allow) {
-                gaps.push(format!("oracle `{oracle}` needs approval to run, so it was not checked"));
+            if let Err(why) = super::readout::safe_to_run(ctx, &ctx.cwd, oracle).await {
+                gaps.push(format!("oracle `{oracle}` was not run: {why}"));
                 continue;
             }
             let obs = crate::harness::run_check_command(&ctx.cwd, oracle, crate::harness::check_timeout_secs(), &format!("oracle:cycle:{i}")).await;
@@ -568,7 +567,7 @@ async fn record(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Stri
     let verified = !evidence.is_empty();
     let metric = ctx.state.mission.lock().unwrap().as_ref().and_then(|m| m.ext.charter.clone()).map(|c| c.metric).unwrap_or_default();
     let mut score = None;
-    if verified && !metric.is_empty() {
+    if verified && !metric.is_empty() && super::readout::safe_to_run(ctx, &ctx.cwd, &metric).await.is_ok() {
         let obs = crate::harness::run_check_command(&ctx.cwd, &metric, crate::harness::check_timeout_secs(), &format!("metric:record:{name}")).await;
         if obs.exit_code == Some(0) {
             score = discovery::parse_metric(&obs.excerpt);

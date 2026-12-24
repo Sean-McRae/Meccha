@@ -178,6 +178,21 @@ pub fn gate_open(base_url: &str) -> bool {
     with(base_url, |b| b.enforced && b.state != State::Closed)
 }
 
+/// The last call to this endpoint failed as an outage: open its circuit now,
+/// whatever the count. A turn that ended on it is a server that is away, not
+/// a crash of the mission. Returns whether it was one.
+pub fn trip(base_url: &str) -> bool {
+    with(base_url, |b| {
+        if b.consecutive == 0 {
+            return b.state != State::Closed;
+        }
+        if b.state == State::Closed {
+            b.reopen(super::mono_secs(), false);
+        }
+        true
+    })
+}
+
 /// Probe the endpoint when its cool-down passed. Any HTTP answer below 500
 /// counts as up (the server is there and talking), so the probe costs no
 /// tokens. Returns the state afterwards.

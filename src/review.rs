@@ -93,9 +93,8 @@ pub fn groups(files: &[Change]) -> Vec<(String, Vec<&Change>)> {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
+    crate::security::gitcfg::command(cwd)
+        .args(crate::security::gitcfg::args(args))
         .stderr(std::process::Stdio::null())
         .output()
         .ok()

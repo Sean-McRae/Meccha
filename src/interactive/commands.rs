@@ -6,24 +6,20 @@
 
 use super::*;
 
-/// Files a checkpoint restore touched, from the tool helper's message:
-/// (path, removed). Later entries for the same path win, since rewinding
-/// restores newest first and the oldest backup is what ends up on disk.
-fn reverted_files(message: &str) -> Vec<(PathBuf, bool)> {
-    let mut out: Vec<(PathBuf, bool)> = Vec::new();
-    for line in message.lines() {
-        let line = line.trim().trim_start_matches("- ");
-        let parsed = if let Some(path) = line.strip_prefix("Restored ") {
-            Some((PathBuf::from(path), false))
-        } else {
-            line.strip_prefix("Removed newly created file ").map(|path| (PathBuf::from(path), true))
-        };
-        if let Some((path, removed)) = parsed {
-            out.retain(|(p, _)| *p != path);
-            out.push((path, removed));
-        }
+/// Say which files a restore left alone and how to undo them anyway, and
+/// where a copy of anything it replaced is.
+fn print_kept(agent: &Agent, undone: &crate::tools::Undone, how: &str, color: bool) {
+    let cwd = &agent.runtime.cwd;
+    let kept = undone.kept();
+    if !kept.is_empty() {
+        let names: Vec<String> = kept.iter().take(3).map(|p| nice_path(p, cwd)).collect();
+        let more = if kept.len() > names.len() { format!(" and {} more", kept.len() - names.len()) } else { String::new() };
+        out_note(&format!("Left {}{more} alone · changed since Meccha's edit, and undoing would lose that", names.join(", ")), color);
+        out_note(how, color);
     }
-    out
+    for (path, copy) in &undone.copies {
+        out_note(&format!("What {} held is kept in {}", nice_path(path, cwd), nice_path(copy, cwd)), color);
+    }
 }
 
 /// Print what a restore did and tell the model, so it does not trust stale
@@ -59,10 +55,8 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, files: &[(Pat
         list.join("; ")
     );
     let message = crate::provider::Message::user_text(note);
-    if let Some(session) = agent.session.as_mut() {
-        let _ = session.append_message(&message);
-    }
-    agent.messages.push(message);
+    agent.messages.push(message.clone());
+    agent.persist_message(&message);
 }
 
 /// What one memory entry is, for `/memory`.
@@ -1118,8 +1112,20 @@ pub(crate) async fn handle_slash(
     match cmd.as_str() {
         "exit" | "quit" | "q" => return Ok(true),
         "" | "help" | "h" | "?" | "commands" | "shortcuts" => {
+            let about = args.trim().trim_start_matches('/');
+            let entry = all_slash_entries(agent).into_iter().find(|e| !about.is_empty() && e.command_plain().eq_ignore_ascii_case(about));
             if args.eq_ignore_ascii_case("all") {
                 print_all_commands(agent, color);
+            } else if let Some(entry) = entry {
+                // `/help undo`: that command, with what it takes.
+                let mut rows = vec![(entry.name.clone(), entry.description.clone())];
+                rows.extend(entry.subcommands.iter().map(|(usage, what)| (format!("{} {usage}", entry.command()), what.to_string())));
+                let width = rows.iter().map(|(name, _)| theme::str_width(name)).max().unwrap_or(0) + 2;
+                for (name, what) in rows {
+                    write_out(&format!("  {}{}\n", theme::pad_visible(&theme::paint_hex(theme::TEXT, &name, color), width), theme::paint_hex(theme::MUTED, &what, color)));
+                }
+            } else if !about.is_empty() {
+                out_note(&format!("No command /{about} · /help all lists them"), color);
             } else {
                 print_command_palette(agent, color);
             }
@@ -1169,7 +1175,7 @@ pub(crate) async fn handle_slash(
             }
         }
         "status" => {
-            let estimate = estimate_tokens(&agent.effective_system_prompt(), &agent.messages);
+            let estimate = agent.estimate_request_tokens();
             let window = agent.runtime.window().max(1);
             let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
             let mode = agent.permissions.current_mode();
@@ -1492,7 +1498,10 @@ pub(crate) async fn handle_slash(
         }
         "context" => {
             let system_prompt = agent.effective_system_prompt();
-            let estimate = estimate_tokens(&system_prompt, &agent.messages);
+            // What the next request holds, tool definitions included.
+            let tools = agent.tool_definitions();
+            let tool_tokens = serde_json::to_string(&tools).map(|s| s.len() / 4).unwrap_or(0);
+            let estimate = agent.estimate_request_tokens();
             let window = agent.runtime.window().max(1);
             let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
             out_heading("Context", color);
@@ -1508,6 +1517,7 @@ pub(crate) async fn handle_slash(
                 ),
                 ("messages", agent.messages.len().to_string()),
                 ("system", format!("{} tokens", theme::format_tokens(system_prompt.len() / 4))),
+                ("tools", format!("{} tokens · {}", theme::format_tokens(tool_tokens), pluralize(tools.len(), "tool"))),
             ];
             let memory = agent.runtime.loaded.memory_files.len();
             if memory > 0 {
@@ -1710,11 +1720,25 @@ pub(crate) async fn handle_slash(
         }
         "undo" => {
             let ctx = agent.tool_context();
-            match undo_last_checkpoint(&ctx) {
-                Ok(message) => {
-                    let files = reverted_files(&message);
+            let force = match args.trim() {
+                "" => false,
+                "force" | "--force" => true,
+                _ => {
+                    out_usage("/undo [force]", color);
+                    return Ok(false);
+                }
+            };
+            match undo_last_checkpoint(&ctx, force) {
+                Ok(undone) => {
+                    let files = undone.files();
                     match files.as_slice() {
-                        [] => out_note("No file changes to undo", color),
+                        [] if !undone.kept().is_empty() => {}
+                        [] => match undone.steps.first() {
+                            Some(crate::tools::Reverted::Gone(path)) => {
+                                out_note(&format!("{} is already gone · /undo again for the change before it", nice_path(path, &agent.runtime.cwd)), color)
+                            }
+                            _ => out_note("No file changes to undo", color),
+                        },
                         [(path, removed)] => {
                             let shown = nice_path(path, &agent.runtime.cwd);
                             let headline = if *removed {
@@ -1726,6 +1750,7 @@ pub(crate) async fn handle_slash(
                         }
                         _ => report_revert(agent, "/undo", "Undid the last change", &files, true, true, color),
                     }
+                    print_kept(agent, &undone, "/undo force undoes it anyway and keeps a copy of the file as it is now", color);
                 }
                 Err(err) => out_err(&format!("Undo failed: {err:#}"), color),
             }
@@ -1745,10 +1770,13 @@ pub(crate) async fn handle_slash(
                 let count = value.min(total);
                 let ctx = agent.tool_context();
                 match rewind_checkpoints(&ctx, count) {
-                    Ok(message) => {
-                        let files = reverted_files(&message);
-                        let headline = format!("Rewound {} · {}", pluralize(count, "change"), pluralize(files.len(), "file"));
-                        report_revert(agent, "/rewind", &headline, &files, true, true, color);
+                    Ok(undone) => {
+                        let files = undone.files();
+                        if undone.count() > 0 {
+                            let headline = format!("Rewound {} · {}", pluralize(undone.count(), "change"), pluralize(files.len(), "file"));
+                            report_revert(agent, "/rewind", &headline, &files, true, true, color);
+                        }
+                        print_kept(agent, &undone, "/undo force undoes the newest one anyway and keeps a copy", color);
                     }
                     Err(err) => out_err(&format!("Rewind failed: {err:#}"), color),
                 }
@@ -1823,11 +1851,11 @@ pub(crate) async fn handle_slash(
             if !conversation && !code {
                 return Ok(false);
             }
-            let mut files: Vec<(PathBuf, bool)> = Vec::new();
+            let mut undone = crate::tools::Undone::default();
             if code {
                 let ctx = agent.tool_context();
                 match rewind_checkpoints(&ctx, point.changes) {
-                    Ok(message) => files = reverted_files(&message),
+                    Ok(result) => undone = result,
                     Err(err) => {
                         out_err(&format!("Rewind failed: {err:#}"), color);
                         return Ok(false);
@@ -1858,6 +1886,7 @@ pub(crate) async fn handle_slash(
                 }
                 set_composer_draft(point.prompt.clone());
             }
+            let files = undone.files();
             let what = match (conversation, code) {
                 (true, true) => format!("conversation and {}", pluralize(files.len(), "file")),
                 (true, false) => "conversation".to_string(),
@@ -1872,6 +1901,7 @@ pub(crate) async fn handle_slash(
                 // After a conversation rewind the model never saw the edits,
                 // so there is nothing stale to warn it about.
                 report_revert(agent, "/rewind", &headline, &files, true, !conversation, color);
+                print_kept(agent, &undone, "/undo force undoes the newest one anyway and keeps a copy", color);
             } else {
                 out_ok(&headline, color);
             }
@@ -1879,7 +1909,17 @@ pub(crate) async fn handle_slash(
         "checkpoints" => {
             let groups = checkpoint_groups(agent);
             if groups.is_empty() {
-                out_note("No file changes in this session yet", color);
+                let edited = agent.messages.iter().flat_map(|m| &m.content).any(|b| {
+                    matches!(b, crate::provider::Block::ToolUse { name, .. } if matches!(name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "ApplyPatch"))
+                });
+                out_note(
+                    match (edited, was_resumed()) {
+                        (false, _) => "No file changes in this session yet",
+                        (true, false) => "No file changes left to undo",
+                        (true, true) => "No file changes to undo · Meccha has no copies from before the changes above",
+                    },
+                    color,
+                );
             } else {
                 let changes = agent.state.checkpoints.lock().unwrap().len();
                 out_heading_with(
@@ -1927,25 +1967,39 @@ pub(crate) async fn handle_slash(
         }
         "sessions" => print_sessions(&agent.runtime.cwd, &agent.session_id, color),
         "resume" => {
-            let loaded = if !args.is_empty() {
-                Some(SessionStore::open(&agent.runtime.cwd, args.trim())?)
+            // An id opens that session; other words look through the titles.
+            let words = args.trim().to_lowercase();
+            let by_id = (!words.is_empty()).then(|| SessionStore::open(&agent.runtime.cwd, args.trim()));
+            let (found, not_an_id) = match by_id {
+                Some(Ok(found)) => (Some(found), None),
+                Some(Err(err)) => (None, Some(err)),
+                None => (None, None),
+            };
+            let loaded = if found.is_some() {
+                found
             } else if picker_available() {
                 let current = agent.session_id.clone();
-                let sessions: Vec<_> = list_sessions(Some(&agent.runtime.cwd))
+                let mut sessions: Vec<_> = list_sessions(Some(&agent.runtime.cwd))
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|info| info.id != current)
-                    .take(10)
+                    .filter(|info| words.split_whitespace().all(|w| info.title.to_lowercase().contains(w) || info.id.starts_with(w)))
                     .collect();
                 if sessions.is_empty() {
-                    out_note("No other saved sessions in this directory", color);
+                    let none = if words.is_empty() { "No other saved sessions in this directory".to_string() } else { format!("No saved session here matches \"{}\"", args.trim()) };
+                    out_note(&none, color);
                     return Ok(false);
                 }
+                let total = sessions.len();
+                sessions.truncate(10);
+                let title = if total > sessions.len() { format!("Resume session · latest {} of {total} · /resume <words> searches", sessions.len()) } else { "Resume session".to_string() };
                 let rows = resume_rows(&agent.runtime.cwd, &sessions);
-                match pick("Resume session", &rows, None, color) {
+                match pick(&title, &rows, None, color) {
                     Picked::Chosen(index) => Some(SessionStore::open(&agent.runtime.cwd, &sessions[index].id)?),
                     _ => return Ok(false),
                 }
+            } else if let Some(err) = not_an_id {
+                return Err(err);
             } else {
                 SessionStore::latest(&agent.runtime.cwd)?
             };
@@ -1978,9 +2032,9 @@ pub(crate) async fn handle_slash(
                 }
             };
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent).map_err(|err| anyhow!("cannot create {}: {err}", parent.display()))?;
             }
-            std::fs::write(&path, markdown)?;
+            std::fs::write(&path, markdown).map_err(|err| anyhow!("cannot write {}: {err}", path.display()))?;
             let shown = nice_path(&path, &agent.runtime.cwd);
             match shown.rsplit_once('/') {
                 Some((dir, name)) if args.is_empty() => out_ok_hint(&format!("Exported {name}"), &format!("in {dir}"), color),
@@ -2129,13 +2183,6 @@ mod tests {
         assert!(prompt.contains("How do V8 JIT bugs get found?") && prompt.contains("where prior work left off"));
         // Without the skill (replaced and then removed) the question still runs.
         assert!(research_command_prompt(None, "q").starts_with("Research this question"));
-    }
-
-    #[test]
-    fn revert_messages_are_parsed_and_deduped() {
-        let files = reverted_files("Rewound 3 checkpoint(s):\n- Restored /w/a.rs\n- Removed newly created file /w/n.rs\n- Restored /w/a.rs");
-        assert_eq!(files, vec![(PathBuf::from("/w/n.rs"), true), (PathBuf::from("/w/a.rs"), false)]);
-        assert_eq!(reverted_files("Restored /w/b.rs"), vec![(PathBuf::from("/w/b.rs"), false)]);
     }
 
     #[test]

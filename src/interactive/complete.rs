@@ -43,7 +43,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Code", "/review [focus]", "Review the current diff with an isolated reviewer"),
     ("Code", "/ux [focus]", "Audit the interface with the ux-reviewer"),
     ("Code", "/init", "Create or update MECCHA.md for this repo"),
-    ("Code", "/undo", "Revert the last file change"),
+    ("Code", "/undo [force]", "Revert the last file change, unless the file changed since"),
     ("Code", "/rewind [n]", "Go back to an earlier prompt (conversation, code, or both)"),
     ("Code", "/checkpoints", "List file changes by prompt"),
     ("Workflow", "/workflow", "Show the optional workflow stations"),
@@ -1756,7 +1756,7 @@ impl ConditionalEventHandler for KeyHandler {
                 state.exit_armed = false;
                 state.esc_armed = false;
                 state.show_shortcuts = false;
-                if crate::attention::oldest().is_none() {
+                if crate::attention::oldest().is_none() && crate::attention::waiting_decisions().is_empty() {
                     state.nothing_needs_you = true;
                     arm_expiry(shared, &mut state);
                     return Some(Cmd::Repaint);

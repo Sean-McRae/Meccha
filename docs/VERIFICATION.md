@@ -19,6 +19,48 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — release review of 0.10.1
+
+Two reviewers and a set of live tasks scored the candidate against 0.10.0.
+
+- **Undo keeps later edits by others.** `/undo` and `/rewind` compare each
+  file with what Meccha left; a file someone else changed since stays as it
+  is, now or in a resumed session (`undoing_never_takes_a_later_change_…`).
+- **Keys stay with their server.** The shell's `OPENAI_API_KEY` went to any
+  OpenAI-compatible server on the second start, and `config set-provider`
+  carried the old server's key to a new address. Every path is covered by
+  `a_key_goes_only_to_the_server_it_belongs_to`.
+- **A transcript that cannot be written is said** when it happens and at
+  exit, and is written in full once there is room.
+- **Notebook edits.** Deleting a cell reported success and wrote nothing;
+  inserting one could not be undone (`every_notebook_edit_is_written_…`).
+- **Shortened long options** (`sort --outp=f`, `file --comp`) count as the
+  whole option when deciding whether a command only reads.
+- **Checks pass the permission gate.** A criterion's `check` ran a push the
+  user had just refused. All agent-written commands Meccha runs go through
+  one gate (`a_check_passes_what_the_same_command_passes`).
+- **Two missions in one project** shared `@steward` and got each other's
+  answers (`two_missions_in_one_project_get_their_own_answers_…`, which also
+  covers answering while paused and that a cancelled mission stays so).
+- **File waits survive a restart.** A 128-bit number inside a tagged enum
+  could not be read back (`every_kind_of_wait_survives_a_restart`).
+- **Read-only list**: `test -v`, `printf -v`, `--compress-prog`, `--pager`,
+  `-toolexec` and `cargo --config` run programs, so they ask.
+- **Outgoing data**: host names, uploads to an address a page showed, `$NAME`
+  of a secret, `/dev/tcp` and inline programs
+  (`data_does_not_leave_in_a_host_name_a_shown_address_or_a_variable`).
+- **A copied repository's `.git/config`** runs nothing when Meccha looks
+  (`a_shipped_git_config_runs_nothing_when_meccha_looks`).
+- Approvals carry a MAC and work once; an agent is recognized by its parent
+  processes too; one failed call is an outage, not a crash; budgets hold
+  inside a turn; a failed audit says what is missing; committed lessons are
+  labelled as the repository's.
+- An answer given in another terminal continues a paused mission on ctrl+g,
+  and stands when a dialog for it is still open.
+- A config file with a mistake is named instead of "No API key"; an address
+  that is not one is refused; a reply cut at the output limit says so;
+  `/context` counts tool definitions; two terminals keep both histories.
+
 ## Unreleased — memory credit
 
 Credit for lessons, skills and notes (`src/memory/credit.rs`), and checking doubtful notes while the daemon is idle (`src/memory/verify.rs`). Design: "Durable memory" in DESIGN.md.
