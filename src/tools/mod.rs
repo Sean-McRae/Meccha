@@ -1453,6 +1453,17 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 /// Built-in tool schemas. Descriptions are intentionally explicit because they
 /// are the model's only contract for arguments.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
+    builtin_tools().to_vec()
+}
+
+/// The same, built once and borrowed. Every request and every tool call
+/// looks here, and building the schemas costs far more than reading them.
+pub fn builtin_tools() -> &'static [ToolDef] {
+    static DEFS: std::sync::OnceLock<Vec<ToolDef>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(build_tool_defs)
+}
+
+fn build_tool_defs() -> Vec<ToolDef> {
     let mut defs = core_tool_defs();
     defs.extend(crate::memory::tool::tool_defs());
     defs.push(crate::fieldnotes::tool_def());
