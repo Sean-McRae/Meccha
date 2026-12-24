@@ -11,7 +11,7 @@ use meccha::config::{
 use meccha::context::{
     build_system_prompt, load_context, LoadOptions, PromptContext, SettingSources,
 };
-use meccha::evolve::{propose_skill, record_lesson, save_skill};
+use meccha::evolve::{propose_skill, record_lesson};
 use meccha::hooks::HookEngine;
 use meccha::interactive::{run_repl, term_color_enabled, InteractivePrompter};
 use meccha::mcp::McpManager;
@@ -1177,6 +1177,13 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
         _ => SessionStore::latest(cwd)?
             .ok_or_else(|| anyhow!("no saved session in this directory"))?,
     };
+    let evidence = meccha::memory::skills::session_evidence(cwd, store.id());
+    if evidence.is_empty() {
+        return Err(anyhow!(
+            "session {} has no verified outcome to learn from (a failing command that later passed); nothing to make a skill of",
+            short_id(store.id())
+        ));
+    }
     let label = format!(
         "Learning from session {} ({} messages)",
         short_id(store.id()),
@@ -1189,14 +1196,16 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
     let (name, markdown) = result?;
     let took = theme::format_duration(t.elapsed().as_millis() as u64);
     if args.apply {
-        let path = save_skill(cwd, &name, &markdown)?;
+        let trust = meccha::memory::skills::session_trust(cwd, store.id());
+        let path = meccha::memory::skills::propose(cwd, &name, &markdown, &evidence, trust)?;
         print!(
             "{}",
             theme::status_ok(
-                &format!("Saved skill {name} to {} {}", theme::display_path(&path.display().to_string(), cwd), cli_out::muted(&format!("· {took}"), color)),
+                &format!("Proposed skill {name} in {} {}", theme::display_path(&path.display().to_string(), cwd), cli_out::muted(&format!("· {took}"), color)),
                 color
             )
         );
+        println!("{}", cli_out::muted(&format!("    Adopt it with /memory adopt {name} (it rests on {})", evidence.join(", ")), color));
     } else {
         print!("{}", theme::status_ok(&format!("Proposed skill {name} {}", cli_out::muted(&format!("· {took}"), color)), color));
         print!("{}", cli_out::rule(color));
@@ -1214,7 +1223,7 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
         print!("{}", cli_out::rule(color));
         println!(
             "{}",
-            cli_out::muted(&format!("  Preview only · re-run with `--name {name} --apply` to save it to .meccha/skills/{name}/SKILL.md"), color)
+            cli_out::muted(&format!("  Preview only · re-run with `--name {name} --apply` to propose it (then /memory adopt {name})"), color)
         );
     }
     Ok(())

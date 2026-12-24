@@ -656,6 +656,11 @@ impl Daemon {
                 day.save(&self.state_dir);
             }
         }
+        // Idle-time memory upkeep (once a day per project, proposals only):
+        // only while no mission agent is running.
+        if self.live.lock().unwrap().is_empty() {
+            crate::memory::maintain::spawn_due(self.state_dir.clone(), self.missions().into_iter().map(|m| m.cwd).collect());
+        }
         use chrono::Timelike as _;
         let today = budget::today(now);
         if now.hour() != self.config.janitor_hour || *self.last_janitor.lock().unwrap() == today {
