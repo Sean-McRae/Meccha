@@ -602,6 +602,7 @@ Examples:
   meccha talk read t12                    A thread with its cards (acks it)
   meccha talk post --reply-to t12 2       Answer a question (option 2)
   meccha talk press m14 approve           Approve a held action
+  meccha talk adopt                       Vouch for records written before signing
   meccha talk join --as linter --description \"Runs the linters\"
   meccha talk watch --as linter --until-mention";
 

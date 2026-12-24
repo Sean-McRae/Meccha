@@ -40,11 +40,13 @@ pub struct Overview {
     pub activity: Vec<Row>,
     /// Agents with a session: (name, presence, what they wait on).
     pub agents: Vec<(String, Presence, String)>,
+    /// Records that do not prove local authorship: shown, never acted on.
+    pub unverified: Vec<super::store::Unverified>,
 }
 
 impl Overview {
     pub fn is_empty(&self) -> bool {
-        self.for_you.is_empty() && self.activity.is_empty() && self.agents.is_empty()
+        self.for_you.is_empty() && self.activity.is_empty() && self.agents.is_empty() && self.unverified.is_empty()
     }
     /// Rows in picker order (for you first).
     pub fn rows(&self) -> Vec<&Row> {
@@ -155,6 +157,9 @@ pub fn overview(store: &Store, reader: &str, live_questions: &[crate::mission::P
     for (_, _, waiting) in o.agents.iter_mut() {
         *waiting = shown(waiting);
     }
+    for r in o.unverified.iter_mut() {
+        r.text = shown(&r.text);
+    }
     o
 }
 
@@ -211,7 +216,7 @@ fn overview_raw(store: &Store, reader: &str, live_questions: &[crate::mission::P
             })
             .collect();
         agents.sort_by_key(|(n, p, _)| (*p != Presence::Working, n.clone()));
-        Overview { for_you, activity, agents }
+        Overview { for_you, activity, agents, unverified: f.unverified.clone() }
     })
 }
 
@@ -269,7 +274,42 @@ pub fn overview_lines(o: &Overview) -> Vec<Line> {
             out.push((tone, format!("    {} @{name} {}{extra}", p.glyph(), p.label())));
         }
     }
+    out.extend(unverified_lines(o));
     out
+}
+
+/// The unverified records' section (empty when there are none).
+pub fn unverified_lines(o: &Overview) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    if !o.unverified.is_empty() {
+        out.push((Tone::Muted, String::new()));
+        out.push((Tone::Warning, format!("  Unverified · {} record{} not signed on this machine", o.unverified.len(), if o.unverified.len() == 1 { "" } else { "s" })));
+        out.push((Tone::Muted, "    Text from the repository's files, not from anyone on Talk: never delivered, never acted on.".into()));
+        for r in o.unverified.iter().rev().take(8) {
+            out.push((Tone::Muted, format!("    {}", unverified_line(r))));
+        }
+        if o.unverified.len() > 8 {
+            out.push((Tone::Muted, format!("    … and {} more", o.unverified.len() - 8)));
+        }
+        let legacy = o.unverified.iter().any(|r| r.why == super::store::Unsigned::Legacy);
+        if legacy {
+            out.push((Tone::Muted, "    Written before Talk signed its records? /inbox adopt vouches for them (from your terminal, never an agent's shell).".into()));
+        }
+    }
+    out
+}
+
+/// One unverified record, labelled as such (never as its claimed author).
+pub fn unverified_line(r: &super::store::Unverified) -> String {
+    use super::store::Unsigned;
+    let why = match r.why {
+        Unsigned::Legacy => "unsigned",
+        Unsigned::BadSignature => "signature does not match this store",
+        Unsigned::Replayed => "a copy of an earlier record",
+    };
+    let claimed = if r.claimed.is_empty() { String::new() } else { format!(" claiming @{}", r.claimed) };
+    let text = if r.text.is_empty() { String::new() } else { format!(": {}", super::store::clip(&r.text, 160)) };
+    format!("· {} ({why}){claimed}{text}", r.kind)
 }
 
 pub fn row_line(r: &Row) -> String {

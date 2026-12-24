@@ -38,6 +38,10 @@ pub struct Secret {
     pub hosts: Vec<String>,
     /// A canary: never legitimately sent anywhere.
     pub canary: bool,
+    /// Meccha's own key material (the Talk signing key): shown only as its
+    /// stand-in, never sent anywhere, and never put back into a command,
+    /// so a model cannot use it even by name.
+    pub sealed: bool,
 }
 
 impl Secret {
@@ -191,11 +195,35 @@ fn register_with(name: &str, value: &str, source: &str, canary: bool) -> Option<
         value,
         source: source.to_string(),
         canary,
+        sealed: false,
     };
     let standin = secret.standin();
     reg.secrets.push(secret);
     reg.matcher = None;
     Some(standin)
+}
+
+/// Register Meccha's own key material (see [`Secret::sealed`]).
+pub fn register_sealed(name: &str, value: &str) {
+    if value.len() < MIN_LEN {
+        return;
+    }
+    let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = reg.secrets.iter_mut().find(|s| s.value == value) {
+        existing.sealed = true;
+        existing.hosts.clear();
+        return;
+    }
+    reg.secrets.push(Secret {
+        name: name.to_string(),
+        value: value.to_string(),
+        source: "meccha".to_string(),
+        tag: short_hash(value),
+        hosts: Vec::new(),
+        canary: false,
+        sealed: true,
+    });
+    reg.matcher = None;
 }
 
 /// Register the canary token: a secret with no hosts at all.
@@ -247,7 +275,7 @@ pub fn reveal(name: &str) -> Option<String> {
 /// Allow `host` for the secret `name` for the rest of the process.
 pub fn allow_host(name: &str, host: &str) {
     let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
-    if let Some(secret) = reg.secrets.iter_mut().find(|s| s.name == name && !s.canary) {
+    if let Some(secret) = reg.secrets.iter_mut().find(|s| s.name == name && !s.canary && !s.sealed) {
         if !secret.hosts.iter().any(|h| h == host) {
             secret.hosts.push(host.to_string());
         }
@@ -529,7 +557,7 @@ pub fn rehydrate(text: &str) -> Cow<'_, str> {
         let tag = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         secrets
             .iter()
-            .find(|s| s.name == name && s.tag == tag)
+            .find(|s| s.name == name && s.tag == tag && !s.sealed)
             .map(|s| s.value.clone())
             .unwrap_or_else(|| caps.get(0).map(|m| m.as_str().to_string()).unwrap_or_default())
     })

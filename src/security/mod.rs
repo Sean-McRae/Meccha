@@ -125,6 +125,9 @@ pub fn init(config_dir: &Path) {
             secrets::register_canary(&token);
         }
     }
+    // The Talk signing key is sealed from the start: a `cat` of it shows
+    // a stand-in even before Talk is used in this process.
+    crate::talk::auth::seal_existing();
 }
 
 // ── Session provenance ──────────────────────────────────────────────────

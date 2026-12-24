@@ -44,7 +44,7 @@ impl CredentialBroker for RegistryBroker {
         if found.is_empty() {
             return Injection::Unchanged;
         }
-        if let Some(blocked) = found.iter().find(|s| s.canary || !s.hosts.iter().any(|h| domain_matches(host, h))) {
+        if let Some(blocked) = found.iter().find(|s| s.canary || s.sealed || !s.hosts.iter().any(|h| domain_matches(host, h))) {
             return Injection::Refused { secret: blocked.name.clone(), host: host.to_string() };
         }
         Injection::Injected { text: secrets::rehydrate(text).into_owned(), secrets: found.into_iter().map(|s| s.name).collect() }

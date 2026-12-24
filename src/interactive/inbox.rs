@@ -15,6 +15,7 @@ pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
     ("close <t12>", "Close a thread"),
     ("reopen <t12>", "Reopen a thread"),
     ("redeliver <name>", "Give an agent's undelivered messages a new run"),
+    ("adopt", "Vouch for records not signed on this machine (lists them, asks)"),
     ("who", "Who is on Talk, and their presence"),
 ];
 
@@ -101,6 +102,33 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
             }
             Ok(())
         }
+        "adopt" => {
+            let records = store.unverified();
+            if records.is_empty() {
+                out_note("Every record on Talk is signed on this machine · nothing to adopt", color);
+                return Ok(());
+            }
+            let shown = view::overview(&store, talk::YOU, &[]);
+            print_lines(&view::unverified_lines(&shown), color);
+            note_unverified_shown(agent, &shown);
+            let choices = vec![
+                ("Adopt them".to_string(), "they count as written here, by whoever they name".to_string()),
+                ("Leave them".to_string(), "they stay unverified and are never acted on".to_string()),
+            ];
+            let question = format!("{} record{} not signed on this machine · adopt only if you or your agents wrote them here", records.len(), if records.len() == 1 { "" } else { "s" });
+            match pick_with("Adopt unverified records", Some(&question), &choices, None, color) {
+                Picked::Chosen(0) => match call(&store, talk::cli::Op::Adopt { who: talk::YOU.to_string() }) {
+                    Ok(v) => {
+                        let n = v.get("adopted").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                        out_ok(&format!("Adopted {n} record{}", if n == 1 { "" } else { "s" }), color);
+                    }
+                    Err(err) => out_failure(&err, color),
+                },
+                Picked::Unavailable => out_note("Run `meccha talk adopt` in your terminal: it lists them and asks", color),
+                _ => out_note("Left as they are", color),
+            }
+            Ok(())
+        }
         "redeliver" => {
             let name = rest.trim_start_matches('@');
             if name.is_empty() {
@@ -153,12 +181,16 @@ async fn overview(agent: &mut Agent, store: &talk::Store, verbose: bool, color: 
     let rows: Vec<(String, String)> = o.rows().iter().map(|r| view::picker_row(r)).collect();
     if rows.is_empty() || !picker_available() {
         print_lines(&view::overview_lines(&o), color);
+        note_unverified_shown(agent, &o);
         if !rows.is_empty() {
             write_out("\n");
             out_note("/inbox <t12> opens a thread · /inbox reply <t12> <text> · /inbox approve <H1>", color);
         }
         return Ok(());
     }
+    // Records that do not prove local authorship are shown, never picked.
+    print_lines(&view::unverified_lines(&o), color);
+    note_unverified_shown(agent, &o);
     let title = if o.for_you.is_empty() { "Inbox · nothing for you".to_string() } else { format!("Inbox · {} for you", o.for_you.len()) };
     let agents: Vec<String> = o.agents.iter().map(|(n, p, _)| format!("{} @{n}", p.glyph())).collect();
     let question = if agents.is_empty() { None } else { Some(agents.join("  ")) };
@@ -171,6 +203,17 @@ async fn overview(agent: &mut Agent, store: &talk::Store, verbose: bool, color: 
         Picked::Unavailable => {
             print_lines(&view::overview_lines(&o), color);
             Ok(())
+        }
+    }
+}
+
+/// Unverified records are text from the repository: the egress gate
+/// counts what they said as shown by an untrusted source, never as typed
+/// by the user.
+fn note_unverified_shown(agent: &Agent, o: &view::Overview) {
+    for r in &o.unverified {
+        if !r.text.is_empty() {
+            agent.state.security.note_untrusted("talk:unverified", &r.text);
         }
     }
 }

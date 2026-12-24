@@ -30,6 +30,7 @@
 //! question's thread. Nothing here adds prompt text, tools or calls without
 //! a live mission or organization.
 
+pub mod auth;
 pub mod cli;
 pub mod deliver;
 pub mod inbox;

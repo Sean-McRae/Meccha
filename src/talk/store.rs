@@ -50,6 +50,37 @@ pub enum Event {
     Redeliver { who: String, at: String },
     Subscribe { who: String, channel: String, on: bool },
     Nudged { thread: ThreadId, at: String },
+    /// The user vouched for every record in the log's first `upto` bytes
+    /// (SHA-256 `sha256`): records written before Talk signed them, or
+    /// that stopped verifying when the repository moved.
+    Adopt { upto: u64, sha256: String, by: String, at: String },
+}
+
+/// A record in the log that does not prove local authorship: it is never
+/// folded, so it is never delivered as anyone, never steers, answers,
+/// approves or presses, and never starts a run. `/inbox` shows it as
+/// unverified text from the repository.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unverified {
+    /// Byte offset of its line in the log.
+    pub offset: u64,
+    pub why: Unsigned,
+    /// The kind of record (`post`, `press`, ...).
+    pub kind: String,
+    /// Who it claims to be from, if anyone.
+    pub claimed: String,
+    /// Its text, for a message.
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsigned {
+    /// Written before records were signed (or by hand, or by a repository).
+    Legacy,
+    /// Signed, but not for this store on this machine, or changed since.
+    BadSignature,
+    /// A verified record seen again (a copy within the store).
+    Replayed,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,6 +104,15 @@ pub struct Folded {
     pub pressed: HashMap<MsgId, (String, String, String)>,
     pub deliveries: HashMap<(String, MsgId), Delivery>,
     pub subscriptions: HashMap<String, BTreeSet<String>>,
+    /// Records that did not verify, in log order (see [`Unverified`]).
+    pub unverified: Vec<Unverified>,
+    /// The highest message id among unverified records (capped, so a
+    /// planted id cannot exhaust the id space).
+    unverified_max: MsgId,
+    /// The highest sequence among verified records.
+    seq: u64,
+    /// Bytes of the log the user vouched for (see [`Event::Adopt`]).
+    adopted: u64,
     offset: u64,
 }
 
@@ -217,11 +257,14 @@ impl Folded {
                     t.nudged_at = at;
                 }
             }
+            Event::Adopt { .. } => {}
         }
     }
 
+    /// The highest message id in use, unverified records' included, so a
+    /// record adopted later never collides with one written since.
     pub fn max_id(&self) -> MsgId {
-        self.messages.keys().next_back().copied().unwrap_or(0)
+        self.messages.keys().next_back().copied().unwrap_or(0).max(self.unverified_max)
     }
 
     pub fn read_pos(&self, who: &str, thread: ThreadId) -> MsgId {
@@ -418,6 +461,10 @@ fn refresh(dir: &Path, f: &mut Folded) {
     if len == f.offset {
         return;
     }
+    if f.offset == 0 {
+        // A fold from the start: what the user vouched for comes first.
+        f.adopted = adopted_upto(dir);
+    }
     if file.seek(SeekFrom::Start(f.offset)).is_err() {
         return;
     }
@@ -427,17 +474,90 @@ fn refresh(dir: &Path, f: &mut Folded) {
     }
     // Only whole lines: a line still being written is read next time.
     let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return };
-    for line in buf[..end].split(|b| *b == b'\n') {
-        let line = String::from_utf8_lossy(line);
+    let binding = super::auth::binding(dir);
+    let mut at = f.offset;
+    let mut adopt_seen = false;
+    for raw in buf[..end].split(|b| *b == b'\n') {
+        let offset = at;
+        at += raw.len() as u64 + 1;
+        let line = String::from_utf8_lossy(raw);
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        if let Ok(event) = serde_json::from_str::<Event>(line) {
-            f.apply(event);
+        let vouched = at <= f.adopted;
+        let (event_text, verdict) = match super::auth::parse(line) {
+            super::auth::Line::Signed { seq, mac, event } => {
+                if !super::auth::verify(&binding, seq, event, mac) {
+                    (event, Err(Unsigned::BadSignature))
+                } else if seq <= f.seq {
+                    (event, Err(Unsigned::Replayed))
+                } else {
+                    f.seq = seq;
+                    (event, Ok(()))
+                }
+            }
+            super::auth::Line::Bare(event) => (event, Err(Unsigned::Legacy)),
+        };
+        let Ok(event) = serde_json::from_str::<Event>(event_text) else { continue };
+        match verdict {
+            Ok(()) => {
+                adopt_seen |= matches!(event, Event::Adopt { .. });
+                f.apply(event);
+            }
+            Err(_) if vouched => f.apply(event),
+            Err(why) => {
+                if let Event::Post { msg } = &event {
+                    f.unverified_max = f.unverified_max.max(msg.id.min(1 << 40));
+                }
+                f.unverified.push(unverified(offset, why, &event));
+            }
         }
     }
     f.offset += end as u64 + 1;
+    if adopt_seen && f.adopted < adopted_upto(dir) {
+        // Newly vouched records: fold again from the start.
+        *f = Folded::default();
+        refresh(dir, f);
+    }
+}
+
+fn unverified(offset: u64, why: Unsigned, event: &Event) -> Unverified {
+    let kind = serde_json::to_value(event).ok().and_then(|v| v.get("ev").and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default();
+    let (claimed, text) = match event {
+        Event::Post { msg } => (msg.author.clone(), msg.text.clone()),
+        Event::Press { by, action, msg, .. } => (by.clone(), format!("{action} on m{msg}")),
+        Event::Ack { who, .. } | Event::Delivered { who, .. } | Event::Undelivered { who, .. } | Event::Redeliver { who, .. } | Event::Session { who, .. } | Event::Subscribe { who, .. } => (who.clone(), String::new()),
+        Event::Close { by, .. } | Event::Reopen { by, .. } | Event::Title { by, .. } | Event::Waiting { by, .. } | Event::Adopt { by, .. } => (by.clone(), String::new()),
+        Event::Join { identity } => (identity.name.clone(), String::new()),
+        Event::Nudged { .. } => (String::new(), String::new()),
+    };
+    Unverified { offset, why, kind, claimed, text }
+}
+
+/// The bytes of the log covered by the last verified adoption whose hash
+/// still matches (0 when none).
+fn adopted_upto(dir: &Path) -> u64 {
+    let Ok(bytes) = std::fs::read(dir.join(LOG)) else { return 0 };
+    let binding = super::auth::binding(dir);
+    let mut best = 0;
+    for raw in bytes.split(|b| *b == b'\n') {
+        let line = String::from_utf8_lossy(raw);
+        let super::auth::Line::Signed { seq, mac, event } = super::auth::parse(line.trim()) else { continue };
+        if !event.contains("\"adopt\"") || !super::auth::verify(&binding, seq, event, mac) {
+            continue;
+        }
+        if let Ok(Event::Adopt { upto, sha256, .. }) = serde_json::from_str::<Event>(event) {
+            if upto as usize <= bytes.len() && upto > best && prefix_hash(&bytes[..upto as usize]) == sha256 {
+                best = upto;
+            }
+        }
+    }
+    best
+}
+
+fn prefix_hash(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Store {
@@ -447,6 +567,36 @@ impl Store {
 
     pub fn exists(&self) -> bool {
         self.dir.join(LOG).exists()
+    }
+
+    /// Records in the log that do not prove local authorship (see
+    /// [`Unverified`]).
+    pub fn unverified(&self) -> Vec<Unverified> {
+        self.read(|f| f.unverified.clone())
+    }
+
+    /// The user vouches for every record now in the log, so the unverified
+    /// ones (written before Talk signed its records, or signed for the
+    /// repository's old location) are folded as written. Only the human,
+    /// from their own terminal, does this (`meccha talk adopt`). Returns
+    /// how many records it vouched for.
+    pub fn adopt(&self, by: &str) -> Result<usize> {
+        let log = self.dir.join(LOG);
+        let count = self.write(|tx| {
+            let count = tx.f.unverified.len();
+            if count == 0 {
+                return Ok(0);
+            }
+            let bytes = std::fs::read(&log)?;
+            let upto = bytes.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+            tx.emit(Event::Adopt { upto: upto as u64, sha256: prefix_hash(&bytes[..upto]), by: by.to_string(), at: now() });
+            Ok(count)
+        })?;
+        if count > 0 {
+            // Fold again from the start, so this process sees them too.
+            self.forget();
+        }
+        Ok(count)
     }
 
     /// Drop this process's folded copy (the next read folds from disk, as
@@ -505,14 +655,25 @@ impl Store {
         // U5), the same as transcripts. When one was replaced, what was
         // folded here held the value: fold again from disk so this process
         // shows the stand-in too.
+        // Each line is signed (proof of local authorship, see `auth`): the
+        // event as it is written, so the redacted text is what is signed.
+        let binding = super::auth::binding(&self.dir);
         let mut bytes = Vec::new();
         let mut redacted = false;
-        for event in &events {
+        let mut seq = folded.seq;
+        let signed: Result<()> = events.iter().try_for_each(|event| {
             let line = serde_json::to_string(event)?;
             let kept = crate::security::secrets::redact_persisted(&line);
             redacted |= matches!(kept, std::borrow::Cow::Owned(_));
-            bytes.extend_from_slice(kept.as_bytes());
+            seq += 1;
+            let signed = super::auth::sign_line(&binding, seq, &kept).ok_or_else(|| anyhow!("Talk could not create or read its key ({}); nothing was written", super::auth::key_path().display()))?;
+            bytes.extend_from_slice(signed.as_bytes());
             bytes.push(b'\n');
+            Ok(())
+        });
+        if let Err(e) = signed {
+            *folded = Folded::default();
+            return Err(e);
         }
         let path = self.dir.join(LOG);
         let mut file = private_options().append(true).read(true).open(&path)?;
@@ -537,6 +698,7 @@ impl Store {
         }
         if folded.offset == len && !redacted {
             folded.offset = len + prefix + bytes.len() as u64;
+            folded.seq = seq;
         } else {
             *folded = Folded::default();
         }

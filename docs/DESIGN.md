@@ -2492,6 +2492,45 @@ died is skipped. While the daemon runs it applies the writes of its
 clients (the `talk` socket op), so it is the single writer for the CLI
 and for the REPL's human actions; agents write under the same lock.
 
+**Authority is proof of local authorship.** A repository can commit
+`.meccha/talk/talk.jsonl`, and a trusted one can still pull a planted
+record in, so a record's author counts only when the record proves it
+was written on this machine for this store (`talk::auth`). Every line
+is `{"seq":N,"mac":"…","e":<event>}`: an HMAC-SHA256 over the store's
+canonical path, the sequence number and the event's exact bytes, keyed
+by a per-machine key (`<config>/talk.key`, 32 random bytes, `0600`,
+created on first use). The path binding makes a record copied from
+another project fail, the MAC makes a record changed in place fail, and
+the sequence (strictly increasing among verified records) makes a
+record copied again within the store fail. A record that does not
+verify is never folded: it is never delivered as `@you` or any other
+identity, never steers, answers, approves or presses, and never starts
+a run. `/inbox` and `meccha talk inbox` list it under **Unverified** as
+text from the repository (its claimed author named as a claim), and the
+egress gate counts what it said as shown by an untrusted source; an
+agent's Talk inbox says only that such records exist, never their text.
+Message ids count unverified records, so adopting them later never
+collides with a record written since.
+
+The key is sealed in the secret registry (registered at startup when it
+exists): any output that shows it shows a stand-in, the stand-in is
+never put back into a command, and it may be sent to no host. Protected
+paths guard writes to the config dir, not reads, so a same-user process
+that never shows the key to a model (a script an agent writes) can still
+read it; an OS sandbox that hides the config dir closes that.
+
+**Stores written before signing** are not dropped and not trusted: their
+records are listed as unverified (`unsigned`), with the hint
+`/inbox adopt`. Adopting (`/inbox adopt` in the REPL, or `meccha talk
+adopt` in the user's terminal; it lists the records and asks, `--yes`
+skips the question) appends one signed `adopt` record with the SHA-256
+of the log so far: everything before it folds as written, in this
+process and in every later one. Only `@you` adopts, never an agent's
+shell (the CLI and the daemon refuse it, as for every act as `@you`).
+Changing an adopted record afterwards voids the adoption. The same
+command covers a repository that moved (its records were signed for the
+old path).
+
 The store follows the [security model](#security-model) like transcripts:
 the folder is `0700` and the log and lock `0600`, and every line is
 written with secrets as their stand-ins (a write that replaced one folds

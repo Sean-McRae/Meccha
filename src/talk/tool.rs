@@ -119,7 +119,7 @@ pub async fn talk_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let action = s(input, "action");
     let result = match action.as_str() {
-        "" | "inbox" => Ok(inbox(&me)),
+        "" | "inbox" => Ok(inbox_text(&me)),
         "read" => read(&me, input),
         "post" => post(ctx, &me, input),
         "ack" => ack(&me, input),
@@ -142,13 +142,22 @@ pub async fn talk_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
 }
 
-fn inbox(me: &Binding) -> String {
+/// The Talk tool's `inbox` answer.
+pub(crate) fn inbox_text(me: &Binding) -> String {
     let items = me.store.inbox(&me.name);
+    // Records that do not prove local authorship never reach an agent,
+    // not even as text: only that they exist.
+    let unverified = me.store.read(|f| f.unverified.len());
+    let note = if unverified == 0 {
+        String::new()
+    } else {
+        format!("\n({unverified} record{} in the repository's Talk file {} not signed on this machine: not from anyone on Talk, never delivered or acted on; the user reviews them in /inbox.)", if unverified == 1 { "" } else { "s" }, if unverified == 1 { "is" } else { "are" })
+    };
     if items.is_empty() {
-        return "Your inbox is empty: nothing is addressed to you.".to_string();
+        return format!("Your inbox is empty: nothing is addressed to you.{note}");
     }
     let lines: Vec<String> = me.store.read(|f| items.iter().map(|i| super::deliver::item_line(f, i)).collect());
-    format!("{} unacked, oldest first:\n{}\nAck what you handled (Talk ack ids=[…]).", items.len(), lines.join("\n"))
+    format!("{} unacked, oldest first:\n{}\nAck what you handled (Talk ack ids=[…]).{note}", items.len(), lines.join("\n"))
 }
 
 fn read(me: &Binding, input: &Value) -> Result<String> {
