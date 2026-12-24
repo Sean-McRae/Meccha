@@ -32,7 +32,11 @@ use std::time::{Duration, Instant};
 /// loading_status`, which nothing reads). WP6 reproduces the same rule for
 /// `Network.responseReceived`; this reproduces it for navigation. `false`
 /// waits for `load` instead.
-pub const REPRODUCE_HAR_LIFECYCLE_SHADOWING: bool = true;
+///
+/// Off in Meccha: the shadowing is a handler-registration accident in the
+/// library, not a capability, and it made every navigation 3-8 s slower
+/// with HAR on. HAR is still recorded; navigation returns at `load`.
+pub const REPRODUCE_HAR_LIFECYCLE_SHADOWING: bool = false;
 
 /// Whether this session's HAR watchdog has shadowed the lifecycle handler.
 fn har_shadows_lifecycle(ctx: &ActionCtx) -> bool {

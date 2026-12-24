@@ -43,7 +43,7 @@ const GLOB_PAGE: usize = 500;
 /// Characters of output a search or read may return: what the agent keeps
 /// inline for this context window (so its output is never spilled to a
 /// file and previewed instead), within `cap`, leaving room for the footer.
-fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
+pub(crate) fn output_budget(ctx: &ToolContext, cap: usize) -> usize {
     crate::compaction::inline_output_limit(ctx.runtime.context_window).min(cap).saturating_sub(400).max(1_000)
 }
 
@@ -155,10 +155,10 @@ pub fn rel_display(cwd: &Path, path: &Path) -> String {
 
 /// Largest image file shown to the model: base64 must stay under the 5 MB a
 /// request image may take on common APIs.
-const MAX_IMAGE_BYTES: usize = 3_750_000;
+pub(crate) const MAX_IMAGE_BYTES: usize = 3_750_000;
 /// Longest image side shown to the model. Vision models downscale anything
 /// larger anyway, and a bigger picture only costs context.
-const MAX_IMAGE_SIDE: u32 = 2_048;
+pub(crate) const MAX_IMAGE_SIDE: u32 = 2_048;
 
 /// The media type and pixel size of a PNG, JPEG, GIF or WebP file, read
 /// from its header.
@@ -208,7 +208,7 @@ pub fn image_info(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
     None
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -224,7 +224,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-const IMAGE_ATTACHED: &str = "The image is attached below.";
+pub(crate) const IMAGE_ATTACHED: &str = "The image is attached below.";
 
 /// How the transcript sums up a Read of an image: `Viewed image (640x480)`
 /// or `Image too large to view (3840x2160)`. `None` for other reads.
@@ -269,6 +269,141 @@ fn looks_binary(bytes: &[u8]) -> bool {
     probe.contains(&0)
 }
 
+/// Largest file Read loads.
+const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A device, pipe or socket: reading it may never end (`/dev/zero`) or
+/// never begin (a FIFO with no writer), and writing it may block forever.
+fn not_regular(ctx: &ToolContext, path: &Path, meta: &fs::Metadata) -> Option<ToolOutcome> {
+    if meta.is_file() {
+        return None;
+    }
+    use std::os::unix::fs::FileTypeExt as _;
+    let kind = meta.file_type();
+    let what = if kind.is_fifo() {
+        "a named pipe"
+    } else if kind.is_char_device() || kind.is_block_device() {
+        "a device"
+    } else if kind.is_socket() {
+        "a socket"
+    } else {
+        "not a regular file"
+    };
+    Some(ToolOutcome::err(format!(
+        "{} is {what}, not a regular file: reading or writing it could block or never end. Use Bash with a bound (`head -c 4096 FILE`, `timeout 5 cat FILE`) if you need its data.",
+        rel_display(&ctx.cwd, path)
+    )))
+}
+
+/// Replace a file's contents so a failure part way (a full disk, a crash)
+/// leaves the old contents whole: a temporary file renamed over it, with
+/// its permissions kept. Writes through symbolic links to their target.
+/// Files with other hard links, or owned by someone else, are written in
+/// place (a rename would split the links or change the owner), as is a
+/// file whose directory does not let us create the temporary file.
+fn replace_contents(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && fs::canonicalize(path).is_err() {
+        // A dangling link: create its target, as a plain write would.
+        return fs::write(path, bytes);
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // SAFETY: geteuid has no failure mode.
+    let me = unsafe { libc::geteuid() };
+    match fs::metadata(&target) {
+        Ok(meta) if meta.nlink() > 1 || meta.uid() != me => fs::write(&target, bytes),
+        _ => match crate::durable::write_atomic(&target, bytes, None) {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, bytes),
+            other => other,
+        },
+    }
+}
+
+/// Start offsets of the non-overlapping occurrences of `needle`.
+fn find_all(hay: &[u8], needle: &[u8], utf8: bool) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if utf8 {
+        // Both sides are UTF-8: the fast string search.
+        let (hay, needle) = (std::str::from_utf8(hay).unwrap_or(""), std::str::from_utf8(needle).unwrap_or(""));
+        return hay.match_indices(needle).map(|(at, _)| at).collect();
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        match hay[at..].iter().position(|b| *b == needle[0]) {
+            Some(off) if hay[at + off..].starts_with(needle) => {
+                out.push(at + off);
+                at += off + needle.len();
+            }
+            Some(off) => at += off + 1,
+            None => break,
+        }
+    }
+    out
+}
+
+/// `hay` with the first `limit` occurrences of `needle` replaced.
+fn replace_bytes(hay: &[u8], needle: &[u8], with: &[u8], starts: &[usize], limit: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len() + with.len());
+    let mut from = 0;
+    for start in starts.iter().take(limit) {
+        out.extend_from_slice(&hay[from..*start]);
+        out.extend_from_slice(with);
+        from = start + needle.len();
+    }
+    out.extend_from_slice(&hay[from..]);
+    out
+}
+
+/// One replacement in a file's bytes. Line endings follow the file: Read
+/// shows CRLF files with plain newlines, so an `old_string` copied from it
+/// matches the `\r\n` text, and its replacement gets `\r\n` too. Bytes
+/// that are not UTF-8 elsewhere in the file are kept exactly.
+struct Replacement {
+    content: Vec<u8>,
+    count: usize,
+}
+
+fn apply_edit(content: &[u8], old_string: &str, new_string: &str, replace_all: bool) -> Result<Replacement, usize> {
+    let utf8 = std::str::from_utf8(content).is_ok();
+    let mut starts = find_all(content, old_string.as_bytes(), utf8);
+    let mut pair = (std::borrow::Cow::Borrowed(old_string), std::borrow::Cow::Borrowed(new_string));
+    let crlf_file = content.windows(2).any(|w| w == b"\r\n");
+    if starts.is_empty() && crlf_file && old_string.contains('\n') && !old_string.contains("\r\n") {
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        let (old_crlf, new_crlf) = (crlf(old_string), crlf(new_string));
+        starts = find_all(content, old_crlf.as_bytes(), utf8);
+        pair = (old_crlf.into(), new_crlf.into());
+    }
+    let count = starts.len();
+    if count == 0 || (count > 1 && !replace_all) {
+        return Err(count);
+    }
+    let limit = if replace_all { usize::MAX } else { 1 };
+    Ok(Replacement { content: replace_bytes(content, pair.0.as_bytes(), pair.1.as_bytes(), &starts, limit), count })
+}
+
+/// The bytes to write after an edit. For a UTF-8 file, the text the memory
+/// guard returned (it may stamp memory notes). For one that is not, the
+/// edited bytes as they are, as long as the guard changed nothing (it
+/// works on text and would lose the invalid bytes).
+fn edited_bytes(utf8: bool, edited: Vec<u8>, guarded: &str) -> Option<Vec<u8>> {
+    if utf8 {
+        return Some(guarded.as_bytes().to_vec());
+    }
+    (String::from_utf8_lossy(&edited) == guarded).then_some(edited)
+}
+
+/// The note for an edit of a file that is not UTF-8 whose `old_string`
+/// holds the replacement character Read shows for such bytes.
+fn invalid_bytes_hint(content: &[u8], old_string: &str) -> Option<String> {
+    (std::str::from_utf8(content).is_err() && old_string.contains('\u{FFFD}')).then(|| {
+        "The file is not valid UTF-8: Read shows its invalid bytes as \u{FFFD}, which matches nothing. Choose an old_string from the text around them (it is kept byte for byte), or edit those bytes with Bash.".to_string()
+    })
+}
+
 pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let path = match path_arg(ctx, input, "file_path") {
         Ok(p) => p,
@@ -294,7 +429,10 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(m) => m,
         Err(err) => return ToolOutcome::err(format!("Cannot stat {}: {err}", path.display())),
     };
-    if metadata.len() > 32 * 1024 * 1024 {
+    if let Some(outcome) = not_regular(ctx, &path, &metadata) {
+        return outcome;
+    }
+    if metadata.len() > MAX_READ_BYTES {
         return ToolOutcome::err(format!(
             "{} is too large to Read ({}; the limit is 32 MB). Search it with Grep(pattern=..., path=\"{}\", output_mode=\"content\"), or view part of it with Bash: `sed -n '1000,1200p' FILE`, `head -n 200 FILE` or `tail -n 200 FILE`.",
             rel_display(&ctx.cwd, &path),
@@ -302,12 +440,30 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             path.display()
         ));
     }
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+    // Bounded even when the size said otherwise: /proc files report 0, and
+    // a file may grow while it is read.
+    let bytes = {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        match fs::File::open(&path).and_then(|f| f.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)) {
+            Ok(_) => bytes,
+            Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
+        }
     };
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return ToolOutcome::err(format!(
+            "{} grew past the 32 MB Read limit while it was read. Search it with Grep, or view part of it with Bash (`tail -n 200 FILE`).",
+            rel_display(&ctx.cwd, &path)
+        ));
+    }
     if let Some(info) = image_info(&bytes) {
+        if let Some(viewed) = super::readers::view_image(ctx, &path, &bytes, info, input) {
+            return viewed;
+        }
         return read_image(ctx, &path, &bytes, info);
+    }
+    if let Some(document) = super::readers::read_document(ctx, &path, &bytes, input) {
+        return document;
     }
     if looks_binary(&bytes) {
         ctx.state.read_files.lock().unwrap().insert(path.clone());
@@ -379,6 +535,9 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             path.display()
         ));
     }
+    if std::str::from_utf8(&bytes).is_err() {
+        notes.push("[not valid UTF-8: invalid bytes are shown as \u{FFFD}. Edit keeps them byte for byte; a Write of this text would replace them]".to_string());
+    }
     let mut out = out.trim_end().to_string();
     if !notes.is_empty() {
         out.push_str("\n\n");
@@ -399,6 +558,9 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if path.is_dir() {
         return ToolOutcome::err(format!("'{}' is a directory, not a file.", path.display()));
     }
+    if let Some(outcome) = fs::metadata(&path).ok().and_then(|meta| not_regular(ctx, &path, &meta)) {
+        return outcome;
+    }
     if path.exists() && !ctx.state.read_files.lock().unwrap().contains(&path) {
         return ToolOutcome::err(format!(
             "File '{}' already exists and has not been read in this session. Read it first, then Write.",
@@ -411,7 +573,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     // Overwrites report a unified diff (like Edit) so the change is visible.
-    let previous = if path.exists() { Some(fs::read_to_string(&path).unwrap_or_default()) } else { None };
+    let previous = if path.exists() { Some(fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()) } else { None };
     let (content, memory_notes) = match memory_guard(ctx, &path, previous.as_deref(), content, false) {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
@@ -420,8 +582,8 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    if let Err(err) = fs::write(&path, content) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    if let Err(err) = replace_contents(&path, content.as_bytes()) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
     }
     ctx.state.read_files.lock().unwrap().insert(path.clone());
     ctx.state.mark_edited(&path);
@@ -508,28 +670,29 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // proves the model knows the current text at that spot, however it saw
     // it (Read, cat, grep, a diff). A stale or guessed old_string fails the
     // match below and says so.
-    let old_content = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
+    let old_bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
     };
-    let count = old_content.matches(old_string).count();
-    if count == 0 {
-        let hint = near_miss(&old_content, old_string)
-            .unwrap_or_else(|| "Read the file again and copy the exact text (including whitespace).".to_string());
-        return ToolOutcome::err(format!("old_string was not found in {}. {hint}", rel_display(&ctx.cwd, &path)));
-    }
+    let utf8 = std::str::from_utf8(&old_bytes).is_ok();
+    let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
     let replace_all = input.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-    if count > 1 && !replace_all {
-        return ToolOutcome::err(format!(
-            "old_string matched {count} times in {}. Include more surrounding context to make it unique, or set replace_all=true.",
-            rel_display(&ctx.cwd, &path)
-        ));
-    }
-    let new_content = if replace_all {
-        old_content.replace(old_string, new_string)
-    } else {
-        old_content.replacen(old_string, new_string, 1)
+    let (new_bytes, count) = match apply_edit(&old_bytes, old_string, new_string, replace_all) {
+        Ok(done) => (done.content, done.count),
+        Err(0) => {
+            let hint = invalid_bytes_hint(&old_bytes, old_string)
+                .or_else(|| near_miss(&old_content, old_string))
+                .unwrap_or_else(|| "Read the file again and copy the exact text (including whitespace).".to_string());
+            return ToolOutcome::err(format!("old_string was not found in {}. {hint}", rel_display(&ctx.cwd, &path)));
+        }
+        Err(count) => {
+            return ToolOutcome::err(format!(
+                "old_string matched {count} times in {}. Include more surrounding context to make it unique, or set replace_all=true.",
+                rel_display(&ctx.cwd, &path)
+            ))
+        }
     };
+    let new_content = String::from_utf8_lossy(&new_bytes).into_owned();
     if suspicious_truncation(&old_content, &new_content) {
         return ToolOutcome::err(format!(
             "Refused Edit: the result is under 60% of the existing {} lines and has unbalanced brackets, which suggests a truncated write. Provide complete content.",
@@ -540,11 +703,14 @@ pub fn edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
     };
+    let Some(final_bytes) = edited_bytes(utf8, new_bytes, &new_content) else {
+        return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text.", rel_display(&ctx.cwd, &path)));
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    if let Err(err) = fs::write(&path, &new_content) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    if let Err(err) = replace_contents(&path, &final_bytes) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &new_content);
@@ -575,11 +741,13 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // proves the model knows the current text at that spot, however it saw
     // it (Read, cat, grep, a diff). A stale or guessed old_string fails the
     // match below and says so.
-    let old_content = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(err) => return ToolOutcome::err(format!("Cannot read {} as text: {err}", path.display())),
+    let old_bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}", path.display())),
     };
-    let mut content = old_content.clone();
+    let utf8 = std::str::from_utf8(&old_bytes).is_ok();
+    let old_content = String::from_utf8_lossy(&old_bytes).into_owned();
+    let mut bytes = old_bytes.clone();
     for (index, edit) in edits.iter().enumerate() {
         let number = index + 1;
         let Some(old_string) = edit.get("old_string").and_then(|v| v.as_str()) else {
@@ -592,26 +760,27 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             return ToolOutcome::err(format!("Edit {number} is missing 'new_string'."));
         };
         let replace_all = edit.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-        let count = content.matches(old_string).count();
-        if count == 0 {
-            let hint = near_miss(&content, old_string).unwrap_or_else(|| "Check the exact text.".to_string());
-            return ToolOutcome::err(format!(
-                "Edit {number}: old_string was not found in {} (earlier edits in this call are applied first). {hint} No changes were written.",
-                rel_display(&ctx.cwd, &path)
-            ));
+        match apply_edit(&bytes, old_string, new_string, replace_all) {
+            Ok(done) => bytes = done.content,
+            Err(0) => {
+                let current = String::from_utf8_lossy(&bytes).into_owned();
+                let hint = invalid_bytes_hint(&bytes, old_string)
+                    .or_else(|| near_miss(&current, old_string))
+                    .unwrap_or_else(|| "Check the exact text.".to_string());
+                return ToolOutcome::err(format!(
+                    "Edit {number}: old_string was not found in {} (earlier edits in this call are applied first). {hint} No changes were written.",
+                    rel_display(&ctx.cwd, &path)
+                ));
+            }
+            Err(count) => {
+                return ToolOutcome::err(format!(
+                    "Edit {number}: old_string matched {count} times in {}. Include more context or set replace_all=true. No changes were written.",
+                    rel_display(&ctx.cwd, &path)
+                ))
+            }
         }
-        if count > 1 && !replace_all {
-            return ToolOutcome::err(format!(
-                "Edit {number}: old_string matched {count} times in {}. Include more context or set replace_all=true. No changes were written.",
-                rel_display(&ctx.cwd, &path)
-            ));
-        }
-        content = if replace_all {
-            content.replace(old_string, new_string)
-        } else {
-            content.replacen(old_string, new_string, 1)
-        };
     }
+    let content = String::from_utf8_lossy(&bytes).into_owned();
     if suspicious_truncation(&old_content, &content) {
         return ToolOutcome::err(format!(
             "Refused MultiEdit: the result is under 60% of the existing {} lines and has unbalanced brackets, which suggests a truncated write. No changes were written.",
@@ -622,11 +791,14 @@ pub fn multi_edit_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(checked) => checked,
         Err(outcome) => return outcome,
     };
+    let Some(final_bytes) = edited_bytes(utf8, bytes, &content) else {
+        return ToolOutcome::err(format!("Cannot edit {}: it is not valid UTF-8 and this file must be text. No changes were written.", rel_display(&ctx.cwd, &path)));
+    };
     if let Err(err) = checkpoint_file(ctx, &path) {
         return ToolOutcome::err(format!("Cannot create checkpoint for {}: {err}", path.display()));
     }
-    if let Err(err) = fs::write(&path, &content) {
-        return ToolOutcome::err(format!("Cannot write {}: {err}", path.display()));
+    if let Err(err) = replace_contents(&path, &final_bytes) {
+        return ToolOutcome::err(format!("Cannot write {}: {err}. The file was left as it was.", path.display()));
     }
     ctx.state.mark_edited(&path);
     let diff = TextDiff::from_lines(&old_content, &content);

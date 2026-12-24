@@ -525,9 +525,20 @@ pub fn decode_base64_field(result: &Value, field: &str) -> Result<Vec<u8>, Strin
 /// path for anything deeper.
 const MAX_FRAME_DEPTH: usize = 1000;
 
-/// Whether `frame`'s `[`/`{` nesting stays within `max` (strings skipped).
-fn nesting_within(frame: &[u8], max: usize) -> bool {
-    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+/// Frames nested at most this deep parse on the caller's stack.
+const SHALLOW_FRAME_DEPTH: usize = 128;
+/// Stack for parsing a frame nested deeper than that. serde_json recurses
+/// once per level, and a debug build needs a few KB a level (more for
+/// objects): a 900-deep object overflowed a 2 MiB thread, which is what
+/// every test thread and every tokio worker (the read loop) has, and a stack
+/// overflow aborts the process. Only address space is reserved, and only
+/// while such a frame is parsed.
+const DEEP_FRAME_STACK: usize = 64 << 20;
+
+/// The deepest `[`/`{` nesting in `frame` (strings skipped), counting no
+/// further than `max + 1`.
+fn max_nesting(frame: &[u8], max: usize) -> usize {
+    let (mut depth, mut deepest, mut in_str, mut esc) = (0usize, 0usize, false, false);
     for &b in frame {
         if in_str {
             if esc {
@@ -543,28 +554,47 @@ fn nesting_within(frame: &[u8], max: usize) -> bool {
             b'"' => in_str = true,
             b'[' | b'{' => {
                 depth += 1;
+                deepest = deepest.max(depth);
                 if depth > max {
-                    return false;
+                    return depth;
                 }
             }
             b']' | b'}' => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    true
+    deepest
 }
 
-/// Parse one CDP frame (see [`MAX_FRAME_DEPTH`]).
-fn parse_frame(frame: &[u8]) -> Result<Value, String> {
+fn parse_unbounded(frame: &[u8]) -> Result<Value, String> {
     use serde::Deserialize as _;
-    if !nesting_within(frame, MAX_FRAME_DEPTH) {
-        return Err(format!("JSON nested deeper than {MAX_FRAME_DEPTH} levels"));
-    }
     let mut de = serde_json::Deserializer::from_slice(frame);
     de.disable_recursion_limit();
     let v = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
     Ok(v)
+}
+
+/// Parse one CDP frame (see [`MAX_FRAME_DEPTH`]). A deeply nested one is
+/// parsed on a thread with a stack sized for it, so the result does not
+/// depend on how much of the caller's stack is left.
+fn parse_frame(frame: &[u8]) -> Result<Value, String> {
+    let depth = max_nesting(frame, MAX_FRAME_DEPTH);
+    if depth > MAX_FRAME_DEPTH {
+        return Err(format!("JSON nested deeper than {MAX_FRAME_DEPTH} levels"));
+    }
+    if depth <= SHALLOW_FRAME_DEPTH {
+        return parse_unbounded(frame);
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("cdp-deep-frame".into())
+            .stack_size(DEEP_FRAME_STACK)
+            .spawn_scoped(scope, || parse_unbounded(frame))
+            .map_err(|e| format!("no thread to parse a deeply nested frame: {e}"))?
+            .join()
+            .map_err(|_| "parsing a deeply nested frame panicked".to_string())?
+    })
 }
 
 async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Weak<Inner>) {
@@ -705,6 +735,19 @@ mod tests {
         let s = format!("{{\"a\": \"{}\\\"\"}}", "[".repeat(5000));
         assert!(parse_frame(s.as_bytes()).is_ok());
         assert!(parse_frame(b"{} x").is_err());
+    }
+
+    #[test]
+    fn deep_frames_parse_whatever_stack_the_caller_has() {
+        // A 2 MiB thread, like a tokio worker running the read loop; the
+        // object form needs the most stack per level.
+        let deep_object = format!("{}1{}", "{\"a\":".repeat(MAX_FRAME_DEPTH), "}".repeat(MAX_FRAME_DEPTH));
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || drop(parse_frame(deep_object.as_bytes()).unwrap()))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// A scripted fake browser on the other end of in-memory pipes.

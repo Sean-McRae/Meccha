@@ -345,6 +345,8 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
         0x7f | 0x08 => Key::Backspace,
         0x00 => Key::Unknown,
         0x01..=0x1a => Key::Ctrl((b'a' + first - 1) as char),
+        // Ctrl+]: hands a Terminal session back to the agent.
+        0x1d => Key::Ctrl(']'),
         0x1c..=0x1f => Key::Unknown,
         b if b < 0x80 => Key::Char(b as char),
         b => {

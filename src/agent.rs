@@ -446,6 +446,10 @@ fn truncate_title(prompt: &str) -> String {
     }
 }
 
+/// Below this context window (tokens) the Browser tool is deferred behind
+/// ToolSearch instead of offered with every request.
+pub const BROWSER_TOOL_MIN_WINDOW: usize = 32_000;
+
 pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
     let mut chars = system.len();
     for message in messages {
@@ -519,7 +523,7 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
             | "TaskGet"
             | "TaskList"
             | "BashOutput"
-    )
+    ) || crate::tools::registry::parallel_safe(name)
 }
 
 impl Agent {
@@ -583,20 +587,23 @@ impl Agent {
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolDef> {
-        let mut defs = builtin_tool_defs();
+        // The profile's up-front tools plus deferred ones ToolSearch loaded.
+        let mut defs = crate::tools::registry::offered_defs(
+            builtin_tool_defs(),
+            &self.runtime.loaded.settings.tools,
+            &self.model,
+            &self.state.loaded_tools.lock().unwrap(),
+            self.permissions.sandbox().is_some(),
+            self.runtime.context_window,
+        );
         let mcp_defs = self.runtime.mcp.tool_defs();
-        // Defer MCP schemas when the catalog grows large; ToolSearch loads them on demand.
+        // Defer MCP schemas when the catalog grows large (or the tool profile
+        // defers them); ToolSearch loads them on demand.
         let defer = mcp_defs.len() > 12;
-        if defer {
-            let loaded = self.state.loaded_tools.lock().unwrap();
-            defs.extend(
-                mcp_defs
-                    .into_iter()
-                    .filter(|def| loaded.contains(&def.name)),
-            );
-        } else {
-            defs.extend(mcp_defs);
-        }
+        let profile = self.runtime.loaded.settings.tools.resolve(&self.model);
+        let loaded = self.state.loaded_tools.lock().unwrap();
+        defs.extend(mcp_defs.into_iter().filter(|def| loaded.contains(&def.name) || !(defer || profile.deferred(&def.name))));
+        drop(loaded);
         // Agent is not available to read-only built-in subagents because their
         // allow-lists do not include it.
         // AgentWait goes wherever Agent goes.
@@ -614,6 +621,12 @@ impl Agent {
                     // Consult exists only when a different consult model is
                     // configured.
                     && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
+                    // Browser's contract is large and optional: a small
+                    // context window keeps it behind ToolSearch (like a large
+                    // MCP catalog) until it is loaded.
+                    && (name != "Browser"
+                        || self.runtime.context_window >= BROWSER_TOOL_MIN_WINDOW
+                        || self.state.loaded_tools.lock().unwrap().contains(name))
                     && if name == "Talk" {
                         self.talk_offered() && tool_is_available(&None, &self.disallowed_tools, name)
                     } else {
@@ -917,12 +930,15 @@ impl Agent {
     /// Deliver finished background agents' reports as user-side messages.
     fn inject_agent_reports(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let reports = self.state.background_agents.take_reports(&self.session_id, None);
-        if reports.is_empty() {
+        // Monitor events and other notices from tools running for this agent.
+        let notices = crate::tools::registry::take_notices(&self.session_id);
+        if reports.is_empty() && notices.is_empty() {
             return false;
         }
         let text = reports
             .iter()
             .map(AgentReport::to_message_text)
+            .chain(notices)
             .collect::<Vec<_>>()
             .join("\n\n");
         let message = Message::user_text(text);
@@ -1235,7 +1251,7 @@ impl Agent {
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
         let context_window = self.runtime.context_window.max(8_000);
-        let mut split = if trigger == "cycle" { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
+        let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff") { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
         if split <= 1 {
             split = self.messages.len();
         }
@@ -1271,7 +1287,13 @@ impl Agent {
         }
         let state_block = self.harness_state().prompt_block();
         let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
-        let (summary, fell_back) = match self.summarize_prefix(split, &transcript, &state_block, budget).await {
+        // A Handoff brings its own summary: no model call.
+        let provided = if trigger == "handoff" { crate::tools::context_tools::take_handoff(&self.session_id) } else { None };
+        let summary = match provided {
+            Some(text) => Ok(text),
+            None => self.summarize_prefix(split, &transcript, &state_block, budget).await,
+        };
+        let (summary, fell_back) = match summary {
             Ok(text) => (text, false),
             Err(reason) if auto => {
                 self.emit_tx(
@@ -2104,12 +2126,29 @@ Do not retry this call or a variant that changes the same things; use an allowed
     async fn await_background_reports(&mut self, _tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
         let background_state = self.state.clone();
         let parent = self.session_id.clone();
-        if background_state.background_agents.running(&parent).is_empty() {
+        if crate::tools::registry::has_notices(&parent) {
+            return true;
+        }
+        // A monitor waiting for its `until` line keeps the turn open too.
+        let monitors = crate::tools::registry::blocking(&parent);
+        let agents = !background_state.background_agents.running(&parent).is_empty();
+        if !agents && !monitors {
             return background_state.background_agents.has_reports(&parent);
         }
         let slot = self.slot.clone();
         let wait = async {
-            let wait = background_state.background_agents.wait_any(&parent);
+            let wait = async {
+                let reports = background_state.background_agents.wait_any(&parent);
+                let notices = crate::tools::registry::wait_for(&parent);
+                match (agents, monitors) {
+                    (true, true) => tokio::select! {
+                        _ = reports => {}
+                        _ = notices => {}
+                    },
+                    (true, false) => reports.await,
+                    _ => notices.await,
+                }
+            };
             match &slot {
                 Some(slot) => slot.lend(wait).await,
                 None => wait.await,
@@ -2576,6 +2615,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     break;
                 }
             }
+            // Rubric, oracles, milestone re-validation, pacing, a pending
+            // attempt shift (root agent of a live mission only).
+            if self.depth == 0 {
+                self.autonomy_tick(tx).await;
+            }
             // A criterion newly met is a milestone: start a fresh shift from
             // ground truth (when open work remains and the history is big
             // enough for a fresh start to matter).
@@ -2584,6 +2628,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.milestone_shift(tx).await;
             }
             criteria_met = met_now;
+            // ContextStatus clears and Handoff (see `tools::context_tools`).
+            if crate::tools::context_tools::apply_clears(&self.session_id, &mut self.messages) > 0 {
+                if let Some(session) = &mut self.session {
+                    let _ = session.save_snapshot(&self.messages);
+                }
+            }
+            if crate::tools::context_tools::handoff_pending(&self.session_id) {
+                self.emit_tx(tx, AgentEvent::Compacting);
+                let outcome = self.compact_internal("handoff", tx, true).await;
+                let summarized = outcome.as_deref().ok().and_then(compacted_count).unwrap_or(0);
+                self.emit_tx(tx, AgentEvent::Compacted { summarized });
+            }
             if let Err(err) = self.maybe_compact(tx).await {
                 self.emit_tx(tx, AgentEvent::Notice(format!("Compaction warning: {err:#}")));
             }
@@ -2731,6 +2787,12 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 },
             );
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
+            if tool_uses.iter().any(|(_, name, _)| name == "ContextStatus") {
+                let usage = &response.usage;
+                let measured = (usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens + usage.output_tokens) as usize;
+                let used = if measured > 0 { measured } else { self.estimate_request_tokens() };
+                crate::tools::context_tools::publish(&self.session_id, &self.messages, used, self.runtime.context_window, turns);
+            }
 
             if tool_uses.is_empty() {
                 if self.inject_steered_messages(tx).await || self.talk_has_new() {
@@ -2871,7 +2933,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         .await
                     {
                         MissionGateAction::Continue(feedback) => {
-                            let feedback = Message::user_text(feedback);
+                            let feedback = Message::user_text(self.before_continue(tx, feedback).await);
                             self.messages.push(feedback.clone());
                             self.persist_message(&feedback);
                             self.emit_tx(tx, AgentEvent::UserMessage(feedback));
@@ -3285,8 +3347,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
     async fn decide_collectively(&self, tx: &Option<UnboundedSender<AgentEvent>>, q: &crate::mission::PendingQuestion) -> crate::mission::DecisionRecord {
         self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} by its deadline · the collective decides it (checks first, then independent advisers)", q.id)));
         let ctx = self.tool_context();
-        let auditor = crate::mission::collective::FreshAuditor;
-        let run = crate::mission::collective::decide(&ctx, q, &auditor);
+        let strong = !ctx.runtime.loaded.settings.autonomy.audit_models.is_empty();
+        let auditor: &dyn crate::mission::collective::Auditor =
+            if strong { &crate::autonomy::audit::StrongAuditor } else { &crate::mission::collective::FreshAuditor };
+        let run = crate::mission::collective::decide(&ctx, q, auditor);
         match &self.slot {
             Some(slot) => slot.lend(run).await,
             None => run.await,
@@ -3416,6 +3480,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 current.sealed_checks = mission.sealed_checks;
             }
         }
+        self.extend_audit_inputs(&mut inputs).await;
         let _ = self.persist_harness_state();
         inputs
     }
@@ -3425,14 +3490,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
         tx: &Option<UnboundedSender<AgentEvent>>,
         final_text: &str,
         inputs: &harness::AuditInputs,
+        model: Option<String>,
     ) -> Option<String> {
         let state = self.harness_state();
         let prompt = harness::audit_prompt(&state, final_text, &self.runtime.cwd, inputs);
-        let input = json!({
+        let mut input = json!({
             "description": "Audit long-horizon mission",
             "prompt": prompt,
             "subagent_type": "test-runner",
         });
+        if let Some(model) = model {
+            input["model"] = json!(model);
+        }
         let review = Box::pin(run_subagent_from_agent(self, &input));
         match review.await {
             Ok(report) if !report.trim().is_empty() => Some(report),
@@ -3467,6 +3536,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 current.touch();
             }
         }
+        if matches!(status, "done" | "impossible" | "stopped") {
+            self.on_mission_settled();
+        }
         let _ = self.persist_harness_state();
     }
 
@@ -3490,14 +3562,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
             return MissionGateAction::Finish;
         }
         let open = state.open_work_lines();
-        // Tightened by the user, or the charter's budget used up: no more
-        // continuations; finish with the final report.
-        if mission.is_live() && (mission.ext.tighten || crate::mission::over_budget(mission)) && !open.is_empty() {
+        let knobs = self.knobs();
+        // Tightened by the user, or the charter's working budget used up
+        // (the budget less the time reserved for the audit): no more
+        // continuations; finish with the final report, audited inside the
+        // reserve when there is one.
+        let spent = crate::mission::over_budget(mission) || crate::autonomy::pacing::working_budget_spent(mission);
+        if mission.is_live() && (mission.ext.tighten || spent) && !open.is_empty() {
             let why = if mission.ext.tighten { "tightened by the user: wrapped up with open work" } else { "the charter's budget is used up: wrapped up with open work" };
-            let report = harness::final_report(mission, why, None, &harness::AuditInputs::default());
-            self.settle_mission("stopped", Some(report.clone()));
-            self.emit_tx(tx, AgentEvent::Notice(format!("Mission finished · {why}")));
-            return MissionGateAction::FinishWithNote(report);
+            return self.wrap_up(tx, final_text, why, audits).await;
         }
         // Everything left waits on the human: never idle. Prepare each
         // pending question's options in their own worktrees, then keep
@@ -3520,15 +3593,19 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 *last_open = signature;
                 *nudges = 0;
             }
-            if *nudges < 3 {
+            if *nudges < knobs.continuations {
                 *nudges += 1;
+                if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
+                    m.autonomy.continuations += 1;
+                }
                 self.emit_tx(
                     tx,
                     AgentEvent::Notice(format!(
-                        "Goal not met yet · {} open item{} · continuing ({} of 3)",
+                        "Goal not met yet · {} open item{} · continuing ({} of {})",
                         open.len(),
                         if open.len() == 1 { "" } else { "s" },
-                        *nudges
+                        *nudges,
+                        knobs.continuations
                     )),
                 );
                 return MissionGateAction::Continue(state.continuation_prompt(&open));
@@ -3548,42 +3625,78 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
             return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&open));
         }
-        if *audits >= 2 {
+        let rounds = knobs.audit_rounds.max(1);
+        if *audits >= rounds {
             return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&[
                 "Completion was not confirmed by the independent audit budget.".to_string(),
             ]));
         }
-        *audits += 1;
         let inputs = self.gather_audit_inputs(tx).await;
+        // Criteria met early with time to spare and weak verification: one
+        // round strengthening it before the audit (measured, once).
+        if knobs.strengthen_on_slack {
+            let strengthen = {
+                let mut guard = self.state.mission.lock().unwrap();
+                match guard.as_mut() {
+                    Some(m) if crate::autonomy::pacing::should_strengthen(m) => {
+                        m.autonomy.strengthened = true;
+                        Some(crate::autonomy::pacing::strengthen_prompt(m))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(prompt) = strengthen {
+                let _ = self.persist_harness_state();
+                self.emit_tx(tx, AgentEvent::Notice("Criteria met with time to spare · one round strengthening weak verification before the audit".to_string()));
+                return MissionGateAction::Continue(prompt);
+            }
+        }
+        *audits += 1;
         self.emit_tx(
             tx,
             AgentEvent::Notice(format!(
-                "Checking the goal is met · independent audit (round {} of 2)",
+                "Checking the goal is met · independent audit (round {} of {rounds})",
                 *audits
             )),
         );
-        let Some(report) = self.run_mission_audit(tx, final_text, &inputs).await else {
+        let started = Instant::now();
+        let Some((report, audit_model)) = self.audited(tx, final_text, &inputs, *audits - 1).await else {
             return MissionGateAction::Finish;
         };
         let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
+        // Gaps the harness reads from the report itself: pre-registered
+        // expectations failed or untested, requirements every account left out.
+        let (report_gaps, assertions, omitted) = crate::autonomy::audit::report_gaps(&report, &inputs);
+        let auditor_said = harness::parse_audit_verdict(&report);
+        let auditor_label = autonomy::verdict_label(&auditor_said);
         // The auditor's "met" counts only if the harness sees no gap: every
-        // criterion with current observed evidence, every check passing.
-        let verdict = match harness::parse_audit_verdict(&report) {
-            harness::AuditVerdict::Met => {
-                let gaps = inputs.gaps(&current);
+        // criterion with current observed evidence, every check passing,
+        // every pre-registered expectation passed.
+        let verdict = match auditor_said.clone() {
+            AuditVerdict::Met => {
+                let mut gaps = inputs.gaps(&current);
+                gaps.extend(report_gaps.clone());
                 if gaps.is_empty() {
                     AuditVerdict::Met
                 } else {
+                    self.record_audit(*audits, started, &audit_model, auditor_label, "not_met", gaps.len(), assertions, omitted);
                     let report = format!(
                         "AUDIT: NOT MET\nThe auditor reported the goal met, but the harness's own checks disagree:\n{}\n\nAuditor's report:\n{}",
                         gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
                         report.trim()
                     );
-                    return self.audit_not_met(tx, &report, *audits, &current, &inputs);
+                    return self.audit_not_met(tx, &report, *audits, rounds, &current, &inputs, final_text);
                 }
             }
             other => other,
         };
+        let final_label = match &verdict {
+            AuditVerdict::Met => "met",
+            AuditVerdict::Impossible(_) => "impossible",
+            _ => "not_met",
+        };
+        self.record_audit(*audits, started, &audit_model, auditor_label, final_label, report_gaps.len() + inputs.gaps(&current).len(), assertions, omitted);
+        let current = self.harness_state().mission.unwrap_or(current);
         match verdict {
             AuditVerdict::Met => {
                 let summary = harness::final_report(&current, "goal met, confirmed by an independent audit", Some(&report), &inputs);
@@ -3608,7 +3721,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 );
                 MissionGateAction::FinishWithNote(summary)
             }
-            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, *audits, &current, &inputs),
+            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, *audits, rounds, &current, &inputs, final_text),
         }
     }
 
@@ -3667,18 +3780,24 @@ Do not retry this call or a variant that changes the same things; use an allowed
 
     /// The audit found gaps: back to work with its findings, or, after the
     /// last round, finish with the report.
+    #[allow(clippy::too_many_arguments)]
     fn audit_not_met(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         report: &str,
         audits: usize,
+        rounds: usize,
         mission: &harness::Mission,
         inputs: &harness::AuditInputs,
+        final_text: &str,
     ) -> MissionGateAction {
         if mission.status == "done" {
             self.settle_mission("active", None);
         }
-        if audits >= 2 {
+        // Failing checks after the done claim close the attempt; the next
+        // one starts as a shift with the attempt summaries.
+        let retry = self.close_attempt_after_audit(inputs, final_text);
+        if audits >= rounds {
             self.emit_tx(
                 tx,
                 AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
@@ -3696,7 +3815,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 "The audit found gaps · continuing with its findings".to_string(),
             ),
         );
-        MissionGateAction::Continue(harness::audit_feedback_prompt(report))
+        match retry {
+            Some(retry) => MissionGateAction::Continue(format!("{}\n\n{retry}", harness::audit_feedback_prompt(report))),
+            None => MissionGateAction::Continue(harness::audit_feedback_prompt(report)),
+        }
     }
 
     pub fn start_fresh_session(&mut self) -> Result<()> {
@@ -3732,6 +3854,29 @@ Do not retry this call or a variant that changes the same things; use an allowed
 
 /// Build the public main-agent constructor without forcing callers to know all
 /// internal fields. This is the only supported way to create a root agent.
+/// A root agent on a mock runtime with its own session id (tests of tools
+/// that keep per-session state).
+#[cfg(test)]
+pub(crate) fn test_agent(runtime: Arc<Runtime>, dir: &Path, session_id: &str) -> Agent {
+    Agent::build(
+        runtime.clone(),
+        runtime.permissions.clone(),
+        Arc::new(AppState::default()),
+        None,
+        session_id.to_string(),
+        dir.join(".meccha-test/session"),
+        Vec::new(),
+        Arc::new(crate::ui::DenyPrompter),
+        false,
+        0,
+        usize::MAX,
+        "You are a test agent.".to_string(),
+        "test".to_string(),
+        None,
+        Vec::new(),
+    )
+}
+
 pub fn create_main_agent(
     runtime: Arc<Runtime>,
     session: Option<SessionStore>,
@@ -4953,6 +5098,10 @@ fn _keep(_: &ProviderClient, _: &ToolDef) {}
 mod talk_hook;
 #[cfg(test)]
 mod mission_tests;
+mod autonomy;
+#[cfg(test)]
+mod autonomy_tests;
+pub use autonomy::bench_agent;
 #[cfg(test)]
 mod talk_tests;
 #[cfg(test)]
@@ -4965,7 +5114,7 @@ mod polish_tests;
 mod collab_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mock_server::{MockServer, Reply};
 
@@ -4997,7 +5146,7 @@ mod tests {
     }
 
     /// A main agent talking to a mock model server.
-    fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
+    pub(crate) fn mock_agent(dir: &Path, url: &str, context_window: usize) -> Agent {
         let runtime = crate::tools::tests::test_runtime(dir, url, context_window, usize::MAX);
         Agent::build(
             runtime.clone(),
@@ -5111,6 +5260,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_small_window_defers_the_browser_tool_until_tool_search_loads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let has = |agent: &Agent| agent.tool_definitions().iter().any(|d| d.name == "Browser");
+        assert!(has(&mock_agent(dir.path(), "http://127.0.0.1:9", 200_000)));
+        let small = mock_agent(dir.path(), "http://127.0.0.1:9", 8_000);
+        assert!(!has(&small));
+        small.state.loaded_tools.lock().unwrap().insert("Browser".into());
+        assert!(has(&small));
+    }
+
     #[tokio::test]
     async fn a_long_run_in_a_tiny_window_compacts_many_times_and_finishes() {
         let dir = tempfile::tempdir().unwrap();
@@ -5133,8 +5293,13 @@ mod tests {
         let episodes = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path()));
         assert_eq!(episodes.iter().filter(|e| e.kind == "compaction").count(), compactions, "{episodes:?}");
         assert!(episodes.iter().any(|e| e.kind == "user" && e.text.contains("40-step migration")));
-        // Every request the model saw fit the window.
-        for body in server.bodies.lock().unwrap().iter() {
+        // Every request the model saw fit the window (headroom shows with
+        // `--nocapture`).
+        let bodies = server.bodies.lock().unwrap();
+        let largest = bodies.iter().map(|b| b.to_string().len() / 4).max().unwrap_or(0);
+        let tools = bodies.first().map(|b| b["tools"].to_string().len() / 4).unwrap_or(0);
+        eprintln!("largest request ~{largest} tokens of 8000; tool list ~{tools} tokens");
+        for body in bodies.iter() {
             let tokens = body.to_string().len() / 4;
             assert!(tokens < 8_000, "request of ~{tokens} tokens");
         }

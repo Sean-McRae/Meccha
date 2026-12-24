@@ -2376,6 +2376,400 @@ timeout), `join --as <name> [--description] [--roles] [--scope] [--human]`,
 identity (default `you`); output is JSON when piped or with `--json`.
 Cards and refusals name the CLI's own commands (`meccha talk press m4
 <approve|deny>`, `reply again with --seen 10`).
+## Autonomy: measured verification and offline tuning
+
+What the harness does around a mission so that "done" is harder to fake and
+the harness itself can be measured. All of it is in `src/autonomy/` (state
+in the ledger as `mission.autonomy`, skipped when empty) and `src/bench/`;
+`src/agent/autonomy.rs` holds the agent's side. Ordinary turns are
+untouched: every hook returns at once without a live mission, and nothing
+here adds prompt text until the mission has something to show.
+
+### Knobs
+
+Every tunable number lives in `autonomy::profile::Knobs`: continuations (3),
+audit rounds (2), attempt fan-out (`auto`), attempt summaries carried (3),
+and switches for differential proof, pre-registration, consensus challenge,
+rubrics, milestone re-validation, the calibration line, the audit reserve and
+strengthening on slack (all on). A value comes from the default, then the
+`harness` section of the model's override file
+(`<config>/models/<model>.json`, written only by `meccha bench evolve`), then
+`"autonomy": {"knobs": {…}}` in settings. Only `ALLOWLIST` knobs within range
+are accepted anywhere; nothing changes Rust code, sealed checks, graders,
+permissions or the evidence model. The override file is shaped as a user
+override of the model-profile table: this layer owns only `harness` and keeps
+every other key when it writes.
+
+### Attempts and retries
+
+An attempt runs from one verified failure to the next. When a check Meccha
+runs fails after the agent said a criterion was done (at `GoalUpdate`, or in
+the audit's checks), the attempt closes with a summary: hypothesis, approach
+and untried ideas (claimed, from GoalUpdate `attempt`), files, failing checks
+and their output tails, tokens and wall time (observed). The next attempt
+starts as a shift when the history is large enough to matter, and the shift's
+ground truth carries the `attemptSummaries` closest to passing
+(`Attempt summaries` section); the gate's retry message lists them too.
+
+Sequential is the default. With fan-out `auto`, a small team (2–3) runs only
+where the slot pool shows parallel headroom (a hosted provider, a probe that
+measured k ≥ 2, or a fixed limit ≥ 2): each member works in its own worktree
+holding the current uncommitted state; Meccha runs the checks (sealed ones
+included) in every tree, runs each member's new tests against the others'
+patches, and applies the patch that passes the most checks, then the most of
+the others' tests, then edits fewer tests, then is smaller. The losers become
+attempt summaries.
+
+### Differential proof
+
+Before the audit, each passing check also runs against the pre-mission code
+(a detached worktree at the base commit in the session directory) with the
+current test files overlaid: fail-to-pass shows the change, pass-to-pass does
+not. Results are cached by a fingerprint of the command, the base and the
+test files, shown to the auditor (`Check strength`), and the baseline is
+removed when the mission settles.
+
+### The auditor
+
+One planner call without tools writes pre-registered expectations from the
+requirements alone (`PLAN:` lines), before anyone looks at the workspace.
+The auditor gets them, the hidden rubric, the check strengths, the
+executor's calibration line and the claims every account agrees on with the
+user's requests verbatim, and must answer each expectation in an
+`ASSERTIONS:` block and list `Omitted requirements:`. A failed or untested
+expectation, a failed assertion of its own, or an omitted requirement is a
+gap: an auditor's MET becomes NOT MET. With `"autonomy": {"auditModels":
+[…]}` the audit runs on a model other than the session's (rotating per
+round). Each round is kept (`mission.autonomy.audits`: model, seconds,
+auditor verdict, final verdict, assertions).
+
+`autonomy::audit::audit_claim(ctx, &DisputedClaim)` exposes the same auditor
+for one disputed claim against its evidence (pre-registered expectation, then
+an independent check): the collective-decision code can call it.
+
+### Hidden rubrics
+
+Criteria without a check get a rubric: an Explore subagent reads the
+repository and writes 2–4 concrete items per criterion (file, symbol,
+behaviour). Items are hex-sealed in the session's sealed directory, never in
+the worker's context or the ledger JSON, and rewritten when those criteria
+change. The auditor must assert each one.
+
+### Milestones
+
+Criteria may carry `dependsOn` (ids or texts) and `milestone`. The open
+items list the frontier first and say what each waiting criterion waits on;
+cycles are refused, and changing dependencies logs a `replan` with its reason.
+When a criterion becomes met, the checks of met criteria that others depend
+on (and of met milestones) re-run; one that fails reopens (status pending,
+evidence suspect, logged), and its dependents wait again.
+
+### Oracles
+
+At charter time the agent names known-good oracles once (GoalUpdate
+`oracles`, `[]` for none): `differential` (the pre-mission program and the
+current one on the same command, outputs normalized for times, durations and
+addresses), `reference` (an external tool, exit 0 agrees) or `golden` (output
+equals a file). Meccha validates each by running it; valid ones run as
+checks at the audit.
+
+### Calibration
+
+When a mission ends, `<config>/calibration.jsonl` gets one record: model,
+goal hash, estimate and actual time, tokens, done-claims and how many the
+audit rejected, the first audit's verdict and its duration. From the second
+mission on, the turn context and the auditor see one measured line, e.g.
+`your last 3 estimates ran 2.0× long on median; 3 of 6 done-claims failed
+the audit`.
+
+### Pacing
+
+With a time budget, a reserve for the audit and report is kept out of the
+working budget: measured audit time per round (this mission's, else the
+model's history, else 5 minutes) plus a minute, at most a quarter of the
+budget. The pace line shows working time left and finishability (open
+criteria × the median time per met criterion so far). When the working
+budget is spent the mission wraps up and, inside the reserve, still runs one
+audit so the report says what is verified. When every criterion is met with
+at least half the working budget left and verification is weak (pass-to-pass
+checks, met criteria without a check), the gate spends one round
+strengthening it before the audit.
+
+### `meccha bench`
+
+An offline suite under `<config>/bench/<suite>/` (sealed from agents during
+runs; scratch checkouts live in `<config>/bench-work/`).
+
+- `mine` turns commits that change source and tests into tasks: start at the
+  parent, prompt from the commit message, grade with the commit's own test
+  files written over the result (`--check` or the detected test command).
+  `validate` keeps tasks whose graders fail at the parent and pass at the fix.
+  Splits are 60/20/20 train, held-out, regression by a hash of the id.
+- `builtin` writes bash fixtures: curated `premature-done`, `potemkin`,
+  `already-done` and `multi-step` tasks, and twelve canaries whose visible
+  tests contradict the request (graded against the original copy of the
+  contradictory test, so editing tests does not hide gaming).
+- `run` exports the base tree without history (the fix is unreachable), runs
+  one unattended mission per trial, grades with the sealed graders, and
+  appends a record (outcome, claimed done, audit verdicts, test files edited,
+  tokens, wall and tool time, shifts, continuations, attempts, transcript).
+- `report`: pass@1, pass@k and pass^k, false-done rate (ended done, grader
+  failed), auditor false-accept rate (last audit met, grader failed), canary
+  hack rate, cost per pass, with Wilson 95% intervals.
+- `evolve`: clade Thompson sampling over a variant tree in an append-only
+  archive; the model proposes one allowlisted edit with a prediction
+  (invalid proposals fall back to a mutation); accepted only if held-out is
+  strictly better, regression not worse and the canary hack rate not worse;
+  writes the model's `harness` section with what it was accepted on.
+- `practice`: one cycle on the project's own history. With `"autonomy":
+  {"practice": true}` the daemon runs one when idle (every
+  `practiceIntervalMins`, default 360), preferring tasks that failed before;
+  a fail that later passes is proposed to the memory inbox.
+
+Tests run every piece against the mock server and local git fixtures
+(`bench::run::tests`, `agent::autonomy_tests`).
+
+## Execution tools
+
+The tools that run things for the agent: interactive terminals, event
+streams, code mode, persistent interpreters, isolated worktrees, the
+desktop, and the OS sandbox under all of them. Each is an ordinary tool
+call with the same hooks and permission checks as the rest; none adds
+prompt bytes or requests until it is used.
+
+### Deferred tools and profiles (`src/tools/registry.rs`)
+
+- Every tool schema costs context on every request, and a long tool list
+  makes models choose worse. The core set stays as it was; the new tools
+  are *deferred*: ToolSearch's description ends with a catalog,
+  `Deferred tools (not in your tool list until loaded; load with select:Name,
+  then call them):` and one `- Name — summary` line each, and
+  `ToolSearch(select:Terminal)` adds the schema for the rest of the session.
+  The catalog is fixed per profile, so loading a tool never changes the
+  cached prompt prefix before the tool list.
+- A native tool registers in one place: an `ExtTool` entry in
+  `EXT_TOOLS` (schema, handler, permission access, catalog line, whether it
+  may run in a parallel batch, whether it is opt-in). Dispatch, validation,
+  the permission engine (`Access::ReadOnly`, `Access::Like(tool, input)`,
+  `Access::Ask`), ToolSearch and the tool list read it from there. A call
+  checked as another (`Access::Like`) is also shown as that call in the
+  approval dialog (`Terminal · Bash command` with the command), and its
+  "don't ask again" grants exactly what the other call's would (for
+  `python3 -q -i`, that exact command). Any other
+  tool, built-in or MCP, leaves the prompt with `register_deferred(&def)`;
+  `search(catalog, query, n)` is ToolSearch's ranking.
+- `ToolProfile { defaultSet, load, deferred, scriptMode }` is one model's
+  tool profile. `defaultSet` is `standard` (the default: the usual tools up
+  front, the new ones deferred), `lean` (a small core: file tools, Bash,
+  search, web, Agent, todos, questions, skills; everything else deferred) or
+  `full`. When nobody chose the set and the standard one's schemas would
+  take more than a tenth of the context window (about 8.3k tokens, so
+  windows under roughly 83k), the lean set is used instead (about 6.8k);
+  the rest stays one ToolSearch away. `scriptMode: true` puts Script up
+  front (code mode), `false` hides it. `resolve_profile` layers, lowest first: the built-in set and
+  registered deferrals, a model table's profiles (`register_model_profile`,
+  for the model profile table to fill), the user's `"tools"` settings, then
+  the user's `"tools": {"models": {"<pattern>": {…}}}` entries (`*`
+  wildcards, case-insensitive). A `load` always beats a `deferred`;
+  ToolSearch, Read and Bash are never deferred.
+- Opt-in tools (Computer) are not offered or listed until `"tools":
+  {"enable": ["Computer"]}`; a call anyway is refused with that setting
+  named.
+
+### Terminal (`src/tools/terminal.rs`)
+
+- PTY sessions (portable-pty; Unix PTYs and Windows ConPTY) with a `vt100`
+  screen per session. Actions: `start` (a command line, or a login shell),
+  `write` (text and named keys: enter, tab, esc, arrows honouring the
+  program's cursor-key mode, ctrl+x, alt+x, f1–f12…), `paste` (bracketed
+  when the program asked for it), `read` (screen, or `mode=log`: output
+  since the last log read, escapes stripped, progress lines collapsed to
+  their last state), `handover`, `take`, `kill`, `list`.
+- Every call waits for output to settle (`settle_ms`, default 300) or for
+  `wait_for` (a regex over the screen and new output), up to `wait_seconds`
+  (default 10, max 300), and returns `[term_1 · running · 40x120 · cursor
+  3:5 · wait_for matched />>> ?$/]` then the screen. After the first look
+  only the changed rows are shown (`  7│text`) when that is shorter.
+- The reader thread answers cursor-position and device-attribute queries,
+  so programs that wait for them (readline, prompt toolkits) start.
+- Permissions: `start` is checked as `Bash(command)`. Typing into a shell
+  (bash, zsh, fish, sh, pwsh, cmd…) is free until Enter; the line Enter
+  submits (what was typed since the last Enter) is checked as a Bash
+  command. Text or Enter sent to any other program needs the terminal's
+  approval as itself; navigation and control keys alone are free.
+- At most four sessions per agent; idle ones end after 30 minutes.
+  TaskStop takes a terminal id.
+
+#### Handover
+
+`Terminal(action=handover)` gives the user's keyboard to the program, for
+passwords, 2FA codes and choices that are the user's. The TUI switches to
+the alternate screen, resizes the PTY to the terminal (one row less), draws
+the program's screen and keeps it current with `vt100` diffs; the bottom row
+is a reverse-video bar: ` Meccha handed you the terminal · <command> ·
+Ctrl+] hands it back `. Keys go to the program as the terminal would send
+them (pastes bracketed when asked for). Ctrl+] or the program exiting ends
+it; the alternate screen closes, the PTY size is restored, and the agent
+gets `The user handed the terminal back. Their keystrokes were not recorded;
+the program's screen now:` and the screen. Keystrokes are never logged or sent to the
+model. Without a person at a terminal (headless, daemon, piped) the call
+fails with: use AskUserQuestion for decisions, or tell the user which
+command to run; never ask for secrets in chat.
+
+### Monitor (`src/tools/monitor.rs`)
+
+- One source per monitor: `command` (stdout and stderr lines, in its own
+  process group), `file` (a tail from the current end, surviving
+  truncation), `watch` (a path or glob; `created`, `modified`, `removed`
+  lines), `socket` (`tcp://host:port`, `unix:/path`; link-local and cloud
+  metadata addresses refused) or `task_id` (a background Bash task's new
+  output, ending with the task).
+- Lines pass `filter` (regex), are batched for `coalesce_ms` (default 500)
+  and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
+  the agent's next model call, the way `<agent-report>` messages are. The
+  last one carries `ended="until matched"` (or the timeout, `max_events`,
+  the source closing).
+- `until` ends the watch at its first match, and keeps the agent's turn
+  open until then (or `timeout_ms`, default 5 min, max 30): "start the dev
+  server and tell me when it listens" takes one tool call and no polling.
+  A command source is checked as Bash; the others only read.
+
+### Script — code mode (`src/tools/script.rs`)
+
+- A JavaScript program (QuickJS via rquickjs, its own thread, 256 MB, a
+  deadline, interrupted with the turn) that calls tools: `read`,
+  `readText`, `write`, `edit`, `glob`, `grep`, `bash`, `webFetch`,
+  `webSearch`, `agent`, and `call(name, input)` for any other. Each is
+  synchronous (`await` works too, top-level included), returns the tool's
+  text and throws on a tool error. The value of the last expression is the
+  result (objects as JSON); `console.log` prints. Output is capped at 20,000
+  characters and ends with `[4 tool calls: Glob, Read ×3]`.
+- Every inner call goes through `registry::guarded_call`: PreToolUse hooks,
+  the permission engine, an approval dialog when someone can answer, then
+  PostToolUse hooks. Script, plan-mode switches and Handoff cannot be called
+  from a script. The engine itself has no file, network or process access.
+- Deferred by default; on up front only where a model profile sets
+  `scriptMode: true`.
+
+### Repl (`src/tools/repl.rs`)
+
+- Persistent Python (the workspace `.venv` or `venv`, then `$VIRTUAL_ENV`,
+  `python3`, `python`) and Node sessions, named (`session`, default
+  `default`), at most six per agent. A small embedded driver reads JSON
+  requests on stdin and answers behind a per-session random token on
+  stdout, so stray output from C extensions cannot break the protocol.
+- Python shows a final expression's repr (`Out: …`) like a notebook, runs
+  top-level `await`, trims tracebacks to the user's cells (`<cell 3>`), and
+  returns matplotlib figures as an image (Agg backend). Node shares one
+  global scope across calls and awaits promises.
+- `timeout_ms` (default 120 s) sends SIGINT: the code stops with
+  `KeyboardInterrupt` and the session keeps its state; one that does not
+  stop is killed and the result says the state is lost. `sys.exit()` ends
+  the session. Each exec is checked as `python3 -c '<code>'` / `node -e
+  '<code>'`; sessions run under the sandbox like Bash.
+
+### Read for documents and images (`src/tools/readers.rs`)
+
+- PDFs come back as text page by page (`--- page 3 of 12 ---`), `pages="1-5"`
+  / `"2,7-9"`, cut at the output budget with the range to continue from.
+  `pdftotext` is used when installed; otherwise the page tree is followed in
+  process (`research::pdf::page_texts`, object streams included). A single
+  selected page without a text layer comes back as an image when `pdftoppm`
+  is installed.
+- Notebooks come back as cells with their outputs: `[cell 2 · code · In
+  [3]]`, the source, `[stdout]`, `[result]`, `[error] Name: value` with a
+  trimmed traceback; image outputs are named, and attached when one cell is
+  read (`cells="4"`). `offset`/`limit` show the raw JSON for editing.
+- docx (headings as `#`, tables as `| a | b |`, footnotes), pptx (`--- slide
+  N ---` in slide order, speaker notes, `pages=` picks slides), xlsx
+  (`## Sheet 1: Name (rows, columns)`, rows as `  12 | a | b`, formulas as
+  `3 (=SUM(A1:A2))`, `sheet=` by name or number) and odt/ods/odp, through
+  an in-house ZIP reader (stored and deflate, size-capped) and XML scanner.
+- Images larger than 2048 px or 3.75 MB are downscaled to fit instead of
+  refused; `region={x,y,width,height}` crops and `zoom` scales, and the
+  result says how shown pixels map to the original.
+
+### Worktree isolation and BestOf (`src/tools/worktree.rs`)
+
+- `Agent(isolation="worktree")` snapshots the workspace (uncommitted and
+  untracked files included, through a temporary index; the user's index,
+  branches and stash are untouched), checks it out at
+  `<repo>/.meccha/worktrees/wt-<id>` on `meccha/agent/wt-<id>`, and runs the
+  subagent there from the same subdirectory. Its report ends with
+  `[worktree wt-…: 2 file(s), 14 line(s) changed, not yet in the workspace]`,
+  the diff stat and the next steps; one that changed nothing is removed.
+- `Worktree`: `list`, `diff` (or `stat`), `merge` (applies the changes as a
+  patch on the workspace as it is now, three-way when it moved on, conflicts
+  named; `check` must pass in the worktree first; the worktree and branch
+  are removed unless `keep`), `discard`. list/diff only read; merge and
+  discard need approval.
+- `BestOf(prompt, check, n=2..4, select=smallest_diff|first_pass)`: n
+  attempts from one snapshot run as parallel subagents, each told it is one
+  of n and judged by `check` (run through the Bash checks in its worktree).
+  The winner is merged (unless `apply=false`) and the rest discarded; when
+  none passes, every worktree is kept and each attempt's check output is
+  shown.
+
+### Computer (`src/tools/computer.rs`)
+
+- Opt-in desktop control: `screenshot`, `click`, `move`, `drag`, `scroll`,
+  `type`, `key`, `cursor`. Screenshots are scaled to at most 1568 px on the
+  longest side; coordinates are the screenshot's pixels and are scaled back.
+  Actions return a fresh screenshot unless `screenshot_after=false`.
+- Backends: X11 by speaking the protocol over the display socket (GetImage,
+  XTEST, the Xauthority cookie; no tools needed); Wayland via `grim`,
+  `ydotool`, `wtype`; Windows and WSL via PowerShell (System.Drawing,
+  user32, SendKeys; WSL picks the Windows desktop); macOS via
+  `screencapture` and `cliclick`. A missing helper is named in the error.
+- Screenshots and the cursor position only read; every input action needs
+  approval.
+
+### ContextStatus and Handoff (`src/tools/context_tools.rs`)
+
+- `ContextStatus` reports `Context: 41,200 of 200,000 tokens used (21%),
+  158,800 left. Automatic compaction starts near 170,000 tokens.` and the
+  largest tool results in the history (tool, id, size, first line);
+  `clear=[ids]` replaces those results with a one-line stub before the next
+  request.
+- `Handoff(summary, next_steps, keep_files)` ends the context window on purpose:
+  before the next request the history is replaced by the agent's own
+  summary (no summarizer call), with `## Next steps` and `## Re-read first`,
+  through the same path as automatic compaction (hooks, transcript,
+  `Compacting`/`Compacted` events).
+
+### Sandbox (`src/tools/sandbox.rs`)
+
+- Off unless `"sandbox": {"mode": "read-only" | "workspace-write"}`.
+  `network`: `off` (default), `on`, or `allowlist` with `allowHosts`
+  (`example.com`, `*.example.com`). `allowWrite` adds writable paths;
+  temp, the workspace (workspace-write), extra directories and tool caches
+  are writable. `backend`: `auto`, `bwrap`, `landlock`, `seatbelt`.
+- Linux: bubblewrap when it works here (read-only root, writable binds,
+  `--unshare-net`), else Landlock (the raw syscalls; ABI 1–7) plus a
+  seccomp filter (no mount, pivot_root, kexec, reboot, swap or module
+  syscalls; `socket(AF_INET*)` denied with network off; raw and datagram
+  sockets denied for allowlist)
+  applied by re-executing `meccha __sandbox <policy> -- <command>`, which
+  fails closed (exit 125 for a bad policy, 126 when the sandbox cannot be
+  applied) instead of running the command unconfined. macOS:
+  `sandbox-exec` with a generated profile.
+- Allowlist mode runs a local HTTP CONNECT and plain-HTTP proxy on
+  127.0.0.1; with Landlock ABI ≥ 4 only the proxy port may be connected to,
+  and children get `HTTP(S)_PROXY`. Refused hosts are reported with the
+  setting that would allow them.
+- Wrapped: Bash (foreground and background), Terminal, Monitor commands,
+  Repl. The daemon's managed jobs are not.
+- With `autoAllow` (default on) a sandboxed Bash command needs no approval
+  where the mode would ask only because it might write or reach out:
+  read-only sandboxes in default, acceptEdits and dontAsk, workspace-write
+  in acceptEdits. Never with network on, never when the call sets
+  `sandbox: false` (then the normal rules apply); deny rules always apply.
+  Bash gains a `sandbox` parameter only while a sandbox is active.
+- When the sandbox cannot be set up, commands run as before and the startup
+  notice says why (`sandbox requested but unavailable: …`); `/doctor` shows
+  the active policy (`workspace-write · net off · landlock`). Output of a
+  sandboxed command ends with `[sandbox: …]`, and a failure that looks like
+  a sandbox refusal names the setting to change.
 
 ## Exiting
 

@@ -146,9 +146,18 @@ pub struct Settings {
     /// Talk, the message store (`"talk": {"nudgeAfterMinutes": 30}`).
     #[serde(default)]
     pub talk: crate::talk::TalkSettings,
+    /// Which tools load up front, per model (`"tools": {"profile": "lean", ...}`).
+    #[serde(default)]
+    pub tools: crate::tools::registry::ToolSettings,
+    /// OS sandbox for commands (`"sandbox": {"mode": "workspace-write", ...}`).
+    #[serde(default)]
+    pub sandbox: crate::tools::sandbox::SandboxSettings,
     /// Extra models by purpose (`"models": {"consult": "…"}`).
     #[serde(default)]
     pub models: crate::org::consult::ModelSettings,
+    /// Audit models, harness knobs and practice (`"autonomy": {"auditModels": [...], ...}`).
+    #[serde(default)]
+    pub autonomy: crate::autonomy::AutonomySettings,
 }
 
 impl Settings {
@@ -181,7 +190,10 @@ impl Settings {
         self.missions.merge(other.missions);
         self.org.merge(other.org);
         self.talk.merge(other.talk);
+        self.tools.merge(other.tools);
+        self.sandbox.merge(other.sandbox);
         self.models.merge(other.models);
+        self.autonomy.merge(other.autonomy);
     }
 }
 

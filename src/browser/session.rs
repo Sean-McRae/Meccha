@@ -1471,6 +1471,24 @@ impl Browser {
         Ok(inst)
     }
 
+    /// Launch with `config` instead of the handle's own, shutting down any
+    /// running instance first and keeping every registered hook; later
+    /// [`Browser::start`] calls return this instance while it lives.
+    ///
+    /// Added for WP7 (`control::start`): Pyris's POST /start takes headless,
+    /// proxy and the profile per request, so one handle launches with a
+    /// per-call config.
+    pub async fn start_with(&self, config: &LaunchConfig) -> Result<Arc<BrowserInstance>> {
+        let _guard = self.start_lock.lock().await;
+        let stale = self.live.lock().unwrap().take();
+        if let Some(old) = stale {
+            let _ = old.shutdown().await;
+        }
+        let inst = BrowserInstance::launch_with_hooks(config, self.hooks.clone()).await?;
+        *self.live.lock().unwrap() = Some(inst.clone());
+        Ok(inst)
+    }
+
     /// The running instance, without launching; `None` if not started or
     /// dead.
     pub fn instance(&self) -> Option<Arc<BrowserInstance>> {

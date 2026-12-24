@@ -132,8 +132,11 @@ async fn update(exe: &Path, url: &str, config: &Path) -> (i32, String, String, D
 }
 
 /// Output with wrapping undone (status lines wrap to the terminal width).
+/// Output with whitespace collapsed and the ` · ` separators dropped: a
+/// status line wraps at its separators to the terminal's width, so the same
+/// message reads either way.
 fn flat(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split_whitespace().filter(|word| *word != "·").collect::<Vec<_>>().join(" ")
 }
 
 fn script(version: &str) -> Vec<u8> {
@@ -162,7 +165,7 @@ async fn update_checks_downloads_verifies_and_replaces_the_binary() {
     assert_eq!(stdout, "");
     assert_eq!(
         flat(&stderr),
-        format!("✗ No prebuilt meccha 99.0.0 for {target} · build from source with `meccha update --source`")
+        format!("✗ No prebuilt meccha 99.0.0 for {target} build from source with `meccha update --source`")
     );
 
     // Rate limited: one line, with the way out.
@@ -178,7 +181,7 @@ async fn update_checks_downloads_verifies_and_replaces_the_binary() {
     drop(closed);
     let (code, _, stderr, _) = update(&mech, &format!("http://{addr}/latest"), config.path()).await;
     assert_eq!(code, 1);
-    assert_eq!(flat(&stderr), format!("✗ Can't reach {addr} (offline?) · build from source with `meccha update --source`"));
+    assert_eq!(flat(&stderr), format!("✗ Can't reach {addr} (offline?) build from source with `meccha update --source`"));
     assert!(std::fs::read(&real).unwrap().len() > 1_000_000, "still the real binary");
 
     // Newer: downloaded, verified, run, and swapped in through the symlink.

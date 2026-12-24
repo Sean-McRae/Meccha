@@ -199,6 +199,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         &allowed_patterns,
         &disallowed_patterns,
     ));
+    let sandbox = meccha::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, &cwd, &add_dirs);
     let hooks = Arc::new(HookEngine::new(
         loaded.settings.hooks.clone(),
         cwd.clone(),
@@ -210,6 +211,9 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
     let mut session: Option<SessionStore> = None;
     let mut messages: Vec<Message> = Vec::new();
     let mut startup_messages: Vec<String> = Vec::new();
+    if matches!(sandbox, meccha::tools::sandbox::Resolved::Unavailable(_)) {
+        startup_messages.push(meccha::tools::sandbox::status_line(&sandbox));
+    }
     let mut hook_context: Option<String> = None;
 
     // Only agent sessions allocate transcripts and run SessionStart hooks.
@@ -1881,8 +1885,15 @@ fn hide_arguments() {
     }
 }
 
+fn main() {
+    // `meccha __sandbox …` applies the OS sandbox and execs a command; it
+    // never starts the runtime.
+    meccha::tools::sandbox::maybe_run_helper();
+    async_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn async_main() {
     let cli = meccha::cli::parse();
     hide_arguments();
     let no_color = cli.no_color;
@@ -1914,6 +1925,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
         Some(CliCommand::Init) => {
             run_init(&resolve_cwd(&cli)?, color)?;
             return Ok(0);
+        }
+        Some(CliCommand::Bench { action }) => {
+            return meccha::bench::cli::run(action.clone(), &resolve_cwd(&cli)?, cli.model.clone()).await;
         }
         Some(CliCommand::Daemon { .. }) | Some(CliCommand::Mission { .. }) => {
             quiet_broken_pipes();
@@ -2048,6 +2062,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             | CliCommand::Daemon { .. }
             | CliCommand::Mission { .. }
             | CliCommand::Talk(_)
+            | CliCommand::Bench { .. }
             | CliCommand::Version
             | CliCommand::Init
             | CliCommand::Sessions { .. }
