@@ -4,7 +4,8 @@ pub mod alerts;
 pub mod approvals;
 pub mod attention;
 pub mod catchup;
-pub mod browser;
+/// The browser is its own crate, so editing the rest does not rebuild it.
+pub use meccha_browser as browser;
 pub mod autonomy;
 pub mod bench;
 pub mod cli;

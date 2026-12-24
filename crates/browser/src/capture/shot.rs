@@ -1,0 +1,525 @@
+//! `GET /shot`, the visual stagnation tracker, `_active_url` / `_tab_lost_note`, and the `screenshot` action
+//! override.
+
+use super::img::{self, Filter, PngLevel};
+use super::region::{self, Region};
+use super::{blank, focused_page, links, marks, py_float_parse, CaptureState};
+use crate::daemon_state::DaemonState;
+use crate::dispatch::{Request, Response};
+use crate::pyfmt::{py_round_int, py_str};
+use crate::session::Page;
+use crate::traits::{Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Map, Value};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// `STATE_SUBSTEP_TIMEOUT` (`MECCHA_BROWSER_STATE_SUBSTEP_TIMEOUT`, default 2 s):
+/// the bound on `_active_url`.
+pub fn state_substep_timeout() -> Duration {
+    let s = std::env::var("MECCHA_BROWSER_STATE_SUBSTEP_TIMEOUT")
+        .ok()
+        .and_then(|v| py_float_parse(&v))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(2.0);
+    Duration::from_secs_f64(s)
+}
+
+/// `req.query.get(k, '').lower() in ('1', 'true', 'yes')`.
+fn query_flag(req: &Request, k: &str) -> bool {
+    matches!(
+        req.query_get(k).unwrap_or("").to_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// `/shot`'s `scale`: `float(q.get('scale', '1') or 1)` (unparseable is
+/// 1.0), clamped to `[1, 8]` with Python's `max`/`min` (NaN gives 1.0).
+pub fn parse_scale(raw: Option<&str>) -> f64 {
+    let s = match raw {
+        None | Some("") => 1.0,
+        Some(v) => py_float_parse(v).unwrap_or(1.0),
+    };
+    // max(1.0, min(s, 8.0)) with CPython's comparison-based min/max.
+    let m = if 8.0 < s { 8.0 } else { s };
+    if m > 1.0 {
+        m
+    } else {
+        1.0
+    }
+}
+
+/// The bytes with any transparency composited
+/// over white, re-encoded as PNG; unchanged when there is no alpha (JPEG
+/// frames pass through) or when the bytes do not decode.
+pub fn flatten_png(data: Vec<u8>) -> Vec<u8> {
+    flatten_opened(data).0
+}
+
+/// [`flatten_png`], with the picture it decoded when that is still what the
+/// bytes hold, so the caller need not decode them again.
+fn flatten_opened(data: Vec<u8>) -> (Vec<u8>, Option<img::Opened>) {
+    match img::open(&data) {
+        Ok(o) if o.needs_flatten() => (img::encode_png(&o.flatten(), PngLevel::Default), None),
+        o => (data, o.ok()),
+    }
+}
+
+/// Nearest-neighbour resize to
+/// `(max(1, round(w*scale)), max(1, round(h*scale)))`, always saved as PNG;
+/// the original bytes if anything fails.
+pub fn upscale(data: Vec<u8>, scale: f64) -> Vec<u8> {
+    let Ok(o) = img::open(&data) else {
+        return data;
+    };
+    let px = match o.mode {
+        img::Mode::L | img::Mode::I16 => o.luma(),
+        _ if o.needs_flatten() => o.rgba(),
+        _ => o.rgb(),
+    };
+    let w = py_round_int(o.width as f64 * scale).max(1) as u32;
+    let h = py_round_int(o.height as f64 * scale).max(1) as u32;
+    img::encode_png(&img::resize_nearest(&px, w, h), PngLevel::Default)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(D[(b >> 4) as usize] as char);
+        s.push(D[(b & 15) as usize] as char);
+    }
+    s
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    let v = |c: u8| match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => 0,
+    };
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| (v(p[0]) << 4) | v(p[1]))
+        .collect()
+}
+
+/// A 128x80 grayscale fingerprint (Pillow
+/// `convert('L').resize((128, 80), BILINEAR)`) compared with the previous
+/// shot's; changed when more than 0.3% of cells moved by over 12 levels.
+/// `None` (the contract's `{}`, omitted from the body) when the bytes do not
+/// decode, leaving the state untouched. The fingerprint is kept hex-encoded
+/// in `S['visual']['fp']`.
+pub fn visual_track(state: &DaemonState, data: &[u8]) -> Option<Value> {
+    Some(track_opened(state, &img::open(data).ok()?))
+}
+
+/// [`visual_track`] of a decoded picture.
+fn track_opened(state: &DaemonState, o: &img::Opened) -> Value {
+    let fp = img::resample(&o.luma(), 128, 80, Filter::Bilinear).data;
+    let mut v = state.visual.lock().unwrap();
+    let mut changed = true;
+    if let Some(prev) = v.fp.as_deref().map(unhex) {
+        if prev.len() == fp.len() {
+            let moved = prev.iter().zip(&fp).filter(|(a, b)| a.abs_diff(**b) > 12).count();
+            changed = moved as f64 > fp.len() as f64 * 0.003;
+        }
+    }
+    v.fp = Some(hex(&fp));
+    if changed {
+        v.unchanged_shots = 0;
+        v.acts_at_change = v.acts;
+    } else {
+        v.unchanged_shots += 1;
+    }
+    json!({
+        "changed_since_last_shot": changed,
+        "unchanged_shots": v.unchanged_shots,
+        "actions_since_visual_change": v.acts.saturating_sub(v.acts_at_change),
+    })
+}
+
+/// `location.href` of the focused tab, `''` on any
+/// error. The evaluate is bounded (`STATE_SUBSTEP_TIMEOUT`): a renderer
+/// blocked by a manual-mode dialog otherwise hangs it forever.
+pub async fn active_url(page: Option<&Page>) -> String {
+    let Some(page) = page else {
+        return String::new();
+    };
+    let r = page
+        .send_timeout(
+            "Runtime.evaluate",
+            json!({"expression": "location.href", "returnByValue": true}),
+            state_substep_timeout(),
+        )
+        .await;
+    match r {
+        Ok(v) => v
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Set when the page we were driving
+/// vanished (the last page was a real URL and the active tab is now blank,
+/// `about:` or `chrome:`).
+pub fn tab_lost_note(state: &DaemonState, active: &str) -> Option<String> {
+    let last = state.session.lock().unwrap().last_url.clone()?;
+    if !last.is_empty()
+        && last.starts_with("http")
+        && (active.is_empty() || active.starts_with("about:") || active.starts_with("chrome:"))
+    {
+        let shown = if active.is_empty() { "blank" } else { active };
+        return Some(format!(
+            "active tab is now {shown}; last page was {last}. The browser may have restarted — re-navigate before trusting recent actions."
+        ));
+    }
+    None
+}
+
+/// `GET /shot`.
+///
+/// Query: `fresh` (1/true/yes), `clip=x,y,w,h` (viewport CSS px),
+/// `clip_index=N`, `scale=F` (1-8, nearest-neighbour), `quality=N` (1-100,
+/// JPEG for direct captures), `marks` (1/true/yes), `timeout` (bounded_read).
+pub async fn shot(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Response, ActionError> {
+    if state.instance().is_none() {
+        return Ok(Response::json(400, json!({"error": "no session"})));
+    }
+    let links = links(&state);
+    let scale = parse_scale(req.query_get("scale"));
+    let page = focused_page(&state).await;
+    let live = if !query_flag(&req, "fresh") && req.query_get("clip").is_none() && req.query_get("clip_index").is_none()
+    {
+        match &links.frames {
+            Some(f) => f.frame_capture().await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let (mut data, stamp, clip_desc, blank, clip) = match live {
+        Some((data, stamp)) => {
+            let mut blank = blank::is_blank(&data);
+            let mut data = data;
+            if blank {
+                (data, blank) = blank::alt_captures(page.as_ref().ok(), data).await;
+            }
+            (data, Some(stamp), None, blank, None)
+        }
+        None => {
+            let p = page.as_ref().map_err(Clone::clone)?;
+            match region::capture_region(p, &links, &req).await? {
+                Region::Invalid(resp) => return Ok(resp),
+                Region::Captured {
+                    data,
+                    clip_desc,
+                    blank,
+                    clip,
+                } => (data, None, clip_desc, blank, clip),
+            }
+        }
+    };
+    let opened;
+    (data, opened) = flatten_opened(data);
+    // Full-viewport shots feed the stagnation tracker, before upscale/marks
+    // so fingerprints compare like with like; clips are too partial.
+    let visual = match (&clip, &opened) {
+        (Some(_), _) => None,
+        (None, Some(o)) => Some(track_opened(&state, o)),
+        (None, None) => visual_track(&state, &data),
+    };
+    drop(opened);
+    if scale != 1.0 {
+        data = upscale(data, scale);
+    }
+    let mut marks_out = None;
+    if query_flag(&req, "marks") {
+        let p = page.as_ref().map_err(Clone::clone)?;
+        let (d, m) = marks::marks_overlay(p, &links, data, clip).await?;
+        data = d;
+        marks_out = Some(m);
+    }
+    let path = if img::is_jpeg(&data) {
+        &state.paths.shot_jpg
+    } else {
+        &state.paths.shot
+    };
+    let _ = std::fs::create_dir_all(&state.paths.data_dir);
+    std::fs::write(path, &data).map_err(|e| ActionError::new("OSError", e.to_string()))?;
+    let mut out = Map::new();
+    out.insert("ok".into(), Value::Bool(true));
+    out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));
+    out.insert("bytes".into(), json!(data.len()));
+    out.insert("blank_suspected".into(), Value::Bool(blank));
+    if let Some(s) = stamp {
+        out.insert("frame".into(), s);
+    }
+    if let Some(v) = visual {
+        out.insert("visual".into(), v);
+    }
+    if let Some(m) = marks_out {
+        let drawn = m.len();
+        out.insert("marks".into(), Value::Array(m));
+        out.insert("marks_drawn".into(), json!(drawn));
+    }
+    if let Some(c) = clip_desc.filter(|c| !c.is_empty()) {
+        out.insert("clip".into(), Value::String(c));
+    }
+    if scale != 1.0 {
+        out.insert("scale".into(), json!(scale));
+    }
+    let active = active_url(page.as_ref().ok()).await;
+    if active.starts_with("http") {
+        state.session.lock().unwrap().last_url = Some(active);
+    } else if let Some(note) = tab_lost_note(&state, &active) {
+        out.insert("tab_lost".into(), Value::Bool(true));
+        out.insert("note".into(), Value::String(note));
+    }
+    Ok(Response::ok(Value::Object(out)))
+}
+
+// ---------------------------------------------------------------------------
+// The `screenshot` action (the input package override)
+
+/// the `screenshot` action's description (verbatim).
+pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~0.1s) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
+
+/// `time.monotonic_ns()` (CLOCK_MONOTONIC on Linux, as CPython).
+pub fn monotonic_ns() -> u128 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime writes into the timespec we own.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            return ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128;
+        }
+    }
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos()
+}
+
+/// browser-use `FileSystem.sanitize_filename`: the basename; spaces to
+/// hyphens; only `[A-Za-z0-9_\-.()]` and CJK U+4E00-U+9FFF kept in the
+/// name part; hyphen runs collapsed; `-`/`.` stripped from both ends; empty
+/// becomes `file`; the extension lower-cased.
+pub fn sanitize_filename(file_name: &str) -> String {
+    let base = file_name.rsplit('/').next().unwrap_or(file_name);
+    let Some((name, ext)) = base.rsplit_once('.') else {
+        return base.to_string();
+    };
+    let name = name.replace(' ', "-");
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '(' | ')')
+                || ('\u{4e00}'..='\u{9fff}').contains(c)
+        })
+        .collect();
+    let mut collapsed = String::with_capacity(kept.len());
+    for c in kept.chars() {
+        if c == '-' && collapsed.ends_with('-') {
+            continue;
+        }
+        collapsed.push(c);
+    }
+    let trimmed = collapsed.trim_matches(|c| c == '-' || c == '.');
+    let name = if trimmed.is_empty() { "file" } else { trimmed };
+    format!("{name}.{}", ext.to_lowercase())
+}
+
+/// the `screenshot` action: served from the frame store when it has
+/// a frame (a JPEG; an explicit `.png` name is re-encoded as a real PNG),
+/// else captured directly; always persisted under the FileSystem dir, with
+/// a unique auto name (monotonic ns + a call counter) when none is given.
+pub async fn screenshot_action(ctx: &ActionCtx, file_name: Option<String>) -> Result<ActionResult, ActionError> {
+    let live = match &ctx.frames {
+        Some(f) => f.frame_capture().await,
+        None => None,
+    };
+    let mut note = String::new();
+    let wants_png = file_name
+        .as_deref()
+        .is_some_and(|n| !n.is_empty() && n.to_lowercase().ends_with(".png"));
+    let bytes = match live {
+        Some((bytes, stamp)) => {
+            note = format!(
+                " (live frame, {}ms old)",
+                py_str(stamp.get("age_ms").unwrap_or(&Value::Null))
+            );
+            if wants_png {
+                let o = img::open(&bytes).map_err(|e| ActionError::new(e.type_name, e.message))?;
+                img::encode_png(&o.rgb(), PngLevel::Fast)
+            } else {
+                bytes
+            }
+        }
+        None => region::take_screenshot(&ctx.page).await?,
+    };
+    let ext = if img::is_jpeg(&bytes) { "jpg" } else { "png" };
+    let mut name = match file_name.filter(|n| !n.is_empty()) {
+        Some(n) => n,
+        None => {
+            let n = ctx.state.ext::<CaptureState>().shot_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            format!("screenshot_{}_{}.{}", monotonic_ns(), n, ext)
+        }
+    };
+    let lower = name.to_lowercase();
+    if !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
+        name = format!("{name}.{ext}");
+    }
+    let name = sanitize_filename(&name);
+    let path = ctx.file_system_dir.join(&name);
+    let _ = std::fs::create_dir_all(&ctx.file_system_dir);
+    std::fs::write(&path, &bytes).map_err(|e| ActionError::new("OSError", e.to_string()))?;
+    let shown = path.to_string_lossy().into_owned();
+    Ok(ActionResult {
+        extracted_content: Some(format!("Screenshot saved to {shown}{note}")),
+        long_term_memory: Some(format!("Screenshot saved to {name}. Full path: {shown}")),
+        attachments: vec![shown],
+        ..Default::default()
+    })
+}
+
+/// The `screenshot` registry action (replaces the browser-use built-in in
+/// its slot); the input package/the control package register it.
+pub struct ScreenshotAction;
+
+const SCREENSHOT_PARAMS: &[ParamSpec] = &[ParamSpec {
+    name: "file_name",
+    kind: ParamKind::Str,
+    optional: true,
+    default: Some("null"),
+    description: "",
+}];
+
+impl Action for ScreenshotAction {
+    fn name(&self) -> &'static str {
+        "screenshot"
+    }
+    fn description(&self) -> &'static str {
+        SCREENSHOT_DESCRIPTION
+    }
+    fn params(&self) -> &'static [ParamSpec] {
+        SCREENSHOT_PARAMS
+    }
+    fn run<'a>(
+        &'a self,
+        ctx: &'a ActionCtx,
+        params: Map<String, Value>,
+    ) -> BoxFuture<'a, Result<ActionResult, ActionError>> {
+        Box::pin(async move {
+            let file_name = match params.get("file_name") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(other) => return Err(ActionError::value(format!("file_name must be a string, got {other}"))),
+            };
+            screenshot_action(ctx, file_name).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::LaunchConfig;
+    use img::{encode_png, Pixels};
+
+    #[test]
+    fn scale_parsing_follows_python() {
+        assert_eq!(parse_scale(None), 1.0);
+        assert_eq!(parse_scale(Some("")), 1.0);
+        assert_eq!(parse_scale(Some("3")), 3.0);
+        assert_eq!(parse_scale(Some("0.5")), 1.0);
+        assert_eq!(parse_scale(Some("20")), 8.0);
+        assert_eq!(parse_scale(Some("abc")), 1.0);
+        assert_eq!(parse_scale(Some("nan")), 1.0);
+        assert_eq!(parse_scale(Some("inf")), 8.0);
+    }
+
+    #[test]
+    fn sanitize_filename_matches_browser_use() {
+        assert_eq!(sanitize_filename("before.png"), "before.png");
+        assert_eq!(sanitize_filename("../x/My Shot!!.PNG"), "My-Shot.png");
+        assert_eq!(sanitize_filename("a -- b.jpg"), "a-b.jpg");
+        assert_eq!(sanitize_filename("...png"), "file.png");
+        assert_eq!(sanitize_filename("noext"), "noext");
+        assert_eq!(sanitize_filename("截图.png"), "截图.png");
+        assert_eq!(sanitize_filename("-.x(1).JPeG"), "x(1).jpeg");
+    }
+
+    #[test]
+    fn flatten_and_upscale() {
+        let clear = Pixels::filled(4, 2, &[0, 0, 0, 0]);
+        let flat = flatten_png(encode_png(&clear, PngLevel::Fast));
+        let o = img::open(&flat).unwrap();
+        assert_eq!(o.mode, img::Mode::Rgb);
+        assert!(o.rgb().data.iter().all(|v| *v == 255), "alpha over white, not black");
+        let rgb = encode_png(&Pixels::filled(4, 2, &[1, 2, 3]), PngLevel::Fast);
+        assert_eq!(flatten_png(rgb.clone()), rgb, "no alpha: bytes untouched");
+        assert_eq!(flatten_png(b"junk".to_vec()), b"junk".to_vec());
+        let up = img::open(&upscale(rgb, 2.5)).unwrap();
+        assert_eq!((up.width, up.height), (10, 5));
+        assert_eq!(upscale(b"junk".to_vec(), 3.0), b"junk".to_vec());
+    }
+
+    #[test]
+    fn visual_tracker_counts_unchanged_shots_and_actions() {
+        let st = DaemonState::for_config(LaunchConfig::default());
+        let white = encode_png(&Pixels::filled(1280, 800, &[255, 255, 255]), PngLevel::Fast);
+        let v = visual_track(&st, &white).unwrap();
+        assert_eq!(v["changed_since_last_shot"], true);
+        st.visual.lock().unwrap().acts += 3;
+        let v = visual_track(&st, &white).unwrap();
+        assert_eq!(
+            v,
+            json!({"changed_since_last_shot": false, "unchanged_shots": 1, "actions_since_visual_change": 3})
+        );
+        // A one-line text change: a 300x16 dark strip.
+        let mut p = Pixels::filled(1280, 800, &[255, 255, 255]);
+        for y in 8..24 {
+            for x in 8..308 {
+                let i = (y * 1280 + x) * 3;
+                p.data[i..i + 3].copy_from_slice(&[0, 0, 0]);
+            }
+        }
+        let v = visual_track(&st, &encode_png(&p, PngLevel::Fast)).unwrap();
+        assert_eq!(
+            v,
+            json!({"changed_since_last_shot": true, "unchanged_shots": 0, "actions_since_visual_change": 0})
+        );
+        assert!(visual_track(&st, b"junk").is_none());
+        assert_eq!(
+            st.visual.lock().unwrap().unchanged_shots,
+            0,
+            "undecodable leaves state alone"
+        );
+    }
+
+    #[test]
+    fn tab_lost_note_text() {
+        let st = DaemonState::for_config(LaunchConfig::default());
+        assert_eq!(tab_lost_note(&st, ""), None);
+        st.session.lock().unwrap().last_url = Some("https://example.com/".into());
+        assert_eq!(
+            tab_lost_note(&st, "about:blank").unwrap(),
+            "active tab is now about:blank; last page was https://example.com/. The browser may have restarted — re-navigate before trusting recent actions."
+        );
+        assert!(tab_lost_note(&st, "").unwrap().starts_with("active tab is now blank;"));
+        assert_eq!(tab_lost_note(&st, "file:///x"), None);
+    }
+
+    #[test]
+    fn monotonic_ns_increases() {
+        let a = monotonic_ns();
+        let b = monotonic_ns();
+        assert!(b >= a && a > 0);
+    }
+}

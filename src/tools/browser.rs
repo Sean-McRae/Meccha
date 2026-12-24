@@ -171,6 +171,7 @@ pub fn wire(_w: &Wiring) {}
 /// The process-wide hub over [`Browser::global`].
 pub fn hub() -> Arc<Hub> {
     HUB.get_or_init(|| {
+        crate::browser::host::on_capture(crate::security::browser_capture);
         let state = DaemonState::new(Browser::global());
         wire(&state.ext::<Wiring>());
         Hub::new(state)

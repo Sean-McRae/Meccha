@@ -4,7 +4,7 @@ Meccha is licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE)
 
 ## browser-use
 
-Parts of `src/browser/` are derived from [browser-use](https://github.com/browser-use/browser-use) 0.13.11: the page serializer, the built-in actions and their descriptions, and several page scripts.
+Parts of `crates/browser/src/` are derived from [browser-use](https://github.com/browser-use/browser-use) 0.13.11: the page serializer, the built-in actions and their descriptions, and several page scripts.
 
 ```text
 MIT License
@@ -32,4 +32,4 @@ SOFTWARE.
 
 ## Aileron
 
-`src/browser/capture/aileron_subset.ttf` is a subset of the Aileron typeface by Sora Sagano, dedicated to the public domain (CC0 1.0).
+`crates/browser/src/capture/aileron_subset.ttf` is a subset of the Aileron typeface by Sora Sagano, dedicated to the public domain (CC0 1.0).

@@ -481,20 +481,7 @@ pub struct ResolvedProvider {
     pub source: String,
 }
 
-pub fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub fn config_dir() -> PathBuf {
-    if let Ok(custom) = env::var("MECCHA_CONFIG_DIR") {
-        if !custom.trim().is_empty() {
-            return PathBuf::from(custom);
-        }
-    }
-    dirs::config_dir()
-        .unwrap_or_else(|| home_dir().join(".config"))
-        .join(APP_NAME)
-}
+pub use meccha_browser::host::{config_dir, home_dir};
 
 pub fn config_file() -> PathBuf {
     config_dir().join("config.json")

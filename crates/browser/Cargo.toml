@@ -1,0 +1,53 @@
+[package]
+name = "meccha-browser"
+description = "The browser behind Meccha's Browser tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# The daemon and fixtures its tests share with the tool's tests in meccha.
+testkit = []
+
+[dependencies]
+ab_glyph = { version = "=0.2.33", default-features = false, features = ["std"] }
+base64 = "=0.22.1"
+blake2 = "=0.10.6"
+bytes = "=1.10.0"
+chrono = { version = "=0.4.39", features = ["serde"] }
+dirs = "=5.0.1"
+encoding_rs = "=0.8.35"
+futures-util = "=0.3.31"
+httparse = "=1.10.1"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+indexmap = { version = "=2.7.0", features = ["serde"] }
+libc = "=0.2.192"
+log = "=0.4.35"
+miniz_oxide = "=0.9.1"
+png = "=0.18.1"
+rand = "=0.10.5"
+regex = "=1.11.1"
+reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ring = { version = "=0.17.14", default-features = false }
+# The sandboxed JavaScript policy of the frame-speed loop.
+rquickjs = { version = "=0.15.0", features = ["std"] }
+# 0.8.0: the last release whose regex requirement fits the regex pin.
+rxing = { version = "=0.8.0", default-features = false }
+serde = { version = "=1.0.217", features = ["derive"] }
+# unbounded_depth: deep documents nest past the default 128 levels; cdp.rs
+# bounds depth itself. preserve_order: JSON key order is part of the contract.
+serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
+sha1 = "=0.10.6"
+thiserror = "=2.0.9"
+tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "io-std", "signal", "time", "sync", "net"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+url = "=2.5.9"
+uuid = { version = "=1.11.0", features = ["v4", "serde"] }
+walkdir = "=2.5.0"
+webpki-roots = "=0.26.11"
+
+[dev-dependencies]
+tempfile = "=3.15.0"
+# The self-signed HTTPS fixture server.
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
