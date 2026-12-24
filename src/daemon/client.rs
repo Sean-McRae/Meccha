@@ -43,8 +43,17 @@ pub fn running(state_dir: &Path) -> bool {
 /// Submit a mission to the running daemon (API for `/mission`). Returns
 /// the mission record as JSON.
 pub fn submit(state_dir: &Path, spec: &MissionSpec) -> Result<Value> {
+    submit_with_token(state_dir, spec, None)
+}
+
+/// Submit with a one-time token for bypass mode (see
+/// `security::daemon_guard`).
+pub fn submit_with_token(state_dir: &Path, spec: &MissionSpec, token: Option<&str>) -> Result<Value> {
     let mut body = serde_json::to_value(spec)?;
     body["op"] = json!("submit");
+    if let Some(token) = token {
+        body["token"] = json!(token);
+    }
     let answer = request(state_dir, &body)?;
     Ok(answer["mission"].clone())
 }

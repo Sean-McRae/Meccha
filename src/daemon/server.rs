@@ -816,28 +816,52 @@ impl Daemon {
         self.subscribers.lock().unwrap().retain(|tx| tx.send(line.clone()).is_ok());
     }
 
-    async fn handle(self: &Arc<Self>, request: Value) -> Value {
+    async fn handle(self: &Arc<Self>, request: Value, peer: &crate::security::daemon_guard::Peer) -> Value {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         let id = request.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let err = |e: anyhow::Error| json!({"ok": false, "error": format!("{e:#}")});
         match op {
             "ping" => json!({"ok": true, "pid": std::process::id(), "version": crate::config::VERSION}),
             "status" => self.status_json(),
-            "submit" => match serde_json::from_value::<MissionSpec>(request.clone()) {
-                Ok(spec) => match self.submit(spec) {
-                    Ok(record) => json!({"ok": true, "mission": record}),
-                    Err(e) => err(e),
-                },
-                Err(e) => json!({"ok": false, "error": format!("bad submit request: {e}")}),
-            },
+            "submit" => {
+                // The mode ceiling (U13): bypass needs the user's own say.
+                let bypass_configured = self.config.permission_mode == crate::config::PermissionMode::BypassPermissions;
+                if let Err(refused) = crate::security::daemon_guard::check_submit(&request, peer, bypass_configured, self.config.allow_socket_bypass, &self.state_dir) {
+                    crate::security::audit::record("daemon-refused", "submit", &peer.describe(), &refused);
+                    return json!({"ok": false, "error": refused});
+                }
+                match serde_json::from_value::<MissionSpec>(request.clone()) {
+                    Ok(spec) => {
+                        if spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions) {
+                            crate::security::audit::record("bypass-mission", "submit", &peer.describe(), &spec.goal);
+                        }
+                        match self.submit(spec) {
+                            Ok(record) => json!({"ok": true, "mission": record}),
+                            Err(e) => err(e),
+                        }
+                    }
+                    Err(e) => json!({"ok": false, "error": format!("bad submit request: {e}")}),
+                }
+            }
             "steer" => {
                 let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-                self.steer(&id, text).map(|_| json!({"ok": true})).unwrap_or_else(err)
+                // A steer from an agent's shell is not the human's voice.
+                let text = crate::security::daemon_guard::tag_steer(text, peer);
+                self.steer(&id, &text).map(|_| json!({"ok": true})).unwrap_or_else(err)
+            }
+            "freeze" => {
+                let ids: Vec<String> = self.missions().into_iter().filter(|m| !matches!(m.status, Status::Done | Status::Stopped)).map(|m| m.id).collect();
+                for id in &ids {
+                    let _ = self.stop(id);
+                }
+                crate::security::audit::record("daemon-freeze", "freeze", &peer.describe(), &format!("{} missions stopped", ids.len()));
+                json!({"ok": true, "stopped": ids.len()})
             }
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "records" => json!({"ok": true, "records": self.records()}),
             "shutdown" => {
+                crate::security::audit::record("daemon-shutdown", "shutdown", &peer.describe(), "");
                 self.shutdown.notify_waiters();
                 self.shutdown.notify_one();
                 json!({"ok": true})
@@ -847,9 +871,20 @@ impl Daemon {
     }
 
     async fn serve_connection(self: Arc<Self>, stream: tokio::net::UnixStream) {
+        // Only this user's processes may talk to the daemon (V9, U13).
+        let peer = crate::security::daemon_guard::Peer::of(&stream);
+        if !peer.same_user() {
+            crate::security::audit::record("daemon-refused", "connect", &format!("uid {:?}", peer.uid), "another user's process");
+            return;
+        }
+        let limit = crate::security::daemon_guard::RateLimit::new(120, Duration::from_secs(10));
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if !limit.allow() {
+                let _ = write.write_all(b"{\"ok\":false,\"error\":\"too many requests; slow down\"}\n").await;
+                continue;
+            }
             let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
                 let _ = write.write_all(b"{\"ok\":false,\"error\":\"not JSON\"}\n").await;
                 continue;
@@ -866,7 +901,7 @@ impl Daemon {
                 }
                 return;
             }
-            let response = self.handle(request).await;
+            let response = self.handle(request, &peer).await;
             if write.write_all(format!("{response}\n").as_bytes()).await.is_err() {
                 return;
             }
@@ -953,7 +988,13 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         plugin_dirs: Vec::new(),
         mcp_configs: Vec::new(),
         bare: false,
+        // The daemon never asks: a folder not trusted runs restricted.
+        trust: None,
     });
+    if !loaded.restricted.is_empty() {
+        log::warn!("{} is not trusted: its {} are ignored (meccha trust {})", cwd.display(), loaded.restricted.join(", "), cwd.display());
+        crate::security::audit::record("restricted", "daemon", &cwd.display().to_string(), &loaded.restricted.join(", "));
+    }
     let mcp = Arc::new(crate::mcp::McpManager::connect_all(&loaded.mcp_servers, cwd).await);
     loaded.warnings.extend(mcp.warnings.clone());
     // The configured model; the record's pin is applied by the caller.
@@ -983,6 +1024,8 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
     provider.retry.max_retries = Some(config.provider_retries);
     super::breaker::enforce(&resolved.config.base_url, config.breaker_threshold, config.breaker_cooldown_secs);
     let agents = loaded.agents.clone();
+    // Which subagent types only read in this folder, from their definitions.
+    crate::permissions::set_read_only_agents(cwd, &agents.values().cloned().collect::<Vec<_>>());
     Ok(Arc::new(Runtime {
         provider,
         provider_source: resolved.source.clone(),
@@ -1018,6 +1061,9 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
 pub async fn serve() -> Result<i32> {
     let state_dir = super::state_dir();
     std::fs::create_dir_all(&state_dir)?;
+    // Only this user can reach the socket and the missions' records (U13).
+    crate::security::paths::make_private(&state_dir);
+    crate::security::init(&crate::config::config_dir());
     let app = crate::config::load_app_config().unwrap_or_default();
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     crate::swarm::prepare(&resolved.config, &resolved.config.model);

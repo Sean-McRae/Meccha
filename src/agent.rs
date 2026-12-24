@@ -858,6 +858,9 @@ impl Agent {
                 (Some(request), false) => format!("<steer>\n{request}\n</steer>"),
                 (None, _) => format!("<steer>\n{trimmed}\n</steer>"),
             };
+            if self.depth == 0 {
+                self.state.security.note_user(trimmed);
+            }
             let message = Message::user_text(body);
             self.messages.push(message.clone());
             self.persist_message(&message);
@@ -1369,6 +1372,50 @@ impl Agent {
             }
             _ => {}
         }
+        // The security layer (src/security): a changed MCP tool definition
+        // and provenance-aware egress turn an allowed call into a question
+        // (or, with nobody there, a held step while the mission goes on).
+        let mut egress_ask: Option<crate::security::EgressAsk> = None;
+        let mut pin_changed = false;
+        // A folder the user has not trusted is untrusted content itself.
+        if !self.runtime.loaded.restricted.is_empty() && !self.state.memory.tainted() {
+            self.state.memory.taint();
+            self.state.security.note_untrusted(&format!("repo:{}", self.runtime.cwd.display()), "");
+        }
+        if !matches!(decision, Decision::Deny(_)) {
+            if let Some(reason) = crate::security::mcp_pin::changed(name).filter(|_| self.permissions.current_mode() != PermissionMode::BypassPermissions) {
+                pin_changed = true;
+                decision = Decision::Ask(reason);
+            }
+            let unattended = self.unattended_mission();
+            if let Some(ask) = crate::security::egress_gate(&self.permissions, &self.state, name, &input, unattended).await {
+                crate::security::prepare_grant(name, &input, &ask);
+                crate::security::audit::record("egress-ask", name, &ask.host, &ask.reason);
+                decision = match decision {
+                    Decision::Ask(reason) if !reason.ends_with("requires approval") => Decision::Ask(format!("{reason}; {}", ask.reason)),
+                    _ => Decision::Ask(ask.reason.clone()),
+                };
+                if unattended {
+                    if self.reviewer_releases(name, &input, &ask.reason, false).await {
+                        crate::security::approved(&self.permissions, name, &input, &ask, false);
+                        decision = Decision::Allow;
+                    } else if let Some(text) = self.hold_for_user(name, &input, &ask.reason) {
+                        return PreparedCall {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            input,
+                            pre_outcome: Some(ToolOutcome::err(text)),
+                            context: pre_context,
+                            announced: false,
+                            stops_turn: false,
+                        };
+                    }
+                }
+                if matches!(decision, Decision::Ask(_)) {
+                    egress_ask = Some(ask);
+                }
+            }
+        }
         if !matches!(decision, Decision::Deny(_)) {
             if let Some(text) = self.hold_if_beyond_authority(name, &input, &decision) {
                 return PreparedCall {
@@ -1412,9 +1459,18 @@ impl Agent {
                     stops_turn: false,
                 };
                 if !self.interactive && self.state.daemon.in_daemon() {
+                    // The optional quarantined reviewer may release a
+                    // low-risk step (security::reviewer).
+                    if self.reviewer_releases(name, &input, &reason, false).await {
+                        if let Some(ask) = &egress_ask {
+                            crate::security::approved(&self.permissions, name, &input, ask, false);
+                        }
+                        return call(None, input, pre_context);
+                    }
                     // Unattended daemon agent: hold it for the human.
                     let mission = self.state.daemon.mission_id.lock().unwrap().clone();
-                    let text = crate::daemon::held::hold(&self.session_dir, &self.session_id, mission.as_deref(), name, &input, &reason);
+                    let sources = self.state.security.sources();
+                    let text = crate::daemon::held::hold_with_sources(&self.session_dir, &self.session_id, mission.as_deref(), name, &input, &reason, &sources);
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
                 if !self.interactive {
@@ -1473,6 +1529,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     _ => self.prompter.ask_permission(name, &input, &reason),
                 };
                 event_tx(tx, AgentEvent::PromptActive(false));
+                let choice_always = matches!(choice, PermissionChoice::AllowAlways);
                 let mut prepared = match choice {
                     PermissionChoice::Allow => call(None, input, pre_context),
                     PermissionChoice::AllowAlways if name == "ExitPlanMode" => {
@@ -1505,6 +1562,17 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         stopped
                     }
                 };
+                // An approved egress ask lets the fetch through (and with
+                // "don't ask again", grants the host); an approved changed
+                // MCP tool is pinned as it is now.
+                if prepared.pre_outcome.is_none() {
+                    if let Some(ask) = &egress_ask {
+                        crate::security::approved(&self.permissions, name, &prepared.input, ask, choice_always);
+                    }
+                    if pin_changed {
+                        crate::security::mcp_pin::accept(name, None);
+                    }
+                }
                 prepared.announced = true;
                 prepared
             }
@@ -1539,6 +1607,40 @@ Do not retry this call or a variant that changes the same things; use an allowed
         }
         let permissions = self.permissions.clone();
         let reason = crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p))?;
+        self.hold_for_user(name, input, &reason)
+    }
+
+    /// A live mission nobody is attending.
+    fn unattended_mission(&self) -> bool {
+        let guard = self.state.mission.lock().unwrap();
+        guard.as_ref().filter(|m| m.is_live()).is_some_and(|mission| self.runtime.unattended || mission.ext.unattended)
+    }
+
+    /// The optional quarantined reviewer (U12) releases a low-risk held
+    /// step: it sees only the user's messages, the mission goal and the
+    /// action, never what the agent read. Off unless the user enabled it.
+    async fn reviewer_releases(&self, name: &str, input: &Value, reason: &str, external: bool) -> bool {
+        let config = crate::security::settings().reviewer;
+        if !config.enabled || !crate::security::reviewer::may_review(external, reason) {
+            return false;
+        }
+        let goal = self.state.mission.lock().unwrap().as_ref().map(|m| m.goal.clone()).unwrap_or_default();
+        let proposal = crate::security::reviewer::Proposal {
+            tool: name.to_string(),
+            target: crate::permissions::permission_target_full(name, input),
+            reason: reason.to_string(),
+        };
+        let model = config.model.clone().or_else(|| self.runtime.small_model.clone()).unwrap_or_else(|| self.model.clone());
+        let verdict = crate::security::reviewer::review(&self.runtime.provider, &model, &self.state.security.user_text(), &goal, &proposal).await;
+        crate::security::audit::record(if verdict.release { "reviewer-released" } else { "reviewer-held" }, name, &proposal.target, &verdict.why);
+        verdict.release
+    }
+
+    /// Queue a call for the user during a live mission (the held-actions
+    /// queue and the ledger) and return the tool result the agent sees.
+    fn hold_for_user(&self, name: &str, input: &Value, reason: &str) -> Option<String> {
+        self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live())?;
+        let reason = reason.to_string();
         let root = self.root_session_dir();
         let already = self
             .state
@@ -1552,7 +1654,8 @@ Do not retry this call or a variant that changes the same things; use an allowed
             None => {
                 let mission_id = self.state.daemon.mission_id.lock().unwrap().clone();
                 let before: Vec<String> = crate::daemon::held::pending(&root).into_iter().map(|h| h.id).collect();
-                let _ = crate::daemon::held::hold(&root, &self.session_id, mission_id.as_deref(), name, input, &reason);
+                let sources = self.state.security.sources();
+                let _ = crate::daemon::held::hold_with_sources(&root, &self.session_id, mission_id.as_deref(), name, input, &reason, &sources);
                 crate::daemon::held::pending(&root).into_iter().map(|h| h.id).find(|id| !before.contains(id)).unwrap_or_else(|| "held".to_string())
             }
         };
@@ -1677,7 +1780,13 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 .output
                 .push_str(&format!("\n\nHook context: {context}"));
         }
-        self.observe_call(prepared, &outcome);
+        // Third-party content reaches the model tagged with where it came
+        // from (U14, advisory; enforcement is the egress gate's).
+        if let Some(source) = self.observe_call(prepared, &outcome) {
+            if crate::security::settings().tags_on() && crate::security::provenance::tags(&prepared.name) && !outcome.output.is_empty() {
+                outcome.output = crate::security::provenance::envelope(&source, &prepared.id, &outcome.output);
+            }
+        }
         // One giant output must not blow the window: keep a preview inline
         // and the full text in a file the model can page through.
         let limit = crate::compaction::inline_output_limit(self.runtime.context_window);
@@ -1706,7 +1815,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
     /// be confirmed, and during a live mission account for it in the
     /// measured-progress record. Content from outside the workspace (other
     /// than Meccha's own scratch and session files) is untrusted.
-    fn observe_call(&self, prepared: &PreparedCall, outcome: &ToolOutcome) {
+    fn observe_call(&self, prepared: &PreparedCall, outcome: &ToolOutcome) -> Option<String> {
         let cwd = &self.runtime.cwd;
         let permissions = self.permissions.clone();
         let session_dir = self.session_dir.clone();
@@ -1727,11 +1836,15 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 }
             }
         }
-        // One taint for the session, shared with the memory layer.
-        if observation.untrusted {
+        // One taint for the session, shared with the memory layer; what the
+        // source said is what the egress gate counts as "shown".
+        let source = observation.untrusted.then(|| crate::security::source_label(&prepared.name, &prepared.input, &observation.source));
+        if let Some(source) = &source {
             self.state.memory.taint();
+            self.state.security.note_untrusted(source, &outcome.output);
         }
         self.state.observations.lock().unwrap().record(observation);
+        source
     }
 
     /// Check the URLs and quotes a final answer cites against everything
@@ -2214,6 +2327,23 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.emit_tx(tx, AgentEvent::Result(result.clone()));
             self.event_tx = None;
             return result;
+        }
+        // What the user typed is what the egress gate counts as theirs
+        // (a URL they gave may be fetched; their words are the charter the
+        // quarantined reviewer sees). A resumed session's earlier prompts too.
+        if self.depth == 0 {
+            if self.state.security.user_text().is_empty() {
+                for message in self.messages.iter().filter(|m| m.role == "user") {
+                    for block in &message.content {
+                        if let Block::Text { text } = block {
+                            if !text.trim_start().starts_with('<') {
+                                self.state.security.note_user(text);
+                            }
+                        }
+                    }
+                }
+            }
+            self.state.security.note_user(prompt);
         }
         let mut effective_prompt = prompt.to_string();
         for context in &prompt_hook.additional_context {

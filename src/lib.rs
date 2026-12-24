@@ -28,6 +28,7 @@ pub mod render;
 pub mod research;
 pub mod runtime;
 pub mod schema;
+pub mod security;
 pub mod select;
 pub mod shell;
 pub mod shift;

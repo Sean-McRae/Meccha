@@ -428,6 +428,7 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 .current_dir(&ctx.cwd)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
+                .envs(crate::security::shell_env(command, &ctx.cwd))
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log_file))
                 .stderr(Stdio::from(stderr_file))
@@ -544,6 +545,9 @@ pub async fn run_bash(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .current_dir(&ctx.cwd)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
+        // Read-only runs neutralize repository config that runs programs;
+        // the canary rides along (security::shell_env).
+        .envs(crate::security::shell_env(command, &ctx.cwd))
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))

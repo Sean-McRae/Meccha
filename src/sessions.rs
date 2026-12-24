@@ -144,9 +144,51 @@ pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{}", serde_json::to_string(record)?)?;
+    let mut file = private_append(path)?;
+    writeln!(file, "{}", record_line(record)?)?;
     Ok(())
+}
+
+/// Open a transcript for appending, readable by this user only (V7).
+fn private_append(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let new = !path.exists();
+    let file = options.open(path)?;
+    if new {
+        crate::security::paths::make_private(path);
+        // Meccha's own folders up to its config dir (never a workspace a
+        // log happens to sit in).
+        let config = crate::config::config_dir();
+        for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&config) && *d != config.as_path()) {
+            crate::security::paths::make_private(dir);
+        }
+    }
+    Ok(file)
+}
+
+/// One transcript line, with secrets replaced by their stand-ins (U5).
+fn record_line(record: &SessionRecord) -> Result<String> {
+    let line = serde_json::to_string(record)?;
+    if !crate::security::settings().redact_on() {
+        return Ok(line);
+    }
+    let value: serde_json::Value = serde_json::from_str(&line)?;
+    let redacted = crate::security::secrets::redact_value(&value);
+    if redacted == value {
+        return Ok(line);
+    }
+    // Back through the type, so the line keeps its field order (readers
+    // scan for `{"type":"message"` prefixes).
+    Ok(serde_json::from_value::<SessionRecord>(redacted.clone())
+        .ok()
+        .and_then(|r| serde_json::to_string(&r).ok())
+        .unwrap_or_else(|| redacted.to_string()))
 }
 
 /// The live history in a message log (streamed; a snapshot resets it), with
@@ -265,11 +307,7 @@ impl SessionStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("creating session {}", path.display()))?;
+        let mut file = private_append(&path).with_context(|| format!("creating session {}", path.display()))?;
         writeln!(
             file,
             "{}",
@@ -403,12 +441,8 @@ impl SessionStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .with_context(|| format!("opening session {}", self.path.display()))?;
-        writeln!(file, "{}", serde_json::to_string(record)?)?;
+        let mut file = private_append(&self.path).with_context(|| format!("opening session {}", self.path.display()))?;
+        writeln!(file, "{}", record_line(record)?)?;
         Ok(())
     }
 
@@ -740,6 +774,21 @@ pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn v7_transcripts_are_private_and_keep_stand_ins_not_secrets() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().unwrap();
+        let value = crate::security::secrets::unique("v7log");
+        crate::security::secrets::register("V7_LOG_TOKEN", &value, "environment");
+        let path = dir.path().join("transcript.jsonl");
+        let record = SessionRecord::Message { message: Message::user_text(format!("the token is {value}")), timestamp: "t".into() };
+        append_log_record(&path, &record).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&value) && text.contains("‹secret:V7_LOG_TOKEN"), "{text}");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn round_trip_session_and_fork() {

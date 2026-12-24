@@ -100,6 +100,9 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
     let app: AppConfigFile = load_app_config().unwrap_or_default();
 
     let interactive = runs_interactive(cli);
+    // The security layer: the user's own settings, the secret registry,
+    // the canary and the audit log (see `security`).
+    meccha::security::init(&meccha::config::config_dir());
 
     let mut sources = match &cli.setting_sources {
         Some(value) => SettingSources::parse(value)?,
@@ -112,6 +115,7 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
             local: false,
         };
     }
+    let trust = decide_trust(cli, &cwd, interactive && start_session);
     let mut loaded = load_context(&LoadOptions {
         cwd: cwd.clone(),
         add_dirs: add_dirs.clone(),
@@ -121,7 +125,16 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
         plugin_dirs,
         mcp_configs: cli.mcp_configs.clone(),
         bare: cli.bare,
+        trust,
     });
+    if !loaded.restricted.is_empty() {
+        // The remedy names the command that works where the user is: the
+        // slash command in a session, `meccha trust` (this folder) outside.
+        let remedy = if interactive { "/security trust".to_string() } else { "meccha trust".to_string() };
+        loaded.warnings.push(format!("Restricted folder: its {} are ignored until you trust it · {remedy}", join_list(&loaded.restricted)));
+    }
+    // Which subagent types only read, from their resolved definitions.
+    meccha::permissions::set_read_only_agents(&cwd, &loaded.agents.values().cloned().collect::<Vec<_>>());
     let mcp = Arc::new(McpManager::connect_all(&loaded.mcp_servers, &cwd).await);
     loaded.warnings.extend(mcp.warnings.clone());
 
@@ -352,6 +365,103 @@ async fn prepare(cli: &Cli, start_session: bool) -> Result<Prepared> {
 /// one-shot run: `meccha` and `meccha "first prompt"` open a session (the
 /// prompt becomes its first turn); `-p`, piped stdin, redirected stdout, or
 /// stream-json input answer once and exit.
+/// Whether this folder's own control files take effect (U1): the user's
+/// `--trust-project`, their answer in the trust dialog, or the trust store.
+fn decide_trust(cli: &Cli, cwd: &Path, can_ask: bool) -> Option<bool> {
+    use meccha::security::trust;
+    if cli.bare {
+        return Some(true);
+    }
+    let config = meccha::config::config_dir();
+    if cli.trust_project {
+        let _ = trust::trust(&config, cwd);
+        return Some(true);
+    }
+    let state = trust::state(&config, cwd);
+    if !state.restricted() || !can_ask {
+        return None;
+    }
+    let color = cli_out::stdout_color(cli.no_color);
+    match trust::ask(cwd, &state, color) {
+        Some(true) => {
+            if let Err(err) = trust::trust(&config, cwd) {
+                eprintln!("could not record trust: {err}");
+            }
+            Some(true)
+        }
+        Some(false) => Some(false),
+        None => None,
+    }
+}
+
+/// `meccha trust [DIR] [--revoke] [--list]`.
+fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: bool) -> Result<i32> {
+    use meccha::security::trust;
+    let config = meccha::config::config_dir();
+    if list {
+        let store = trust::load(&config);
+        if store.folders.is_empty() {
+            println!("{}", cli_out::muted("  No trusted folders", color));
+        }
+        for (folder, entry) in &store.folders {
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, folder, None, &entry.trusted_at, color));
+        }
+        return Ok(0);
+    }
+    let dir = match dir {
+        Some(dir) => resolve_user_path(&dir.to_string_lossy(), &std::env::current_dir()?),
+        None => resolve_cwd(cli)?,
+    };
+    if !dir.is_dir() {
+        return Err(anyhow!("{} is not a folder", dir.display()));
+    }
+    if revoke {
+        let removed = trust::revoke(&config, &dir)?;
+        let line = if removed { format!("Stopped trusting {}", dir.display()) } else { format!("{} was not trusted", dir.display()) };
+        print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
+        return Ok(0);
+    }
+    trust::trust(&config, &dir)?;
+    let files = trust::ignored_summary(&dir);
+    print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Trusted {}", dir.display()), None, &format!("{} control files", files.len()), color));
+    println!("{}", cli_out::muted("  Its settings, hooks, MCP servers and agents load from now on · a change to them asks again", color));
+    Ok(0)
+}
+
+/// `meccha audit [--verify] [-n N] [--json]`.
+fn run_audit(verify: bool, lines: usize, json_out: bool, color: bool) -> Result<i32> {
+    use meccha::security::audit;
+    let dir = meccha::config::config_dir().join("audit");
+    if verify {
+        return match audit::verify(&dir) {
+            Ok(count) => {
+                print!("{}", cli_out::check_row(cli_out::Check::Ok, "Audit log intact", None, &format!("{count} events"), color));
+                Ok(0)
+            }
+            Err(problem) => {
+                print!("{}", cli_out::check_row(cli_out::Check::Fail, "Audit log was changed", None, &problem, color));
+                Ok(1)
+            }
+        };
+    }
+    let records = audit::recent(&dir, lines);
+    if json_out {
+        print_json(&Value::Array(records));
+        return Ok(0);
+    }
+    if records.is_empty() {
+        println!("{}", cli_out::muted("  No security events yet", color));
+    }
+    for record in records {
+        let field = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let when: String = field("ts").chars().take(19).collect::<String>().replace('T', " ");
+        let target = field("target");
+        let detail = if target.is_empty() { field("detail") } else { format!("{} · {}", target, field("detail")) };
+        println!("  {}  {}  {}  {}", cli_out::muted(&when, color), field("kind"), field("subject"), cli_out::muted(&detail, color));
+    }
+    Ok(0)
+}
+
 fn runs_interactive(cli: &Cli) -> bool {
     !cli.print
         && cli.input_format == InputFormat::Text
@@ -1465,6 +1575,13 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
             print!("{}", cli_out::check_row(cli_out::Check::Ok, "Mission stopped", None, &id.chars().take(8).collect::<String>(), color));
             Ok(0)
         }
+        DaemonAction::Freeze => {
+            let answer = client::request(&state_dir, &json!({"op": "freeze"})).map_err(|_| not_running())?;
+            let stopped = answer.get("stopped").and_then(Value::as_u64).unwrap_or(0);
+            print!("{}", cli_out::check_row(cli_out::Check::Ok, "Missions frozen", None, &format!("{stopped} stopped"), color));
+            println!("{}", cli_out::muted("  Each stays stopped until you resume it · meccha daemon resume <id>", color));
+            Ok(0)
+        }
         DaemonAction::Resume { id } => {
             let id = resolve_mission_id(&state_dir, &id).map_err(|e| if client::running(&state_dir) { e } else { not_running() })?;
             client::request(&state_dir, &json!({"op": "resume", "id": id}))?;
@@ -1479,7 +1596,13 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     let state_dir = meccha::daemon::state_dir();
     let (_, started) = client::start(&state_dir)?;
     let spec = meccha::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true };
-    let mission = client::submit(&state_dir, &spec)?;
+    // Bypass through the socket needs the user's say (U13): a one-time
+    // token, minted only here at their own terminal, never from inside a
+    // Meccha session's shell.
+    let token = (mode == Some(PermissionMode::BypassPermissions) && std::io::stdin().is_terminal() && std::env::var_os("MECCHA_SESSION_ID").is_none())
+        .then(|| meccha::security::daemon_guard::mint_token(&state_dir))
+        .flatten();
+    let mission = client::submit_with_token(&state_dir, &spec, token.as_deref())?;
     if json_out {
         print_json(&mission);
         return Ok(0);
@@ -1802,6 +1925,14 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 _ => unreachable!(),
             };
         }
+        Some(CliCommand::Trust { .. }) | Some(CliCommand::Audit { .. }) => {
+            quiet_broken_pipes();
+            return match command {
+                Some(CliCommand::Trust { dir, revoke, list }) => run_trust(&cli, dir, revoke, list, color),
+                Some(CliCommand::Audit { verify, lines, json }) => run_audit(verify, lines, json, color),
+                _ => unreachable!(),
+            };
+        }
         Some(CliCommand::Sessions { .. }) | Some(CliCommand::Config { .. }) => {
             quiet_broken_pipes();
             let cwd = resolve_cwd(&cli)?;
@@ -1919,6 +2050,8 @@ async fn run(mut cli: Cli) -> Result<i32> {
             CliCommand::Update { .. }
             | CliCommand::Daemon { .. }
             | CliCommand::Mission { .. }
+            | CliCommand::Trust { .. }
+            | CliCommand::Audit { .. }
             | CliCommand::Version
             | CliCommand::Init
             | CliCommand::Sessions { .. }
@@ -2076,5 +2209,14 @@ mod tests {
         assert_eq!(join_prompt("", " task from stdin \n"), "task from stdin");
         assert_eq!(join_prompt("just this", "  "), "just this");
         assert_eq!(join_prompt(" ", ""), "");
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn join_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }

@@ -31,6 +31,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Model & permissions", "/config", "Open settings: provider, model, permissions, theme"),
     ("Model & permissions", "/permissions [mode]", "Permission mode, rules, and session grants"),
     ("Model & permissions", "/plan [task]", "Enter plan mode, or plan a task"),
+    ("Model & permissions", "/security [trust|secrets|audit]", "Folder trust, untrusted content, granted hosts, secrets"),
     ("Model & permissions", "/doctor", "Check provider, model, and context health"),
     ("Context & memory", "/context", "Show context usage"),
     ("Context & memory", "/compact", "Summarize history to free context"),
@@ -84,6 +85,7 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
         "/org" => super::org::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
         "/tasks" => super::commands::TASKS_SUBCOMMANDS,
+        "/security" => super::commands::SECURITY_SUBCOMMANDS,
         _ => &[],
     }
 }

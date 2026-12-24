@@ -522,7 +522,8 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, text)?;
+    // Memory never keeps a secret, only its stand-in (U5).
+    std::fs::write(&tmp, crate::security::secrets::redact_persisted(text).as_ref())?;
     std::fs::rename(&tmp, path)
 }
 
@@ -534,7 +535,8 @@ pub(crate) fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    let mut text = line.trim_end_matches('\n').to_string();
+    // Episodes and logs keep stand-ins, never secrets (U5).
+    let mut text = crate::security::secrets::redact_persisted(line.trim_end_matches('\n')).into_owned();
     text.push('\n');
     file.write_all(text.as_bytes())
 }

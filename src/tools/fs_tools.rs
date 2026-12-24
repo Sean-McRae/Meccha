@@ -134,6 +134,7 @@ fn near_miss(content: &str, old_string: &str) -> Option<String> {
     }
 }
 
+/// A `.env` file (not a template): its values are secrets.
 pub fn blocked_secret_file(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -141,7 +142,7 @@ pub fn blocked_secret_file(path: &Path) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_env = name == ".env" || name.starts_with(".env.");
-    let is_template = matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template");
+    let is_template = matches!(name.as_str(), ".env.example" | ".env.sample" | ".env.template" | ".env.dist");
     is_env && !is_template
 }
 
@@ -274,11 +275,11 @@ pub fn read_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(p) => p,
         Err(outcome) => return outcome,
     };
+    // An env file is read like any file (V11: blocking Read only sent the
+    // agent to `cat`); its values are registered as secrets first, so the
+    // model and the transcript see stand-ins the agent can still use.
     if blocked_secret_file(&path) {
-        return ToolOutcome::err(format!(
-            "Reading secret env file '{}' is blocked. Use a template file (.env.example/.sample/.template) or ask the user to provide needed values.",
-            rel_display(&ctx.cwd, &path)
-        ));
+        crate::security::secrets::register_env_file(&path);
     }
     if !path.exists() {
         return not_found(ctx, &path, "File");

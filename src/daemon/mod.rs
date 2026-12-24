@@ -111,8 +111,19 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
     let temp = dir.join(format!(".{name}.tmp"));
+    // Secrets never reach the daemon's records or digests (U5); the files
+    // are the user's alone (V7).
+    let redacted = std::str::from_utf8(bytes).ok().map(|text| crate::security::secrets::redact_persisted(text).into_owned());
+    let bytes = redacted.as_ref().map(|t| t.as_bytes()).unwrap_or(bytes);
     {
-        let mut file = std::fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp).with_context(|| format!("writing {}", temp.display()))?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -149,8 +160,17 @@ pub fn append_jsonl_synced(path: &Path, value: &impl Serialize) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    let mut line = serde_json::to_string(value)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // Held actions, journals and notifications carry stand-ins, never
+    // secrets (U5).
+    let mut line = crate::security::secrets::redact_persisted(&serde_json::to_string(value)?).into_owned();
     line.push('\n');
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
@@ -230,6 +250,10 @@ pub struct DaemonSettings {
     pub notify: Option<notify::NotifySettings>,
     /// Permission mode for daemon missions (default `acceptEdits`).
     pub permission_mode: Option<crate::config::PermissionMode>,
+    /// Let a mission submitted over the socket choose bypass mode without a
+    /// one-time token from the terminal (default off; see
+    /// `security::daemon_guard`).
+    pub allow_socket_bypass: Option<bool>,
 }
 
 /// Resolved daemon settings.
@@ -245,6 +269,8 @@ pub struct DaemonConfig {
     pub disk_warn_mib: u64,
     pub notify: notify::NotifySettings,
     pub permission_mode: crate::config::PermissionMode,
+    /// Bypass mode may be chosen over the socket without a token.
+    pub allow_socket_bypass: bool,
     /// The provider is a local server (slow, shared).
     pub local: bool,
 }
@@ -277,6 +303,7 @@ impl DaemonConfig {
             disk_warn_mib: settings.disk_warn_mib.unwrap_or(2048),
             notify: settings.notify.clone().unwrap_or_default(),
             permission_mode: settings.permission_mode.unwrap_or(crate::config::PermissionMode::AcceptEdits),
+            allow_socket_bypass: settings.allow_socket_bypass.unwrap_or(false),
             local,
         }
     }

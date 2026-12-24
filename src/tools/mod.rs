@@ -172,6 +172,8 @@ pub struct AppState {
     /// Organization bookkeeping (assignments, file scopes, cycle shifts);
     /// empty outside an organized mission.
     pub org: crate::org::OrgHooks,
+    /// What the session saw, by origin, for the egress gate (`security`).
+    pub security: crate::security::SessionSecurity,
 }
 
 impl Default for AppState {
@@ -195,6 +197,7 @@ impl Default for AppState {
             memory: crate::memory::SessionMemory::default(),
             daemon: crate::daemon::AgentHooks::default(),
             org: crate::org::OrgHooks::default(),
+            security: crate::security::SessionSecurity::default(),
         }
     }
 }
@@ -726,7 +729,16 @@ pub async fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     } else {
         json!({})
     };
-    let outcome = dispatch_tool(ctx, name, &value).await;
+    // The security layer (src/security): a snapshot before a shell command
+    // that may change files (rewind covers it), stand-ins swapped back for
+    // real values in tools that act, and secrets in the output replaced by
+    // stand-ins before anyone sees it.
+    let run = crate::security::before_tool(ctx, name, &value);
+    let mut outcome = dispatch_tool(ctx, name, &run).await;
+    if name == "Bash" {
+        crate::security::rewind::after_bash(ctx);
+    }
+    crate::security::after_tool(&mut outcome);
     crate::memory::observe_tool(ctx, name, &value, &outcome);
     outcome
 }
@@ -1963,6 +1975,7 @@ pub(crate) mod tests {
             mcp_servers: BTreeMap::new(),
             setting_files: vec![],
             warnings: vec![],
+            restricted: vec![],
         };
         let permissions = Arc::new(PermissionEngine::new(
             cwd.to_path_buf(),
@@ -2071,13 +2084,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn env_files_are_blocked() {
+    async fn v11_env_files_are_read_with_their_values_as_stand_ins() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+        let value = format!("v11{}", uuid::Uuid::new_v4().simple());
+        std::fs::write(dir.path().join(".env"), format!("DATABASE_HOST=db.internal\nSTRIPE_KEY={value}\n")).unwrap();
         std::fs::write(dir.path().join(".env.example"), "EXAMPLE=1").unwrap();
         let ctx = test_context(dir.path());
-        let blocked = execute_tool(&ctx, "Read", &json!({"file_path": ".env"})).await;
-        assert!(blocked.is_error);
+        let read = execute_tool(&ctx, "Read", &json!({"file_path": ".env"})).await;
+        assert!(!read.is_error, "{}", read.output);
+        assert!(!read.output.contains(&value) && read.output.contains("‹secret:STRIPE_KEY"), "{}", read.output);
+        // `cat` sees the same stand-ins (the block it replaces was one `cat` away).
+        let cat = execute_tool(&ctx, "Bash", &json!({"command": "cat .env"})).await;
+        assert!(!cat.output.contains(&value), "{}", cat.output);
+        // And the agent can still use the value: it comes back at execution.
+        let standin = read.output.lines().find_map(|l| l.split("STRIPE_KEY=").nth(1)).unwrap().trim().to_string();
+        let out = execute_tool(&ctx, "Bash", &json!({"command": format!("printf %s '{standin}' > used.txt")})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(dir.path().join("used.txt")).unwrap(), value);
         let allowed = execute_tool(&ctx, "Read", &json!({"file_path": ".env.example"})).await;
         assert!(!allowed.is_error, "{}", allowed.output);
     }

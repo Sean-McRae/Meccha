@@ -240,6 +240,106 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 /// `/tasks` subcommands.
 pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a background command")];
 
+pub(crate) const SECURITY_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("trust", "Trust this folder: its settings, hooks and MCP servers load next session"),
+    ("secrets", "Secrets the agent can use as stand-ins (names only)"),
+    ("audit", "Recent security events and whether the log is intact"),
+];
+
+/// `/security [trust|secrets|audit]`: the session's security state.
+fn security_subcommand(agent: &Agent, args: &str, color: bool) {
+    use crate::security;
+    let config = crate::config::config_dir();
+    let cwd = agent.runtime.cwd.clone();
+    match args.trim() {
+        "" => {
+            out_heading("Security", color);
+            let folder = match security::trust::state(&config, &cwd) {
+                security::trust::TrustState::NotNeeded => "no Meccha files to trust".to_string(),
+                security::trust::TrustState::Trusted => "trusted".to_string(),
+                _ if agent.runtime.loaded.restricted.is_empty() => "trusted for this session".to_string(),
+                _ => format!("restricted · its {} are ignored · /security trust", agent.runtime.loaded.restricted.join(", ")),
+            };
+            let sources = agent.state.security.sources();
+            let session = if !agent.runtime.loaded.restricted.is_empty() && sources.is_empty() {
+                "counts as untrusted: the folder is not trusted".to_string()
+            } else if sources.is_empty() && !agent.state.memory.tainted() {
+                "no untrusted content read".to_string()
+            } else {
+                let mut shown: Vec<String> = sources.iter().rev().take(3).cloned().collect();
+                if sources.len() > 3 {
+                    shown.push(format!("{} more", sources.len() - 3));
+                }
+                format!("read untrusted content · {}", if shown.is_empty() { "this folder".to_string() } else { shown.join(", ") })
+            };
+            let hosts: Vec<String> = agent
+                .permissions
+                .session_grants()
+                .into_iter()
+                .filter_map(|g| match g {
+                    crate::permissions::SessionGrant::Domain(host) => Some(host),
+                    _ => None,
+                })
+                .collect();
+            let secrets = security::secrets::list().into_iter().filter(|s| !s.canary).count();
+            let settings = security::settings();
+            let rows: Vec<(&str, String)> = vec![
+                ("folder", folder),
+                ("session", session),
+                ("egress", if settings.egress_on() { "asks before untrusted content can send data".to_string() } else { "off".to_string() }),
+                ("hosts", if hosts.is_empty() { "none granted".to_string() } else { hosts.join(", ") }),
+                ("secrets", format!("{secrets} as stand-ins{}", if settings.redact_on() { "" } else { " · redaction off" })),
+                ("rewind", if settings.rewind_bash_on() { "covers shell commands".to_string() } else { "edits only".to_string() }),
+            ];
+            out_kv(&rows, color);
+            write_out("\n");
+            out_note("Audit log: meccha audit · settings under security in your settings.json", color);
+        }
+        "trust" => match security::trust::trust(&config, &cwd) {
+            Ok(()) => out_note("Trusted this folder · its settings, hooks and MCP servers load from the next session", color),
+            Err(err) => out_err(&format!("Cannot trust this folder: {err}"), color),
+        },
+        "secrets" => {
+            let secrets: Vec<_> = security::secrets::list().into_iter().filter(|s| !s.canary).collect();
+            if secrets.is_empty() {
+                out_note("No secrets registered · values from the environment, .env files and known token formats appear here", color);
+                return;
+            }
+            out_heading("Secrets", color);
+            let rows: Vec<(String, String, String)> = secrets
+                .iter()
+                .map(|s| {
+                    let hosts = if s.hosts.is_empty() { "asks for any host".to_string() } else { s.hosts.join(", ") };
+                    (theme::paint_hex(theme::MUTED, theme::glyph::BULLET, color), s.name.clone(), format!("{} · {hosts}", s.source))
+                })
+                .collect();
+            out_list(&rows, color);
+            write_out("\n");
+            out_note("The model sees stand-ins; tools that act get the real value", color);
+        }
+        "audit" => {
+            let dir = config.join("audit");
+            let events = security::audit::recent(&dir, 10);
+            if events.is_empty() {
+                out_note("No security events yet", color);
+                return;
+            }
+            out_heading("Security events", color);
+            for event in &events {
+                let field = |k: &str| event.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                let line = format!("{}  {} {} {}", field("ts").get(..16).unwrap_or(""), field("kind"), field("subject"), field("target"));
+                write_out(&format!("  {}\n", theme::truncate_visible(line.trim_end(), out_width().saturating_sub(4))));
+            }
+            write_out("\n");
+            match security::audit::verify(&dir) {
+                Ok(n) => out_note(&format!("{n} events · chain intact"), color),
+                Err(err) => out_err(&format!("Audit log altered · {err}"), color),
+            }
+        }
+        _ => out_usage(&subcommand_usage("/security", SECURITY_SUBCOMMANDS), color),
+    }
+}
+
 /// `/memory [index|open|search <words>|consolidate|inbox]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
@@ -1504,6 +1604,7 @@ pub(crate) async fn handle_slash(
                 out_list(&rows, color);
             }
         }
+        "security" => security_subcommand(agent, args, color),
         "hooks" => {
             if agent.runtime.hooks.hooks.is_empty() {
                 out_note("No hooks · add them under hooks in .meccha/settings.json", color);
