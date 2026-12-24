@@ -44,6 +44,64 @@ Merged with ux-overhaul v0.8.0 (prompt polish, researcher stance, collaboration 
 
 Final state: `cargo test` 735 lib + 6 bin + 10 + 10 browser + 1 daemon process test passed, 3 ignored; `cargo build --release` warning-free; `cargo clippy --all-targets` reports no warning on any line this branch changed.
 
+## Unreleased — UX audit
+
+Exhaustive UX pass against `docs/DESIGN.md` (full audit: `~/src-ref/wave3/ux-audit.md`).
+
+Method:
+- Debug and release builds were driven in tmux at 120x40, 80x24 and 60x20, plus `NO_COLOR=1` and `MECCHA_THEME=light`.
+- Each run used a temporary `MECCHA_CONFIG_DIR`: empty (first run), one pointing at a local Anthropic-protocol mock that streams scripted turns, or one pointing at a closed port.
+- The mock's scripts covered every tool, failing tools, subagents, questions, plan mode, 401/429/500, dropped and hung streams, slow streams, and CJK/emoji text.
+- No real model API was used. Only those tmux sessions and the mock were stopped.
+
+Fixed (each with a regression test):
+- **Permission dialogs:**
+  - Letters typed at rest go to the note row instead of the hidden composer draft. Before, `no, use make clean` + Enter approved and ran `rm -rf build`. Tests: `select::tests::letters_typed_at_rest_go_to_the_note_row`, `editing_keys_typed_mid_word_go_to_the_draft_not_the_dialog`.
+  - Editing keys (Ctrl+U/W/K/Y/A/E, Backspace, Alt+B/F/D, with Alt+D new) edit the live composer exactly as in the idle one, so `/mi` + Ctrl+U no longer leaves `/mi` and its menu behind. Tests: `input::tests::line_editing_keys_work_in_the_live_composer_as_in_the_idle_one`, `editing_keys_typed_while_a_dialog_opens_edit_the_draft`.
+  - Loops and builtins are granted only `this exact command` (`permissions::tests::prefixes_come_from_the_command_shape`).
+  - An Edit whose text is not in the file says so instead of showing a diff at line 1 (`prompter::tests::an_edit_whose_text_is_not_in_the_file_says_so_without_fake_line_numbers`).
+- **Rendering:**
+  - Streamed prose follows a resize mid-reply (`render::tests::streamed_prose_follows_a_resize_mid_reply`).
+  - Mid-reply warnings wrap (`mid_reply_warning_wraps_instead_of_being_cut`).
+  - Long tool errors show their first sentence (`long_tool_errors_show_what_happened_not_a_cut_sentence`).
+  - Bash stdout and stderr read as one block (`stdout_and_stderr_read_as_one_block_without_a_gap`).
+  - Plan-mode results show the mode change (`plan_tools_show_the_mode_change_not_the_models_instructions`).
+  - CJK runs fill the row (`japanese_prose_continues_on_the_same_row_as_the_latin_before_it`, `theme::tests::cjk_runs_fill_the_row_instead_of_jumping_to_the_next`).
+  - `… +1 line` (`theme::tests::collapsed_counts_read_in_the_singular_for_one_line`).
+- **Slash commands:**
+  - Narrow lists wrap descriptions instead of cutting them (`views::tests::narrow_description_columns_wrap_instead_of_cutting`).
+  - `/subagents` previews the report like the Task block (`viewer::lines::tests::list_rows_preview_the_report_like_the_finished_block`).
+  - `/agents` shows first sentences.
+  - The `/memory search` empty state is one muted line.
+  - `/memory consolidate` runs under the live row and can be cancelled.
+  - The `/workflow` note follows the note grammar.
+- **Command line:**
+  - Follow-up hints wrap to the terminal between segments and never inside a `` `command` `` (`theme::tests::hints_wrap_between_segments_and_never_inside_a_command`, `cli_out::tests::follow_ups_wrap_to_the_terminal_and_stay_whole_when_piped`).
+  - Rows have no trailing padding (`cli_out::tests::rows_without_time_or_detail_have_no_trailing_spaces`).
+  - Daemon and session errors put the next step on its own line (`render::tests::command_line_errors_put_the_next_step_on_its_own_line`).
+  - `config` uses `doctor`'s auth words.
+  - `mcp list` names the config dir in use.
+
+DESIGN.md was updated for:
+- dialog typing (no letter approves; typing under way stays in the draft)
+- the grant rule for shell keywords
+- the Edit warning
+- list wrapping
+- CLI follow-up lines
+
+Other teams' UI issues are listed in the audit under "Noted for later".
+
+After merging v0.8.0 (`ux-overhaul`):
+- Remaining `… +1 lines` site fixed: the `--verbose` tool preview.
+- Approval dialogs without a note row leave stray letters to the composer (`select::tests::letters_typed_at_rest_go_to_the_note_row`).
+- `cargo test`: 779 lib, 8 bin, browser core/WP1/WP4/WP6 (10, 9, 10, 8) and 1 daemon process test passed, 2+1 ignored.
+  - In the first full run, `browser_wp4::shot_rides_the_live_frame_store` failed once, at the frame-size assertion, with the machine loaded.
+  - It passed alone and in the next full run.
+- tmux replay (debug build, local mock, 100x30) of the two live-playtest findings:
+  - `/mi` then Ctrl+U mid-turn empties the live composer and closes its menu. Ctrl+W/A/E/K/Y and Alt+D edit it the way readline does.
+  - `/mi` typed as a permission dialog opens, then Ctrl+U: after the dialog, the turn ends with an empty composer and no menu.
+  - `/mi` left in the draft carries over to the idle composer with its menu shown once, and nothing stale is left under the final answer. Ctrl+U there clears it.
+
 ## v0.8.0 (2026-12-24)
 
 Prompt polish, the researcher stance, the collaboration overhaul, the live `/` menu in every composer, and the native browser's core layer (the `Browser` tool itself ships in a later release). Final state on the merged branch: `cargo test` 677 lib + 6 bin + 10 browser-core + 1 daemon process tests passed (2+1 ignored); release build warning-free. Live checks on the owner's local model: the `/` menu filters mid-turn; "make the stats thing better its kinda bad" was polished to "Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features." and produced a 41-line fix with no added features (the same prompt unpolished had produced an 81-line rewrite adding mode, variance, stdev and doctests); a research question was answered from the primary source in 46 s, while a trivial edit took 5 s with no research.

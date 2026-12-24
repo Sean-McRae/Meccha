@@ -217,7 +217,7 @@ pub(crate) fn user_echo(text: &str, marker: &str, marker_hex: &str, color: bool)
     if rows.len() > ECHO_MAX_ROWS {
         let hidden = rows.len() - (ECHO_MAX_ROWS - 1);
         rows.truncate(ECHO_MAX_ROWS - 1);
-        rows.push(format!("… +{hidden} lines (ctrl+o to see all)"));
+        rows.push(format!("{} (ctrl+o to see all)", theme::more_lines(hidden)));
     }
     for part in rows {
         let lead = if first { marker } else { " " };
@@ -985,7 +985,7 @@ pub(crate) fn shell_result_lines(
     // give stdout the rest of the preview.
     let err_show = err.len().min(if out.is_empty() { SHELL_PREVIEW_LINES } else { 4 });
     let out_show = out.len().min(SHELL_PREVIEW_LINES - err_show);
-    let more = |n: usize| theme::paint_hex(theme::MUTED, &format!("… +{n} lines"), color);
+    let more = |n: usize| theme::paint_hex(theme::MUTED, &theme::more_lines(n), color);
     let mut lines: Vec<String> = out[..out_show]
         .iter()
         .map(|l| theme::paint_hex(theme::TEXT, &theme::truncate_visible(l, width), color))

@@ -433,7 +433,7 @@ fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Res
             println!("  No saved sessions");
         } else {
             println!("  No saved sessions in this directory");
-            println!("{}", cli_out::muted("  Use --all to list every directory", color));
+            print!("{}", cli_out::follow_up("Use --all to list every directory", 2, color));
         }
         return Ok(());
     }
@@ -463,9 +463,9 @@ fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Res
         (vec!["ID", "UPDATED", "MSGS", "TITLE"], vec![false, false, true, false])
     };
     print!("{}", cli_out::table(&headers, &rows, &right, color));
-    println!(
+    print!(
         "{}",
-        cli_out::muted(&format!("  Resume with `meccha -r <id>` · {} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }), color)
+        cli_out::follow_up(&format!("Resume with `meccha -r <id>` · {} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }), 2, color)
     );
     Ok(())
 }
@@ -574,7 +574,12 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                 theme::paint_bold(theme::TEXT, "Provider", color),
                 cli_out::muted(source_label(&resolved.source), color)
             );
-            print!("{}", theme::kv_rows(&provider_rows(&provider), color));
+            // The same words as `doctor`: "no API key" is not "none".
+            let mut rows = provider_rows(&provider);
+            if let Some(row) = rows.iter_mut().find(|(key, _)| *key == "auth") {
+                row.1 = meccha::setup::auth_status(&resolved.config, &resolved.source).1;
+            }
+            print!("{}", theme::kv_rows(&rows, color));
             if let Some(problem) = meccha::setup::provider_problem(&resolved.config, &resolved.source) {
                 print!("{}", theme::status_warn(&format!("{} · {}", problem.summary(), problem.next_step()), color));
             }
@@ -1080,7 +1085,7 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             )
         );
         if !full {
-            println!("{}", cli_out::muted("    Run `meccha doctor --full` to also test chat and tool calls", color));
+            print!("{}", cli_out::follow_up("Run `meccha doctor --full` to also test chat and tool calls", 4, color));
         }
     } else {
         print!(
@@ -1105,9 +1110,10 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
     let failures: Vec<(String, String)> = prepared.runtime.mcp.warnings.iter().filter_map(|w| mcp_failure(w)).collect();
     if statuses.is_empty() && failures.is_empty() {
         println!("  No MCP servers configured");
-        println!(
+        let global = theme::short_path(&config_dir().join("mcp.json"));
+        print!(
             "{}",
-            cli_out::muted("  Add servers to .meccha/mcp.json or ~/.config/meccha/mcp.json, or pass --mcp-config <FILE>", color)
+            cli_out::follow_up(&format!("Add servers to .meccha/mcp.json or {global}, or pass --mcp-config <FILE>"), 2, color)
         );
     }
     for (i, status) in statuses.iter().enumerate() {
@@ -1160,7 +1166,7 @@ fn run_init(cwd: &Path, color: bool) -> Result<()> {
     let content = "# Project guide for Meccha\n\n## Overview\nDescribe what this project does and who uses it.\n\n## Architecture\n- Key directories:\n- Important modules:\n\n## Commands\n- Build:\n- Test:\n- Lint / format:\n\n## Conventions\n- Style and naming rules:\n- Generated files that must not be edited:\n\n## Gotchas\n- Environment or setup constraints:\n";
     std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     print!("{}", theme::status_ok("Created MECCHA.md", color));
-    println!("{}", cli_out::muted("    Fill it in, or run /init inside Meccha for an AI-written guide", color));
+    print!("{}", cli_out::follow_up("Fill it in, or run /init inside Meccha for an AI-written guide", 4, color));
     Ok(())
 }
 
@@ -1169,7 +1175,7 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
     if let Some(lesson) = args.lesson {
         let entry = record_lesson(cwd, &lesson)?;
         print!("{}", theme::status_ok(&format!("Lesson recorded: {}", entry.lesson), color));
-        println!("{}", cli_out::muted("    Loads into project memory in future sessions", color));
+        print!("{}", cli_out::follow_up("Loads into project memory in future sessions", 4, color));
         return Ok(());
     }
     let (store, messages) = match &args.from_session {
@@ -1221,9 +1227,9 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
             }
         }
         print!("{}", cli_out::rule(color));
-        println!(
+        print!(
             "{}",
-            cli_out::muted(&format!("  Preview only · re-run with `--name {name} --apply` to propose it (then /memory adopt {name})"), color)
+            cli_out::follow_up(&format!("Preview only · re-run with `--name {name} --apply` to propose it (then /memory adopt {name})"), 2, color)
         );
     }
     Ok(())
@@ -1422,7 +1428,7 @@ fn resolve_mission_id(state_dir: &Path, prefix: &str) -> Result<String> {
 async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
     use meccha::daemon::client;
     let state_dir = meccha::daemon::state_dir();
-    let not_running = || anyhow!("the daemon is not running · start it with `meccha daemon start`");
+    let not_running = || anyhow!("the daemon is not running");
     match action {
         DaemonAction::Serve => meccha::daemon::server::serve().await,
         DaemonAction::Supervise => client::supervise().await,
@@ -1430,15 +1436,15 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
             let (pid, started) = tokio::task::spawn_blocking(move || client::start(&state_dir)).await??;
             let line = if started { format!("Daemon started · pid {pid}") } else { format!("Daemon already running · pid {pid}") };
             print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
-            println!("{}", cli_out::muted("  It keeps running after this terminal closes · meccha daemon status", color));
+            print!("{}", cli_out::follow_up("It keeps running after this terminal closes · meccha daemon status", 4, color));
             Ok(0)
         }
         DaemonAction::Stop => {
             if tokio::task::spawn_blocking(move || client::stop(&state_dir)).await?? {
                 print!("{}", cli_out::check_row(cli_out::Check::Ok, "Daemon stopped", None, "", color));
-                println!("{}", cli_out::muted("  Running missions resume when it starts again", color));
+                print!("{}", cli_out::follow_up("Running missions resume when it starts again", 4, color));
             } else {
-                println!("{}", cli_out::muted("  The daemon was not running", color));
+                print!("{}", cli_out::check_row(cli_out::Check::Info, "The daemon was not running", None, "", color));
             }
             Ok(0)
         }
@@ -1451,7 +1457,7 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
                 }
                 Err(_) => {
                     print!("{}", cli_out::check_row(cli_out::Check::Info, "Daemon not running", None, "", color));
-                    println!("{}", cli_out::muted("  Start it with `meccha daemon start`", color));
+                    print!("{}", cli_out::follow_up("Start it with `meccha daemon start`", 4, color));
                     return Ok(1);
                 }
             };
@@ -1496,7 +1502,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     let id: String = mission["id"].as_str().unwrap_or("").chars().take(8).collect();
     let detail = if started { "daemon started" } else { "" };
     print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
-    println!("{}", cli_out::muted("  Runs unattended · watch and steer it in `meccha` · meccha daemon status", color));
+    print!("{}", cli_out::follow_up("Runs unattended · watch and steer it in `meccha` · meccha daemon status", 4, color));
     Ok(0)
 }
 
@@ -1860,9 +1866,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     print_json(&serde_json::to_value(&skills)?);
                 } else if skills.is_empty() {
                     println!("  No skills found");
-                    println!(
+                    print!(
                         "{}",
-                        cli_out::muted("  Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session", color)
+                        cli_out::follow_up("Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session", 2, color)
                     );
                 } else {
                     let rows: Vec<(String, String)> = skills
