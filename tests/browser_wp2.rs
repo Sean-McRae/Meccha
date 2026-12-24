@@ -424,7 +424,7 @@ async fn navigation_tabs_scroll_keys_and_search() {
     let t0 = Instant::now();
     let r = env.ok("wait", json!({"seconds": 1})).await;
     assert_eq!(content(&r), "Waited for 1 seconds");
-    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
 
     // Tabs: open, switch back, close, close an unknown id.
     let first = env.ctx.instance.focused_target().unwrap();

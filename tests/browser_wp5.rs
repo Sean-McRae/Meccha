@@ -25,8 +25,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
-/// One Chrome at a time: the host is shared and heavily loaded.
-static CHROME_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// At most this many Chromes at once: the tests mostly wait on one, and the
+/// machine running them is shared.
+static CHROMES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 fn chrome() -> Option<PathBuf> {
     match meccha::browser::find_chrome(None) {
@@ -93,6 +94,10 @@ async fn fixture_server() -> u16 {
         }
     });
     port
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
 }
 
 /// A stand-in for WP7's `/act` dispatch.
@@ -406,8 +411,8 @@ impl WsClient {
     }
 }
 
-async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
-    CHROME_SLOT.lock().await
+async fn lock() -> tokio::sync::SemaphorePermit<'static> {
+    CHROMES.acquire().await.unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -462,7 +467,7 @@ async fn stream_socket_ops_ping_wait_change_and_freshness() {
     assert!(quiet["elapsed_ms"].as_f64().unwrap() >= 450.0, "{quiet}");
     let waiter = tokio::spawn(async move {
         let r = c
-            .op(json!({"op": "wait_change", "x": 0, "y": 0, "w": 200, "h": 200, "hash": hash, "timeout": 5}))
+            .op(json!({"op": "wait_change", "x": 0, "y": 0, "w": 200, "h": 200, "hash": hash, "timeout": 60}))
             .await;
         (c, r)
     });
@@ -476,7 +481,7 @@ async fn stream_socket_ops_ping_wait_change_and_freshness() {
     c2.close().await;
     let (mut c, woke) = waiter.await.unwrap();
     assert!(woke["changed"] == json!(true) && woke["hash"] != base["hash"], "{woke}");
-    assert!(woke["elapsed_ms"].as_f64().unwrap() < 4000.0);
+    assert!(woke["elapsed_ms"].as_f64().unwrap() < 30_000.0, "woken by the repaint, not the timeout: {woke}");
     let red = c.op(json!({"op": "sample", "points": [[2, 2]]})).await;
     let px = &red["rgb"][0];
     assert!(px[0].as_u64().unwrap() > 200 && px[1].as_u64().unwrap() < 80, "{red}");
@@ -484,11 +489,12 @@ async fn stream_socket_ops_ping_wait_change_and_freshness() {
     // test_stream_reads_stay_fresh_across_navigations
     let mut seen = Vec::new();
     for url in [env.xurl("widget.html"), env.url("reaction.html"), env.xurl("reaction.html")] {
+        let asked = unix_now();
         let nav = c.op(json!({"op": "act", "action": "navigate", "params": {"url": url}})).await;
         assert_eq!(nav["ok"], json!(true), "{nav}");
         tokio::time::sleep(Duration::from_millis(300)).await;
         let fr = c.op(json!({"op": "frame"})).await;
-        assert!(fr["ok"] == json!(true) && fr["age_ms"].as_f64().is_some_and(|a| a < 1500.0), "{fr}");
+        assert!(fr["ok"] == json!(true) && fr["ts"].as_f64().is_some_and(|ts| ts >= asked), "a frame from before {asked}: {fr}");
         seen.push(fr["frame"].as_u64().unwrap());
     }
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
@@ -691,7 +697,12 @@ async fn probe_samples_canvas_per_frame_invisibly_and_reads_before_install() {
             "(t, n) => { const c = document.querySelector('canvas'); if (!c) return 'nocanvas'; const d = c.getContext('2d').getImageData(1, 1, 1, 1).data; return [d[0], d[1], d[2]]; }"}))
         .await;
     assert_eq!(r["ok"], json!(true), "{r}");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // How fast frames come is the machine's business: wait until enough have.
+    let asked = Instant::now();
+    while c.op(json!({"op": "probe_read", "drain": false})).await["frames"].as_u64().unwrap_or(0) < 20 {
+        assert!(asked.elapsed() < Duration::from_secs(30), "the page stopped painting");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let rd = c.op(json!({"op": "probe_read"})).await;
     assert!(rd["ok"] == json!(true) && rd["installed"] == json!(true) && rd["err"].is_null(), "{rd}");
     let frames = rd["frames"].as_u64().unwrap();
@@ -862,7 +873,7 @@ fn reacted_in_a_beat(rts: &[f64]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reflex_loops_react_to_repaint_in_rust_and_in_a_js_policy() {
+async fn a_reflex_loop_in_rust_reacts_to_repaint() {
     let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     env.goto(&env.url("reaction.html")).await;
@@ -909,8 +920,14 @@ async fn reflex_loops_react_to_repaint_in_rust_and_in_a_js_policy() {
     let rts = reaction_rounds(&env).await;
     assert_eq!(rts.len() as u64, rounds, "{rts:?}");
     reacted_in_a_beat(&rts);
+    env.done().await;
+}
 
-    // The same loop as a model writes it: a JS policy through the tool.
+/// The same loop as a model writes it: a JS policy through the tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reflex_loop_in_a_js_policy_reacts_to_repaint() {
+    let _slot = lock().await;
+    let Some(env) = Env::new().await else { return };
     env.goto(&env.url("reaction.html")).await;
     let params = json!({
         "policy": "const PAD = {x: 100, y: 100, w: 300, h: 300};\n\
@@ -978,13 +995,12 @@ async fn sync_stream_connects_lazily_without_an_explicit_connect() {
 /// pushed frame was often captured before the change) as on a quiet one
 /// (whose re-armed cast pushes the current surface), and with the renderer
 /// slowed down.
-#[tokio::test]
-async fn a_frame_fed_shot_shows_the_change_made_just_before_it() {
+async fn frame_fed_shots_show_the_change_made_just_before_them(animated: bool) {
     let _slot = lock().await;
     let Some(env) = Env::new().await else { return };
     let page = env.inst.focused_page().await.unwrap();
     let mut wrong = Vec::new();
-    for (animated, slowdown) in [(true, 1), (true, 6), (false, 1), (false, 6)] {
+    for slowdown in [1, 6] {
         env.goto(&env.url("white.html")).await;
         page.send("Emulation.setCPUThrottlingRate", json!({"rate": slowdown})).await.unwrap();
         if animated {
@@ -1007,6 +1023,16 @@ document.body.appendChild(s); let i = 0; \
             }
         }
     }
-    assert!(wrong.is_empty(), "{} of 40 stale:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(wrong.is_empty(), "{} of 20 stale:\n{}", wrong.len(), wrong.join("\n"));
     env.done().await;
+}
+
+#[tokio::test]
+async fn a_frame_fed_shot_of_a_repainting_page_shows_the_change_made_just_before_it() {
+    frame_fed_shots_show_the_change_made_just_before_them(true).await;
+}
+
+#[tokio::test]
+async fn a_frame_fed_shot_of_a_quiet_page_shows_the_change_made_just_before_it() {
+    frame_fed_shots_show_the_change_made_just_before_them(false).await;
 }

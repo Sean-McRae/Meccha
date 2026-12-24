@@ -20,8 +20,9 @@ use tokio::net::TcpListener;
 const BASE: u64 = 100_000;
 const MARKER: &str = "[cross-origin frame contents";
 
-/// At most two Chromes at once (the machine running these is shared).
-static CHROMES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// At most this many Chromes at once: the tests mostly wait on one, and the
+/// machine running them is shared.
+static CHROMES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 fn chrome() -> Option<PathBuf> {
     match meccha::browser::find_chrome(None) {
