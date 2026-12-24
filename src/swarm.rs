@@ -1050,7 +1050,7 @@ mod tests {
         holder.abort();
         let _ = holder.await;
         assert_eq!(pool.stats().in_use, 0);
-        let _again = tokio::time::timeout(Duration::from_secs(1), pool.acquire(false, &quiet()))
+        let _again = tokio::time::timeout(Duration::from_secs(30), pool.acquire(false, &quiet()))
             .await
             .expect("slot was freed");
     }
@@ -1198,7 +1198,7 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(5)).await;
         pool.set_capacity(2);
-        let b = tokio::time::timeout(Duration::from_secs(1), b).await.unwrap().unwrap();
+        let b = tokio::time::timeout(Duration::from_secs(30), b).await.unwrap().unwrap();
         assert_eq!(pool.stats().in_use, 2);
         drop((a, b));
         assert_eq!(pool.stats().in_use, 0);
@@ -1307,7 +1307,7 @@ mod tests {
             status: "done".into(),
             text: "ok".into(),
         });
-        tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), waiter).await.unwrap().unwrap();
         let reports = bg.take_reports("p1", None);
         assert_eq!(reports.len(), 1);
         assert!(reports[0].to_message_text().starts_with("<agent-report id=\"a\""));

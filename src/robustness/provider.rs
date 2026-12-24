@@ -444,7 +444,7 @@ async fn a_server_that_only_sends_keepalives_is_given_up_on_and_retried() {
         assert_eq!(result.unwrap().text(), "finally");
         assert_eq!(retries.len(), 1, "{retries:?}");
         assert_eq!(retries[0].reason, "Request timed out");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 }
 

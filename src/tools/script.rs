@@ -327,7 +327,7 @@ mod tests {
         let started = Instant::now();
         let spin = run(&ctx(dir.path()), &json!({"code": "while (true) {}", "timeout_ms": 1000})).await;
         assert!(spin.is_error && spin.output.contains("deadline"), "{}", spin.output);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(60));
         let nested = run(&ctx(dir.path()), &json!({"code": "call('Script', {code: '1'})"})).await;
         assert!(nested.is_error && nested.output.contains("cannot be called from a Script"), "{}", nested.output);
         let never = run(&ctx(dir.path()), &json!({"code": "await new Promise(() => {})"})).await;

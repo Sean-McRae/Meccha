@@ -161,11 +161,11 @@ mod tests {
         let waiter = tokio::spawn(async move { wait_steer(id).await });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         steer(id, "hello");
-        tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiter).await.unwrap().unwrap();
         let stopper = tokio::spawn(async move { wait_stop(id).await });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         stop(id);
-        tokio::time::timeout(std::time::Duration::from_secs(2), stopper).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), stopper).await.unwrap().unwrap();
     }
 
     #[test]

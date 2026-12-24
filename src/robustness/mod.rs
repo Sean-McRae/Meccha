@@ -7,7 +7,7 @@
 mod commands;
 mod files;
 mod interrupt;
-mod process;
+pub(crate) mod process;
 mod provider;
 mod textcalls;
 mod time;

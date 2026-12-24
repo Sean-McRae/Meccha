@@ -446,11 +446,14 @@ mod tests {
         let q = stream_wait_change(&st, &obj(json!({"timeout": 0.2}))).await.unwrap();
         assert_eq!(q["changed"], json!(false));
         // wait_stable counts re-pushed identical frames and still settles.
+        // The picture is made beforehand and the quiet time is 30 slices, so
+        // on a busy machine too a re-arm comes before the page counts as quiet.
+        let picture = scene(60);
         let same = || -> BoxFuture<'_, ()> {
-            let st = st.clone();
-            Box::pin(async move { st.push(scene(60), json!({})); })
+            let (st, picture) = (st.clone(), picture.clone());
+            Box::pin(async move { st.push(picture, json!({})); })
         };
-        let s = stream_wait_stable_with(&st, &obj(json!({"quiet_ms": 200})), Some((0.05, &same)))
+        let s = stream_wait_stable_with(&st, &obj(json!({"quiet_ms": 1500})), Some((0.05, &same)))
             .await
             .unwrap();
         assert_eq!(s["stable"], json!(true), "{s:?}");

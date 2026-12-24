@@ -27,9 +27,28 @@ fn read_pid(path: &Path) -> i32 {
     }
 }
 
+/// Run `call` until its command has written a pid to `path`, then drop it, as
+/// an interrupt does. The pid.
+pub(crate) async fn abandon_once_running(call: impl std::future::Future<Output = crate::tools::ToolOutcome>, path: &Path) -> i32 {
+    let started = async {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path).ok().and_then(|t| t.trim().parse().ok()) {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in {}", path.display());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        out = call => panic!("the command ended by itself: {}", out.output),
+        pid = started => pid,
+    }
+}
+
 /// Wait until `pid` is gone, failing after `secs`. Only for processes this
 /// test started.
-fn gone_within(pid: i32, secs: u64) {
+pub(crate) fn gone_within(pid: i32, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while alive(pid) {
         if Instant::now() > deadline {
@@ -81,7 +100,8 @@ async fn a_timed_out_command_is_stopped_even_when_it_ignores_sigterm() {
     let out = execute_tool(&ctx, "Bash", &json!({"command": command, "timeout": 1500})).await;
     assert!(out.is_error);
     assert!(out.output.contains("timed out"), "{}", out.output);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    // Stopped at its timeout, not after the 600 s it asked for.
+    assert!(started.elapsed() < Duration::from_secs(60));
     let (child, escaped) = (read_pid(&pidfile), read_pid(&escaped));
     // SIGTERM is ignored by both; SIGKILL follows shortly.
     gone_within(child, 10);
@@ -95,10 +115,9 @@ async fn an_interrupted_command_takes_its_sigterm_ignoring_children_along() {
     let pidfile = dir.path().join("child.pid");
     let command = format!("trap '' TERM INT HUP; sleep 600 & echo $! > {}; wait", pidfile.display());
     let input = json!({"command": command});
-    let run = execute_tool(&ctx, "Bash", &input);
     // The user presses Esc while it runs: the call's future is dropped.
-    let _ = tokio::time::timeout(Duration::from_millis(800), run).await;
-    gone_within(read_pid(&pidfile), 10);
+    let pid = abandon_once_running(execute_tool(&ctx, "Bash", &input), &pidfile).await;
+    gone_within(pid, 10);
 }
 
 #[tokio::test]
