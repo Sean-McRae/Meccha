@@ -694,8 +694,13 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
             event.data["sig_text"] = serde_json::json!(text);
         }
     }
-    // Text a command fetched is third-party content.
-    event.clean = mem.clean() && crate::research::shell_fetch::analyze(command, output, "", exit).is_empty();
+    // Text a command fetched is third-party content, wherever it is quoted
+    // later; other commands of the session keep their own trust.
+    let fetched = !crate::research::shell_fetch::analyze(command, output, "", exit).is_empty();
+    event.clean = mem.clean() && !fetched;
+    if fetched {
+        event.trust = Trust::Untrusted;
+    }
     let Some(id) = episodes::append(ctx, event) else { return };
     // A test command's exit code is a check: not a pipe's, and not when the
     // command could not run at all.
@@ -711,7 +716,10 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
             );
             transition.data = serde_json::json!({"command": crate::tools::truncate_text(command.trim(), 600), "failed": failed_id, "passed": id});
             transition.derived_from = vec![format!("ep:{failed_id}"), format!("ep:{id}")];
-            transition.clean = mem.clean();
+            transition.clean = mem.clean() && !fetched;
+            if fetched {
+                transition.trust = Trust::Untrusted;
+            }
             episodes::append(ctx, transition);
         }
     }
