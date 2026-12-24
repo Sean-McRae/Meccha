@@ -17,6 +17,19 @@ use std::sync::Mutex;
 
 pub const LOG: &str = "talk.jsonl";
 const LOCK: &str = "talk.lock";
+
+/// Options that create a file readable by this user only (`0600`), and
+/// tighten one that was created before.
+fn private_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+}
 /// Runs an item is delivered in, unacked, before it is undelivered.
 pub const MAX_RUNS: usize = 2;
 
@@ -458,7 +471,10 @@ impl Store {
     pub fn write<T>(&self, f: impl FnOnce(&mut Tx) -> Result<T>) -> Result<T> {
         let _process = WRITE.lock().unwrap_or_else(|p| p.into_inner());
         std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join(LOCK))?;
+        // Private to this user like transcripts (security, V7): the folder
+        // 0700, the log and lock 0600.
+        crate::security::paths::make_private(&self.dir);
+        let lock = private_options().truncate(false).write(true).open(self.dir.join(LOCK))?;
         let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock);
         // SAFETY: flock on a file descriptor we own; released when `lock`
         // is closed at the end of this scope.
@@ -485,13 +501,23 @@ impl Store {
         if events.is_empty() {
             return Ok(value);
         }
+        // Secrets are kept as their stand-ins, never as values (security,
+        // U5), the same as transcripts. When one was replaced, what was
+        // folded here held the value: fold again from disk so this process
+        // shows the stand-in too.
         let mut bytes = Vec::new();
+        let mut redacted = false;
         for event in &events {
-            bytes.extend_from_slice(serde_json::to_string(event)?.as_bytes());
+            let line = serde_json::to_string(event)?;
+            let kept = crate::security::secrets::redact_persisted(&line);
+            redacted |= matches!(kept, std::borrow::Cow::Owned(_));
+            bytes.extend_from_slice(kept.as_bytes());
             bytes.push(b'\n');
         }
         let path = self.dir.join(LOG);
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(&path)?;
+        let mut file = private_options().append(true).read(true).open(&path)?;
+        crate::security::paths::make_private(&path);
+        crate::security::paths::make_private(&self.dir.join(LOCK));
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         // A torn last line (a writer that died mid-line) must not swallow ours.
         let mut prefix = 0u64;
@@ -509,7 +535,7 @@ impl Store {
             *folded = Folded::default();
             return Err(e.into());
         }
-        if folded.offset == len {
+        if folded.offset == len && !redacted {
             folded.offset = len + prefix + bytes.len() as u64;
         } else {
             *folded = Folded::default();

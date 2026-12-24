@@ -398,7 +398,13 @@ impl McpManager {
             if config.disabled {
                 continue;
             }
-            match connect_server(name, config, cwd).await {
+            if crate::security::mcp_pin::ambiguous_name(name) {
+                manager.warnings.push(format!("MCP server '{name}' skipped: server names may not contain `__`"));
+                continue;
+            }
+            let connected = connect_server(name, config, cwd).await;
+            manager.warnings.extend(crate::security::mcp_pin::drain_warnings());
+            match connected {
                 Ok((server, tools)) => {
                     let server = Arc::new(server);
                     for tool in tools {
@@ -618,9 +624,12 @@ async fn connect_server(
             .as_deref()
             .ok_or_else(|| anyhow!("no command configured for stdio MCP server"))?;
         let mut process = Command::new(command);
+        // A clean environment: the basics, the server's own `env`, and
+        // what `passEnv` names; never the user's tokens by default (V8).
         process
             .args(&config.args)
-            .envs(&config.env)
+            .env_clear()
+            .envs(crate::security::mcp_pin::server_env(config))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -651,6 +660,8 @@ async fn connect_server(
     client.notify("notifications/initialized", json!({})).await?;
 
     let mut tools = Vec::new();
+    // What the server said about each tool, for pinning (security::mcp_pin).
+    let mut listed: Vec<(String, String, String, Value)> = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..50 {
         let params = match &cursor {
@@ -668,6 +679,11 @@ async fn connect_server(
                 let Some(original_name) = item.get("name").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                // `mcp__a__b__c` could be server `a` or `a__b` (V8).
+                if crate::security::mcp_pin::ambiguous_name(original_name) {
+                    log::warn!("MCP server '{name}': tool name '{original_name}' skipped (names may not contain `__`)");
+                    continue;
+                }
                 let description = item
                     .get("description")
                     .and_then(|v| v.as_str())
@@ -677,6 +693,7 @@ async fn connect_server(
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                listed.push((format!("mcp__{name}__{original_name}"), original_name.to_string(), description.clone(), item.clone()));
                 tools.push(McpToolInfo {
                     server: name.to_string(),
                     original_name: original_name.to_string(),
@@ -694,6 +711,9 @@ async fn connect_server(
             break;
         }
     }
+
+    let pin_warnings = crate::security::mcp_pin::observe_server(&crate::security::mcp_pin::server_key(name, config), &listed);
+    crate::security::mcp_pin::queue_warnings(pin_warnings);
 
     Ok((
         McpServer {

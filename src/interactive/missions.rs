@@ -467,7 +467,13 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
         Picked::Chosen(index) => {
             let h = pending[index].clone();
             let choices = vec![("Approve and run it now".to_string(), String::new()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
-            match pick_with(&format!("{} {}", h.id, h.tool), Some(&h.target), &choices, None, color) {
+            // The whole command, not the list's shortened line (V10), and
+            // what the session had read when it was held.
+            let mut question = h.whole_target();
+            if !h.sources.is_empty() {
+                question.push_str(&format!("\n(held after reading {})", h.sources.join(", ")));
+            }
+            match pick_with(&format!("{} {}", h.id, h.tool), Some(&question), &choices, None, color) {
                 Picked::Chosen(0) => resolve_held(agent, &h.id, true, color).await?,
                 Picked::Chosen(1) => resolve_held(agent, &h.id, false, color).await?,
                 _ => {}
@@ -494,7 +500,9 @@ async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, color: bool) -
         return Ok(());
     };
     agent.add_context_message(note);
-    if approve {
+    if let Some(refused) = result.strip_prefix("Not run: ").filter(|_| approve && !ok) {
+        out_err(&format!("{id} cannot run · {refused}"), color);
+    } else if approve {
         if ok {
             out_ok(&format!("Approved {id} · ran it"), color);
         } else {

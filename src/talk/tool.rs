@@ -413,7 +413,7 @@ fn handoff(ctx: &ToolContext, me: &Binding, input: &Value) -> Result<String> {
     if !commits.is_empty() {
         text.push_str(&format!("## Commits\n{}\n", commits.join("\n")));
     }
-    std::fs::write(&path, text)?;
+    std::fs::write(&path, crate::security::secrets::redact_persisted(&text).as_ref())?;
     let reply_to = num(input, "reply_to").or_else(|| super::task_thread(&me.store, &task.id));
     let parent = me.store.identity(&me.name).map(|i| i.brought_in_by).filter(|b| !b.is_empty()).unwrap_or_else(|| STEWARD.to_string());
     let waiting = parse_waiting(&s(input, "waiting_on"), &parent);

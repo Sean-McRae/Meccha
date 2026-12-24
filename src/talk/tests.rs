@@ -511,3 +511,42 @@ fn a_clean_run_end_settles_replies_to_its_own_asks_but_not_asks_addressed_to_it(
     assert!(s.inbox("w-T1").iter().any(|i| i.msg.id == again.id));
     assert!(unresolved_presses(&s).is_empty());
 }
+
+#[test]
+fn the_store_is_private_and_keeps_secrets_as_stand_ins() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_d, s) = store();
+    agent(&s, "w-T1", "steward");
+    let token = crate::security::secrets::unique("ghp_talkstore");
+    let standin = crate::security::secrets::register("TALK_STORE_TEST_TOKEN", &token, "environment").expect("a secret");
+    let m = ask(&s, "w-T1", "steward", &format!("the deploy uses {token} for the push"));
+    let log = std::fs::read_to_string(s.dir.join("talk.jsonl")).unwrap();
+    assert!(!log.contains(&token) && log.contains(&standin), "{log}");
+    // The writer's own view folds again from disk: the stand-in, not the value.
+    let seen = s.message(m.id).unwrap();
+    assert!(!seen.text.contains(&token) && seen.text.contains(&standin), "{}", seen.text);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&s.dir), 0o700);
+    assert_eq!(mode(&s.dir.join("talk.jsonl")), 0o600);
+    assert_eq!(mode(&s.dir.join("talk.lock")), 0o600);
+    // What /inbox shows comes through the same redaction.
+    let o = inbox::overview(&s, "steward", &[]);
+    let shown = format!("{:?}", inbox::overview_lines(&o));
+    assert!(!shown.contains(&token), "{shown}");
+}
+
+#[test]
+fn an_agent_shell_cannot_act_as_the_human() {
+    let (_d, s) = store();
+    agent(&s, "w-T1", "steward");
+    let m = ask(&s, "w-T1", YOU, "may I push?");
+    let press = cli::Op::Press { who: YOU.into(), msg: m.id, action: "approve".into() };
+    let err = cli::refuse_as_human_from(&press, Some("sess-1")).unwrap_err().to_string();
+    assert!(err.contains("cannot act as @you") && err.contains("sess-1"), "{err}");
+    let as_you = cli::Op::Post { post: Box::new(Post { author: YOU.into(), text: "yes".into(), reply_to: Some(m.id), ..Default::default() }) };
+    assert!(cli::refuse_as_human_from(&as_you, Some("sess-1")).is_err());
+    // An agent posting as itself, and the user's own terminal, are fine.
+    let as_agent = cli::Op::Post { post: Box::new(Post { author: "w-T1".into(), text: "done".into(), reply_to: Some(m.id), ..Default::default() }) };
+    assert!(cli::refuse_as_human_from(&as_agent, Some("sess-1")).is_ok());
+    assert!(cli::refuse_as_human_from(&press, None).is_ok());
+}

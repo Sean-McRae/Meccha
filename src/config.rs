@@ -638,8 +638,10 @@ pub fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
     };
     let normalized = normalize_path(&expanded);
     // If the path exists, canonicalizing removes symlink surprises for policy
-    // checks. Fall back to the lexical path for new files.
-    std::fs::canonicalize(&normalized).unwrap_or(normalized)
+    // checks. A new file is resolved the same way, through every symlink on
+    // its way, dangling ones included (V5: `link/new_file` with `link ->
+    // ../outside` is a write outside the workspace).
+    std::fs::canonicalize(&normalized).unwrap_or_else(|_| crate::security::paths::resolve_real(&normalized))
 }
 
 #[cfg(test)]

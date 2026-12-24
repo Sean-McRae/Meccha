@@ -248,16 +248,44 @@ impl Agent {
     pub async fn resolve_held_action(&mut self, id: &str, approve: bool) -> Option<(String, String, bool)> {
         let root = self.root_session_dir();
         let h = crate::daemon::held::pending(&root).into_iter().chain(crate::daemon::held::pending(&self.session_dir)).find(|h| h.id == id)?;
-        crate::daemon::held::resolve(&root, &h.id, if approve { "approved" } else { "rejected" });
+        // Approval answers the question it was held for, nothing more
+        // (security, V10): deny rules and PreToolUse hooks are checked again
+        // now, wherever it was pressed (/inbox, /mission, the CLI). A refusal
+        // is final: it does not run, and the agent is told why.
+        let refused = if approve { crate::daemon::held::recheck(&self.permissions, &self.runtime.hooks, &self.session_id, &h).await.err() } else { None };
+        let status = if approve && refused.is_none() { "approved" } else { "rejected" };
+        crate::daemon::held::resolve(&root, &h.id, status);
         if root != self.session_dir {
-            crate::daemon::held::resolve(&self.session_dir, &h.id, if approve { "approved" } else { "rejected" });
+            crate::daemon::held::resolve(&self.session_dir, &h.id, status);
         }
-        let (result, ok) = if approve {
-            let outcome = crate::tools::execute_tool(&self.tool_context(), &h.tool, &h.input).await;
-            (outcome.output.clone(), !outcome.is_error)
-        } else {
-            (String::new(), true)
+        let (result, ok) = match (&refused, approve) {
+            (Some(reason), _) => (format!("Not run: Meccha checked it again before running it and refused ({reason})."), false),
+            (None, true) => {
+                let outcome = crate::tools::execute_tool(&self.tool_context(), &h.tool, &h.input).await;
+                (outcome.output.clone(), !outcome.is_error)
+            }
+            (None, false) => (String::new(), true),
         };
+        let approve = approve && refused.is_none();
+        if let Some(reason) = &refused {
+            if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
+                crate::mission::resolve_held(mission, &h.id, false, &result);
+                crate::mission::publish_view(Some(mission));
+            }
+            let _ = self.persist_harness_state();
+            let store = talk::store_for(&self.runtime.cwd);
+            if let Some(m) = talk::held_message(&store, &h.id) {
+                if !store.read(|f| f.pressed.contains_key(&m.id)) {
+                    let _ = store.press(m.id, "approve", talk::YOU);
+                }
+                let _ = talk::post_resolved(&store, &m, "approve", &format!("Approved by you, but not run: Meccha checked it again and refused ({reason})."), true);
+            }
+            let note = format!(
+                "<held-action id=\"{}\" status=\"refused\">\nThe user approved {} {}({}), but Meccha checked it again before running it and refused: {reason}. It did not run; do not retry it.\n</held-action>",
+                h.id, h.id, h.tool, h.target
+            );
+            return Some((note, result, false));
+        }
         if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
             crate::mission::resolve_held(mission, &h.id, approve, &result);
             crate::mission::publish_view(Some(mission));
@@ -424,6 +452,7 @@ impl Agent {
                     if let Some((note, output, ok)) = self.resolve_held_action(&held.id, approve).await {
                         let line = match (approve, ok) {
                             (true, true) => format!("Approved {} · ran it", held.id),
+                            (true, false) if output.starts_with("Not run: ") => format!("{} cannot run · {}", held.id, output.trim_start_matches("Not run: ")),
                             (true, false) => format!("Approved {} · it failed", held.id),
                             _ => format!("Denied {}", held.id),
                         };

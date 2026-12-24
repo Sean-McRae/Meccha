@@ -340,3 +340,33 @@ async fn a_steer_reaches_the_steward_before_its_next_model_call_and_is_acked() {
     let mission = agent.state.mission.lock().unwrap().clone().unwrap();
     assert!(mission.ext.log.iter().any(|e| e.kind == "steer" && e.text == "keep the public API stable"));
 }
+
+#[tokio::test]
+async fn an_approval_from_the_inbox_is_checked_again_before_it_runs() {
+    let dir = repo();
+    let root = dir.path();
+    let server = MockServer::start(vec![text("(unused)")]).await;
+    let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    agent.set_mission_goal("Ship it").unwrap();
+    let input = json!({"command": "git push origin main --force-with-lease"});
+    agent.hold_for_user("Bash", &input, "pushing is an external action").expect("held during the mission");
+    let id = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].id.clone();
+    let store = talk::store_for(root);
+    let m = talk::held_message(&store, &id).expect("the held action is a thread for the user");
+    // The thread shows the whole call that Approve would run.
+    let lines = talk::inbox::thread_lines(&store, m.thread, talk::YOU, &[]).unwrap();
+    assert!(lines.iter().any(|(_, l)| l.contains("git push origin main --force-with-lease")), "{lines:?}");
+    // A deny rule added after it was held: the approval answers the
+    // question it was held for, not the rule.
+    let settings = crate::context::PermissionsSettings { deny: vec!["Bash(git push:*)".into()], ..Default::default() };
+    agent.permissions = Arc::new(crate::permissions::PermissionEngine::new(root.to_path_buf(), vec![], crate::config::PermissionMode::BypassPermissions, false, &settings, &[], &[]));
+    let press = agent.press_from_user(m.id, "approve").await.unwrap();
+    assert!(press.line.contains("cannot run") && !press.ok, "{}", press.line);
+    assert!(press.output.starts_with("Not run:"), "{}", press.output);
+    assert!(press.note.as_deref().is_some_and(|n| n.contains("status=\"refused\"") && n.contains("do not retry")), "{:?}", press.note);
+    let held = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].clone();
+    assert_eq!(held.status, "denied", "{held:?}");
+    assert!(crate::daemon::held::pending(&agent.root_session_dir()).is_empty(), "resolved, not left to run later");
+    let thread = talk::inbox::thread_lines(&store, m.thread, talk::YOU, &[]).unwrap();
+    assert!(thread.iter().any(|(_, l)| l.contains("not run")), "{thread:?}");
+}

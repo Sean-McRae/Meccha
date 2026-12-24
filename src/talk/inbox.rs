@@ -147,6 +147,29 @@ fn row_detail(f: &Folded, t: &ThreadState, reader: &str, live_questions: &[crate
 /// The overview for `reader` (the human: [`YOU`]). `live_questions` are the
 /// running mission's questions, for fresh countdowns.
 pub fn overview(store: &Store, reader: &str, live_questions: &[crate::mission::PendingQuestion]) -> Overview {
+    let mut o = overview_raw(store, reader, live_questions);
+    for row in o.for_you.iter_mut().chain(o.activity.iter_mut()) {
+        row.title = shown(&row.title);
+        row.detail = shown(&row.detail);
+    }
+    for (_, _, waiting) in o.agents.iter_mut() {
+        *waiting = shown(waiting);
+    }
+    o
+}
+
+/// Text as `/inbox` and `meccha talk` show it: secrets as their stand-ins
+/// (security, U5), also for what comes from memory rather than the store
+/// (live mission questions).
+fn shown(text: &str) -> String {
+    crate::security::secrets::redact(text).into_owned()
+}
+
+fn shown_lines(lines: Vec<Line>) -> Vec<Line> {
+    lines.into_iter().map(|(tone, text)| (tone, shown(&text))).collect()
+}
+
+fn overview_raw(store: &Store, reader: &str, live_questions: &[crate::mission::PendingQuestion]) -> Overview {
     if !store.exists() {
         return Overview::default();
     }
@@ -264,6 +287,10 @@ pub fn picker_row(r: &Row) -> (String, String) {
 
 /// A thread with its cards, for `reader`.
 pub fn thread_lines(store: &Store, thread: ThreadId, reader: &str, live_questions: &[crate::mission::PendingQuestion]) -> Option<Vec<Line>> {
+    thread_lines_raw(store, thread, reader, live_questions).map(shown_lines)
+}
+
+fn thread_lines_raw(store: &Store, thread: ThreadId, reader: &str, live_questions: &[crate::mission::PendingQuestion]) -> Option<Vec<Line>> {
     store.read(|f| {
         let t = f.threads.get(&thread)?;
         let mut out: Vec<Line> = Vec::new();
@@ -370,6 +397,14 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
         }
         Some(Data::Held { action }) => {
             out.push((Tone::Text, format!("{ind}{} {} · {}", action.id, action.tool, action.summary)));
+            // The whole call, never only its shortened summary (security,
+            // V10): what Approve runs is what the human reads.
+            let whole = crate::permissions::permission_target_full(&action.tool, &action.input);
+            if !whole.is_empty() && whole != action.summary {
+                for (i, line) in whole.lines().enumerate() {
+                    out.push((Tone::Text, format!("{ind}{} {line}", if i == 0 { "runs:" } else { "     " })));
+                }
+            }
             out.push((Tone::Muted, format!("{ind}held because {}", action.reason)));
             if !action.result.is_empty() {
                 out.push((Tone::Muted, format!("{ind}{}: {}", action.status, clip(&action.result, 200))));

@@ -78,9 +78,39 @@ pub fn apply(store: &Store, op: Op) -> Result<Value> {
     })
 }
 
+/// Who `op` acts as.
+pub fn acts_as(op: &Op) -> &str {
+    match op {
+        Op::Post { post } => &post.author,
+        Op::Join { identity } => &identity.name,
+        Op::Ack { who, .. }
+        | Op::AckThread { who, .. }
+        | Op::Close { who, .. }
+        | Op::Reopen { who, .. }
+        | Op::Redeliver { who }
+        | Op::Press { who, .. }
+        | Op::Subscribe { who, .. } => who,
+    }
+}
+
+/// A shell inside a Meccha session (an agent's Bash, `MECCHA_SESSION_ID`
+/// set) never acts as the human: answers, approvals, overrules and acks
+/// are the user's own, the same rule as the daemon's steer tagging and
+/// bypass refusal. Other names are fine (an outside agent posts as itself).
+pub fn refuse_as_human_from(op: &Op, agent_session: Option<&str>) -> Result<()> {
+    match agent_session {
+        Some(session) if acts_as(op) == YOU => bail!(
+            "Refused: a shell inside Meccha session {session} cannot act as @{YOU} on Talk (answers, approvals and acks are the user's own). Use /inbox in the terminal, or post as another name with --as."
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Apply `op` through the daemon when it runs (`state_dir`), here
 /// otherwise.
 pub fn call(store: &Store, op: Op, state_dir: Option<&Path>) -> Result<Value> {
+    let session = std::env::var("MECCHA_SESSION_ID").ok().filter(|s| !s.is_empty());
+    refuse_as_human_from(&op, session.as_deref())?;
     if let Some(state) = state_dir {
         if crate::daemon::client::running(state) {
             let answer = crate::daemon::client::request(state, &json!({"op": "talk", "dir": store.dir.display().to_string(), "call": op}))?;
