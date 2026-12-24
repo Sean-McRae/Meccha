@@ -197,7 +197,9 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
         | "MemorySearch" | "Memory"
         // The organization's own board; every call its workers make is
         // checked on its own.
-        | "Board" => true,
+        | "Board"
+        // A question to a configured model, with no tools.
+        | "Consult" => true,
         "Agent" => {
             let agent = input
                 .get("subagent_type")

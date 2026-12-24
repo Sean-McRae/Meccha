@@ -143,6 +143,9 @@ pub struct Settings {
     /// Missions and the absent human (`"missions": {"questionDeadlineSecs": 300, ...}`).
     #[serde(default)]
     pub missions: crate::mission::MissionSettings,
+    /// Extra models by purpose (`"models": {"consult": "…"}`).
+    #[serde(default)]
+    pub models: crate::org::consult::ModelSettings,
 }
 
 impl Settings {
@@ -174,6 +177,7 @@ impl Settings {
         self.memory.merge(other.memory);
         self.missions.merge(other.missions);
         self.org.merge(other.org);
+        self.models.merge(other.models);
     }
 }
 

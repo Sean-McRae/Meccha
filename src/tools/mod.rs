@@ -781,6 +781,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "AskUserQuestion" => handle_ask_user(ctx, &value),
         "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
         "Board" => crate::org::board_tool(ctx, &value).await,
+        "Consult" => crate::org::consult::consult_tool(ctx, &value).await,
         "EnterPlanMode" => {
             ctx.permissions.set_mode(PermissionMode::Plan);
             ToolOutcome::ok(
@@ -1427,6 +1428,8 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     defs.push(crate::daemon::wake::tool_def());
     // Offered only while an organization runs (see `Agent::tool_definitions`).
     defs.push(crate::org::tool_def());
+    // Offered only when a different consult model is configured.
+    defs.push(crate::org::consult::tool_def());
     defs
 }
 
