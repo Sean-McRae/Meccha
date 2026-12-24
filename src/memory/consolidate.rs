@@ -138,6 +138,7 @@ where
             event.trust = Trust::Trusted;
             episodes::append(ctx, event);
         }
+        super::tool::log_merge(ctx, &report.merged, registers::MERGE_RULE);
     }
     let found = candidates(&root);
     if found.is_empty() {

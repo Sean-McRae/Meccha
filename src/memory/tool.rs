@@ -21,25 +21,28 @@ fn memory_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "MemorySearch",
-            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims and conflicts, and the research cache. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1). Search before redoing work, retrying an approach, or researching again.",
+            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (with every earlier value, marked superseded) and conflicts, and the research cache; scope history searches the full session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (2026-11, since 2026-12-01, as of 2026-11-02) or since/until/as_of narrow it in time. Search before redoing work, retrying an approach, or researching again.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Words to look for."},
-                    "scope": {"type": "string", "enum": ["all", "notes", "episodes", "registers", "research"], "description": "Limit the search (default all)."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum results (default 8)."}
+                    "scope": {"type": "string", "enum": ["all", "notes", "episodes", "registers", "research", "history"], "description": "Limit the search (default all; history: the full session logs of this project)."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum results (default 8)."},
+                    "since": {"type": "string", "description": "Only entries from this date or time on (2026-12-01)."},
+                    "until": {"type": "string", "description": "Only entries up to this date or time."},
+                    "as_of": {"type": "string", "description": "What was true at this date or time: claims show the value then current."}
                 },
                 "required": ["query"]
             }),
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals; logged with what it wrote), unmerge (id of a logged merge, ep:…: puts its proposals back in the inbox and withdraws what it wrote), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "resolve", "propose", "merge_inbox", "list"]},
-                    "id": {"type": "string", "description": "Question or conflict id to update (q3, c1)."},
+                    "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "resolve", "propose", "merge_inbox", "unmerge", "list"]},
+                    "id": {"type": "string", "description": "Question or conflict id to update (q3, c1), or the merge to reverse (ep:…)."},
                     "text": {"type": "string", "description": "Question or proposal text."},
                     "state": {"type": "string", "enum": ["open", "under_test", "supported", "refuted", "dormant"]},
                     "evidence": {"type": "array", "items": {"type": "string"}, "description": "Evidence ids: ep:<event>, file:<path>, cmd:<command>#<exit>, a URL, or a register id."},
@@ -70,15 +73,21 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err("MemorySearch needs a non-empty 'query'.");
     }
     let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
-    let kinds: Option<&[&str]> = match s(input, "scope").as_str() {
+    let scope = s(input, "scope");
+    let kinds: Option<&[&str]> = match scope.as_str() {
         "notes" => Some(&["note", "decision"]),
         "episodes" => Some(&["episode"]),
         "registers" => Some(&["question", "dead_end", "decision", "claim", "conflict", "inbox"]),
         "research" => Some(&["research"]),
+        "history" => Some(&["history"]),
         _ => None,
     };
-    let corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
-    ToolOutcome::ok(search::search(&corpus, &query, kinds, limit))
+    let mut corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
+    if scope == "history" {
+        corpus = corpus.with_history(&super::history::project_logs(&ctx.session_dir, &ctx.session_id));
+    }
+    let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
+    ToolOutcome::ok(search::search_with(&corpus, &query, &search::Options { kinds, limit, window }))
 }
 
 fn who(ctx: &ToolContext) -> String {
@@ -160,7 +169,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             Ok(format!("Recorded decision {:04}{note}: {} ({})", d.number, d.title, d.rel))
         }
         "claim" => {
-            let claim = Claim { key: s(input, "key"), value: s(input, "value"), sources: list_of(input, "sources"), by: by.clone(), ts: String::new(), trust };
+            let claim = Claim { key: s(input, "key"), value: s(input, "value"), sources: list_of(input, "sources"), by: by.clone(), ts: String::new(), trust, ..Default::default() };
             let (key, value) = (claim.key.clone(), claim.value.clone());
             let outcome = registers::claim(&root, claim, false)?;
             let text = match &outcome {
@@ -182,6 +191,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             Ok(text)
         }
         "merge_inbox" => Ok(merge(ctx)),
+        "unmerge" => unmerge(ctx, &s(input, "id")),
         "list" => Ok(list(&root)),
         "propose" => Err(anyhow::anyhow!(
             "The main agent writes notes directly: Write or Edit a note under .meccha/memory/ (Meccha stamps its frontmatter)."
@@ -203,7 +213,40 @@ pub fn merge(ctx: &ToolContext) -> String {
     for line in &report.conflicts {
         log(ctx, "conflict", line.clone(), &[], Trust::Trusted);
     }
-    format_merge(&report)
+    let id = log_merge(ctx, &report, registers::MERGE_RULE);
+    let mut text = format_merge(&report);
+    if let Some(id) = id {
+        text.push_str(&format!("\nLogged as ep:{id}; Memory action=unmerge id=ep:{id} reverses it."));
+    }
+    text
+}
+
+/// Record a merge in the episode log with its inputs, outputs and the rule
+/// that decided it, so it can be audited and reversed. `None` when nothing
+/// merged.
+pub fn log_merge(ctx: &ToolContext, report: &registers::MergeReport, rule: &str) -> Option<String> {
+    if report.merged == 0 {
+        return None;
+    }
+    let mut event = Event::new("merge", format!("merged {} inbox proposals: {}", report.merged, report.lines.join("; ")));
+    event.data = json!({"inputs": report.inputs, "outputs": report.outputs, "rule": rule});
+    episodes::append(ctx, event)
+}
+
+/// Reverse a merge logged as `id` (`ep:<id>`).
+fn unmerge(ctx: &ToolContext, id: &str) -> anyhow::Result<String> {
+    let root = project_root(&ctx.cwd);
+    let id = id.trim().trim_start_matches("ep:");
+    let Some(event) = episodes::read_all(&root).into_iter().find(|e| e.id == id && e.kind == "merge") else {
+        anyhow::bail!("no merge logged as ep:{id}; MemorySearch \"merged\" (scope episodes) lists them");
+    };
+    let inputs: Vec<String> = event.data.get("inputs").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let outputs: Vec<Value> = event.data.get("outputs").and_then(Value::as_array).cloned().unwrap_or_default();
+    let lines = registers::unmerge(&root, &inputs, &outputs, &who(ctx))?;
+    let mut done = Event::new("unmerge", format!("reversed ep:{id}: {}", lines.join("; ")));
+    done.derived_from = vec![format!("ep:{id}")];
+    episodes::append(ctx, done);
+    Ok(format!("Reversed ep:{id}:\n- {}", lines.join("\n- ")))
 }
 
 pub fn format_merge(report: &registers::MergeReport) -> String {

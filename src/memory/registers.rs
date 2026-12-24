@@ -178,10 +178,26 @@ pub struct DeadEnd {
     pub by: String,
     #[serde(default, skip_serializing_if = "is_trusted")]
     pub trust: Trust,
+    /// Set on a later line with the same id when a merge that created it
+    /// was reversed (the entry then drops out; the line stays).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub retracted: String,
 }
 
+/// Dead ends in order, without retracted ones.
 pub fn dead_ends(root: &Path) -> Vec<DeadEnd> {
-    read_jsonl(&root.join(DEAD_ENDS))
+    let lines: Vec<DeadEnd> = read_jsonl(&root.join(DEAD_ENDS));
+    let retracted: Vec<String> = lines.iter().filter(|d| !d.retracted.is_empty()).map(|d| d.id.clone()).collect();
+    lines.into_iter().filter(|d| d.retracted.is_empty() && !retracted.contains(&d.id)).collect()
+}
+
+fn next_dead_end_number(root: &Path) -> usize {
+    read_jsonl::<DeadEnd>(&root.join(DEAD_ENDS))
+        .iter()
+        .filter_map(|d| d.id.strip_prefix('d').and_then(|n| n.parse::<usize>().ok()))
+        .max()
+        .unwrap_or(0)
+        + 1
 }
 
 pub fn dead_end(root: &Path, tried: &str, why: &str, evidence: &[String], by: &str, trust: Trust) -> Result<DeadEnd> {
@@ -189,13 +205,14 @@ pub fn dead_end(root: &Path, tried: &str, why: &str, evidence: &[String], by: &s
         bail!("a dead end needs `tried` (what was attempted) and `why` (why it failed)");
     }
     let entry = DeadEnd {
-        id: format!("d{}", dead_ends(root).len() + 1),
+        id: format!("d{}", next_dead_end_number(root)),
         ts: now(),
         tried: tried.trim().to_string(),
         why: why.trim().to_string(),
         evidence: clean_list(evidence),
         by: by.to_string(),
         trust,
+        retracted: String::new(),
     };
     append_json(&root.join(DEAD_ENDS), &entry)?;
     Ok(entry)
@@ -215,6 +232,53 @@ pub struct Claim {
     pub ts: String,
     #[serde(default, skip_serializing_if = "is_trusted")]
     pub trust: Trust,
+    /// When the value was observed true (the newest evidence time: an
+    /// episode's timestamp, a source file's modification time), set by the
+    /// harness; `ts` is when it was recorded. Both are kept so the claims
+    /// register is bitemporal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    /// The value this line replaced and when that one was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    /// The key was withdrawn (a reversed merge): no current value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retracted: bool,
+}
+
+/// One line of the claims register with the line that replaced it, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaimLine {
+    pub claim: Claim,
+    pub superseded_by: Option<Claim>,
+}
+
+/// Every claim ever recorded, oldest first: the current value of a key is
+/// its last line, older lines are superseded history.
+pub fn claim_history(root: &Path) -> Vec<ClaimLine> {
+    let lines: Vec<Claim> = read_jsonl(&root.join(CLAIMS));
+    (0..lines.len())
+        .map(|i| ClaimLine { claim: lines[i].clone(), superseded_by: lines[i + 1..].iter().find(|c| c.key == lines[i].key).cloned() })
+        .collect()
+}
+
+/// The newest time the evidence behind a claim was observed: episode
+/// timestamps for `ep:` ids, modification times for files.
+fn observed_time(root: &Path, sources: &[String]) -> Option<String> {
+    let base = super::store_base(root, super::Scope::Project);
+    let mut times: Vec<String> = Vec::new();
+    let episodes = sources.iter().any(|s| s.starts_with("ep:")).then(|| super::episodes::read_all(root)).unwrap_or_default();
+    for source in sources {
+        match super::EvidenceRef::parse(source) {
+            super::EvidenceRef::Episode(id) => times.extend(episodes.iter().find(|e| e.id == id).map(|e| e.ts.clone())),
+            super::EvidenceRef::File { path, .. } => {
+                let modified = std::fs::metadata(crate::config::resolve_user_path(&path, &base)).and_then(|m| m.modified()).ok();
+                times.extend(modified.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
+            }
+            _ => {}
+        }
+    }
+    times.into_iter().max()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -237,7 +301,11 @@ pub struct ConflictEvent {
 pub fn claims(root: &Path) -> BTreeMap<String, Claim> {
     let mut out = BTreeMap::new();
     for claim in read_jsonl::<Claim>(&root.join(CLAIMS)) {
-        out.insert(claim.key.clone(), claim);
+        if claim.retracted {
+            out.remove(&claim.key);
+        } else {
+            out.insert(claim.key.clone(), claim);
+        }
     }
     out
 }
@@ -285,6 +353,9 @@ pub fn claim(root: &Path, mut new: Claim, contest: bool) -> Result<ClaimOutcome>
     if new.ts.is_empty() {
         new.ts = now();
     }
+    if new.observed_at.is_none() {
+        new.observed_at = Some(observed_time(root, &new.sources).unwrap_or_else(|| new.ts.clone()));
+    }
     let current = claims(root).remove(&new.key);
     let open_conflict = conflicts(root).into_iter().find(|c| c.key == new.key && c.state == "open");
     let outcome = match current {
@@ -308,7 +379,10 @@ pub fn claim(root: &Path, mut new: Claim, contest: bool) -> Result<ClaimOutcome>
             append_json(&root.join(CONFLICTS), &event)?;
             return Ok(ClaimOutcome::Conflict { id, existing });
         }
-        Some(existing) => ClaimOutcome::Superseded { previous: existing.value },
+        Some(existing) => {
+            new.supersedes = Some(format!("{} ({})", existing.value, existing.ts));
+            ClaimOutcome::Superseded { previous: existing.value }
+        }
     };
     append_json(&root.join(CLAIMS), &new)?;
     Ok(outcome)
@@ -336,7 +410,7 @@ pub fn resolve(root: &Path, id: &str, value: &str, evidence: &[String], by: &str
         evidence: evidence.clone(),
     };
     append_json(&root.join(CONFLICTS), &event)?;
-    let claim = Claim { key: conflict.key.clone(), value: value.trim().to_string(), sources: evidence, by: by.to_string(), ts: now(), trust: Trust::Trusted };
+    let claim = Claim { key: conflict.key.clone(), value: value.trim().to_string(), sources: evidence, by: by.to_string(), ts: now(), trust: Trust::Trusted, ..Default::default() };
     append_json(&root.join(CLAIMS), &claim)?;
     conflicts(root).into_iter().find(|c| c.id == conflict.id).ok_or_else(|| anyhow!("conflict vanished"))
 }
@@ -504,6 +578,10 @@ pub struct MergeReport {
     pub lines: Vec<String>,
     pub conflicts: Vec<String>,
     pub failed: Vec<String>,
+    /// Proposal files merged (now under `inbox/merged/`).
+    pub inputs: Vec<String>,
+    /// What each merge wrote, enough to reverse it (see [`unmerge`]).
+    pub outputs: Vec<Value>,
 }
 
 fn str_of(input: &Value, key: &str) -> String {
@@ -526,11 +604,17 @@ pub fn merge_inbox(root: &Path) -> MergeReport {
     for (path, p) in pending(root) {
         let by = format!("{} (proposal)", p.by);
         let input = &p.input;
+        let mut output = Value::Null;
         let result: Result<String> = match p.action.as_str() {
             "question" => question(root, None, &str_of(input, "text"), Some(&str_of(input, "state")).filter(|s| !s.is_empty()).map(|s| s.as_str()), &list_of(input, "evidence"), &str_of(input, "note"), &by, p.trust)
-                .map(|q| format!("{} {} [{}]", q.id, q.text, q.state)),
-            "dead_end" => dead_end(root, &str_of(input, "tried"), &str_of(input, "why"), &list_of(input, "evidence"), &by, p.trust)
-                .map(|d| format!("{} dead end: {}", d.id, d.tried)),
+                .map(|q| {
+                    output = serde_json::json!({"kind": "question", "id": q.id});
+                    format!("{} {} [{}]", q.id, q.text, q.state)
+                }),
+            "dead_end" => dead_end(root, &str_of(input, "tried"), &str_of(input, "why"), &list_of(input, "evidence"), &by, p.trust).map(|d| {
+                output = serde_json::json!({"kind": "dead_end", "id": d.id});
+                format!("{} dead end: {}", d.id, d.tried)
+            }),
             "decide" => decide(
                 root,
                 NewDecision {
@@ -544,11 +628,17 @@ pub fn merge_inbox(root: &Path) -> MergeReport {
                     trust: p.trust,
                 },
             )
-            .map(|d| format!("decision {:04} proposed: {}", d.number, d.title)),
+            .map(|d| {
+                output = serde_json::json!({"kind": "decision", "number": d.number});
+                format!("decision {:04} proposed: {}", d.number, d.title)
+            }),
             "claim" => {
-                let new = Claim { key: str_of(input, "key"), value: str_of(input, "value"), sources: list_of(input, "sources"), by: by.clone(), ts: p.ts.clone(), trust: p.trust };
+                let key = str_of(input, "key");
+                let previous = claims(root).get(key.trim()).map(|c| c.value.clone());
+                let new = Claim { key: key.clone(), value: str_of(input, "value"), sources: list_of(input, "sources"), by: by.clone(), ts: p.ts.clone(), trust: p.trust, ..Default::default() };
                 claim(root, new, true).map(|outcome| match outcome {
                     ClaimOutcome::Conflict { id, existing } => {
+                        output = serde_json::json!({"kind": "conflict", "id": id});
                         let line = format!(
                             "CONFLICT {id} ({}): \"{}\" ({}) vs \"{}\" ({by})",
                             str_of(input, "key"),
@@ -559,11 +649,20 @@ pub fn merge_inbox(root: &Path) -> MergeReport {
                         report.conflicts.push(line.clone());
                         line
                     }
-                    ClaimOutcome::Corroborated => format!("claim {} corroborated", str_of(input, "key")),
-                    _ => format!("claim {}: {}", str_of(input, "key"), str_of(input, "value")),
+                    ClaimOutcome::Corroborated => {
+                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous});
+                        format!("claim {} corroborated", str_of(input, "key"))
+                    }
+                    _ => {
+                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous});
+                        format!("claim {}: {}", str_of(input, "key"), str_of(input, "value"))
+                    }
                 })
             }
-            _ => append_proposal_note(root, &p).map(|_| format!("note from {}: {}", p.by, crate::tools::truncate_text(&str_of(input, "text"), 80))),
+            _ => append_proposal_note(root, &p).map(|_| {
+                output = serde_json::json!({"kind": "note", "file": "notes/proposals.md"});
+                format!("note from {}: {}", p.by, crate::tools::truncate_text(&str_of(input, "text"), 80))
+            }),
         };
         match result {
             Ok(line) => {
@@ -573,12 +672,88 @@ pub fn merge_inbox(root: &Path) -> MergeReport {
                 let _ = std::fs::create_dir_all(&done);
                 if let Some(name) = path.file_name() {
                     let _ = std::fs::rename(&path, done.join(name));
+                    report.inputs.push(name.to_string_lossy().to_string());
                 }
+                report.outputs.push(output);
             }
             Err(err) => report.failed.push(format!("{}: {err:#}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
         }
     }
     report
+}
+
+/// How an inbox merge decides: stated so every merge in the log names its
+/// rule (claims are compared exactly after normalizing whitespace and
+/// case; a different value is never merged, it becomes a CONFLICT).
+pub const MERGE_RULE: &str = "inbox: exact-normalized claim comparison; differing values kept as CONFLICT";
+
+/// Reverse a logged merge: its proposal files go back to the inbox, and
+/// what it wrote is withdrawn by appending compensating entries (registers
+/// stay append-only; nothing is deleted). Returns one line per step.
+pub fn unmerge(root: &Path, inputs: &[String], outputs: &[Value], by: &str) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let merged = inbox_dir(root).join("merged");
+    for name in inputs {
+        let from = merged.join(name);
+        if from.is_file() {
+            std::fs::rename(&from, inbox_dir(root).join(name))?;
+            lines.push(format!("{name} is pending in the inbox again"));
+        }
+    }
+    let note = format!("retracted by unmerge ({by})");
+    for output in outputs {
+        let kind = output.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "claim" => {
+                let key = str_of(output, "key");
+                match output.get("previous").and_then(Value::as_str) {
+                    Some(previous) => {
+                        let back = Claim { key: key.clone(), value: previous.to_string(), by: by.to_string(), ts: now(), supersedes: Some(note.clone()), ..Default::default() };
+                        append_json(&root.join(CLAIMS), &back)?;
+                        lines.push(format!("claim {key} is {previous} again"));
+                    }
+                    None => {
+                        let gone = Claim { key: key.clone(), value: String::new(), by: by.to_string(), ts: now(), retracted: true, supersedes: Some(note.clone()), ..Default::default() };
+                        append_json(&root.join(CLAIMS), &gone)?;
+                        lines.push(format!("claim {key} withdrawn"));
+                    }
+                }
+            }
+            "conflict" => {
+                let id = str_of(output, "id");
+                if let Some(c) = conflicts(root).into_iter().find(|c| c.id == id && c.state == "open") {
+                    let event = ConflictEvent { id: c.id.clone(), ts: now(), key: c.key.clone(), sides: Vec::new(), state: "resolved".into(), resolution: Some(note.clone()), evidence: Vec::new() };
+                    append_json(&root.join(CONFLICTS), &event)?;
+                    lines.push(format!("conflict {id} closed"));
+                }
+            }
+            "question" => {
+                let id = str_of(output, "id");
+                question(root, Some(&id), "", Some("dormant"), &[], &note, by, Trust::Trusted)?;
+                lines.push(format!("question {id} set dormant"));
+            }
+            "dead_end" => {
+                let id = str_of(output, "id");
+                if let Some(d) = dead_ends(root).into_iter().find(|d| d.id == id) {
+                    append_json(&root.join(DEAD_ENDS), &DeadEnd { retracted: note.clone(), ts: now(), ..d })?;
+                    lines.push(format!("dead end {id} withdrawn"));
+                }
+            }
+            "decision" => {
+                let number = output.get("number").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if let Some(d) = decisions(root).into_iter().find(|d| d.number == number) {
+                    let path = root.join(&d.rel);
+                    let body = std::fs::read_to_string(&path)?;
+                    let updated: Vec<String> = body.lines().map(|l| if l.trim().starts_with("- Status:") { format!("- Status: retracted ({note})") } else { l.to_string() }).collect();
+                    std::fs::write(&path, updated.join("\n") + "\n")?;
+                    lines.push(format!("decision {number:04} retracted"));
+                }
+            }
+            "note" => lines.push(format!("the note line in {} stays (edit it out if it should go)", str_of(output, "file"))),
+            _ => {}
+        }
+    }
+    Ok(lines)
 }
 
 fn append_proposal_note(root: &Path, p: &Proposal) -> Result<()> {
@@ -674,5 +849,39 @@ mod tests {
         let done = resolve(root, "c1", "5432", &["cmd:pg_lsclusters#0".into()], "main").unwrap();
         assert_eq!(done.state, "resolved");
         assert!(matches!(claim(root, c("6000", "main"), false).unwrap(), ClaimOutcome::Superseded { .. }));
+    }
+
+    #[test]
+    fn claims_are_bitemporal_and_merges_reverse() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let c = |v: &str| Claim { key: "ci.image".into(), value: v.into(), by: "main".into(), ..Default::default() };
+        claim(root, c("debian:12"), false).unwrap();
+        claim(root, c("debian:13"), false).unwrap();
+        let history = claim_history(root);
+        assert_eq!(history.len(), 2);
+        assert!(history[0].claim.observed_at.is_some());
+        assert_eq!(history[0].superseded_by.as_ref().unwrap().value, "debian:13");
+        assert!(history[1].claim.supersedes.as_deref().unwrap().starts_with("debian:12 ("), "{:?}", history[1]);
+        assert!(history[1].superseded_by.is_none());
+        // A merge records what it wrote; reversing it restores the old
+        // value, closes its conflicts, withdraws its dead ends and puts the
+        // proposals back, all by appending.
+        let proposal = |action: &str, input: serde_json::Value| Proposal { by: "explorer".into(), ts: now(), action: action.into(), input, trust: Trust::Trusted };
+        propose(root, &proposal("claim", serde_json::json!({"key": "ci.runner", "value": "self-hosted"}))).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        propose(root, &proposal("dead_end", serde_json::json!({"tried": "musl build", "why": "openssl"}))).unwrap();
+        let report = merge_inbox(root);
+        assert_eq!((report.merged, report.inputs.len(), report.outputs.len()), (2, 2, 2), "{report:?}");
+        assert_eq!(claims(root)["ci.runner"].value, "self-hosted");
+        assert_eq!(dead_ends(root).len(), 1);
+        let lines = unmerge(root, &report.inputs, &report.outputs, "main").unwrap();
+        assert!(lines.iter().any(|l| l == "claim ci.runner withdrawn"), "{lines:?}");
+        assert!(!claims(root).contains_key("ci.runner"));
+        assert!(dead_ends(root).is_empty());
+        assert_eq!(pending(root).len(), 2, "proposals are pending again");
+        // Merging again works, and new dead ends never reuse a number.
+        merge_inbox(root);
+        assert_eq!(dead_ends(root)[0].id, "d2");
     }
 }

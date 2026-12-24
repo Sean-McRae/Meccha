@@ -111,7 +111,8 @@ pub fn append_at(root: &Path, session: &str, mem: &SessionMemory, mut event: Eve
         inner.next_seq = Some(next + 1);
         next
     };
-    let now = chrono::Utc::now();
+    // A timestamp already set (an imported or replayed event) is kept.
+    let now = chrono::DateTime::parse_from_rfc3339(&event.ts).map(|t| t.with_timezone(&chrono::Utc)).unwrap_or_else(|_| chrono::Utc::now());
     event.id = format!("{}-{seq}", short_session(session));
     event.ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     event.session = session.to_string();
