@@ -446,6 +446,10 @@ fn truncate_title(prompt: &str) -> String {
     }
 }
 
+/// Below this context window (tokens) the Browser tool is deferred behind
+/// ToolSearch instead of offered with every request.
+pub const BROWSER_TOOL_MIN_WINDOW: usize = 32_000;
+
 pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
     let mut chars = system.len();
     for message in messages {
@@ -612,6 +616,12 @@ impl Agent {
                     // Consult exists only when a different consult model is
                     // configured.
                     && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
+                    // Browser's contract is large and optional: a small
+                    // context window keeps it behind ToolSearch (like a large
+                    // MCP catalog) until it is loaded.
+                    && (name != "Browser"
+                        || self.runtime.context_window >= BROWSER_TOOL_MIN_WINDOW
+                        || self.state.loaded_tools.lock().unwrap().contains(name))
                     && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
             })
             .map(|mut def| {
@@ -5150,6 +5160,17 @@ pub(crate) mod tests {
             name: "Bash".into(),
             input: json!({"command": format!("echo step {step}; head -c 5000 /dev/zero | tr '\\0' a")}),
         }
+    }
+
+    #[test]
+    fn a_small_window_defers_the_browser_tool_until_tool_search_loads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let has = |agent: &Agent| agent.tool_definitions().iter().any(|d| d.name == "Browser");
+        assert!(has(&mock_agent(dir.path(), "http://127.0.0.1:9", 200_000)));
+        let small = mock_agent(dir.path(), "http://127.0.0.1:9", 8_000);
+        assert!(!has(&small));
+        small.state.loaded_tools.lock().unwrap().insert("Browser".into());
+        assert!(has(&small));
     }
 
     #[tokio::test]

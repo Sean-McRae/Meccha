@@ -119,6 +119,7 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
         "Glob" | "Grep" => view.title = "Search".into(),
         "WebFetch" => view.title = "Fetch".into(),
         "WebSearch" => view.title = "Web search".into(),
+        "Browser" => view.title = "Browser".into(),
         "Agent" => view.title = "Subagent".into(),
         "Skill" => view.title = "Skill".into(),
         "ExitPlanMode" => {

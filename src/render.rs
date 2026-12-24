@@ -1017,6 +1017,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "Glob" => ("Find".into(), search_target(input, cwd)),
         "WebFetch" => ("Fetch".into(), input_str(input, "url").to_string()),
         "WebSearch" => ("Web Search".into(), format!("\"{}\"", flat(input_str(input, "query")))),
+        "Browser" => ("Browser".into(), crate::tools::browser::call_label(input)),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         // Its result shows the mission; raw criteria JSON says nothing here.
@@ -1391,6 +1392,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
         "GoalUpdate" => goal_rows(ctx),
         "WebSearch" => web_search_rows(ctx, out),
         "WebFetch" => web_fetch_rows(ctx, out),
+        "Browser" => vec![theme::paint_hex(theme::TEXT, &clip(&crate::tools::browser::result_summary(out), ctx.width), ctx.color)],
         "Skill" => vec![ctx.muted("Loaded skill instructions")],
         // These outputs are instructions to the model; the user sees what changed.
         "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],

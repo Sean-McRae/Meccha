@@ -333,6 +333,8 @@ impl AppState {
 
     /// Mark a subagent that never reported back (its turn was interrupted).
     pub fn abandon_subagent(&self, id: &str) {
+        // Every subagent exit passes here (its guard): its browser tab goes.
+        browser::release_client(id);
         self.with_subagent(id, |record| {
             if record.status == "running" {
                 record.status = "interrupted".to_string();
@@ -765,6 +767,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Bash" => shell::run_bash(ctx, &value).await,
         "WebFetch" => web::web_fetch(ctx, &value).await,
         "WebSearch" => web::web_search(ctx, &value).await,
+        "Browser" => browser::browser_tool(ctx, &value).await,
         // In the daemon, subagents run under the restart policy.
         "Agent" if ctx.state.daemon.in_daemon() => {
             crate::daemon::supervisor::run_subagent_supervised(ctx, &value, crate::daemon::supervisor::DEFAULT_WINDOW_SECS).await
@@ -1454,6 +1457,8 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let mut defs = core_tool_defs();
     defs.extend(crate::memory::tool::tool_defs());
     defs.push(crate::fieldnotes::tool_def());
+    // The native browser (WP7): one tool over the Pyris contract.
+    defs.push(browser::tool_def());
     // Offered only to unattended runs (see `Agent::tool_definitions`).
     defs.push(crate::daemon::wake::tool_def());
     // Offered only while an organization runs (see `Agent::tool_definitions`).
@@ -1861,7 +1866,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "ToolSearch",
-            "Search the tool catalog and load deferred tools such as MCP tools into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
+            "Search the tool catalog and load deferred tools such as MCP tools (and Browser, a real Chrome, in a small context window) into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
             json!({
                 "type": "object",
                 "properties": {

@@ -10,14 +10,14 @@
 //! | `fetch` | [`fetch`] |
 //! | `SecurityWatchdog` | [`security`] |
 //! | `PermissionsWatchdog` | [`permissions`] |
-//! | `bounded_read` (local copy until WP7 lands) | [`bounded_read`] |
+//! | `bounded_read` (WP7's, for a standalone [`register`]) | [`bounded_read`] |
 //!
 //! # Wiring (for WP7)
 //!
 //! - Routes: [`register`] installs every WP6 route (`/apis /downloads
 //!   /console /fetch` and `pages`' `/js /tabs /frames /focus`), each wrapped
-//!   in this module's [`bounded_read`]; [`register_with`] takes WP7's own
-//!   wrapper instead. The handlers return [`ReadResult`]: `Err` is a Python
+//!   in [`bounded_read`] (WP7's); [`register_with`] takes another wrapper
+//!   (the composed daemon's `control::bounded::raising`). The handlers return [`ReadResult`]: `Err` is a Python
 //!   exception escaping the handler, which `bounded_read` turns into its 500
 //!   body (with `browser_dead` when [`PyException::browser_dead`]).
 //! - `/start`: after the browser is up (Pyris: after `session.start()`,
@@ -57,7 +57,7 @@ pub mod security;
 
 use super::cdp::CdpError;
 use super::daemon_state::DaemonState;
-use super::dispatch::{self, Handler, Request, Response, Route, Router};
+use super::dispatch::{Handler, Request, Response, Route, Router};
 use super::error::BrowserError;
 use super::pages;
 use super::pyfmt;
@@ -66,7 +66,6 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
 use tokio::task::JoinHandle;
 
 /// Pyris `DEFAULT_READ_TIMEOUT` (`PYRIS_READ_TIMEOUT`, default 25 s).
@@ -253,23 +252,8 @@ pub const DEAD_BROWSER_NOTE: &str = "the browser behind this session is gone (Ch
      closed and reconnection failed): no action or read can succeed until the session is recreated -- \
      POST /stop, then POST /start, then navigate again (page state is lost).";
 
-/// pyris: `_best_effort_stop_loading` (direct CDP, each step bounded to 5 s).
-///
-/// TODO(merge): WP7's `control::bounded` owns this; this copy keeps WP6's
-/// routes complete until it lands.
-pub async fn best_effort_stop_loading(state: &DaemonState) {
-    let Some(inst) = state.instance() else { return };
-    let five = Duration::from_secs(5);
-    let Ok(Ok(page)) = tokio::time::timeout(five, inst.focused_page()).await else {
-        return;
-    };
-    let _ = page
-        .send_timeout("Page.stopLoading", Value::Null, five)
-        .await;
-    let _ = page
-        .send_timeout("Runtime.terminateExecution", Value::Null, five)
-        .await;
-}
+/// pyris: `_best_effort_stop_loading`: WP7's (`control::bounded`).
+pub use crate::browser::control::bounded::best_effort_stop_loading;
 
 /// The bound a `?timeout=` asks for (Pyris: `float(query timeout)`, default
 /// 25 on a parse error).
@@ -317,49 +301,13 @@ pub fn exception_response(
     Response::json(500, body)
 }
 
-/// pyris: `bounded_read(handler)`: `?timeout=` (default 25 s), a 504 after
-/// it with a stop_loading issued, a JSON 500 for an exception.
-///
-/// TODO(merge): WP7's `control::bounded` owns the real one (it also writes
-/// the latency log); pass it to [`register_with`] once it lands.
+/// pyris: `bounded_read(handler)`: WP7's (`control::bounded`: `?timeout=`,
+/// the 504 and the JSON 500 after a stop_loading, the latency log). The
+/// composed daemon installs WP6's routes with [`register_with`] and wraps
+/// them with every other bounded route instead.
 pub fn bounded_read(route: &'static Route, h: ReadHandler) -> Handler {
     let _ = route;
-    dispatch::handler(move |st: Arc<DaemonState>, req: Request| {
-        let h = h.clone();
-        async move {
-            let t = read_timeout(&req);
-            let method = req.method.clone();
-            let path = req.path.clone();
-            let fut = h(st.clone(), req);
-            // asyncio.wait_for: `t <= 0` times out before the handler runs;
-            // NaN fires at the handler's first suspension; inf (or a bound
-            // too large to represent) never does.
-            let outcome = if t <= 0.0 {
-                drop(fut);
-                Err(())
-            } else if t.is_nan() {
-                tokio::time::timeout(Duration::ZERO, fut)
-                    .await
-                    .map_err(|_| ())
-            } else {
-                match Duration::try_from_secs_f64(t) {
-                    Ok(d) => tokio::time::timeout(d, fut).await.map_err(|_| ()),
-                    Err(_) => Ok(fut.await),
-                }
-            };
-            match outcome {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(e)) => {
-                    best_effort_stop_loading(&st).await;
-                    exception_response(&st, &method, &path, &e)
-                }
-                Err(_) => {
-                    best_effort_stop_loading(&st).await;
-                    timeout_response(&method, &path, t)
-                }
-            }
-        }
-    })
+    crate::browser::control::bounded::bounded_route(h)
 }
 
 /// Pyris's `{"error": "no session"}` 400.
@@ -671,6 +619,7 @@ async fn watch_browser_events(
 mod tests {
     use super::*;
     use crate::browser::launch::LaunchConfig;
+    use std::time::Duration;
 
     #[test]
     fn exceptions_read_like_python() {
