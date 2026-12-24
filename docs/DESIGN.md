@@ -784,8 +784,13 @@ Permission and question dialogs are arrow-key menus:
 | ↑ / ↓ | multi-line draft | move between lines (idle: then history) |
 | Shift+Enter | terminals that report it (kitty protocol, modifyOtherKeys) | newline (idle and mid-turn) |
 | Ctrl+Z | composer, running turn, dialogs, viewer and subagent view | suspend; `fg` brings Meccha back with the draft |
-| ↓ | empty composer, agents running | focus the agent panel (idle: open `/subagents`) |
+| ↓ | empty composer, agents running or asleep | focus the agent panel (idle: open `/subagents`) |
 | ↑ / ↓, Enter, Esc | agent panel | select, view session, back to composer |
+| Ctrl+G | composer, running turn | open the oldest thing that needs you |
+| Space | agent panel | peek at the selected agent |
+| 1–9, y / n | agent panel, peeking | answer the question; approve or deny the held action |
+| Ctrl+X, Ctrl+X | agent panel | stop the selected agent |
+| Tab | permission dialog option | attach a note to that answer |
 | Enter | subagent view | steer the agent (queued until its next model call) |
 | Ctrl+C, Ctrl+C | subagent view (empty draft) | stop the agent |
 | Esc | subagent view | back (the draft is kept) |
@@ -1456,8 +1461,9 @@ deadline or any input from the user (capped by `maxInlineWaitSecs`),
 then continues. There are no loop detectors.
 
 **Settings** (`settings.json` → `missions`, shown in `/config` →
-Questions and `/mission config`): `questionDeadlineSecs` 300,
-`unattendedDeadlineSecs` 0, `collectiveSize` 3 (3–5),
+Questions and `/mission config`): `questionDeadlineSecs` 300 (while you
+are present), `unattendedDeadlineSecs` 0 (away or unattended),
+`awayAfterSecs` 600, `collectiveSize` 3 (3–5),
 `collectiveModels` [] (session model), `maxInlineWaitSecs` 3600.
 
 **API.** `mission::{steer, control, answer}` (live queues keyed by session
@@ -1466,6 +1472,204 @@ id, or `mission::MAIN` for the REPL), `mission::live_command`,
 `snapshot::{take, restore}`, `permissions::external_effect`,
 `mission::{ask, record_answer, tally, record_decision, hold,
 resolve_held, prepare_option_worktrees}`.
+
+## Supervision: attention, notifications, coming back
+
+Long-running work (missions, background agents, daemon missions) reaches
+the human through one model and a few quiet surfaces. Nothing here
+changes a quick ordinary turn: with no long-running work there are no
+rows, alerts, title changes, prompt text or model calls. Everything is
+built from harness records; no surface makes a model call.
+
+### Attention model (`src/attention.rs`)
+
+- One list of `Item`s, oldest first within a state: `needs you` (a
+  question, a held action, a permission dialog waiting, an escalation, a
+  budget stop), `asleep`, `ready for review` (a finished mission with
+  changes nobody opened), `working`, `done`. Sources: this session's
+  mission ledger, the permission dialog while it waits, and attached
+  daemon missions (the daemon sends its items with every records
+  broadcast; `{"op":"attention"}` answers on demand).
+- Every surface reads it: the agent panel, the composer footer, the
+  attention line, the window title, notifications, the catch-up, the
+  digest, `meccha inbox`. `attention::AttentionSource` / `InboxEntry` is
+  the adapter the `/inbox` store consumes; when `/inbox` exists the
+  attention line ends with `· /inbox`.
+- `resolve(item, Answer|Approve|Deny)` routes an answer: a local question
+  mid-turn goes to the live queue; daemon items go over the socket
+  (`answer`, `held`, `resume`); otherwise the matching slash command runs.
+
+### `ctrl+g` and the attention line
+
+- Under the composer, one line: the item itself when one waits
+  (`? Q3 Store: SQLite or Postgres · default SQLite in 3m · ctrl+g to
+  answer`), else a count (`2 need you · ctrl+g to go`). The footer reads
+  `1 needs you · ctrl+g to go · 2 running · ↓ to view`.
+- `ctrl+g` (idle or mid-turn) opens the oldest item: a question as the
+  question dialog (options plus an editable Other), a held action as
+  `Yes, run it as me` / `No, deny` / `Not now`, an escalation as
+  `Resume it` / `Not now`, a review item as `/diff mission`. With nothing
+  waiting the footer says `Nothing needs you` for a moment.
+
+### Agent panel additions
+
+- Rows gain states: `? perf  Q3 Store: … · default SQLite in 2m`
+  (`LAVENDER`), `✓ docs  Ready for review · /diff mission` (`SUCCESS`),
+  `⏸ port  Paused by you · /resume all`, `◯ bench  Asleep · wakes …`.
+  Sorted needs you, review, running, waiting, paused, asleep, done.
+  Mission rows show `progress 12m ago` (the last observed progress).
+- `space` peeks at the selected agent under its row: a question's options
+  numbered (`1-N to answer · enter to view · space to close`), a held
+  command (`y to approve · n to deny`), or a running agent's last three
+  activities. `ctrl+x` twice stops the selected agent
+  (`Press ctrl+x again to stop perf`).
+- Unread: an agent with finished output since you last opened it has a
+  bold name. Its session view opens with `· Since you last looked (14m) ·
+  23 tool calls · edited lexer.rs, parser.rs`.
+
+### Notifications (`src/alerts.rs`, `src/presence.rs`)
+
+- Presence: present (focused, or a key in the last 2 minutes), idle,
+  away (unfocused or idle for `missions.awayAfterSecs`, 600). Focus
+  reports (`CSI ?1004h`) are on only while Meccha owns a TTY, off on exit
+  and suspend; without them key idle time alone decides.
+- Needs-you items notify when you are not present (bounded deferral:
+  present and typing since the item appeared means you saw it), once per
+  item, coalesced within 10 s (`Meccha · 3 things need you`); a
+  permission dialog only after 6 s. Done events (a turn of 30 s or more,
+  a background command, a mission) notify only when away. Viewing an item
+  clears it (kitty closes its notification).
+- Channels, detected per terminal: OSC 99 (kitty), OSC 777 (foot, WezTerm,
+  urxvt, VTE), OSC 9 (iTerm2, Windows Terminal, ghostty, ConEmu, mintty),
+  else the bell. Inside tmux the sequence is wrapped in DCS passthrough
+  (and the bell rings too). Text is stripped of control characters.
+- Settings (`settings.json` → `notify`): `channel` (auto, osc9, osc777,
+  osc99, bell, off), `when` (away, always, never), `kinds` (question,
+  held_action, permission_prompt, escalation, mission_done, idle_prompt),
+  `desktop`, `command`. `daemon.notify` is read as an alias. `/notify`
+  shows the result; `/notify test` sends one.
+- The `Notification` hook runs for every delivered alert with
+  `{message, title, notification_type}`.
+- A daemon item that appears while the idle composer waits is painted
+  once in the spacer row above it.
+
+### Ambient status (`src/term_status.rs`)
+
+- Window title, only for long-running work and only after 2 s:
+  `? 2 need you · meccha`, `✻ Speed up the parser · meccha` (a mission
+  turn), `✓ done in 4m · meccha` (a long turn that ended while you were
+  away; cleared when you return). The previous title is pushed and popped
+  (`CSI 22;0t` / `CSI 23;0t`).
+- Taskbar progress (OSC 9;4) only in Windows Terminal, ghostty and ConEmu:
+  warning while something needs you, the criteria fraction or
+  indeterminate while a mission runs, error after a failed long turn.
+- `terminal.title`, `terminal.progress` (default on) turn them off.
+
+### Coming back (`src/catchup.rs`)
+
+```
+✻ While you were away · 2h 14m
+  ⎿  Needs you   Q3 Store: SQLite or Postgres · default SQLite in 2m · ctrl+g
+     Met         C2 Parser 2x faster · observed: cargo bench --bench parse
+     Decided     D2 Cache layout → per file · by 3 advisers · /mission decisions
+     Changed     7 files · +412 −96 · 3 commits on meccha/perf · /diff mission
+     At risk     cargo test -p lexer failing since 13:40
+     Spent       1.2h · 410k tokens
+     … timeline of 41 events · /catchup
+```
+
+- Printed when you come back (focus regained, or the first key after
+  `awayAfterSecs`) and something long-running changed; on open it
+  replaces the digest notice when daemon missions changed. Rows in this
+  order, each cut with `…`, never wrapped; agent prose only in the
+  `/catchup` timeline, labelled `(agent-claimed)`. What you last saw is
+  kept per session and, for daemon missions, in `daemon/seen.json`.
+- `/catchup [since]` prints it with the timeline (`/catchup 2h`).
+
+### Questions while you are here or away
+
+- A question asked while you are present gets `questionDeadlineSecs`
+  (300) with its countdown; asked while you are away it follows the
+  unattended rule at once (the collective decides reversible ones;
+  critical irreversible ones still wait). A daemon mission asking while
+  someone sits at an attached REPL gets the attended window (clients
+  report `{"op":"presence","state":…}` on their subscription).
+
+### Review-first endings (`src/review.rs`)
+
+```
+● Mission met · Speed up the parser 2x · 3h 12m
+  ⎿  Review      7 files · +412 −96 · 3 commits on meccha/perf · /diff mission
+     Verified    3 of 3 criteria (observed) · 4 of 4 checks passed at the audit
+     Decided     2 without you · /mission decisions
+     Next        a SIMD lexer would buy about 30% more (auditor)
+```
+
+- A turn that finishes the session's mission prints this block. The final
+  report starts with the same header (`Summary`, `Decided`, `Next`,
+  `Review`), the detailed sections below.
+- `/diff mission` (and `/diff since <ref|2h>`): the changes since the
+  mission's base commit, grouped by directory; test, CI and criteria files
+  flagged `⚠ test file` (the tamper diff's `protected_kind`); lock and
+  generated files collapsed to one row; then the viewer, one collapsible
+  block per file (enter expands). Opening it clears the review item.
+  `/diff` with no argument is unchanged.
+
+### Digest v2
+
+```
+Meccha digest  Tue 23 Dec · since you last read it (14h)
+  2 need you · 1 ready for review · 3 running · 1 asleep · $4.10 today
+
+  Needs you
+    ? perf     Q3 Store: SQLite or Postgres · waiting 3h · ctrl+g or meccha answer 3f2a Q3
+  Ready for review
+    ✓ docs     Rewrite the CLI help · 3 of 3 met · /diff mission
+  At risk
+    ⚠ port     no observed progress for 9h · 2 crashes · /mission
+```
+
+- `/digest` builds it now, from records, since you last read it (not only
+  the 3 a.m. file); the "for you" block stays under about 100 words;
+  `/digest all` adds the per-mission detail rendered (not raw markdown).
+  The daily file leads with the same block.
+
+### Last observed progress (display only)
+
+- `MeasuredRecord.last_progress {at, what}`: a criterion met, a failing
+  check that now passes, the test pass count going up, a commit. Shown as
+  `progress 12m ago` on mission rows, `Last progress  2h ago · C2 met` in
+  `/mission`, `no observed progress for 9h` in the digest. It never
+  stops, nudges or prompts the agent and never reaches the prompt.
+
+### From a shell or a phone
+
+- `meccha inbox [--json]`, `meccha answer <mission> <Q> <answer>`,
+  `meccha approve|deny <mission> <H>`, `meccha daemon pause|resume
+  [<mission>|all]`, in the command-line grammar.
+- An approval from anywhere allows that exact call once: the held entry
+  becomes `allowed`, the agent is told to run it again, and the permission
+  check consumes the allowance.
+- The notify `command` receives the payload as JSON on stdin and in
+  `MECCHA_NOTIFY_ID`, `_KIND`, `_TITLE`, `_BODY`, `_MISSION`, `_CWD`,
+  `_OPTIONS` (JSON) and `_REPLY` (the command that answers it). A phone
+  recipe with ntfy:
+
+  ```json
+  {"notify": {"command": "curl -s -H \"Title: $MECCHA_NOTIFY_TITLE\" -d \"$MECCHA_NOTIFY_BODY · $MECCHA_NOTIFY_REPLY\" ntfy.sh/<your-topic>"}}
+  ```
+
+### Pause all, approve with a note
+
+- `/pause all` pauses this session's mission and every daemon mission
+  (`⏸ Paused 3 missions · /resume all`); `/resume all` resumes the ones it
+  paused. Typed mid-turn, the session's mission pauses at once.
+- In a permission dialog, `tab` on an option attaches a note
+  (`Add a note for Meccha`); the agent reads `User approved with a note:
+  …` in the tool result.
+- `/permissions` lists what you approved most this session
+  (`Approved most: Bash(cargo test:*) · approved 5 of 5`); enter saves it
+  as a project allow rule in `.meccha/settings.local.json`.
 
 ## Daemon
 
@@ -1586,18 +1790,28 @@ A new digest prints one muted line under the welcome:
   waits on, why it needs you, criteria claimed done vs observed with
   current evidence, the measured record, held actions, model swaps, crashes
   and restarts, a timeline; then notifications.
-- Notifications (`daemon.notify`): `bell` (default on) in attached
-  sessions; `desktop` (default off): `notify-send` with arguments on Linux,
+- The digest leads with the "for you" block (see Supervision → Digest
+  v2); mission detail follows under `## Missions`.
+- Notifications (`daemon.notify`, also read as `notify`): in attached
+  sessions the REPL notifies through the terminal, presence-aware, from
+  the attention items (see Supervision); without that, `bell` (default
+  on); `desktop` (default off): `notify-send` with arguments on Linux,
   a fixed PowerShell toast script on WSL that reads the text from
   `MECCHA_NOTIFY_TITLE`/`MECCHA_NOTIFY_BODY` (passed through `WSLENV`);
-  `command`: a shell command run with `MECCHA_NOTIFY_KIND`, `_TITLE`,
-  `_BODY` set.
+  `command`: a shell command run with the payload as JSON on stdin and
+  `MECCHA_NOTIFY_ID`, `_KIND`, `_TITLE`, `_BODY`, `_MISSION`, `_CWD`,
+  `_OPTIONS`, `_REPLY` set (never interpolated into the command line).
 
 ### API for the missions layer
 
 - `Runtime.unattended`, `AppState.daemon.in_daemon()` / `.mission_id`.
 - `daemon::notify::notify(Kind::{Question, HeldAction, Escalation, MissionDone, Warning}, title, body)`.
-- `daemon::held::{hold, list, pending, resolve}`.
+- `daemon::held::{hold, list, pending, resolve, take_allowed}`.
+- Socket ops for supervision: `attention` (items), `answer {id, q, text}`,
+  `held {id, h, decision: approve|deny}`, `pause {id}`, `pause_all`,
+  `resume_all`, `reviewed {id}`; on a `subscribe` connection the client
+  sends `{"op":"presence","state":"present|idle|away"}` on change, and
+  every `records` broadcast carries `attention`.
 - `daemon::mission::MissionSpec {goal, cwd, model, permission_mode, ledger}`;
   `daemon::client::submit(&state_dir(), &spec)` over the socket, or
   `daemon::server::Daemon::submit` in-process; `client::steer`,

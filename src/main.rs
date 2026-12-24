@@ -2199,6 +2199,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_inbox_lists_what_needs_you_with_the_command_that_answers_it() {
+        use meccha::attention::{Item, Kind, Opt};
+        let now = chrono::Utc::now();
+        let question = Item {
+            id: "q:3f2a9c01:Q3".into(),
+            kind: Kind::Question,
+            mission: "3f2a9c01aa".into(),
+            agent_id: "3f2a9c01aa".into(),
+            agent: "perf".into(),
+            title: "Q3 Store: SQLite or Postgres".into(),
+            options: vec![Opt { label: "SQLite".into(), description: String::new() }],
+            local_id: "Q3".into(),
+            since: (now - chrono::Duration::hours(3)).to_rfc3339(),
+            critical: true,
+            ..Default::default()
+        };
+        let held = Item {
+            id: "h:a81b77:H1".into(),
+            kind: Kind::Held,
+            mission: "a81b7700".into(),
+            agent: "release".into(),
+            title: "git push origin meccha/perf".into(),
+            local_id: "H1".into(),
+            since: now.to_rfc3339(),
+            ..Default::default()
+        };
+        let text = meccha::viewer::lines::strip_ansi(&inbox_text(&[question, held], now, false));
+        assert!(text.starts_with("Inbox · 2 need you"), "{text}");
+        assert!(text.contains("? perf     Q3 Store: SQLite or Postgres · waits for you · waiting 3h"), "{text}");
+        assert!(text.contains("meccha answer 3f2a9c01 Q3 <answer>"), "{text}");
+        assert!(text.contains("meccha approve a81b7700 H1 · or deny"), "{text}");
+        assert!(strip(&inbox_text(&[], now, false)).contains("Nothing needs you"));
+    }
+
+    fn strip(text: &str) -> String {
+        meccha::viewer::lines::strip_ansi(text)
+    }
+
+    #[test]
     fn piped_input_follows_the_prompt_argument() {
         assert_eq!(join_prompt("review this", "diff --git a b\n"), "review this\n\ndiff --git a b");
         assert_eq!(join_prompt("", " task from stdin \n"), "task from stdin");

@@ -1022,6 +1022,29 @@ mod tests {
     }
 
     #[test]
+    fn tab_attaches_a_note_to_a_plain_answer() {
+        let mut s = spec(&["Yes", "Yes, always", "No"]);
+        let mut st = State::new(&s);
+        // Off by default: tab does nothing.
+        st.handle(&s, Key::Tab);
+        assert!(!st.notes[0]);
+        s.note_on_tab = true;
+        let mut st = State::new(&s);
+        st.handle(&s, Key::Tab);
+        assert!(st.notes[0] && st.editing(&s));
+        for c in "use --release".chars() {
+            st.handle(&s, Key::Char(c));
+        }
+        assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 0, text: "use --release".into() }));
+        // An empty note closes on Esc instead of cancelling.
+        let mut st = State::new(&s);
+        st.handle(&s, Key::Tab);
+        assert_eq!(st.handle(&s, Key::Esc), None);
+        assert!(!st.notes[0]);
+        assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 0, text: String::new() }));
+    }
+
+    #[test]
     fn arrows_wrap_and_enter_confirms() {
         let s = spec(&["a", "b", "c"]);
         let mut st = State::new(&s);

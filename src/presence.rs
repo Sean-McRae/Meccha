@@ -201,11 +201,22 @@ pub fn returns() -> u64 {
 
 /// The user at this terminal, now.
 pub fn local() -> Presence {
+    // Unit tests run for many minutes without a key: present unless a
+    // test put the signals in a known state.
+    #[cfg(test)]
+    if !TEST_SET.load(Ordering::Relaxed) {
+        return Presence::Present;
+    }
     classify(focused(), idle(), away_after())
 }
 
+#[cfg(test)]
+static TEST_SET: AtomicBool = AtomicBool::new(false);
+
 /// Test hook: put the local signals in a known state.
 pub fn set_for_tests(focused: Option<bool>, idle: Duration) {
+    #[cfg(test)]
+    TEST_SET.store(true, Ordering::Relaxed);
     FOCUS.store(
         match focused {
             Some(true) => 1,
@@ -323,13 +334,18 @@ pub fn most_present(reports: impl Iterator<Item = (Presence, Duration)>) -> Opti
 /// An interactive run asks its own terminal; a daemon run asks its attached
 /// clients. A charter marked unattended stays unattended.
 pub fn attended_for_question(run_unattended: bool, charter_unattended: bool, in_daemon: bool) -> bool {
+    attended_with(local(), remote(), run_unattended, charter_unattended, in_daemon)
+}
+
+/// The pure rule behind [`attended_for_question`].
+pub fn attended_with(local: Presence, remote: Option<Presence>, run_unattended: bool, charter_unattended: bool, in_daemon: bool) -> bool {
     if charter_unattended {
         return false;
     }
     if run_unattended {
-        return in_daemon && remote().map(Presence::attended).unwrap_or(false);
+        return in_daemon && remote.map(Presence::attended).unwrap_or(false);
     }
-    local().attended()
+    local.attended()
 }
 
 #[cfg(test)]
@@ -337,6 +353,23 @@ mod tests {
     use super::*;
 
     const AWAY: Duration = DEFAULT_AWAY_AFTER;
+
+    #[test]
+    fn questions_get_the_attended_window_only_with_someone_present() {
+        use Presence::*;
+        // The REPL: present or idle near the terminal is attended; away is not.
+        assert!(attended_with(Present, None, false, false, false));
+        assert!(attended_with(Idle, None, false, false, false));
+        assert!(!attended_with(Away, None, false, false, false));
+        // A charter marked unattended stays unattended.
+        assert!(!attended_with(Present, Some(Present), false, true, false));
+        // Headless runs are unattended; a daemon mission is attended while
+        // an attached client reports someone present.
+        assert!(!attended_with(Present, None, true, false, false));
+        assert!(!attended_with(Present, None, true, false, true));
+        assert!(attended_with(Away, Some(Present), true, false, true));
+        assert!(!attended_with(Present, Some(Away), true, false, true));
+    }
 
     #[test]
     fn presence_follows_focus_and_key_idle_time() {

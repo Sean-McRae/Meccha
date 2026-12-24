@@ -1358,4 +1358,46 @@ mod tests {
         publish(Vec::new());
         assert!(!has_agents());
     }
+
+    #[test]
+    fn attention_states_sort_first_and_peeks_show_the_question() {
+        let mut needs = agent("q1", "perf", Phase::NeedsYou("Q3 Store: SQLite or Postgres · default SQLite in 2m".into()));
+        needs.unread = true;
+        let review = agent("r1", "docs", Phase::Review("Ready for review · /diff mission".into()));
+        let paused = agent("p1", "port", Phase::Paused("Paused by you · /resume all".into()));
+        let asleep = agent("s1", "bench", Phase::Asleep("Asleep · wakes at 09:00".into()));
+        let running = agent("a1", "lexer", Phase::Running);
+        let rows = vec![asleep, running, paused, review, needs];
+        let l = plain(&layout(&rows, 0, 12, 100, None, false, 0, false));
+        let at = |name: &str| l.iter().position(|r| r.contains(name)).unwrap_or(usize::MAX);
+        assert!(at("perf") < at("docs") && at("docs") < at("lexer") && at("lexer") < at("port") && at("port") < at("bench"), "{l:#?}");
+        assert!(l[at("perf")].contains("? perf") && l[at("perf")].contains("Q3 Store"), "{l:#?}");
+        assert!(l[at("docs")].contains("✓ docs") && l[at("port")].contains("⏸ port") && l[at("bench")].contains("◯ bench"), "{l:#?}");
+        // Unread names are bold when coloured.
+        let coloured = layout(&rows, 0, 12, 100, None, false, 0, true);
+        assert!(coloured.rows.iter().any(|r| r.contains("\x1b[1m") && crate::viewer::lines::strip_ansi(r).contains("perf")), "{:#?}", coloured.rows);
+        // A peek on the question: numbered options and the keys.
+        let item = crate::attention::tests::question("Q3", "2026-12-23T10:00:00Z");
+        let peek = peek_lines(Some(&item), None, 100, false);
+        let text = peek.join("\n");
+        assert!(text.contains("1. SQLite") && text.contains("(default)") && text.contains("2. Postgres"), "{text}");
+        assert!(text.contains("1-2 to answer") && text.contains("space to close"), "{text}");
+        let target = Target::Agent("q1".into());
+        let with = plain(&layout_with_peek(&rows, 0, 20, 100, Some(&target), true, 0, false, Some((&target, &peek))));
+        let row = with.iter().position(|r| r.contains("perf")).unwrap();
+        assert!(with[row + 1].contains("Which store"), "{with:#?}");
+        // A held command: y and n decide.
+        let mut held = item.clone();
+        held.kind = crate::attention::Kind::Held;
+        held.detail = "git push origin meccha/perf".into();
+        let text = peek_lines(Some(&held), None, 100, false).join("\n");
+        assert!(text.contains("git push origin meccha/perf") && text.contains("y to approve") && text.contains("n to deny"), "{text}");
+    }
+
+    #[test]
+    fn daemon_progress_reads_as_its_age() {
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(12)).to_rfc3339();
+        assert_eq!(progress_text(&format!("progress {at} commit")).as_deref(), Some("progress 12m ago"));
+        assert_eq!(progress_text("progress soon"), None);
+    }
 }

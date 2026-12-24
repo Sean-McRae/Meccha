@@ -263,6 +263,10 @@ pub struct MeasuredRecord {
     /// Criteria met when progress was last noted (to see new ones).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub met_seen: Vec<String>,
+    /// The highest pass count seen per test command (a rising count is
+    /// progress). Display accounting only, never in a prompt.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub best_passed: std::collections::BTreeMap<String, u64>,
 }
 
 /// One observed progress event.
@@ -375,20 +379,18 @@ impl MeasuredRecord {
     }
 
     fn best_passed(&self, command: &str) -> Option<u64> {
-        let key = format!("passed:{}", truncate_chars(command, 300));
-        self.recent_commands.iter().rev().find(|c| c.command == key).and_then(|c| c.excerpt.parse().ok())
+        self.best_passed.get(&truncate_chars(command, 300)).copied()
     }
 
-    /// The highest pass count seen for a test command (kept among the
-    /// recent commands under a `passed:` key, so the ledger format stays).
+    /// The highest pass count seen for a test command.
     fn note_passed(&mut self, command: &str, n: u64) {
         if self.best_passed(command).is_some_and(|best| best >= n) {
             return;
         }
-        let key = format!("passed:{}", truncate_chars(command, 300));
-        self.recent_commands.retain(|c| c.command != key);
-        self.recent_commands.push(CommandRecord { command: key, exit_code: Some(0), call_id: String::new(), at: now_iso(), excerpt: n.to_string() });
-        cap_front(&mut self.recent_commands, RECENT_COMMANDS);
+        if self.best_passed.len() >= MAX_TEST_COMMANDS && !self.best_passed.contains_key(&truncate_chars(command, 300)) {
+            return;
+        }
+        self.best_passed.insert(truncate_chars(command, 300), n);
     }
 
     /// Keep the latest run of each check.
@@ -2399,5 +2401,30 @@ mod tests {
         assert_eq!(head[0], "Mission report · not met");
         assert!(head[1].starts_with("Summary: 1 of 2 criteria verified"), "{report}");
         assert_eq!(head[2], "Next: profiling the parser could reach 2x");
+    }
+
+    fn ran(command: &str, exit: i32, excerpt: &str, at: &str) -> Observation {
+        Observation { tool: "Bash".into(), command: Some(command.into()), exit_code: Some(exit), excerpt: excerpt.into(), at: at.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn progress_is_a_passing_test_a_rising_pass_count_a_commit_or_a_check() {
+        let mut m = MeasuredRecord::default();
+        m.record(&ran("cargo test", 0, "test result: ok. 3 passed; 0 failed", "2026-12-23T10:00:00Z"), None);
+        assert!(m.last_progress.is_none(), "a first passing run is not progress");
+        m.record(&ran("cargo test", 101, "test result: FAILED. 2 passed; 1 failed", "2026-12-23T10:05:00Z"), None);
+        assert!(m.last_progress.is_none());
+        m.record(&ran("cargo test", 0, "test result: ok. 3 passed; 0 failed", "2026-12-23T10:10:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().map(|p| (p.at.as_str(), p.what.as_str())), Some(("2026-12-23T10:10:00Z", "cargo test passing")));
+        m.record(&ran("cargo test", 0, "test result: ok. 5 passed; 0 failed", "2026-12-23T10:20:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().unwrap().at, "2026-12-23T10:20:00Z", "more tests passing");
+        m.record(&ran("git commit -m wip", 0, "", "2026-12-23T10:30:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().unwrap().what, "commit");
+        m.record(&ran("git commit -m wip", 1, "nothing to commit", "2026-12-23T10:40:00Z"), None);
+        assert_eq!(m.last_progress.as_ref().unwrap().at, "2026-12-23T10:30:00Z", "a failed commit is not progress");
+        // Accounting stays out of the commands the handoff reads.
+        assert!(m.recent_commands.iter().all(|c| !c.command.starts_with("passed:")));
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:30:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(progress_age(m.last_progress.as_ref().unwrap(), at).as_deref(), Some("2h ago"));
     }
 }

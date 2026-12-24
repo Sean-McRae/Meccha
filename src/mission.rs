@@ -1728,6 +1728,10 @@ mod tests {
         assert!(live_command("/goal tighten").is_some());
         assert_eq!(drain_controls(&[MAIN]), vec![Control::Tighten]);
         assert!(live_command("/answer Q1 Postgres").is_some());
+        // `/pause all` pauses this session's mission now and still runs
+        // after the turn (for the daemon's missions).
+        assert!(live_command("/pause all").is_none());
+        assert!(live_command("/pause").is_none());
         assert_eq!(drain_answers(&[MAIN]), vec![("Q1".to_string(), "Postgres".to_string())]);
     }
 

@@ -123,8 +123,6 @@ pub(crate) fn turn_started(prompt: &str) {
     crate::term_status::turn_started(label);
 }
 
-/// A turn ended after `took`: notify when it was long and the user away,
-/// and keep `✓ done in …` in the title until they are back.
 /// The mission status before this turn, to print its ending once.
 static MISSION_BEFORE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -145,6 +143,8 @@ pub(crate) fn mission_ending(agent: &Agent, color: bool) -> Option<String> {
     Some(rows.into_iter().map(|r| format!("{r}\n")).collect())
 }
 
+/// A turn ended after `took`: notify when it was long and the user away,
+/// and keep `✓ done in …` in the title until they are back.
 pub(crate) fn turn_ended(agent: &Agent, took: Duration, failed: bool) {
     let present = crate::presence::local() == crate::presence::Presence::Present;
     let long = took >= Duration::from_secs(30);

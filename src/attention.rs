@@ -59,9 +59,10 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    #[default]
     Question,
     Held,
     Permission,
@@ -100,7 +101,7 @@ pub struct Opt {
 }
 
 /// One thing waiting on the human.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     /// Stable across refreshes: `q:<mission>:Q3`, `h:<mission>:h1a2`,
     /// `perm:<n>`, `esc:<mission>`, `review:<mission>`.
