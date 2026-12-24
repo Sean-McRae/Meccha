@@ -19,10 +19,16 @@ dirs = "=5.0.1"
 futures-util = "=0.3.31"
 globset = "=0.4.15"
 ignore = "=0.4.23"
+# Read: crop/zoom images; Computer: screenshots as PNG.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libc = "=0.2.192"
 log = "=0.4.35"
 # Pure Rust inflate, already in the tree via std backtraces; used for PDF text.
 miniz_oxide = "=0.9.1"
+# Terminal: PTY sessions (Unix PTYs and Windows ConPTY) and their screens.
+portable-pty = "=0.9.0"
+# Script: an embedded JavaScript engine (QuickJS) that calls Meccha tools.
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
 regex = "=1.11.1"
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }
@@ -32,6 +38,7 @@ similar = "=2.6.0"
 thiserror = "=2.0.9"
 unicode-width = "=0.1.14"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "io-std", "signal", "time", "sync", "net"] }
+vt100 = "=0.18.1"
 uuid = { version = "=1.11.0", features = ["v4", "serde"] }
 walkdir = "=2.5.0"
 

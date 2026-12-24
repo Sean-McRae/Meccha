@@ -1031,6 +1031,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
             let detail = ["text", "title", "key", "tried", "id"].iter().map(|k| input_str(input, k)).find(|v| !v.is_empty()).unwrap_or("");
             if detail.is_empty() { action } else { format!("{action} · {}", flat(detail)) }
         }),
+        other if crate::tools::registry::find(other).is_some() => crate::tools::registry::label(other, input).unwrap_or_default(),
         _ => {
             let verb = match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
                 Some((server, tool)) => format!("{server} - {tool} (MCP)"),

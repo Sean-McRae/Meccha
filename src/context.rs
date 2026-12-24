@@ -143,6 +143,12 @@ pub struct Settings {
     /// Missions and the absent human (`"missions": {"questionDeadlineSecs": 300, ...}`).
     #[serde(default)]
     pub missions: crate::mission::MissionSettings,
+    /// Which tools load up front, per model (`"tools": {"profile": "lean", ...}`).
+    #[serde(default)]
+    pub tools: crate::tools::registry::ToolSettings,
+    /// OS sandbox for commands (`"sandbox": {"mode": "workspace-write", ...}`).
+    #[serde(default)]
+    pub sandbox: crate::tools::sandbox::SandboxSettings,
 }
 
 impl Settings {
@@ -174,6 +180,8 @@ impl Settings {
         self.memory.merge(other.memory);
         self.missions.merge(other.missions);
         self.org.merge(other.org);
+        self.tools.merge(other.tools);
+        self.sandbox.merge(other.sandbox);
     }
 }
 

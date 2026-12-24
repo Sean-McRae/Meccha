@@ -233,6 +233,12 @@ impl Dialog {
         })
     }
 
+    /// The next key, for a dialog that draws its own screen (the Terminal
+    /// handover): `Ok(None)` after `timeout`, `Err(())` when input closed.
+    pub(crate) fn read_key(&mut self, timeout: Duration) -> Result<Option<crate::input::Key>, ()> {
+        self.reader.read(timeout)
+    }
+
     /// Print permanent text (e.g. the one-line outcome) after erasing the
     /// current frame. Lines must end with `\n`.
     pub fn print(&mut self, text: &str) {

@@ -978,6 +978,7 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         &[],
         &[],
     ));
+    let _ = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, cwd, &[]);
     let hooks = Arc::new(crate::hooks::HookEngine::new(loaded.settings.hooks.clone(), cwd.to_path_buf(), false));
     let mut provider = crate::provider::ProviderClient::new(resolved.config.clone())?;
     provider.retry.max_retries = Some(config.provider_retries);
