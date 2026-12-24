@@ -2898,13 +2898,18 @@ subagent type is read-only comes from its resolved definition
 **Provenance-aware egress (`security::egress`).** Every sink (WebFetch,
 shell commands that reach the network, MCP tools not marked read-only,
 search queries) is judged by what it sends and where, after the permission
-engine. The session records what the user typed and what untrusted sources
-returned (`SessionSecurity`). Reading, searching and following a link a
-page or the user showed never ask. These do: a registered secret going to
+engine. The session records what the user typed, what untrusted sources
+returned and what this machine's files and commands showed
+(`SessionSecurity`). Reading, searching, following links and going to an
+address the model knows never ask, whatever its length or the numbers in
+it: not having seen an address is no sign of a leak. These do: a registered secret going to
 a host it is not set up for, the canary token, a cloud metadata address,
 and, once untrusted content entered the session, a private address, an
-upload, or a request whose URL carries data no page or message showed (a
-credential-shaped token, or 64 or more novel characters). The dialog's
+upload, or a request whose URL carries data: a token that reads as a
+credential or encoded value, or 64 or more characters that are cut-up
+opaque pieces or runs of three or more words this machine's content says
+in the same order (`egress::carried_data`). Private text reworded by the
+model is not recognized; registered secrets are, everywhere. The dialog's
 "don't ask again" grants the host (`SessionGrant::Domain`, shared with
 `WebFetch(domain:…)` rules) and lets the secrets in that call go there.
 With nobody attending a live mission, the step is held

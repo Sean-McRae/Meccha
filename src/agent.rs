@@ -2242,6 +2242,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 self.state.memory.taint();
                 self.state.security.note_untrusted(source, &outcome.output);
             }
+        } else if crate::security::egress::sinks(&prepared.name, &prepared.input, &|_| false).is_empty() {
+            // Content of this machine: what a request must not carry out
+            // unasked once untrusted content is in the session. (A failed
+            // request only repeats the address it was given.)
+            self.state.security.note_private(&outcome.output);
         }
         self.state.observations.lock().unwrap().record(observation);
         source

