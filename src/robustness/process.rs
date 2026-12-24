@@ -190,10 +190,11 @@ async fn a_huge_file_is_refused_without_being_read() {
     let big = dir.path().join("big.log");
     // Sparse: 40 GB that takes no space.
     std::fs::File::create(&big).unwrap().set_len(40 << 30).unwrap();
-    let started = Instant::now();
+    // Reading it would cost many seconds of copying zeros.
+    let cpu = super::CpuTimer::start();
     let out = execute_tool(&ctx, "Read", &json!({"file_path": big.display().to_string()})).await;
     assert!(out.is_error && out.output.contains("too large"), "{}", out.output);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(cpu.spent() < Duration::from_secs(2), "{:?}", cpu.spent());
 }
 
 #[tokio::test]

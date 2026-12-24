@@ -297,12 +297,12 @@ fn huge_deltas_parse_in_linear_time() {
     body += &sse(&json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": args}}));
     body += &sse(&json!({"type": "message_stop"}));
     let chunks: Vec<Vec<u8>> = body.as_bytes().chunks(1024).map(<[u8]>::to_vec).collect();
-    let started = Instant::now();
+    let cpu = super::CpuTimer::start();
     let got = anthropic("", &chunks).unwrap();
     assert_eq!(got.text.len(), text.len());
     assert_eq!(got.content[1]["input"]["content"].as_str().unwrap().len(), 4 << 20);
     // Quadratic rescanning would take minutes here.
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(cpu.spent() < Duration::from_secs(20), "{:?}", cpu.spent());
 }
 
 #[test]

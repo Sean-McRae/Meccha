@@ -1121,13 +1121,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_thousand_queued_agents_are_cheap() {
+    #[test]
+    fn a_thousand_queued_agents_are_cheap() {
+        // A runtime without timers: a queue that polled or slept would panic.
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(a_thousand_queued_agents());
+    }
+
+    async fn a_thousand_queued_agents() {
         let pool = Pool::new(4);
         let running = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let started = Instant::now();
+        let cpu = crate::robustness::CpuTimer::start();
         let agents = (0..1000).map(|i| {
             let pool = pool.clone();
             let running = running.clone();
@@ -1143,7 +1149,7 @@ mod tests {
         });
         futures_util::future::join_all(agents).await;
         drop(tx);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(cpu.spent() < Duration::from_secs(2), "{:?}", cpu.spent());
         assert!(peak.load(Ordering::SeqCst) <= 4);
         let mut events = 0usize;
         while rx.recv().await.is_some() {

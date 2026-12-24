@@ -8,7 +8,7 @@ use crate::permissions::{catastrophic_reason, external_effect, is_read_only_bash
 use crate::shell::{display_command, is_read_only, parse, relativize_paths, strip_cd_cwd};
 use serde_json::json;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const PIECES: &[&str] = &[
     "ls", "cat", "rm -rf", "git", "push", "echo", "sudo", "cd", "/", "..", "~", "$HOME", "${X:-y}", "$(", ")", "`", "'", "\"", "\\",
@@ -68,9 +68,9 @@ fn enormous_commands_are_checked_quickly() {
         "x=\"".to_string() + &"$y".repeat(50_000),
     ];
     for command in &cases {
-        let started = Instant::now();
+        let cpu = super::CpuTimer::start();
         exercise(command, cwd);
-        let took = started.elapsed();
+        let took = cpu.spent();
         assert!(took < Duration::from_secs(10), "{} bytes starting {:?} took {took:?}", command.len(), &command[..20]);
     }
 }
