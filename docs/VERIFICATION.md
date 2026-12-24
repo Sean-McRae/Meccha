@@ -19,7 +19,13 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
-## Unreleased — browser timing
+## v0.10.0 (2026-12-24)
+
+The release tree, `cargo test --locked` in four parallel parts: 1438 passed, 1 failed (`browser::stream::motion::tests::wait_change_rearms_a_quiet_cast_between_slices`: the right answer in 1.4 s under the load of the other parts, against a fixed 1 s bound; 12 of 12 alone). The bound no longer depends on machine speed, and the test passes. No compiler warnings. `cargo check --all-targets` passed on macOS (Intel) for 9ad0ad9, before code tools, expert by default and the browser fixes were merged; the release workflow compiles and starts every published binary.
+
+Live on Arcane: see "Expert by default" below. The parts, as each was verified on its own branch:
+
+### Browser timing
 
 Two live-Chrome tests failed now and then even when run alone. Both showed a real fault in `src/browser` (inherited from Pyris), a third was a wrong assumption in the test.
 
@@ -35,7 +41,7 @@ Two live-Chrome tests failed now and then even when run alone. Both showed a rea
 - **`browser_wp5::motion_finds_the_sprite_and_flags_full_repaints`** (28 of 34 alone): a test fault. It expected the sprite, at 3 px per animation frame, to move 40 px in 300 ms, which needs 45 fps. In the failing runs `motion` reported the 24 to 36 px it had really moved. The window is now the time the page needs for 90 px.
 - After the fixes, alone: 20 of 20 for each of the three. The whole wp3, wp4 and wp5 suites passed 3 times each (load 3 to 25). `cargo test -j 2`: 1167 lib (13 ignored), 8 bin, browser 10 + 9 + 6 + 7 + 10 + 9 + 8, daemon 5, sandbox 4, update 1 passed, none failed.
 
-## Unreleased — expert by default
+### Expert by default
 
 The trigger: the owner asked mech how to build a hyper realistic snow globe. The answer had clever late-stage tricks (glass IOR and fake dispersion, subsurface snow, caustics, negative fill, AgX, OptiX) but skipped what any 3D artist covers first: bevels and subdivision, procedural modeling, a PBR workflow, glass transmission, emissive lighting and soft shadows, a particle system, depth of field, bloom and grading. The person should never need those words. Research notes and sources: `~/src-ref/wave3/expert-craft.md`. In short, expert personas alone do not raise accuracy (Zheng et al.; Wharton "Playing Pretend"). What helps is stepping back to principles first (Step-Back, generated knowledge, Plan-and-Solve) and checking against a task-specific checklist (TICK/STICK, RLCF, Rubrics as Rewards, Self-Refine). Overthinking work (2412.21187) shows reasoning models spend far more tokens than easy work needs.
 
@@ -46,7 +52,7 @@ Nothing keys on a phrasing, a quality word or a field: no keyword lists, no per-
 - **Polish** (`src/polish.rs`) keeps the outcome the person wants, judged from the whole message however it is worded, and only makes the wording clearer. A dropped or shortened paste chip or code block is put back instead of failing the polish, and the prompt says a placeholder is content the agent receives. A first version also wrote a per-stage "quality bar" block into polished prompts; it was removed (see round 1).
 - **Refusals** (`src/ui.rs` `DENIAL_GUIDANCE`): every refusal path (deny rule or `dontAsk`, a session that cannot ask, the user's no, the same inside Script and BestOf, held actions denied or refused on re-check) ends with one sentence: the decision is about the action, not the tool; the same check applies whichever tool, script or agent attempts it; continue with what is allowed, deliver, and say what could not be run or checked. Text only: no gate, detector or retry limit, and nothing permitted changed.
 
-### Live runs on Arcane (`crucible`), interactive TUI in tmux, polish on, `--permission-mode dontAsk`
+#### Live runs on Arcane (`crucible`), interactive TUI in tmux, polish on, `--permission-mode dontAsk`
 
 Each run had a 200-second cap and ran in its own empty scratch directory. Run outputs, reference checklists and research notes were kept out of the agent's reach, and each run's session was removed before the next. (The first landing-page "before" run found and read the checklist while hunting the machine; it was discarded and re-run isolated.) Coverage is scored against checklists written before the runs (1 = named in the field's terms, 0.5 = vague): F = fundamentals, A = advanced moves.
 
@@ -90,7 +96,7 @@ Tests: `polish::tests::polish_keeps_the_wanted_outcome_and_the_size_budget`, `tr
 
 Single runs on one model: they show the regressions are gone, not an average.
 
-## Unreleased — code intelligence tools
+### Code intelligence tools
 
 Branch `code-tools` (on ux-overhaul; `models` 4328ef2 and ux-overhaul 27e0d08, with security, merged in). Design: `docs/DESIGN.md` → Code intelligence; research: `/home/wsl/src-ref/wave3/tools.md` items #1, #2, #4, #8, #11–#13, #18 and the checkpoint and dependency-source extras. No model API or shared server was used: every test runs against fakes, local tools or the mock provider.
 
@@ -111,7 +117,7 @@ Branch `code-tools` (on ux-overhaul; `models` 4328ef2 and ux-overhaul 27e0d08, w
   - `code::tests`: all nine tools registered once and deferred at the standard tier with catalog lines, loaded by `select:`, ApplyPatch up front beside Edit for gpt-5.1-codex and gpt-oss through the model table, a subagent without ToolSearch gets the ones it names; permission classification and edit targets (`apply_patch` in Bash, a Checkpoint restore of a file); protected files ask in accept-edits mode for SymbolEdit, ApplyPatch and `apply_patch` in Bash, are refused when an AstGrep rewrite finds one, are not asked about twice when the call named them, and pass in bypass mode; a Debug launch is judged as `python3 app.py …` or the binary, attach asks, `may_run`/`authorize_run` follow the engine; settings merge. `render::tests::edit_rows_show_new_errors_from_the_checks_and_nothing_when_clean`.
 - `cargo test` after the merges: 1282 passed, 13 ignored (lib), every integration target passed (browser_wp3 and browser_wp4 included this run), 0 failed. Before the merges: `cargo test --lib --features "ast-grep embeddings" -- code::astgrep code::search`, 7 passed, including the tree-sitter library matcher and the reciprocal-rank fusion. The release build and clippy are run at integration.
 
-## Unreleased — talk authorship
+### Talk authorship
 
 Branch `talk-authorship` (from `ux-overhaul` at f534c45). A record's authority on Talk comes from proof of local authorship, not from the file being there (design: "Authority is proof of local authorship" under `## Talk` in `docs/DESIGN.md`).
 
@@ -123,7 +129,7 @@ Branch `talk-authorship` (from `ux-overhaul` at f534c45). A record's authority o
 - Other `.meccha/` files checked for the same impersonation: none carry an identity's authority. The mission ledger, held actions, the daemon journal and the wake inbox live in the session directory under `<config>/projects/…`, which a repository cannot commit. `.meccha/org/<id>/` is keyed by a random per-mission id held in that session state, and its proposals now arrive on Talk; the shared discovery graveyard (`.meccha/org/graveyard.jsonl`, dead ends to avoid) is read as content, not as anyone's act. Memory inbox proposals (`.meccha/memory/inbox/*.json`) name a subagent in `by` and default to `trust: trusted` when the field is absent, but merging one does nothing a repository cannot already do by committing the note itself (memory is content under folder trust, not an identity's act), so it is left to the memory team.
 - Tests (`talk::tests`): `a_planted_steer_is_never_delivered_and_starts_nothing`, `a_planted_approval_presses_nothing`, `a_record_changed_in_place_stops_counting`, `a_record_copied_from_another_project_or_copied_again_does_not_verify`, `a_store_from_before_signing_is_shown_and_adopted_explicitly` (also: new ids skip legacy ones, only `@you` adopts, a change after adoption voids it), `the_key_is_private_and_sealed`; end to end (`agent::talk_tests`): `a_steer_planted_in_the_repository_never_reaches_the_steward`.
 
-## Unreleased — supervision
+### Supervision
 
 Supervising long-running work (design: `docs/DESIGN.md` → "Supervision: attention, notifications, coming back"). New modules: `src/attention.rs` (one attention model; `AttentionSource`/`InboxEntry` adapter for `/inbox`), `src/alerts.rs` (terminal notifications and the gate), `src/presence.rs`, `src/term_status.rs` (title and OSC 9;4), `src/catchup.rs` (the "while you were away" block and digest v2's "for you" block), `src/review.rs` (`/diff mission`, the mission-end block), `src/approvals.rs`, `src/interactive/supervise.rs` (REPL glue: watcher, `ctrl+g` dialogs, peek answers, `/catchup`, `/digest`, `/notify`, `/pause all`), `src/daemon/server/attend.rs` (socket ops `attention`, `answer`, `held`, `pause`, `pause_all`, `resume_all`, `reviewed`, presence on subscriptions). Shared files were touched in place only: `input.rs` (focus reports, panel keys, `ctrl+g`, restore on exit and suspend), `complete.rs` (`ctrl+g`, footer, focus-in catch-up, spacer-row announcements), `render.rs` (one attention line, panel hints), `panel.rs` (states, peek, `ctrl+x ctrl+x`, unread), `views.rs` (`working_tree_diff_since`), `viewer/` (`open_review`, the "since you last looked" row), `mission.rs` (`awayAfterSecs`, hint text, `/pause all` mid-turn), `tools/mod.rs` (presence-aware deadline), `harness.rs` (`last_progress`, the final report header), `agent.rs` (approve-with-note, allowances consumed once), `daemon/{client,server,held,notify,digest}.rs`, `cli.rs`/`main.rs` (`inbox`, `answer`, `approve`, `deny`, `daemon pause|resume [all]`).
 
@@ -159,7 +165,7 @@ tmux playtest (isolated `tmux -L` server, `focus-events on`, `MECCHA_CONFIG_DIR`
 - `/notify` (bell through tmux, when you're away, focus reports), `/digest` (BLUF: `3 need you · 2 asleep`, then Needs you rows with their reply commands), `/diff mission` (summary, grouped rows, then the review viewer headed `Review`), `/catchup` (block and timeline without your own pauses and resumes). The title is restored on exit.
 - Found and fixed during the playtest: `records()` took the live map's lock twice (hung the daemon socket once a mission ran); the loop-top catch-up check held the mission lock while reading attention (hung the REPL after a turn when you had come back mid-turn); the catch-up on a typed return swallowed the key and keys read ahead; first-key returns ignored `awayAfterSecs` below 120 s; the digest said "since you last read it" before any read; `Spent` showed `0s`; announcements for items already waiting at open; a doubled `✓ ⏸`; a doubled `enter to view` in peeks.
 
-## Unreleased — model adaptivity
+### Model adaptivity
 
 Design: "Model adaptivity" in `docs/DESIGN.md`; report: wave 3 `models.md` (15 upgrades). Every behaviour that depends on the model or the server is profile data in `assets/models.json` (embedded) plus `<config dir>/profiles/*.json`, resolved once per session; code reads profile fields and server answers, never model names (`models::tests::no_model_name_matching_outside_the_table` greps for it).
 
@@ -198,7 +204,7 @@ Merged with `ux-overhaul` (exec-tools, memory overhaul, WP7 browser). One deferr
 - Golden bodies were re-blessed: key order only, since serde_json now preserves insertion order. The parsed JSON is identical.
 - The three 8k compaction tests are this branch's versions. Three memory-overhaul tests ran at 12k with a step count sized for a 7k-token tool list. Measured at the new `minimal` tier (847-token prefix, about 450 tokens a step, the first summary near step 22 with masking off and 45 with it on), they now run 30 steps with masking off (the summary tiers, rehydration) and 120 with masking on (citations).
 
-## Unreleased — talk
+### Talk
 
 Durable, acked, threaded conversation between the human and agents and among agents (design: `## Talk` in `docs/DESIGN.md`; the spec's non-goal now reads "no debate for decisions", with bounded addressed asks allowed). Final state: `cargo test` 590 lib + 6 bin + 1 daemon process test passed, 2 ignored; clippy reports nothing on new or changed lines; `cargo build` warning-free (the release build runs at integration).
 
@@ -220,7 +226,7 @@ Durable, acked, threaded conversation between the human and agents and among age
 - Merged with ux-overhaul four times (memory and collaboration overhauls, browser, UX audit, performance; then robustness, execution tools, autonomy overhaul, browser WP5/WP7; then the 0.9.0 release and build speed; then release platforms). Talk joins Board in the lean tool profile's up-front set (it is offered only to an agent with someone to talk to, so ordinary turns are unchanged), and the daemon's `talk` op sits beside the new shutdown handling. From the first merge: `org::findings` (the collaboration team's seam) now posts to and reads from the Talk findings board, so there is one board: the merge gate's advisory review findings reach the workers whose scopes overlap them, a worker on Talk gets findings in its inbox rather than its prompt, and the control arm gets none. A finding alone no longer starts a run for an idle identity (it waits for the reader's next one). `Board run` keeps its in-flight runs and early return together with the board-derived width, review holds, wait notes and compute accounting; in-flight runs count against the slots only while they hold one, so with one slot a worker waiting on Talk lets the peer it asked start (`two_workers_ask_each_other_mid_task_and_both_finish_with_the_answers` deadlocked on the merged width until then). A mention of a name not on the store yet stays addressed and reaches it when it joins (a worker whose run has not started), and the poster is told. Steers keep prompt polishing, and any agent drains its own per-session queue (`agent_control::steer`). Rejected options in a decision record name how it was decided (the checks, or the advisers after the audit). Tests: `org::findings::tests::the_organization_shares_findings_on_talk_and_reads_them_back_by_scope`, plus the finding assertion in `talk::tests::findings_reach_overlapping_scopes_once_as_one_compact_block`.
 - Settings: `talk.nudgeAfterMinutes` (default 30) for quiet-thread reminders. Delivery retries once (two runs), then marks the item undelivered and posts a failure to whoever sent it.
 
-## Unreleased — security
+### Security
 
 The security audit of 2026-12-23 (prompt injection, secrets and unattended operation; vulnerabilities V1–V14, upgrades U1–U14), implemented under the owner's rule: capability-preserving security, no hard-coded judgement gates; provenance, isolation, least-privilege defaults with a one-key grant, auditability and recovery, integrated with the permission modes (the user's own bypass stays a true bypass; a repository can never choose it). Design: `docs/DESIGN.md` "Security model"; code: `src/security/`. Every repro in the audit is a regression test, run against the mock provider with harmless `touch` payloads in scratch directories; no real attacker host is ever contacted (`.example` names are never resolved under test, and every exfiltration attempt is refused or held before a request is made). No live model runs.
 
@@ -249,7 +255,7 @@ Merged with ux-overhaul (memory and collaboration overhauls, browser WP1–WP7, 
 
 Not in this change (other teams): U3 OS sandbox (landed with the execution tools as `src/tools/sandbox.rs`, opt-in; the egress gate still judges every call it auto-allows) and the egress proxy of U4; the browser's own capabilities (U9: unrestricted by owner decision; only taint and redaction hooks are provided). Residual while the sandbox is off: a repository's `.git/config` can still set `diff.external` or a textconv driver for an auto-allowed `git diff` (an empty override breaks `git diff`); `.git/config` itself is a protected path and is never delivered by a clone.
 
-## Unreleased — release platforms
+### Release platforms
 
 - The v0.9.0 release workflow built Linux (x86_64 glibc and musl, aarch64).
   macOS failed on one Linux-only constant (`CLOCK_BOOTTIME` in
@@ -261,7 +267,7 @@ Not in this change (other teams): U3 OS sandbox (landed with the execution tools
   Windows runs the Linux build under WSL.
 - `cargo test --lib -- daemon::wake robustness::time`: 12 passed (Linux).
 
-## Unreleased — build speed
+### Build speed
 
 `meccha update` had been taking 6 to 11 minutes. The cause was `[profile.release]` with `lto = "thin"` and `codegen-units = 1`: the 110k-line library's LLVM codegen ran on one thread, then the binary re-ran ThinLTO over the whole program, and there was no incremental cache. The new browser dependencies add only about 150 CPU-s to a clean build, and nothing to a rebuild.
 
