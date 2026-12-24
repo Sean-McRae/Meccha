@@ -607,6 +607,9 @@ impl Agent {
                     // Board exists only while an organization runs, so
                     // other turns' tool lists are unchanged.
                     && (name != "Board" || crate::org::active(&self.state).is_some())
+                    // Consult exists only when a different consult model is
+                    // configured.
+                    && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
                     && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
             })
             .map(|mut def| {
@@ -1823,6 +1826,10 @@ Do not retry this call or a variant that changes the same things; use an allowed
         if agent_calls > 1 || spawns_background {
             self.ensure_swarm_measured(tx).await;
         }
+        if tool_uses.iter().any(|(_, name, _)| name == "Consult") {
+            // The consulted model sees this conversation as it stands.
+            self.state.org.set_fork(&self.session_id, crate::org::consult::Fork { system: self.effective_system_prompt(), messages: self.messages.clone() });
+        }
         let waits_on_children = tool_uses.iter().any(|(_, name, input)| {
             (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input))
         });
@@ -2910,11 +2917,21 @@ Do not retry this call or a variant that changes the same things; use an allowed
     /// decision made in their absence, roll back to that decision's
     /// checkpoint first. Returns the message for the agent.
     pub fn deliver_answer(&mut self, id: &str, answer: &str) -> Result<String> {
-        let (text, overrules) = {
+        let (text, overrules, confirmed) = {
             let mut guard = self.state.mission.lock().unwrap();
             let mission = guard.as_mut().ok_or_else(|| anyhow!("no mission"))?;
-            crate::mission::record_answer(mission, id, answer)?
+            let decided = mission.ext.questions.iter().find(|q| q.id.eq_ignore_ascii_case(id) && q.status == "decided").map(|q| q.id.clone());
+            let (text, overrules) = crate::mission::record_answer(mission, id, answer)?;
+            // The human confirmed what the collective decided.
+            let confirmed = decided.filter(|_| overrules.is_none()).and_then(|qid| {
+                let q = mission.ext.questions.iter().find(|q| q.id == qid)?;
+                mission.ext.decisions.iter().rev().find(|d| d.question_id == qid).map(|d| (d.clone(), q.answer.clone()))
+            });
+            (text, overrules, confirmed)
         };
+        if let Some((record, answer)) = confirmed {
+            crate::mission::collective::learn(&self.runtime.cwd, &record, &answer);
+        }
         let text = match overrules {
             Some(decision) => {
                 let answer = self
@@ -2946,6 +2963,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         if !record.overruled.is_empty() {
             return Err(anyhow!("{} was already overruled", record.id));
         }
+        crate::mission::collective::learn(&self.runtime.cwd, &record, answer);
         let rollback = if record.checkpoint.is_empty() {
             format!("No checkpoint was taken for it ({}), so nothing was rolled back: undo what followed from \"{}\" yourself.", if record.checkpoint_note.is_empty() { "none" } else { &record.checkpoint_note }, record.decision)
         } else {
@@ -3001,8 +3019,14 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 Err(err) => record.checkpoint_note = format!("{err:#}"),
             }
             let mut context = format!("{}\n\nOptions: {}\n", record.question, record.options.join(" · "));
+            for row in &record.readout {
+                context.push_str(&format!("\nCheck: {row}"));
+            }
             for (i, vote) in record.votes.iter().enumerate() {
                 context.push_str(&format!("\nAdviser {} ({}): {} — {}", i + 1, vote.model, if vote.choice.is_empty() { "(no valid choice)" } else { &vote.choice }, vote.why));
+            }
+            for row in &record.audit {
+                context.push_str(&format!("\nAudit: {row}"));
             }
             let consequences = format!(
                 "Made while the user was away, in-project and reversible. {} Overrule with /mission decisions.",
@@ -3045,73 +3069,18 @@ Do not retry this call or a variant that changes the same things; use an allowed
         true
     }
 
-    /// 3–5 short independent read-only runs (each sees the real state, the
-    /// question and its options, never another's answer; the configured
-    /// models in turn; one after another when the pool has one or two
-    /// slots), then a fresh judge.
+    /// The collective decides `q` (`mission::collective`): evidence over the
+    /// prepared options first, then lens-partitioned advisers whose claims
+    /// Meccha checks, a divergence audit and measured weights. Runs while
+    /// this agent's slot is lent to its advisers.
     async fn decide_collectively(&self, tx: &Option<UnboundedSender<AgentEvent>>, q: &crate::mission::PendingQuestion) -> crate::mission::DecisionRecord {
-        let settings = self.runtime.loaded.settings.missions.clone();
-        let n = settings.collective();
-        let models: Vec<String> = if settings.collective_models.is_empty() { vec![self.model.clone()] } else { settings.collective_models.clone() };
-        self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} by its deadline · {n} independent advisers decide it", q.id)));
-        let inputs: Vec<Value> = (0..n)
-            .map(|i| {
-                json!({
-                    "description": format!("Adviser {} of {n} on {}", i + 1, q.id),
-                    "prompt": crate::mission::adviser_prompt(q, i + 1, n),
-                    "subagent_type": "Explore",
-                    "model": models[i % models.len()],
-                    "max_turns": 12,
-                })
-            })
-            .collect();
-        let replies: Vec<Result<String>> = if swarm::pool().stats().capacity <= 2 {
-            let mut out = Vec::new();
-            for input in &inputs {
-                out.push(Box::pin(run_subagent_from_agent(self, input)).await);
-            }
-            out
-        } else {
-            let ctx = self.tool_context();
-            let runs = join_all(inputs.iter().map(|input| Box::pin(run_subagent_inner(&ctx, input, None, None))));
-            let results = match &self.slot {
-                Some(slot) => slot.lend(runs).await,
-                None => runs.await,
-            };
-            results.into_iter().map(|r| r.map(|(text, _)| text)).collect()
-        };
-        let votes: Vec<crate::mission::Vote> = replies
-            .into_iter()
-            .zip(&inputs)
-            .map(|(reply, input)| {
-                let model = input["model"].as_str().unwrap_or("").to_string();
-                match reply {
-                    Ok(text) => crate::mission::parse_vote(q, &model, &text),
-                    Err(err) => crate::mission::Vote { model, choice: String::new(), why: format!("could not run: {err:#}") },
-                }
-            })
-            .collect();
-        let judge_input = json!({
-            "description": format!("Judge on {}", q.id),
-            "prompt": crate::mission::judge_prompt(q, &votes),
-            "subagent_type": "Explore",
-            "max_turns": 6,
-        });
-        let judge = Box::pin(run_subagent_from_agent(self, &judge_input)).await.ok().map(|text| crate::mission::parse_vote(q, &self.model, &text));
-        let (decision, note) = crate::mission::tally(q, &votes, judge.as_ref());
-        let judge_why = judge.as_ref().map(|j| j.why.clone()).filter(|w| !w.is_empty());
-        crate::mission::DecisionRecord {
-            question_id: q.id.clone(),
-            question: format!("{} ({}): {}", q.id, q.header, q.question),
-            options: q.labels(),
-            votes,
-            judge: match judge_why {
-                Some(why) => format!("{note}; judge: {}", crate::tools::truncate_text(&why, 300)),
-                None => note,
-            },
-            decision,
-            method: "collective".into(),
-            ..Default::default()
+        self.emit_tx(tx, AgentEvent::Notice(format!("No answer to {} by its deadline · the collective decides it (checks first, then independent advisers)", q.id)));
+        let ctx = self.tool_context();
+        let auditor = crate::mission::collective::FreshAuditor;
+        let run = crate::mission::collective::decide(&ctx, q, &auditor);
+        match &self.slot {
+            Some(slot) => slot.lend(run).await,
+            None => run.await,
         }
     }
 
@@ -4774,6 +4743,8 @@ mod mission_tests;
 mod org_tests;
 #[cfg(test)]
 mod polish_tests;
+#[cfg(test)]
+mod collab_tests;
 
 #[cfg(test)]
 mod tests {

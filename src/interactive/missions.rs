@@ -422,8 +422,17 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
             out_heading("Decided without you", color);
             for d in open {
                 dot_row(&format!("{} {} → {} · {}", d.id, d.question, d.decision, d.judge), color);
+                for row in &d.readout {
+                    dot_row(&format!("  check: {row}"), color);
+                }
                 for (i, v) in d.votes.iter().enumerate() {
-                    dot_row(&format!("  adviser {} ({}): {} — {}", i + 1, v.model, v.choice, v.why), color);
+                    let lens = if v.lens.is_empty() { String::new() } else { format!(", {} lens", v.lens) };
+                    let held = v.claims.iter().filter(|c| c.verified).count();
+                    let claims = if v.claims.is_empty() { String::new() } else { format!(" · {held}/{} claims confirmed", v.claims.len()) };
+                    dot_row(&format!("  adviser {} ({}{lens}): {} — {}{claims}", i + 1, v.model, v.choice, v.why), color);
+                }
+                for row in &d.audit {
+                    dot_row(&format!("  audit: {row}"), color);
                 }
                 if !d.checkpoint.is_empty() {
                     dot_row(&format!("  checkpoint {}", &d.checkpoint[..d.checkpoint.len().min(10)]), color);
