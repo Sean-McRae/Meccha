@@ -1136,11 +1136,12 @@ impl ProviderClient {
         self.read_reply(response, OpenAiReply::new(&req.model, resolved.profile.calls.repair), on_delta).await
     }
 
-    /// Read a reply body to its end. A server that keeps the connection
-    /// open without making progress (keep-alive comments or pings only, or
-    /// bytes trickling in that never complete an event) for the stall
-    /// timeout is treated like a dropped connection and retried: an agent
-    /// left running for days must not hang on one wedged request.
+    /// Read a reply: to its protocol's last event, or to the end of the
+    /// body. A server that keeps the connection open without making progress
+    /// (keep-alive comments or pings only, or bytes trickling in that never
+    /// complete an event) for the stall timeout is treated like a dropped
+    /// connection and retried: an agent left running for days must not hang
+    /// on one wedged request.
     async fn read_reply<G: ReplyGrammar>(
         &self,
         response: reqwest::Response,
@@ -1172,6 +1173,14 @@ impl ProviderClient {
             let chunk = chunk.map_err(|e| ProviderError::Stream(network_error_text(&e)))?;
             if reader.feed(&chunk, on_delta)? {
                 deadline = tokio::time::Instant::now() + stall;
+            }
+            if reader.ended() {
+                // The turn goes on now: some servers close late or never,
+                // and one that breaks the connection here loses nothing.
+                // Reading on to the end of the body, off to the side, lets
+                // the next request reuse the connection.
+                tokio::spawn(tokio::time::timeout(BODY_END_GRACE, async move { while let Some(Ok(_)) = stream.next().await {} }));
+                break;
             }
         }
         reader.finish(on_delta)
@@ -1244,6 +1253,10 @@ impl ProviderClient {
         })
     }
 }
+
+/// How long a body may take to end after its reply is complete before its
+/// connection is dropped instead of reused.
+const BODY_END_GRACE: Duration = Duration::from_secs(5);
 
 /// The start of an error response's body: at most 64 KiB, read for at most
 /// 30 seconds. A proxy's multi-megabyte error page, or one that trickles
@@ -2069,6 +2082,89 @@ mod tests {
         assert_eq!(retries.len(), 3);
         assert!(format!("{:#}", result.unwrap_err()).contains("gave up after 3 retries"));
         assert_eq!(server.hits.load(Ordering::SeqCst), 4);
+    }
+
+    /// A server or proxy that never closes the connection used to cost the
+    /// whole stall timeout, after which the finished reply was thrown away
+    /// and asked for again.
+    #[tokio::test]
+    async fn a_reply_is_over_at_its_last_event_not_when_the_connection_closes() {
+        let anthropic = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"whole\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        // The usage chunk comes after the finish reason and still counts.
+        let openai = "data: {\"choices\":[{\"delta\":{\"content\":\"whole\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+        for (protocol, body) in [(Protocol::Anthropic, anthropic), (Protocol::Openai, openai)] {
+            let server = MockServer::start(vec![Reply::Trickle {
+                content_type: "text/event-stream".into(),
+                head: body.as_bytes().to_vec(),
+                piece: b": keep-alive\n\n".to_vec(),
+                every: Duration::from_millis(50),
+            }])
+            .await;
+            let mut client = mock_client(&server.url);
+            client.config.protocol = protocol;
+            client.retry.stall = Duration::from_secs(2);
+            client.retry.max_retries = Some(0);
+            let (result, retries, _) = run(&client).await;
+            let reply = result.unwrap();
+            assert_eq!((reply.text().as_str(), reply.usage.output_tokens, retries.len()), ("whole", 7, 0));
+        }
+    }
+
+    /// Going on at the last event must not cost the connection: the rest of
+    /// the body is read aside, and a later request finds it in the pool.
+    #[tokio::test]
+    async fn the_connection_is_reused_after_a_reply_whose_body_ended_later() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = reused.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut served = 0;
+                    while read_one_request(&mut stream).await {
+                        served += 1;
+                        seen.fetch_or(served > 1, Ordering::SeqCst);
+                        let event = "data: {\"type\":\"message_stop\"}\n\n";
+                        let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n", event.len());
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, head.as_bytes()).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let client = mock_client(&url);
+        // The end of a body arrives in its own time, so ask until a request
+        // came in over a connection that had served one.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !reused.load(Ordering::SeqCst) {
+                run(&client).await.0.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no connection was ever reused");
+    }
+
+    /// Read one HTTP request with a Content-Length body; false at the end.
+    async fn read_one_request(stream: &mut tokio::net::TcpStream) -> bool {
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&got[..at]).to_ascii_lowercase();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                if got.len() >= at + 4 + len {
+                    return true;
+                }
+            }
+            match tokio::io::AsyncReadExt::read(stream, &mut chunk).await {
+                Ok(n) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                _ => return false,
+            }
+        }
     }
 
     #[tokio::test]

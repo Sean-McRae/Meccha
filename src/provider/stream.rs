@@ -165,6 +165,9 @@ pub trait ReplyGrammar {
     fn event(&mut self, payload: &str, on_delta: DeltaCallback<'_>) -> Result<bool>;
     /// The reply said it is finished (a terminal event or a stop reason).
     fn complete(&self) -> bool;
+    /// The protocol's last event arrived; nothing follows it. A stop reason
+    /// is not enough: usage comes after it.
+    fn ended(&self) -> bool;
     /// A whole JSON reply (the server ignored `stream: true`).
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse>;
     /// The streamed reply, assembled.
@@ -239,6 +242,11 @@ impl<G: ReplyGrammar> ReplyReader<G> {
         }
         self.saw_event = true;
         self.grammar.event(payload, on_delta)
+    }
+
+    /// The whole reply is here, whether or not the server ends the body.
+    pub fn ended(&self) -> bool {
+        self.framing == Framing::Sse && self.grammar.ended()
     }
 
     /// The body ended: the reply, or why there is none.
@@ -460,6 +468,10 @@ impl ReplyGrammar for AnthropicReply {
         self.terminal || !self.stop_reason.is_empty()
     }
 
+    fn ended(&self) -> bool {
+        self.terminal
+    }
+
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
         let mut parsed = parse_anthropic_message(value)?;
         parsed.model = value.get("model").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.model.clone());
@@ -631,6 +643,10 @@ impl ReplyGrammar for OpenAiReply {
 
     fn complete(&self) -> bool {
         self.terminal || !self.stop_reason.is_empty()
+    }
+
+    fn ended(&self) -> bool {
+        self.terminal
     }
 
     fn whole(&mut self, value: &Value, on_delta: DeltaCallback<'_>) -> Result<LlmResponse> {
