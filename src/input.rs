@@ -238,6 +238,8 @@ pub enum Key {
     WordLeft,
     /// Alt/Ctrl+Right (or Alt+F): one word forward.
     WordRight,
+    /// Alt+D: cut the word after the cursor.
+    DeleteWordRight,
     PageUp,
     PageDown,
     /// Ctrl + a lower-case letter, e.g. `Ctrl('c')`.
@@ -327,6 +329,7 @@ fn decode_key(first: u8, next: &mut dyn FnMut(i32) -> Option<u8>) -> Key {
                 b'\r' | b'\n' => Key::AltEnter,
                 b'b' => Key::WordLeft,
                 b'f' => Key::WordRight,
+                b'd' => Key::DeleteWordRight,
                 0x1b => Key::Esc,
                 0x7f | 0x08 => Key::Ctrl('w'),
                 // Alt + a multi-byte character: consume the whole character.
@@ -435,6 +438,7 @@ fn coded_key(code: u32, modifier: u8) -> Key {
             Some(ch) if ctrl && ch.is_ascii_alphabetic() => Key::Ctrl(ch.to_ascii_lowercase()),
             Some('b') if alt => Key::WordLeft,
             Some('f') if alt => Key::WordRight,
+            Some('d') if alt => Key::DeleteWordRight,
             Some(ch) if !ch.is_control() && !ctrl && !alt => Key::Char(ch),
             _ => Key::Unknown,
         },
@@ -771,6 +775,19 @@ impl SessionState {
 }
 
 impl SessionState {
+    /// Apply an editing key to the draft as the composer does (chip-aware
+    /// Backspace, then the line editor's keys).
+    fn edit_draft(&self, key: &Key) {
+        if !self.steer_enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut buffer = self.steer_buffer.lock().unwrap();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if !composer_edit(&mut buffer, key, &cwd) {
+            let _ = buffer.apply(key);
+        }
+    }
+
     /// Keys for the command menu under the draft, as in the idle composer:
     /// ↑/↓ select, Tab completes, Esc closes the menu (not the turn), and
     /// Enter completes or picks the command (then sends it as usual). An
@@ -1713,6 +1730,12 @@ impl LineEditor {
                 self.cut(self.cursor..end);
                 self.redraw_tail(self.cursor, 0, removed)
             }
+            Key::DeleteWordRight => {
+                let end = word_end_after(&self.text, self.cursor);
+                let removed = crate::theme::str_width(&self.text[self.cursor..end]);
+                self.cut(self.cursor..end);
+                self.redraw_tail(self.cursor, 0, removed)
+            }
             Key::Ctrl('w') => {
                 let cut = delete_word_before(&self.text, self.cursor);
                 let removed = crate::theme::str_width(&self.text[cut..self.cursor]);
@@ -2324,6 +2347,31 @@ pub fn append_to_draft(text: &str) {
     }
 }
 
+/// Keys that edit a draft (delete, cut, put back, move within the line)
+/// and mean nothing to a list of choices.
+pub fn is_draft_edit(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Backspace
+            | Key::Delete
+            | Key::Left
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::DeleteWordRight
+            | Key::Ctrl('u' | 'w' | 'k' | 'y' | 'h' | 'a' | 'e' | 'b' | 'f')
+    )
+}
+
+/// Apply an editing key to the running turn's composer draft, exactly as
+/// the composer would (keys typed while a dialog opened, mid-word: a
+/// Ctrl+U right after `/mi` clears the line instead of being lost).
+pub fn edit_draft(key: &Key) {
+    if let Some(session) = active_session() {
+        session.state.edit_draft(key);
+    }
+}
+
 /// Messages queued and text typed during the last turn that never reached the
 /// model: (queued messages, unsent draft).
 static LEFTOVER: Mutex<(Vec<String>, String)> = Mutex::new((Vec::new(), String::new()));
@@ -2669,6 +2717,46 @@ mod tests {
         // Small pastes go in as typed, without the trailing newline.
         type_keys(&session, &[Key::Paste("short\n".into())]);
         assert_eq!(draft(&session).0, "x short");
+    }
+
+    #[test]
+    fn line_editing_keys_work_in_the_live_composer_as_in_the_idle_one() {
+        // Typed one by one or arriving in one burst, every readline key
+        // edits the draft: `/mi` then Ctrl+U leaves nothing (and no menu).
+        let session = InputSession::new(true);
+        type_keys(&session, &[Key::Char('/'), Key::Char('m'), Key::Char('i'), Key::Ctrl('u')]);
+        assert_eq!(draft(&session), (String::new(), 0));
+        assert!(crate::interactive::complete::turn_menu("", &mut session.state.menu.lock().unwrap()).is_none());
+        type_keys(&session, &[Key::Char('a'), Key::Char(' '), Key::Char('b'), Key::Ctrl('w')]);
+        assert_eq!(draft(&session).0, "a ");
+        type_keys(&session, &[Key::Ctrl('a'), Key::Char('X'), Key::Ctrl('e'), Key::Char('Y'), Key::Ctrl('a'), Key::Ctrl('k')]);
+        assert_eq!(draft(&session).0, "");
+        type_keys(&session, &[Key::Ctrl('y')]);
+        assert_eq!(draft(&session).0, "Xa Y");
+        // Alt+D cuts the word after the cursor, as readline does.
+        type_keys(&session, &[Key::Ctrl('a'), Key::DeleteWordRight]);
+        assert_eq!(draft(&session).0, " Y");
+        assert_eq!(decode_all(b"\x1bd"), vec![Key::DeleteWordRight]);
+    }
+
+    #[test]
+    fn editing_keys_typed_while_a_dialog_opens_edit_the_draft() {
+        // The dialog hands keys typed for the composer to its draft: text
+        // goes in, and Ctrl+U / Backspace edit it the same way.
+        let session = InputSession::new(true);
+        session.state.steer_buffer.lock().unwrap().insert_text("/mi");
+        session.state.edit_draft(&Key::Ctrl('u'));
+        assert_eq!(draft(&session).0, "");
+        session.state.steer_buffer.lock().unwrap().insert_text("abc");
+        session.state.edit_draft(&Key::Backspace);
+        assert_eq!(draft(&session).0, "ab");
+        // Keys a choice list uses are not draft edits.
+        for key in [Key::Up, Key::Down, Key::Enter, Key::Esc, Key::Tab, Key::Ctrl('c'), Key::Ctrl('o')] {
+            assert!(!is_draft_edit(&key), "{key:?}");
+        }
+        for key in [Key::Ctrl('u'), Key::Ctrl('w'), Key::Ctrl('k'), Key::Backspace, Key::Delete, Key::Left] {
+            assert!(is_draft_edit(&key), "{key:?}");
+        }
     }
 
     #[test]

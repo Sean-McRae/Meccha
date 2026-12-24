@@ -19,6 +19,53 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — UX audit
+
+Exhaustive UX pass against `docs/DESIGN.md` (full audit: `~/src-ref/wave3/ux-audit.md`).
+
+Method:
+- Debug and release builds were driven in tmux at 120x40, 80x24 and 60x20, plus `NO_COLOR=1` and `MECCHA_THEME=light`.
+- Each run used a temporary `MECCHA_CONFIG_DIR`: empty (first run), one pointing at a local Anthropic-protocol mock that streams scripted turns, or one pointing at a closed port.
+- The mock's scripts covered every tool, failing tools, subagents, questions, plan mode, 401/429/500, dropped and hung streams, slow streams, and CJK/emoji text.
+- No real model API was used. Only those tmux sessions and the mock were stopped.
+
+Fixed (each with a regression test):
+- **Permission dialogs:**
+  - Letters typed at rest go to the note row instead of the hidden composer draft. Before, `no, use make clean` + Enter approved and ran `rm -rf build`. Tests: `select::tests::letters_typed_at_rest_go_to_the_note_row`, `editing_keys_typed_mid_word_go_to_the_draft_not_the_dialog`.
+  - Editing keys (Ctrl+U/W/K/Y/A/E, Backspace, Alt+B/F/D, with Alt+D new) edit the live composer exactly as in the idle one, so `/mi` + Ctrl+U no longer leaves `/mi` and its menu behind. Tests: `input::tests::line_editing_keys_work_in_the_live_composer_as_in_the_idle_one`, `editing_keys_typed_while_a_dialog_opens_edit_the_draft`.
+  - Loops and builtins are granted only `this exact command` (`permissions::tests::prefixes_come_from_the_command_shape`).
+  - An Edit whose text is not in the file says so instead of showing a diff at line 1 (`prompter::tests::an_edit_whose_text_is_not_in_the_file_says_so_without_fake_line_numbers`).
+- **Rendering:**
+  - Streamed prose follows a resize mid-reply (`render::tests::streamed_prose_follows_a_resize_mid_reply`).
+  - Mid-reply warnings wrap (`mid_reply_warning_wraps_instead_of_being_cut`).
+  - Long tool errors show their first sentence (`long_tool_errors_show_what_happened_not_a_cut_sentence`).
+  - Bash stdout and stderr read as one block (`stdout_and_stderr_read_as_one_block_without_a_gap`).
+  - Plan-mode results show the mode change (`plan_tools_show_the_mode_change_not_the_models_instructions`).
+  - CJK runs fill the row (`japanese_prose_continues_on_the_same_row_as_the_latin_before_it`, `theme::tests::cjk_runs_fill_the_row_instead_of_jumping_to_the_next`).
+  - `… +1 line` (`theme::tests::collapsed_counts_read_in_the_singular_for_one_line`).
+- **Slash commands:**
+  - Narrow lists wrap descriptions instead of cutting them (`views::tests::narrow_description_columns_wrap_instead_of_cutting`).
+  - `/subagents` previews the report like the Task block (`viewer::lines::tests::list_rows_preview_the_report_like_the_finished_block`).
+  - `/agents` shows first sentences.
+  - The `/memory search` empty state is one muted line.
+  - `/memory consolidate` runs under the live row and can be cancelled.
+  - The `/workflow` note follows the note grammar.
+- **Command line:**
+  - Follow-up hints wrap to the terminal between segments and never inside a `` `command` `` (`theme::tests::hints_wrap_between_segments_and_never_inside_a_command`, `cli_out::tests::follow_ups_wrap_to_the_terminal_and_stay_whole_when_piped`).
+  - Rows have no trailing padding (`cli_out::tests::rows_without_time_or_detail_have_no_trailing_spaces`).
+  - Daemon and session errors put the next step on its own line (`render::tests::command_line_errors_put_the_next_step_on_its_own_line`).
+  - `config` uses `doctor`'s auth words.
+  - `mcp list` names the config dir in use.
+
+DESIGN.md was updated for:
+- dialog typing (no letter approves; typing under way stays in the draft)
+- the grant rule for shell keywords
+- the Edit warning
+- list wrapping
+- CLI follow-up lines
+
+Other teams' UI issues are listed in the audit under "Noted for later".
+
 ## v0.7.0 (2026-12-23)
 
 Long-horizon autonomy (design: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`; research: `docs/superpowers/research/2026-12-23-next-level-research.md`). Final state: `cargo test` 563 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice; `cargo build --release` warning-free. Interactive smoke with no provider configured: `/mission`, `/org`, `/memory open`, `/digest` render their empty states.

@@ -275,12 +275,23 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 return;
             }
             let corpus = memory::search::Corpus::for_project(&cwd, &config_dir);
-            out_memory_text(&memory::search::search(&corpus, rest, None, 10), color);
+            let found = memory::search::search(&corpus, rest, None, 10);
+            if found.starts_with("No memory matches") {
+                // The tool's wording is for the model; the REPL's empty
+                // state is one muted line.
+                out_note(&format!("No memory matches \"{rest}\" · try other words, or /memory index for what is kept"), color);
+            } else {
+                out_memory_text(&found, color);
+            }
         }
         "consolidate" => {
-            out_note("Consolidating memory…", color);
             let model = agent.model.clone();
-            match memory::consolidate::run(&agent.tool_context(), &model).await {
+            let ctx = agent.tool_context();
+            let Some(outcome) = with_live_row("Consolidating memory…", memory::consolidate::run(&ctx, &model), color).await else {
+                out_note("Consolidation cancelled · memory unchanged", color);
+                return;
+            };
+            match outcome {
                 Ok(report) if report.skipped.is_some() && report.merged.merged == 0 => {
                     out_note("Nothing new to consolidate · learnings come only from corrections and fixed failures", color);
                 }
@@ -733,17 +744,15 @@ fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::Pr
 
 /// `/compact` with a live `✻ Compacting conversation… (12s)` row; Esc
 /// cancels and leaves the history untouched.
-async fn compact_with_spinner(agent: &mut Agent, color: bool) {
-    let before = agent.messages.len();
-    if before <= 2 {
-        out_note("Conversation is too short to compact", color);
-        return;
-    }
+/// Run a slow command step under a live `✻ Label… (12s · esc to cancel)`
+/// row that is erased when it ends (never left in scrollback). `None` when
+/// Esc cancelled it.
+async fn with_live_row<T>(label: &str, work: impl std::future::Future<Output = T>, color: bool) -> Option<T> {
     let input = crate::input::TurnInput::start(false);
     let session = input.as_ref().map(|input| input.session());
     let started = std::time::Instant::now();
     let outcome = {
-        let mut run = Box::pin(agent.compact_now(&None));
+        let mut run = Box::pin(work);
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
         let mut frame = 0usize;
         let interrupted = async {
@@ -764,7 +773,7 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
                     let line = format!(
                         "{} {} {}",
                         theme::paint_hex(theme::BRAND, glyph, color),
-                        theme::paint_hex(theme::BRAND, "Compacting conversation…", color),
+                        theme::paint_hex(theme::BRAND, label, color),
                         theme::paint_hex(theme::MUTED, &format!("({secs}s · esc to cancel)"), color)
                     );
                     if crate::input::set_bottom_line(Some(line)) {
@@ -776,6 +785,16 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
     };
     crate::input::clear_bottom_line();
     drop(input);
+    outcome
+}
+
+async fn compact_with_spinner(agent: &mut Agent, color: bool) {
+    let before = agent.messages.len();
+    if before <= 2 {
+        out_note("Conversation is too short to compact", color);
+        return;
+    }
+    let outcome = with_live_row("Compacting conversation…", agent.compact_now(&None), color).await;
     match outcome {
         None => out_note("Compaction cancelled · history unchanged", color),
         Some(Ok(message)) if message.contains("too short") => out_note(message.trim().trim_end_matches('.'), color),
@@ -1392,7 +1411,9 @@ pub(crate) async fn handle_slash(
                             theme::paint_hex(theme::MUTED, "(custom)", color)
                         )
                     };
-                    (String::new(), name, d.description.lines().next().unwrap_or("").to_string())
+                    // The first sentence, as `meccha agents` shows it: a
+                    // whole phrase instead of one cut off mid-word.
+                    (String::new(), name, theme::first_sentence(&d.description))
                 })
                 .collect();
             out_list(&rows, color);
