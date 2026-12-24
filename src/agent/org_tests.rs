@@ -145,6 +145,15 @@ async fn a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_n
                     text("Reviewed: alpha.txt is merged."),
                 ],
             ),
+            // Before the first plan runs: what done means, from the charter.
+            (
+                "Assigned task: Contract writer",
+                vec![text("ASSERT: alpha.txt holds the word alpha | CHECK: `grep -q alpha alpha.txt` | SCOPE: alpha.txt\nASSERT: CONTRACT-REVIEW-MARKER no stray files are left behind | REVIEW")],
+            ),
+            // T1's merge gate: a clean-context reviewer that finds nothing.
+            ("Assigned task: Reviewer of T1", vec![text("NO FINDINGS")]),
+            // The cycle's meta-review.
+            ("meta-reviewer", vec![text("LESSON: Run the charter's oracle in your worktree before the handoff | INSTANCES: I1, I2 | PATHS: *")]),
         ],
     );
     let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
@@ -198,17 +207,46 @@ async fn a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_n
     // The worktrees were registered with the janitor.
     let registered = std::fs::read_to_string(root.join(".meccha-test/daemon/worktrees.jsonl")).unwrap();
     assert!(registered.contains("T1") && registered.contains("T2"), "{registered}");
+    // The validation contract was written before the plan ran, from the
+    // charter only; its executable assertion is a sealed check, hidden from
+    // every agent, and the rest reached the workers.
+    let contract = crate::org::review::load(&dirp);
+    assert_eq!(contract.len(), 2, "{contract:?}");
+    assert!(contract[0].sealed && !contract[1].sealed);
+    let sealed = crate::harness::load_sealed(&agent.session_dir);
+    assert!(sealed.iter().any(|c| c.name == "contract A1" && c.command == "grep -q alpha alpha.txt"), "{sealed:?}");
+    let log = seen.lock().unwrap().clone();
+    let writer: Vec<&String> = log.iter().filter(|(k, _)| k.contains("Contract writer")).map(|(_, b)| b).collect();
+    assert!(!writer.is_empty() && writer.iter().all(|b| b.contains("Write the alpha and beta files") && !b.contains("Write beta\"")), "the contract writer saw the charter, not the plan");
+    assert!(t1_log.iter().any(|b| b.contains("CONTRACT-REVIEW-MARKER")), "workers see the contract's behaviours");
+    assert!(!t1_log.iter().any(|b| b.contains("grep -q alpha alpha.txt")), "never its sealed commands");
+    // T1's reviewer saw the diff, in a clean context, and found nothing;
+    // T2 never reached review (its oracle refused it first).
+    let reviewer: Vec<&String> = log.iter().filter(|(k, _)| k.contains("Reviewer of T1")).map(|(_, b)| b).collect();
+    assert!(reviewer.iter().any(|b| b.contains("+alpha") && b.contains("never fix")), "{reviewer:?}");
+    assert!(!reviewer.iter().any(|b| b.contains("README is outside my scope")), "the reviewer does not see the worker's account");
+    assert!(!log.iter().any(|(k, _)| k.contains("Reviewer of T2")));
+    // T2 wrote with no scope, so it overlapped T1 and ran after it.
+    let run = results(&agent).into_iter().find(|(r, _)| r.contains("T2 waits")).map(|(r, _)| r);
+    let _ = run;
     // The cycle: journal written from the board, the next cycle is a shift.
     assert_eq!(org.cycle, 2);
     let v = org.verdicts.last().unwrap();
     assert_eq!(v.verdict, "continue");
     let journal = std::fs::read_to_string(&v.journal).unwrap();
     assert!(journal.contains("# Cycle 1 · continue") && journal.contains("T2 [failed]") && journal.contains("Steward's account (agent-claimed)"), "{journal}");
+    // Measured progress (information only) and lessons from what went wrong.
+    assert!(journal.contains("Measured this cycle: ") && journal.contains("gate oracles 1/2 passed") && journal.contains("1 merge"), "{journal}");
+    assert!(journal.contains("Lessons drawn by the meta-review") && journal.contains("Run the charter's oracle in your worktree"), "{journal}");
+    let lessons = crate::org::lessons::load(&dirp);
+    assert_eq!(lessons.len(), 1);
+    assert!(org.progress.starts_with("Measured this cycle: "), "{}", org.progress);
     assert!(server.summaries.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the next cycle started as a shift");
     assert!(notices.iter().any(|n| n.contains("next cycle starts as a fresh shift")), "{notices:?}");
     // After the shift the steward sees the board and the last journal.
     let context = agent.turn_context();
     assert!(context.contains("Organization") && context.contains("cycle 2") && context.contains("Last cycle c1: continue"), "{context}");
+    assert!(context.contains("Measured this cycle: ") && context.contains("Tokens per merge"), "{context}");
 }
 
 #[tokio::test]
@@ -279,6 +317,7 @@ async fn blind_brainstorm_generators_never_see_each_other_or_the_hypotheses() {
             ("generator 2 of 3", vec![text("IDEA: IDEA-TWO-KIWI skip comment tokens early | TEST: bench lexer | NICHE: lexing")]),
             ("generator 3 of 3", vec![text("IDEA: IDEA-THREE-PLUM parallel file parsing | TEST: time a 4-core run | NICHE: parallel")]),
             ("You judge one pair", vec![text("WINNER: A\nWHY: cheaper")]),
+            ("aggregating independent drafts", vec![text("IDEA: IDEA-FOUR-FIG memoize token streams across files | TEST: count cache hits | NICHE: caching")]),
         ],
     );
     let mut agent = steward(dir.path(), &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
@@ -303,7 +342,27 @@ async fn blind_brainstorm_generators_never_see_each_other_or_the_hypotheses() {
     assert!(log.iter().any(|(k, b)| k == "You judge one pair" && b.contains("IDEA-")));
     let r = results(&agent);
     let ranked = r.iter().find(|(t, _)| t.contains("Brainstorm on")).map(|(t, _)| t.clone()).expect("ranking");
-    assert!(ranked.contains("3 distinct ideas") && ranked.contains("1. "), "{ranked}");
+    assert!(ranked.contains("4 distinct ideas") && ranked.contains("1 recombined") && ranked.contains("1. "), "{ranked}");
+    assert!(ranked.contains("IDEA-FOUR-FIG"), "the recombined idea joined the pool: {ranked}");
+    // One recombination over the generators' answers (all of them, blind).
+    let agg: Vec<&String> = log.iter().filter(|(k, _)| k == "aggregating independent drafts").map(|(_, b)| b).collect();
+    assert_eq!(agg.len(), 1);
+    assert!(markers.iter().all(|m| agg[0].contains(m)) && !agg[0].contains("SECRET-LINE-ZEBRA"));
+    // Every pair was judged in both orders: a judge that always picks the
+    // first shown makes every game a draw instead of a win.
+    let judged: Vec<String> = log.iter().filter(|(k, _)| k == "You judge one pair").map(|(_, b)| {
+        let v: Value = serde_json::from_str(b).unwrap();
+        v["messages"][0].to_string()
+    }).collect();
+    let mut prompts = judged.clone();
+    prompts.sort();
+    prompts.dedup();
+    assert!(prompts.len() >= 2 && prompts.len().is_multiple_of(2), "{}", prompts.len());
+    let org = org_of(&agent);
+    let book = crate::org::ratings::Book::from_records(&crate::org::ratings::load(&org.path()));
+    assert_eq!(book.ideas.len(), 4);
+    assert!(book.games.iter().all(|g| (g.2 - 0.5).abs() < 1e-9 && g.4 == "judged"), "{:?}", book.games);
+    assert_eq!(book.games.len() * 2, prompts.len());
 }
 
 #[tokio::test]
@@ -316,6 +375,7 @@ async fn ordinary_turns_and_missions_get_no_board_and_no_org_text() {
     for body in server.bodies.lock().unwrap().iter() {
         let tools: Vec<String> = body["tools"].as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         assert!(!tools.iter().any(|t| t == "Board"), "an ordinary mission has no Board tool");
+        assert!(!tools.iter().any(|t| t == "Consult"), "no Consult tool without a consult model");
         let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
         assert!(!last.contains("Organization"), "{last}");
     }

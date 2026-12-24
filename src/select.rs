@@ -343,7 +343,11 @@ impl Dialog {
                         continue;
                     }
                     Route::Note => {
-                        state.type_into_note(spec, &key);
+                        // A dialog without a note row leaves the text to
+                        // the composer, as before.
+                        if !state.type_into_note(spec, &key) {
+                            to_draft(&key);
+                        }
                         continue;
                     }
                     Route::Dialog => {}
@@ -505,13 +509,15 @@ impl State {
     }
 
     /// Focus the note row (the first editable one) and type `key` into it.
-    fn type_into_note(&mut self, spec: &SelectSpec, key: &Key) {
-        let Some(index) = spec.choices.iter().position(|c| c.input.is_some()) else { return };
+    /// False when the dialog has no note row.
+    fn type_into_note(&mut self, spec: &SelectSpec, key: &Key) -> bool {
+        let Some(index) = spec.choices.iter().position(|c| c.input.is_some()) else { return false };
         self.focus = index;
         let _ = self.editors[index].apply(key);
         if spec.multi {
             self.checked[index] = !self.editors[index].text.trim().is_empty();
         }
+        true
     }
 
     fn editing(&self, spec: &SelectSpec) -> bool {
@@ -1065,12 +1071,17 @@ mod tests {
         s.choices.push(Choice::new("No").editable("note"));
         s.type_to_edit = false;
         let mut st = State::new(&s);
-        st.type_into_note(&s, &Key::Char('n'));
+        assert!(st.type_into_note(&s, &Key::Char('n')));
         for ch in "o, use pnpm".chars() {
             st.handle(&s, Key::Char(ch));
         }
         assert_eq!(st.focus, 2);
         assert_eq!(st.handle(&s, Key::Enter), Some(SelectOutcome::Chosen { index: 2, text: "no, use pnpm".into() }));
+        // A dialog without a note row takes no text (it stays the composer's).
+        let s = spec(&["Yes", "No"]);
+        let mut st = State::new(&s);
+        assert!(!st.type_into_note(&s, &Key::Char('n')));
+        assert_eq!(st.focus, 0);
     }
 
     fn spec(labels: &[&str]) -> SelectSpec<'static> {

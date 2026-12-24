@@ -1690,6 +1690,9 @@ pub(crate) fn expand_command_body(body: &str, args: &str) -> String {
 }
 
 pub(crate) fn skill_invocation_prompt(skill: &crate::context::Skill, args: &str) -> String {
+    if skill.builtin {
+        return format!("<skill_content name=\"{}\">\nArguments: {}\n\n{}\n</skill_content>", skill.name, args.trim(), skill.body);
+    }
     format!(
         "<skill_content name=\"{}\">\nBase directory: {}\nArguments: {}\n\n{}\n\nPaths inside this skill resolve from the base directory above.\n</skill_content>",
         skill.name,
