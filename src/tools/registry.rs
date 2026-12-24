@@ -512,11 +512,15 @@ pub fn offered_defs(all: Vec<ToolDef>, tools: &ToolSettings, model: &str, loaded
     }
     let mut catalog: Vec<String> = Vec::new();
     let mut out = Vec::new();
+    // Browser's contract is large and optional: unless someone chose the
+    // set, a small context window keeps it behind ToolSearch, listed in the
+    // deferred catalog like the others.
+    let small_window = !profile.chosen && context_window > 0 && context_window < crate::agent::BROWSER_TOOL_MIN_WINDOW;
     for mut def in all {
         if !profile.offered(&def.name) {
             continue;
         }
-        if profile.deferred(&def.name) {
+        if profile.deferred(&def.name) || (def.name == "Browser" && small_window) {
             catalog.push(format!("{} — {}", def.name, catalog_line(&def)));
             if !loaded.contains(&def.name) {
                 continue;
@@ -869,6 +873,25 @@ mod tests {
         assert_eq!(names(&default, 0), roomy, "an unknown window changes nothing");
         let size = |window: usize| -> usize { offered_defs(defs(), &default, "registry-window-model", &HashSet::new(), false, window).iter().map(schema_tokens).sum() };
         eprintln!("tool list: standard ~{} tokens, lean ~{} tokens", size(200_000), size(8_000));
+    }
+
+    /// Browser is offered up front in a roomy window, and ToolSearch does
+    /// not name it there (a model told about it there loads it needlessly);
+    /// in a small window it is deferred and listed in the catalog.
+    #[test]
+    fn browser_is_up_front_in_a_roomy_window_and_in_the_catalog_in_a_small_one() {
+        let all = crate::tools::builtin_tool_defs();
+        let default = ToolSettings::default();
+        let roomy = offered_defs(all.clone(), &default, "registry-browser-model", &HashSet::new(), false, 200_000);
+        assert!(roomy.iter().any(|d| d.name == "Browser"));
+        let search = roomy.iter().find(|d| d.name == "ToolSearch").unwrap();
+        assert!(!search.description.contains("Browser"), "{}", search.description);
+        let small = offered_defs(all.clone(), &default, "registry-browser-model", &HashSet::new(), false, 16_000);
+        assert!(!small.iter().any(|d| d.name == "Browser"));
+        let search = small.iter().find(|d| d.name == "ToolSearch").unwrap();
+        assert!(search.description.contains("\n- Browser — "), "{}", search.description);
+        let loaded: HashSet<String> = ["Browser".to_string()].into();
+        assert!(offered_defs(all, &default, "registry-browser-model", &loaded, false, 16_000).iter().any(|d| d.name == "Browser"));
     }
 
     #[test]

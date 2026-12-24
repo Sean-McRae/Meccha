@@ -621,12 +621,6 @@ impl Agent {
                     // Consult exists only when a different consult model is
                     // configured.
                     && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
-                    // Browser's contract is large and optional: a small
-                    // context window keeps it behind ToolSearch (like a large
-                    // MCP catalog) until it is loaded.
-                    && (name != "Browser"
-                        || self.runtime.context_window >= BROWSER_TOOL_MIN_WINDOW
-                        || self.state.loaded_tools.lock().unwrap().contains(name))
                     && if name == "Talk" {
                         self.talk_offered() && tool_is_available(&None, &self.disallowed_tools, name)
                     } else {

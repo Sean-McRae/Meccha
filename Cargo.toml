@@ -1,6 +1,6 @@
 [package]
 name = "meccha"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Meccha — a local-first terminal coding agent"
 license = "Apache-2.0"
@@ -82,7 +82,34 @@ tempfile = "=3.15.0"
 # Browser tests: the self-signed HTTPS fixture server (Pyris https_fixture_server).
 rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
 
+# `cargo build --release`, and so `meccha update` and `cargo install --path .`,
+# is tuned to build fast: no cross-crate LTO, incremental reuse between
+# rebuilds, and Meccha's own crate split into 256 codegen units so a rebuild
+# re-optimizes only the parts that changed. Dependencies keep 16 units.
+# Measured on this repo: a rebuild after a one-line edit went from 11 minutes
+# to under a minute. Startup is unchanged; CPU-heavy paths run 0-9% slower,
+# one image-resampling loop up to 25% (docs/VERIFICATION.md, "Unreleased —
+# build speed"). Shipped binaries use `dist` below and are unaffected.
 [profile.release]
+codegen-units = 16
+lto = false
+incremental = true
+strip = true
+
+[profile.release.package.meccha]
+codegen-units = 256
+# Package overrides reset `strip` to its default, so restate it.
+strip = true
+
+# Distributed binaries: `cargo build --profile dist` (output in target/dist/).
+# Release packaging (CI) uses this whole-program optimized profile, the
+# settings `release` had before; it takes about 10 minutes to build.
+[profile.dist]
+inherits = "release"
 lto = "thin"
+codegen-units = 1
+incremental = false
+
+[profile.dist.package.meccha]
 codegen-units = 1
 strip = true

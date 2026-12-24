@@ -120,7 +120,7 @@ jobs:
           if [[ "$TARGET" == *-windows-msvc ]]; then
             export RUSTFLAGS="-C target-feature=+crt-static"
           fi
-          cargo build --release --locked --target "$TARGET"
+          cargo build --profile dist --locked --target "$TARGET"
       - name: Package
         id: package
         shell: bash
@@ -130,7 +130,7 @@ jobs:
           exe=""
           if [[ "$TARGET" == *windows* ]]; then exe=".exe"; fi
           mkdir -p "dist/$name"
-          cp "target/$TARGET/release/meccha$exe" "dist/$name/"
+          cp "target/$TARGET/dist/meccha$exe" "dist/$name/"
           cp README.md LICENSE "dist/$name/"
           cd dist
           if [[ "$TARGET" == *windows* ]]; then

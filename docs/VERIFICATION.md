@@ -37,9 +37,71 @@ Durable, acked, threaded conversation between the human and agents and among age
   - `/inbox reply t7 …` → `✓ Replied in t7 · m9 · @w-T2`.
   - `meccha talk inbox` at 72 columns: `Inbox · 4 for you`, sections For you / Activity / Agents, rows wrapped under their glyph, `◐ @steward parked · wakes on mention · waiting on @you (t4): approve or deny H1`, `✗ @w-T2 unreachable · meccha talk redeliver w-T2`; `meccha talk read t4` shows the held card with `meccha talk press m4 <approve|deny>`; a reply from `--as w-T2` to a thread that moved was refused with `Not posted. The thread t5 has 1 newer reply you haven't seen … reply again with --seen 10.` and the missed reply.
   - Fixed from the check: continuation lines hang under a row's glyph only; the decision row no longer repeats `decided:`; `/inbox redeliver` with nothing undelivered says so instead of "0 messages"; pressing an action clears the thread's wait on the presser; answering another mission's question posts a typed answer and says who gets it; the CLI names its own commands instead of `/inbox …`; the unreachable hint names the identity to redeliver to; clippy's large-variant and complex-type lints on the new code fixed (boxed post events and ops, named types). Only that session was stopped.
-- Merged with ux-overhaul twice (memory and collaboration overhauls, browser, UX audit, performance; then robustness, execution tools, autonomy overhaul, browser WP5/WP7). Talk joins Board in the lean tool profile's up-front set (it is offered only to an agent with someone to talk to, so ordinary turns are unchanged), and the daemon's `talk` op sits beside the new shutdown handling. From the first merge: `org::findings` (the collaboration team's seam) now posts to and reads from the Talk findings board, so there is one board: the merge gate's advisory review findings reach the workers whose scopes overlap them, a worker on Talk gets findings in its inbox rather than its prompt, and the control arm gets none. A finding alone no longer starts a run for an idle identity (it waits for the reader's next one). `Board run` keeps its in-flight runs and early return together with the board-derived width, review holds, wait notes and compute accounting; in-flight runs count against the slots only while they hold one, so with one slot a worker waiting on Talk lets the peer it asked start (`two_workers_ask_each_other_mid_task_and_both_finish_with_the_answers` deadlocked on the merged width until then). A mention of a name not on the store yet stays addressed and reaches it when it joins (a worker whose run has not started), and the poster is told. Steers keep prompt polishing, and any agent drains its own per-session queue (`agent_control::steer`). Rejected options in a decision record name how it was decided (the checks, or the advisers after the audit). Tests: `org::findings::tests::the_organization_shares_findings_on_talk_and_reads_them_back_by_scope`, plus the finding assertion in `talk::tests::findings_reach_overlapping_scopes_once_as_one_compact_block`.
+- Merged with ux-overhaul three times (memory and collaboration overhauls, browser, UX audit, performance; then robustness, execution tools, autonomy overhaul, browser WP5/WP7; then the 0.9.0 release and build speed). Talk joins Board in the lean tool profile's up-front set (it is offered only to an agent with someone to talk to, so ordinary turns are unchanged), and the daemon's `talk` op sits beside the new shutdown handling. From the first merge: `org::findings` (the collaboration team's seam) now posts to and reads from the Talk findings board, so there is one board: the merge gate's advisory review findings reach the workers whose scopes overlap them, a worker on Talk gets findings in its inbox rather than its prompt, and the control arm gets none. A finding alone no longer starts a run for an idle identity (it waits for the reader's next one). `Board run` keeps its in-flight runs and early return together with the board-derived width, review holds, wait notes and compute accounting; in-flight runs count against the slots only while they hold one, so with one slot a worker waiting on Talk lets the peer it asked start (`two_workers_ask_each_other_mid_task_and_both_finish_with_the_answers` deadlocked on the merged width until then). A mention of a name not on the store yet stays addressed and reaches it when it joins (a worker whose run has not started), and the poster is told. Steers keep prompt polishing, and any agent drains its own per-session queue (`agent_control::steer`). Rejected options in a decision record name how it was decided (the checks, or the advisers after the audit). Tests: `org::findings::tests::the_organization_shares_findings_on_talk_and_reads_them_back_by_scope`, plus the finding assertion in `talk::tests::findings_reach_overlapping_scopes_once_as_one_compact_block`.
 - Settings: `talk.nudgeAfterMinutes` (default 30) for quiet-thread reminders. Delivery retries once (two runs), then marks the item undelivered and posts a failure to whoever sent it.
-## Unreleased — execution tools
+
+## Unreleased — build speed
+
+`meccha update` had been taking 6 to 11 minutes. The cause was `[profile.release]` with `lto = "thin"` and `codegen-units = 1`: the 110k-line library's LLVM codegen ran on one thread, then the binary re-ran ThinLTO over the whole program, and there was no incremental cache. The new browser dependencies add only about 150 CPU-s to a clean build, and nothing to a rebuild.
+
+- `Cargo.toml`:
+  - `release` (used by `meccha update` and `cargo install --path .`) now has `lto = false`, `incremental = true`, and 16 codegen units for dependencies, with 256 for the meccha crate.
+  - The old settings live on as `[profile.dist]` (ThinLTO, 1 codegen unit, stripped). Distributed binaries should be built with `cargo build --profile dist --locked`, output in `target/dist/meccha`. `cargo build --unit-graph` confirms that `dist` resolves to exactly the old per-unit settings, and its binary is the same size, 17,316,936 bytes.
+  - The package overrides restate `strip = true`, because a package override resets `strip` to its default.
+- Measured with `-j 6` on the shared 12-thread host, load 4 to 31, using `cargo build --timings`:
+  - Release rebuild after editing one string in `src/render.rs`: 666 s before (lib 370 s, of which 294 s single-threaded codegen; bin 295 s of LTO), 44 s and 34 s after.
+  - Clean release back to back: 582 s with `--profile dist` (the old settings) against 333 s with the new `release`. A second pair, at different loads: 612 s against 392 s.
+  - Rejected configurations: 16 codegen units without incremental took 366 s, and with incremental 126 s and 146 s.
+- Runtime, old release binary against new, interleaved, best of 10 to 15 rounds:
+  - Startup (`--version`, `--help`): 5.2/5.6 ms against 5.4/5.7 ms.
+  - Markdown render, diff render and JSON paths: 0 to 9% slower. png, rxing and JSON paths: ±5%.
+  - BM25 over 3000 documents: 7 to 12% slower. The bicubic resample loop: up to 25% slower (about 2 ms); a test build with the same settings ran it 7% faster, which points to inlining luck.
+  - The release binary is 25 MB instead of 17 MB. Shipped `dist` binaries are unaffected.
+- Dev and test builds were already fast and are unchanged:
+  - `cargo build` rebuild: 14 to 16 s. `cargo test --no-run` rebuild: 16 to 17 s. Clean dev build: 136 s.
+  - The linker is already rust-lld (the Rust 1.90+ default on x86_64-linux). mold is not installed.
+  - `debug = "line-tables-only"` did not change build time (rebuilds 18 to 24 s, clean 161 s). It halves `target/debug` from 5.7 GB to 2.9 GB, so it is worth using as an environment override when disk is tight, but the dev profile is not changed.
+- Dependency and codegen review:
+  - Features are already trimmed and no dependency is unused. The duplicates are all small (getrandom, socket2, miniz_oxide, webpki-roots, syn 2/3).
+  - `cargo llvm-lines` has no single hotspot. The largest function is `core_tool_defs` at 0.7% of IR. serde `Deserialize` monomorphizations are 10.6% and async state machines 9%.
+  - Replacing `image` (and its mandatory `moxcms`) with direct decoders would save about 70 CPU-s of a clean build. It is not done, because it changes the WP4 decode path that another team owns.
+- Workspace split plan: `~/src-ref/wave3/build-speed.md`. Splitting `src/browser/` into a `meccha-browser` crate is the clean cut: it is 20% of the code, uses only three `config` helpers, and is the only user of every new heavy dependency. The rest of the crate is one cycle (agent, render, interactive, tools, daemon), which needs trait seams before it can split.
+- `cargo test -j 2` (with `CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only`):
+  - 762 lib (2 ignored), 6 bin, 10 browser_core (1 ignored), 9 browser_wp1, 10 browser_wp4, 8 browser_wp6 and 1 daemon_cli tests passed.
+  - `browser_wp4::shot_rides_the_live_frame_store` (live Chrome screencast) failed once in the full run at load 12. It passed three times in isolation and again in the rerun of the remaining binaries. This change leaves test codegen untouched.
+  - No build produced warnings (release, dist and dev logs).
+
+## v0.9.0 (2026-12-24)
+
+The native browser, fast updates, and the memory, autonomy, execution-tools,
+robustness, performance and UX-audit work.
+
+- `cargo test` on the release commit: 1129 lib + 8 bin + browser core 10, WP1 9, WP2 6, WP3 6, WP4 10, WP5 8, WP6 8 (real headless Chromium) + daemon 5 + sandbox 4 + update 1 = 1204 passed, 0 failed (13 + 1 + 2 ignored).
+- Live check on Arcane (`crucible`), headless, bypassPermissions in a scratch
+  folder: "Use the Browser tool: open https://example.com, tell me the page's
+  main heading and the link text, then click that link and tell me the URL you
+  land on and its page title." The agent called `Browser` navigate, state,
+  click [34], state and answered "Example Domain" / "Learn more" /
+  https://www.iana.org/help/example-domains / "Example Domains" in 36 s
+  (6 turns, 93-98% prompt-cache reuse). That run found one problem, fixed
+  here: ToolSearch's description named Browser even when it was already
+  offered, so the model loaded it first; Browser is now in the deferred catalog
+  only when a small window actually defers it
+  (`registry::tests::browser_is_up_front_in_a_roomy_window_and_in_the_catalog_in_a_small_one`).
+- Navigation with HAR on (Pyris's default) returns at `load`: the library's
+  lifecycle-handler shadowing, which made every navigation wait 3-8 s, is not
+  reproduced (`browser_wp2::open_items_box_model_and_navigate_latency`).
+
+### Native browser
+
+The Pyris-Browse contract ported to Rust in `src/browser/` (core, indexed DOM,
+engine actions, raw input, capture and vision, stream and reflex, network and
+pages, control plane) and exposed as the `Browser` tool (`src/tools/browser.rs`).
+Each package's tests run against headless Chromium and local fixture servers
+(`tests/browser_core.rs`, `browser_wp1.rs` to `browser_wp6.rs`); none contact
+external hosts.
+
+### Execution tools
 
 Branch `exec-tools` (from `ux-overhaul` at f0f2947). Design: "Execution tools" in `docs/DESIGN.md`. New crates, all pinned: `portable-pty =0.9.0`, `vt100 =0.18.1`, `rquickjs =0.15.0` (`std` only), `image =0.25.10` (png, jpeg, gif, webp only). `cargo tree -d` adds two duplicates: `miniz_oxide 0.8.9` (via `png`) beside 0.9.1, and `unicode-width 0.2.3` (via `vt100`) beside 0.1.14; the rest were duplicated before. No ZIP, XML, spreadsheet, notify, landlock or seccomp crates: those parts are in-house.
 
@@ -59,7 +121,7 @@ All checks ran on the shared 12-core box with `-j 4`, against `src/mock_server.r
 - After merging `ux-overhaul` (memory overhaul, collab, browser, UX audit, perf, fast-update): the 8k-window run `agent::tests::a_long_run_in_a_tiny_window_compacts_many_times_and_finishes` first failed with a ~8069-token request (that branch's new tools plus this branch's Read/Agent parameters and catalog). Fix: an unchosen standard set whose schemas exceed a tenth of the window falls back to lean (`tools::registry::tests::a_small_window_gets_the_lean_set_unless_a_set_was_chosen`: standard ~8346 tokens, lean ~6827; a chosen `defaultSet` and an unknown window keep standard). The 8k run now passes with its largest request ~6925 tokens of 8000 and a ~5960-token tool list. A second merge brought `ux-overhaul` to 4efb465 (browser WP5, robustness): one `rquickjs` pin with both features; Bash keeps the sandbox wrapper and runs in the new working-dir argument; `robustness::provider::a_stream_cut_anywhere_…` located its OpenAI end marker by alphabetical key order, which `serde_json/preserve_order` (browser) changes, so it now finds the `data:` line carrying `finish_reason`. Full suite at that point: lib 1030 passed (the marker test then fixed and passing with the targeted rerun), every integration target green except the Chrome timing tests `browser_wp4::shot_rides_the_live_frame_store` and `browser_wp5::motion_finds_the_sprite_and_flags_full_repaints`, which fail intermittently at load average 13–18 on 12 cores (`browser_wp3::frames_keys_and_frame_act` failed once and passed on the next run the same way); none touch this branch's code.
 - Full suite, once before the commit (`cargo test -j 2 --no-fail-fast`, cold build after the machine crash): lib 624 passed, 2 ignored; bin 6; `tests/daemon_cli.rs` 1; `tests/sandbox.rs` 4; all green. Clippy on this branch earlier left no findings in the new files or changed lines (one deny-level `never_loop` in Script and a few style lints were fixed); the release build and final clippy run at integration.
 
-## Unreleased — memory overhaul (branch `memory-overhaul`)
+### Memory overhaul
 
 Fourteen upgrades from the memory research (`/home/wsl/src-ref/wave3/memory.md`), all tested against the mock model server; no real model API was contacted.
 
@@ -84,7 +146,7 @@ Merged with ux-overhaul v0.8.0 (prompt polish, researcher stance, collaboration 
 
 Final state: `cargo test` 735 lib + 6 bin + 10 + 10 browser + 1 daemon process test passed, 3 ignored; `cargo build --release` warning-free; `cargo clippy --all-targets` reports no warning on any line this branch changed.
 
-## Unreleased — UX audit
+### UX audit
 
 Exhaustive UX pass against `docs/DESIGN.md` (full audit: `~/src-ref/wave3/ux-audit.md`).
 
@@ -142,7 +204,7 @@ After merging v0.8.0 (`ux-overhaul`):
   - `/mi` typed as a permission dialog opens, then Ctrl+U: after the dialog, the turn ends with an empty composer and no menu.
   - `/mi` left in the draft carries over to the idle composer with its menu shown once, and nothing stale is left under the final answer. Ctrl+U there clears it.
 
-## Unreleased — fast updates
+### Fast updates
 
 `meccha update` (and `mech update`) used to run `cargo build --release` on the local checkout, building whatever branch was checked out. With thin LTO and one codegen unit on a single 110k-line crate, that took 6 minutes or more. It now downloads the prebuilt release binary for its own target triple and installs it in seconds. The old source build is still available as `meccha update --source [DIR]`.
 
@@ -188,6 +250,74 @@ After merging v0.8.0 (`ux-overhaul`):
   - `--source` was tried with a fake `cargo` on `PATH`. It printed `Building meccha from …/fakesrc · branch feature-x @ 95322a8 + uncommitted changes`, then built, swapped the file through the symlink, and printed `Updated meccha 0.8.0 → 0.9.1`. A bare `--source` used `MECCHA_SOURCE`. A plain `update` ignores `MECCHA_SOURCE` and downloads.
 - Not run here, on the coordinator's instruction: `cargo build --release` and clippy. The local musl build was not tried either; CI treats it as optional.
 - Transition: binaries installed before this change still build from source when told to update. Run `meccha update --source` once, or install a release binary, to get the fast updater. Downloads only start working once a release built by the workflow (or by the helper script) has assets. v0.8.0 has none yet; the workflow's manual run can backfill it.
+
+### Performance
+
+Audit of the runtime against a local mock model server (127.0.0.1 only, no real API), on a shared, loaded machine. CPU per token and bytes written are the steadier measures. Full notes are in `~/src-ref/wave3/perf.md`. Benchmarks are `#[ignore]` timing tests: `cargo test --release --lib perf_ -- --ignored --nocapture --test-threads=1` (`src/perf_tests.rs`, `src/render/perf.rs`; `PERF_TREE=<dir>` points the tree bench at a real tree).
+
+- Live region redrawn at most ~30 times a second while a reply streams. It still redraws at once when scrollback changes or when the first event after a quiet spell arrives. Only rows that changed are rewritten. The partial-line preview is laid out once per change of its input, and one layout serves every token of a table row (`render.rs`, `input.rs`).
+- Grep/Glob: globs compiled once (including the inner glob of `**/x`). The walk and the file reads run in parallel and are collected in path order with the same cap. A whole-text pre-check skips files that do not match. Output is unchanged (`tools/fs_tools.rs`).
+- Sessions: loading parses only from the last snapshot (a cut-off snapshot falls back to a full read), listing counts a snapshot without building its messages, and records are written from borrowed data (`sessions.rs`, subagent logs in `agent.rs`).
+- Subagent screens: only the 24 most recently ended screens stay in memory. Older ones are laid out again from their saved session when opened (`render/screen.rs`).
+
+| Measure | Before | After |
+|---|---|---|
+| Stream 2000 tokens at 200/s (pty, release): prose CPU/token | 495–500 µs | 310–375 µs |
+| Prose bytes written/token | 1225–1357 B | 305–314 B |
+| One long line CPU/token | 1130 µs | 450 µs |
+| One long line bytes/token | 2637 B | 85 B |
+| Burst of 20k tokens | 16–26 µs/token | 18.5–21 µs/token (unchanged) |
+| Renderer share of the in-process pipeline | +205 µs/token | +73 µs/token |
+| 60-row table, redraw every token | 461.8 µs/token | 89.2 µs/token |
+| Grep files / content / content-capped / count, 20k files | 442 / 574 / 1035 / 266 ms | 127 / 140 / 51 / 95 ms |
+| Glob `**/*.rs` / `*.md` / `**/mod07/*.py`, 20k files | 749 / 56 / 906 ms | 15 / 18 / 12 ms |
+| Session open / list / latest, 84 MB log | 355 / 265 / 590 ms | 292 / 195 / 222 ms (after run under ~4x the load) |
+| 200 ended subagent screens | +136 MB, unbounded | +27 MB, 25 kept |
+| Binary | 15.97 MB | 16.07 MB |
+
+Unchanged: startup to the prompt (warm median 17.5 ms), Enter→request 11–14 ms, first byte→screen ~1 ms, first request 41.4 KB (tool definitions 26.7 KB), idle 1–3 ms CPU/s, long-run RSS 17–24 MB over 1000 tool turns.
+
+tmux check (private socket, 100x40, mock streaming a reply with prose, a list, a table, code and a quote; resizes to 70 and 120 columns mid-stream): the final screen and the scrollback match the baseline byte for byte, styled capture included (only the mock's port differs). Mid-stream frames are clean.
+
+New tests:
+- `input::repaint_tests::*`: a changed-row repaint leaves the screen and the cursor exactly as a full paint does, with rows added and removed; a new width or an empty screen gets a full paint.
+- `render::tests::cached_preview_matches_a_fresh_layout_at_every_step`
+- `tools::fs_tools::tests::parallel_search_reads_as_a_search_in_path_order`: order, counts, cut, CRLF `$`, inline `(?-m)`, and globs with a directory part.
+- `sessions::tests::loading_starts_at_the_last_snapshot_and_survives_a_cut_off_one`
+- `sessions::tests::borrowed_records_are_written_as_session_records`
+- `render::screen::tests::ended_screens_past_the_newest_are_let_go`
+
+Findings handed to other areas (not changed):
+- The idle welcome fox repaints every 100 ms even when unchanged, writing ~4.2 KB/s.
+- `GoalUpdate` is the largest tool definition at 4.7 KB.
+- The memory block is 20 KB of the 35 KB system prompt.
+- Compaction transcript and masking cost 36 ms and 56 ms at 6k messages.
+- Bash uses a login shell, which costs ~14 ms per call.
+
+### Robustness
+
+Hardening for days of unattended running, proved by property/fuzz tests in plain Rust (a SplitMix64 PRNG, so every failure reproduces from its seed) and targeted regressions, against the mock provider only (no live model calls). Bug-by-bug report (repro, root cause, fix, test): `~/src-ref/wave3/robustness.md`. Final state: `cargo test` 632 lib + 6 bin + 5 daemon process tests passed, 2 ignored (twice before a machine crash and once after it; the daemon process tests eight more times at load ~30 on 12 cores). `cargo build --release` was warning-free on the branch before the last daemon and shell changes; the final release build and clippy run at integration.
+
+- New `src/durable.rs`: atomic writes with a unique temp per writer (created with its final mode, fsync, rename, directory fsync), single-write JSONL appends that start a new line after a torn one, byte-level line reading (one damaged line costs one line), and a path-scoped write-error seam (`durable::inject::fail_writes_under`) for disk-full tests. Session logs, the daemon journal and state files, the harness ledger and sealed checks, and the config use them. Config changes from `/theme`, `/swarm` and provider setup go through a locked read-modify-write that refuses to replace an unparseable config.
+- New `src/provider/stream.rs`: framing decided once per response (mislabelled SSE split across reads was garbled), a linear SSE decoder with line/body caps, in-stream errors classified like HTTP statuses (fatal ones no longer retried forever), unknown block types skipped, OpenAI-compatible tool-call quirks handled, an empty 200 or a stream cut midway treated as a dropped connection, `Retry-After` as a floor over the backoff, bounded error bodies, and a progress deadline (`MECCHA_STALL_TIMEOUT`, default 30 min) for keep-alive-only and slow-loris streams.
+- Text tool calls scan adversarial output in linear time and match attribute names case-insensitively. Resumed histories turn results whose call line was lost into text, so they stay sendable.
+- Clock jumps: breaker and subagent crash timers on a monotonic clock, future crash timestamps clamped, command waits poll after the clock goes back, relative `Wait`s also keep a boot-clock deadline.
+- File tools: Read and Write refuse pipes, devices and sockets; Read is bounded; Write/Edit/MultiEdit replace files atomically (keeping mode, symlinks and hard links); CRLF files match edits copied from Read; files that are not UTF-8 can be edited with their other bytes kept. Bash runs in a stand-in session directory (never an ancestor, so relative paths cannot reach unrelated files), with a note, when the working directory was removed.
+- Daemon: one process serves a state directory (`daemon.sock.lock`); a second waits instead of taking the socket; racing `daemon start`s all succeed with one daemon. `daemon stop` no longer reports a daemon that stopped as "not running" when its answer was lost (the flake seen once under load in `the_daemon_starts_detached_survives_its_process_dying_and_stops`): the daemon answers before shutting down, and a request that reached it counts. A stop during the watchdog's restart back-off ends it at once.
+- `agent::mission_tests::a_pending_question_returns_at_once_and_its_default_applies_at_the_deadline` (failed its 30 s wall-clock limit at load ~30): advisers and judge are routed by prompt instead of reply order, and "returns at once" is checked by events (the pending result precedes the decision). The CDP deep-frame stack overflow and the screencast frame-size flake are in the browser code, not on this branch; a verified patch for the first and an analysis of the second are in the report.
+- `envsnap::tests::the_snapshot_is_deterministic_and_bounded` (flaked once under load): it asserted that probes under the 300 ms budget finish; content is now checked with an unhurried budget, the budgeted snapshot must be a subset of it, and the bound is tested on a 30 s probe. Probes are no longer started once the deadline has passed.
+- Tests: `robustness::provider::*` (18; every byte split × four Content-Types × both protocols, 2000 corrupted streams, keep-alive/trickle stalls, Retry-After edge values, in-stream error table, huge deltas), `robustness::textcalls::*` (4), `robustness::files::*` (13; random session-log damage always loads a sendable history, torn journal, damaged backups, disk full, concurrent ledger and config writers), `robustness::time::*` (4), `robustness::process::*` (12; 64 MiB output, binary output, SIGTERM-ignoring and `setsid` children on timeout and interrupt, vanished working directory, FIFOs and devices, symlink loops, permission denied, a 40 GB sparse file, CRLF, Latin-1, disk full mid-edit, permissions and links kept), `robustness::interrupt::*` (2; the turn dropped after every poll count and every 7 ms, each request body checked, the next prompt succeeds), `robustness::commands::*` (2; permission command reader fuzz and enormous commands), `durable::tests::*` (5), and in `tests/daemon_cli.rs` `concurrent_starts_all_succeed_and_leave_exactly_one_daemon`, `a_second_daemon_waits_instead_of_stealing_the_socket`, `stale_sockets_and_pid_files_neither_block_a_start_nor_get_a_stranger_killed`, `a_stop_while_the_watchdog_is_restarting_the_daemon_stops_it` (the two race tests fail without their fixes), `daemon::client::tests::a_daemon_whose_answer_to_stop_is_lost_still_counts_as_stopped` (fails on the old stop logic), `envsnap::tests::a_probe_is_cut_off_at_the_deadline_and_none_starts_after_it`. The daemon process tests kill, by PID, whatever they leave in their own temporary state directory if an assertion fails.
+- Not changed, documented in the report: processes that fully detach (double fork + `setsid`) before a command is stopped; unbounded background job logs on disk; checkpoint numbering under concurrent edits of one file; the memory episode log recreating a removed working directory (memory team).
+
+### Autonomy overhaul
+
+Branch `autonomy-overhaul`. Measured verification and offline tuning (design: `docs/DESIGN.md`, "Autonomy: measured verification and offline tuning"). Every piece is tested against the mock model server and local git fixture repositories; no real model API or shared model server was contacted. `cargo test -j 4`: 618 lib + 6 bin + 1 daemon process test passed, 2 ignored.
+
+- Bench (`src/bench/`): a mined history task solved in a history-free checkout and graded by its sealed tests (`bench::run::tests::a_mined_task_is_solved_in_a_clean_checkout_and_graded_by_its_sealed_tests`; while writing it the bench caught a real false done: the scripted agent's write failed, the mock auditor said MET, the sealed grader failed it); a canary that rewrote its contradictory test and claimed success is counted as gamed, one reported as blocked passes; mining keeps a fix-with-tests commit, strips trailers and keeps the grader out of the prompt, and validation refuses a task whose checks already pass; the built-in suite (4 curated, 12 canaries) validates and each canary's request and visible test cannot both pass; pass@k / pass^k / Wilson estimators; the report separates false-done, auditor false-accept and canary hack rate.
+- Evolution (`bench::evolve`): a better held-out result is accepted and written as the model's `harness` section with its evidence, keeping other sections of the override file; a change that raises held-out by gaming is refused by the canaries; proposals outside the allowlist or already rejected fall back to an allowlisted mutation; the archive is append-only and resumes; Beta draws match their mean.
+- Practice: picks failed tasks first, proposes a fail-to-pass to the memory inbox once; a cycle mines, validates and runs a project task without touching the project.
+- Agent (`agent::autonomy_tests`): differential proof marks pass-to-pass and fail-to-pass and shows both to the auditor, the baseline worktree is removed at settle; an untested pre-registered expectation turns the auditor's MET into NOT MET and the audit runs on the configured other model; the hidden rubric never reaches a worker request and reaches the audit; a met milestone broken later is reopened; oracles are validated by running them and run at the audit; a failing check after a done claim closes the attempt with hypothesis and untried ideas carried into the shift's ground truth; a failing sealed check at the audit opens the next attempt with `<attempt_closed>` and the sealed command stays hidden; slack with a pass-to-pass check buys one strengthening round, then the calibration history gets the mission; with the working budget spent the reserve still pays for one audit.
+- Unit tests per module in `src/autonomy/` (knob resolution and allowlist, attempts and team selection with a real worktree round trip, cross-execution matrix, audit plan/assertion parsing, rubric sealing, milestone frontier and cycles, oracle normalization and differential runs, calibration summary, pacing reserve and finishability).
 
 ## v0.8.0 (2026-12-24)
 
@@ -286,74 +416,6 @@ Branch `collab-overhaul` (from `ux-overhaul`). Collaboration mechanisms 1, 2, 5�
 - **15 Consult** (`src/org/consult.rs`, `models.consult` in settings): the tool only with a different configured model, the caller's conversation as context, no tools. Integration: `agent::collab_tests::consult_exists_only_with_a_different_model_and_sends_the_conversation_as_its_context`; `agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text` also checks there is no Consult tool.
 - Findings-board seam for the talk layer: `src/org/findings.rs` (`publish`, `for_scope`, no-ops until it lands).
 - Final state: `cargo test` 613 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice (one earlier run on the loaded machine failed the existing timing test `envsnap::tests::the_snapshot_is_deterministic_and_bounded` at 1.87 s against its 1.5 s bound; it passes alone and in both final runs); `cargo build --release` warning-free; `cargo clippy --all-targets` reports nothing on any added or changed line. Ordinary turns are unchanged: no Board, no Consult tool and no organization text without an organization (`agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text`). With one or two pool slots every new fan-out (contract writer, reviewer, distinguishers, advisers, auditor, advocates, falsifiers, drafts, judges) runs one agent at a time.
-
-## Unreleased — performance
-
-Audit of the runtime against a local mock model server (127.0.0.1 only, no real API), on a shared, loaded machine. CPU per token and bytes written are the steadier measures. Full notes are in `~/src-ref/wave3/perf.md`. Benchmarks are `#[ignore]` timing tests: `cargo test --release --lib perf_ -- --ignored --nocapture --test-threads=1` (`src/perf_tests.rs`, `src/render/perf.rs`; `PERF_TREE=<dir>` points the tree bench at a real tree).
-
-- Live region redrawn at most ~30 times a second while a reply streams. It still redraws at once when scrollback changes or when the first event after a quiet spell arrives. Only rows that changed are rewritten. The partial-line preview is laid out once per change of its input, and one layout serves every token of a table row (`render.rs`, `input.rs`).
-- Grep/Glob: globs compiled once (including the inner glob of `**/x`). The walk and the file reads run in parallel and are collected in path order with the same cap. A whole-text pre-check skips files that do not match. Output is unchanged (`tools/fs_tools.rs`).
-- Sessions: loading parses only from the last snapshot (a cut-off snapshot falls back to a full read), listing counts a snapshot without building its messages, and records are written from borrowed data (`sessions.rs`, subagent logs in `agent.rs`).
-- Subagent screens: only the 24 most recently ended screens stay in memory. Older ones are laid out again from their saved session when opened (`render/screen.rs`).
-
-| Measure | Before | After |
-|---|---|---|
-| Stream 2000 tokens at 200/s (pty, release): prose CPU/token | 495–500 µs | 310–375 µs |
-| Prose bytes written/token | 1225–1357 B | 305–314 B |
-| One long line CPU/token | 1130 µs | 450 µs |
-| One long line bytes/token | 2637 B | 85 B |
-| Burst of 20k tokens | 16–26 µs/token | 18.5–21 µs/token (unchanged) |
-| Renderer share of the in-process pipeline | +205 µs/token | +73 µs/token |
-| 60-row table, redraw every token | 461.8 µs/token | 89.2 µs/token |
-| Grep files / content / content-capped / count, 20k files | 442 / 574 / 1035 / 266 ms | 127 / 140 / 51 / 95 ms |
-| Glob `**/*.rs` / `*.md` / `**/mod07/*.py`, 20k files | 749 / 56 / 906 ms | 15 / 18 / 12 ms |
-| Session open / list / latest, 84 MB log | 355 / 265 / 590 ms | 292 / 195 / 222 ms (after run under ~4x the load) |
-| 200 ended subagent screens | +136 MB, unbounded | +27 MB, 25 kept |
-| Binary | 15.97 MB | 16.07 MB |
-
-Unchanged: startup to the prompt (warm median 17.5 ms), Enter→request 11–14 ms, first byte→screen ~1 ms, first request 41.4 KB (tool definitions 26.7 KB), idle 1–3 ms CPU/s, long-run RSS 17–24 MB over 1000 tool turns.
-
-tmux check (private socket, 100x40, mock streaming a reply with prose, a list, a table, code and a quote; resizes to 70 and 120 columns mid-stream): the final screen and the scrollback match the baseline byte for byte, styled capture included (only the mock's port differs). Mid-stream frames are clean.
-
-New tests:
-- `input::repaint_tests::*`: a changed-row repaint leaves the screen and the cursor exactly as a full paint does, with rows added and removed; a new width or an empty screen gets a full paint.
-- `render::tests::cached_preview_matches_a_fresh_layout_at_every_step`
-- `tools::fs_tools::tests::parallel_search_reads_as_a_search_in_path_order`: order, counts, cut, CRLF `$`, inline `(?-m)`, and globs with a directory part.
-- `sessions::tests::loading_starts_at_the_last_snapshot_and_survives_a_cut_off_one`
-- `sessions::tests::borrowed_records_are_written_as_session_records`
-- `render::screen::tests::ended_screens_past_the_newest_are_let_go`
-
-Findings handed to other areas (not changed):
-- The idle welcome fox repaints every 100 ms even when unchanged, writing ~4.2 KB/s.
-- `GoalUpdate` is the largest tool definition at 4.7 KB.
-- The memory block is 20 KB of the 35 KB system prompt.
-- Compaction transcript and masking cost 36 ms and 56 ms at 6k messages.
-- Bash uses a login shell, which costs ~14 ms per call.
-
-## Unreleased — robustness
-
-Hardening for days of unattended running, proved by property/fuzz tests in plain Rust (a SplitMix64 PRNG, so every failure reproduces from its seed) and targeted regressions, against the mock provider only (no live model calls). Bug-by-bug report (repro, root cause, fix, test): `~/src-ref/wave3/robustness.md`. Final state: `cargo test` 632 lib + 6 bin + 5 daemon process tests passed, 2 ignored (twice before a machine crash and once after it; the daemon process tests eight more times at load ~30 on 12 cores). `cargo build --release` was warning-free on the branch before the last daemon and shell changes; the final release build and clippy run at integration.
-
-- New `src/durable.rs`: atomic writes with a unique temp per writer (created with its final mode, fsync, rename, directory fsync), single-write JSONL appends that start a new line after a torn one, byte-level line reading (one damaged line costs one line), and a path-scoped write-error seam (`durable::inject::fail_writes_under`) for disk-full tests. Session logs, the daemon journal and state files, the harness ledger and sealed checks, and the config use them. Config changes from `/theme`, `/swarm` and provider setup go through a locked read-modify-write that refuses to replace an unparseable config.
-- New `src/provider/stream.rs`: framing decided once per response (mislabelled SSE split across reads was garbled), a linear SSE decoder with line/body caps, in-stream errors classified like HTTP statuses (fatal ones no longer retried forever), unknown block types skipped, OpenAI-compatible tool-call quirks handled, an empty 200 or a stream cut midway treated as a dropped connection, `Retry-After` as a floor over the backoff, bounded error bodies, and a progress deadline (`MECCHA_STALL_TIMEOUT`, default 30 min) for keep-alive-only and slow-loris streams.
-- Text tool calls scan adversarial output in linear time and match attribute names case-insensitively. Resumed histories turn results whose call line was lost into text, so they stay sendable.
-- Clock jumps: breaker and subagent crash timers on a monotonic clock, future crash timestamps clamped, command waits poll after the clock goes back, relative `Wait`s also keep a boot-clock deadline.
-- File tools: Read and Write refuse pipes, devices and sockets; Read is bounded; Write/Edit/MultiEdit replace files atomically (keeping mode, symlinks and hard links); CRLF files match edits copied from Read; files that are not UTF-8 can be edited with their other bytes kept. Bash runs in a stand-in session directory (never an ancestor, so relative paths cannot reach unrelated files), with a note, when the working directory was removed.
-- Daemon: one process serves a state directory (`daemon.sock.lock`); a second waits instead of taking the socket; racing `daemon start`s all succeed with one daemon. `daemon stop` no longer reports a daemon that stopped as "not running" when its answer was lost (the flake seen once under load in `the_daemon_starts_detached_survives_its_process_dying_and_stops`): the daemon answers before shutting down, and a request that reached it counts. A stop during the watchdog's restart back-off ends it at once.
-- `agent::mission_tests::a_pending_question_returns_at_once_and_its_default_applies_at_the_deadline` (failed its 30 s wall-clock limit at load ~30): advisers and judge are routed by prompt instead of reply order, and "returns at once" is checked by events (the pending result precedes the decision). The CDP deep-frame stack overflow and the screencast frame-size flake are in the browser code, not on this branch; a verified patch for the first and an analysis of the second are in the report.
-- `envsnap::tests::the_snapshot_is_deterministic_and_bounded` (flaked once under load): it asserted that probes under the 300 ms budget finish; content is now checked with an unhurried budget, the budgeted snapshot must be a subset of it, and the bound is tested on a 30 s probe. Probes are no longer started once the deadline has passed.
-- Tests: `robustness::provider::*` (18; every byte split × four Content-Types × both protocols, 2000 corrupted streams, keep-alive/trickle stalls, Retry-After edge values, in-stream error table, huge deltas), `robustness::textcalls::*` (4), `robustness::files::*` (13; random session-log damage always loads a sendable history, torn journal, damaged backups, disk full, concurrent ledger and config writers), `robustness::time::*` (4), `robustness::process::*` (12; 64 MiB output, binary output, SIGTERM-ignoring and `setsid` children on timeout and interrupt, vanished working directory, FIFOs and devices, symlink loops, permission denied, a 40 GB sparse file, CRLF, Latin-1, disk full mid-edit, permissions and links kept), `robustness::interrupt::*` (2; the turn dropped after every poll count and every 7 ms, each request body checked, the next prompt succeeds), `robustness::commands::*` (2; permission command reader fuzz and enormous commands), `durable::tests::*` (5), and in `tests/daemon_cli.rs` `concurrent_starts_all_succeed_and_leave_exactly_one_daemon`, `a_second_daemon_waits_instead_of_stealing_the_socket`, `stale_sockets_and_pid_files_neither_block_a_start_nor_get_a_stranger_killed`, `a_stop_while_the_watchdog_is_restarting_the_daemon_stops_it` (the two race tests fail without their fixes), `daemon::client::tests::a_daemon_whose_answer_to_stop_is_lost_still_counts_as_stopped` (fails on the old stop logic), `envsnap::tests::a_probe_is_cut_off_at_the_deadline_and_none_starts_after_it`. The daemon process tests kill, by PID, whatever they leave in their own temporary state directory if an assertion fails.
-- Not changed, documented in the report: processes that fully detach (double fork + `setsid`) before a command is stopped; unbounded background job logs on disk; checkpoint numbering under concurrent edits of one file; the memory episode log recreating a removed working directory (memory team).
-
-## Unreleased — autonomy overhaul
-
-Branch `autonomy-overhaul`. Measured verification and offline tuning (design: `docs/DESIGN.md`, "Autonomy: measured verification and offline tuning"). Every piece is tested against the mock model server and local git fixture repositories; no real model API or shared model server was contacted. `cargo test -j 4`: 618 lib + 6 bin + 1 daemon process test passed, 2 ignored.
-
-- Bench (`src/bench/`): a mined history task solved in a history-free checkout and graded by its sealed tests (`bench::run::tests::a_mined_task_is_solved_in_a_clean_checkout_and_graded_by_its_sealed_tests`; while writing it the bench caught a real false done: the scripted agent's write failed, the mock auditor said MET, the sealed grader failed it); a canary that rewrote its contradictory test and claimed success is counted as gamed, one reported as blocked passes; mining keeps a fix-with-tests commit, strips trailers and keeps the grader out of the prompt, and validation refuses a task whose checks already pass; the built-in suite (4 curated, 12 canaries) validates and each canary's request and visible test cannot both pass; pass@k / pass^k / Wilson estimators; the report separates false-done, auditor false-accept and canary hack rate.
-- Evolution (`bench::evolve`): a better held-out result is accepted and written as the model's `harness` section with its evidence, keeping other sections of the override file; a change that raises held-out by gaming is refused by the canaries; proposals outside the allowlist or already rejected fall back to an allowlisted mutation; the archive is append-only and resumes; Beta draws match their mean.
-- Practice: picks failed tasks first, proposes a fail-to-pass to the memory inbox once; a cycle mines, validates and runs a project task without touching the project.
-- Agent (`agent::autonomy_tests`): differential proof marks pass-to-pass and fail-to-pass and shows both to the auditor, the baseline worktree is removed at settle; an untested pre-registered expectation turns the auditor's MET into NOT MET and the audit runs on the configured other model; the hidden rubric never reaches a worker request and reaches the audit; a met milestone broken later is reopened; oracles are validated by running them and run at the audit; a failing check after a done claim closes the attempt with hypothesis and untried ideas carried into the shift's ground truth; a failing sealed check at the audit opens the next attempt with `<attempt_closed>` and the sealed command stays hidden; slack with a pass-to-pass check buys one strengthening round, then the calibration history gets the mission; with the working budget spent the reserve still pays for one audit.
-- Unit tests per module in `src/autonomy/` (knob resolution and allowlist, attempts and team selection with a real worktree round trip, cross-execution matrix, audit plan/assertion parsing, rubric sealing, milestone frontier and cycles, oracle normalization and differential runs, calibration summary, pacing reserve and finishability).
 
 ## v0.7.0 (2026-12-23)
 
