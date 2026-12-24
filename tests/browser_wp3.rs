@@ -1449,3 +1449,73 @@ async fn visual_change_screenshot_and_batch() {
 
     rig.shutdown().await;
 }
+
+/// A nested ad that grabs the focus every 10 ms, so a steal falls into
+/// every gap between two messages: no press may be lost, no key may reach
+/// the ad, and `input` types its whole text into the clicked field. (The
+/// Pyris fixtures steal every 200 ms, which hits such a gap only now and
+/// then: 8 of 120 presses lost and 13 of 20 texts cut short before the fix.)
+#[tokio::test]
+async fn a_relentless_focus_thief_gets_no_keys() {
+    let Some(rig) = Rig::start().await else { return };
+    let c = format!("http://oopif-b.test:{}/focus_thief.html", rig.port);
+    rig.goto(&format!("http://oopif-a.test:{}/frames.html?child={c}", rig.port)).await;
+    let fid = rig.frame_id_for(&c).await;
+    // The ad is same-origin with the game frame: count its trusted keys and
+    // speed it up from there. The page is ready once the ad has loaded.
+    let hook = "(() => { const ad = document.getElementById('ad'); const d = ad && ad.contentDocument; \
+const t = d && d.readyState === 'complete' && d.getElementById('t'); if (!t) return false; \
+const root = document.documentElement; root.dataset.stolen = '0'; root.dataset.grabs = '0'; \
+ad.contentWindow.addEventListener('keydown', (e) => { if (e.isTrusted) root.dataset.stolen++; }, true); \
+ad.contentWindow.addEventListener('focus', (e) => { if (e.target === ad.contentWindow) root.dataset.grabs++; }, true); \
+const i = document.createElement('input'); i.id = 'field'; i.style.cssText = 'position:absolute;left:220px;top:10px;width:150px'; \
+document.body.appendChild(i); setInterval(() => t.focus(), 10); return true; })()";
+    assert!(wait_until(Duration::from_secs(15), || async { rig.frame_js(&fid, hook).await == true }).await);
+    let read = |what: &'static str| rig.frame_js(&fid, what);
+
+    for _ in 0..20 {
+        rig.act("key_press", json!({"key": "z", "frame_id": fid})).await.unwrap();
+    }
+    rig.act("key_hold", json!({"key": "z", "seconds": 0.3, "frame_id": fid})).await.unwrap();
+    rig.act("key_press", json!({"key": "z", "frame_id": fid})).await.unwrap();
+    // The page samples its keys once per animation frame.
+    let count = "document.getElementById('log').textContent";
+    wait_until(Duration::from_secs(5), || async { read(count).await == "22" }).await;
+    assert_eq!(read(count).await, "22");
+    assert_eq!(read("document.documentElement.dataset.stolen").await, "0");
+
+    let text = "the quick brown fox 0123456789";
+    for _ in 0..3 {
+        let p = json!({"frame_id": fid, "selector": "#field", "text": text});
+        input::frame_act(&rig.ctx(), "input", p.as_object().unwrap()).await.unwrap();
+        assert_eq!(read("document.getElementById('field').value").await, text);
+    }
+    rig.act("type_paced", json!({"text": "!?", "cps": 24, "jitter_pct": 0, "frame_id": fid, "selector": "#field"}))
+        .await
+        .unwrap();
+    assert_eq!(read("document.getElementById('field').value").await, format!("{text}!?"));
+    assert_eq!(read("document.documentElement.dataset.stolen").await, "0");
+    let grabs: u64 = read("document.documentElement.dataset.grabs").await.as_str().unwrap().parse().unwrap();
+    assert!(grabs > 20, "the ad did try: {grabs}");
+
+    // A form that moves the focus itself keeps doing so (a one-time code).
+    rig.frame_js(&fid, "(() => { for (const n of [0, 1, 2, 3]) { const i = document.createElement('input'); i.id = 'otp' + n; \
+i.maxLength = 1; i.style.cssText = 'position:absolute;top:140px;width:20px;left:' + (220 + 30 * n) + 'px'; \
+i.addEventListener('input', () => { const x = document.getElementById('otp' + (n + 1)); if (i.value && x) x.focus(); }); \
+document.body.appendChild(i); } })()")
+        .await;
+    let p = json!({"frame_id": fid, "selector": "#otp0", "text": "4711"});
+    input::frame_act(&rig.ctx(), "input", p.as_object().unwrap()).await.unwrap();
+    assert_eq!(
+        read("[0, 1, 2, 3].map((n) => document.getElementById('otp' + n).value).join('-')").await,
+        "4-7-1-1"
+    );
+    assert_eq!(read("document.documentElement.dataset.stolen").await, "0");
+
+    // The guard ends with the key: the ad has the focus again afterwards.
+    assert!(wait_until(Duration::from_secs(5), || async {
+        read("document.activeElement.id").await == "ad"
+    })
+    .await);
+    rig.shutdown().await;
+}

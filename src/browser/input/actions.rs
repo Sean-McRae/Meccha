@@ -248,7 +248,7 @@ pub const STOP_LOADING_PARAMS: &[ParamSpec] = &[
 
 /// pyris: `screenshot`'s description, verbatim (the slot is served by WP4's
 /// action; `registry_order_and_flags` checks it still matches).
-pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~30ms) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
+pub const SCREENSHOT_DESCRIPTION: &str = "Take a screenshot of the current viewport and save it to a file, returning the path. Served from the live frame store (a JPEG, ~0.1s) when one is running; GET /shot?fresh=1 forces a lossless PNG capture. If file_name is omitted, a unique name is auto-generated every call (safe to call repeatedly in a fast batch to catch a transient animation/spinner — each call always gets its OWN file, never overwriting a previous one).";
 pub const SCREENSHOT_PARAMS: &[ParamSpec] = &[
     p("file_name", ParamKind::Str, true, Some("null")),
 ];

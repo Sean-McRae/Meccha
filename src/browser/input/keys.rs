@@ -386,6 +386,10 @@ pub async fn key_press(
     let mut marks: Vec<(&str, Instant)> = vec![("start", Instant::now())];
     space_from_last_release(&spec.code, gap).await;
     marks.push(("gap", Instant::now()));
+    // Deliberate fix (not in Pyris, whose rule is "before EVERY down and up"
+    // but whose gap wait came after the refocus): a thief that took the
+    // focus during the gap got the keyDown, and the press was lost.
+    ks.refocus().await?;
     let mut report = key_landing_report(&ks.cdp, &ks.session_id, &ks.where_).await;
     marks.push(("report", Instant::now()));
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
@@ -445,7 +449,7 @@ pub async fn type_paced(
     for ch in text.chars() {
         requested += 1;
         let one = async {
-            ks.refocus().await?;
+            ks.refocus_for(2).await?;
             raw_key(&ks.cdp, &ks.session_id, &ch.to_string(), 0, None).await
         };
         if one.await.is_ok() {
@@ -483,6 +487,7 @@ pub async fn key_hold(
     let mods = combined_mods(ctx, None)?;
     let mut params = key_event("keyDown", &key_name, &spec, mods);
     space_from_last_release(&spec.code, 0.02).await;
+    ks.refocus().await?;
     let report = key_landing_report(&ks.cdp, &ks.session_id, &ks.where_).await;
     key_event_send(&ks.cdp, &ks.session_id, &params).await?;
     let h = hold.f();
