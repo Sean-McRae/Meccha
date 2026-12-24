@@ -19,6 +19,37 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — build speed
+
+`meccha update` had been taking 6 to 11 minutes. The cause was `[profile.release]` with `lto = "thin"` and `codegen-units = 1`: the 110k-line library's LLVM codegen ran on one thread, then the binary re-ran ThinLTO over the whole program, and there was no incremental cache. The new browser dependencies add only about 150 CPU-s to a clean build, and nothing to a rebuild.
+
+- `Cargo.toml`:
+  - `release` (used by `meccha update` and `cargo install --path .`) now has `lto = false`, `incremental = true`, and 16 codegen units for dependencies, with 256 for the meccha crate.
+  - The old settings live on as `[profile.dist]` (ThinLTO, 1 codegen unit, stripped). Distributed binaries should be built with `cargo build --profile dist --locked`, output in `target/dist/meccha`. `cargo build --unit-graph` confirms that `dist` resolves to exactly the old per-unit settings, and its binary is the same size, 17,316,936 bytes.
+  - The package overrides restate `strip = true`, because a package override resets `strip` to its default.
+- Measured with `-j 6` on the shared 12-thread host, load 4 to 31, using `cargo build --timings`:
+  - Release rebuild after editing one string in `src/render.rs`: 666 s before (lib 370 s, of which 294 s single-threaded codegen; bin 295 s of LTO), 44 s and 34 s after.
+  - Clean release back to back: 582 s with `--profile dist` (the old settings) against 333 s with the new `release`. A second pair, at different loads: 612 s against 392 s.
+  - Rejected configurations: 16 codegen units without incremental took 366 s, and with incremental 126 s and 146 s.
+- Runtime, old release binary against new, interleaved, best of 10 to 15 rounds:
+  - Startup (`--version`, `--help`): 5.2/5.6 ms against 5.4/5.7 ms.
+  - Markdown render, diff render and JSON paths: 0 to 9% slower. png, rxing and JSON paths: ±5%.
+  - BM25 over 3000 documents: 7 to 12% slower. The bicubic resample loop: up to 25% slower (about 2 ms); a test build with the same settings ran it 7% faster, which points to inlining luck.
+  - The release binary is 25 MB instead of 17 MB. Shipped `dist` binaries are unaffected.
+- Dev and test builds were already fast and are unchanged:
+  - `cargo build` rebuild: 14 to 16 s. `cargo test --no-run` rebuild: 16 to 17 s. Clean dev build: 136 s.
+  - The linker is already rust-lld (the Rust 1.90+ default on x86_64-linux). mold is not installed.
+  - `debug = "line-tables-only"` did not change build time (rebuilds 18 to 24 s, clean 161 s). It halves `target/debug` from 5.7 GB to 2.9 GB, so it is worth using as an environment override when disk is tight, but the dev profile is not changed.
+- Dependency and codegen review:
+  - Features are already trimmed and no dependency is unused. The duplicates are all small (getrandom, socket2, miniz_oxide, webpki-roots, syn 2/3).
+  - `cargo llvm-lines` has no single hotspot. The largest function is `core_tool_defs` at 0.7% of IR. serde `Deserialize` monomorphizations are 10.6% and async state machines 9%.
+  - Replacing `image` (and its mandatory `moxcms`) with direct decoders would save about 70 CPU-s of a clean build. It is not done, because it changes the WP4 decode path that another team owns.
+- Workspace split plan: `~/src-ref/wave3/build-speed.md`. Splitting `src/browser/` into a `meccha-browser` crate is the clean cut: it is 20% of the code, uses only three `config` helpers, and is the only user of every new heavy dependency. The rest of the crate is one cycle (agent, render, interactive, tools, daemon), which needs trait seams before it can split.
+- `cargo test -j 2` (with `CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only`):
+  - 762 lib (2 ignored), 6 bin, 10 browser_core (1 ignored), 9 browser_wp1, 10 browser_wp4, 8 browser_wp6 and 1 daemon_cli tests passed.
+  - `browser_wp4::shot_rides_the_live_frame_store` (live Chrome screencast) failed once in the full run at load 12. It passed three times in isolation and again in the rerun of the remaining binaries. This change leaves test codegen untouched.
+  - No build produced warnings (release, dist and dev logs).
+
 ## v0.8.0 (2026-12-24)
 
 Prompt polish, the researcher stance, the collaboration overhaul, the live `/` menu in every composer, and the native browser's core layer (the `Browser` tool itself ships in a later release). Final state on the merged branch: `cargo test` 677 lib + 6 bin + 10 browser-core + 1 daemon process tests passed (2+1 ignored); release build warning-free. Live checks on the owner's local model: the `/` menu filters mid-turn; "make the stats thing better its kinda bad" was polished to "Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features." and produced a 41-line fix with no added features (the same prompt unpolished had produced an 81-line rewrite adding mode, variance, stdev and doctests); a research question was answered from the primary source in 46 s, while a trivial edit took 5 s with no research.

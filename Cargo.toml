@@ -70,8 +70,9 @@ rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "
 # rebuilds, and Meccha's own crate split into 256 codegen units so a rebuild
 # re-optimizes only the parts that changed. Dependencies keep 16 units.
 # Measured on this repo: a rebuild after a one-line edit went from 11 minutes
-# to under a minute; CPU-heavy paths and startup are unchanged within noise
-# (docs/VERIFICATION.md, "Unreleased — build speed").
+# to under a minute. Startup is unchanged; CPU-heavy paths run 0-9% slower,
+# one image-resampling loop up to 25% (docs/VERIFICATION.md, "Unreleased —
+# build speed"). Shipped binaries use `dist` below and are unaffected.
 [profile.release]
 codegen-units = 16
 lto = false

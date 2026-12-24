@@ -71,6 +71,8 @@ cargo build --release
 ./target/release/meccha --help
 ```
 
+The `release` profile is tuned to build fast (incremental, no cross-crate LTO): a rebuild after an edit takes well under a minute. Distributed binaries use `cargo build --profile dist` (output in `target/dist/`), which keeps whole-program optimization and takes about 10 minutes.
+
 Install on your `PATH`:
 
 ```bash
