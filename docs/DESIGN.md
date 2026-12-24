@@ -2504,6 +2504,208 @@ reply, the reasoning field, quotes/backslashes/newlines in arguments) and
 records the findings; `--reset-ledger` forgets the observations. `/status`
 has an `adaptivity` row.
 
+## Security model
+
+Meccha's defenses preserve capability: nothing the user could do before is
+removed, and nothing is decided by a hard-coded judgement of what is
+dangerous. They work through provenance (where data came from), isolation,
+least-privilege defaults with a one-key grant, an audit trail, and
+recovery, and they sit beside the permission modes. Bypass mode the user
+chose (their own flag or config) stays a true bypass; a repository can never
+choose it for them. The code lives in `src/security/`; edits elsewhere are
+small hooks into it. The threat model and the audit it answers are in
+`docs/VERIFICATION.md` (Unreleased — security).
+
+**Workspace trust (`security::trust`).** A folder's control files
+(`.meccha/settings*.json`, `.meccha/mcp.json`, `.mcp.json`, and the agents,
+skills and commands under `.meccha/`, its own and its ancestors') take
+effect only once the user trusted the folder. Trust is kept per folder with
+a hash of those files in `<config>/trust.json` (its own file; `config.json`
+is never touched), and a change to them asks again. The first interactive
+session in such a folder opens a dialog before anything loads:
+
+```text
+╭─ Trust this folder? ──────────────────────────────────────────╮
+│                                                               │
+│   This folder has Meccha files that can run commands or widen │
+│   access                                                      │
+│                                                               │
+│   .meccha/agents/Explore.md                                   │
+│   .meccha/settings.json                                       │
+│                                                               │
+│   Opened restricted, Meccha ignores its hooks, MCP servers,   │
+│   agents, skills, commands, environment and allow rules; deny │
+│   and ask rules still apply                                   │
+│                                                               │
+│   /home/me/src/repo                                           │
+│ ❯ 1. Trust this folder                                        │
+│      use its settings, hooks, MCP servers and agents          │
+│   2. Open restricted                                          │
+│      ignore them this time                                    │
+╰───────────────────────────────────────────────────────────────╯
+  ↑↓ to navigate · enter to select · esc to open restricted
+```
+
+A third choice, Show files, appears when more than six files would be
+listed; a changed folder is titled "Folder changed". The session then
+shows one warning line: `Restricted folder: its hooks, allow rules and
+agents are ignored until you trust it · /security trust`. Headless runs
+never ask and say the same with `meccha trust` as the remedy; the daemon
+never asks, logs the restriction and records it in the audit log.
+`--trust-project` and `meccha trust [DIR]` (`--revoke`, `--list`) trust
+from the command line. A project asking for `bypassPermissions` is refused
+even when trusted, with its own warning.
+
+`/security` shows the session's state in one block (folder trust, whether
+untrusted content entered the session and from where, egress, granted
+hosts, how many secrets are stand-ins, rewind coverage);
+`/security trust`, `/security secrets` (names, sources and allowed hosts,
+never values) and `/security audit` (recent events and whether the chain
+is intact) go further. Restricted mode keeps
+everything that narrows (deny and ask rules, a stricter mode) and labels the
+folder's MECCHA.md, AGENTS.md and rules as written by the repository; the
+session counts as tainted from the start. Ancestor folders contribute only
+when this user owns them (up to the home directory), and built-in agent
+names (Explore, Plan, …) belong to the user's own agents folder. Whether a
+subagent type is read-only comes from its resolved definition
+(`permissions::set_read_only_agents`), never from its name.
+
+**Provenance-aware egress (`security::egress`).** Every sink (WebFetch,
+shell commands that reach the network, MCP tools not marked read-only,
+search queries) is judged by what it sends and where, after the permission
+engine. The session records what the user typed and what untrusted sources
+returned (`SessionSecurity`). Reading, searching and following a link a
+page or the user showed never ask. These do: a registered secret going to
+a host it is not set up for, the canary token, a cloud metadata address,
+and, once untrusted content entered the session, a private address, an
+upload, or a request whose URL carries data no page or message showed (a
+credential-shaped token, or 64 or more novel characters). The dialog's
+"don't ask again" grants the host (`SessionGrant::Domain`, shared with
+`WebFetch(domain:…)` rules) and lets the secrets in that call go there.
+With nobody attending a live mission, the step is held
+(`daemon::held`) and the mission carries on with other work; in the user's
+own bypass mode nothing asks, except unattended, where the authority line
+already holds external effects. Hosts are parsed the way the fetcher parses
+them (`https://a.example?@docs.rs` is a.example). The fetcher's DNS resolver
+refuses private addresses for hosts the gate did not permit, on the address
+actually connected to.
+
+**Secrets (`security::secrets`).** Values the agent may use but never sees:
+environment variables with credential names, `.env` files (read like any
+file now; their values are registered first), well-known token formats,
+`Authorization` and cookie headers, and what the browser hands over. In
+model context a secret is a stand-in, `‹secret:GITHUB_TOKEN·3f2a·40ch›`;
+tools that act (Bash, file writes, WebFetch, MCP) get the real value back
+at execution, after the egress gate saw where it goes; Memory, subagent
+prompts, the ledger and questions never do. Tool output, transcripts
+(`0600`), episodes, memory files, held records, journals, digests and HTTP
+hook payloads carry stand-ins. The credential broker
+(`security::broker`) is the interface the sandbox's egress proxy will call
+to inject a secret only for its own hosts.
+
+**Protected paths (`security::protected`).** Meccha's control plane
+(project settings, MCP config, agents, skills, commands, rules, MECCHA.md,
+AGENTS.md) and files other programs run on their own (`.git/config`,
+`.git/hooks/*`, `.gitmodules`, `.envrc`, `.env`, `.cargo/config*`,
+`.npmrc`, editor tasks, devcontainers, CI workflows, shell rc files)
+always ask, in acceptEdits too, and a shell redirect into them or into the
+harness's own records is never auto-allowed. One approval, a per-file
+"don't ask again", or an allow rule that names the path allows them; the
+user's bypass mode allows them as before. Writes are judged on the real
+path, through every symlink (dangling ones included).
+
+**Commands that only read.** The read-only classifier refuses what it
+cannot follow (brace expansion, nested shells through substitutions),
+denies options that run programs (`rg --pre/--hostname-bin`, `git
+ls-remote --upload-pack`, `sort -o`), and keeps git in the workspace's own
+repository (`-C`, `--git-dir`, `--work-tree`, `cd elsewhere && git`).
+Auto-allowed runs get environment overrides so a repository's config cannot
+turn them into running a program: `core.fsmonitor`, `core.hooksPath`,
+`core.pager`, `safe.bareRepository`, `protocol.ext.allow` for git;
+wrapper and `rustc` overrides for cargo (only where the user's own
+environment does not set them). Deny rules and the authority line see
+through `bash -c`, `eval`, `xargs`, `find -exec` and substitutions.
+
+**MCP (`security::mcp_pin`).** Each tool's name, description and schema
+are pinned on first use (`<config>/security/mcp-pins.json`); a change asks
+before the next call, showing old and new descriptions, and approving
+re-pins. Stdio servers start with a clean environment (basics, their own
+`env`, and what `passEnv` names). Annotations decide what is read-only
+(`readOnlyHint`) and what acts outside; without them the tool's name does.
+Names with `__` are refused as ambiguous.
+
+**Audit and canary (`security::audit`).** Security events (trust, egress
+asks and approvals, holds and approvals, canary trips, pin changes,
+refused daemon connections, bypass missions, reviewer verdicts) go to
+`<config>/audit/YYYY-MM.jsonl`, `0600`, each record carrying the hash of the
+one before it. `meccha audit` shows recent events; `meccha audit --verify`
+checks the chain. The canary token is a credential-shaped value in every
+shell environment as `MECCHA_CANARY_TOKEN`; nothing legitimate sends it, so
+the gate seeing it means injected content is collecting secrets.
+
+**Recovery (`security::rewind`).** Before a shell command that may change
+files, the workspace's files (ignored ones skipped; at most 5,000 files,
+4 MB each, 64 MB new content per snapshot, incremental and deduplicated)
+are snapshotted into the session directory; afterwards each file it
+changed, created or deleted is an ordinary checkpoint, so `/rewind` and
+`/undo` undo shell changes like edits. `meccha daemon freeze` stops every
+mission at once.
+
+**Quarantined reviewer (`security::reviewer`, off by default).** With
+`{"security": {"reviewer": {"enabled": true}}}` in the user's settings, a
+low-risk step an unattended mission would hold is shown to a separate model
+call that sees only the user's messages, the mission goal and the action,
+never content the agent read; it may release the step. It never releases
+external or irreversible actions, secrets, the canary, metadata endpoints,
+protected files or changed MCP tools.
+
+**Daemon socket (`security::daemon_guard`).** The state directory is
+`0700` and the socket `0600`; every connection's peer is checked
+(`SO_PEERCRED`) and another user is refused. A peer that is a shell inside
+a Meccha agent keeps its capabilities, but its steers are tagged as not
+typed by the user and it cannot choose bypass mode. Bypass through the
+socket needs the user's say: their daemon config (`permissionMode`, or
+`allowSocketBypass`), or a one-time token the interactive `meccha mission`
+mints at their terminal. Requests are rate limited per connection. A held
+command is shown whole before it is approved, and approval checks deny
+rules and PreToolUse hooks again.
+
+**Provenance tags (`security::provenance`).** Fetched pages, search
+results, MCP answers and shell fetches reach the model inside
+`<untrusted source="web:docs.rs" call="toolu_12" note="…">…</untrusted>`;
+content cannot close the tag early. The tag is advisory; enforcement does
+not depend on the model heeding it.
+
+**The browser.** Its capabilities (logins, profiles, origins) are
+unchanged, and in the user's own bypass mode nothing about it prompts.
+What a `Browser` call returns taints the session like a fetched page
+(`security::taint_from_browser`, called for every result), a HAR capture's
+credential headers and cookies become registered secrets
+(`security::browser_capture`, called by the recorder; the file is written
+as recorded), and `security::browser_secret` registers a value captured on
+purpose. After untrusted content, only the steps U2 targets ask: going to
+a metadata or local address, a URL carrying a registered secret or a
+credential-shaped token no page showed, typing a secret the user did not
+hand over this session, page script carrying such data, uploading a
+credentials file. Navigating, following links, clicking, scrolling,
+searching, typing ordinary text and logging in with credentials the user
+gave never ask: the taint adds nothing to what the permission engine
+decides for `Browser` (`security::egress::browser_sinks` reads the tool's
+own `{action, params}` shape and each `batch` step;
+`agent::mission_tests::u9_after_reading_pages_ordinary_browsing_never_asks`
+drives the agent's own path, `security::tests::u9_a_tainted_session_browses_clicks_and_types_without_asking`
+the gate). Tools that run a command (Terminal, Repl, Monitor) are judged
+as that command, as the permission engine does. The OS sandbox
+(`src/tools/sandbox.rs`, opt-in) and the egress proxy are the
+execution-tools team's: a call the sandbox auto-allows still passes the
+egress gate, and the proxy will call
+`security::broker::CredentialBroker::inject`.
+
+**Settings (user scope only).** `security` in `<config>/settings.json`:
+`egress` (`"off"` turns the gate off), `secretHosts` (`{"NAME": [hosts]}`),
+`redact`, `rewindBash`, `provenanceTags`, `canary` (each `false` to turn
+off), `reviewer` (`enabled`, `model`).
+
 ## Autonomy: measured verification and offline tuning
 
 What the harness does around a mission so that "done" is harder to fake and

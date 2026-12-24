@@ -67,7 +67,7 @@ pub enum Condition {
     BudgetReset { at: String, scope: String },
 }
 
-/// A deadline on `CLOCK_BOOTTIME` (seconds since boot, counting suspend),
+/// A deadline on [`boot_clock`] (seconds, counting suspend),
 /// valid only within the boot that recorded it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BootDeadline {
@@ -75,15 +75,43 @@ pub struct BootDeadline {
     pub due_secs: u64,
 }
 
-/// This boot's id and the seconds since it, when the system can tell.
+/// This boot's id and a clock that never steps back and keeps counting while
+/// the machine sleeps, when the system can tell. Without one, timed waits use
+/// the wall clock alone.
 pub fn boot_clock() -> Option<(String, u64)> {
-    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string();
+    let id = boot_id().filter(|id| !id.is_empty())?;
+    // Linux's CLOCK_MONOTONIC stops during suspend, macOS's does not.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime writes into the timespec we own.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 || id.is_empty() {
+    if unsafe { libc::clock_gettime(CLOCK, &mut ts) } != 0 {
         return None;
     }
     Some((id, ts.tv_sec.max(0) as u64))
+}
+
+#[cfg(target_os = "macos")]
+fn boot_id() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: the name is NUL-terminated, and sysctlbyname writes at most
+    // `len` bytes into the buffer we own.
+    let rc = unsafe {
+        libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    let text = buf[..len.min(buf.len())].split(|b| *b == 0).next()?;
+    Some(String::from_utf8_lossy(text).trim().to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn boot_id() -> Option<String> {
+    Some(std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string())
 }
 
 impl BootDeadline {

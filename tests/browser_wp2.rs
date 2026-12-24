@@ -726,7 +726,7 @@ async fn files_pdf_screenshot_done() {
 
 /// Open items 2 and 4 against real Chrome: box-model number types, and
 /// `navigate` returning at `load` (Pyris's HAR-shadowed wait is not
-/// emulated by default; see nav::EMULATE_HAR_LIFECYCLE_SHADOWING).
+/// reproduced; see nav::REPRODUCE_HAR_LIFECYCLE_SHADOWING).
 #[tokio::test]
 async fn open_items_box_model_and_navigate_latency() {
     let Some(chrome) = chrome() else { return };
@@ -752,9 +752,10 @@ async fn open_items_box_model_and_navigate_latency() {
     assert!(content.iter().any(Value::is_i64), "{content:?}");
     env.shutdown().await;
 
-    // With HAR recording (Pyris's default) the HAR watchdog's lifecycle
-    // handler shadows SessionManager's: every cross-document navigation
-    // runs out its budget, 8 s from a non-http page, 3 s on the same host.
+    // With HAR recording (Pyris's default) navigation still returns at
+    // `load`: the library's lifecycle-handler shadowing, which made every
+    // cross-document navigation run out its 3-8 s budget, is not
+    // reproduced (nav::REPRODUCE_HAR_LIFECYCLE_SHADOWING).
     let env = Env::start(&chrome, true).await;
     let t0 = Instant::now();
     env.goto("wp2_actions.html").await;
@@ -763,8 +764,8 @@ async fn open_items_box_model_and_navigate_latency() {
     env.goto("normal.html").await;
     let second = t1.elapsed();
     eprintln!("OPEN ITEM 4: with HAR: from about:blank {first:?}, same host {second:?}");
-    assert!(first >= Duration::from_secs(8) && first < Duration::from_secs(10), "{first:?}");
-    assert!(second >= Duration::from_secs(3) && second < Duration::from_secs(5), "{second:?}");
+    assert!(first < Duration::from_secs(3), "{first:?}");
+    assert!(second < Duration::from_secs(3), "{second:?}");
     // A same-document navigation (no loaderId) returns at once.
     let t2 = Instant::now();
     let url = format!("{}/normal.html#frag", env.base);

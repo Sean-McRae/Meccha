@@ -40,6 +40,7 @@ pub mod research;
 mod robustness;
 pub mod runtime;
 pub mod schema;
+pub mod security;
 pub mod select;
 pub mod shell;
 pub mod shift;
