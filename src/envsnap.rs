@@ -43,6 +43,11 @@ pub fn snapshot(cwd: &Path) -> String {
 /// Run `program args` in `cwd` and return its stdout if it succeeds before
 /// `deadline`; a probe still running at the deadline is killed.
 fn run(cwd: &Path, program: &str, args: &[&str], deadline: Instant) -> Option<String> {
+    // Out of time already (a zero budget, or a machine so busy the other
+    // probes used it up): start nothing, rather than start and kill.
+    if Instant::now() >= deadline {
+        return None;
+    }
     let mut child = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -405,11 +410,13 @@ mod tests {
             std::process::Command::new("git").args(args).current_dir(root).output().map(|o| o.status.success()).unwrap_or(false)
         };
         let has_git = git(&["init", "-q", "-b", "trunk"]);
-        let started = Instant::now();
-        let first = snapshot_at(root, PROBE_BUDGET, "T");
-        let elapsed = started.elapsed();
-        // The budget plus thread and process overhead, generous for slow CI.
-        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+        // Given the time to finish, every probe answers and the snapshot is
+        // the same on every run. (The budget is an upper bound: this
+        // returns as soon as the probes do.) Under the real budget a busy
+        // machine may leave probes out; whether git answers in 300 ms is not
+        // something a test can assert, so content is checked here.
+        let unhurried = Duration::from_secs(120);
+        let first = snapshot_at(root, unhurried, "T");
         assert!(first.starts_with(ENV_OPEN) && first.ends_with(ENV_CLOSE), "{first}");
         assert!(first.contains(&format!("Working directory: {}", root.display())), "{first}");
         assert!(first.contains("Project: Go (go.mod)"), "{first}");
@@ -418,12 +425,29 @@ mod tests {
         if has_git {
             assert!(first.contains("Git: branch trunk (no commits yet) · 1 untracked (go.mod)"), "{first}");
         }
-        // Toolchain probes may or may not finish in time on a loaded
-        // machine; everything else is the same on every run.
-        let strip = |s: &str| s.lines().filter(|l| !l.starts_with("Toolchains:")).collect::<Vec<_>>().join("\n");
-        assert_eq!(strip(&first), strip(&snapshot_at(root, PROBE_BUDGET, "T")));
-        // A zero budget skips every probe instead of waiting.
+        assert_eq!(first, snapshot_at(root, unhurried, "T"));
+        // Under the real budget, probes that did not answer in time are
+        // left out and nothing else changes.
+        let budgeted = snapshot_at(root, PROBE_BUDGET, "T");
+        for line in budgeted.lines() {
+            assert!(first.lines().any(|l| l == line), "{line:?} is not in the full snapshot:\n{first}");
+        }
+        // A zero budget starts no probe at all.
         let rushed = snapshot_at(root, Duration::ZERO, "T");
-        assert!(!rushed.contains("Git:") && rushed.contains("Project: Go"), "{rushed}");
+        assert!(!rushed.contains("Git:") && !rushed.contains("Toolchains:") && rushed.contains("Project: Go"), "{rushed}");
+    }
+
+    #[test]
+    fn a_probe_is_cut_off_at_the_deadline_and_none_starts_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        assert_eq!(run(dir.path(), "sleep", &["30"], started + Duration::from_millis(200)), None);
+        // Killed at the deadline, not waited for: far below the 30 s it asked for.
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        // Past the deadline nothing is started (this probe would leave a file).
+        assert_eq!(run(dir.path(), "touch", &["started"], Instant::now()), None);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.path().join("started").exists());
+        assert_eq!(run(dir.path(), "echo", &["hi"], Instant::now() + Duration::from_secs(60)).as_deref(), Some("hi\n"));
     }
 }

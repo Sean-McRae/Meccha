@@ -837,11 +837,9 @@ impl Daemon {
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "records" => json!({"ok": true, "records": self.records()}),
-            "shutdown" => {
-                self.shutdown.notify_waiters();
-                self.shutdown.notify_one();
-                json!({"ok": true})
-            }
+            // The connection answers first and then shuts down (see
+            // `serve_connection`); here only the answer.
+            "shutdown" => json!({"ok": true}),
             other => json!({"ok": false, "error": format!("unknown op '{other}'")}),
         }
     }
@@ -866,8 +864,19 @@ impl Daemon {
                 }
                 return;
             }
+            let shutdown = request.get("op").and_then(Value::as_str) == Some("shutdown");
             let response = self.handle(request).await;
-            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() {
+            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() && !shutdown {
+                return;
+            }
+            if shutdown {
+                // Only once the answer is written: the process exits soon
+                // after the run loop ends, and an answer still waiting for
+                // its turn on a busy machine was lost with it (the client
+                // saw the connection close and took the daemon for gone).
+                let _ = write.flush().await;
+                self.shutdown.notify_waiters();
+                self.shutdown.notify_one();
                 return;
             }
         }

@@ -210,3 +210,23 @@ fn stale_sockets_and_pid_files_neither_block_a_start_nor_get_a_stranger_killed()
     let _ = stranger.kill();
     let _ = stranger.wait();
 }
+
+#[test]
+fn a_stop_while_the_watchdog_is_restarting_the_daemon_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path();
+    write_config(config);
+    let state = config.join("daemon");
+    let _reap = Reap(state.clone());
+    assert!(meccha(config, &["daemon", "start"]).status.success());
+    let watchdog = watchdog_pid(&state);
+    let serve = status(config).expect("daemon answers")["pid"].as_i64().unwrap() as i32;
+    // The daemon dies; the stop arrives while the watchdog waits to restart it.
+    unsafe { libc::kill(serve, libc::SIGKILL) };
+    wait_for("the daemon to die", 10, || !alive(serve));
+    let out = meccha(config, &["daemon", "stop"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Daemon stopped"), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    wait_for("the processes to exit", 20, || daemon_processes(&state).is_empty());
+    assert!(!alive(watchdog));
+    assert!(status(config).is_none());
+}
