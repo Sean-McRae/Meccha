@@ -19,6 +19,14 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
+## Unreleased — follow-ups from the 0.10.0 live checks
+
+- `meccha update` from 0.9.0 to 0.10.0 through a real GitHub download: 2.9 s (15.7 MB), and "already the latest release" after it.
+- Release build, live: opening example.com in the Browser and reading its heading and link took 25 s.
+- A refused, held or invalid call is Meccha's own words: it is no longer tagged as third-party content and no longer taints the session (`agent::tests::a_refused_call_is_not_third_party_content`).
+- WebFetch says when a page with little text also runs scripts it did not run (`tools::web::tests::a_sparse_page_built_by_scripts_says_what_is_missing`); the live run had searched proxy sites for a link that example.com adds with a script.
+- Each release platform now builds and uploads on its own (`release-platform.yml`); for 0.10.0 the finished Linux builds waited for a queued Apple silicon machine and were uploaded by hand from the run's artifacts. Not run yet: the next release is its first use.
+
 ## v0.10.0 (2026-12-24)
 
 The release tree, `cargo test --locked` in four parallel parts: 1438 passed, 1 failed (`browser::stream::motion::tests::wait_change_rearms_a_quiet_cast_between_slices`: the right answer in 1.4 s under the load of the other parts, against a fixed 1 s bound; 12 of 12 alone). The bound no longer depends on machine speed, and the test passes. No compiler warnings. `cargo check --all-targets` passed on macOS (Intel) for 9ad0ad9, before code tools, expert by default and the browser fixes were merged; the release workflow compiles and starts every published binary.

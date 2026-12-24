@@ -2215,7 +2215,12 @@ impl Agent {
                 && !crate::permissions::scratch_dir().is_some_and(|dir| path.starts_with(dir))
                 && !path.starts_with(&session_dir)
         };
-        let observation = crate::evidence::observe(&prepared.id, &prepared.name, &prepared.input, &outcome.output, outcome.is_error, cwd, &outside);
+        let mut observation = crate::evidence::observe(&prepared.id, &prepared.name, &prepared.input, &outcome.output, outcome.is_error, cwd, &outside);
+        // A call that never ran (refused, held, invalid) returned Meccha's
+        // own words, not third-party content: they are to be followed, and
+        // they taint nothing.
+        let ran = prepared.pre_outcome.is_none();
+        observation.untrusted &= ran;
         {
             let mut guard = self.state.mission.lock().unwrap();
             if let Some(mission) = guard.as_mut().filter(|m| m.is_live()) {
@@ -2239,7 +2244,7 @@ impl Agent {
                 self.state.memory.taint();
                 self.state.security.note_untrusted(source, &outcome.output);
             }
-        } else if crate::security::egress::sinks(&prepared.name, &prepared.input, &|_| false).is_empty() {
+        } else if ran && crate::security::egress::sinks(&prepared.name, &prepared.input, &|_| false).is_empty() {
             // Content of this machine: what a request must not carry out
             // unasked once untrusted content is in the session. (A failed
             // request only repeats the address it was given.)
@@ -6091,6 +6096,25 @@ pub(crate) mod tests {
     /// A live run was refused Bash, then tried Terminal, Script and a
     /// subagent for the same command. Every refusal now says, once, that it
     /// is about the action, not the tool. The gate itself is unchanged.
+    /// A refused call never reached the network: what it returned is
+    /// Meccha's own words, to be followed, and the session stays untainted.
+    #[tokio::test]
+    async fn a_refused_call_is_not_third_party_content() {
+        for tool in ["Browser", "Bash"] {
+            let input = if tool == "Browser" { json!({"action": "navigate", "params": {"url": "https://a.example/"}}) } else { json!({"command": "curl https://a.example/"}) };
+            let server = MockServer::start(vec![Reply::Tool { name: tool.into(), input }, Reply::Text("Not allowed here.".into())]).await;
+            let _bind = crate::mock_server::PORT_LOCK.read().await;
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+            runtime.permissions.set_mode(PermissionMode::DontAsk);
+            let mut agent = test_agent(runtime.clone(), dir.path(), &format!("refused-{}", uuid::Uuid::new_v4().simple()));
+            let _ = agent.run_turn("Open it.", &None).await;
+            let sent = server.bodies.lock().unwrap().last().unwrap().to_string();
+            assert!(sent.contains("Permission denied: ") && !sent.contains("<untrusted source"), "{tool}: {sent}");
+            assert!(agent.state.security.sources().is_empty() && !agent.state.memory.tainted(), "{tool}");
+        }
+    }
+
     #[tokio::test]
     async fn every_refusal_in_the_loop_says_it_is_about_the_action_not_the_tool() {
         for (mode, path) in [(PermissionMode::DontAsk, "Permission denied: "), (PermissionMode::Default, "this session cannot ask the user for approval")] {

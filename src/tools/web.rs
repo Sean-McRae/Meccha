@@ -455,6 +455,10 @@ async fn read_limited(mut response: reqwest::Response) -> Result<(Vec<u8>, bool)
     }
 }
 
+/// A page with less text than this may be mostly built by its scripts.
+const SPARSE_PAGE: usize = 1000;
+const SCRIPTED_NOTE: &str = "\n\n[This page also runs scripts, which WebFetch does not: text and links they add are missing above. A real browser (Browser) shows them.]";
+
 /// Turn a response body into a cache entry's text.
 pub fn page_text(content_type: &str, bytes: &[u8], final_url: &str, raw: bool) -> Result<(Option<String>, String, Option<String>), String> {
     if pdf::is_pdf(content_type, bytes) {
@@ -474,7 +478,10 @@ pub fn page_text(content_type: &str, bytes: &[u8], final_url: &str, raw: bool) -
         let base = reqwest::Url::parse(final_url).ok();
         let extracted = html::extract(&text, base.as_ref(), false);
         let full = if raw { Some(html::extract(&text, base.as_ref(), true).text) } else { None };
-        return Ok((extracted.title, extracted.text, full));
+        // With this little text, what a page's scripts add may be all that
+        // matters: say it is missing, or it reads as not being there.
+        let note = |text: String| if extracted.scripted && text.chars().count() < SPARSE_PAGE { format!("{text}{SCRIPTED_NOTE}") } else { text };
+        return Ok((extracted.title.clone(), note(extracted.text.clone()), full.map(note)));
     }
     let textual = lower_ct.is_empty()
         || lower_ct.starts_with("text/")
@@ -810,6 +817,20 @@ mod tests {
         assert!(slice.ends_with(&format!("[Showed chars 100–400 of {}. Continue with offset=400.]", research::group_digits(total))));
         let tail = present_page(&text, "", Some(total - 50), None);
         assert!(tail.ends_with("the end of the page.]"));
+    }
+
+    #[test]
+    fn a_sparse_page_built_by_scripts_says_what_is_missing() {
+        let text = |html: &str, raw: bool| {
+            let (_, text, full) = page_text("text/html", html.as_bytes(), "https://a.example/", raw).unwrap();
+            full.unwrap_or(text)
+        };
+        let scripted = "<html><body><p>For use in examples.</p><script src=/s.js></script></body></html>";
+        assert!(text(scripted, false).ends_with(SCRIPTED_NOTE) && text(scripted, true).ends_with(SCRIPTED_NOTE));
+        let data = "<html><body><p>Short.</p><script type=\"application/ld+json\">{}</script></body></html>";
+        assert!(!text(data, false).contains("runs scripts"), "data is not a program");
+        let long = format!("<html><body><p>{}</p><script src=/s.js></script></body></html>", "Plenty to read here. ".repeat(80));
+        assert!(!text(&long, false).contains("runs scripts"));
     }
 
     #[test]
