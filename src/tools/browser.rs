@@ -1042,6 +1042,39 @@ mod tests {
         assert!(Reply::from_response(&Response::ok(batch)).into_outcome().image.is_some());
     }
 
+    // The transcript shows a call like any other tool: verb, action and
+    // target, then one short result row.
+    #[test]
+    fn calls_render_like_other_tools() {
+        let cwd = Path::new("/w");
+        let input = json!({"action": "navigate", "params": {"url": "http://a.test/"}});
+        let head = crate::render::tool_header(TOOL_NAME, &input, cwd, false, "#ffffff", 100, false);
+        assert!(head.contains("Browser") && head.contains("navigate http://a.test/"), "{head}");
+        let out = Reply::from_response(&Response::ok(json!({"ok": true, "extracted_content": "Navigated to http://a.test/"}))).output;
+        let rows = crate::render::tool_result_block_rows(TOOL_NAME, &input, &out, false, cwd, 100, false, false);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("Navigated to http://a.test/"), "{rows:?}");
+        let refused = Reply::from_response(&Response::json(423, json!({"ok": false, "error": "locked"})));
+        let rows = crate::render::tool_result_block_rows(TOOL_NAME, &input, &refused.output, true, cwd, 100, false, false);
+        assert!(rows.iter().any(|r| r.contains("423")), "{rows:?}");
+    }
+
+    // Looking never asks; acting asks once, and "don't ask again" covers
+    // the tool for the session.
+    #[test]
+    fn permissions_ask_only_to_act() {
+        use crate::config::PermissionMode;
+        use crate::permissions::{Decision, PermissionEngine};
+        let engine = PermissionEngine::new(PathBuf::from("/w"), vec![], PermissionMode::Default, true, &Default::default(), &[], &[]);
+        assert!(matches!(engine.check(TOOL_NAME, &json!({"action": "state"})), Decision::Allow));
+        assert!(matches!(engine.check(TOOL_NAME, &json!({"action": "shot", "params": {"marks": 1}})), Decision::Allow));
+        let click = json!({"action": "click", "params": {"index": 3}});
+        assert!(matches!(engine.check(TOOL_NAME, &click), Decision::Ask(_)));
+        engine.remember_session(TOOL_NAME, &click);
+        assert!(matches!(engine.check(TOOL_NAME, &json!({"action": "type_paced", "params": {"text": "x"}})), Decision::Allow));
+        assert_eq!(crate::permissions::permission_target(TOOL_NAME, &click), "click [3]");
+    }
+
     #[test]
     fn labels_and_read_only_split() {
         assert_eq!(call_label(&json!({"action": "navigate", "params": {"url": "http://a.test/"}})), "navigate http://a.test/");
