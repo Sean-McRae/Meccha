@@ -44,20 +44,20 @@ pub fn maintenance_roles() -> Vec<AgentDef> {
         role(
             "memory-librarian",
             "Keeps the organization's memory small and true",
-            "You are the organization's memory librarian. Review the project memory (MemorySearch), the org ledger and its waiting proposals. Find duplicates, contradictions, entries whose evidence no longer holds and notes that should merge. Change no project files. Propose each fix with Board propose (kind and text, with proof), and finish with Board handoff.",
-            &["Read", "Glob", "Grep", "MemorySearch", "Memory", "Board"],
+            "You are the organization's memory librarian. Review the project memory (MemorySearch), the org ledger and its waiting proposals. Find duplicates, contradictions, entries whose evidence no longer holds and notes that should merge. Change no project files. Propose each fix to the steward with Talk post proposal={kind, text, proof}, and finish with Talk post handoff={did, findings}.",
+            &["Read", "Glob", "Grep", "MemorySearch", "Memory", "Board", "Talk"],
         ),
         role(
             "deduplicator",
             "Finds duplicated code and duplicated work",
-            "You are the organization's deduplicator. Look for duplicated code introduced by the mission's merges (git log, git diff against the mission's start) and for board tasks that repeat each other. Change no files. Propose each finding with Board propose (with file paths as proof) and finish with Board handoff.",
-            &["Read", "Glob", "Grep", "Bash", "Board"],
+            "You are the organization's deduplicator. Look for duplicated code introduced by the mission's merges (git log, git diff against the mission's start) and for board tasks that repeat each other. Change no files. Propose each finding to the steward with Talk post proposal={kind, text, proof} (file paths as proof) and finish with Talk post handoff={did, findings}.",
+            &["Read", "Glob", "Grep", "Bash", "Board", "Talk"],
         ),
         role(
             "test-gardener",
             "Keeps the tests trustworthy",
-            "You are the organization's test gardener. Run the project's tests (read-only commands), find flaky, slow, skipped or missing tests for what the mission changed. Change no files. Propose fixes as Board propose entries (with the command output as proof) and finish with Board handoff.",
-            &["Read", "Glob", "Grep", "Bash", "Board"],
+            "You are the organization's test gardener. Run the project's tests (read-only commands), find flaky, slow, skipped or missing tests for what the mission changed. Change no files. Propose fixes to the steward with Talk post proposal={kind, text, proof} (the command output as proof) and finish with Talk post handoff={did, findings}.",
+            &["Read", "Glob", "Grep", "Bash", "Board", "Talk"],
         ),
     ]
 }
@@ -93,14 +93,15 @@ fn next_role(roles: &[AgentDef], org: &OrgState) -> Option<AgentDef> {
 
 // ───────────────────────────── workers ─────────────────────────────
 
-fn worker_prompt(task: &board::Task, org: &OrgState, handoff: &Path, cwd: &Path, writes_in_worktree: bool, scope: &[String], goal: &str) -> String {
+#[allow(clippy::too_many_arguments)]
+fn worker_prompt(task: &board::Task, org: &OrgState, handoff: &Path, cwd: &Path, writes_in_worktree: bool, scope: &[String], goal: &str, talk: Option<(&str, &str, crate::talk::ThreadId)>) -> String {
     let mut out = format!("You are a worker of an autonomous organization. Your task is {} on its board.\n\nMission goal (context, not your assignment): {goal}\n\nTask {}: {}\n", task.id, task.id, task.title);
     if !task.detail.is_empty() {
         out.push_str(&format!("{}\n", task.detail));
     }
     if task.kind == "steward" {
         out.push_str(&format!(
-            "\nYou are a sub-steward: you own this subtree of the work. Plan it, do not code it: post its subtasks with Board post (they belong to {}), run them with Board run, read their handoffs as needed, and finish with Board handoff summarizing the subtree.\n",
+            "\nYou are a sub-steward: you own this subtree of the work. Plan it, do not code it: post its subtasks with Board post (they belong to {}), run them with Board run, read their handoffs as needed, answer your workers on Talk, and finish with your own handoff (Talk post handoff) summarizing the subtree.\n",
             task.id
         ));
     }
@@ -121,11 +122,16 @@ fn worker_prompt(task: &board::Task, org: &OrgState, handoff: &Path, cwd: &Path,
     if !scope.is_empty() {
         out.push_str(&format!("Your file scope: {} (writes elsewhere are refused).\n", scope.join(", ")));
     }
-    out.push_str(&format!(
-        "\nFinish with Board action=handoff task={} with did, concerns, deviations (from the task as posted) and findings, citing evidence (tool call ids, commands, files). Meccha writes it to {}; the steward reads it only as needed, so put the detail there and keep your final reply to a short summary. Findings other agents should rely on: Board propose. Do not message other agents.",
-        task.id,
-        handoff.display()
-    ));
+    match talk {
+        Some((me, steward, thread)) => out.push_str(&format!(
+            "\nYou are @{me} on Talk; your task thread is t{thread}. If the task needs an answer you cannot find yourself (search first), ask @{steward} or the worker who owns it there with one concrete question (Talk post) and keep working on what it does not block; replies arrive in your inbox. Facts about files other workers touch go out as Talk finding (paths, proof). Finish with Talk post reply_to={thread} handoff={{did, concerns, deviations (from the task as posted), findings, proof (tool call ids, commands, files), commits}}. Meccha writes it to {} and closes the thread; point to your commits and files instead of pasting them, and keep your final reply to a short summary. Findings others should rely on: Talk post proposal={{kind, text, proof}} for @{steward} to promote.",
+            handoff.display()
+        )),
+        None => out.push_str(&format!(
+            "\nFinish with a handoff in your final reply: did, concerns, deviations and findings, citing evidence. Meccha writes it to {}.",
+            handoff.display()
+        )),
+    }
     out
 }
 
@@ -213,6 +219,52 @@ async fn run_assigned(ctx: &ToolContext, cwd: &Path, input: Value, id: &str, ass
     }
 }
 
+/// The planner's identity on Talk (the steward, or a sub-steward's own).
+fn talk_planner(ctx: &ToolContext) -> String {
+    crate::talk::tool::me(ctx).map(|b| b.name).unwrap_or_else(|| crate::talk::STEWARD.to_string())
+}
+
+/// Join the worker's identity (`w-T12`, brought in by its planner, with
+/// the task's scope) and open the task's thread. Returns the store, the
+/// worker's name, the thread and the planner's name.
+fn open_task_thread(ctx: &ToolContext, task: &board::Task, def: &Option<AgentDef>, scope: &[String]) -> Option<(crate::talk::Store, String, crate::talk::ThreadId, String)> {
+    let planner = crate::talk::tool::me(ctx)?;
+    let store = planner.store.clone();
+    let name = crate::talk::worker_name(&task.id);
+    let mut ident = crate::talk::Identity::agent(&name, &task.title, &planner.name);
+    ident.specialist = def.as_ref().map(|d| d.name.clone()).unwrap_or_default();
+    ident.roles = vec!["worker".to_string()];
+    ident.scope = scope.to_vec();
+    ident.task = task.id.clone();
+    store.join(ident).ok()?;
+    let channel = format!("task:{}", task.id);
+    let existing = crate::talk::task_thread(&store, &task.id);
+    let thread = match existing {
+        Some(t) => {
+            let _ = store.post(crate::talk::Post { author: planner.name.clone(), text: format!("{} runs again (attempt {}).", task.id, task.attempts + 1), to: vec![name.clone()], reply_to: Some(t), ..Default::default() });
+            t
+        }
+        None => {
+            let detail = if task.detail.is_empty() { String::new() } else { format!("\n{}", crate::tools::truncate_text(&task.detail, 400)) };
+            store
+                .post(crate::talk::Post {
+                    author: planner.name.clone(),
+                    channel,
+                    text: format!("{} {}{detail}", task.id, task.title),
+                    to: vec![name.clone()],
+                    title: Some(format!("{} {}", task.id, task.title)),
+                    ..Default::default()
+                })
+                .ok()?
+                .msg
+                .thread
+        }
+    };
+    // The brief is in the worker's prompt.
+    let _ = store.ack_thread(&name, thread);
+    Some((store, name, thread, planner.name))
+}
+
 /// What one task's run came to, for the steward.
 pub struct Outcome {
     pub id: String,
@@ -255,7 +307,7 @@ async fn run_task(ctx: &ToolContext, org: &OrgState, task: board::Task, settings
     let handoff = handoffs.join(if task.attempts > 0 { format!("{}-{}.md", task.id, task.attempts + 1) } else { format!("{}.md", task.id) });
     let mut input = json!({
         "description": format!("{} {}", task.id, task.title),
-        "prompt": worker_prompt(&task, org, &handoff, &cwd, in_worktree, &scope_globs, &goal),
+        "prompt": worker_prompt(&task, org, &handoff, &cwd, in_worktree, &scope_globs, &goal, None),
         "subagent_type": agent_type,
     });
     if let Some(turns) = settings.worker_max_turns {
@@ -263,7 +315,27 @@ async fn run_task(ctx: &ToolContext, org: &OrgState, task: board::Task, settings
     }
     let scope = (!scope_globs.is_empty()).then(|| Scope { root: cwd.clone(), globs: scope_globs.clone(), owner: format!("{} ({agent_type})", task.id) });
     let assignment = Assignment { task: task.id.clone(), kind: task.kind.clone(), blind: task.kind == "control", handoff: handoff.clone() };
+    // The worker's identity and task thread on Talk (blind runs get none).
+    let talk = if task.kind == "control" { None } else { open_task_thread(ctx, &task, &def, &scope_globs) };
+    if let Some((store, name, thread, _)) = &talk {
+        input["prompt"] = json!(worker_prompt(&task, org, &handoff, &cwd, in_worktree, &scope_globs, &goal, Some((name, &talk_planner(ctx), *thread))));
+        crate::talk::bind(&worker, store, name);
+        let _ = store.claim(name, &worker, true);
+    }
     let (report, failed) = run_assigned(ctx, &cwd, input, &worker, assignment, scope, Some((dir.clone(), task.id.clone(), settings.lease()))).await;
+    let mut thread_note = String::new();
+    if let Some((store, name, thread, planner)) = &talk {
+        crate::talk::unbind(&worker);
+        // The handoff is summarized in this run's result: acked for the
+        // planner so its inbox does not repeat it.
+        let handoffs: Vec<crate::talk::MsgId> = store.read(|f| {
+            f.threads.get(thread).map(|t| t.messages.iter().filter_map(|m| f.messages.get(m)).filter(|m| m.author == *name && matches!(m.data, Some(crate::talk::Data::Handoff { .. }))).map(|m| m.id).collect()).unwrap_or_default()
+        });
+        for id in handoffs {
+            let _ = store.ack(planner, id);
+        }
+        thread_note = format!(" · t{thread}");
+    }
     // The handoff: the worker's own, or Meccha's from its final report.
     if !handoff.exists() {
         let text = handoff_text(&task, &worker, &report, "", "", "", &[], "written by Meccha from the worker's final report (the worker wrote no handoff)");
@@ -300,7 +372,7 @@ async fn run_task(ctx: &ToolContext, org: &OrgState, task: board::Task, settings
             o.maintenance.insert(name, o.cycle);
         });
     }
-    line.push_str(&format!(" · handoff {}", handoff.display()));
+    line.push_str(&format!("{thread_note} · handoff {}", handoff.display()));
     if !summary.is_empty() {
         line.push_str(&format!(" · {summary}"));
     }
@@ -406,6 +478,9 @@ pub async fn run(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Str
     let mut roles: Vec<AgentDef> = maintenance_roles();
     roles.extend(ctx.runtime.agents.values().filter(|d| d.role == "maintenance").cloned());
     let mut ran = 0usize;
+    // Runs still going from an earlier Board run that returned early.
+    let mut flight: Vec<Flight> = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Default::default).remove(&org.id).unwrap_or_default();
+    let mut addressed = false;
     for _round in 0..50 {
         if ran >= limit || stop_requested(ctx) {
             break;
@@ -432,7 +507,8 @@ pub async fn run(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Str
         let mut batch: Vec<board::Task> = Vec::new();
         let mut writer_in_place = false;
         for task in ready.iter() {
-            if batch.len() >= settings.workers().min(limit - ran) {
+            // Runs still in flight count against the planner's span.
+            if batch.len() >= settings.workers().saturating_sub(flight.len()).min(limit - ran) {
                 break;
             }
             // Outside git, writers take turns in the main checkout.
@@ -451,13 +527,14 @@ pub async fn run(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Str
         if parent.is_empty() && maintenance_runs(idle, ready_left, settings.maintenance_on(), roles.len()) > 0 {
             maintenance = next_role(&roles, &org_now);
         }
-        if batch.is_empty() && maintenance.is_none() {
+        if batch.is_empty() && maintenance.is_none() && flight.is_empty() {
             break;
         }
         let real_work = !batch.is_empty();
-        let mut runs = Vec::new();
+        let had_flight = !flight.is_empty();
+        let mut ran_now = batch.len();
         for task in batch {
-            runs.push(run_task(ctx, &org_now, task, &settings, None));
+            flight.push(spawn_task(ctx, &org_now, task, &settings, None));
         }
         let mut maintenance_task = None;
         if let Some(role) = maintenance.clone() {
@@ -473,16 +550,27 @@ pub async fn run(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Str
             }
         }
         if let (Some(task), Some(role)) = (maintenance_task, maintenance) {
-            runs.push(run_task(ctx, &org_now, task, &settings, Some(role)));
+            flight.push(spawn_task(ctx, &org_now, task, &settings, Some(role)));
+            ran_now += 1;
         }
-        ran += runs.len();
-        let results = futures_util::future::join_all(runs).await;
-        for r in results {
-            out.push(r.line);
-        }
-        if !real_work {
+        ran += ran_now.min(limit.saturating_sub(ran));
+        if wait_flight(ctx, &mut flight, &mut out).await {
+            addressed = true;
             break;
         }
+        if !real_work && !had_flight {
+            break;
+        }
+    }
+    if !flight.is_empty() {
+        let still: Vec<String> = flight.iter().map(|(id, _)| id.clone()).collect();
+        IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Default::default).entry(org.id.clone()).or_default().extend(flight);
+        let why = if addressed { "Returned early: someone addressed you on Talk (it is in your inbox at your next step). Answer it" } else { "Returned early" };
+        out.push(format!(
+            "{why}; {} still running ({}): they keep working, and their handoffs arrive in their task threads. Board run again collects them (and runs what becomes ready).",
+            still.len(),
+            still.join(", ")
+        ));
     }
     let _ = crate::tools::persist_state(ctx);
     let tasks = board::load(&dir);
@@ -498,8 +586,70 @@ pub async fn run(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Str
         };
         return Ok(why);
     }
-    out.push(format!("Board: {done} done · {claimed} running · {open} open ({ready} ready) · {failed} failed. Read a handoff file only when you need its detail. Next: post more tasks, promote proposals, or end the cycle with Board cycle."));
+    out.push(format!("Board: {done} done · {claimed} running · {open} open ({ready} ready) · {failed} failed. Read a handoff (Talk read thread=<t>) only when you need its detail. Next: post more tasks, promote proposals (Talk press), or end the cycle with Board cycle."));
     Ok(out.join("\n"))
+}
+
+/// One task's run, by task id.
+type Flight = (String, tokio::task::JoinHandle<Outcome>);
+
+/// Runs a `Board run` left going when it returned early, by organization.
+static IN_FLIGHT: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<Flight>>>> = std::sync::Mutex::new(None);
+
+/// Start one task's run on its own task (it outlives an early return).
+fn spawn_task(ctx: &ToolContext, org: &OrgState, task: board::Task, settings: &super::OrgSettings, role: Option<AgentDef>) -> Flight {
+    let id = task.id.clone();
+    let (ctx, org, settings) = (ctx.clone(), org.clone(), settings.clone());
+    (id, tokio::spawn(async move { run_task(&ctx, &org, task, &settings, role).await }))
+}
+
+/// Is the steward addressed on Talk by something its run has not got
+/// (an ask, a steer, an answer; not the handoffs and proposals this run
+/// collects itself)?
+fn steward_addressed(ctx: &ToolContext) -> bool {
+    if ctx.depth != 0 {
+        return false;
+    }
+    let Some(me) = crate::talk::tool::me(ctx) else { return false };
+    let run = crate::talk::deliver::run_id(&ctx.session_id);
+    me.store.deliverable(&me.name, &run).iter().any(|i| {
+        !matches!(i.msg.data, Some(crate::talk::Data::Handoff { .. } | crate::talk::Data::Proposal { .. } | crate::talk::Data::Finding { .. } | crate::talk::Data::Failure { .. }))
+            && (i.for_you() || matches!(i.msg.data, Some(crate::talk::Data::Steer | crate::talk::Data::Answer { .. })))
+    })
+}
+
+/// Wait for the runs in flight, collecting their lines, while starting the
+/// identities messages wait on. Returns true when it stopped early because
+/// the steward was addressed (the rest keep running).
+async fn wait_flight(ctx: &ToolContext, flight: &mut Vec<(String, tokio::task::JoinHandle<Outcome>)>, out: &mut Vec<String>) -> bool {
+    let store = crate::talk::tool::me(ctx).map(|b| b.store);
+    loop {
+        let mut i = 0;
+        while i < flight.len() {
+            if flight[i].1.is_finished() {
+                let (id, handle) = flight.remove(i);
+                match handle.await {
+                    Ok(outcome) => out.push(outcome.line),
+                    Err(err) => out.push(format!("{id} ended abnormally: {err}")),
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if flight.is_empty() {
+            return false;
+        }
+        if steward_addressed(ctx) {
+            return true;
+        }
+        match &store {
+            Some(store) => {
+                crate::talk::deliver::spawn_wanted(ctx, store);
+                crate::talk::wait_change(store, std::time::Duration::from_secs(1)).await;
+            }
+            None => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
+    }
 }
 
 /// The mission was paused, stopped or tightened, or its budget is used up:

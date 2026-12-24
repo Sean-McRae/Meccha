@@ -35,6 +35,7 @@ pub mod snapshot;
 pub mod sessions;
 pub mod setup;
 pub mod swarm;
+pub mod talk;
 pub mod theme;
 pub mod tools;
 pub mod ui;

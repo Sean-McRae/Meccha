@@ -13,7 +13,8 @@
 //! Everything lives on disk under `<repo>/.meccha/org/<id>/` (the main
 //! worktree's `.meccha`, so worktrees and later sessions share it, and it
 //! is git-excluded like the rest of `.meccha`): `board.jsonl` and
-//! `claims/` ([`board`]), `ledger.jsonl` and `inbox/` ([`ledger`]),
+//! `claims/` ([`board`]), `ledger.jsonl` ([`ledger`]; proposals arrive on
+//! Talk),
 //! `handoffs/`, `journal/cycle-NNNN.md`, `worktrees/`, `graveyard.jsonl`
 //! ([`discovery`]). A board kept in a session directory would be lost when
 //! the daemon restarts a crashed mission in a fresh session; a project
@@ -30,7 +31,7 @@ pub mod ledger;
 mod tool;
 pub mod worktree;
 
-pub use tool::{board_tool, tool_def, waits_on_agents};
+pub use tool::{board_tool, promote_proposal, resolve_proof, tool_def, waits_on_agents};
 
 use crate::harness::Mission;
 use anyhow::{bail, Result};
@@ -172,6 +173,14 @@ impl OrgState {
     pub fn path(&self) -> PathBuf {
         PathBuf::from(&self.dir)
     }
+    /// The project the organization works in (its Talk store's home).
+    pub fn repo_or(&self, fallback: &Path) -> PathBuf {
+        if !self.repo.is_empty() {
+            return PathBuf::from(&self.repo);
+        }
+        // `<project>/.meccha/org/<id>`.
+        fallback.ancestors().nth(3).map(Path::to_path_buf).unwrap_or_else(|| fallback.to_path_buf())
+    }
     pub fn discovery(&self) -> bool {
         self.mode == "discovery"
     }
@@ -227,6 +236,25 @@ pub fn ensure(mission: &mut Mission, cwd: &Path, settings: &OrgSettings) -> Opti
     });
     mission.ext.record("org", "harness", &format!("organization {id} started ({mode})"));
     Some(format!("Running this mission as an organization ({mode}) · /org to see the board"))
+}
+
+/// Ledger proposals on Talk still waiting for the steward (the message
+/// id is the proposal's id).
+pub fn pending_proposals(project: &Path) -> Vec<ledger::Proposal> {
+    let store = crate::talk::store_for(project);
+    if !store.exists() {
+        return Vec::new();
+    }
+    store.read(|f| {
+        f.messages
+            .values()
+            .filter(|m| !f.pressed.contains_key(&m.id))
+            .filter_map(|m| match &m.data {
+                Some(crate::talk::Data::Proposal { kind, text, proof, task }) => Some(ledger::Proposal { id: format!("m{}", m.id), kind: kind.clone(), text: text.clone(), proof: proof.clone(), by: m.author.clone(), task: task.clone(), at: m.at.clone() }),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 /// The live organization of the session's mission.
@@ -380,7 +408,7 @@ pub fn prompt_lines(mission: &Mission, org: &OrgState) -> String {
         dir.display()
     );
     let entries = ledger::entries(&dir);
-    let pending = ledger::pending(&dir);
+    let pending = pending_proposals(&org.repo_or(&dir));
     if !entries.is_empty() || !pending.is_empty() {
         out.push_str(&format!("Org ledger: {} entries · {} proposals waiting for the steward\n", entries.len(), pending.len()));
     }
@@ -394,10 +422,10 @@ pub fn prompt_lines(mission: &Mission, org: &OrgState) -> String {
             stuck.iter().map(|(t, d)| format!("{t} on {d}")).collect::<Vec<_>>().join(", ")
         ));
     }
-    out.push_str("Organization conduct (Board tool; no messages between agents):\n");
-    out.push_str("- The steward is the root agent: it plans and does not code. Each cycle: read the board, the org ledger and the last journal; post tasks with their dependencies, file scope and specialist (Board post; writers get their own worktree); run them (Board run); read a handoff file only when you need its detail; promote or dismiss proposals (Board promote/dismiss); end the cycle with Board cycle (success, continue or pivot). The next cycle starts fresh from this ledger.\n");
+    out.push_str("Organization conduct (Board for the work, Talk for asks, handoffs and proposals):\n");
+    out.push_str("- The steward is the root agent: it plans and does not code. Each cycle: read the board, the org ledger and the last journal; post tasks with their dependencies, file scope and specialist (Board post; writers get their own worktree); run them (Board run; it returns early when someone asks you something on Talk: answer, then run again); read a handoff only when you need its detail; promote or dismiss proposals (Talk press); end the cycle with Board cycle (success, continue or pivot). The next cycle starts fresh from this ledger.\n");
     out.push_str("- A sub-steward (a task of kind steward) plans its own subtree the same way. Keep 3–5 workers per planner: group bigger plans under sub-steward tasks.\n");
-    out.push_str("- A worker does only its assigned task, inside its file scope, and finishes with Board handoff (did, concerns, deviations, findings with evidence). Findings other agents should rely on go to Board propose; the steward decides.\n");
+    out.push_str("- A worker does only its assigned task, inside its file scope, asks the steward or another worker on Talk when the task needs an answer it cannot find (one concrete question; keep working meanwhile), posts findings about files siblings work on (Talk finding), and finishes with its handoff in its task thread (Talk post handoff), pointing to its commits. Findings others should rely on go to the steward as a proposal (Talk post proposal); the steward decides.\n");
     if org.discovery() {
         let goal_max = mission.ext.charter.as_ref().map(|c| c.metric_goal != "min").unwrap_or(true);
         out.push_str("Discovery: open each line with Board open_line (prediction, budget, kill condition, cheapest experiment, prior confidence, niche tags). An idea is unverified until its cheapest experiment ran (Board record with proof and the posterior confidence). Kill a line when its kill condition is met (Board kill, with the reason): dead lines block near-duplicates. Brainstorm with Board brainstorm (blind, pooled, ranked) and test the best as competing hypotheses with Board investigate.\n");
@@ -468,7 +496,7 @@ pub fn summary(mission: &Mission) -> Option<Summary> {
     Some(Summary {
         tasks: board::load(&dir),
         entries: ledger::entries(&dir),
-        pending: ledger::pending(&dir).len(),
+        pending: pending_proposals(&org.repo_or(&dir)).len(),
         graves: crate::daemon::read_jsonl(&dir.join(discovery::GRAVEYARD)),
         lines: mission.ext.lines.clone(),
         elites: discovery::elites(&mission.ext.lines, goal_max),

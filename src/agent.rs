@@ -603,7 +603,13 @@ impl Agent {
                     // Board exists only while an organization runs, so
                     // other turns' tool lists are unchanged.
                     && (name != "Board" || crate::org::active(&self.state).is_some())
-                    && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
+                    // Talk exists only for an agent with someone to talk to
+                    // (it is part of being one, so allow-lists keep it).
+                    && if name == "Talk" {
+                        self.talk_offered() && tool_is_available(&None, &self.disallowed_tools, name)
+                    } else {
+                        tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
+                    }
             })
             .map(|mut def| {
                 if def.name == "Agent" {
@@ -673,6 +679,10 @@ impl Agent {
         if let Some(pace) = crate::daemon::turn_context_lines(&self.state) {
             body.push_str("\n\n");
             body.push_str(&pace);
+        }
+        if let Some(talk) = self.talk_context_lines() {
+            body.push_str("\n\n");
+            body.push_str(&talk);
         }
         format!("{}\n{body}\n{}", crate::provider::TURN_CONTEXT_OPEN, crate::provider::TURN_CONTEXT_CLOSE)
     }
@@ -814,57 +824,64 @@ impl Agent {
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
-        let mut messages = if self.depth == 0 {
+        let messages = if self.depth == 0 {
             crate::input::drain_steers()
         } else {
             // Paste chips typed in its session view expand on delivery.
             crate::agent_control::drain_steers(&self.session_id).iter().map(|m| crate::input::expand_pastes(m)).collect()
         };
-        // Steers from the daemon's attach path (or tests), by session id.
-        messages.extend(crate::mission::drain_steers(&self.steer_keys()));
+        // During a mission, `@name …` goes to that identity on Talk, and
+        // every steer is recorded in its thread.
+        let messages = self.route_talk_steers(messages, tx);
         if messages.is_empty() {
             return false;
         }
         for text in messages {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, trimmed, true);
-            // During a mission a steer goes in the decision log, so every
-            // agent (subagents included, through the turn context) sees it;
-            // a forced quick request runs first and changes nothing.
-            let quick = crate::mission::quick_request(trimmed).map(str::to_string);
-            let in_mission = {
-                let mut guard = self.state.mission.lock().unwrap();
-                match guard.as_mut().filter(|m| m.is_live()) {
-                    Some(mission) => {
-                        match &quick {
-                            Some(request) => mission.ext.record("quick", "user", request),
-                            None => mission.ext.record("steer", "user", trimmed),
-                        }
-                        true
-                    }
-                    None => false,
-                }
-            };
-            if in_mission && self.depth == 0 {
-                let _ = self.persist_harness_state();
-            }
-            let body = match (&quick, in_mission) {
-                (Some(request), true) => format!(
-                    "<quick_request>\n{request}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
-                ),
-                (Some(request), false) => format!("<steer>\n{request}\n</steer>"),
-                (None, _) => format!("<steer>\n{trimmed}\n</steer>"),
-            };
-            let message = Message::user_text(body);
-            self.messages.push(message.clone());
-            self.persist_message(&message);
-            self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {}", quick.as_deref().unwrap_or(trimmed))));
-            self.emit_tx(tx, AgentEvent::UserMessage(message));
+            self.apply_steer(tx, &text);
         }
         true
+    }
+
+    /// Deliver one steer: the episode log, the mission's decision log (so
+    /// every agent sees it), then the conversation.
+    pub(crate) fn apply_steer(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, trimmed, true);
+        // During a mission a steer goes in the decision log, so every
+        // agent (subagents included, through the turn context) sees it;
+        // a forced quick request runs first and changes nothing.
+        let quick = crate::mission::quick_request(trimmed).map(str::to_string);
+        let in_mission = {
+            let mut guard = self.state.mission.lock().unwrap();
+            match guard.as_mut().filter(|m| m.is_live()) {
+                Some(mission) => {
+                    match &quick {
+                        Some(request) => mission.ext.record("quick", "user", request),
+                        None => mission.ext.record("steer", "user", trimmed),
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if in_mission && self.depth == 0 {
+            let _ = self.persist_harness_state();
+        }
+        let body = match (&quick, in_mission) {
+            (Some(request), true) => format!(
+                "<quick_request>\n{request}\n</quick_request>\nA quick side request from the user during the mission: handle it now, briefly, as its own small task. It does not change the mission; resume the mission right after."
+            ),
+            (Some(request), false) => format!("<steer>\n{request}\n</steer>"),
+            (None, _) => format!("<steer>\n{trimmed}\n</steer>"),
+        };
+        let message = Message::user_text(body);
+        self.messages.push(message.clone());
+        self.persist_message(&message);
+        self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {}", quick.as_deref().unwrap_or(trimmed))));
+        self.emit_tx(tx, AgentEvent::UserMessage(message));
     }
 
     /// Keys of the live-control queues this agent reads (`mission::steer`,
@@ -1563,6 +1580,11 @@ Do not retry this call or a variant that changes the same things; use an allowed
             crate::mission::publish_view(Some(mission));
             text
         };
+        // The held action is a thread for the user, approve/deny on it.
+        let held = self.state.mission.lock().unwrap().as_ref().and_then(|m| m.ext.held.iter().find(|h| h.id == id).cloned());
+        if let (Some(held), Some(me)) = (held, self.talk_binding()) {
+            let _ = crate::talk::post_held(&me.store, &me.name, &held);
+        }
         // The root saves the ledger after every batch; a subagent's hold is
         // in the shared state already.
         if self.depth == 0 {
@@ -1802,7 +1824,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.ensure_swarm_measured(tx).await;
         }
         let waits_on_children = tool_uses.iter().any(|(_, name, input)| {
-            (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input))
+            (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input))
         });
         // The throughput governor of an organization: an agent that only
         // waits on commands or the network does not hold a generation slot.
@@ -2326,6 +2348,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             }
             if self.inject_agent_reports(tx) {
             }
+            self.inject_talk(tx).await;
             // A steer can cut a lend short; take the slot back before the
             // next model call (a no-op while it is held).
             if let Some(slot) = &self.slot {
@@ -2496,7 +2519,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));
 
             if tool_uses.is_empty() {
-                if self.inject_steered_messages(tx) {
+                if self.inject_steered_messages(tx) || self.talk_has_new() {
                     continue;
                 }
                 // A daemon agent done for now with waits registered sleeps
@@ -2709,6 +2732,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
         if self.depth == 0 {
             let _ = self.persist_harness_state();
         }
+        self.talk_turn_end(&subtype);
         if subtype == "error_max_turns" {
             final_text = format!(
                 "Stopped after {max_turns} model calls: the --max-turns limit. Work so far is kept; continue the session (another prompt, or `meccha -c`) to pick up from here, or raise the limit.{}",
@@ -2766,7 +2790,6 @@ Do not retry this call or a variant that changes the same things; use an allowed
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         let has_mission = self.state.mission.lock().unwrap().is_some();
         let controls = crate::mission::drain_controls(&keys);
-        let answers = crate::mission::drain_answers(&keys);
         if !has_mission {
             return None;
         }
@@ -2778,12 +2801,6 @@ Do not retry this call or a variant that changes the same things; use an allowed
                         return Some(end);
                     }
                 }
-            }
-        }
-        for (id, answer) in answers {
-            match self.deliver_answer(&id, &answer) {
-                Ok(text) => self.push_harness_message(tx, text),
-                Err(err) => self.emit_tx(tx, AgentEvent::Notice(format!("Answer not applied: {err:#}"))),
             }
         }
         self.resolve_due_questions(tx).await;
@@ -2975,6 +2992,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 Ok(commit) => record.checkpoint = commit,
                 Err(err) => record.checkpoint_note = format!("{err:#}"),
             }
+            record.complete_from(&q);
             let mut context = format!("{}\n\nOptions: {}\n", record.question, record.options.join(" · "));
             for (i, vote) in record.votes.iter().enumerate() {
                 context.push_str(&format!("\nAdviser {} ({}): {} — {}", i + 1, vote.model, if vote.choice.is_empty() { "(no valid choice)" } else { &vote.choice }, vote.why));
@@ -2995,6 +3013,9 @@ Do not retry this call or a variant that changes the same things; use an allowed
                     status: "accepted",
                     by: "collective",
                     trust: crate::evidence::Trust::Trusted,
+                    door: &record.door,
+                    blast_radius: &record.blast_radius,
+                    rejected: &record.rejected,
                 },
             ) {
                 record.register = reg.rel;
@@ -3003,13 +3024,19 @@ Do not retry this call or a variant that changes the same things; use an allowed
                 crate::mission::remove_unchosen_worktrees(&self.runtime.cwd, &q.worktrees, &record.decision);
             }
             let decision = record.decision.clone();
-            let text = {
+            let (text, posted) = {
                 let mut guard = self.state.mission.lock().unwrap();
                 match guard.as_mut() {
-                    Some(mission) => crate::mission::record_decision(mission, record),
+                    Some(mission) => {
+                        let text = crate::mission::record_decision(mission, record);
+                        (text, mission.ext.decisions.last().cloned())
+                    }
                     None => continue,
                 }
             };
+            if let (Some(record), Some(me)) = (posted, self.talk_binding()) {
+                let _ = crate::talk::post_decision(&me.store, &record, &q.asked_at);
+            }
             let _ = self.persist_harness_state();
             self.emit_tx(
                 tx,
@@ -3452,7 +3479,7 @@ Do not retry this call or a variant that changes the same things; use an allowed
             crate::mission::set_waiting_for_answer(true);
         }
         while Instant::now() < until {
-            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() {
+            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() || self.talk_has_new() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -4742,8 +4769,11 @@ impl StreamedTokens {
 #[allow(dead_code)]
 fn _keep(_: &ProviderClient, _: &ToolDef) {}
 
+mod talk_hook;
 #[cfg(test)]
 mod mission_tests;
+#[cfg(test)]
+mod talk_tests;
 #[cfg(test)]
 mod org_tests;
 

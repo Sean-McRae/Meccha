@@ -11,21 +11,14 @@ use std::path::Path;
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "Board",
-        "The organization's board, ledger and discovery lines (only while a mission runs as an organization). Steward (root agent) and sub-stewards: view, post tasks (title, detail, deps, scope, specialist, writes, kind work|steward|hypothesis), run the ready ones (workers get fresh contexts, writers their own worktree, the charter's oracles gate each merge), retry/cancel, promote/dismiss ledger proposals, cycle to end a cycle (verdict success|continue|pivot, summary, next; the next cycle starts fresh). Workers: handoff when done (did, concerns, deviations, findings, proof), propose ledger entries (kind fact|hypothesis|rejected|decision|question, text, proof). Discovery: open_line (name, prediction, budget, kill, experiment, prior 0-1, niche), record (name, result, posterior 0-1, proof), kill (name, reason), brainstorm (topic), investigate (hypotheses).",
+        "The organization's work (only while a mission runs as an organization; conversation, handoffs and proposals go through Talk). Steward (root agent) and sub-stewards: view, post tasks (title, detail, deps, scope, specialist, writes, kind work|steward|hypothesis), run the ready ones (workers get fresh contexts, writers their own worktree, the charter's oracles gate each merge; returns early when someone addresses you on Talk), retry/cancel, cycle to end a cycle (verdict success|continue|pivot, summary, next; the next cycle starts fresh). Discovery: open_line (name, prediction, budget, kill, experiment, prior 0-1, niche), record (name, result, posterior 0-1, proof), kill (name, reason), brainstorm (topic), investigate (hypotheses).",
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["view", "post", "run", "retry", "cancel", "handoff", "propose", "promote", "dismiss", "cycle", "open_line", "record", "kill", "brainstorm", "investigate"]},
+                "action": {"type": "string", "enum": ["view", "post", "run", "retry", "cancel", "cycle", "open_line", "record", "kill", "brainstorm", "investigate"]},
                 "tasks": {"type": "array", "items": {"type": "object"}, "description": "post: [{\"title\", \"detail\", \"deps\": [ids, titles or #n of this post], \"scope\": [globs], \"specialist\", \"writes\": bool, \"kind\"}]"},
                 "task": {"type": "string"},
-                "did": {"type": "string"},
-                "concerns": {"type": "string"},
-                "deviations": {"type": "string"},
-                "findings": {"type": "string"},
-                "kind": {"type": "string"},
-                "text": {"type": "string"},
                 "proof": {"type": "array", "items": {"type": "object"}, "description": "Evidence: {\"call\": id}, {\"command\": text}, {\"file\": path} or {\"url\", \"quote\"}"},
-                "entry": {"type": "string", "description": "A proposal id (P-…)"},
                 "verdict": {"type": "string", "enum": ["success", "continue", "pivot"]},
                 "summary": {"type": "string"},
                 "next": {"type": "string"},
@@ -63,7 +56,7 @@ fn caller(ctx: &ToolContext) -> String {
 
 fn steward_only(ctx: &ToolContext, action: &str) -> Result<()> {
     if ctx.depth != 0 {
-        bail!("only the steward (the root agent) can {action}: propose it instead (Board propose), and say so in your handoff");
+        bail!("only the steward (the root agent) can {action}: ask the steward on Talk, and say so in your handoff");
     }
     Ok(())
 }
@@ -78,10 +71,9 @@ pub async fn board_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         "post" => post(ctx, &org, input),
         "run" => dispatch::run(ctx, &org, input).await,
         "retry" | "cancel" => retry_or_cancel(ctx, &org, input, &action),
-        "handoff" => handoff(ctx, &org, input),
-        "propose" => propose(ctx, &org, input),
-        "promote" => promote(ctx, &org, input),
-        "dismiss" => dismiss(ctx, &org, input),
+        "handoff" | "propose" | "promote" | "dismiss" => Err(anyhow!(
+            "{action} moved to Talk: a worker's handoff is Talk post handoff={{did, concerns, deviations, findings, proof}} in its task thread; a ledger proposal is Talk post proposal={{kind, text, proof}}; the steward promotes or dismisses one with Talk press id=<m> choice=promote|dismiss"
+        )),
         "cycle" => cycle(ctx, &org, input).await,
         "open_line" => open_line(ctx, &org, input),
         "record" => record(ctx, &org, input).await,
@@ -133,11 +125,11 @@ fn view(org: &OrgState) -> String {
         out.push_str(&row);
         out.push('\n');
     }
-    let pending = ledger::pending(&dir);
+    let pending = super::pending_proposals(&org.repo_or(&dir));
     if !pending.is_empty() {
-        out.push_str("Proposals waiting for the steward (Board promote/dismiss):\n");
+        out.push_str("Proposals waiting for the steward (Talk press id=<m> choice=promote|dismiss):\n");
         for p in pending.iter().take(20) {
-            out.push_str(&format!("- {} {} by {}{}: {}\n", p.id, p.kind, p.by, if p.task.is_empty() { String::new() } else { format!(" ({})", p.task) }, crate::tools::truncate_text(&p.text, 160)));
+            out.push_str(&format!("- {} {} by @{}{}: {}\n", p.id, p.kind, p.by, if p.task.is_empty() { String::new() } else { format!(" ({})", p.task) }, crate::tools::truncate_text(&p.text, 160)));
         }
     }
     let entries = ledger::entries(&dir);
@@ -198,7 +190,7 @@ fn retry_or_cancel(ctx: &ToolContext, org: &OrgState, input: &Value, action: &st
 }
 
 /// Confirm proof references against what this agent tree observed.
-fn resolve_proof(ctx: &ToolContext, proof: &Value) -> (Vec<crate::evidence::Evidence>, bool, Vec<String>) {
+pub fn resolve_proof(ctx: &ToolContext, proof: &Value) -> (Vec<crate::evidence::Evidence>, bool, Vec<String>) {
     let refs = match crate::evidence::parse_refs(proof) {
         Ok(refs) => refs,
         Err(problem) => return (Vec::new(), false, vec![problem]),
@@ -215,53 +207,17 @@ fn resolve_proof(ctx: &ToolContext, proof: &Value) -> (Vec<crate::evidence::Evid
     (r.evidence, r.untrusted, r.problems)
 }
 
-fn handoff(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
-    let assignment = ctx.state.org.assignment(&ctx.session_id);
-    let id = match (s(input, "task"), &assignment) {
-        (t, _) if !t.is_empty() => t,
-        (_, Some(a)) => a.task.clone(),
-        _ => bail!("handoff needs 'task' (the board task you worked on)"),
-    };
-    let task = board::get(&org.path(), &id).ok_or_else(|| anyhow!("no task '{id}' on the board"))?;
-    let did = s(input, "did");
-    if did.is_empty() {
-        bail!("handoff needs 'did': what you did, with paths and commands");
-    }
-    let (evidence, _, problems) = resolve_proof(ctx, input.get("proof").unwrap_or(&Value::Null));
-    let mut labels: Vec<String> = evidence.iter().map(|e| e.label()).collect();
-    labels.extend(problems.iter().map(|p| format!("unconfirmed: {p}")));
-    let path = match &assignment {
-        Some(a) if a.task == task.id && !a.handoff.as_os_str().is_empty() => a.handoff.clone(),
-        _ => super::handoff_dir(&org.path()).join(format!("{}.md", task.id)),
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let text = dispatch::handoff_text(&task, &caller(ctx), &did, &s(input, "concerns"), &s(input, "deviations"), &s(input, "findings"), &labels, "written by the worker");
-    std::fs::write(&path, text)?;
-    Ok(format!("Handoff for {} written to {}. End with a short summary; the steward reads the file as needed.", task.id, path.display()))
-}
-
-fn propose(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
-    let kind = ledger::parse_kind(&s(input, "kind"))?;
-    let text = s(input, "text");
-    if text.is_empty() {
-        bail!("propose needs 'text'");
-    }
-    let task = ctx.state.org.assignment(&ctx.session_id).map(|a| a.task).unwrap_or_default();
-    let p = ledger::propose(&org.path(), ledger::Proposal { kind, text, proof: input.get("proof").cloned().unwrap_or(Value::Null), by: caller(ctx), task, ..Default::default() })?;
-    Ok(format!("Proposed as {} for the steward to promote or dismiss; it is not in the ledger yet, so others do not rely on it until then.", p.id))
-}
-
-fn promote(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
+/// Promote a proposal (pressed on Talk by the steward): its proof and the
+/// steward's own, confirmed now; mirrored where the rest of Meccha keeps
+/// such things; appended to the ledger (single writer).
+pub fn promote_proposal(ctx: &ToolContext, org: &OrgState, proposal: &ledger::Proposal, input: &Value) -> Result<String> {
     steward_only(ctx, "promote ledger entries")?;
-    let id = s(input, "entry");
+    let id = proposal.id.clone();
     let dir = org.path();
-    // The worker's proof and the steward's own, confirmed now.
-    let mut proof = match ledger::proof_of(&dir, &id) {
-        Value::Array(items) => items,
+    let mut proof = match &proposal.proof {
+        Value::Array(items) => items.clone(),
         Value::Null => Vec::new(),
-        other => vec![other],
+        other => vec![other.clone()],
     };
     match input.get("proof") {
         Some(Value::Array(items)) => proof.extend(items.iter().cloned()),
@@ -270,7 +226,7 @@ fn promote(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
     }
     let (evidence, untrusted, problems) = resolve_proof(ctx, &Value::Array(proof));
     let kind = s(input, "kind");
-    let mut entry = ledger::promote(&dir, &id, Some(kind.as_str()), evidence, untrusted || ctx.state.memory.tainted())?;
+    let mut entry = ledger::promote(&dir, proposal, Some(kind.as_str()), evidence, untrusted || ctx.state.memory.tainted())?;
     // Mirror where the rest of Meccha keeps such things.
     let root = crate::memory::project_root(&super::worktree::main_root(&ctx.cwd).unwrap_or_else(|| ctx.cwd.clone()));
     let trust = entry.belief.trust;
@@ -306,24 +262,21 @@ fn promote(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
                 status: "accepted",
                 by: "steward",
                 trust,
+                door: "",
+                blast_radius: "",
+                rejected: &[],
             },
         )
         .map(|d| d.rel)
         .unwrap_or_default(),
         _ => String::new(),
     };
-    ledger::commit(&dir, &id, &entry)?;
+    ledger::commit(&dir, &entry)?;
     let mut out = format!("Promoted {id} as {}{}", ledger::entry_line(&entry), if entry.mirror.is_empty() { String::new() } else { format!(" · mirrored as {}", entry.mirror) });
     if !problems.is_empty() {
         out.push_str(&format!("\nUnconfirmed proof (not counted): {}", problems.join("; ")));
     }
     Ok(out)
-}
-
-fn dismiss(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
-    steward_only(ctx, "dismiss ledger proposals")?;
-    let p = ledger::dismiss(&org.path(), &s(input, "entry"))?;
-    Ok(format!("Dismissed {} ({}): {}", p.id, p.kind, crate::tools::truncate_text(&p.text, 120)))
 }
 
 /// End a cycle: decide, write the journal, and start the next as a shift.
@@ -408,7 +361,7 @@ async fn cycle(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<Strin
             j.push_str(&format!("- {}\n", ledger::entry_line(e)));
         }
     }
-    let waiting = ledger::pending(&dir).len();
+    let waiting = super::pending_proposals(&org.repo_or(&dir)).len();
     if waiting > 0 {
         j.push_str(&format!("\n{waiting} proposals still wait for the steward.\n"));
     }

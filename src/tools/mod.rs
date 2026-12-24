@@ -781,6 +781,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "AskUserQuestion" => handle_ask_user(ctx, &value),
         "Wait" => crate::daemon::wake::wait_tool(ctx, &value).await,
         "Board" => crate::org::board_tool(ctx, &value).await,
+        "Talk" => crate::talk::tool::talk_tool(ctx, &value).await,
         "EnterPlanMode" => {
             ctx.permissions.set_mode(PermissionMode::Plan);
             ToolOutcome::ok(
@@ -1382,7 +1383,7 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Err(err) => return ToolOutcome::err(format!("{err:#}")),
     };
     let settings = &ctx.runtime.loaded.settings.missions;
-    let (text, shown) = {
+    let (text, shown, asked) = {
         let mut guard = ctx.state.mission.lock().unwrap();
         let Some(mission) = guard.as_mut() else {
             return ToolOutcome::err("The mission ended; make a reasonable assumption and continue.");
@@ -1404,9 +1405,19 @@ fn ask_during_mission(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             })
             .collect();
         crate::mission::publish_view(Some(mission));
-        (text, shown)
+        let asked: Vec<crate::mission::PendingQuestion> = mission.ext.questions[before..].iter().filter(|q| q.is_pending()).cloned().collect();
+        (text, shown, asked)
     };
     let _ = persist_state(ctx);
+    // Each question is a #mission thread waiting on the user (the answer is
+    // a reply in it).
+    if !asked.is_empty() {
+        if let Some(me) = crate::talk::tool::me(ctx) {
+            for q in &asked {
+                let _ = crate::talk::post_question(&me.store, &me.name, q);
+            }
+        }
+    }
     if !shown.is_empty() {
         crate::daemon::notify::notify(crate::daemon::notify::Kind::Question, "Meccha has a question", &shown.join("\n"));
         if let Some(tx) = &ctx.event_tx {
@@ -1427,6 +1438,9 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
     defs.push(crate::daemon::wake::tool_def());
     // Offered only while an organization runs (see `Agent::tool_definitions`).
     defs.push(crate::org::tool_def());
+    // Offered only to an agent with someone to talk to (a mission or an
+    // organization; see `Agent::tool_definitions`).
+    defs.push(crate::talk::tool::tool_def());
     defs
 }
 
@@ -1799,7 +1813,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                                 "default": {"type": "string", "description": "Label of the option to use if no one answers (default: the first)."},
                                 "impact": {"type": "string", "enum": ["critical", "divergent", "benign"], "description": "critical: the task fails without the right answer; divergent: outcomes differ by answer; benign: you can infer it (logged as an assumption, never asked)."},
                                 "reversible": {"type": "boolean", "description": "Can a wrong answer be undone later? (default true)"},
-                                "blocks": {"type": "array", "items": {"type": "string"}, "description": "Criterion ids (C2) that cannot progress until it is answered."}
+                                "blocks": {"type": "array", "items": {"type": "string"}, "description": "Criterion ids (C2) that cannot progress until it is answered."},
+                                "blast_radius": {"type": "string", "description": "What a wrong answer would touch, in a word: file, module, project, data or users."}
                             },
                             "required": ["question", "header", "options"]
                         }

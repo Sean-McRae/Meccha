@@ -125,7 +125,7 @@ async fn a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_n
                 vec![
                     tool("Write", json!({"file_path": "alpha.txt", "content": "alpha\n"})),
                     tool("Write", json!({"file_path": "README.md", "content": "outside my scope\n"})),
-                    tool("Board", json!({"action": "handoff", "did": "wrote alpha.txt", "concerns": "README is outside my scope", "findings": "alpha done"})),
+                    tool("Talk", json!({"action": "post", "handoff": {"did": "wrote alpha.txt", "concerns": "README is outside my scope", "findings": "alpha done"}})),
                     text("T1 done. Wrote alpha.txt."),
                 ],
             ),
@@ -134,14 +134,14 @@ async fn a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_n
                 vec![
                     tool("Write", json!({"file_path": "beta.txt", "content": "beta\n"})),
                     tool("Write", json!({"file_path": "broken.txt", "content": "oops\n"})),
-                    tool("Board", json!({"action": "handoff", "task": "T2", "did": "wrote beta.txt and broken.txt"})),
+                    tool("Talk", json!({"action": "post", "handoff": {"task": "T2", "did": "wrote beta.txt and broken.txt"}})),
                     text("T2 done."),
                 ],
             ),
             (
                 "Assigned task: T3 ",
                 vec![
-                    tool("Board", json!({"action": "propose", "kind": "fact", "text": "alpha.txt is in the mission branch", "proof": [{"file": "alpha.txt"}]})),
+                    tool("Talk", json!({"action": "post", "proposal": {"kind": "fact", "text": "alpha.txt is in the mission branch", "proof": [{"file": "alpha.txt"}]}})),
                     text("Reviewed: alpha.txt is merged."),
                 ],
             ),
@@ -182,9 +182,21 @@ async fn a_steward_cycle_runs_workers_in_worktrees_gates_merges_and_starts_the_n
     let t3 = t("T3");
     assert_eq!(t3.status, "done");
     assert!(t3.worktree.is_empty());
-    let pending = crate::org::ledger::pending(&dirp);
-    assert_eq!(pending.len(), 1);
+    let pending = crate::org::pending_proposals(root);
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].by, "w-T3");
     assert!(crate::org::ledger::entries(&dirp).is_empty(), "workers never write the ledger");
+    // Each task has its thread on Talk; the workers' handoffs are in theirs.
+    let talk = crate::talk::store_for(root);
+    let threads: Vec<(String, Vec<crate::talk::Message>)> = talk.read(|f| {
+        f.threads.values().filter(|t| t.channel.starts_with("task:")).map(|t| (t.channel.clone(), t.messages.iter().filter_map(|m| f.messages.get(m).cloned()).collect())).collect()
+    });
+    let task_thread = |c: &str| threads.iter().find(|(ch, _)| ch == c).map(|(_, m)| m.clone()).unwrap_or_default();
+    let t1_thread = task_thread("task:T1");
+    assert_eq!(t1_thread.first().map(|m| m.author.as_str()), Some("steward"), "{t1_thread:?}");
+    assert!(t1_thread.iter().any(|m| m.author == "w-T1" && matches!(&m.data, Some(crate::talk::Data::Handoff { did, .. }) if did == "wrote alpha.txt")), "{t1_thread:?}");
+    assert!(talk.inbox("steward").iter().all(|i| !matches!(i.msg.data, Some(crate::talk::Data::Handoff { .. }))), "collected handoffs are acked for the steward");
+    assert!(talk.read(|f| f.live("w-T1").is_none()), "a finished worker has no live session");
     // Handoffs: files the steward reads on demand; the run result is short.
     for task in [&t1, &t2, &t3] {
         let handoff = std::fs::read_to_string(&task.handoff).unwrap();

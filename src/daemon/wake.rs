@@ -54,7 +54,16 @@ pub enum Condition {
         baseline: Option<String>,
     },
     /// Something is written to the inbox file (default: the mission inbox).
+    /// Kept one release for compatibility; Talk mentions replace it.
     Inbox { path: String },
+    /// Someone addresses identity `who` on the Talk store at `store` (a
+    /// message newer than `after` that it has not acked).
+    Mention {
+        store: String,
+        who: String,
+        #[serde(default)]
+        after: u64,
+    },
     /// The model provider answers again (the circuit breaker closes).
     Provider { base_url: String },
     /// A budget window resets.
@@ -85,7 +94,7 @@ pub struct Wait {
     pub last_checked: i64,
 }
 
-pub const NO_CONDITION: &str = "A wait must name a condition the harness can check, or nothing can ever wake it. Give `condition` one of: {\"type\":\"job\",\"job\":\"bg_1\"}, {\"type\":\"process\",\"pid\":1234}, {\"type\":\"file\",\"path\":\"out/model.bin\"}, {\"type\":\"time\",\"after_secs\":1800} or {\"type\":\"time\",\"at\":\"2026-12-24T09:00:00Z\"}, {\"type\":\"cron\",\"schedule\":\"0 9 * * 1-5\"}, {\"type\":\"command\",\"command\":\"gh run view 123 --json status -q .status | grep -q completed\"}, {\"type\":\"inbox\"}, {\"type\":\"provider\"}. If there is nothing to wait for, do not wait: keep working on something else that moves the goal forward.";
+pub const NO_CONDITION: &str = "A wait must name a condition the harness can check, or nothing can ever wake it. Give `condition` one of: {\"type\":\"job\",\"job\":\"bg_1\"}, {\"type\":\"process\",\"pid\":1234}, {\"type\":\"file\",\"path\":\"out/model.bin\"}, {\"type\":\"time\",\"after_secs\":1800} or {\"type\":\"time\",\"at\":\"2026-12-24T09:00:00Z\"}, {\"type\":\"cron\",\"schedule\":\"0 9 * * 1-5\"}, {\"type\":\"command\",\"command\":\"gh run view 123 --json status -q .status | grep -q completed\"}, {\"type\":\"mention\"} (someone addresses you on Talk), {\"type\":\"provider\"}. If there is nothing to wait for, do not wait: keep working on something else that moves the goal forward.";
 
 impl Condition {
     /// One phrase: what will wake the agent.
@@ -104,6 +113,7 @@ impl Condition {
                 Until::Change => format!("when the output of `{}` changes", short(command, 60)),
             },
             Condition::Inbox { .. } => "when a message arrives in the inbox".to_string(),
+            Condition::Mention { who, .. } => format!("when someone addresses @{who} on Talk"),
             Condition::Provider { .. } => "when the model provider answers again".to_string(),
             Condition::BudgetReset { at, scope } => format!("when the {scope} budget resets ({})", local_short(at)),
         }
@@ -212,6 +222,12 @@ pub fn parse_condition(raw: &Value, cwd: &Path, session_dir: &Path, base_url: &s
                 .map(|p| crate::config::resolve_user_path(&p, cwd))
                 .unwrap_or_else(|| inbox_path(session_dir));
             Ok(Condition::Inbox { path: path.display().to_string() })
+        }
+        "mention" | "talk" => {
+            let store = text("store").unwrap_or_else(|| crate::talk::store_for(cwd).dir.display().to_string());
+            let who = text("who").unwrap_or_else(|| crate::talk::STEWARD.to_string());
+            let after = num("after").map(|n| n as u64).unwrap_or_else(|| crate::talk::Store::open(&store).read(|f| f.max_id()));
+            Ok(Condition::Mention { store, who, after })
         }
         "provider" | "provider_up" => Ok(Condition::Provider { base_url: base_url.to_string() }),
         "" => Err(NO_CONDITION.to_string()),
@@ -393,6 +409,14 @@ pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
         Condition::Provider { base_url } => {
             (super::breaker::state(base_url) == super::breaker::State::Closed).then(|| "The model provider answers again".to_string())
         }
+        Condition::Mention { store, who, after } => {
+            let store = crate::talk::Store::open(&*store);
+            let new: Vec<crate::talk::InboxItem> = store.inbox(who).into_iter().filter(|i| i.msg.id > *after && (i.for_you() || i.reasons.contains(&crate::talk::Reason::Started))).collect();
+            (!new.is_empty()).then(|| {
+                let from: Vec<String> = new.iter().map(|i| format!("@{}", i.msg.author)).collect();
+                format!("{} message{} for @{who} on Talk (from {})", new.len(), if new.len() == 1 { "" } else { "s" }, from.join(", "))
+            })
+        }
     }
 }
 
@@ -469,15 +493,15 @@ pub fn run_check_command(command: &str, cwd: &Path) -> (Option<i32>, String) {
 pub fn tool_def() -> crate::provider::ToolDef {
     crate::provider::ToolDef {
         name: "Wait".to_string(),
-        description: "Sleep until a condition the harness can check holds, spending no tokens and releasing your model slot meanwhile. A wait must name a checkable condition: a managed background job ending (`job`, the Task ID from Bash run_in_background), a process exiting (`process`), a file changing (`file`), a time (`time` with after_secs or at) or cron schedule (`cron`), a polled command such as a CI status query that exits 0 when ready (`command`), a message in the inbox (`inbox`), or the model provider coming back (`provider`). With then=\"park\" (default) your turn ends after this step and you are resumed with a summary of what changed while you slept. With then=\"continue\" keep working on something else; you sleep on it only if you run out of other work first. Never wait without a condition: if nothing can wake you, keep working instead.".to_string(),
+        description: "Sleep until a condition the harness can check holds, spending no tokens and releasing your model slot meanwhile. A wait must name a checkable condition: a managed background job ending (`job`, the Task ID from Bash run_in_background), a process exiting (`process`), a file changing (`file`), a time (`time` with after_secs or at) or cron schedule (`cron`), a polled command such as a CI status query that exits 0 when ready (`command`), someone addressing you on Talk (`mention`), or the model provider coming back (`provider`). With then=\"park\" (default) your turn ends after this step and you are resumed with a summary of what changed while you slept. With then=\"continue\" keep working on something else; you sleep on it only if you run out of other work first. Never wait without a condition: if nothing can wake you, keep working instead.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "condition": {
                     "type": "object",
-                    "description": "What wakes you. {\"type\": \"job\", \"job\": \"bg_1\"} | {\"type\": \"process\", \"pid\": 123} | {\"type\": \"file\", \"path\": \"out/result.json\"} | {\"type\": \"time\", \"after_secs\": 1800} | {\"type\": \"time\", \"at\": \"09:00\"} | {\"type\": \"cron\", \"schedule\": \"0 */2 * * *\"} | {\"type\": \"command\", \"command\": \"…\", \"until\": \"success\"|\"change\", \"every_secs\": 120} | {\"type\": \"inbox\"} | {\"type\": \"provider\"}",
+                    "description": "What wakes you. {\"type\": \"job\", \"job\": \"bg_1\"} | {\"type\": \"process\", \"pid\": 123} | {\"type\": \"file\", \"path\": \"out/result.json\"} | {\"type\": \"time\", \"after_secs\": 1800} | {\"type\": \"time\", \"at\": \"09:00\"} | {\"type\": \"cron\", \"schedule\": \"0 */2 * * *\"} | {\"type\": \"command\", \"command\": \"…\", \"until\": \"success\"|\"change\", \"every_secs\": 120} | {\"type\": \"mention\"} | {\"type\": \"provider\"}",
                     "properties": {
-                        "type": {"type": "string", "enum": ["job", "process", "file", "time", "cron", "command", "inbox", "provider"]}
+                        "type": {"type": "string", "enum": ["job", "process", "file", "time", "cron", "command", "inbox", "mention", "provider"]}
                     },
                     "required": ["type"]
                 },

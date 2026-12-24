@@ -32,7 +32,7 @@ pub struct Doc {
 }
 
 impl Doc {
-    fn new(id: String, kind: &'static str, text: String, ts: String, trust: Trust) -> Self {
+    pub fn new(id: String, kind: &'static str, text: String, ts: String, trust: Trust) -> Self {
         let tokens = tokenize(&text);
         let len = tokens.len();
         let mut tf = HashMap::new();

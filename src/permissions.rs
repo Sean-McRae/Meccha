@@ -495,6 +495,7 @@ pub fn permission_target(tool: &str, input: &Value) -> String {
             input.get("description").and_then(|v| v.as_str()).unwrap_or("")
         ),
         "Skill" => input.get("skill").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        "Talk" => crate::talk::tool::target(input),
         _ => String::new(),
     };
     let detail = detail.replace('\n', " ");

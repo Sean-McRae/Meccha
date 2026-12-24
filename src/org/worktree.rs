@@ -38,6 +38,12 @@ pub fn main_root(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The commit checked out in `dir` (short), None outside git or before
+/// the first commit.
+pub fn head_commit(dir: &Path) -> Option<String> {
+    git(dir, &["rev-parse", "--short=12", "HEAD"]).ok().filter(|c| !c.is_empty())
+}
+
 /// The branch checked out in `repo` (None when detached).
 pub fn current_branch(repo: &Path) -> Option<String> {
     git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().filter(|b| !b.is_empty())

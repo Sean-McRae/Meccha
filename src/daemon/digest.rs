@@ -69,6 +69,9 @@ pub fn build(state_dir: &Path, missions: &[MissionRecord], since: DateTime<Utc>,
             for h in &held {
                 out.push_str(&format!("- Held for you: {}({}) · {}\n", h.tool, h.target, h.reason));
             }
+            if let Some(line) = crate::talk::digest_line(&m.cwd, since) {
+                out.push_str(&format!("- {line}\n"));
+            }
             let models = super::journal::models_used(&super::journal::read(dir));
             if models.len() > 1 {
                 out.push_str(&format!("- Model swaps: {}\n", models.join(" → ")));

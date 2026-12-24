@@ -287,6 +287,9 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read and write Talk, the project's message store (for you and for outside agents)
+    #[command(after_help = TALK_EXAMPLES)]
+    Talk(crate::talk::cli::TalkArgs),
     /// Show version and platform
     Version,
 }
@@ -481,6 +484,15 @@ Examples:
   meccha evolve --lesson \"Run cargo fmt before committing\"
   meccha evolve                          Preview a skill from the latest session
   meccha evolve --name release --apply   Save it as .meccha/skills/release/SKILL.md";
+
+const TALK_EXAMPLES: &str = "\
+Examples:
+  meccha talk inbox                       What is waiting for you
+  meccha talk read t12                    A thread with its cards (acks it)
+  meccha talk post --reply-to t12 2       Answer a question (option 2)
+  meccha talk press m14 approve           Approve a held action
+  meccha talk join --as linter --description \"Runs the linters\"
+  meccha talk watch --as linter --until-mention";
 
 /// Subcommands that talk to the model provider. Only these show the provider
 /// options in their help; every other inherited option stays accepted but

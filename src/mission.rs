@@ -255,6 +255,10 @@ pub struct PendingQuestion {
     /// The answer has reached the agent.
     #[serde(default)]
     pub delivered: bool,
+    /// What a wrong call would touch, in a word or two (the asker's view):
+    /// `file`, `module`, `project`, `data`, `users`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blast_radius: String,
 }
 
 impl PendingQuestion {
@@ -319,6 +323,40 @@ pub struct DecisionRecord {
     /// The memory register record (`decisions/NNNN-…md`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub register: String,
+    /// Each option not chosen, and why (from the advisers who chose it, or
+    /// that nobody did).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<crate::talk::Rejected>,
+    /// `two-way` (easy to undo) or `one-way`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub door: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blast_radius: String,
+    /// The decision this one replaces, when it does.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub supersedes: String,
+}
+
+impl DecisionRecord {
+    /// Fill the record's rejected options and door from its question and
+    /// votes.
+    pub fn complete_from(&mut self, q: &PendingQuestion) {
+        self.rejected = self
+            .options
+            .iter()
+            .filter(|o| **o != self.decision)
+            .map(|o| {
+                let why: Vec<String> = self.votes.iter().filter(|v| v.choice == *o).map(|v| clip(&v.why, 160)).collect();
+                crate::talk::Rejected {
+                    option: o.clone(),
+                    why: if why.is_empty() { "no adviser chose it".to_string() } else { format!("chosen by {} of {} advisers, outweighed: {}", why.len(), self.votes.len(), why.join(" / ")) },
+                }
+            })
+            .collect();
+        let chosen_reversible = q.options.iter().find(|o| o.label == self.decision).and_then(|o| o.reversible).unwrap_or(q.reversible);
+        self.door = if chosen_reversible { "two-way" } else { "one-way" }.to_string();
+        self.blast_radius = if q.blast_radius.is_empty() { "project".to_string() } else { q.blast_radius.clone() };
+    }
 }
 
 /// An irreversible or external action waiting for the human (a mirror of
@@ -1002,6 +1040,7 @@ pub fn parse_questions(input: &Value) -> Result<Vec<PendingQuestion>> {
                 .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
                 .unwrap_or_default(),
             status: "pending".into(),
+            blast_radius: clip(&field("blast_radius"), 40),
             ..Default::default()
         };
         let default = field("default");
@@ -1389,9 +1428,7 @@ pub enum Control {
 
 #[derive(Default)]
 struct Queues {
-    steers: HashMap<String, VecDeque<String>>,
     controls: HashMap<String, VecDeque<Control>>,
-    answers: HashMap<String, VecDeque<(String, String)>>,
 }
 
 static QUEUES: Mutex<Option<Queues>> = Mutex::new(None);
@@ -1401,43 +1438,41 @@ fn with_queues<T>(f: impl FnOnce(&mut Queues) -> T) -> T {
     f(guard.get_or_insert_with(Queues::default))
 }
 
-/// Steer the agent `key` (a session id, or [`MAIN`]). The daemon's attach
-/// path uses this too.
-pub fn steer(key: &str, text: &str) {
-    with_queues(|q| q.steers.entry(key.to_string()).or_default().push_back(text.to_string()));
+/// Steer identity `to` (the mission's root is [`crate::talk::STEWARD`])
+/// of the project at `cwd`: a durable, acked message on Talk, delivered
+/// before its next model call (or when the daemon wakes it).
+pub fn steer(cwd: &Path, to: &str, text: &str) -> Result<()> {
+    crate::talk::post_steer(&crate::talk::store_for(cwd), to, text).map(|_| ())
 }
 
 /// Change a running mission (`/mission pause|resume|stop|tighten`).
+/// Controls are commands, not conversation: they stay in memory.
 pub fn control(key: &str, control: Control) {
     with_queues(|q| q.controls.entry(key.to_string()).or_default().push_back(control));
 }
 
-/// Deliver the human's answer to question `id`.
-pub fn answer(key: &str, id: &str, text: &str) {
-    with_queues(|q| q.answers.entry(key.to_string()).or_default().push_back((id.to_string(), text.to_string())));
-}
-
-pub fn drain_steers(keys: &[&str]) -> Vec<String> {
-    with_queues(|q| keys.iter().flat_map(|k| q.steers.remove(*k).unwrap_or_default()).collect())
+/// Deliver the human's answer to question `id` of the mission whose root
+/// is bound as `key`: a reply in the question's thread on Talk.
+pub fn answer(key: &str, id: &str, text: &str) -> Result<()> {
+    let binding = crate::talk::binding(key).ok_or_else(|| anyhow!("no mission is running here"))?;
+    let thread = crate::talk::question_thread(&binding.store, id, "").ok_or_else(|| anyhow!("no question {id}"))?;
+    binding.store.post(crate::talk::Post {
+        author: crate::talk::YOU.into(),
+        text: text.to_string(),
+        reply_to: Some(thread),
+        data: Some(crate::talk::Data::Answer { question: id.to_ascii_uppercase(), answer: text.to_string() }),
+        ..Default::default()
+    })?;
+    Ok(())
 }
 
 pub fn drain_controls(keys: &[&str]) -> Vec<Control> {
     with_queues(|q| keys.iter().flat_map(|k| q.controls.remove(*k).unwrap_or_default()).collect())
 }
 
-pub fn drain_answers(keys: &[&str]) -> Vec<(String, String)> {
-    with_queues(|q| keys.iter().flat_map(|k| q.answers.remove(*k).unwrap_or_default()).collect())
-}
-
-/// Anything waiting for agent `keys`?
+/// Any control waiting for agent `keys`?
 pub fn has_input(keys: &[&str]) -> bool {
-    with_queues(|q| {
-        keys.iter().any(|k| {
-            q.steers.get(*k).is_some_and(|v| !v.is_empty())
-                || q.controls.get(*k).is_some_and(|v| !v.is_empty())
-                || q.answers.get(*k).is_some_and(|v| !v.is_empty())
-        })
-    })
+    with_queues(|q| keys.iter().any(|k| q.controls.get(*k).is_some_and(|v| !v.is_empty())))
 }
 
 /// A message typed mid-turn: is it a mission command to apply at once?
@@ -1465,10 +1500,7 @@ pub fn live_command(message: &str) -> Option<Result<(), String>> {
                     control_main(Control::OpenQuestions);
                     Some(Ok(()))
                 }
-                [id, answer @ ..] if !answer.is_empty() => {
-                    answer_main(id, &answer.join(" "));
-                    Some(Ok(()))
-                }
+                [id, text @ ..] if !text.is_empty() => Some(answer(MAIN, id, &text.join(" ")).map_err(|e| format!("{e:#}"))),
                 _ => Some(Err("/answer Q1 <option or text> · /answer opens the questions".to_string())),
             }
         }
@@ -1478,10 +1510,6 @@ pub fn live_command(message: &str) -> Option<Result<(), String>> {
 
 fn control_main(c: Control) {
     control(MAIN, c);
-}
-
-fn answer_main(id: &str, text: &str) {
-    answer(MAIN, id, text);
 }
 
 /// Strip a quick-request prefix: `Some(request)` when the message forces a
@@ -1501,23 +1529,29 @@ pub fn publish_view(mission: Option<&Mission>) {
     *VIEW.lock().unwrap() = rows;
 }
 
-/// `? Q1 Database: Which store? · default Postgres in 4m · /answer`.
+/// One line: `? 2 for you · Q1 Database: default Postgres in 4m · /inbox`.
 pub fn view_rows(mission: &Mission) -> Vec<String> {
-    let mut rows = Vec::new();
-    for q in mission.ext.pending_questions() {
+    let questions = mission.ext.pending_questions();
+    let held = mission.ext.pending_held().len();
+    let unseen = mission.ext.unseen_decisions().len();
+    let total = questions.len() + held + unseen;
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut row = format!("? {total} for you");
+    if let Some(q) = questions.first() {
         let when = if q.status == "awaiting_human" {
             "needs you".to_string()
         } else {
             let left = q.remaining_secs();
             if left > 0 { format!("default {} in {}", q.default, short_duration(left)) } else { format!("deciding · default {}", q.default) }
         };
-        rows.push(format!("? {} {}: {} · {when} · /answer to reply", q.id, q.header, clip(&q.question, 80)));
+        row.push_str(&format!(" · {} {}: {when}", q.id, q.header));
+    } else if held > 0 {
+        row.push_str(&format!(" · {held} held"));
     }
-    let held = mission.ext.pending_held().len();
-    if held > 0 {
-        rows.push(format!("⏸ {held} action{} held for you · /mission held", if held == 1 { "" } else { "s" }));
-    }
-    rows
+    row.push_str(" · /inbox");
+    vec![row]
 }
 
 /// The rows the live region shows under the status line.
@@ -1643,7 +1677,7 @@ mod tests {
         assert!(due_questions(&m).is_empty(), "nothing is due before the deadline");
         m.ext.questions[2].deadline_at = "2000-01-01T00:00:00Z".into();
         assert_eq!(due_questions(&m).len(), 1);
-        assert!(view_rows(&m).iter().any(|r| r.starts_with("? Q2 Prod")), "{:?}", view_rows(&m));
+        assert_eq!(view_rows(&m), vec!["? 2 for you · Q2 Prod: needs you · /inbox".to_string()], "one line for the live region");
     }
 
     #[test]
@@ -1710,8 +1744,9 @@ mod tests {
         assert!(live_command("/mission status").is_none());
         assert!(live_command("/goal tighten").is_some());
         assert_eq!(drain_controls(&[MAIN]), vec![Control::Tighten]);
+        // An answer is a reply on Talk (an error when no mission is bound).
         assert!(live_command("/answer Q1 Postgres").is_some());
-        assert_eq!(drain_answers(&[MAIN]), vec![("Q1".to_string(), "Postgres".to_string())]);
+        assert!(matches!(live_command("/answer Q1"), Some(Err(_))));
     }
 
     #[test]

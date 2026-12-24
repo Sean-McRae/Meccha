@@ -146,6 +146,9 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     status: "accepted",
                     by: &by,
                     trust,
+                    door: "",
+                    blast_radius: "",
+                    rejected: &[],
                 },
             )?;
             let note = supersedes.map(|n| format!(" (supersedes {n:04})")).unwrap_or_default();

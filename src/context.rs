@@ -143,6 +143,9 @@ pub struct Settings {
     /// Missions and the absent human (`"missions": {"questionDeadlineSecs": 300, ...}`).
     #[serde(default)]
     pub missions: crate::mission::MissionSettings,
+    /// Talk, the message store (`"talk": {"nudgeAfterMinutes": 30}`).
+    #[serde(default)]
+    pub talk: crate::talk::TalkSettings,
 }
 
 impl Settings {
@@ -174,6 +177,7 @@ impl Settings {
         self.memory.merge(other.memory);
         self.missions.merge(other.missions);
         self.org.merge(other.org);
+        self.talk.merge(other.talk);
     }
 }
 
