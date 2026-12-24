@@ -20,6 +20,7 @@ All notable changes to Meccha, newest first.
 - `/undo` and `/rewind` survive a resume and keep edits others made since.
 - `/resume <words>` searches your sessions and `/help <command>` explains one command.
 - A finished reply no longer waits for the server to close the connection.
+- A long Python or Node cell can be interrupted, keeping its session, also when Meccha itself was started in the background.
 - Clearer messages for wrong server addresses, failed exports and cut-off answers.
 
 ### Changed

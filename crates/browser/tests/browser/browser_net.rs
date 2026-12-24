@@ -609,7 +609,7 @@ async fn downloads_lists_a_saved_file() {
             }
             net::downloads::DownloadSignal::Progress(_) => "progress",
             net::downloads::DownloadSignal::Complete(v) => {
-                assert_eq!(v["file_size"], 19);
+                assert_eq!(v["file_size"], "meccha-download-test".len());
                 "complete"
             }
             net::downloads::DownloadSignal::FileDownloaded(_) => "file",
