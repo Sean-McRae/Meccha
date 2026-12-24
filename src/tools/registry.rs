@@ -413,7 +413,7 @@ impl ProfileKind {
 const LEAN_CORE: &[&str] = &[
     "Read", "Write", "Edit", "Bash", "BashOutput", "TaskStop", "Glob", "Grep", "WebFetch", "WebSearch",
     "Agent", "AgentWait", "TodoWrite", "GoalUpdate", "AskUserQuestion", "Skill", "ToolSearch",
-    "EnterPlanMode", "ExitPlanMode", "Wait", "Board",
+    "EnterPlanMode", "ExitPlanMode", "Wait", "Board", "Talk",
 ];
 
 /// Most of the context window the up-front tool schemas may take, in

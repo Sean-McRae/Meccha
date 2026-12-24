@@ -630,6 +630,25 @@ impl Daemon {
                         }
                     }
                 }
+                // A mention of the parked mission's steward (or of an agent
+                // only it can start) wakes it, with every waiting item.
+                let talk = crate::talk::store_for(&cwd);
+                if talk.exists() && (talk.wants_run(crate::talk::STEWARD) || !crate::talk::deliver::wanted(&talk).is_empty()) {
+                    fired.push("Someone addressed this mission on Talk".to_string());
+                } else if talk.exists() {
+                    // A press on one of this mission's held actions or
+                    // decisions (another mission's presses are its own).
+                    let ours = crate::harness::SessionState::load(&session_dir).mission.map(|m| {
+                        crate::talk::unresolved_presses(&talk).iter().any(|(msg, _)| match &msg.data {
+                            Some(crate::talk::Data::Held { action }) => m.ext.held.iter().any(|h| h.id == action.id && h.status == "pending"),
+                            Some(crate::talk::Data::Decision { record }) => m.ext.decisions.iter().any(|d| d.id == record.id && d.overruled.is_empty() && !d.seen),
+                            _ => false,
+                        })
+                    });
+                    if ours == Some(true) {
+                        fired.push("You approved, denied or overruled something on Talk".to_string());
+                    }
+                }
                 (fired, waits)
             })
             .await;
@@ -764,18 +783,17 @@ impl Daemon {
         }
         if let Some(record) = self.mission(id) {
             let live = self.live.lock().unwrap().get(id).cloned();
-            if let Some(live) = live {
-                if let Some(session) = live.session_id.lock().unwrap().clone() {
-                    crate::agent_control::steer(&session, text);
-                    self.update(id, |r| r.event("steer", text.to_string()));
-                    return Ok(());
-                }
+            if live.as_ref().is_some_and(|l| l.session_id.lock().unwrap().is_some()) {
+                // Durable and acked: delivered before its next model call.
+                crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
+                self.update(id, |r| r.event("steer", text.to_string()));
+                return Ok(());
             }
             if record.status == Status::Stopped {
                 return Err(anyhow!("that mission was stopped; resume it first"));
             }
+            crate::mission::steer(&record.cwd, crate::talk::STEWARD, text)?;
             self.update(id, |r| {
-                r.pending_steers.push(text.to_string());
                 r.event("steer", text.to_string());
                 if r.status == Status::NeedsHuman || r.status == Status::Done {
                     r.status = Status::Parked;
@@ -910,6 +928,26 @@ impl Daemon {
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "records" => json!({"ok": true, "records": self.records()}),
+            // The daemon is the single writer of Talk stores while it runs.
+            "talk" => {
+                let dir = request.get("dir").and_then(Value::as_str).unwrap_or("");
+                match serde_json::from_value::<crate::talk::cli::Op>(request.get("call").cloned().unwrap_or(Value::Null)) {
+                    // The peer check covers Talk: an agent's shell never
+                    // acts as the human through the socket either.
+                    Ok(op) if !dir.is_empty() => match crate::talk::cli::refuse_as_human_from(&op, peer.agent_session.as_deref()) {
+                        Err(refused) => {
+                            crate::security::audit::record("daemon-refused", "talk", &peer.describe(), &refused.to_string());
+                            err(refused)
+                        }
+                        Ok(()) => match crate::talk::cli::apply(&crate::talk::Store::open(dir), op) {
+                            Ok(value) => json!({"ok": true, "result": value}),
+                            Err(e) => err(e),
+                        },
+                    },
+                    Ok(_) => json!({"ok": false, "error": "talk needs 'dir'"}),
+                    Err(e) => json!({"ok": false, "error": format!("bad talk request: {e}")}),
+                }
+            }
             // The connection answers first and then shuts down (see
             // `serve_connection`); here only the answer and the audit line.
             "shutdown" => {

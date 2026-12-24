@@ -1403,6 +1403,7 @@ pub(crate) async fn handle_slash(
         "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
         "org" => org::org_command(agent, args, color)?,
         "answer" => answer_command(agent, args, verbose, color).await?,
+        "inbox" | "talk" => super::inbox::inbox_command(agent, args, verbose, color).await?,
         "quick" | "btw" => {
             if args.trim().is_empty() {
                 out_usage("/quick <request> · a side request; a running mission resumes after it", color);

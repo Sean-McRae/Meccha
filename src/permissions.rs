@@ -592,6 +592,7 @@ pub fn permission_target_full(tool: &str, input: &Value) -> String {
             input.get("description").and_then(|v| v.as_str()).unwrap_or("")
         ),
         "Skill" => input.get("skill").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        "Talk" => crate::talk::tool::target(input),
         name if name.starts_with("mcp__") => serde_json::to_string(input).unwrap_or_default(),
         _ => String::new(),
     }

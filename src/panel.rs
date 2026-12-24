@@ -234,6 +234,8 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "Memory" => "Updating memory".to_string(),
         "FieldNotes" => with("Field notes", target),
         "Skill" => with("Using skill", target),
+        "Talk" if target.starts_with("wait") => "Waiting for a mention on Talk".to_string(),
+        "Talk" => with("Talk", target),
         other => {
             let name = match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
                 Some((server, tool)) => format!("{server} {tool}"),
@@ -356,7 +358,11 @@ pub fn layout(
         (shown, hidden)
     };
     let all_names = stable_names(agents);
-    let names: Vec<String> = shown.iter().map(|(i, _)| all_names[*i].clone()).collect();
+    // An agent with a Talk identity goes by it (`@w-T3`).
+    let names: Vec<String> = shown
+        .iter()
+        .map(|(i, _)| crate::talk::binding(&agents[*i].id).map(|b| format!("@{}", b.name)).unwrap_or_else(|| all_names[*i].clone()))
+        .collect();
     let max_depth = shown.iter().map(|(_, d)| *d).max().unwrap_or(0);
     let name_w = names
         .iter()
@@ -500,7 +506,35 @@ pub fn layout(
         out.rows.push(theme::paint_hex(theme::MUTED, &text, color));
         out.targets.push(None);
     }
+    // Talk identities between runs that a mention would wake, and those
+    // whose messages went undelivered.
+    if out.rows.len() < budget {
+        if let Some(line) = talk_presence(&names) {
+            out.rows.push(theme::paint_hex(theme::MUTED, &theme::truncate_visible(&format!("  {line}"), width), color));
+            out.targets.push(None);
+        }
+    }
     out
+}
+
+/// `◐ @w-T2 parked · ✗ @w-T4 unreachable`, for identities not on screen.
+fn talk_presence(shown: &[String]) -> Option<String> {
+    let me = crate::talk::binding(crate::mission::MAIN)?;
+    if !me.store.exists() {
+        return None;
+    }
+    let parts: Vec<String> = me.store.read(|f| {
+        f.identities
+            .values()
+            .filter(|i| i.kind == crate::talk::Kind::Agent && i.name != me.name && !shown.iter().any(|n| n.trim_start_matches('@') == i.name))
+            .filter_map(|i| match f.presence(&i.name) {
+                p @ (crate::talk::Presence::Parked | crate::talk::Presence::Unreachable) => Some(format!("{} @{} {}", p.glyph(), i.name, if p == crate::talk::Presence::Parked { "parked" } else { "unreachable" })),
+                _ => None,
+            })
+            .take(4)
+            .collect()
+    });
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 // ── Navigation state (renderer ⇄ input thread) ──────────────────────────────

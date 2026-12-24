@@ -42,6 +42,7 @@ pub(crate) mod complete;
 mod prompter;
 mod views;
 mod missions;
+mod inbox;
 mod org;
 mod polish_ui;
 pub use prompter::InteractivePrompter;

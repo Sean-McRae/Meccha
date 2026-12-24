@@ -316,8 +316,8 @@ async fn a_steer_is_logged_and_reaches_subagents_and_a_quick_request_is_marked()
     .await;
     let mut agent = agent_with(dir.path(), &server.url, false, MissionSettings::default());
     agent.set_mission_goal("Tidy the repo").unwrap();
-    crate::mission::steer(&agent.session_id, "use tabs, not spaces");
-    crate::mission::steer(&agent.session_id, "/btw what is the date?");
+    crate::mission::steer(dir.path(), crate::talk::STEWARD, "use tabs, not spaces").unwrap();
+    crate::mission::steer(dir.path(), crate::talk::STEWARD, "/btw what is the date?").unwrap();
     agent.run_turn("Go.", &None).await;
     let mission = agent.state.mission.lock().unwrap().clone().unwrap();
     assert!(mission.ext.log.iter().any(|e| e.kind == "steer" && e.text == "use tabs, not spaces"), "{:?}", mission.ext.log);

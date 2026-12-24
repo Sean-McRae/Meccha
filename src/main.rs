@@ -2062,6 +2062,11 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 _ => unreachable!(),
             };
         }
+        Some(CliCommand::Talk(_)) => {
+            quiet_broken_pipes();
+            let Some(CliCommand::Talk(args)) = command else { unreachable!() };
+            return meccha::talk::cli::run(args, &resolve_cwd(&cli)?, color).await;
+        }
         Some(CliCommand::Trust { .. }) | Some(CliCommand::Audit { .. }) => {
             quiet_broken_pipes();
             return match command {
@@ -2187,6 +2192,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             CliCommand::Update { .. }
             | CliCommand::Daemon { .. }
             | CliCommand::Mission { .. }
+            | CliCommand::Talk(_)
             | CliCommand::Trust { .. }
             | CliCommand::Audit { .. }
             | CliCommand::Bench { .. }

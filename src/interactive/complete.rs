@@ -49,6 +49,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Workflow", "/mission [goal]", "Run or steer a mission: status, edit, pause, tighten, stop, decisions, held"),
     ("Workflow", "/goal [goal]", "Alias of /mission"),
     ("Workflow", "/org [start|journal]", "The organization running a big mission: board, specialists, cycle, lines"),
+    ("Workflow", "/inbox [reply|approve|deny|post|who]", "Questions, decisions, held actions and agents' asks, in one place (alias /talk)"),
     ("Workflow", "/answer [Q1 answer]", "Answer the questions a mission is waiting on"),
     ("Workflow", "/quick <request>", "A side request; a running mission resumes after it (alias /btw)"),
     ("Workflow", "/digest", "Show the daemon's latest digest: what its missions did"),
@@ -84,6 +85,7 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
     match command {
         "/mission" | "/goal" => super::missions::SUBCOMMANDS,
         "/org" => super::org::SUBCOMMANDS,
+        "/inbox" | "/talk" => super::inbox::SUBCOMMANDS,
         "/polish" => super::polish_ui::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
         "/tasks" => super::commands::TASKS_SUBCOMMANDS,
