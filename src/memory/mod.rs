@@ -32,6 +32,9 @@ pub mod pointers;
 pub mod recall;
 pub mod registers;
 pub mod search;
+pub mod skills;
+#[cfg(test)]
+mod tenure_tests;
 pub mod tool;
 pub mod usage;
 pub mod view;
@@ -604,6 +607,15 @@ pub fn observe_tool(ctx: &crate::tools::ToolContext, name: &str, input: &serde_j
             );
             event.data = serde_json::json!({"subagent_type": str_arg("subagent_type")});
             episodes::append(ctx, event);
+        }
+        // Skill use, for learned skills' usage and dormancy.
+        "Skill" if ok => {
+            let skill = str_arg("skill");
+            if !skill.is_empty() {
+                let mut event = episodes::Event::new("skill", format!("used skill {skill}"));
+                event.data = serde_json::json!({"skill": skill});
+                episodes::append(ctx, event);
+            }
         }
         "GoalUpdate" if ok && root_agent => {
             let compact = crate::tools::truncate_text(&input.to_string(), 800);

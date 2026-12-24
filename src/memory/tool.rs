@@ -37,11 +37,11 @@ fn memory_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals; logged with what it wrote), unmerge (id of a logged merge, ep:…: puts its proposals back in the inbox and withdraws what it wrote), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; a different value from a subagent becomes a CONFLICT entry), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals; logged with what it wrote), unmerge (id of a logged merge, ep:…: puts its proposals back in the inbox and withdraws what it wrote), adopt_skill (name of a learned-skill proposal listed by merge_inbox), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "resolve", "propose", "merge_inbox", "unmerge", "list"]},
+                    "action": {"type": "string", "enum": ["question", "dead_end", "decide", "claim", "resolve", "propose", "merge_inbox", "unmerge", "adopt_skill", "list"]},
                     "id": {"type": "string", "description": "Question or conflict id to update (q3, c1), or the merge to reverse (ep:…)."},
                     "text": {"type": "string", "description": "Question or proposal text."},
                     "state": {"type": "string", "enum": ["open", "under_test", "supported", "refuted", "dormant"]},
@@ -54,6 +54,7 @@ fn memory_defs() -> Vec<ToolDef> {
                     "consequences": {"type": "string"},
                     "supersedes": {"type": "integer", "minimum": 1},
                     "key": {"type": "string", "description": "Claim key, e.g. db.port."},
+                    "name": {"type": "string", "description": "Learned-skill proposal to adopt."},
                     "value": {"type": "string"},
                     "sources": {"type": "array", "items": {"type": "string"}}
                 },
@@ -192,6 +193,10 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         "merge_inbox" => Ok(merge(ctx)),
         "unmerge" => unmerge(ctx, &s(input, "id")),
+        "adopt_skill" => {
+            let path = super::skills::adopt(&ctx.cwd, &s(input, "name"), false)?;
+            Ok(format!("Adopted: {} · it loads from the next session", crate::tools::fs_tools::rel_display(&ctx.cwd, &path)))
+        }
         "list" => Ok(list(&root)),
         "propose" => Err(anyhow::anyhow!(
             "The main agent writes notes directly: Write or Edit a note under .meccha/memory/ (Meccha stamps its frontmatter)."
@@ -217,6 +222,13 @@ pub fn merge(ctx: &ToolContext) -> String {
     let mut text = format_merge(&report);
     if let Some(id) = id {
         text.push_str(&format!("\nLogged as ep:{id}; Memory action=unmerge id=ep:{id} reverses it."));
+    }
+    let skills = super::skills::pending_lines(&ctx.cwd);
+    if !skills.is_empty() {
+        if text.starts_with("The inbox is empty") {
+            text = String::from("No memory proposals to merge.");
+        }
+        text.push_str(&format!("\n\nLearned-skill proposals (Memory action=adopt_skill name=…, or /memory adopt <name>):\n{}", skills.join("\n")));
     }
     text
 }

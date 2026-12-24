@@ -4,7 +4,7 @@ use crate::provider::{ChatRequest, Message};
 use crate::runtime::Runtime;
 use crate::sessions::transcript_for_summary;
 use crate::tools::truncate_text;
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -259,18 +259,6 @@ pub async fn propose_skill(
         }
     }
     Ok((final_name, markdown))
-}
-
-pub fn save_skill(cwd: &Path, name: &str, markdown: &str) -> Result<PathBuf> {
-    let name = sanitize_skill_name(name);
-    if name.is_empty() {
-        return Err(anyhow!("skill name is empty after sanitizing"));
-    }
-    let dir = skills_root(cwd).join(&name);
-    fs::create_dir_all(&dir).with_context(|| format!("creating skill directory {}", dir.display()))?;
-    let path = dir.join("SKILL.md");
-    fs::write(&path, format!("{}\n", markdown.trim())).with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
 }
 
 #[cfg(test)]

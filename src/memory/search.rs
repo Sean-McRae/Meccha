@@ -12,7 +12,8 @@
 //! title, register key: term frequency ×2), raw tokens plus a
 //! conservative stem, superseded entries ×0.5 unless the query looks back
 //! in time, then reciprocal rank fusion (k 60) with a second ranking by
-//! activation (reads of notes, recency of dated entries). Dates in the
+//! activation (reads of notes, recency of dated entries) among the hits
+//! scoring at least half the best one. Dates in the
 //! query (`2026-11`, `since 2026-12-01`, `before …`, `as of …`) and the
 //! `since`/`until`/`as_of` parameters filter by time; near-duplicate hits
 //! collapse into one.
@@ -33,6 +34,9 @@ const RRF_K: f64 = 60.0;
 /// Weight of the activation/recency ranking in the fusion (BM25 is 1).
 const SECOND_WEIGHT: f64 = 0.25;
 const CANDIDATES: usize = 200;
+/// Hits within this fraction of the best BM25 score are re-ranked by
+/// fusion with activation; weaker ones keep BM25 order below them.
+const BAND: f64 = 0.5;
 const DUPLICATE_SIMILARITY: f64 = 0.8;
 
 #[derive(Clone, Debug)]
@@ -219,10 +223,13 @@ fn docs_for(root: &Path, scope: Scope, rel: &str, path: &Path, episodes: &dyn Fn
                 if let Ok(event) = serde_json::from_str::<episodes::Event>(line) {
                     let body = format!("{} {}", event.kind.replace('_', " "), event.text);
                     let id = format!("{prefix}ep:{}", event.id);
+                    // An event derived from others (a fail→pass transition
+                    // from the failure) is found by their words too.
+                    let mut extra = if event.derived_from.iter().any(|d| d.starts_with("ep:")) { expansion(&event.derived_from, &episodes()) } else { String::new() };
                     // Long events (digests, reports) are indexed in chunks
                     // that all cite the event.
                     for piece in chunks(&body) {
-                        out.push(Doc::new(id.clone(), "episode", piece, event.ts.clone(), event.trust), &format!("{id} {}", event.kind), "");
+                        out.push(Doc::new(id.clone(), "episode", piece, event.ts.clone(), event.trust), &format!("{id} {}", event.kind), &std::mem::take(&mut extra));
                     }
                 }
             }
@@ -684,21 +691,28 @@ pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     hits.retain(|(_, d)| seen.insert((d.id.as_str(), d.ts.as_str())));
     hits.truncate(CANDIDATES);
-    // Reciprocal rank fusion with the activation / recency ranking.
+    // Reciprocal rank fusion with the activation / recency ranking, within
+    // the band of hits that match about as well as the best one (at least
+    // half its BM25 score): rank fusion ignores score magnitude, so outside
+    // the band a much weaker match must not overtake a strong one for being
+    // recent. Below the band, BM25 order stands.
+    let best = hits.first().map(|h| h.0).unwrap_or(0.0);
+    let band = hits.iter().take_while(|h| h.0 >= best * BAND).count();
     let now = chrono::Utc::now();
     let mut usage = HashMap::new();
-    let mut second: Vec<(usize, f64)> = hits.iter().enumerate().map(|(i, (_, d))| (i, activation_of(d, now, &mut usage))).collect();
+    let mut second: Vec<(usize, f64)> = hits[..band].iter().enumerate().map(|(i, (_, d))| (i, activation_of(d, now, &mut usage))).collect();
     second.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-    let mut second_rank = vec![0usize; hits.len()];
+    let mut second_rank = vec![0usize; band];
     for (rank, (i, _)) in second.iter().enumerate() {
         second_rank[*i] = rank + 1;
     }
-    let mut fused: Vec<(f64, f64, &Doc)> = hits
+    let mut fused: Vec<(f64, f64, &Doc)> = hits[..band]
         .iter()
         .enumerate()
         .map(|(i, (bm25, doc))| (1.0 / (RRF_K + (i + 1) as f64) + SECOND_WEIGHT / (RRF_K + second_rank[i] as f64), *bm25, *doc))
         .collect();
     fused.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.2.id.cmp(&b.2.id)));
+    fused.extend(hits[band..].iter().map(|(bm25, doc)| (0.0, *bm25, *doc)));
     // Fold near-duplicates into the better hit.
     let raw_terms: Vec<String> = tokenize(query);
     let mut out: Vec<Hit> = Vec::new();
@@ -709,9 +723,11 @@ pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<
         }
         let snippet = snippet(&doc.text, &raw_terms, 320);
         let mine = crate::org::discovery::shingles(&snippet);
-        let duplicate = shingles.iter().position(|other| {
+        // Only entries of the same kind and standing fold together: a
+        // superseded record stays visible beside the one that replaced it.
+        let duplicate = shingles.iter().zip(out.iter()).position(|(other, hit)| {
             let union = other.union(&mine).count();
-            union > 0 && other.intersection(&mine).count() as f64 / union as f64 >= DUPLICATE_SIMILARITY
+            hit.doc.kind == doc.kind && hit.doc.superseded == doc.superseded && union > 0 && other.intersection(&mine).count() as f64 / union as f64 >= DUPLICATE_SIMILARITY
         });
         match duplicate {
             Some(at) => out[at].similar.push(doc.id.clone()),

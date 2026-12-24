@@ -237,6 +237,7 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("search <words>", "Search notes and registers"),
     ("consolidate", "Merge learnings from this session"),
     ("inbox", "Memory proposals from subagents"),
+    ("adopt <skill>", "Adopt a learned-skill proposal"),
 ];
 
 /// `/tasks` subcommands.
@@ -301,6 +302,21 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_note("The inbox is empty · subagents' memory proposals land here", color);
             } else {
                 out_memory_text(&text, color);
+            }
+        }
+        "adopt" => {
+            if rest.is_empty() {
+                let pending = memory::skills::pending_lines(&cwd);
+                if pending.is_empty() {
+                    out_note("No learned-skill proposals · /evolve proposes one after a fixed failure", color);
+                } else {
+                    out_memory_text(&format!("Learned-skill proposals:\n{}", pending.join("\n")), color);
+                }
+                return;
+            }
+            match memory::skills::adopt(&cwd, rest, true) {
+                Ok(path) => out_ok(&format!("Adopted {} · loads next session", nice_path(&path, &cwd)), color),
+                Err(err) => out_err(&format!("Could not adopt it: {err:#}"), color),
             }
         }
         _ => out_usage(&subcommand_usage("/memory", MEMORY_SUBCOMMANDS), color),
@@ -1838,22 +1854,31 @@ pub(crate) async fn handle_slash(
             }
         }
         "evolve" => {
+            // A learned skill rests on verified outcomes of this session: a
+            // failing command that later passed, or a verified criterion.
+            let mut evidence = crate::memory::skills::session_evidence(&agent.runtime.cwd, &agent.session_id);
+            if let Some(mission) = agent.state.mission.lock().unwrap().as_ref() {
+                evidence.extend(mission.criteria.iter().filter(|c| c.is_met()).map(|c| format!("criterion:{}", c.id)));
+            }
             if agent.messages.len() < 2 {
                 out_note("Nothing to learn from yet · finish a task first", color);
+            } else if evidence.is_empty() {
+                out_note("Nothing verified to learn from yet · a skill needs a failing command that later passed, or a verified criterion", color);
             } else {
                 out_note("Deriving a reusable skill from this session…", color);
                 let name = if args.trim().is_empty() { None } else { Some(args.trim()) };
                 match evolve::propose_skill(&agent.runtime, &agent.messages, name).await {
                     Ok((skill_name, markdown)) => {
-                        match evolve::save_skill(&agent.runtime.cwd, &skill_name, &markdown) {
+                        let trust = agent.state.memory.trust();
+                        match crate::memory::skills::propose(&agent.runtime.cwd, &skill_name, &markdown, &evidence, trust) {
                             Ok(path) => out_ok(
                                 &format!(
-                                    "Saved skill {skill_name} to {} · loads next session",
+                                    "Proposed skill {skill_name} in {} · /memory adopt {skill_name} to use it",
                                     nice_path(&path, &agent.runtime.cwd)
                                 ),
                                 color,
                             ),
-                            Err(err) => out_err(&format!("Could not save skill: {err:#}"), color),
+                            Err(err) => out_err(&format!("Could not save the skill proposal: {err:#}"), color),
                         }
                     }
                     Err(err) => out_err(&format!("Could not generate skill: {err:#}"), color),

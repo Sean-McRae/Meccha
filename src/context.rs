@@ -1305,7 +1305,11 @@ For work that spans sessions, keep concise notes and decisions in files (for exa
     if !ctx.loaded.skills.is_empty() {
         out.push_str("\n# Available skills\n");
         out.push_str("Skills load detailed workflows on demand. Use the Skill tool with the skill name when the task matches. Paths in a skill resolve from its base directory.\n");
-        for skill in ctx.loaded.skills.values() {
+        // Learned skills nobody used for a while leave the list (the Skill
+        // tool still loads them by name).
+        let listed: Vec<(String, PathBuf)> = ctx.loaded.skills.values().map(|s| (s.name.clone(), s.path.clone())).collect();
+        let dormant = crate::memory::skills::dormant_learned(ctx.cwd, &listed, ctx.loaded.settings.memory.limits().skill_dormant_sessions);
+        for skill in ctx.loaded.skills.values().filter(|s| !dormant.contains(&s.name)) {
             out.push_str(&format!(
                 "- {} ({}): {}\n",
                 skill.name,
