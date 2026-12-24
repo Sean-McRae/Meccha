@@ -1384,18 +1384,21 @@ killing one requires a reason.
 | `/mission held` · `approve <id>` · `deny <id>` | Actions held for you; approve runs it now as you |
 | `/mission config` | Question deadlines and the collective |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
+| `/inbox` | Everything waiting for you, as threads with cards (see [Talk](#talk)); `/answer` and `/mission held|approve|deny|decisions` are aliases onto it |
 | `/quick <request>` · `/btw <request>` | A side request: handled now, then the mission resumes |
 
-The workflow strip under the composer adds one line while the mission
-needs the user: `1 question waiting for you · /answer · 2 decided without
-you · /mission decisions · 1 held for you · /mission held`, which is also
-the notice the user sees when they come back. The live region shows each
-waiting question (`? Q1 Store: … · default SQLite in 4m · /answer to
-reply`) and the held count.
+The workflow strip under the composer adds one line while anything waits
+for the user: `2 for you · /inbox` (questions, decisions made without
+them, held actions and agents' asks), which is also the notice the user
+sees when they come back. The live region shows the same count with the
+first waiting question (`? 2 for you · Q1 Store: default SQLite in 4m ·
+/inbox`).
 
-**Steering.** A message typed while a mission runs is a steer: it is
-delivered before the next model call and recorded verbatim in the
-decision log (`steer`), which every agent's turn context shows. The model
+**Steering.** A message typed while a mission runs is a steer: a durable
+message on Talk, delivered before the next model call (or when the daemon
+wakes a parked mission) and recorded verbatim in the decision log
+(`steer`), which every agent's turn context shows. `@name text` typed
+during a mission goes to that agent as a new `#mission` thread instead. The model
 decides whether a message changes the mission or is a separate quick
 request (answer it briefly, then resume); `/quick` or `/btw` forces a
 quick request, delivered as `<quick_request>` and logged `quick`.
@@ -1408,9 +1411,11 @@ if omitted), `impact` (critical, divergent, benign), `reversible` and
 Benign ones take their default at once (logged as an assumption).
 Critical irreversible ones wait for the human only. Others wait until the
 deadline: 5 minutes attended, 0 (immediate) unattended (`meccha -p`,
-the daemon, or a charter with `unattended`). The tool returns at once, the
-UI shows the question, `daemon::notify` notifies, and the answer arrives
-later as a `<question-answer>` message.
+the daemon, or a charter with `unattended`). The tool returns at once; the
+question becomes a `#mission` thread waiting on `@you` (`blast_radius`, a
+word for what a wrong answer touches, rides along), `daemon::notify`
+notifies, and the answer (a reply in that thread, from `/inbox`, `/answer`
+or `meccha talk`) arrives later as a `<question-answer>` message.
 
 **The collective.** When a question's deadline passes, 3 (configurable
 3–5) independent read-only `Explore` subagents advise. Each sees the real
@@ -1424,8 +1429,11 @@ the decision is delivered, `snapshot::take` checkpoints the workspace in a
 shadow git repo (`<session>/snapshots.git`, its own index, `.git` and
 `.meccha` excluded; the project's repo is never touched). The record
 (question, options, each adviser's model, choice and reasoning, judge
-note, decision, checkpoint) is in the ledger and in the decision register
-(`.meccha/memory/decisions/`, by `collective`). An answer from the user
+note, decision, checkpoint, each rejected option with why, `one-way` or
+`two-way` door, blast radius) is in the ledger, in the decision register
+(`.meccha/memory/decisions/`, by `collective`, with `Door`, `Blast radius`
+and `## Rejected`), and in the question's thread with a `[Keep]` action
+and one `[Overrule → option]` per other option, for the user only. An answer from the user
 after the decision overrules it: the workspace is restored to the
 checkpoint, files created since are removed, evidence is re-checked, and
 the agent is told to redo the work with the user's answer.
@@ -1439,8 +1447,11 @@ CLIs, mail tools, `curl`/`wget` sending data to a non-local host,
 `ssh`/`scp`/`rsync` to a remote, and deletions outside the workspace.
 `sudo`, `env`, `command` and pipelines are looked through. During a live
 mission, when no one attends (or bypass mode would let it run), such a
-call is not run: it goes to the held queue (`daemon::held`), the agent is
-told it is queued, and keeps working. With the user present the normal
+call is not run: it goes to the held queue (`daemon::held`) and a
+`#mission` thread with `[Approve]` and `[Deny]` for the user, the agent is
+told it is queued, and keeps working. A press from anywhere (the REPL, the
+CLI, another terminal) runs or drops it once; the root applies presses
+made outside its process at its next step. With the user present the normal
 permission dialog decides. Permission prompts are never decided by the
 collective; the daemon holds unattended permission asks itself.
 
@@ -1460,9 +1471,11 @@ Questions and `/mission config`): `questionDeadlineSecs` 300,
 `unattendedDeadlineSecs` 0, `collectiveSize` 3 (3–5),
 `collectiveModels` [] (session model), `maxInlineWaitSecs` 3600.
 
-**API.** `mission::{steer, control, answer}` (live queues keyed by session
-id, or `mission::MAIN` for the REPL), `mission::live_command`,
-`Agent::{apply_control, deliver_answer, overrule}`,
+**API.** `mission::steer(cwd, to, text)` and `mission::answer(key, id,
+text)` (durable, on Talk), `mission::control` (live, keyed by session id or
+`mission::MAIN`), `mission::live_command`,
+`Agent::{apply_control, deliver_answer, answer_from_user, press_from_user,
+resolve_held_action, overrule}`,
 `snapshot::{take, restore}`, `permissions::external_effect`,
 `mission::{ask, record_answer, tally, record_decision, hold,
 resolve_held, prepare_option_worktrees}`.
@@ -1636,8 +1649,9 @@ through `git rev-parse --git-common-dir`). The session directory was the
 alternative; the project wins because the board outlives sessions and the
 daemon's fresh-session restarts, every worktree shares it, and `.meccha/` is
 already excluded from git. Inside: `board.jsonl`, `claims/`, `ledger.jsonl`,
-`inbox/`, `handoffs/`, `journal/cycle-NNNN.md`, `worktrees/`,
-`brainstorms/`, `graveyard.jsonl`.
+`handoffs/`, `journal/cycle-NNNN.md`, `worktrees/`, `brainstorms/`,
+`graveyard.jsonl`. Conversation (asks, handoffs, proposals) is on
+[Talk](#talk).
 
 ### The cycle
 
@@ -1648,11 +1662,18 @@ already excluded from git. Inside: `board.jsonl`, `claims/`, `ledger.jsonl`,
 3. `Board run` claims ready tasks and runs them on the slot pool, at most
    `org.workersPerPlanner` (default 4, 1–8) at once per planner. A task of
    kind `steward` is a sub-steward that owns its subtree and posts and runs
-   its own children.
-4. Each worker ends with `Board handoff` (did, concerns, deviations,
-   findings, proof). The handoff file is the full account; the run result is
-   one sentence per task and the file path, read only on demand. A worker
-   that forgets gets a handoff written by Meccha from its report, marked so.
+   its own children. Each worker is a Talk identity (`@w-T3`, brought in by
+   its planner, with the task's scope) with a task thread (`#task:T3`).
+   `Board run` returns early when someone addresses the planner on Talk
+   (an ask, a steer, an answer; not the handoffs it collects itself): the
+   runs keep going, the planner answers, and the next `Board run` collects
+   them.
+4. Each worker ends with its handoff in its task thread (`Talk post
+   handoff={did, concerns, deviations, findings, proof, commits}`), pointing
+   to its commits. The handoff file is the full account; the run result is
+   one sentence per task, the thread and the file path, read only on
+   demand. A worker that forgets gets a handoff written by Meccha from its
+   report, marked so.
 5. `Board cycle` decides: `success`, `continue` or `pivot`. A `success` re-runs
    the oracles in the main checkout and asks the audit's gap check (the same
    `AuditInputs::gaps` the final audit uses); any gap turns it into `continue`
@@ -1676,8 +1697,10 @@ every dependency is done.
 ### Ledger
 
 Typed entries (`fact`, `hypothesis`, `rejected`, `decision`, `question`) as
-evidence beliefs. Workers propose (`Board propose`, a file in `inbox/`); only
-the steward promotes or dismisses, so the ledger has one writer. Promotion
+evidence beliefs. Workers propose on Talk (`Talk post proposal={kind, text,
+proof}`, a message with `promote` and `dismiss` actions only the steward
+can press); only the steward promotes or dismisses (`Talk press`), so the
+ledger has one writer. Promotion
 resolves the proof against what this agent tree observed (a fact without
 observed evidence is refused) and mirrors the entry where Meccha keeps such
 things: facts into the mission's facts, questions and hypotheses into the
@@ -1696,7 +1719,7 @@ writes are caught at the merge gate, which refuses a branch that changed a
 file outside the scope.
 
 Maintenance roles (memory-librarian, deduplicator, test-gardener; read-only,
-proposing through the ledger) run only in slots that would otherwise sit
+proposing on Talk) run only in slots that would otherwise sit
 idle: never while anything waits in the pool queue, never instead of a ready
 task, one per round, each at most once a cycle (`org.maintenance`, default on).
 
@@ -1754,6 +1777,146 @@ running, `○` open, `✗` failed); `Specialists`; and in discovery mode `Lines`
 journal; `/org start [mode]` turns the running mission into one. Workers
 appear in the agent panel and `/subagents` like any subagent, and the digest
 gains the board, cycle, lines and control-arm lines.
+
+## Talk
+
+One durable, acked, threaded message store for agents and the human
+(`src/talk/`), so nothing that passes between them lives only in memory.
+It replaces the in-memory steer and answer queues and the organization's
+file inbox. Nothing of it exists in an ordinary turn: no `Talk` tool, no
+prompt bytes, no store written (`agent::talk_tests::ordinary_turns_get_no_talk_tool_and_no_talk_text`).
+
+### The store
+
+`<repo>/.meccha/talk/talk.jsonl` (the main worktree's, so worktrees,
+sessions, missions and the daemon share it), an append-only event log
+folded on load and refreshed incrementally from the last offset (a read
+is a `stat` when nothing changed). Every write takes `flock` on
+`talk.lock`, catches up with what other writers appended, validates
+against that state, appends whole lines and syncs; ids are `max + 1`
+under the lock, never reused, and a torn last line from a writer that
+died is skipped. While the daemon runs it applies the writes of its
+clients (the `talk` socket op), so it is the single writer for the CLI
+and for the REPL's human actions; agents write under the same lock.
+
+Messages are short markdown with typed data validated in Rust and never
+parsed from text: `ask` (a mission question with its options, default,
+deadline, door and blast radius), `answer`, `decision` (the collective's
+record), `held` (an action waiting for approval), `handoff`, `proposal`,
+`steer`, `failure` and `nudge` (both written by the harness, never by a
+model), `finding`, `resolved`. Actions (approve, deny, keep, overrule,
+promote, dismiss) render from that data only, name who may press them,
+and are pressed once.
+
+### Rules
+
+- **Read only when acked.** An item stays in its reader's inbox until it
+  acks (an ack covers everything before it in the thread and never goes
+  back), replies or presses. The harness acks what needs no reply (steers,
+  answers, decisions, findings, failures, resolutions) once it is in the
+  agent's persisted conversation, and, when a run ends cleanly, what asked
+  nothing of it (replies to its own asks, activity it follows).
+- **Follow on participation.** Starting a thread, posting in it or being
+  mentioned in it follows it. Agents never subscribe to channels.
+- **Stale-reply refusal.** An agent's reply is refused when others posted
+  in the thread after what it saw (`max(reply_to, seen, what it acked)`);
+  the refusal carries the replies it missed and says to read them before
+  deciding whether to post at all. A human's reply is never refused.
+- **Closure.** Anyone closes a thread; any reply reopens it; `waiting_on`
+  names the pending item and clears when the named identity posts. A quiet
+  open thread an agent started reminds it once per quiet spell
+  (`talk.nudgeAfterMinutes`, default 30, 0 off), scheduled from storage,
+  with no model call.
+- **Identities.** `@you` (the human), `@meccha` (the harness), `@steward`
+  (a mission's root agent), `@w-T<n>` per board task, specialists by
+  agent-definition name. Each keeps its history and read position across
+  sessions and restarts and has one live session (pid and start time); a
+  second process is refused unless it takes over. Groups expand at post
+  time from the store: `@my-workers` (the agents the author brought in),
+  roles and specialists (`@reviewers`). There is no `@everyone`.
+- **Asks between agents** are bounded: an owner (the addressee), one
+  concrete question, and an end (the reply closes it). Decisions stay
+  independent: the collective's advisers never read a thread, and a
+  question an agent cannot settle goes to the user as an `ask` with a
+  default, decided by the collective if nobody answers in time.
+
+### Delivery and waking
+
+Before each model call an agent gets everything new for it in one
+`<inbox for="@name">` block (one line per item: ids, thread, author, kind,
+why it is there, its actions), findings in one `<findings>` block, the
+human's steers as steers and the human's replies to questions as answers.
+Each run has an id. An item given to a run that ends without acking it is
+retried once by the next run, then marked undelivered: the harness posts
+`Undelivered: @w-T2 was given this in 2 runs and never acked it` in the
+thread, the identity becomes unreachable, one notification fires per
+streak, and `/inbox redeliver <name>` or `meccha talk redeliver <name>`
+gives it a new run. A run that fails says so in each thread it was
+handling (`@w-T2's run ended (turn limit) before it handled this; its
+next run gets it again.`).
+
+A mention wakes or starts its addressee. `Talk wait` sleeps until someone
+addresses the agent (the `mention` condition, also a `Wait` condition) and
+never sleeps through a message posted while it was deciding; the daemon
+wakes a parked mission when its steward has something waiting; the root's
+step starts a run (on the slot pool, as a background agent) for an idle
+identity a message waits on, briefed with its threads.
+
+### The `Talk` tool
+
+Offered only to an agent with an identity (a mission's root, its workers
+and the agents started for a mention; never a blind agent): `inbox`,
+`read` (pages, acks), `post` (a new thread needs `to`; a reply takes
+`reply_to` and `seen`; `close`, `waiting_on`; `handoff={…}` and
+`proposal={…}` are a worker's typed posts), `ack`, `close`, `reopen`,
+`search` (BM25 over every message: search before you ask), `wait`,
+`press`, `finding`. Five conduct lines join its turn context: ask whoever
+can answer and keep working meanwhile; search first, reply in the thread,
+link rather than paste; ack, and re-read a moved thread; close when the
+ask is met; decisions go to the user as asks, never argued out in a
+thread.
+
+### Findings
+
+A finding is a one-way fact about files (`Talk finding` with text, paths,
+kind `discovery`, `interface`, `hazard` or `dead_end`, and proof), not
+chat: it reaches every identity whose scope overlaps its paths at its next
+model call, once, in one compact block with its evidence ids, and is
+deduplicated by author, text and paths. `talk::post_finding` and
+`talk::findings_for` are the API for organization code.
+
+### `/inbox`
+
+One place for the human (`/talk` is an alias): `Inbox · 3 for you`, then
+`For you` (questions with their countdown, decisions with `[Keep]
+[Overrule]`, held actions with `[Approve] [Deny]`, asks addressed to you),
+`Activity` (agents' open threads) and `Agents` (presence: `● working`,
+`◐ parked · wakes on mention`, `○ idle`, `✗ unreachable · /inbox
+redeliver <name>`). A picker opens a thread: its status, followers and messages
+with cards (a question's options, impact, door and blast radius; a
+decision's votes, rejected options, door, blast radius and checkpoint; a
+held action's reason), then what can be done in it. Pressing an action
+records it and clears the thread's wait on the presser; the mission that
+holds the call applies it at its next step, so nothing runs in a terminal
+that did not hold it. Subcommands: `reply <t> <text>` (to a question, the
+answer, also for another terminal's or the daemon's mission), `approve|deny
+<H1|m>`, `press <m> <action>`, `post @name <text>`, `close|reopen <t>`,
+`redeliver <name>`, `who`. The empty state reads `Nothing yet. Mission questions, decisions
+made without you and held actions land here, with agents' asks to each
+other below them.` The agent panel names an agent with an identity by it
+(`@w-T3`), shows `Waiting for a mention on Talk` while it waits, and lists
+parked and unreachable identities in one row.
+
+### `meccha talk`
+
+The store from a shell or an agent Meccha did not start: `inbox`, `read`,
+`post` (`--to`, `--reply-to`, `--seen`, `--title`, `--channel`, `--close`),
+`ack`, `close`, `reopen`, `watch [--until-mention] [--timeout]` (exit 2 on
+timeout), `join --as <name> [--description] [--roles] [--scope] [--human]`,
+`redeliver`, `search`, `press`, `who`. `--as <name>` speaks as that
+identity (default `you`); output is JSON when piped or with `--json`.
+Cards and refusals name the CLI's own commands (`meccha talk press m4
+<approve|deny>`, `reply again with --seen 10`).
 
 ## Exiting
 
