@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tampered geometry</title>
+<script>
+// Walmart-style anti-bot: poison the page-world geometry API so any agent
+// (or library) that measures via getBoundingClientRect gets undefined.
+// CDP-level geometry (element_bounds, click{index}) must be unaffected.
+Element.prototype.getBoundingClientRect = () => undefined;
+</script>
+<h1>Tampered Geometry Fixture</h1>
+<button id="plain-btn" style="position:absolute;left:60px;top:120px;width:200px;height:60px">TAMPERED BUTTON</button>
+<script>
+  window.__pyris = [];
+  for (const t of ['mousedown', 'mouseup', 'click']) {
+    window.addEventListener(t, (e) => window.__pyris.push({
+      target: e.target && e.target.id, type: e.type, timeStamp: e.timeStamp,
+      isTrusted: e.isTrusted, clientX: e.clientX, clientY: e.clientY,
+    }), true);
+  }
+</script>

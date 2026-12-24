@@ -8,12 +8,16 @@
 use super::model::param_f64;
 use super::registry::{py_strip, BROWSER_ERROR_LTM};
 use crate::browser::cdp::{CdpClient, CdpError};
+use crate::browser::dom::selector_map::DomState;
+use crate::browser::dom::tree::{DomNode, DomTree, NodeIdx};
 use crate::browser::error::BrowserError;
 use crate::browser::pyfmt::py_json;
 use crate::browser::session::{Page, TargetInfo};
 use crate::browser::traits::{ActionCtx, ActionError, ActionResult, EnhancedNode, IndexError};
 use serde_json::{json, Map, Value};
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -346,10 +350,13 @@ pub fn element_by_index(ctx: &ActionCtx, index: i64) -> Option<EnhancedNode> {
     }
 }
 
-/// pyris: BrowserSession.get_selector_index (the engine index is the
-/// backend node id).
-pub fn selector_index(node: &EnhancedNode) -> i64 {
-    node.backend_node_id
+/// pyris: BrowserSession.get_selector_index: the node's index in the
+/// cached selector map (WP1 `DomState`), keyed by `(session, backend id)`,
+/// else its backend node id.
+pub fn selector_index(ctx: &ActionCtx, node: &EnhancedNode) -> i64 {
+    ctx.state
+        .ext::<DomState>()
+        .selector_index(node.session_id.as_deref(), node.backend_node_id) as i64
 }
 
 /// The `'Element index {i} not available ...'` text (`IndexError`'s).
@@ -449,12 +456,20 @@ pub async fn layout_viewport(s: &CdpSession) -> Result<(f64, f64), CdpError> {
 /// The browser's page targets in SessionManager order (first attached
 /// first), browser-use `get_all_page_targets()`.
 pub fn page_targets(ctx: &ActionCtx) -> Vec<TargetInfo> {
-    ctx.instance
+    let mut pages: Vec<TargetInfo> = ctx
+        .instance
         .registry()
         .snapshot_in_order()
         .into_iter()
         .filter(|t| t.kind == "page" || t.kind == "tab")
-        .collect()
+        .collect();
+    // The session's engine order (WP6 `TabOrder`, the one `/tabs` lists);
+    // a tab it has not seen yet is the newest.
+    if let Some(net) = crate::browser::net::session_net(&ctx.state) {
+        let ids = net.tabs.ids();
+        pages.sort_by_key(|t| ids.iter().position(|x| *x == t.target_id).unwrap_or(usize::MAX));
+    }
+    pages
 }
 
 /// pyris: utils.is_new_tab_page
@@ -479,6 +494,30 @@ pub fn target_id_from_tab_id(ctx: &ActionCtx, tab_id: &str) -> BuResult<String> 
     Err(BuError::value(format!("No TargetID found ending in tab_id=...{tab_id}")))
 }
 
+/// pyris: BrowserSession.downloaded_files (kept by WP6's DownloadsWatchdog;
+/// empty before the session's watchdogs start).
+pub fn downloaded_files(ctx: &ActionCtx) -> Vec<String> {
+    crate::browser::net::session_net(&ctx.state)
+        .map(|n| n.downloads.downloaded_files())
+        .unwrap_or_default()
+}
+
+/// `Path(browser_profile.downloads_path).expanduser().resolve()`.
+pub fn downloads_dir(ctx: &ActionCtx) -> PathBuf {
+    match crate::browser::net::session_net(&ctx.state) {
+        Some(n) => n.downloads.dir().to_path_buf(),
+        None => ctx.instance.downloads_dir(),
+    }
+}
+
+/// browser-use `event_bus.dispatch(TabCreatedEvent(url='about:blank'))`
+/// without `await`: WP6's watchdogs run in the background.
+pub fn spawn_tab_created(ctx: &ActionCtx, target_id: &str) {
+    let state = ctx.state.clone();
+    let id = target_id.to_string();
+    tokio::spawn(async move { crate::browser::net::on_tab_created(&state, &id, "about:blank").await });
+}
+
 /// pyris: BrowserSession.on_SwitchTabEvent — focus the tab (attaching if
 /// needed) and activate it; `None` switches to the most recently opened tab
 /// (or a new about:blank one).
@@ -490,6 +529,8 @@ pub async fn switch_tab(ctx: &ActionCtx, target_id: Option<&str>) -> BuResult<St
             None => {
                 let p = ctx.instance.new_page(None).await?;
                 ctx.instance.set_focus(p.target_id());
+                // `self.event_bus.dispatch(TabCreatedEvent(...))`, not awaited.
+                spawn_tab_created(ctx, p.target_id());
                 return Ok(p.target_id().to_string());
             }
         },
@@ -534,7 +575,108 @@ async fn ax_checked(s: &CdpSession, backend_node_id: Option<i64>, object_id: Opt
 }
 
 /// pyris: tools.utils.get_click_description (F §1.6a)
-pub async fn click_description(s: &CdpSession, node: &EnhancedNode) -> String {
+pub async fn click_description(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode) -> String {
+    if let Some((tree, i)) = dom_node(ctx, node) {
+        return click_description_from_tree(&tree, i);
+    }
+    click_description_live(s, node).await
+}
+
+/// The enhanced DOM tree node behind `node` (WP1's cached selector map),
+/// when the action's node came from it.
+pub fn dom_node(ctx: &ActionCtx, node: &EnhancedNode) -> Option<(Arc<DomTree>, NodeIdx)> {
+    let dom = ctx.state.ext::<DomState>();
+    let index = dom.selector_index(node.session_id.as_deref(), node.backend_node_id);
+    let (tree, i) = dom.node_for_index(index)?;
+    let n = tree.node(i);
+    (n.backend_node_id == node.backend_node_id && n.session_id == node.session_id).then_some((tree, i))
+}
+
+/// `prop.value is True or prop.value == 'true'` over `ax_node.properties`
+/// named `checked`; `None` without such a property.
+fn ax_checked_prop(n: &DomNode) -> Option<bool> {
+    let ax = n.ax_node.as_ref()?;
+    let props = ax.properties.as_ref().filter(|p| !p.is_empty())?;
+    let p = props.iter().find(|p| p.name == "checked")?;
+    Some(p.value == Value::Bool(true) || p.value == json!("true"))
+}
+
+/// pyris: tools.utils.get_click_description over the enhanced DOM tree.
+pub fn click_description_from_tree(tree: &DomTree, i: NodeIdx) -> String {
+    let node = tree.node(i);
+    let mut parts: Vec<String> = vec![node.tag.clone()];
+    let attr = |n: &DomNode, k: &str| n.attr(k).filter(|v| !v.is_empty()).map(str::to_string);
+    let state = |checked: bool| format!("checkbox-state={}", if checked { "checked" } else { "unchecked" });
+    if node.tag == "input" {
+        if let Some(t) = attr(node, "type") {
+            parts.push(format!("type={t}"));
+            if t == "checkbox" {
+                let mut checked = matches!(
+                    node.attr("checked").unwrap_or("false").to_lowercase().as_str(),
+                    "true" | "checked" | ""
+                );
+                if let Some(c) = ax_checked_prop(node) {
+                    checked = c;
+                }
+                parts.push(state(checked));
+            }
+        }
+    }
+    if let Some(role) = attr(node, "role") {
+        parts.push(format!("role={role}"));
+        if role == "checkbox" {
+            let mut checked = matches!(
+                node.attr("aria-checked").unwrap_or("false").to_lowercase().as_str(),
+                "true" | "checked"
+            );
+            if let Some(c) = ax_checked_prop(node) {
+                checked = c;
+            }
+            parts.push(state(checked));
+        }
+    }
+    if matches!(node.tag.as_str(), "label" | "span" | "div") && !parts.join(" ").contains("type=") {
+        for &c in tree.children(i) {
+            let child = tree.node(c);
+            if child.tag == "input" && child.attr("type") == Some("checkbox") {
+                let opacity = child
+                    .snapshot
+                    .as_ref()
+                    .and_then(|sn| sn.computed_styles.as_ref())
+                    .filter(|cs| !cs.is_empty())
+                    .map(|cs| cs.get("opacity").map(String::as_str).unwrap_or("1").to_string());
+                let is_hidden = matches!(opacity.as_deref(), Some("0") | Some("0.0"));
+                if is_hidden || child.is_visible != Some(true) {
+                    let mut checked = matches!(
+                        child.attr("checked").unwrap_or("false").to_lowercase().as_str(),
+                        "true" | "checked" | ""
+                    );
+                    if let Some(c) = ax_checked_prop(child) {
+                        checked = c;
+                    }
+                    parts.push(state(checked));
+                    break;
+                }
+            }
+        }
+    }
+    let text = py_strip(&tree.get_all_children_text(i)).to_string();
+    if !text.is_empty() {
+        let n = text.chars().count();
+        let short: String = text.chars().take(30).collect();
+        parts.push(format!("\"{}{}\"", short, if n > 30 { "..." } else { "" }));
+    }
+    for a in ["id", "name", "aria-label"] {
+        if let Some(v) = attr(node, a) {
+            parts.push(format!("{a}={}", v.chars().take(20).collect::<String>()));
+        }
+    }
+    parts.join(" ")
+}
+
+/// get_click_description for a node no enhanced tree backs (an index from
+/// elsewhere): the same rules over the live DOM and AX tree.
+async fn click_description_live(s: &CdpSession, node: &EnhancedNode) -> String {
     let mut parts: Vec<String> = vec![node.tag.clone()];
     let attr = |k: &str| node.attr(k).filter(|v| !v.is_empty());
     if node.tag == "input" {

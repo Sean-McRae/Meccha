@@ -8,9 +8,9 @@
 //! Every Chrome test skips with a printed reason when no Chrome is found;
 //! nothing here talks to anything but 127.0.0.1.
 
-use meccha::browser::actions::hooks::EngineHooks;
 use meccha::browser::actions::Registry;
 use meccha::browser::daemon_state::DaemonState;
+use meccha::browser::net;
 use meccha::browser::traits::{
     ActionCtx, ActionError, ActionResult, EnhancedNode, IndexError, IndexSource, SyntheticEntry,
 };
@@ -178,6 +178,12 @@ struct Env {
 
 impl Env {
     async fn new(chrome: &Path) -> Env {
+        Env::start(chrome, false).await
+    }
+
+    /// A session as `/start` opens it: WP6's watchdogs (and, with `har`,
+    /// HAR recording to `<data>/session.har`, Pyris's default).
+    async fn start(chrome: &Path, har: bool) -> Env {
         let data = tempfile::tempdir().unwrap();
         let data_dir = data.path().to_path_buf();
         let base = fixture_server().await;
@@ -185,6 +191,8 @@ impl Env {
         let page = browser.first_page().await.unwrap();
         let instance = page.instance().clone();
         let state = DaemonState::new(browser.clone());
+        let har_path = data_dir.join("session.har").display().to_string();
+        net::on_session_start(&state, &instance, har.then_some(har_path.as_str())).await;
         let index = Arc::new(SelectorIndex::default());
         let ctx = ActionCtx {
             instance,
@@ -240,7 +248,13 @@ impl Env {
         url
     }
 
+    /// `browser_session.downloaded_files`.
+    fn downloaded_files(&self) -> Vec<String> {
+        net::session_net(&self.ctx.state).unwrap().downloads.downloaded_files()
+    }
+
     async fn shutdown(self) {
+        net::on_session_stop(&self.ctx.state).await;
         self.browser.shutdown().await.unwrap();
     }
 }
@@ -549,7 +563,7 @@ async fn click_input_dropdown_upload_download() {
     let stem = stale_title_stem(&env.base, "wp2_actions.html");
     assert_eq!(pdf, env.data_dir.join("downloads").join(format!("{stem}.pdf")));
     assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
-    assert!(env.ctx.state.ext::<EngineHooks>().downloaded_files().contains(&pdf.display().to_string()));
+    assert!(env.downloaded_files().contains(&pdf.display().to_string()));
 
     // A link opening a new tab: the agent follows it.
     let first = env.ctx.instance.focused_target().unwrap();
@@ -609,7 +623,7 @@ async fn click_input_dropdown_upload_download() {
     let path = d["path"].as_str().unwrap().to_string();
     assert!(path.ends_with("pyris-download-test.txt"));
     assert_eq!(std::fs::read(&path).unwrap(), b"pyris-download-test");
-    assert!(env.ctx.state.ext::<EngineHooks>().downloaded_files().contains(&path));
+    assert!(env.downloaded_files().contains(&path));
 
     // test_click_disabled_ack (engine side): the click goes through.
     env.goto("widget.html").await;
@@ -736,5 +750,72 @@ async fn open_items_box_model_and_navigate_latency() {
     eprintln!("OPEN ITEM 2: DOM.getContentQuads {}", q["quads"][0]);
     // Whole-pixel values arrive as JSON integers.
     assert!(content.iter().any(Value::is_i64), "{content:?}");
+    env.shutdown().await;
+
+    // With HAR recording (Pyris's default) the HAR watchdog's lifecycle
+    // handler shadows SessionManager's: every cross-document navigation
+    // runs out its budget, 8 s from a non-http page, 3 s on the same host.
+    let env = Env::start(&chrome, true).await;
+    let t0 = Instant::now();
+    env.goto("wp2_actions.html").await;
+    let first = t0.elapsed();
+    let t1 = Instant::now();
+    env.goto("normal.html").await;
+    let second = t1.elapsed();
+    eprintln!("OPEN ITEM 4: with HAR: from about:blank {first:?}, same host {second:?}");
+    assert!(first >= Duration::from_secs(8) && first < Duration::from_secs(10), "{first:?}");
+    assert!(second >= Duration::from_secs(3) && second < Duration::from_secs(5), "{second:?}");
+    // A same-document navigation (no loaderId) returns at once.
+    let t2 = Instant::now();
+    let url = format!("{}/normal.html#frag", env.base);
+    env.ok("navigate", json!({"url": url})).await;
+    assert!(t2.elapsed() < Duration::from_secs(2), "{:?}", t2.elapsed());
+    env.shutdown().await;
+}
+
+/// The actions over WP1's real index (`DomState`, browser-use's cached
+/// selector map): the click description and the file-input search read
+/// the enhanced tree.
+#[tokio::test]
+async fn actions_over_the_wp1_index() {
+    use meccha::browser::dom::selector_map::{get_browser_state_summary, DomState};
+    let Some(chrome) = chrome() else { return };
+    let mut env = Env::new(&chrome).await;
+    env.goto("wp2_actions.html").await;
+    let dom = env.ctx.state.ext::<DomState>();
+    env.ctx.index = dom.clone();
+    let build = |env: &Env| {
+        let (state, inst) = (env.ctx.state.clone(), env.ctx.instance.clone());
+        async move { get_browser_state_summary(&state, &inst).await.unwrap() }
+    };
+    let summary = build(&env).await;
+    let by_id = |id: &str| -> u64 {
+        dom.engine_items()
+            .into_iter()
+            .find(|(_, n)| n.attr("id") == Some(id))
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| panic!("no index for #{id} in:\n{}", summary.text))
+    };
+    // (`#covered` sits under an overlay: paint-order filtering drops it.)
+    let (cb, sel, label) = (by_id("cb"), by_id("sel"), by_id("upload-label"));
+    // browser-use 0.13 keys its selector map by backend node id.
+    assert_eq!(sel, dom.engine_node(sel).unwrap().backend_node_id as u64);
+
+    // The select shortcut names the selector-map index.
+    let r = env.ok("click", json!({"index": sel})).await;
+    assert!(content(&r).starts_with(&format!("Found select dropdown (Index: {sel}, Type: select, ID: sel, Name: ):")), "{r:?}");
+
+    // get_click_description from the snapshot (AX `checked`, children text).
+    let r = env.ok("click", json!({"index": cb})).await;
+    assert_eq!(content(&r), "Clicked input type=checkbox checkbox-state=unchecked id=cb");
+
+    // find_file_input_near_element over the tree: the label's own input.
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, "hello").unwrap();
+    env.ctx.available_file_paths = vec![f.display().to_string()];
+    let r = env.ok("upload_file", json!({"index": label, "path": f.display().to_string()})).await;
+    assert_eq!(content(&r), format!("Successfully uploaded file to index {label}"));
+    assert_eq!(env.js("document.getElementById('file-in-label').files.length").await, json!(1));
     env.shutdown().await;
 }

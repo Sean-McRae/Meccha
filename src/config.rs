@@ -386,6 +386,10 @@ pub struct AppConfigFile {
     /// raw JSON. The `PYRIS_*` environment variables win over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<serde_json::Value>,
+    /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
+    /// object, kept as raw JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]

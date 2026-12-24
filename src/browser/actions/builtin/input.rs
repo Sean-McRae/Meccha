@@ -9,7 +9,7 @@ use super::click::{check_element_occlusion, click_element_node_impl};
 use super::keys::type_char;
 use super::{bu_action, spec};
 use crate::browser::actions::common::{
-    element_by_index, element_coordinates, focused_session, handle_browser_error, not_available, session_for_node,
+    dom_node, element_by_index, element_coordinates, focused_session, handle_browser_error, not_available, session_for_node,
     spawn_highlight, with_event_timeout, BuError, BuResult, CdpSession,
 };
 use crate::browser::actions::js;
@@ -283,13 +283,27 @@ async fn clear_text_field(s: &CdpSession, oid: &str) -> bool {
 }
 
 /// browser-use `repr(EnhancedDOMTreeNode)`.
-async fn node_repr(s: &CdpSession, node: &EnhancedNode) -> String {
-    let attrs: Vec<String> = node.attributes.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let scrollable = match node.is_scrollable {
+async fn node_repr(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode) -> String {
+    let py_opt_bool = |b: Option<bool>| match b {
         Some(true) => "True",
         Some(false) => "False",
         None => "None",
     };
+    if let Some((tree, i)) = dom_node(ctx, node) {
+        let n = tree.node(i);
+        let attrs: Vec<String> = n.attributes.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        return format!(
+            "<{} {} is_scrollable={} num_children={} >{}</{}>",
+            n.tag,
+            attrs.join(", "),
+            py_opt_bool(n.is_scrollable),
+            tree.children(i).len(),
+            n.node_value,
+            n.tag
+        );
+    }
+    // A node no enhanced tree backs: the child count from the live DOM.
+    let attrs: Vec<String> = node.attributes.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut children = 0;
     if let Ok(Some(oid)) = s.resolve_node(node.backend_node_id).await {
         if let Ok(v) = s.call_value(&oid, "function() { return this.childNodes.length; }", &[]).await {
@@ -297,9 +311,10 @@ async fn node_repr(s: &CdpSession, node: &EnhancedNode) -> String {
         }
     }
     format!(
-        "<{} {} is_scrollable={scrollable} num_children={children} ></{}>",
+        "<{} {} is_scrollable={} num_children={children} ></{}>",
         node.tag,
         attrs.join(", "),
+        py_opt_bool(node.is_scrollable),
         node.tag
     )
 }
@@ -316,7 +331,7 @@ pub async fn input_text_element_node_impl(
         Ok(m) => Ok(m),
         Err(_) => Err(BuError::browser(format!(
             "Failed to input text into element: {}",
-            node_repr(&s, node).await
+            node_repr(ctx, &s, node).await
         ))),
     }
 }

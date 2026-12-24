@@ -119,6 +119,7 @@ async fn on_close_tab(ctx: &ActionCtx, target_id: &str) -> BuResult<()> {
             None => {
                 if let Ok(p) = ctx.instance.new_page(None).await {
                     ctx.instance.set_focus(p.target_id());
+                    crate::browser::actions::common::spawn_tab_created(ctx, p.target_id());
                 }
             }
         }

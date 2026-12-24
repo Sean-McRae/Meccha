@@ -7,14 +7,14 @@ use super::dropdown;
 use super::tabs::switch_tab_event;
 use super::{bu_action, spec};
 use crate::browser::actions::common::{
-    click_description, element_by_index, handle_browser_error, not_available, page_targets, selector_index,
-    session_for_node, spawn_highlight, thousands, with_event_timeout, BuError, BuResult, CdpSession,
+    click_description, downloads_dir, element_by_index, handle_browser_error, not_available, page_targets,
+    selector_index, session_for_node, spawn_highlight, thousands, with_event_timeout, BuError, BuResult, CdpSession,
 };
-use crate::browser::actions::hooks::EngineHooks;
 use crate::browser::actions::js;
 use crate::browser::actions::model::{Field, ParamModel, Ty};
-use crate::browser::cdp::{EventFilter, EventStream};
-use crate::browser::pyfmt::py_float_str;
+use crate::browser::net;
+use crate::browser::net::downloads::{DownloadSignal, FileDownloaded};
+use crate::browser::pyfmt::{py_float_str, py_str, truthy};
 use crate::browser::session::tab_id;
 use crate::browser::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
 use base64::Engine as _;
@@ -22,6 +22,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 
 const PARAMS: &[ParamSpec] = &[spec("index", ParamKind::Int, false, None, "Element index from browser_state")];
 
@@ -69,7 +70,7 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
             return Ok(ActionResult::content(not_available(index)));
         };
         let s = session_for_node(ctx, &node).await?;
-        let element_desc = click_description(&s, &node).await;
+        let element_desc = click_description(ctx, &s, &node).await;
         let tabs_before: HashSet<String> = page_targets(ctx).into_iter().map(|t| t.target_id).collect();
         spawn_highlight(s.clone(), node.backend_node_id);
         let metadata = with_event_timeout(
@@ -128,7 +129,7 @@ pub async fn on_click_element(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<
             "Cannot execute click: browser session is corrupted (target_id=None). Session may have crashed.",
         ));
     }
-    let idx = selector_index(node);
+    let idx = selector_index(ctx, node);
     if is_file_input(node) {
         let mut m = Map::new();
         m.insert(
@@ -188,13 +189,27 @@ async fn handle_print_button_click(ctx: &ActionCtx) -> Option<Map<String, Value>
     let title = page.info().map(|t| t.title).unwrap_or_else(|| "Unknown page title".into());
     let safe: String = strip_non_word(&title).chars().take(50).collect();
     let filename = if safe.is_empty() { "print.pdf".to_string() } else { format!("{safe}.pdf") };
-    let dir = ctx.instance.downloads_dir();
+    let dir = downloads_dir(ctx);
     std::fs::create_dir_all(&dir).ok()?;
     let path = dedupe_path(&dir, &filename);
     std::fs::write(&path, &bytes).ok()?;
     let path_s = path.display().to_string();
-    // FileDownloadedEvent -> BrowserSession.on_FileDownloadedEvent.
-    ctx.state.ext::<EngineHooks>().record_download(&path_s);
+    let file_size = path.metadata().map(|m| m.len()).unwrap_or(bytes.len() as u64);
+    // `event_bus.dispatch(FileDownloadedEvent(...))`: the session tracks it.
+    if let Some(net) = net::session_net(&ctx.state) {
+        let page_url = page.info().map(|t| t.url).unwrap_or_else(|| "about:blank".into());
+        net.downloads.dispatch_file_downloaded(FileDownloaded {
+            guid: None,
+            url: page_url,
+            path: path_s.clone(),
+            file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            file_size,
+            file_type: Some("pdf".into()),
+            mime_type: Some("application/pdf".into()),
+            from_cache: false,
+            auto_download: false,
+        });
+    }
     let mut m = Map::new();
     m.insert("pdf_generated".into(), json!(true));
     m.insert("path".into(), json!(path_s));
@@ -204,10 +219,13 @@ async fn handle_print_button_click(ctx: &ActionCtx) -> Option<Map<String, Value>
 // ---------------------------------------------------------------------------
 // Download detection
 
+/// The click's `download_info` / `progress_info` dicts and its two
+/// `asyncio.Event`s.
 #[derive(Default)]
 struct DownloadState {
     guid: Option<String>,
-    suggested_filename: String,
+    /// `download_info['suggested_filename']` (unset until a start).
+    suggested_filename: Option<String>,
     started: bool,
     completed: bool,
     last_update: Option<Instant>,
@@ -217,112 +235,75 @@ struct DownloadState {
     info: Map<String, Value>,
 }
 
-/// browser-use `_sanitize_download_filename`.
-pub fn sanitize_download_filename(name: &str) -> String {
-    let s = name.replace('\0', "").replace('\\', "/");
-    let last = s.rsplit('/').next().unwrap_or("").to_string();
-    if last.is_empty() || last == "." || last == ".." {
-        "download".into()
-    } else {
-        last
-    }
+/// `info.get(key, default)` of a callback dict.
+fn get_or<'a>(info: &'a Value, key: &str, default: &'a Value) -> &'a Value {
+    info.get(key).unwrap_or(default)
 }
 
-fn dir_names(dir: &Path) -> HashSet<String> {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().is_file())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !n.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The DownloadsWatchdog's view of one CDP download event, fed into the
-/// click's start/progress/complete callbacks.
-fn on_download_event(ctx: &ActionCtx, st: &mut DownloadState, ev: &crate::browser::cdp::Event, snapshot: &mut HashSet<String>) {
-    let p = &ev.params;
-    let guid = p.get("guid").and_then(Value::as_str).unwrap_or_default().to_string();
-    match ev.method.as_str() {
-        "Browser.downloadWillBegin" => {
-            st.guid = Some(guid);
-            st.suggested_filename = sanitize_download_filename(
-                p.get("suggestedFilename").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("download"),
-            );
+/// The click's direct DownloadsWatchdog callbacks (`on_download_start`,
+/// `on_download_progress`, `on_download_complete`).
+fn on_download_signal(st: &mut DownloadState, sig: &DownloadSignal) {
+    let empty = json!("");
+    let zero = json!(0);
+    match sig {
+        DownloadSignal::Start(info) => {
+            if info.get("auto_download").is_some_and(truthy) {
+                return;
+            }
+            st.guid = Some(py_str(get_or(info, "guid", &empty)));
+            st.suggested_filename = Some(py_str(get_or(info, "suggested_filename", &json!("download"))));
             st.started = true;
         }
-        "Browser.downloadProgress" => {
-            if st.guid.as_deref().is_some_and(|g| !g.is_empty() && g != guid) {
+        DownloadSignal::Progress(info) => {
+            let guid = info.get("guid").map(py_str);
+            if st.guid.as_deref().is_some_and(|g| !g.is_empty()) && guid.as_deref() != st.guid.as_deref() {
                 return;
             }
             st.last_update = Some(Instant::now());
-            st.received = p.get("receivedBytes").and_then(Value::as_f64).unwrap_or(0.0) as u64;
-            st.total = p.get("totalBytes").and_then(Value::as_f64).unwrap_or(0.0) as u64;
-            st.state = p.get("state").and_then(Value::as_str).unwrap_or_default().to_string();
-            if st.state != "completed" {
+            st.received = get_or(info, "received_bytes", &zero).as_u64().unwrap_or(0);
+            st.total = get_or(info, "total_bytes", &zero).as_u64().unwrap_or(0);
+            st.state = py_str(get_or(info, "state", &empty));
+        }
+        DownloadSignal::Complete(info) => {
+            if info.get("auto_download").is_some_and(truthy) {
                 return;
             }
-            let dir = ctx.instance.downloads_dir();
-            let found = match p.get("filePath").and_then(Value::as_str).filter(|f| !f.is_empty()) {
-                Some(fp) => Some(PathBuf::from(fp)),
-                None => {
-                    let mut hit = None;
-                    if let Ok(rd) = std::fs::read_dir(&dir) {
-                        for e in rd.flatten() {
-                            let name = e.file_name().to_string_lossy().into_owned();
-                            let path = e.path();
-                            if path.is_file()
-                                && !name.starts_with('.')
-                                && !snapshot.contains(&name)
-                                && path.metadata().map(|m| m.len() > 4).unwrap_or(false)
-                            {
-                                snapshot.insert(name);
-                                hit = Some(path);
-                                break;
-                            }
-                        }
-                    }
-                    hit
+            let guid = info.get("guid").filter(|g| truthy(g)).map(py_str);
+            if let (Some(mine), Some(theirs)) = (st.guid.as_deref().filter(|g| !g.is_empty()), guid.as_deref()) {
+                if mine != theirs {
+                    return;
                 }
-            };
-            // pyris: DownloadsWatchdog._track_download
-            if let Some(path) = found.filter(|p| p.exists()) {
-                let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .filter(|e| !e.is_empty());
-                let path_s = path.display().to_string();
-                st.info = Map::new();
-                st.info.insert("path".into(), json!(path_s));
-                st.info.insert("file_name".into(), json!(name));
-                st.info.insert("file_size".into(), json!(size));
-                st.info.insert("file_type".into(), ext.map(Value::String).unwrap_or(Value::Null));
-                st.info.insert("mime_type".into(), Value::Null);
-                st.completed = true;
-                ctx.state.ext::<EngineHooks>().record_download(&path_s);
             }
+            st.info = Map::new();
+            st.info.insert("path".into(), get_or(info, "path", &empty).clone());
+            st.info.insert("file_name".into(), get_or(info, "file_name", &empty).clone());
+            st.info.insert("file_size".into(), get_or(info, "file_size", &zero).clone());
+            st.info.insert("file_type".into(), info.get("file_type").cloned().unwrap_or(Value::Null));
+            st.info.insert("mime_type".into(), info.get("mime_type").cloned().unwrap_or(Value::Null));
+            st.completed = true;
         }
-        _ => {}
+        DownloadSignal::FileDownloaded(_) => {}
     }
 }
 
+/// `asyncio.wait_for(event.wait(), timeout)`, fed by the watchdog's signals.
 async fn pump(
-    ctx: &ActionCtx,
-    stream: &mut EventStream,
+    rx: &mut Option<broadcast::Receiver<DownloadSignal>>,
     st: &mut DownloadState,
-    snapshot: &mut HashSet<String>,
     timeout: Duration,
     done: fn(&DownloadState) -> bool,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     while !done(st) {
-        match tokio::time::timeout_at(deadline, stream.recv()).await {
-            Ok(Some(ev)) => on_download_event(ctx, st, &ev, snapshot),
-            Ok(None) => return false,
+        let Some(r) = rx.as_mut() else {
+            // No watchdog: nothing can set the event.
+            tokio::time::sleep_until(deadline).await;
+            return false;
+        };
+        match tokio::time::timeout_at(deadline, r.recv()).await {
+            Ok(Ok(sig)) => on_download_signal(st, &sig),
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => *rx = None,
             Err(_) => return done(st),
         }
     }
@@ -330,31 +311,30 @@ async fn pump(
 }
 
 /// pyris: DefaultActionWatchdog._execute_click_with_download_detection
+/// (the callbacks are registered on the session's DownloadsWatchdog, WP6).
 async fn execute_click_with_download_detection<F>(ctx: &ActionCtx, click: F) -> BuResult<Option<Map<String, Value>>>
 where
     F: std::future::Future<Output = BuResult<Option<Map<String, Value>>>>,
 {
     const START_TIMEOUT: f64 = 0.5;
     const COMPLETE_TIMEOUT: f64 = 30.0;
-    let mut stream = ctx
-        .instance
-        .cdp()
-        .subscribe(EventFilter::methods(["Browser.downloadWillBegin", "Browser.downloadProgress"]));
-    let mut snapshot = ctx.state.ext::<EngineHooks>().downloads_snapshot(&ctx.instance.downloads_dir(), dir_names);
+    let mut rx = net::session_net(&ctx.state).map(|n| n.downloads.subscribe());
+    if rx.is_none() {
+        log::warn!("[ClickWithDownload] No downloads_watchdog available!");
+    }
     let mut metadata = click.await?;
     if metadata.as_ref().is_some_and(|m| m.contains_key("validation_error")) {
         return Ok(metadata);
     }
     let mut st = DownloadState::default();
-    let started = pump(ctx, &mut stream, &mut st, &mut snapshot, Duration::from_secs_f64(START_TIMEOUT), |s| s.started).await;
+    let started = pump(&mut rx, &mut st, Duration::from_secs_f64(START_TIMEOUT), |s| s.started).await;
     if started {
-        let completed =
-            pump(ctx, &mut stream, &mut st, &mut snapshot, Duration::from_secs_f64(COMPLETE_TIMEOUT), |s| s.completed).await;
+        let completed = pump(&mut rx, &mut st, Duration::from_secs_f64(COMPLETE_TIMEOUT), |s| s.completed).await;
         let m = metadata.get_or_insert_with(Map::new);
         if completed {
             m.insert("download".into(), Value::Object(st.info.clone()));
         } else {
-            let filename = if st.suggested_filename.is_empty() { "unknown".to_string() } else { st.suggested_filename.clone() };
+            let filename = st.suggested_filename.clone().unwrap_or_else(|| "unknown".into());
             let active = st.last_update.is_some_and(|t| t.elapsed().as_secs_f64() < 5.0) && st.state == "inProgress";
             let t = py_float_str(COMPLETE_TIMEOUT);
             if active {
@@ -396,7 +376,6 @@ where
             }
         }
     }
-    ctx.state.ext::<EngineHooks>().store_downloads_snapshot(snapshot);
     Ok(metadata)
 }
 
@@ -436,7 +415,7 @@ pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> Bu
     match r {
         Err(e @ BuError::Browser { .. }) => Err(e),
         Err(e) => {
-            let idx = selector_index(node);
+            let idx = selector_index(ctx, node);
             let tag = if node.tag.is_empty() { "unknown" } else { node.tag.as_str() };
             let mut info = format!("<{tag}");
             if idx != 0 {
@@ -462,7 +441,7 @@ fn validation(msg: String) -> Option<Map<String, Value>> {
 async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<Option<Map<String, Value>>> {
     let tag = node.tag.to_lowercase();
     let ty = node.attr("type").unwrap_or("").to_lowercase();
-    let idx = selector_index(node);
+    let idx = selector_index(ctx, node);
     if tag == "select" {
         return Ok(validation(format!(
             "Cannot click on <select> elements. Use dropdown_options(index={idx}) action instead."
@@ -622,8 +601,5 @@ mod tests {
         assert_eq!(splitext("a.b.c"), ("a.b", ".c"));
         assert_eq!(splitext("noext"), ("noext", ""));
         assert_eq!(strip_non_word("Hello: World! (v2)-x_y"), "Hello World v2-x_y");
-        assert_eq!(sanitize_download_filename("a\\b/c.txt"), "c.txt");
-        assert_eq!(sanitize_download_filename(".."), "download");
-        assert_eq!(sanitize_download_filename("x/"), "download");
     }
 }

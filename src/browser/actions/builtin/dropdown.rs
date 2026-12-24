@@ -103,7 +103,7 @@ fn format_options(options: &[Value]) -> BuResult<Vec<String>> {
 
 /// pyris: DefaultActionWatchdog.on_GetDropdownOptionsEvent
 pub async fn on_get_dropdown_options(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<StrDict> {
-    let idx = selector_index(node);
+    let idx = selector_index(ctx, node);
     let r = get_dropdown_options_inner(ctx, node, idx).await;
     match r {
         Ok(d) => Ok(d),
@@ -306,7 +306,7 @@ fn py_type_name(v: &Value) -> &'static str {
 
 /// pyris: DefaultActionWatchdog.on_SelectDropdownOptionEvent
 pub async fn on_select_dropdown_option(ctx: &ActionCtx, node: &EnhancedNode, text: &str) -> BuResult<StrDict> {
-    let idx = selector_index(node);
+    let idx = selector_index(ctx, node);
     let r: BuResult<StrDict> = async {
         let s = session_for_node(ctx, node).await?;
         let oid = resolve_object(&s, node).await?;

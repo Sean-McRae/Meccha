@@ -4,11 +4,13 @@
 use super::click::is_file_input;
 use super::{bu_action, spec};
 use crate::browser::actions::common::{
-    focused_session, selector_index, session_for_node, spawn_highlight, with_event_timeout, BuError, BuResult,
-    CdpSession,
+    dom_node, downloaded_files, focused_session, selector_index, session_for_node, spawn_highlight, with_event_timeout, BuError,
+    BuResult, CdpSession,
 };
 use crate::browser::actions::fs::with_fs;
-use crate::browser::actions::hooks::EngineHooks;
+use crate::browser::dom::selector_map::enhanced_node;
+use crate::browser::dom::tree::{DomNode, DomTree, NodeIdx};
+use crate::browser::net;
 use crate::browser::actions::model::{Field, ParamModel, Ty};
 use crate::browser::pyfmt::py_repr_str;
 use crate::browser::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
@@ -61,11 +63,65 @@ async fn node_from_object(s: &CdpSession, object_id: &str, near: &EnhancedNode) 
     })
 }
 
+/// browser-use `DOMWatchdog.is_file_input` on a tree node.
+fn tree_is_file_input(n: &DomNode) -> bool {
+    n.node_name.to_uppercase() == "INPUT" && n.attr("type").unwrap_or("").to_lowercase() == "file"
+}
+
+/// pyris: BrowserSession.find_file_input_near_element over the enhanced
+/// DOM tree (`children_nodes`, `parent_node`).
+pub fn find_file_input_in_tree(
+    tree: &DomTree,
+    node: NodeIdx,
+    max_height: usize,
+    max_descendant_depth: i64,
+) -> Option<NodeIdx> {
+    fn in_descendants(tree: &DomTree, n: NodeIdx, depth: i64) -> Option<NodeIdx> {
+        if depth < 0 {
+            return None;
+        }
+        if tree_is_file_input(tree.node(n)) {
+            return Some(n);
+        }
+        tree.children(n).iter().find_map(|&c| in_descendants(tree, c, depth - 1))
+    }
+    let mut current = Some(node);
+    for _ in 0..=max_height {
+        let cur = current?;
+        if tree_is_file_input(tree.node(cur)) {
+            return Some(cur);
+        }
+        if let Some(r) = in_descendants(tree, cur, max_descendant_depth) {
+            return Some(r);
+        }
+        let parent = tree.node(cur).parent;
+        if let Some(p) = parent {
+            for &sib in tree.children(p) {
+                if sib == cur {
+                    continue;
+                }
+                if tree_is_file_input(tree.node(sib)) {
+                    return Some(sib);
+                }
+                if let Some(r) = in_descendants(tree, sib, max_descendant_depth) {
+                    return Some(r);
+                }
+            }
+        }
+        current = parent;
+    }
+    None
+}
+
 /// pyris: BrowserSession.find_file_input_near_element
 async fn find_file_input_near_element(ctx: &ActionCtx, node: &EnhancedNode) -> Option<EnhancedNode> {
     if is_file_input(node) {
         return Some(node.clone());
     }
+    if let Some((tree, i)) = dom_node(ctx, node) {
+        return find_file_input_in_tree(&tree, i, 3, 3).map(|f| enhanced_node(&tree, f));
+    }
+    // A node no enhanced tree backs: the same walk over the live DOM.
     let s = session_for_node(ctx, node).await.ok()?;
     let oid = s.resolve_node(node.backend_node_id).await.ok()??;
     let r = s.call_on(&oid, FIND_FILE_INPUT_JS, &[], false).await.ok()?;
@@ -77,7 +133,7 @@ async fn find_file_input_near_element(ctx: &ActionCtx, node: &EnhancedNode) -> O
 async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
     let index = p["index"].as_i64().unwrap_or(0);
     let mut path = p["path"].as_str().unwrap_or_default().to_string();
-    if !ctx.available_file_paths.contains(&path) && !ctx.state.ext::<EngineHooks>().downloaded_files().contains(&path) {
+    if !net::downloads::upload_path_available(&path, &ctx.available_file_paths, &downloaded_files(ctx)) {
         // browser_session.is_local and a FileSystem with a dir.
         let resolved = with_fs(ctx, |fs| {
             fs.get_file(&path)
@@ -100,9 +156,7 @@ async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionR
             }
             None => {
                 return Ok(ActionResult {
-                    error: Some(format!(
-                        "File path {path} is not available. To fix: The user must add this file path to the available_file_paths parameter when creating the Agent. Example: Agent(task=\"...\", llm=llm, browser=browser, available_file_paths=[\"{path}\"])"
-                    )),
+                    error: Some(net::downloads::upload_not_available_message(&path)),
                     ..Default::default()
                 })
             }
@@ -202,7 +256,7 @@ async fn session_for_element(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<C
 
 /// pyris: DefaultActionWatchdog.on_UploadFileEvent
 pub async fn on_upload_file(ctx: &ActionCtx, node: &EnhancedNode, file_path: &str) -> BuResult<()> {
-    let idx = selector_index(node);
+    let idx = selector_index(ctx, node);
     if !is_file_input(node) {
         let msg = format!("Upload failed - element {idx} is not a file input.");
         return Err(BuError::browser_ltm(msg.clone(), msg));

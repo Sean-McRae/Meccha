@@ -8,21 +8,37 @@ use crate::browser::actions::common::{
     error_result, focused_session, is_new_tab_page, memory_result, page_targets, switch_tab,
     with_event_timeout, BuError, BuResult,
 };
-use crate::browser::actions::hooks::{EngineHooks, StateSummary};
+use crate::browser::actions::hooks::StateSummary;
+use crate::browser::actions::registry::py_strip;
+use crate::browser::dom::selector_map::get_browser_state_summary;
+use crate::browser::dom::serialize::EMPTY_DOM_TEXT;
 use crate::browser::actions::model::{Field, ParamModel, Ty};
 use crate::browser::actions::security;
 use crate::browser::error::BrowserError;
+use crate::browser::net;
 use crate::browser::session::{NavigateOptions, WaitUntil};
 use crate::browser::traits::{ActionCtx, ActionResult, ParamKind, ParamSpec};
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
-/// Open item 4: with HAR recording on (Pyris's default), browser-use's
-/// HarRecordingWatchdog replaces SessionManager's `Page.lifecycleEvent`
-/// handler (cdp-use keeps one handler per event), so `_navigate_and_wait`
-/// never sees `load` and waits its full 3 s / 8 s budget on every
-/// navigation. Set to `true` to reproduce that delay.
-pub const EMULATE_HAR_LIFECYCLE_SHADOWING: bool = false;
+/// Open item 4 (settled from source): cdp-use keeps one callback per CDP
+/// method for the whole connection. SessionManager registers its global
+/// `Page.lifecycleEvent` handler at connect; with HAR recording on (Pyris's
+/// default `S['har']`) HarRecordingWatchdog registers its own on
+/// `BrowserConnectedEvent`, which replaces it. `_navigate_and_wait` then
+/// never sees a lifecycle event and every cross-document navigation waits
+/// its whole readiness budget (3 s same host, 8 s otherwise) before it
+/// returns (the timeout status goes only into `NavigationCompleteEvent.
+/// loading_status`, which nothing reads). WP6 reproduces the same rule for
+/// `Network.responseReceived`; this reproduces it for navigation. `false`
+/// waits for `load` instead.
+pub const REPRODUCE_HAR_LIFECYCLE_SHADOWING: bool = true;
+
+/// Whether this session's HAR watchdog has shadowed the lifecycle handler.
+fn har_shadows_lifecycle(ctx: &ActionCtx) -> bool {
+    REPRODUCE_HAR_LIFECYCLE_SHADOWING
+        && net::session_net(&ctx.state).is_some_and(|n| n.har().is_some_and(|h| h.is_enabled()))
+}
 
 const SEARCH_PARAMS: &[ParamSpec] = &[
     spec("query", ParamKind::Str, false, None, ""),
@@ -179,7 +195,12 @@ async fn on_navigate_to_url(ctx: &ActionCtx, url: &str, new_tab: bool) -> BuResu
         match blank {
             Some(t) => t,
             None => match ctx.instance.new_page(None).await {
-                Ok(p) => p.target_id().to_string(),
+                Ok(p) => {
+                    let id = p.target_id().to_string();
+                    // `await self.event_bus.dispatch(TabCreatedEvent(...))`.
+                    net::on_tab_created(&ctx.state, &id, "about:blank").await;
+                    id
+                }
                 Err(_) => current.clone(),
             },
         }
@@ -187,19 +208,27 @@ async fn on_navigate_to_url(ctx: &ActionCtx, url: &str, new_tab: bool) -> BuResu
         current.clone()
     };
     if ctx.instance.focused_target().as_deref() != Some(target_id.as_str()) {
-        switch_tab(ctx, Some(&target_id)).await?;
-    }
-    let result = navigate_and_wait(ctx, url, &target_id).await;
-    // pyris: SecurityWatchdog.on_NavigationCompleteEvent (dispatched on
-    // success and on failure): bounce disallowed URLs to about:blank.
-    if !security::is_url_allowed(url) {
-        if let Ok(page) = ctx.instance.page(&target_id).await {
-            let _ = page
-                .send_timeout("Page.navigate", json!({"url": "about:blank"}), Duration::from_secs(10))
-                .await;
+        if let Err(e) = switch_tab(ctx, Some(&target_id)).await {
+            navigation_complete(ctx, &target_id, url).await;
+            return Err(e);
         }
     }
+    let result = navigate_and_wait(ctx, url, &target_id).await;
+    // `await self.event_bus.dispatch(NavigationCompleteEvent(target_id,
+    // url=event.url, ...))`, on success and on failure alike: the
+    // DownloadsWatchdog PDF check, then SecurityWatchdog's about:blank bounce.
+    navigation_complete(ctx, &target_id, url).await;
     result
+}
+
+/// browser-use `NavigationCompleteEvent` handlers (WP6's watchdogs). A
+/// session WP6 has not started still gets the security bounce.
+async fn navigation_complete(ctx: &ActionCtx, target_id: &str, url: &str) {
+    if net::session_net(&ctx.state).is_some() {
+        net::on_navigation_complete(&ctx.state, target_id, url).await;
+    } else {
+        net::security::on_navigation_complete(&ctx.instance, target_id, url).await;
+    }
 }
 
 /// pyris: BrowserSession._navigate_and_wait (wait_until='load',
@@ -212,11 +241,14 @@ async fn navigate_and_wait(ctx: &ActionCtx, url: &str, target_id: &str) -> BuRes
     let same_domain = url.starts_with("http") && current_url.starts_with("http") && host(url) == host(&current_url);
     let timeout = if same_domain { 3.0 } else { 8.0 };
     let nav_timeout = 30.0;
+    let shadowed = har_shadows_lifecycle(ctx);
     let r = page
         .navigate_with(
             url,
             NavigateOptions {
-                wait_until: WaitUntil::Load,
+                // Shadowed: only the `Page.navigate` reply counts, then the
+                // whole budget passes unobserved (see above).
+                wait_until: if shadowed { WaitUntil::Commit } else { WaitUntil::Load },
                 timeout: Some(Duration::from_secs_f64(timeout)),
                 nav_timeout: Some(Duration::from_secs_f64(nav_timeout)),
                 referrer: None,
@@ -224,10 +256,10 @@ async fn navigate_and_wait(ctx: &ActionCtx, url: &str, target_id: &str) -> BuRes
         )
         .await;
     match r {
-        Ok(_) => {
-            if EMULATE_HAR_LIFECYCLE_SHADOWING && ctx.state.session.lock().unwrap().har.is_some() {
-                let left = Duration::from_secs_f64(timeout).saturating_sub(start.elapsed());
-                tokio::time::sleep(left).await;
+        Ok(nav) => {
+            // Same-document navigations (no loaderId) return at once.
+            if shadowed && nav.loader_id.is_some() {
+                tokio::time::sleep(Duration::from_secs_f64(timeout)).await;
             }
             Ok(())
         }
@@ -244,24 +276,17 @@ async fn navigate_and_wait(ctx: &ActionCtx, url: &str, target_id: &str) -> BuRes
 }
 
 /// browser-use `get_browser_state_summary(include_screenshot=False)` as the
-/// health check reads it: the installed hook, else a probe of the live DOM.
+/// health check reads it (WP1's DOM build, which also refreshes the cached
+/// selector map as browser-use's call does).
 async fn state_summary(ctx: &ActionCtx) -> BuResult<StateSummary> {
-    if let Some(hook) = ctx.state.ext::<EngineHooks>().state_summary_hook() {
-        if let Some(s) = hook.state_summary(ctx).await {
-            return Ok(s);
-        }
-    }
-    let (page, _) = focused_session(ctx).await?;
-    const PROBE: &str = "(() => { const root = document.documentElement; const body = document.body; const text = body ? (body.innerText || '').trim() : ''; const interactive = document.querySelector('a[href], button, input, select, textarea, [role], [onclick], [contenteditable], img, iframe, video, canvas, svg'); return { url: location.href, root: !!root, empty: !text && !interactive }; })()";
-    let v = page.evaluate(PROBE).await?;
+    let st = get_browser_state_summary(&ctx.state, &ctx.instance)
+        .await
+        .map_err(BuError::exception)?;
     Ok(StateSummary {
-        url: page
-            .info()
-            .map(|t| t.url)
-            .or_else(|| v.get("url").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_default(),
-        root_is_none: !v.get("root").and_then(Value::as_bool).unwrap_or(false),
-        llm_representation_empty: v.get("empty").and_then(Value::as_bool).unwrap_or(true),
+        // `llm_representation()` is this text exactly when `_root is None`.
+        root_is_none: st.text == EMPTY_DOM_TEXT,
+        llm_representation_empty: py_strip(&st.text).is_empty(),
+        url: st.url,
     })
 }
 
