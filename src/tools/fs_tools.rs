@@ -3,7 +3,7 @@
 use super::{checkpoint_file, thousands, truncate_text, ToolContext, ToolOutcome};
 use crate::config::resolve_user_path;
 use globset::{GlobBuilder, GlobMatcher};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use regex::RegexBuilder;
 use serde_json::{json, Value};
 use similar::TextDiff;
@@ -654,23 +654,81 @@ fn make_glob(pattern: &str) -> Result<GlobMatcher, ToolOutcome> {
         .map_err(|err| ToolOutcome::err(format!("Invalid glob pattern '{pattern}': {err}")))
 }
 
-fn glob_matches(matcher: &GlobMatcher, pattern: &str, rel: &str, file_name: &str) -> bool {
-    if pattern.contains('/') {
-        if matcher.is_match(rel) {
-            return true;
+/// A Glob/Grep file pattern, compiled once per search. A pattern with a `/`
+/// matches the path relative to the search root (`**/x` also matches `x`
+/// at the root); one without matches the file name at any depth.
+struct PathGlob {
+    matcher: GlobMatcher,
+    /// `rest` of a `**/rest` pattern.
+    inner: Option<GlobMatcher>,
+    has_slash: bool,
+}
+
+impl PathGlob {
+    fn new(pattern: &str) -> Result<Self, ToolOutcome> {
+        let matcher = make_glob(pattern)?;
+        let has_slash = pattern.contains('/');
+        let inner = if has_slash { pattern.strip_prefix("**/").and_then(|rest| make_glob(rest).ok()) } else { None };
+        Ok(Self { matcher, inner, has_slash })
+    }
+
+    fn matches(&self, rel: &str, file_name: &str) -> bool {
+        if self.has_slash {
+            self.matcher.is_match(rel) || self.inner.as_ref().is_some_and(|inner| inner.is_match(rel))
+        } else {
+            self.matcher.is_match(file_name) || self.matcher.is_match(rel)
         }
-        if let Some(stripped) = pattern.strip_prefix("**/") {
-            let inner = make_glob(stripped).ok();
-            return inner.map(|m| m.is_match(rel)).unwrap_or(false);
-        }
-        false
-    } else {
-        matcher.is_match(file_name) || matcher.is_match(rel)
     }
 }
 
 fn should_skip_dir(name: &str) -> bool {
     SKIP_DIRS.contains(&name)
+}
+
+/// Threads a search walks and reads with: the machine's cores, up to 8.
+fn search_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
+}
+
+/// Visit every file the search tools look at under the directory `base`
+/// (ignore files honoured, build and VCS directories skipped, 40 levels at
+/// most), on several threads at once. `visit` returns false to stop.
+fn walk_files(base: &Path, visit: impl Fn(&Path) -> bool + Sync) {
+    let walker = WalkBuilder::new(base)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .parents(false)
+        .max_depth(Some(40))
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
+        })
+        .threads(search_threads())
+        .build_parallel();
+    let visit = &visit;
+    walker.run(|| {
+        Box::new(move |entry| {
+            let Ok(entry) = entry else { return WalkState::Continue };
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                return WalkState::Continue;
+            }
+            if visit(entry.path()) {
+                WalkState::Continue
+            } else {
+                WalkState::Quit
+            }
+        })
+    });
+}
+
+/// The path of `path` under `base` with `/` separators (its file name when
+/// it is not under `base`).
+fn rel_to(base: &Path, path: &Path, file_name: &str) -> String {
+    path.strip_prefix(base)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| file_name.to_string())
 }
 
 pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -686,47 +744,36 @@ pub fn glob_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     if !base.exists() {
         return not_found(ctx, &base, "Search path");
     }
-    let matcher = match make_glob(pattern) {
-        Ok(m) => m,
+    let glob = match PathGlob::new(pattern) {
+        Ok(g) => g,
         Err(outcome) => return outcome,
     };
     let mut results: Vec<String> = Vec::new();
     if base.is_file() {
         let name = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let rel = rel_display(&base.parent().unwrap_or(&ctx.cwd), &base);
-        if glob_matches(&matcher, pattern, &rel, name) {
+        if glob.matches(&rel, name) {
             results.push(rel_display(&ctx.cwd, &base));
         }
     } else {
-        let walker = WalkBuilder::new(&base)
-            .hidden(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .parents(false)
-            .max_depth(Some(40))
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
-            })
-            .build();
-        for entry in walker.filter_map(|e| e.ok()) {
-            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let path = entry.path();
+        let found = std::sync::Mutex::new(Vec::new());
+        walk_files(&base, |path| {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let rel = path
                 .strip_prefix(&base)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if glob_matches(&matcher, pattern, &rel, name) {
-                results.push(rel_display(&ctx.cwd, path));
+            if !glob.matches(&rel, name) {
+                return true;
             }
-            if results.len() >= GLOB_SCAN_CAP {
-                break;
+            let shown = rel_display(&ctx.cwd, path);
+            let mut found = found.lock().unwrap();
+            if found.len() < GLOB_SCAN_CAP {
+                found.push(shown);
             }
-        }
+            found.len() < GLOB_SCAN_CAP
+        });
+        results = found.into_inner().unwrap();
     }
     if results.is_empty() {
         let hint = if pattern.contains('/') || pattern.starts_with("**") {
@@ -847,8 +894,8 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         None => (None, false),
     };
     let glob_matcher = match glob_pattern {
-        Some(pattern) => match make_glob(pattern) {
-            Ok(m) => Some((pattern.to_string(), m)),
+        Some(pattern) => match PathGlob::new(pattern) {
+            Ok(m) => Some(m),
             Err(outcome) => return outcome,
         },
         None => None,
@@ -865,120 +912,56 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ => None,
     };
 
-    let mut files: Vec<PathBuf> = Vec::new();
-    if base.is_file() {
-        files.push(base.clone());
-    } else {
-        let walker = WalkBuilder::new(&base)
-            .hidden(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .parents(false)
-            .max_depth(Some(40))
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
-                !(entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && should_skip_dir(&name))
-            })
-            .build();
-        for entry in walker.filter_map(|e| e.ok()) {
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                files.push(entry.path().to_path_buf());
-            }
-        }
-    }
-    files.sort();
-
-    let mut entries: Vec<String> = Vec::new();
-    let mut total_count: usize = 0;
-    let mut matched_files: usize = 0;
-    'files: for path in files {
-        if entries.len() >= GREP_SCAN_CAP {
-            break;
-        }
-        let display = rel_display(&ctx.cwd, &path);
+    // Files to search, in path order, after the glob and type filters.
+    let wanted = |path: &Path| {
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let rel_to_base = path
-            .strip_prefix(&base)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| file_name.to_string());
-        if let Some((pattern, matcher)) = &glob_matcher {
-            if glob_matches(matcher, pattern, &rel_to_base, file_name) == glob_excludes {
-                continue;
+        if let Some(matcher) = &glob_matcher {
+            if matcher.matches(&rel_to(&base, path, file_name), file_name) == glob_excludes {
+                return false;
             }
         }
         if let Some(exts) = type_extensions {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
-                continue;
+                return false;
             }
         }
-        let Ok(metadata) = fs::metadata(&path) else { continue };
-        if metadata.len() > 8 * 1024 * 1024 {
+        true
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    if base.is_file() {
+        if wanted(&base) {
+            files.push(base.clone());
+        }
+    } else {
+        let found = std::sync::Mutex::new(Vec::new());
+        walk_files(&base, |path| {
+            if wanted(path) {
+                found.lock().unwrap().push(path.to_path_buf());
+            }
+            true
+        });
+        files = found.into_inner().unwrap();
+    }
+    files.sort();
+
+    let search = GrepSearch { regex: &regex, mode, multiline, show_numbers, cwd: &ctx.cwd };
+    let mut entries: Vec<String> = Vec::new();
+    let mut total_count: usize = 0;
+    let mut matched_files: usize = 0;
+    // Files are searched on several threads but taken in path order, and the
+    // search stops once the files before the frontier have filled the cap.
+    for hits in search_in_order(&files, &search) {
+        if entries.len() >= GREP_SCAN_CAP {
+            break;
+        }
+        if hits.entries.is_empty() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        if looks_binary(&bytes) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        match mode {
-            "files_with_matches" => {
-                if regex.is_match(&text) {
-                    entries.push(display);
-                    matched_files += 1;
-                }
-            }
-            "count" => {
-                let count = if multiline {
-                    regex.find_iter(&text).count()
-                } else {
-                    text.lines().filter(|line| regex.is_match(line)).count()
-                };
-                if count > 0 {
-                    total_count += count;
-                    matched_files += 1;
-                    entries.push(format!("{display}:{count}"));
-                }
-            }
-            "content" => {
-                if multiline {
-                    for m in regex.find_iter(&text) {
-                        let line_no = text[..m.start()].bytes().filter(|b| *b == b'\n').count() + 1;
-                        let matched = m.as_str().replace('\n', "\\n");
-                        let (matched, _) = clip_line(&matched, MAX_GREP_LINE_CHARS);
-                        let line = if show_numbers {
-                            format!("{display}:{line_no}: {matched}")
-                        } else {
-                            format!("{display}: {matched}")
-                        };
-                        entries.push(line);
-                        if entries.len() >= GREP_SCAN_CAP {
-                            break 'files;
-                        }
-                    }
-                } else {
-                    for (i, line) in text.lines().enumerate() {
-                        if regex.is_match(line) {
-                            let (line, _) = clip_line(line, MAX_GREP_LINE_CHARS);
-                            let line = if show_numbers {
-                                format!("{display}:{}: {line}", i + 1)
-                            } else {
-                                format!("{display}: {line}")
-                            };
-                            entries.push(line);
-                            if entries.len() >= GREP_SCAN_CAP {
-                                break 'files;
-                            }
-                        }
-                    }
-                }
-                if entries.iter().any(|e| e.starts_with(&format!("{display}:"))) {
-                    matched_files += 1;
-                }
-            }
-            _ => unreachable!(),
-        }
+        matched_files += 1;
+        total_count += hits.count;
+        let room = GREP_SCAN_CAP - entries.len();
+        entries.extend(hits.entries.into_iter().take(room));
     }
 
     let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1036,6 +1019,156 @@ pub fn grep_files(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     ToolOutcome::ok(out)
+}
+
+/// True when an inline flag group in `pattern` turns a flag off, as in
+/// `(?-m)` or `(?i-m:…)`.
+fn turns_a_flag_off(pattern: &str) -> bool {
+    pattern.match_indices("(?").any(|(at, _)| {
+        pattern[at + 2..].chars().take_while(|c| *c != ')' && *c != ':').any(|c| c == '-')
+    })
+}
+
+/// What Grep looks for in each file.
+struct GrepSearch<'a> {
+    regex: &'a regex::Regex,
+    mode: &'a str,
+    multiline: bool,
+    show_numbers: bool,
+    cwd: &'a Path,
+}
+
+/// One file's contribution to a Grep result: its entries (the file, its
+/// count, or its matching lines) and how many matches they stand for.
+#[derive(Default)]
+struct FileHits {
+    entries: Vec<String>,
+    count: usize,
+}
+
+impl GrepSearch<'_> {
+    fn search(&self, path: &Path) -> FileHits {
+        let mut hits = FileHits::default();
+        let Ok(metadata) = fs::metadata(path) else { return hits };
+        if metadata.len() > 8 * 1024 * 1024 {
+            return hits;
+        }
+        let Ok(bytes) = fs::read(path) else { return hits };
+        if looks_binary(&bytes) {
+            return hits;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if self.mode == "files_with_matches" {
+            if self.regex.is_match(&text) {
+                hits.entries.push(rel_display(self.cwd, path));
+            }
+            return hits;
+        }
+        // Most files do not match at all: one scan of the whole text says so
+        // before any line is matched on its own. That holds whenever a line
+        // that matches alone also matches inside the text; it does not for
+        // `\A`/`\z` or `^`/`$` with multi-line mode turned off inline (each
+        // line's start and end when lines are matched one by one) or for `$`
+        // before a CRLF line ending, so those go line by line.
+        let pattern = self.regex.as_str();
+        let line_local = pattern.contains("\\A")
+            || pattern.contains("\\z")
+            || turns_a_flag_off(pattern)
+            || (pattern.contains('$') && text.contains('\r'));
+        if !self.multiline && !line_local && !self.regex.is_match(&text) {
+            return hits;
+        }
+        let display = rel_display(self.cwd, path);
+        match self.mode {
+            "count" => {
+                let count = if self.multiline {
+                    self.regex.find_iter(&text).count()
+                } else {
+                    text.lines().filter(|line| self.regex.is_match(line)).count()
+                };
+                if count > 0 {
+                    hits.count = count;
+                    hits.entries.push(format!("{display}:{count}"));
+                }
+            }
+            _ => {
+                if self.multiline {
+                    for m in self.regex.find_iter(&text) {
+                        let line_no = text[..m.start()].bytes().filter(|b| *b == b'\n').count() + 1;
+                        let matched = m.as_str().replace('\n', "\\n");
+                        let (matched, _) = clip_line(&matched, MAX_GREP_LINE_CHARS);
+                        hits.entries.push(if self.show_numbers {
+                            format!("{display}:{line_no}: {matched}")
+                        } else {
+                            format!("{display}: {matched}")
+                        });
+                        if hits.entries.len() >= GREP_SCAN_CAP {
+                            break;
+                        }
+                    }
+                } else {
+                    for (i, line) in text.lines().enumerate() {
+                        if self.regex.is_match(line) {
+                            let (line, _) = clip_line(line, MAX_GREP_LINE_CHARS);
+                            hits.entries.push(if self.show_numbers {
+                                format!("{display}:{}: {line}", i + 1)
+                            } else {
+                                format!("{display}: {line}")
+                            });
+                            if hits.entries.len() >= GREP_SCAN_CAP {
+                                break;
+                            }
+                        }
+                    }
+                }
+                hits.count = hits.entries.len();
+            }
+        }
+        hits
+    }
+}
+
+/// Search `files` on several threads and return their hits in file order.
+/// Files after the point where the hits in order fill [`GREP_SCAN_CAP`]
+/// entries are not searched (the result would drop them anyway).
+fn search_in_order(files: &[PathBuf], search: &GrepSearch) -> Vec<FileHits> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Ordered {
+        slots: Vec<Option<FileHits>>,
+        /// Files `0..frontier` are searched; they hold `entries` entries.
+        frontier: usize,
+        entries: usize,
+    }
+    let next = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    let ordered = std::sync::Mutex::new(Ordered { slots: (0..files.len()).map(|_| None).collect(), frontier: 0, entries: 0 });
+    let worker = || loop {
+        if done.load(Ordering::Relaxed) {
+            return;
+        }
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(path) = files.get(index) else { return };
+        let hits = search.search(path);
+        let mut ordered = ordered.lock().unwrap();
+        ordered.slots[index] = Some(hits);
+        while let Some(Some(hits)) = ordered.slots.get(ordered.frontier) {
+            let found = hits.entries.len();
+            ordered.entries += found;
+            ordered.frontier += 1;
+        }
+        if ordered.entries >= GREP_SCAN_CAP {
+            done.store(true, Ordering::Relaxed);
+        }
+    };
+    let threads = search_threads().min(files.len().max(1));
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(worker);
+        }
+        worker();
+    });
+    let ordered = ordered.into_inner().unwrap();
+    ordered.slots.into_iter().take(ordered.frontier).map(|slot| slot.unwrap_or_default()).collect()
 }
 
 fn source_lines(source: &str) -> Vec<String> {
@@ -1347,6 +1480,55 @@ mod tests {
         // Edits were logged as episodes.
         let events = crate::memory::episodes::read_all(&dir.path().join(".meccha/memory"));
         assert!(events.iter().any(|e| e.kind == "edit" && e.text.contains("notes/lib.md")), "{events:?}");
+    }
+
+    /// Files are searched in parallel; what comes back is what a search in
+    /// path order finds, with the same counts and the same cut.
+    #[tokio::test]
+    async fn parallel_search_reads_as_a_search_in_path_order() {
+        use crate::tools::execute_tool;
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for d in 0..12 {
+            let sub = dir.path().join(format!("d{d:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..25 {
+                let name = format!("d{d:02}/f{f:02}.txt");
+                let hits = (d * 25 + f) % 3;
+                let body: String = (0..4).map(|i| if i < hits { format!("needle {i}\r\n") } else { "hay\r\n".to_string() }).collect();
+                std::fs::write(dir.path().join(&name), format!("hay\r\n{body}")).unwrap();
+                for i in 0..hits {
+                    expected.push(format!("{name}:{}: needle {i}", i + 2));
+                }
+            }
+        }
+        let ctx = test_context(dir.path());
+        let content = execute_tool(&ctx, "Grep", &json!({"pattern": "needle", "output_mode": "content", "head_limit": 5000})).await;
+        let lines: Vec<&str> = content.output.lines().filter(|l| l.contains(": needle")).collect();
+        assert_eq!(lines, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        // `$` before a CRLF line ending still matches (the line is trimmed).
+        let anchored = execute_tool(&ctx, "Grep", &json!({"pattern": "needle 1$", "output_mode": "count"})).await;
+        let counted: usize = anchored.output.lines().filter_map(|l| l.rsplit(':').next()?.trim().parse::<usize>().ok()).sum();
+        assert_eq!(counted, expected.iter().filter(|l| l.ends_with("needle 1")).count(), "{}", anchored.output);
+        let first = execute_tool(&ctx, "Grep", &json!({"pattern": "needle", "output_mode": "content", "head_limit": 7})).await;
+        assert!(first.output.starts_with(&expected[..7].join("\n")), "{}", first.output);
+        let files = execute_tool(&ctx, "Grep", &json!({"pattern": "needle"})).await;
+        let listed: Vec<&str> = files.output.lines().filter(|l| l.ends_with(".txt")).collect();
+        let mut with_hits: Vec<String> = expected.iter().map(|l| l.split(':').next().unwrap().to_string()).collect();
+        with_hits.dedup();
+        assert_eq!(listed.len(), with_hits.len(), "{}", files.output);
+        // Globs with a directory part match the path below the search root.
+        let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "**/d03/*.txt"})).await;
+        assert_eq!(glob.output.lines().filter(|l| l.contains("d03/f")).count(), 25, "{}", glob.output);
+        let glob = execute_tool(&ctx, "Glob", &json!({"pattern": "d1*/f0[0-1].txt"})).await;
+        assert_eq!(glob.output.lines().filter(|l| l.ends_with(".txt")).count(), 4, "{}", glob.output);
+        // A file whose first line does not match still has its later lines
+        // found when `^` is turned back to the text's start inline.
+        assert!(turns_a_flag_off("(?-m)^needle") && turns_a_flag_off("(?i-m:x)") && !turns_a_flag_off("(?i)a-b"));
+        let inline = execute_tool(&ctx, "Grep", &json!({"pattern": "(?-m)^needle", "output_mode": "content", "head_limit": 5000})).await;
+        assert_eq!(inline.output.lines().filter(|l| l.contains(": needle")).count(), expected.len(), "{}", inline.output);
+        let typed = execute_tool(&ctx, "Grep", &json!({"pattern": "needle", "glob": "**/d00/*.txt", "output_mode": "count"})).await;
+        assert!(typed.output.lines().all(|l| !l.contains(".txt") || l.starts_with("d00/")), "{}", typed.output);
     }
 
     #[tokio::test]

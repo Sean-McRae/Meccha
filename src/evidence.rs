@@ -904,6 +904,158 @@ pub fn protected_kind(path: &Path) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
+// Citations written inside structured replies
+// ---------------------------------------------------------------------------
+
+/// A citation as a model writes it in a structured reply (an adviser's
+/// claim, an advocate's prediction, a reviewer's finding): a backticked
+/// command, `path:line "quote"`, `url <u> "quote"` or `call <id>`. The
+/// harness confirms it before anyone relies on it (see [`check_file_cite`]
+/// and `org::readout::verify`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cited {
+    File { path: String, line: Option<usize>, quote: Option<String> },
+    Command(String),
+    Url { url: String, quote: String },
+    Call(String),
+}
+
+impl Cited {
+    pub fn label(&self) -> String {
+        match self {
+            Cited::File { path, line, quote } => format!(
+                "{path}{}{}",
+                line.map(|l| format!(":{l}")).unwrap_or_default(),
+                quote.as_deref().map(|q| format!(" {}", quote_untrusted(&clip(q, 80)))).unwrap_or_default()
+            ),
+            Cited::Command(c) => format!("`{}`", clip(c, 120)),
+            Cited::Url { url, quote } => format!("{url} {}", quote_untrusted(&clip(quote, 80))),
+            Cited::Call(id) => format!("call {id}"),
+        }
+    }
+}
+
+fn first_backticked(text: &str) -> Option<String> {
+    let start = text.find('`')?;
+    let rest = &text[start + 1..];
+    let end = rest.find('`')?;
+    Some(rest[..end].trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn first_quoted(text: &str) -> Option<(String, String)> {
+    let start = text.find(['"', '“'])?;
+    let open = text[start..].chars().next()?;
+    let close = if open == '“' { '”' } else { '"' };
+    let body_start = start + open.len_utf8();
+    let end = text[body_start..].find(close)? + body_start;
+    let quote = text[body_start..end].trim().to_string();
+    let outside = format!("{} {}", &text[..start], &text[end + close.len_utf8()..]);
+    Some((quote, outside.trim().to_string())).filter(|(q, _)| !q.is_empty())
+}
+
+fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let t = text.trim_start();
+    let head = t.get(..word.len())?;
+    let rest = &t[word.len()..];
+    (head.eq_ignore_ascii_case(word) && (rest.is_empty() || rest.starts_with([' ', ':', '=']))).then(|| rest.trim_start_matches([' ', ':', '=']).trim())
+}
+
+fn split_path_line(token: &str) -> (String, Option<usize>) {
+    let token = token.trim().trim_matches(['(', ')', ',', ';']);
+    if let Some((path, tail)) = token.rsplit_once(':') {
+        let first = tail.split(['-', ',']).next().unwrap_or("");
+        if let Ok(line) = first.parse::<usize>() {
+            return (path.to_string(), Some(line));
+        }
+    }
+    (token.to_string(), None)
+}
+
+fn looks_like_path(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains(char::is_whitespace)
+        && (token.contains('/') || token.contains('.'))
+        && token.chars().all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '~'))
+}
+
+/// Read one citation from free text (see [`Cited`]); `None` when it names
+/// nothing the harness could check.
+pub fn parse_cited(text: &str) -> Option<Cited> {
+    let t = text.trim().trim_matches(['[', ']']).trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t == "-" {
+        return None;
+    }
+    if let Some(rest) = strip_word(t, "call") {
+        let id = rest.split_whitespace().next()?.trim_matches('`').to_string();
+        return Some(Cited::Call(id));
+    }
+    if let Some(inner) = first_backticked(t) {
+        // `src/a.rs:12` is a place, not a command.
+        if looks_like_path(&inner) {
+            let (path, line) = split_path_line(&inner);
+            let quote = first_quoted(&t.replace(&format!("`{inner}`"), "")).map(|(q, _)| q);
+            return Some(Cited::File { path, line, quote });
+        }
+        return Some(Cited::Command(inner));
+    }
+    if let Some(rest) = strip_word(t, "command").or_else(|| strip_word(t, "cmd")) {
+        return (!rest.is_empty()).then(|| Cited::Command(rest.to_string()));
+    }
+    let (quote, head) = match first_quoted(t) {
+        Some((q, outside)) => (Some(q), outside),
+        None => (None, t.to_string()),
+    };
+    let head = strip_word(&head, "url").map(str::to_string).unwrap_or(head);
+    let token = head.split_whitespace().next().unwrap_or("").to_string();
+    if token.starts_with("http://") || token.starts_with("https://") {
+        return quote.map(|quote| Cited::Url { url: token, quote });
+    }
+    let head = strip_word(&head, "file").or_else(|| strip_word(&head, "path")).map(str::to_string).unwrap_or(head);
+    let token = head.split_whitespace().next().unwrap_or("");
+    let (path, line) = split_path_line(token);
+    if !looks_like_path(&path) {
+        return None;
+    }
+    Some(Cited::File { path, line, quote })
+}
+
+/// Confirm a file citation: the file exists, the line (when given) exists,
+/// and the quote (when given) is in the file, within three lines of the
+/// cited line. Returns the file's evidence, or why it does not hold.
+pub fn check_file_cite(cwd: &Path, path: &str, line: Option<usize>, quote: Option<&str>) -> Result<Evidence, String> {
+    let resolved = resolve_path(cwd, path);
+    let bytes = std::fs::read(&resolved).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if let Some(l) = line {
+        if l == 0 || l > lines.len() {
+            return Err(format!("{path} has {} lines, not {l}", lines.len()));
+        }
+    }
+    if let Some(q) = quote.map(normalize_ws).filter(|q| !q.is_empty()) {
+        let window = match line {
+            Some(l) => lines[l.saturating_sub(4)..(l + 3).min(lines.len())].join("\n"),
+            None => text.to_string(),
+        };
+        if !normalize_ws(&window).contains(&q) {
+            return Err(format!("the quoted text is not in {path}{}", line.map(|l| format!(" near line {l}")).unwrap_or_default()));
+        }
+    }
+    Ok(Evidence::File { path: resolved.display().to_string(), sha256: sha256_hex(&bytes) })
+}
+
+/// Evidence for a command the harness itself ran.
+pub fn harness_command(observation: &Observation) -> Evidence {
+    Evidence::Command {
+        command: observation.command.clone().unwrap_or_default(),
+        exit_code: observation.exit_code,
+        excerpt: tail_excerpt(&observation.excerpt, 300),
+        call_id: observation.call_id.clone(),
+        by_harness: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
 
@@ -1220,5 +1372,24 @@ mod tests {
         ] {
             assert_eq!(protected_kind(Path::new(path)), kind, "{path}");
         }
+    }
+
+    #[test]
+    fn citations_in_structured_replies_parse_and_check_against_the_workspace() {
+        assert_eq!(parse_cited("`cargo test -q`"), Some(Cited::Command("cargo test -q".into())));
+        assert_eq!(parse_cited("src/a.rs:12 \"let x = 1\""), Some(Cited::File { path: "src/a.rs".into(), line: Some(12), quote: Some("let x = 1".into()) }));
+        assert_eq!(parse_cited("`src/a.rs:3`"), Some(Cited::File { path: "src/a.rs".into(), line: Some(3), quote: None }));
+        assert_eq!(parse_cited("file README.md"), Some(Cited::File { path: "README.md".into(), line: None, quote: None }));
+        assert_eq!(parse_cited("https://example.com/doc \"exact words\""), Some(Cited::Url { url: "https://example.com/doc".into(), quote: "exact words".into() }));
+        assert_eq!(parse_cited("https://example.com/doc"), None, "a URL needs a verbatim quote");
+        assert_eq!(parse_cited("call toolu_7"), Some(Cited::Call("toolu_7".into())));
+        assert_eq!(parse_cited("none"), None);
+        assert_eq!(parse_cited("because I think so"), None);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        assert!(check_file_cite(dir.path(), "a.rs", Some(2), Some("let x = 1;")).is_ok());
+        assert!(check_file_cite(dir.path(), "a.rs", Some(9), None).unwrap_err().contains("3 lines"));
+        assert!(check_file_cite(dir.path(), "a.rs", Some(1), Some("let y")).unwrap_err().contains("not in a.rs"));
+        assert!(check_file_cite(dir.path(), "missing.rs", None, None).is_err());
     }
 }

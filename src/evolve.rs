@@ -4,60 +4,131 @@ use crate::provider::{ChatRequest, Message};
 use crate::runtime::Runtime;
 use crate::sessions::transcript_for_summary;
 use crate::tools::truncate_text;
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lesson {
     pub lesson: String,
+    /// When it was recorded (RFC 3339; day precision for migrated rows).
     pub created_at: String,
 }
 
+/// The legacy lessons file. Lessons now live in typed memory
+/// ([`feedback_path`]); an old file is migrated on first use.
 pub fn lessons_path(cwd: &Path) -> PathBuf {
     cwd.join(".meccha/lessons.jsonl")
+}
+
+/// The user's lessons: a `type: feedback` note in project memory. It loads
+/// through the memory view (newest `memory.viewFeedback` rows, under the
+/// index cap), is searchable, and is an ordinary file to edit.
+pub fn feedback_path(cwd: &Path) -> PathBuf {
+    crate::memory::project_root(cwd).join("notes/feedback.md")
 }
 
 pub fn skills_root(cwd: &Path) -> PathBuf {
     cwd.join(".meccha/skills")
 }
 
-/// Append a durable lesson. It is loaded into future sessions' memory.
+const FEEDBACK_HEADER: &str = "---\ndescription: Lessons the user gave (# or /learn); follow unless the user overrides them\ntype: feedback\n---\n# Lessons from the user\n\n";
+
+/// One lesson row: `- text (YYYY-MM-DD)`.
+fn lesson_row(lesson: &Lesson) -> String {
+    let day = lesson.created_at.get(..10).unwrap_or("");
+    let text = lesson.lesson.replace('\n', " ");
+    if day.is_empty() { format!("- {text}\n") } else { format!("- {text} ({day})\n") }
+}
+
+fn parse_row(line: &str) -> Option<Lesson> {
+    let row = line.trim().strip_prefix("- ")?.trim();
+    if row.is_empty() {
+        return None;
+    }
+    let dated = row.len() > 12 && row.ends_with(')') && row.as_bytes()[row.len() - 12] == b'(' && chrono::NaiveDate::parse_from_str(&row[row.len() - 11..row.len() - 1], "%Y-%m-%d").is_ok();
+    Some(if dated {
+        Lesson { lesson: row[..row.len() - 12].trim_end().to_string(), created_at: format!("{}T00:00:00Z", &row[row.len() - 11..row.len() - 1]) }
+    } else {
+        Lesson { lesson: row.to_string(), created_at: String::new() }
+    })
+}
+
+fn append_rows(cwd: &Path, rows: &str) -> Result<()> {
+    let path = feedback_path(cwd);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut text = if existing.trim().is_empty() { FEEDBACK_HEADER.to_string() } else { existing };
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(rows);
+    fs::write(&path, text)?;
+    crate::context::exclude_private_dir_from_git(cwd);
+    Ok(())
+}
+
+/// Move lessons from the legacy `.meccha/lessons.jsonl` into the feedback
+/// note, once: the old file is renamed `lessons.jsonl.migrated`. Returns
+/// how many moved.
+pub fn migrate_lessons(cwd: &Path) -> Result<usize> {
+    let legacy = lessons_path(cwd);
+    let Ok(text) = fs::read_to_string(&legacy) else {
+        return Ok(0);
+    };
+    let have = load_feedback(cwd);
+    let mut rows = String::new();
+    let mut moved = 0;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lesson = serde_json::from_str::<Lesson>(line).unwrap_or_else(|_| Lesson { lesson: line.to_string(), created_at: String::new() });
+        if lesson.lesson.trim().is_empty() || have.iter().any(|h| h.lesson == lesson.lesson.trim()) {
+            continue;
+        }
+        rows.push_str(&lesson_row(&Lesson { lesson: lesson.lesson.trim().to_string(), ..lesson }));
+        moved += 1;
+    }
+    if moved > 0 {
+        append_rows(cwd, &rows)?;
+    }
+    fs::rename(&legacy, legacy.with_extension("jsonl.migrated"))?;
+    Ok(moved)
+}
+
+fn load_feedback(cwd: &Path) -> Vec<Lesson> {
+    let Ok(text) = fs::read_to_string(feedback_path(cwd)) else {
+        return Vec::new();
+    };
+    let (_, body) = crate::memory::notes::parse_frontmatter(&text);
+    body.lines().filter_map(parse_row).collect()
+}
+
+/// Record a durable lesson. It loads into future sessions' memory view.
 pub fn record_lesson(cwd: &Path, lesson: &str) -> Result<Lesson> {
     let lesson = lesson.trim();
     if lesson.is_empty() {
         return Err(anyhow!("lesson must not be empty"));
     }
-    let path = lessons_path(cwd);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let entry = Lesson {
-        lesson: lesson.to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-    };
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    writeln!(file, "{}", serde_json::to_string(&entry)?)?;
-    crate::context::exclude_private_dir_from_git(cwd);
+    let _ = migrate_lessons(cwd);
+    let entry = Lesson { lesson: lesson.replace('\n', " "), created_at: chrono::Utc::now().to_rfc3339() };
+    append_rows(cwd, &lesson_row(&entry))?;
     Ok(entry)
 }
 
-/// Remove one lesson (matched by text and time) from the lessons file.
+/// Remove one lesson (matched by text and day) from the feedback note.
 /// Returns false when it was not there.
 pub fn remove_lesson(cwd: &Path, lesson: &Lesson) -> Result<bool> {
-    let path = lessons_path(cwd);
+    let path = feedback_path(cwd);
     let Ok(text) = fs::read_to_string(&path) else {
         return Ok(false);
     };
+    let day = |l: &Lesson| l.created_at.get(..10).unwrap_or("").to_string();
     let mut removed = false;
     let mut kept = String::new();
     for line in text.lines() {
-        let matches = !removed
-            && serde_json::from_str::<Lesson>(line)
-                .map(|l| l.lesson == lesson.lesson && l.created_at == lesson.created_at)
-                .unwrap_or(false);
+        let matches = !removed && parse_row(line).is_some_and(|l| l.lesson == lesson.lesson && day(&l) == day(lesson));
         if matches {
             removed = true;
         } else {
@@ -71,14 +142,10 @@ pub fn remove_lesson(cwd: &Path, lesson: &Lesson) -> Result<bool> {
     Ok(removed)
 }
 
+/// The user's lessons, oldest first (migrating a legacy file first).
 pub fn load_lessons(cwd: &Path) -> Vec<Lesson> {
-    let path = lessons_path(cwd);
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Lesson>(line).ok())
-        .collect()
+    let _ = migrate_lessons(cwd);
+    load_feedback(cwd)
 }
 
 pub fn sanitize_skill_name(raw: &str) -> String {
@@ -194,18 +261,6 @@ pub async fn propose_skill(
     Ok((final_name, markdown))
 }
 
-pub fn save_skill(cwd: &Path, name: &str, markdown: &str) -> Result<PathBuf> {
-    let name = sanitize_skill_name(name);
-    if name.is_empty() {
-        return Err(anyhow!("skill name is empty after sanitizing"));
-    }
-    let dir = skills_root(cwd).join(&name);
-    fs::create_dir_all(&dir).with_context(|| format!("creating skill directory {}", dir.display()))?;
-    let path = dir.join("SKILL.md");
-    fs::write(&path, format!("{}\n", markdown.trim())).with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +273,31 @@ mod tests {
         let lessons = load_lessons(dir.path());
         assert_eq!(lessons.len(), 1);
         assert!(lessons[0].lesson.contains("cargo check"));
+        let note = fs::read_to_string(feedback_path(dir.path())).unwrap();
+        assert!(note.contains("type: feedback") && note.contains("- Run cargo check before tests. (20"), "{note}");
+        assert!(remove_lesson(dir.path(), &lessons[0]).unwrap());
+        assert!(load_lessons(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn legacy_lessons_move_into_typed_memory_and_load_through_the_view() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join(".meccha")).unwrap();
+        let rows: String = (0..40).map(|i| format!("{{\"lesson\":\"lesson number {i}\",\"created_at\":\"2026-11-{:02}T10:00:00Z\"}}\n", i % 28 + 1)).collect();
+        fs::write(lessons_path(cwd), rows).unwrap();
+        assert_eq!(migrate_lessons(cwd).unwrap(), 40);
+        assert!(!lessons_path(cwd).exists() && cwd.join(".meccha/lessons.jsonl.migrated").exists());
+        assert_eq!(migrate_lessons(cwd).unwrap(), 0, "once");
+        let lessons = load_lessons(cwd);
+        assert_eq!(lessons.len(), 40);
+        assert_eq!(lessons[3].created_at, "2026-11-04T00:00:00Z");
+        let limits = crate::memory::MemorySettings::default().limits();
+        let view = crate::memory::view::render(&crate::memory::project_root(cwd), crate::memory::Scope::Project, &limits, chrono::Utc::now()).unwrap();
+        assert!(view.contains("### Lessons from the user (notes/feedback.md"), "{view}");
+        assert!(view.contains("- lesson number 39 (2026-11-12)") && !view.contains("- lesson number 9 ("), "newest {} only: {view}", limits.view_feedback);
+        assert!(view.contains("… 10 older lessons"), "{view}");
+        assert!(!view.contains("Notes not in the index"), "the feedback note is not listed again: {view}");
     }
 
     #[test]

@@ -373,7 +373,14 @@ pub fn resolve_profile(settings: &ToolSettings, model: &str) -> Profile {
             merged.merge(profile);
         }
     }
-    Profile { kind: ProfileKind::parse(merged.default_set.as_deref()), load: merged.load, defer: merged.deferred, enable: settings.enable.clone(), script_mode: merged.script_mode }
+    Profile {
+        kind: ProfileKind::parse(merged.default_set.as_deref()),
+        chosen: merged.default_set.is_some(),
+        load: merged.load,
+        defer: merged.deferred,
+        enable: settings.enable.clone(),
+        script_mode: merged.script_mode,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,6 +416,16 @@ const LEAN_CORE: &[&str] = &[
     "EnterPlanMode", "ExitPlanMode", "Wait", "Board",
 ];
 
+/// Most of the context window the up-front tool schemas may take, in
+/// percent, before an unchosen `standard` set gives way to `lean` (the
+/// share at which Claude Code starts deferring tools to its tool search).
+const TOOL_BUDGET_PERCENT: usize = 10;
+
+/// Rough token count of a tool's schema as the model receives it.
+fn schema_tokens(def: &ToolDef) -> usize {
+    (def.name.len() + def.description.len() + def.input_schema.to_string().len()) / 4
+}
+
 /// Never deferred: without them nothing else can be found or used.
 const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
 
@@ -416,6 +433,9 @@ const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
 #[derive(Clone, Debug)]
 pub struct Profile {
     pub kind: ProfileKind,
+    /// Whether a model table or the user named the set (`defaultSet`); if
+    /// not, a small window may switch `standard` to `lean`.
+    pub chosen: bool,
     pub load: Vec<String>,
     pub defer: Vec<String>,
     pub enable: Vec<String>,
@@ -479,9 +499,17 @@ fn catalog_line(def: &ToolDef) -> String {
 /// The tool list for one model request: every tool the profile loads up
 /// front plus the deferred ones ToolSearch loaded, with the deferred
 /// catalog appended to ToolSearch's description (fixed for the profile, so
-/// the cached prompt never changes because of it).
-pub fn offered_defs(all: Vec<ToolDef>, tools: &ToolSettings, model: &str, loaded: &HashSet<String>, sandboxed: bool) -> Vec<ToolDef> {
-    let profile = tools.resolve(model);
+/// the cached prompt never changes because of it). When nobody chose the
+/// set and the standard one would take more than [`TOOL_BUDGET_PERCENT`]
+/// of `context_window`, the lean set is used instead.
+pub fn offered_defs(all: Vec<ToolDef>, tools: &ToolSettings, model: &str, loaded: &HashSet<String>, sandboxed: bool, context_window: usize) -> Vec<ToolDef> {
+    let mut profile = tools.resolve(model);
+    if !profile.chosen && profile.kind == ProfileKind::Standard && context_window > 0 {
+        let up_front: usize = all.iter().filter(|d| profile.offered(&d.name) && !profile.deferred(&d.name)).map(schema_tokens).sum();
+        if up_front * 100 > context_window * TOOL_BUDGET_PERCENT {
+            profile.kind = ProfileKind::Lean;
+        }
+    }
     let mut catalog: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for mut def in all {
@@ -706,7 +734,7 @@ mod tests {
     #[test]
     fn standard_profile_keeps_the_usual_tools_and_defers_the_new_ones() {
         let settings = ToolSettings::default();
-        let offered = offered_defs(defs(), &settings, "any-model", &HashSet::new(), false);
+        let offered = offered_defs(defs(), &settings, "any-model", &HashSet::new(), false, 200_000);
         let names: Vec<&str> = offered.iter().map(|d| d.name.as_str()).collect();
         for core in ["Read", "Edit", "Bash", "MultiEdit", "NotebookEdit", "TaskCreate", "ToolSearch"] {
             assert!(names.contains(&core), "{core} missing from {names:?}");
@@ -723,9 +751,9 @@ mod tests {
     #[test]
     fn loading_a_deferred_tool_adds_it_and_keeps_the_catalog_stable() {
         let settings = ToolSettings::default();
-        let before = offered_defs(defs(), &settings, "m", &HashSet::new(), false);
+        let before = offered_defs(defs(), &settings, "m", &HashSet::new(), false, 200_000);
         let loaded: HashSet<String> = ["Terminal".to_string()].into();
-        let after = offered_defs(defs(), &settings, "m", &loaded, false);
+        let after = offered_defs(defs(), &settings, "m", &loaded, false, 200_000);
         assert!(after.iter().any(|d| d.name == "Terminal"));
         let desc = |v: &[ToolDef]| v.iter().find(|d| d.name == "ToolSearch").unwrap().description.clone();
         assert_eq!(desc(&before), desc(&after), "the catalog must not change when a tool loads");
@@ -743,7 +771,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let names = |model: &str| -> Vec<String> { offered_defs(defs(), &settings, model, &HashSet::new(), false).into_iter().map(|d| d.name).collect() };
+        let names = |model: &str| -> Vec<String> { offered_defs(defs(), &settings, model, &HashSet::new(), false, 200_000).into_iter().map(|d| d.name).collect() };
         let lean = names("my-TINY-model");
         assert!(lean.contains(&"Read".to_string()) && lean.contains(&"Bash".to_string()));
         assert!(!lean.contains(&"MultiEdit".to_string()) && !lean.contains(&"TaskCreate".to_string()), "{lean:?}");
@@ -753,7 +781,7 @@ mod tests {
         let coder = names("coder-7b");
         assert!(coder.contains(&"Script".to_string()) && !coder.contains(&"Terminal".to_string()), "{coder:?}");
         // Computer is enabled, so it is in the catalog.
-        let all = offered_defs(defs(), &settings, "other", &HashSet::new(), false);
+        let all = offered_defs(defs(), &settings, "other", &HashSet::new(), false, 200_000);
         assert!(all.iter().find(|d| d.name == "ToolSearch").unwrap().description.contains("Computer — desktop"));
     }
 
@@ -762,7 +790,7 @@ mod tests {
         // A model table says code mode for one family and lean for another.
         register_model_profile("registry-test-coder-*", ToolProfile { script_mode: Some(true), ..ToolProfile::default() });
         register_model_profile("registry-test-small-*", ToolProfile { default_set: Some("lean".into()), deferred: vec!["Edit".into()], ..ToolProfile::default() });
-        let names = |settings: &ToolSettings, model: &str| -> Vec<String> { offered_defs(defs(), settings, model, &HashSet::new(), false).into_iter().map(|d| d.name).collect() };
+        let names = |settings: &ToolSettings, model: &str| -> Vec<String> { offered_defs(defs(), settings, model, &HashSet::new(), false, 200_000).into_iter().map(|d| d.name).collect() };
         let none = ToolSettings::default();
         assert!(names(&none, "registry-test-coder-1").contains(&"Script".to_string()));
         assert!(!names(&none, "other-model").contains(&"Script".to_string()), "deferred elsewhere");
@@ -771,7 +799,7 @@ mod tests {
         // The user's settings win over the table.
         let user: ToolSettings = serde_json::from_value(json!({"scriptMode": false, "models": {"registry-test-small-*": {"load": ["Edit"]}}})).unwrap();
         assert!(!names(&user, "registry-test-coder-1").contains(&"Script".to_string()), "code mode off hides Script");
-        let search = offered_defs(defs(), &user, "registry-test-coder-1", &HashSet::new(), false).into_iter().find(|d| d.name == "ToolSearch").unwrap();
+        let search = offered_defs(defs(), &user, "registry-test-coder-1", &HashSet::new(), false, 200_000).into_iter().find(|d| d.name == "ToolSearch").unwrap();
         assert!(!search.description.contains("Script —"), "and drops it from the catalog");
         assert!(names(&user, "registry-test-small-3b").contains(&"Edit".to_string()));
         // The settings shape round-trips with the same keys.
@@ -787,15 +815,15 @@ mod tests {
         let mut all = defs();
         all.push(heavy.clone());
         let settings = ToolSettings::default();
-        let offered = offered_defs(all.clone(), &settings, "m", &HashSet::new(), false);
+        let offered = offered_defs(all.clone(), &settings, "m", &HashSet::new(), false, 200_000);
         assert!(!offered.iter().any(|d| d.name == "RegistryTestHeavy"));
         let search_desc = &offered.iter().find(|d| d.name == "ToolSearch").unwrap().description;
         assert_eq!(search_desc.matches("RegistryTestHeavy — A heavy tool for tests.").count(), 1, "{search_desc}");
         let loaded: HashSet<String> = ["RegistryTestHeavy".to_string()].into();
-        assert!(offered_defs(all.clone(), &settings, "m", &loaded, false).iter().any(|d| d.name == "RegistryTestHeavy"));
+        assert!(offered_defs(all.clone(), &settings, "m", &loaded, false, 200_000).iter().any(|d| d.name == "RegistryTestHeavy"));
         // A profile's load wins over the registration.
         let load: ToolSettings = serde_json::from_value(json!({"load": ["RegistryTestHeavy"]})).unwrap();
-        assert!(offered_defs(all.clone(), &load, "m", &HashSet::new(), false).iter().any(|d| d.name == "RegistryTestHeavy"));
+        assert!(offered_defs(all.clone(), &load, "m", &HashSet::new(), false, 200_000).iter().any(|d| d.name == "RegistryTestHeavy"));
         // ToolSearch ranking: exact select first, then name and description words.
         let found = search(all.clone(), "select:RegistryTestHeavy,Terminal", 5);
         let mut top: Vec<&str> = found.iter().take(2).map(|d| d.name.as_str()).collect();
@@ -826,6 +854,21 @@ mod tests {
         assert_eq!(l("BestOf", json!({"n": 3, "prompt": "fix the flaky test"})), ("Best of 3".into(), "fix the flaky test".into()));
         assert_eq!(l("Computer", json!({"action": "click", "x": 10, "y": 20})).1, "click · 10, 20");
         assert!(label("Read", &json!({})).is_none());
+    }
+
+    #[test]
+    fn a_small_window_gets_the_lean_set_unless_a_set_was_chosen() {
+        let names = |settings: &ToolSettings, window: usize| -> Vec<String> { offered_defs(defs(), settings, "registry-window-model", &HashSet::new(), false, window).into_iter().map(|d| d.name).collect() };
+        let default = ToolSettings::default();
+        let roomy = names(&default, 200_000);
+        let tiny = names(&default, 8_000);
+        assert!(roomy.iter().any(|n| n == "TaskCreate") && !tiny.iter().any(|n| n == "TaskCreate"), "{tiny:?}");
+        assert!(["Read", "Bash", "Edit", "ToolSearch"].iter().all(|n| tiny.iter().any(|t| t == n)), "{tiny:?}");
+        let chosen = ToolSettings { base: ToolProfile { default_set: Some("standard".into()), ..ToolProfile::default() }, ..ToolSettings::default() };
+        assert_eq!(names(&chosen, 8_000), roomy);
+        assert_eq!(names(&default, 0), roomy, "an unknown window changes nothing");
+        let size = |window: usize| -> usize { offered_defs(defs(), &default, "registry-window-model", &HashSet::new(), false, window).iter().map(schema_tokens).sum() };
+        eprintln!("tool list: standard ~{} tokens, lean ~{} tokens", size(200_000), size(8_000));
     }
 
     #[test]

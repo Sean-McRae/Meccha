@@ -98,24 +98,80 @@ pub fn session_file(cwd: &Path, id: &str) -> PathBuf {
     project_sessions_dir(cwd).join(format!("{id}.jsonl"))
 }
 
-/// Stream a session log line by line: memory holds one line plus the live
-/// history (a compaction snapshot resets it), never the whole file.
-fn parse_records(path: &Path) -> Result<(SessionMeta, Vec<Message>, Option<String>, Option<String>)> {
+/// Visit each line of a log, trimmed, with its index. Lines are read into one
+/// reused buffer; a line that is not UTF-8 is skipped.
+fn for_each_line(path: &Path, mut visit: impl FnMut(usize, &str)) -> Result<()> {
     use std::io::BufRead as _;
     let file = fs::File::open(path).with_context(|| format!("reading session {}", path.display()))?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
+    let mut buf = Vec::new();
+    let mut index = 0usize;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            visit(index, line.trim());
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Index of the last snapshot line of a log: the history it holds replaced
+/// every message before it.
+fn last_snapshot_line(path: &Path) -> Result<Option<usize>> {
+    let mut last = None;
+    for_each_line(path, |index, line| {
+        if line.starts_with(SNAPSHOT_PREFIX) {
+            last = Some(index);
+        }
+    })?;
+    Ok(last)
+}
+
+type ParsedSession = (SessionMeta, Vec<Message>, Option<String>, Option<String>);
+
+/// Stream a session log line by line: memory holds one line plus the live
+/// history (a compaction snapshot resets it), never the whole file. Messages
+/// a later snapshot replaced are never parsed, so loading a long-running
+/// session costs its live history, not its whole log.
+fn parse_records(path: &Path) -> Result<ParsedSession> {
+    if let Some(snapshot) = last_snapshot_line(path)? {
+        if let Some(parsed) = parse_records_from(path, Some(snapshot))? {
+            return Ok(parsed);
+        }
+        // That snapshot is unreadable (cut off when the process died):
+        // read the log in full, so the snapshot before it still counts.
+    }
+    Ok(parse_records_from(path, None)?.expect("a full parse never stops early"))
+}
+
+/// Parse a session log, skipping the message and snapshot lines before line
+/// `skip_to` (a snapshot). `None` when that snapshot does not parse.
+fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<ParsedSession>> {
     let mut meta: Option<SessionMeta> = None;
     let mut messages = Vec::new();
     let mut title: Option<String> = None;
     let mut summary: Option<String> = None;
-    for line in std::io::BufReader::new(file).lines() {
-        let Ok(line) = line else { continue };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    let mut snapshot_unreadable = false;
+    for_each_line(path, |index, line| {
+        if line.is_empty() || snapshot_unreadable {
+            return;
+        }
+        let replaced = skip_to.is_some_and(|at| index < at);
+        if replaced && (line.starts_with(MESSAGE_PREFIX) || line.starts_with(SNAPSHOT_PREFIX)) {
+            return;
         }
         let record: SessionRecord = match serde_json::from_str(line) {
             Ok(record) => record,
-            Err(_) => continue,
+            Err(_) => {
+                snapshot_unreadable = skip_to == Some(index);
+                return;
+            }
         };
         match record {
             SessionRecord::Meta { meta: m } => {
@@ -128,12 +184,47 @@ fn parse_records(path: &Path) -> Result<(SessionMeta, Vec<Message>, Option<Strin
             SessionRecord::Summary { summary: s } => summary = Some(s),
             SessionRecord::Snapshot { messages: snapshot } => messages = snapshot,
         }
+    })?;
+    if snapshot_unreadable {
+        return Ok(None);
     }
     let mut meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     if let Some(t) = &title {
         meta.title = Some(t.clone());
     }
-    Ok((meta, messages, title, summary))
+    Ok(Some((meta, messages, title, summary)))
+}
+
+/// The record lines `append_record` writes, serialized from borrowed data
+/// (the same JSON as [`SessionRecord`], without copying the history).
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum RecordRef<'a> {
+    #[serde(rename = "message")]
+    Message { message: &'a Message, timestamp: String },
+    #[serde(rename = "snapshot")]
+    Snapshot { messages: &'a [Message] },
+}
+
+/// Append a message record to a subagent's log.
+pub fn append_log_message(path: &Path, message: &Message) -> Result<()> {
+    append_line(path, &RecordRef::Message { message, timestamp: Utc::now().to_rfc3339() })
+}
+
+/// Append a snapshot (the whole live history) to a subagent's log.
+pub fn append_log_snapshot(path: &Path, messages: &[Message]) -> Result<()> {
+    append_line(path, &RecordRef::Snapshot { messages })
+}
+
+fn append_line(path: &Path, record: &impl Serialize) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&line)?;
+    Ok(())
 }
 
 /// Append-only message log of a subagent (no metadata record): message and
@@ -152,17 +243,29 @@ pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
 /// The live history in a message log (streamed; a snapshot resets it), with
 /// calls that never got a result closed.
 pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
-    use std::io::BufRead as _;
-    let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut messages = Vec::new();
-    for line in std::io::BufReader::new(file).lines() {
-        let Ok(line) = line else { continue };
-        match serde_json::from_str::<SessionRecord>(line.trim()) {
-            Ok(SessionRecord::Message { message, .. }) => messages.push(message),
-            Ok(SessionRecord::Snapshot { messages: snapshot }) => messages = snapshot,
-            _ => {}
-        }
-    }
+    let read = |skip_to: Option<usize>| -> Result<Option<Vec<Message>>> {
+        let mut messages = Vec::new();
+        let mut snapshot_unreadable = false;
+        for_each_line(path, |index, line| {
+            if snapshot_unreadable || (skip_to.is_some_and(|at| index < at) && (line.starts_with(MESSAGE_PREFIX) || line.starts_with(SNAPSHOT_PREFIX))) {
+                return;
+            }
+            match serde_json::from_str::<SessionRecord>(line) {
+                Ok(SessionRecord::Message { message, .. }) => messages.push(message),
+                Ok(SessionRecord::Snapshot { messages: snapshot }) => messages = snapshot,
+                Ok(_) => {}
+                Err(_) => snapshot_unreadable = skip_to == Some(index),
+            }
+        })?;
+        Ok((!snapshot_unreadable).then_some(messages))
+    };
+    let mut messages = match last_snapshot_line(path)? {
+        Some(at) => match read(Some(at))? {
+            Some(messages) => messages,
+            None => read(None)?.unwrap_or_default(),
+        },
+        None => read(None)?.unwrap_or_default(),
+    };
     close_dangling_tool_calls(&mut messages);
     Ok(messages)
 }
@@ -179,15 +282,15 @@ const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
 const SNAPSHOT_PREFIX: &str = "{\"type\":\"snapshot\"";
 
 fn scan_session(path: &Path) -> Result<SessionScan> {
-    use std::io::BufRead as _;
-    let file = fs::File::open(path).with_context(|| format!("reading session {}", path.display()))?;
     let mut meta: Option<SessionMeta> = None;
     let mut title: Option<String> = None;
     let mut derived: Option<String> = None;
+    // Messages since the last snapshot, and that snapshot's line: only the
+    // last one decides the count, so earlier ones are never parsed.
     let mut count = 0usize;
-    for line in std::io::BufReader::new(file).lines() {
-        let Ok(line) = line else { continue };
-        let line = line.trim();
+    let mut snapshot: Option<String> = None;
+    let mut every_snapshot_counted = None;
+    for_each_line(path, |_, line| {
         if line.starts_with(MESSAGE_PREFIX) {
             count += 1;
             if derived.is_none() && line.contains("\"role\":\"user\"") {
@@ -198,23 +301,56 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
                     }
                 }
             }
-            continue;
+            return;
         }
         if line.starts_with(SNAPSHOT_PREFIX) {
-            if let Ok(SessionRecord::Snapshot { messages }) = serde_json::from_str(line) {
-                count = messages.len();
-            }
-            continue;
+            snapshot = Some(line.to_string());
+            count = 0;
+            return;
         }
         match serde_json::from_str::<SessionRecord>(line) {
             Ok(SessionRecord::Meta { meta: m }) if meta.is_none() => meta = Some(m),
             Ok(SessionRecord::Title { title: t }) => title = Some(t),
             _ => {}
         }
+    })?;
+    if let Some(line) = snapshot {
+        match snapshot_len(&line) {
+            Some(len) => count += len,
+            // Unreadable (cut off): count as the full scan would, where an
+            // unreadable snapshot changes nothing.
+            None => every_snapshot_counted = Some(count_messages_in_full(path)?),
+        }
     }
+    let count = every_snapshot_counted.unwrap_or(count);
     let meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     let title = title.or_else(|| meta.title.clone()).or(derived);
     Ok(SessionScan { meta, title, message_count: count })
+}
+
+/// How many messages a snapshot line holds, without building them.
+fn snapshot_len(line: &str) -> Option<usize> {
+    #[derive(Deserialize)]
+    struct Snapshot {
+        messages: Vec<serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<Snapshot>(line).ok().map(|s| s.messages.len())
+}
+
+/// The live message count with every snapshot read in order (a snapshot
+/// that does not parse leaves the count as it was).
+fn count_messages_in_full(path: &Path) -> Result<usize> {
+    let mut count = 0usize;
+    for_each_line(path, |_, line| {
+        if line.starts_with(MESSAGE_PREFIX) {
+            count += 1;
+        } else if line.starts_with(SNAPSHOT_PREFIX) {
+            if let Some(len) = snapshot_len(line) {
+                count = len;
+            }
+        }
+    })?;
+    Ok(count)
 }
 
 fn derive_title(messages: &[Message]) -> String {
@@ -366,11 +502,8 @@ impl SessionStore {
     }
 
     pub fn append_message(&mut self, message: &Message) -> Result<()> {
-        let record = SessionRecord::Message {
-            message: message.clone(),
-            timestamp: now_iso(),
-        };
-        self.append_record(&record)?;
+        append_line(&self.path, &RecordRef::Message { message, timestamp: now_iso() })
+            .with_context(|| format!("opening session {}", self.path.display()))?;
         self.meta.updated_at = now_iso();
         Ok(())
     }
@@ -394,9 +527,8 @@ impl SessionStore {
     }
 
     pub fn save_snapshot(&mut self, messages: &[Message]) -> Result<()> {
-        self.append_record(&SessionRecord::Snapshot {
-            messages: messages.to_vec(),
-        })
+        append_line(&self.path, &RecordRef::Snapshot { messages })
+            .with_context(|| format!("opening session {}", self.path.display()))
     }
 
     fn append_record(&self, record: &SessionRecord) -> Result<()> {
@@ -784,6 +916,54 @@ mod tests {
         assert_eq!(messages[2].text(), "next");
         assert_eq!(prompt_timeline(&store.path).len(), 2);
         let _ = fs::remove_dir_all(project_sessions_dir(cwd));
+    }
+
+    #[test]
+    fn loading_starts_at_the_last_snapshot_and_survives_a_cut_off_one() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path();
+        let mut store = SessionStore::create(cwd, "m", Some("snap-1".into()), None, None).unwrap();
+        store.append_message(&Message::user_text("Original task")).unwrap();
+        store.append_message(&Message::assistant_text("old reply")).unwrap();
+        store.save_snapshot(&[Message::user_text("summary"), Message::assistant_text("tail")]).unwrap();
+        store.append_message(&Message::user_text("after the snapshot")).unwrap();
+        let (_, messages) = SessionStore::open(cwd, "snap-1").unwrap();
+        assert_eq!(messages.iter().map(|m| m.text()).collect::<Vec<_>>(), ["summary", "tail", "after the snapshot"]);
+        assert_eq!(list_sessions(Some(cwd)).unwrap()[0].message_count, 3);
+
+        // A process killed mid-write leaves a snapshot cut off: it changes
+        // nothing, and the snapshot before it still counts.
+        let mut file = OpenOptions::new().append(true).open(&store.path).unwrap();
+        writeln!(file, "{{\"type\":\"snapshot\",\"messages\":[{{\"role\":\"user\",\"cont").unwrap();
+        drop(file);
+        store.append_message(&Message::assistant_text("last")).unwrap();
+        let (_, messages) = SessionStore::open(cwd, "snap-1").unwrap();
+        assert_eq!(messages.iter().map(|m| m.text()).collect::<Vec<_>>(), ["summary", "tail", "after the snapshot", "last"]);
+        assert_eq!(list_sessions(Some(cwd)).unwrap()[0].message_count, 4);
+        assert_eq!(list_sessions(Some(cwd)).unwrap()[0].title, "Original task");
+        let _ = fs::remove_dir_all(project_sessions_dir(cwd));
+    }
+
+    #[test]
+    fn borrowed_records_are_written_as_session_records() {
+        let message = Message::assistant_text("hi");
+        let borrowed = serde_json::to_string(&RecordRef::Message { message: &message, timestamp: "t".into() }).unwrap();
+        let owned = serde_json::to_string(&SessionRecord::Message { message: message.clone(), timestamp: "t".into() }).unwrap();
+        assert_eq!(borrowed, owned);
+        assert!(borrowed.starts_with(MESSAGE_PREFIX));
+        let history = vec![Message::user_text("a"), message];
+        let borrowed = serde_json::to_string(&RecordRef::Snapshot { messages: &history }).unwrap();
+        let owned = serde_json::to_string(&SessionRecord::Snapshot { messages: history.clone() }).unwrap();
+        assert_eq!(borrowed, owned);
+        assert!(borrowed.starts_with(SNAPSHOT_PREFIX));
+
+        let dir = tempdir().unwrap();
+        let log = dir.path().join(SUBAGENT_LOG);
+        append_log_message(&log, &Message::user_text("old")).unwrap();
+        append_log_snapshot(&log, &history).unwrap();
+        append_log_message(&log, &Message::user_text("new")).unwrap();
+        let read = read_message_log(&log).unwrap();
+        assert_eq!(read.iter().map(|m| m.text()).collect::<Vec<_>>(), ["a", "hi", "new"]);
     }
 
     fn tool_use(id: &str) -> Message {

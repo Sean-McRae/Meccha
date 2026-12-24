@@ -193,11 +193,14 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
         "Read" | "Glob" | "Grep" | "BashOutput" | "WebFetch" | "WebSearch" | "TodoWrite" | "TaskCreate"
         | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskStop" | "AgentWait" | "Wait" | "GoalUpdate" | "Skill" | "ToolSearch" | "EnterPlanMode"
         | "ExitPlanMode" | "AskUserQuestion" | "ListMcpResourcesTool" | "ReadMcpResourceTool"
-        // Memory writes only Meccha's own registers under .meccha/memory/.
-        | "MemorySearch" | "Memory"
+        // Memory writes only Meccha's own registers under .meccha/memory/;
+        // FieldNotes only its notes under the global memory directory.
+        | "MemorySearch" | "Memory" | "History" | "CodeMap" | "FieldNotes"
         // The organization's own board; every call its workers make is
         // checked on its own.
-        | "Board" => true,
+        | "Board"
+        // A question to a configured model, with no tools.
+        | "Consult" => true,
         "Agent" => {
             let agent = input
                 .get("subagent_type")
@@ -1140,6 +1143,17 @@ const NO_PREFIX_TOOLS: &[&str] = &[
     "git", "awk", "sed",
 ];
 
+/// Shell keywords and builtins that start a segment without naming a
+/// program (`for i in …; do …; done`, `if …; then …; fi`, `exit 1`): a
+/// prefix built from them would read "for do echo, done and for i
+/// commands" and grant nothing anyone meant, so only the exact command can
+/// be granted.
+const SHELL_WORDS: &[&str] = &[
+    "for", "while", "until", "if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "select", "function",
+    "{", "}", "!", "[[", "]]", "[", "test", "exit", "return", "break", "continue", "export", "unset", "set",
+    "shift", "trap", "wait", "local", "declare", "typeset", "readonly", "let", "alias", "builtin", "command",
+];
+
 /// Subcommands that run another named program or script: the prefix keeps
 /// the name after them too (`npm run build`, `uv run pytest`).
 const RUNNER_SUBCOMMANDS: &[&str] = &["run", "exec", "x", "dlx", "run-script"];
@@ -1221,6 +1235,9 @@ pub fn command_prefix(words: &[String], cwd: &Path) -> Option<String> {
                 && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
         })?;
         return Some(format!("{program} -m {module}"));
+    }
+    if SHELL_WORDS.contains(&program) {
+        return None;
     }
     let base = program.rsplit('/').next().unwrap_or(program);
     let required = SUBCOMMAND_REQUIRED.contains(&base);
@@ -1675,6 +1692,11 @@ mod tests {
             "make > log.txt",
             "cat $(which x)",
             "xargs make",
+            // Loops, conditionals and builtins name no program to grant.
+            "for i in 1 2 3; do echo scanning $i; sleep 1; done",
+            "echo building; echo 'error' >&2; exit 101",
+            "if make; then echo ok; fi",
+            "while true; do make; done",
         ] {
             assert!(matches!(grant(exact), SessionGrant::Exact { .. }), "{exact}");
         }

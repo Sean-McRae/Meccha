@@ -43,8 +43,15 @@ pub struct MockServer {
 pub type Router = Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<Reply> + Send>>>>;
 
 fn is_summary_request(body: &Value) -> bool {
-    body.get("tools").is_none()
-        && body.get("system").and_then(|v| v.as_str()).map(|s| s.contains("handoff notes")).unwrap_or(false)
+    let flattened = body.get("tools").is_none()
+        && body.get("system").and_then(|v| v.as_str()).map(|s| s.contains("handoff notes")).unwrap_or(false);
+    // A cache-sharing summary request: the history plus the instruction.
+    let shared = body["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .map(|m| m.to_string().contains(crate::compaction::COMPACTION_OPEN))
+        .unwrap_or(false);
+    flattened || shared
 }
 
 fn sse(event: &Value) -> String {

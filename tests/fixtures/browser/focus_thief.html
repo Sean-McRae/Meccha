@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>focus thief host</title>
+<style>body { margin: 0; background: #111; color: #eee; font: 14px monospace; } #log { padding: 8px; }</style>
+<div id="log">0</div>
+<iframe id="ad" src="thief_inner.html" width="200" height="60" style="position:absolute;left:10px;top:40px"></iframe>
+<script>
+  // A game-style frame (keys sampled once per animation frame from a state map
+  // filled by window-level listeners) that also hosts a nested "ad" iframe
+  // which keeps grabbing keyboard focus -- the shape of a real emulator page
+  // whose ads swallow every key press. The press count lands in #log so an
+  // isolated-world /js{frame_id} read can see it.
+  const down = {};
+  let seen = 0;
+  window.addEventListener('keydown', (e) => { if (e.isTrusted) down[e.key] = true; }, true);
+  window.addEventListener('keyup', (e) => { if (e.isTrusted) down[e.key] = false; }, true);
+  let wasDown = false;
+  function tick() {
+    const now = !!down['z'];
+    if (now && !wasDown) { seen++; document.getElementById('log').textContent = String(seen); }
+    wasDown = now;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>

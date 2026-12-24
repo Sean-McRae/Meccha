@@ -93,7 +93,7 @@ fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
 /// open in `$VISUAL`/`$EDITOR`; lessons can be removed.
 fn memory_command(agent: &mut Agent, color: bool) {
     let cwd = agent.runtime.cwd.clone();
-    let lessons_file = evolve::lessons_path(&cwd);
+    let lessons_file = evolve::feedback_path(&cwd);
     let lessons = evolve::load_lessons(&cwd);
     // What loaded at startup, plus project files created since (by /init or
     // the model); those load from the next session.
@@ -150,7 +150,7 @@ fn memory_command(agent: &mut Agent, color: bool) {
         MemoryEntry::Lesson(lesson) => {
             let text = lesson.lesson.trim().to_string();
             let confirm = vec![
-                ("Yes, forget it".to_string(), "Removed from .meccha/lessons.jsonl".to_string()),
+                ("Yes, forget it".to_string(), "Removed from .meccha/memory/notes/feedback.md".to_string()),
                 ("No, keep it".to_string(), String::new()),
             ];
             let question = format!("Forget \"{}\"?", shorten(&text, 60));
@@ -163,7 +163,9 @@ fn memory_command(agent: &mut Agent, color: bool) {
                     // loaded at start are `- text` rows under "Learned
                     // lessons"; ones added since are `- Learned lesson: text`.
                     let added = format!("\n- Learned lesson: {text}\n");
-                    let loaded = format!("\n- {text}\n");
+                    let day = lesson.created_at.get(..10).unwrap_or("");
+                    let dated = format!("\n- {text} ({day})\n");
+                    let loaded = if agent.system_prompt.contains(&dated) { dated } else { format!("\n- {text}\n") };
                     agent.system_prompt = if agent.system_prompt.contains(&added) {
                         agent.system_prompt.replacen(&added, "\n", 1)
                     } else {
@@ -235,12 +237,13 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("search <words>", "Search notes and registers"),
     ("consolidate", "Merge learnings from this session"),
     ("inbox", "Memory proposals from subagents"),
+    ("adopt <skill>", "Adopt a learned-skill proposal"),
 ];
 
 /// `/tasks` subcommands.
 pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a background command")];
 
-/// `/memory [index|open|search <words>|consolidate|inbox]`.
+/// `/memory [index|open|search <words>|consolidate|inbox|adopt <skill>]`.
 async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
     use crate::memory;
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
@@ -275,12 +278,23 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 return;
             }
             let corpus = memory::search::Corpus::for_project(&cwd, &config_dir);
-            out_memory_text(&memory::search::search(&corpus, rest, None, 10), color);
+            let found = memory::search::search(&corpus, rest, None, 10);
+            if found.starts_with("No memory matches") {
+                // The tool's wording is for the model; the REPL's empty
+                // state is one muted line.
+                out_note(&format!("No memory matches \"{rest}\" · try other words, or /memory index for what is kept"), color);
+            } else {
+                out_memory_text(&found, color);
+            }
         }
         "consolidate" => {
-            out_note("Consolidating memory…", color);
             let model = agent.model.clone();
-            match memory::consolidate::run(&agent.tool_context(), &model).await {
+            let ctx = agent.tool_context();
+            let Some(outcome) = with_live_row("Consolidating memory…", memory::consolidate::run(&ctx, &model), color).await else {
+                out_note("Consolidation cancelled · memory unchanged", color);
+                return;
+            };
+            match outcome {
                 Ok(report) if report.skipped.is_some() && report.merged.merged == 0 => {
                     out_note("Nothing new to consolidate · learnings come only from corrections and fixed failures", color);
                 }
@@ -299,6 +313,21 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_note("The inbox is empty · subagents' memory proposals land here", color);
             } else {
                 out_memory_text(&text, color);
+            }
+        }
+        "adopt" => {
+            if rest.is_empty() {
+                let pending = memory::skills::pending_lines(&cwd);
+                if pending.is_empty() {
+                    out_note("No learned-skill proposals · /evolve proposes one after a fixed failure", color);
+                } else {
+                    out_memory_text(&format!("Learned-skill proposals:\n{}", pending.join("\n")), color);
+                }
+                return;
+            }
+            match memory::skills::adopt(&cwd, rest, true) {
+                Ok(path) => out_ok(&format!("Adopted {} · loads next session", nice_path(&path, &cwd)), color),
+                Err(err) => out_err(&format!("Could not adopt it: {err:#}"), color),
             }
         }
         _ => out_usage(&subcommand_usage("/memory", MEMORY_SUBCOMMANDS), color),
@@ -733,17 +762,15 @@ fn usage_line(usage: &crate::provider::Usage, pricing: Option<&crate::config::Pr
 
 /// `/compact` with a live `✻ Compacting conversation… (12s)` row; Esc
 /// cancels and leaves the history untouched.
-async fn compact_with_spinner(agent: &mut Agent, color: bool) {
-    let before = agent.messages.len();
-    if before <= 2 {
-        out_note("Conversation is too short to compact", color);
-        return;
-    }
+/// Run a slow command step under a live `✻ Label… (12s · esc to cancel)`
+/// row that is erased when it ends (never left in scrollback). `None` when
+/// Esc cancelled it.
+async fn with_live_row<T>(label: &str, work: impl std::future::Future<Output = T>, color: bool) -> Option<T> {
     let input = crate::input::TurnInput::start(false);
     let session = input.as_ref().map(|input| input.session());
     let started = std::time::Instant::now();
     let outcome = {
-        let mut run = Box::pin(agent.compact_now(&None));
+        let mut run = Box::pin(work);
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
         let mut frame = 0usize;
         let interrupted = async {
@@ -764,7 +791,7 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
                     let line = format!(
                         "{} {} {}",
                         theme::paint_hex(theme::BRAND, glyph, color),
-                        theme::paint_hex(theme::BRAND, "Compacting conversation…", color),
+                        theme::paint_hex(theme::BRAND, label, color),
                         theme::paint_hex(theme::MUTED, &format!("({secs}s · esc to cancel)"), color)
                     );
                     if crate::input::set_bottom_line(Some(line)) {
@@ -776,6 +803,16 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
     };
     crate::input::clear_bottom_line();
     drop(input);
+    outcome
+}
+
+async fn compact_with_spinner(agent: &mut Agent, color: bool) {
+    let before = agent.messages.len();
+    if before <= 2 {
+        out_note("Conversation is too short to compact", color);
+        return;
+    }
+    let outcome = with_live_row("Compacting conversation…", agent.compact_now(&None), color).await;
     match outcome {
         None => out_note("Compaction cancelled · history unchanged", color),
         Some(Ok(message)) if message.contains("too short") => out_note(message.trim().trim_end_matches('.'), color),
@@ -1217,10 +1254,7 @@ pub(crate) async fn handle_slash(
             if args.trim().is_empty() {
                 out_usage("/research <question>", color);
             } else {
-                let prompt = format!(
-                    "Research this question thoroughly and return a concise, evidence-based report:\n{}\n\nMethod:\n- Break the question into 2-4 focused sub-questions.\n- Use WebSearch to find sources; prefer primary sources (papers, official docs, original data).\n- Use WebFetch to read the most relevant pages directly. Use the researcher Agent when isolated web research would keep context clean.\n- Cross-check key claims across independent sources when possible.\n- Cite every external claim inline with its URL. Never invent sources, titles, dates, numbers, or quotes.\n- If a search backend fails or returns weak results, retry with simpler terms or fetch known authoritative URLs (for example arXiv, Wikipedia, or official documentation).\n- Separate established evidence from inference and open questions.\n\nReturn: a short summary, key findings grouped by theme, caveats/open questions, and a numbered Sources list with URLs.",
-                    args.trim()
-                );
+                let prompt = research_command_prompt(agent.runtime.loaded.skills.get("research"), args.trim());
                 run_one_interactive_turn(agent, &prompt, verbose, color).await;
             }
         }
@@ -1277,6 +1311,7 @@ pub(crate) async fn handle_slash(
             }
         }
         "compact" => compact_with_spinner(agent, color).await,
+        "polish" => polish_command(agent, args, color).await?,
         "swarm" | "parallel" => swarm_command(agent, args, color).await?,
         "theme" | "appearance" | "background" | "bg" => {
             let trimmed = args.trim();
@@ -1392,7 +1427,9 @@ pub(crate) async fn handle_slash(
                             theme::paint_hex(theme::MUTED, "(custom)", color)
                         )
                     };
-                    (String::new(), name, d.description.lines().next().unwrap_or("").to_string())
+                    // The first sentence, as `meccha agents` shows it: a
+                    // whole phrase instead of one cut off mid-word.
+                    (String::new(), name, theme::first_sentence(&d.description))
                 })
                 .collect();
             out_list(&rows, color);
@@ -1832,26 +1869,35 @@ pub(crate) async fn handle_slash(
                 agent
                     .system_prompt
                     .push_str(&format!("\n- Learned lesson: {}\n", args.trim()));
-                out_ok("Remembered · saved to .meccha/lessons.jsonl", color);
+                out_ok("Remembered · saved to .meccha/memory/notes/feedback.md", color);
             }
         }
         "evolve" => {
+            // A learned skill rests on verified outcomes of this session: a
+            // failing command that later passed, or a verified criterion.
+            let mut evidence = crate::memory::skills::session_evidence(&agent.runtime.cwd, &agent.session_id);
+            if let Some(mission) = agent.state.mission.lock().unwrap().as_ref() {
+                evidence.extend(mission.criteria.iter().filter(|c| c.is_met()).map(|c| format!("criterion:{}", c.id)));
+            }
             if agent.messages.len() < 2 {
                 out_note("Nothing to learn from yet · finish a task first", color);
+            } else if evidence.is_empty() {
+                out_note("Nothing verified to learn from yet · a skill needs a failing command that later passed, or a verified criterion", color);
             } else {
                 out_note("Deriving a reusable skill from this session…", color);
                 let name = if args.trim().is_empty() { None } else { Some(args.trim()) };
                 match evolve::propose_skill(&agent.runtime, &agent.messages, name).await {
                     Ok((skill_name, markdown)) => {
-                        match evolve::save_skill(&agent.runtime.cwd, &skill_name, &markdown) {
+                        let trust = agent.state.memory.trust();
+                        match crate::memory::skills::propose(&agent.runtime.cwd, &skill_name, &markdown, &evidence, trust) {
                             Ok(path) => out_ok(
                                 &format!(
-                                    "Saved skill {skill_name} to {} · loads next session",
+                                    "Proposed skill {skill_name} in {} · /memory adopt {skill_name} to use it",
                                     nice_path(&path, &agent.runtime.cwd)
                                 ),
                                 color,
                             ),
-                            Err(err) => out_err(&format!("Could not save skill: {err:#}"), color),
+                            Err(err) => out_err(&format!("Could not save the skill proposal: {err:#}"), color),
                         }
                     }
                     Err(err) => out_err(&format!("Could not generate skill: {err:#}"), color),
@@ -1903,9 +1949,30 @@ pub(crate) async fn handle_slash(
     Ok(false)
 }
 
+
+/// The turn `/research <question>` runs: the research playbook (built in,
+/// or a `research` skill file that replaces it) applied to the question.
+pub(crate) fn research_command_prompt(skill: Option<&crate::context::Skill>, question: &str) -> String {
+    let playbook = skill.map(|s| format!("{}\n\n", skill_invocation_prompt(s, question))).unwrap_or_default();
+    format!(
+        "{playbook}Research this question and return a concise, evidence-based report:\n{question}\n\nUse as much of the research playbook as the question needs: a factual lookup takes a few searches, an open or novel question gets the literature map and, where it can be tested here, an experiment. Split broad questions into 2-4 sub-questions (researcher subagents in the background for independent parts). Prefer primary sources, read the best ones directly with WebFetch, and cross-check key claims. Never invent sources, titles, dates, numbers, or quotes.\n\nReturn: a short answer, key findings grouped by theme (each as claim — \"short verbatim quote\" — URL, from pages you fetched), where prior work left off and the most promising next steps, caveats and open questions, and a numbered Sources list. Record durable domain knowledge with FieldNotes."
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_research_runs_the_built_in_playbook_on_the_question() {
+        let skills = crate::context::builtin_skills(std::path::Path::new("/cfg"));
+        let prompt = research_command_prompt(skills.iter().find(|s| s.name == "research"), "How do V8 JIT bugs get found?");
+        assert!(prompt.starts_with("<skill_content name=\"research\">"), "{prompt}");
+        assert!(prompt.contains("## 4. Replicate, then extend") && prompt.contains("/cfg/skills/<name>/SKILL.md"));
+        assert!(!prompt.contains("Base directory"), "a built-in skill has no directory on disk");
+        assert!(prompt.contains("How do V8 JIT bugs get found?") && prompt.contains("where prior work left off"));
+        // Without the skill (replaced and then removed) the question still runs.
+        assert!(research_command_prompt(None, "q").starts_with("Research this question"));
+    }
 
     #[test]
     fn revert_messages_are_parsed_and_deduped() {
@@ -2072,7 +2139,7 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
 }
 
 /// The text of the last answer: the newest assistant message with text.
-fn last_answer(agent: &Agent) -> Option<String> {
+pub(crate) fn last_answer(agent: &Agent) -> Option<String> {
     agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
         let text: Vec<&str> = message
             .content

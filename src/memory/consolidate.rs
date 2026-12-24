@@ -81,7 +81,7 @@ pub fn candidates(root: &Path) -> Vec<(Event, Vec<Event>)> {
     out
 }
 
-const SYSTEM: &str = "You extract durable learnings for a coding agent's long-term memory. Use only the verified outcomes given: a user message reacting to the agent's work (a correction or redirection), or a command that went from failing to passing. A learning is a rule or fact that will still matter in later sessions: a project convention, a command that works, a pitfall and its fix, a user preference. Skip one-off details, guesses, and anything already in the existing learnings. Reply with at most 3 lines, each `- <learning> [ep:<id>]` citing the outcome events it rests on, or exactly NONE.";
+const SYSTEM: &str = "You extract durable learnings for a coding agent's long-term memory. Use only the verified outcomes given: a user message reacting to the agent's work (a correction or redirection), or a command that went from failing to passing. A learning is a rule or fact that will still matter in later sessions: a project convention, a command that works, a pitfall and its fix, a user preference. Skip one-off details, guesses, anything already in the existing learnings, and anything derivable from the code, the git history or the project's instruction files (MECCHA.md, AGENTS.md): memory holds only what reading the repository would not tell. Reply with at most 3 lines, each `- <learning> [ep:<id>]` citing the outcome events it rests on, or exactly NONE.";
 
 fn excerpt(event: &Event) -> String {
     format!("[ep:{}] {} · {}", event.id, event.kind, crate::tools::truncate_text(event.text.trim(), 700).replace('\n', " ⏎ "))
@@ -138,10 +138,15 @@ where
             event.trust = Trust::Trusted;
             episodes::append(ctx, event);
         }
+        super::tool::log_merge(ctx, &report.merged, registers::MERGE_RULE);
     }
     let found = candidates(&root);
     if found.is_empty() {
         report.skipped = Some("nothing new to consolidate".to_string());
+        return Ok(report);
+    }
+    if ctx.runtime.loaded.settings.memory.limits().disable_on_external_context && ctx.state.memory.tainted() {
+        report.skipped = Some("web or third-party content entered this session (memory.disableOnExternalContext)".to_string());
         return Ok(report);
     }
     let ids: BTreeSet<String> = found.iter().map(|(e, _)| e.id.clone()).collect();
@@ -163,11 +168,16 @@ where
     let reply = complete(SYSTEM.to_string(), crate::tools::truncate_text(&user, 40_000)).await?;
     let known: Vec<String> = existing.iter().map(|l| normalize(l.split(" (").next().unwrap_or(l))).collect();
     let untrusted_ids: BTreeSet<String> = found.iter().filter(|(e, _)| e.trust == Trust::Untrusted).map(|(e, _)| e.id.clone()).collect();
+    let instructions = instruction_text(&ctx.cwd);
     let mut fresh: Vec<(String, Vec<String>)> = Vec::new();
     for (text, cited) in parse_learnings(&reply, &ids) {
         let key = normalize(&text);
         let numbered = |l: &String| l.split_once(": ").map(|(_, t)| normalize(t)).unwrap_or_default();
         if known.iter().any(|k| *k == key) || existing.iter().any(|l| numbered(l).starts_with(&key)) {
+            continue;
+        }
+        // Already in an instruction file: the repository says it.
+        if !key.is_empty() && instructions.contains(&key) {
             continue;
         }
         fresh.push((text, cited));
@@ -186,6 +196,23 @@ where
     super::write_atomic(&root.join(MARKER), &serde_json::to_string_pretty(&marker)?)?;
     episodes::append(ctx, Event::new("consolidation", report.summary()));
     Ok(report)
+}
+
+/// MECCHA.md and AGENTS.md from the working directory up to the project
+/// root (and `.meccha/MECCHA.md`), normalized for substring checks.
+fn instruction_text(cwd: &Path) -> String {
+    let mut out = String::new();
+    for dir in cwd.ancestors() {
+        for name in ["MECCHA.md", "AGENTS.md", ".meccha/MECCHA.md", "MECCHA.local.md"] {
+            if let Some(text) = super::read(&dir.join(name)) {
+                out.push_str(&normalize(&text));
+            }
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    out
 }
 
 fn write_learnings(root: &Path, fresh: &[(String, Vec<String>)], existing: &[String], untrusted: &BTreeSet<String>) -> Result<()> {
@@ -313,6 +340,27 @@ mod tests {
         let again = run_with(&ctx, call("NONE")).await.unwrap();
         assert!(again.skipped.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn learnings_the_instruction_files_already_state_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "# Agents\n\nRun the suite with `cargo nextest run`, never plain cargo test.\n").unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let fail = crate::tools::ToolOutcome::err("error: 3 tests failed\n\nExit code: 101");
+        crate::memory::observe_tool(&ctx, "Bash", &serde_json::json!({"command": "cargo nextest run"}), &fail);
+        let pass = crate::tools::ToolOutcome::ok("all passed\n\nExit code: 0");
+        crate::memory::observe_tool(&ctx, "Bash", &serde_json::json!({"command": "cargo nextest run"}), &pass);
+        let root = project_root(dir.path());
+        let id = episodes::read_all(&root).into_iter().find(|e| e.kind == "fail_to_pass").unwrap().id;
+        let reply = format!("- Run the suite with cargo nextest run [ep:{id}]\n- The flaky test needs RUST_TEST_THREADS=1 [ep:{id}]");
+        let report = run_with(&ctx, |system: String, _u: String| {
+            assert!(system.contains("derivable from the code"));
+            async move { Ok(reply) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.learnings, vec!["The flaky test needs RUST_TEST_THREADS=1".to_string()], "{report:?}");
     }
 
     #[test]
