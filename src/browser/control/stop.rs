@@ -54,6 +54,11 @@ pub async fn kill_session_bounded(state: &Arc<DaemonState>, timeout: f64) {
         );
     }
     let kill = async {
+        // browser-use's `session.kill()` dispatches BrowserStopEvent first
+        // (WP6 writes the HAR there).
+        for h in state.ext::<Wiring>().on_stop() {
+            h(state.clone()).await;
+        }
         inst.shutdown().await?;
         state.browser.shutdown().await
     };

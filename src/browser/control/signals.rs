@@ -154,7 +154,6 @@ pub fn log_latency(path: &Path, endpoint: &str, action: Option<&str>, total_ms: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::launch::LaunchConfig;
 
     #[test]
     fn digest_is_sorted_python_json_and_truncated() {

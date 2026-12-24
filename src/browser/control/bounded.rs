@@ -8,7 +8,7 @@
 //! routes aiohttp's HTML 500 (see [`unbounded`]). A panic counts the same.
 
 use super::super::daemon_state::DaemonState;
-use super::super::dispatch::{Body, Request, Response};
+use super::super::dispatch::{handler, Body, Handler, Request, Response};
 use super::super::pyfmt::{py_float, py_round};
 use super::super::traits::ActionError;
 use super::act::dead_browser_note;
@@ -43,23 +43,63 @@ pub(crate) fn env_f64(name: &str, default: f64) -> f64 {
 
 /// What a handler returns where its Pyris original raised `e`.
 pub fn raised(e: impl Into<ActionError>) -> Response {
+    raised_as(e, false)
+}
+
+/// [`raised`], with the package's own verdict that the browser is gone
+/// (WP6 knows it from the error's kind, not only from its text).
+pub fn raised_as(e: impl Into<ActionError>, browser_dead: bool) -> Response {
     let e = e.into();
     Response::json(
         500,
-        json!({"ok": false, RAISED_KEY: {"type": e.type_name, "message": e.message}}),
+        json!({"ok": false, RAISED_KEY: {"type": e.type_name, "message": e.message, "browser_dead": browser_dead}}),
     )
 }
 
 /// The exception a [`raised`] response carries.
 pub fn raised_error(resp: &Response) -> Option<ActionError> {
+    raised_parts(resp).map(|(e, _)| e)
+}
+
+/// The exception a [`raised`] response carries, and whether it was flagged
+/// as a dead browser.
+pub fn raised_parts(resp: &Response) -> Option<(ActionError, bool)> {
     if resp.status != 500 {
         return None;
     }
-    let v = resp.json_value()?.get(RAISED_KEY)?;
-    Some(ActionError::new(
-        v.get("type").and_then(Value::as_str).unwrap_or("Exception"),
-        v.get("message").and_then(Value::as_str).unwrap_or(""),
+    let v = resp.json_value()?.get(RAISED_KEY)?.clone();
+    Some((
+        ActionError::new(
+            v.get("type").and_then(Value::as_str).unwrap_or("Exception"),
+            v.get("message").and_then(Value::as_str).unwrap_or(""),
+        ),
+        v.get("browser_dead").and_then(Value::as_bool).unwrap_or(false),
     ))
+}
+
+/// A package route that returns `Result<Response, exception>` (WP6's
+/// `ReadHandler`) as a plain handler for [`super::wrap_routes`]: an `Err` is
+/// [`raised_as`], which `bounded_read` turns into Pyris's 500.
+pub fn raising(h: crate::browser::net::ReadHandler) -> Handler {
+    handler(move |st: Arc<DaemonState>, req: Request| {
+        let h = h.clone();
+        async move {
+            match h(st, req).await {
+                Ok(resp) => resp,
+                Err(e) => raised_as(ActionError::new(e.type_name.clone(), e.message.clone()), e.browser_dead),
+            }
+        }
+    })
+}
+
+/// [`bounded_read`] around a package route on its own (outside
+/// [`super::wrap_routes`]), for a package that installs itself.
+pub fn bounded_route(h: crate::browser::net::ReadHandler) -> Handler {
+    let inner = raising(h);
+    handler(move |st: Arc<DaemonState>, req: Request| {
+        let inner = inner.clone();
+        async move { bounded_read(st, req, move |st, req| Box::pin(async move { inner(st, req).await })).await }
+    })
 }
 
 /// A bound in seconds as a sleep: `None` for no bound (`inf`, `nan`).
@@ -98,8 +138,20 @@ pub(crate) async fn run_bounded<T: Send + 'static>(
     })
 }
 
-/// pyris: `_best_effort_stop_loading` (WP4's implementation, shared).
-pub use crate::browser::capture::best_effort_stop_loading;
+/// pyris: `_best_effort_stop_loading`: `Page.stopLoading` then
+/// `Runtime.terminateExecution` on the focused tab, each bounded at 5 s,
+/// never failing.
+pub async fn best_effort_stop_loading(state: &DaemonState) {
+    let Some(inst) = state.instance() else {
+        return;
+    };
+    let five = Duration::from_secs(5);
+    let Ok(Ok(page)) = tokio::time::timeout(five, inst.focused_page()).await else {
+        return;
+    };
+    let _ = page.send_timeout("Page.stopLoading", json!({}), five).await;
+    let _ = page.send_timeout("Runtime.terminateExecution", json!({}), five).await;
+}
 
 /// The 504 body (`{t:.0f}` rounds half to even; the dashes are U+2014).
 pub fn timeout_body(method: &str, path: &str, t: f64) -> Value {
@@ -114,13 +166,20 @@ pub fn timeout_body(method: &str, path: &str, t: f64) -> Value {
                 assuming one retry must succeed. Pass ?timeout=N if the page is merely slow.")})
 }
 
-/// The 500 body for an exception in a read (with the dead-browser note).
-pub fn failure_body(state: &DaemonState, method: &str, path: &str, e: &ActionError) -> Value {
+/// The 500 body for an exception in a read (with the dead-browser note,
+/// when the error reads as one or the package flagged it `dead`).
+pub fn failure_body(state: &DaemonState, method: &str, path: &str, e: &ActionError, dead: bool) -> Value {
     let error = e.to_string();
     let mut out = json!({"ok": false, "error": error,
         "message": format!("{method} {path} failed: {error}. A stop_loading was issued automatically in \
                             case the browser session was left in a bad state; retry now.")});
-    if let Some(note) = dead_browser_note(state, &error) {
+    let note = if dead {
+        state.session.lock().unwrap().browser_dead = true;
+        Some(crate::browser::capture::DEAD_BROWSER_NOTE)
+    } else {
+        dead_browser_note(state, &error)
+    };
+    if let Some(note) = note {
         out["browser_dead"] = json!(true);
         out["message"] = json!(format!("{method} {path} failed: {note}"));
     }
@@ -142,11 +201,11 @@ where
     let st = state.clone();
     let (outcome, stealth_s) = with_stealth(&wiring, run_bounded(inner(st, req), bound(t))).await;
     let resp = match outcome {
-        Ok(resp) => match raised_error(&resp) {
+        Ok(resp) => match raised_parts(&resp) {
             None => resp,
-            Some(e) => {
+            Some((e, dead)) => {
                 best_effort_stop_loading(&state).await;
-                Response::json(500, failure_body(&state, &method, &path, &e))
+                Response::json(500, failure_body(&state, &method, &path, &e, dead))
             }
         },
         Err(None) => {
@@ -156,7 +215,7 @@ where
         Err(Some(panic)) => {
             best_effort_stop_loading(&state).await;
             let e = ActionError::new("PanicException", panic);
-            Response::json(500, failure_body(&state, &method, &path, &e))
+            Response::json(500, failure_body(&state, &method, &path, &e, false))
         }
     };
     log_latency(

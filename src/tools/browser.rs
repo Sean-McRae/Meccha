@@ -18,6 +18,7 @@ use crate::browser::control::act::{action_docs, registry};
 use crate::browser::control::{ActionRegistry, ControlState, Daemon, Wiring};
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request, Response, ROUTES};
+use crate::browser::net::{self, Provenance};
 use crate::browser::session::Browser;
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
@@ -156,6 +157,8 @@ pub struct Hub {
     /// One call at a time: the focused tab is the daemon's, shared by all.
     turn: tokio::sync::Mutex<()>,
     beat: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// What WP6's provenance hook reported during the current call.
+    provenance: Arc<Mutex<Vec<Provenance>>>,
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
@@ -188,11 +191,17 @@ impl Hub {
 
     /// A hub over an already composed daemon (tests add routes to it).
     pub fn with_daemon(daemon: Daemon) -> Arc<Hub> {
+        // Observe only: the hook records what came from the web; responses
+        // are untouched.
+        let provenance: Arc<Mutex<Vec<Provenance>>> = Arc::default();
+        let sink = provenance.clone();
+        net::set_provenance_hook(&daemon.state, Some(Arc::new(move |p: &Provenance| sink.lock().unwrap().push(p.clone()))));
         Arc::new(Hub {
             daemon,
             tabs: Mutex::new(HashMap::new()),
             turn: tokio::sync::Mutex::new(()),
             beat: Mutex::new(None),
+            provenance,
         })
     }
 
@@ -304,6 +313,8 @@ impl Hub {
         match inst.new_page(None).await {
             Ok(page) => {
                 let t = page.target_id().to_string();
+                // A tab the engine opened: browser-use's TabCreatedEvent.
+                net::on_tab_created(self.state(), &t, "about:blank").await;
                 inst.set_focus(&t);
                 self.set_tab(&client.id, t);
                 Ok(())
@@ -322,6 +333,7 @@ impl Hub {
             return Reply::text(help_text(registry(self.state()).as_ref()));
         }
         let _turn = self.turn.lock().await;
+        self.provenance.lock().unwrap().clear();
         let had_session = self.state().instance().is_some();
         if !NO_SESSION_NEEDED.contains(&call.action.as_str()) {
             if let Err(r) = self.ensure_session(client).await {
@@ -360,7 +372,9 @@ impl Hub {
                 self.set_tab(&client.id, t);
             }
         }
-        Reply::from_response(&resp)
+        let mut reply = Reply::from_response(&resp);
+        reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+        reply
     }
 
     /// `stream` in-process: the stream package's op handler behind the
@@ -544,6 +558,9 @@ pub struct Reply {
     pub is_error: bool,
     /// An image file the reply names (a screenshot, a diff heatmap).
     pub image_path: Option<PathBuf>,
+    /// Web-derived content the call returned, as the packages reported it
+    /// (WP6's provenance hook): for Meccha's untrusted-content tracking.
+    pub provenance: Vec<Provenance>,
 }
 
 impl Reply {
@@ -558,7 +575,7 @@ impl Reply {
         Reply {
             output: s,
             is_error: true,
-            image_path: None,
+            ..Default::default()
         }
     }
 
@@ -570,16 +587,17 @@ impl Reply {
                 output: format!("{status}{}", render_json(v)),
                 is_error: resp.status >= 400 || v.get("ok") == Some(&Value::Bool(false)),
                 image_path: image_path_in(v),
+                ..Default::default()
             },
             Body::Text(t) | Body::Html(t) => Reply {
                 output: format!("{status}{t}"),
                 is_error: resp.status >= 400,
-                image_path: None,
+                ..Default::default()
             },
             Body::Bytes { content_type, data } => Reply {
                 output: format!("{status}[{} bytes of {content_type}]", data.len()),
                 is_error: resp.status >= 400,
-                image_path: None,
+                ..Default::default()
             },
         }
     }
@@ -705,7 +723,35 @@ pub async fn browser_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             crate::browser::control::link_packages(hub.state());
         }
     }
-    hub.call(&Client::for_session(&ctx.session_id), input).await.into_outcome()
+    let reply = hub.call(&Client::for_session(&ctx.session_id), input).await;
+    note_provenance(ctx, input, &reply);
+    reply.into_outcome()
+}
+
+/// Tell Meccha's security layer about web content a call returned (WP6's
+/// provenance reports): the session is tainted, and each source is recorded
+/// as an untrusted observation holding the content, as WebFetch's are.
+/// Observe only; the reply is unchanged. (Every Browser result is also
+/// third-party for `evidence::untrusted_tool`.)
+fn note_provenance(ctx: &ToolContext, input: &Value, reply: &Reply) {
+    if reply.provenance.is_empty() || reply.is_error {
+        return;
+    }
+    ctx.state.memory.taint();
+    let content: String = reply.output.chars().take(crate::evidence::WEB_CONTENT_CAP).collect();
+    let mut log = ctx.state.observations.lock().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for p in &reply.provenance {
+        let source = p.sources.first().cloned().unwrap_or_default();
+        if !seen.insert(source.clone()) {
+            continue;
+        }
+        let mut o = crate::evidence::observe("", TOOL_NAME, input, &reply.output, false, &ctx.cwd, &|_| true);
+        o.untrusted = true;
+        o.source = source;
+        o.content = Some(content.clone());
+        log.record(o);
+    }
 }
 
 /// `(name, "p1,p2")` for each registered action, else Pyris's catalogue.
@@ -731,21 +777,17 @@ fn sig((name, params): &(String, String)) -> String {
     }
 }
 
-/// The tool description: browse.md's opening in brief, every endpoint
-/// with its fields, every action and stream op by name. It goes out with
-/// every request, so it stays small; `help` has the parameters and the rest.
+/// The tool description: browse.md's opening in brief and every endpoint,
+/// action and stream op by name. It goes out with every request, so it
+/// stays small; `help` has the parameters and everything else.
 pub fn description(reg: &dyn ActionRegistry) -> String {
     let mut d = String::from(
-        "Drive a real Chrome (stealth, trusted CDP mouse/keyboard/touch input) to do a task on the web end to end. \
-         `action` is an endpoint or an action name, `params` its fields; top-level `timeout` (seconds) bounds the call. \
-         Starts on first use, shared by this process; each subagent gets its own tab. Read the page with state, act on \
-         its [index] numbers, look with shot (the image is shown to you). Call action \"help\" first: every action's \
-         parameters, the gotchas (stale indices, cross-origin frames, timed challenges) and recovery.\n\nEndpoints: ",
+        "Drive a real Chrome (stealth, trusted CDP input) on the web. `action`: an endpoint or action name; \
+         `params`: its fields; `timeout`: seconds. Starts on first use, shared by this process; each subagent \
+         gets its own tab. Read the page with state, act on its [index] numbers, look with shot (the image is \
+         shown to you). Call action \"help\" first: every parameter, the gotchas and recovery.\n\nEndpoints: ",
     );
-    let eps: Vec<String> = ENDPOINTS
-        .iter()
-        .map(|(name, params, _)| if params.is_empty() { name.to_string() } else { format!("{name}{{{params}}}") })
-        .collect();
+    let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();
     d.push_str(&eps.join(", "));
     let names: Vec<String> = action_signatures(reg).into_iter().map(|(name, _)| name).collect();
     d.push_str(&format!("\n\nActions: {}", names.join(", ")));
@@ -998,7 +1040,7 @@ mod tests {
         for op in STREAM_OPS {
             assert!(word(&d, op) && word(&h, op), "{op}");
         }
-        assert!(d.len() < 2000, "description is {} chars", d.len());
+        assert!(d.len() < 1500, "description is {} chars", d.len());
     }
 
     #[test]
@@ -1131,6 +1173,22 @@ mod tests {
         let r = hub.call(&sub, &json!({"action": "key_press", "params": {"key": "a"}})).await;
         assert!(!r.is_error && result_summary(&r.output).contains("pressed a"), "{}", r.output);
 
+        // WP4's /shot through the tool: the PNG goes to the model.
+        let r = hub.call(&sub, &json!({"action": "shot"})).await;
+        assert!(!r.is_error && r.image_path.is_some(), "{}", r.output);
+        assert!(out_json(&r)["visual"]["changed_since_last_shot"].is_boolean(), "{}", r.output);
+        let out = r.clone().into_outcome();
+        assert!(out.image.is_some() && out.output.contains(IMAGE_ATTACHED), "{}", out.output);
+        // WP6's reads: both agents' tabs listed; a fetch reports where its
+        // content came from (provenance, observe only).
+        let r = hub.call(&main, &json!({"action": "tabs"})).await;
+        assert!(!r.is_error && r.output.contains("normal.html") && r.output.contains("widget.html"), "{}", r.output);
+        assert!(r.provenance.iter().any(|p| p.endpoint == "GET /tabs"), "{:?}", r.provenance);
+        let data_url = format!("{fx}/normal_data.json");
+        let r = hub.call(&main, &json!({"action": "fetch", "params": {"url": data_url}})).await;
+        assert!(!r.is_error, "{}", r.output);
+        assert!(r.provenance.iter().any(|p| p.endpoint == "GET /fetch" && p.sources.contains(&data_url)), "{:?}", r.provenance);
+
         // A co-driver may not end the session.
         let r = hub.call(&sub, &json!({"action": "stop"})).await;
         assert!(r.is_error && r.output.starts_with("HTTP 423"), "{}", r.output);
@@ -1146,6 +1204,9 @@ mod tests {
         let r = hub.call(&main, &json!({"action": "stop"})).await;
         assert!(!r.is_error, "{}", r.output);
         assert!(hub.state().instance().is_none());
+        // WP6 wrote the default HAR inside the kill.
+        let har = out_json(&r)["har"].as_str().unwrap_or_default().to_string();
+        assert!(!har.is_empty() && Path::new(&har).exists(), "HAR {har:?}: {}", r.output);
     }
 
     // The mock-provider integration: a model calls Browser navigate, state

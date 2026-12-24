@@ -27,8 +27,10 @@
 //! | [`Wiring::set_stealth_scope`] | `reset_stealth_timer` | WP3 |
 //! | [`Wiring::add_before_dispatch`] | `ensure_foreground` | WP3 |
 //! | [`Wiring::add_after_dispatch`] | `_screencast_retarget` | WP5 |
-//! | [`Wiring::add_teardown`] | `_teardown_screencast` (and the HAR flush) | WP5, WP6 |
+//! | [`Wiring::add_teardown`] | `_teardown_screencast` | WP5 |
+//! | [`Wiring::add_on_stop`] | browser-use `BrowserStopEvent` inside `session.kill()` (HAR write) | WP6 |
 //! | [`Wiring::add_on_start`] | console capture, `install_dialog_handler`, HAR | WP6, WP3 |
+//! | [`Wiring::set_state_build`] | `get_browser_state_summary` (what `/tabs` runs first) | WP1 |
 //! | [`Wiring::set_dialog`] | `_pyris_pending_dialog` | WP3 |
 //! | [`Wiring::set_keys`] | `valid_keys` | WP3 |
 //! | [`Wiring::set_stream_client`] | the `stream_client` recipe | WP5 |
@@ -52,6 +54,7 @@ mod live_tests;
 pub(crate) mod testkit;
 
 use super::capture::{self, BoxResolver, CaptureLinks};
+use super::net;
 use super::daemon_state::DaemonState;
 use super::dispatch::{handler, Request, Response, Router, ROUTES};
 use super::session::BrowserInstance;
@@ -111,6 +114,8 @@ pub struct Wiring {
     before_dispatch: Mutex<Vec<SessionHook>>,
     after_dispatch: Mutex<Vec<SessionHook>>,
     teardown: Mutex<Vec<SessionHook>>,
+    on_stop: Mutex<Vec<SessionHook>>,
+    state_build: Mutex<Option<crate::browser::net::StateHook>>,
     on_start: Mutex<Vec<StartHook>>,
     dialog: Mutex<Option<DialogHooks>>,
     keys: Mutex<Option<KeysFn>>,
@@ -147,6 +152,7 @@ impl Wiring {
     list!(before_dispatch, add_before_dispatch, before_dispatch, SessionHook);
     list!(after_dispatch, add_after_dispatch, after_dispatch, SessionHook);
     list!(teardown, add_teardown, teardown, SessionHook);
+    list!(on_stop, add_on_stop, on_stop, SessionHook);
     list!(on_start, add_on_start, on_start, StartHook);
     getter!(registry_builder, set_registry_builder, registry_builder, RegistryBuilder);
     getter!(frame_act, set_frame_act, frame_act, FrameAct);
@@ -159,6 +165,7 @@ impl Wiring {
     getter!(stream_op, set_stream_op, stream_op, StreamOpFn);
     getter!(ws_handler, set_ws_handler, ws, http::WsHandler);
     getter!(box_resolver, set_box_resolver, box_resolver, Arc<dyn BoxResolver>);
+    getter!(state_build, set_state_build, state_build, crate::browser::net::StateHook);
 
     /// The session registry from the sources (Pyris `make_tools`).
     pub fn build_registry(&self) -> Arc<dyn ActionRegistry> {
@@ -257,25 +264,36 @@ pub fn install(r: &mut Router) {
 /// Every merged package's routes (the rest stay 501 stubs until they land).
 pub fn register_packages(r: &mut Router) {
     capture::register(r); // WP4: /shot /decode /diff /align
+    // WP6: /apis /downloads /console /fetch and /js /tabs /frames /focus;
+    // `wrap_routes` puts bounded_read around them with the rest.
+    net::register_with(r, |_route, h| bounded::raising(h));
     // The other packages' routes plug in here as they merge, e.g.:
     //   crate::browser::dom::install(r);      // WP1: GET /state
     //   crate::browser::stream::install(r);   // WP5: /screencast /stream
-    //   crate::browser::net::install(r);      // WP6: /apis /downloads /console /fetch
-    //   crate::browser::pages::install(r);    // WP6: /js /tabs /frames /focus
 }
 
 /// The merged packages' actions and hooks on a daemon's [`Wiring`].
 pub fn wire_packages(w: &Wiring) {
     // WP4: pyris_input's `screenshot`, replacing browser-use's.
     w.add_action_source(Arc::new(|| vec![Arc::new(capture::shot::ScreenshotAction) as Arc<dyn Action>]));
+    // WP6: the watchdogs, HAR and console capture of a new session, and
+    // browser-use's BrowserStopEvent (the HAR write) inside the kill.
+    w.add_on_start(Arc::new(|st, inst, har| {
+        Box::pin(async move { net::on_session_start(&st, &inst, har.as_deref()).await })
+    }));
+    w.add_on_stop(Arc::new(|st| Box::pin(async move { net::on_session_stop(&st).await })));
 }
 
 /// Hand each package what it reads from the others: WP4's
 /// [`CaptureLinks`] (the `/state` index, the frame store, `_resolve_target`
 /// and `PROJECT_DIR`, the same root the upload allowlist uses). Called when
 /// a daemon is composed, at every `/start`, and when `PROJECT_DIR` is set.
+/// Also WP6's state hook ([`Wiring::set_state_build`]).
 pub fn link_packages(state: &Arc<DaemonState>) {
     let w = state.ext::<Wiring>();
+    // WP6's /tabs runs WP1's whole state build first (WP6's own part of it
+    // until WP1 sets one).
+    net::set_state_hook(state, w.state_build());
     let project_dir = state.ext::<ControlState>().project_dir.lock().unwrap().clone();
     capture::link(
         state,

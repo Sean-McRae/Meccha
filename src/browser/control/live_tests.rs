@@ -163,9 +163,10 @@ async fn start_contract_and_idempotent_restart() {
     );
     assert_eq!(first["har"], json!(d.state.paths.default_har.to_string_lossy()));
     assert_eq!(first["proxy"], false);
-    assert_eq!(first["actions"], json!(["key_press", "navigate", "viewport_size", "wait"]));
+    // WP4's screenshot comes from the packages' wiring, then the stand-ins.
+    assert_eq!(first["actions"], json!(["key_press", "navigate", "screenshot", "viewport_size", "wait"]));
     let docs: Vec<&str> = first["action_docs"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(docs, ["navigate", "key_press", "viewport_size", "wait"], "registration order");
+    assert_eq!(docs, ["screenshot", "navigate", "key_press", "viewport_size", "wait"], "registration order");
     assert_eq!(first["action_docs"]["navigate"], json!({"description": "Navigate to URL", "params": ["url", "new_tab"]}));
     let endpoints: Vec<String> = ROUTES
         .iter()
@@ -524,10 +525,13 @@ async fn loopback_listener_speaks_pyris_http() {
     assert_eq!(st, 404);
     let (st, b) = exchange(&mut sock, "POST /act HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n[1,2]").await;
     assert_eq!(st, 400, "{b}");
-    // No session: /act refuses with Pyris's text, the other packages' routes are 501 stubs.
+    // No session: /act and WP6's /tabs refuse with Pyris's text; a package
+    // not merged yet (WP5's /stream) is a 501 stub.
     let (st, b) = exchange(&mut sock, "POST /act HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}").await;
     assert_eq!((st, b.as_str()), (400, r#"{"error": "no session; POST /start first"}"#));
-    let (st, _) = exchange(&mut sock, "GET /tabs HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let (st, b) = exchange(&mut sock, "GET /tabs HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    assert_eq!((st, b.as_str()), (400, r#"{"error": "no session"}"#));
+    let (st, _) = exchange(&mut sock, "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n").await;
     assert_eq!(st, 501);
     assert_eq!(d.state.ext::<super::ControlState>().listen_host.lock().unwrap().clone(), Some(format!("127.0.0.1:{port}")));
 }
