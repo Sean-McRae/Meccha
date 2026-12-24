@@ -119,7 +119,7 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
     }
     let doubtful: Vec<&notes::NoteInfo> = states
         .values()
-        .filter(|n| (n.stale || n.suspect) && n.status != Status::Superseded && !index.lines().any(|l| line_mentions(l, n)))
+        .filter(|n| (n.stale || n.suspect) && n.status != Status::Superseded && !n.dormant && !n.is_rollup() && !n.is_fieldnote() && !n.is_feedback() && !index.lines().any(|l| line_mentions(l, n)))
         .collect();
     for n in doubtful.iter().take(cap) {
         pinned.push(format!("- {} {} · re-check before relying on it", n.rel, n.flags()));
@@ -132,11 +132,16 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
         out.push(format!("### Open items\n{}", pinned.join("\n")));
     }
 
+    // The user's lessons (`type: feedback` notes), newest first, capped.
+    if let Some(section) = feedback_section(root, &states, limits) {
+        out.push(section);
+    }
+
     // Most-activated notes INDEX.md does not already list.
     let used = usage::load(root);
     let mut others: Vec<(&notes::NoteInfo, Option<f64>)> = states
         .values()
-        .filter(|n| n.status != Status::Superseded && !doubtful.iter().any(|d| d.rel == n.rel))
+        .filter(|n| n.status != Status::Superseded && !n.dormant && !n.is_rollup() && !n.is_fieldnote() && !n.is_feedback() && !doubtful.iter().any(|d| d.rel == n.rel))
         .filter(|n| !index.lines().any(|l| line_mentions(l, n)))
         .map(|n| (n, used.get(&n.rel).and_then(|reads| usage::activation(reads, now))))
         .collect();
@@ -168,6 +173,39 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
         return None;
     }
     Some(format!("{}\n{}", header(root, scope), out.join("\n\n")))
+}
+
+/// Lesson rows (`- …` lines) of the store's feedback notes, newest last in
+/// each file; the newest `view_feedback` load, within the index byte cap.
+fn feedback_section(root: &Path, states: &std::collections::BTreeMap<String, notes::NoteInfo>, limits: &Limits) -> Option<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut files: Vec<&str> = Vec::new();
+    for note in states.values().filter(|n| n.is_feedback() && n.status != Status::Superseded) {
+        let Some(text) = super::read(&root.join(&note.rel)) else { continue };
+        let (_, body) = notes::parse_frontmatter(&text);
+        let untrusted = note.trust == Trust::Untrusted;
+        let before = rows.len();
+        rows.extend(body.lines().filter_map(|l| l.trim().strip_prefix("- ")).filter(|l| !l.trim().is_empty()).map(|l| if untrusted { format!("- {}", quoted(l)) } else { format!("- {l}") }));
+        if rows.len() > before {
+            files.push(&note.rel);
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let total = rows.len();
+    let mut shown: Vec<String> = Vec::new();
+    let mut bytes = 0;
+    for row in rows.iter().rev().take(limits.view_feedback) {
+        if bytes + row.len() + 1 > limits.index_max_bytes {
+            break;
+        }
+        bytes += row.len() + 1;
+        shown.push(row.clone());
+    }
+    shown.reverse();
+    let more = if total > shown.len() { format!("\n- … {} older lessons in {} (MemorySearch)", total - shown.len(), files.join(", ")) } else { String::new() };
+    Some(format!("### Lessons from the user ({}; follow unless the user overrides them)\n{}{more}", files.join(", "), shown.join("\n")))
 }
 
 /// Every store's view in load order: global, project, local. Where they

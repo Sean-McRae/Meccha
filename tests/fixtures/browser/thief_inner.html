@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>thief</title>
+<input id="t" placeholder="ad search" autofocus>
+<script>
+  // Grab keyboard focus on load and keep re-grabbing it, like an ad widget.
+  const t = document.getElementById('t');
+  t.focus();
+  setInterval(() => t.focus(), 200);
+</script>

@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>wheel oopif parent</title>
+<style>
+  /* Tall body: the OUTER page is itself a scroll container. src comes from
+     ?child=<url> so the test can point the iframe at a genuinely cross-SITE
+     host (oopif_pair), the way frames.html does for the OOPIF click/input
+     tests. */
+  body { margin: 0; height: 3000px; }
+  iframe { position: absolute; left: 50px; top: 50px; width: 400px; height: 300px; border: 0; }
+</style>
+<iframe id="f"></iframe>
+<script>
+document.getElementById('f').src = new URLSearchParams(location.search).get('child') || 'wheel_child.html';
+</script>

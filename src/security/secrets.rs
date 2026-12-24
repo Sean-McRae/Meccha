@@ -100,11 +100,16 @@ pub fn secret_name(name: &str) -> bool {
     }
     const SECRET_WORDS: &[&str] = &["TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PWD", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "CRED", "CREDS", "COOKIE", "AUTHORIZATION", "APIKEY", "PAT"];
     const KEY_QUALIFIERS: &[&str] = &["API", "ACCESS", "SECRET", "PRIVATE", "SIGNING", "ENCRYPTION", "MASTER", "CLIENT", "AUTH", "LICENSE", "DEPLOY", "SSH", "GPG", "SERVICE", "ACCOUNT", "APP", "WEBHOOK", "SESSION"];
-    let substring = ["PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY"].iter().any(|w| upper.contains(w));
+    // A bare `key` (a map key, an idempotency or sort key) and paging or
+    // parser tokens are not credentials.
+    const NOT_CREDENTIALS: &[&str] = &["PAGE", "NEXT", "PREV", "CURSOR", "CONTINUATION", "SYNC", "MAX", "MIN", "INPUT", "OUTPUT", "COUNT", "LIMIT", "TOTAL", "CACHE", "CACHED", "REASONING", "COMPLETION", "PROMPT"];
+    if words.iter().any(|w| NOT_CREDENTIALS.contains(&w.as_str())) {
+        return false;
+    }
+    let substring = ["PASSWORD", "PASSWD", "SECRET", "APIKEY"].iter().any(|w| upper.contains(w)) || upper.ends_with("TOKEN");
     substring
         || words.iter().any(|w| SECRET_WORDS.contains(&w.as_str()))
         || words.windows(2).any(|w| w[1] == "KEY" && KEY_QUALIFIERS.contains(&w[0].as_str()))
-        || words.len() == 1 && words[0] == "KEY"
 }
 
 /// A value worth registering: long enough, one word, not a placeholder,
@@ -276,13 +281,13 @@ fn detectors() -> &'static [(Regex, &'static str)] {
 fn assignment_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?m)(?:^|[\s;{,])(?:export\s+)?["']?([A-Za-z_][A-Za-z0-9_.\-]{1,60})["']?\s*[=:]\s*["']?([^\s"'#,;}\\]{8,})"#).unwrap()
+        Regex::new(r#"(?m)(?:^|[\s;{,]|\\[nrt])(?:export\s+)?(?:\\?["'])?([A-Za-z_][A-Za-z0-9_.\-]{1,60})(?:\\?["'])?\s*[=:]\s*(?:\\?["'])?([^\s"'#,;}\\]{8,})"#).unwrap()
     })
 }
 
 fn header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?im)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)["']?\s*:\s*["']?([^\r\n"'\\]{8,})"#).unwrap())
+    RE.get_or_init(|| Regex::new(r#"(?im)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(?:\\?["'])?\s*:\s*(?:\\?["'])?([^\r\n"'\\]{8,})"#).unwrap())
 }
 
 /// A value found next to a secret-looking name in printed text: token
@@ -403,7 +408,15 @@ pub fn redact_known(text: &str) -> Cow<'_, str> {
 /// is redacted value by value, so an escape sequence is never cut in half
 /// and the file stays parseable; anything else as text.
 pub fn redact_persisted(text: &str) -> Cow<'_, str> {
-    if text.len() < MIN_LEN {
+    if text.len() < MIN_LEN || !super::settings().redact_on() {
+        return Cow::Borrowed(text);
+    }
+    // Fast path: nothing registered or newly detected appears in the raw
+    // text (values never hold quotes or backslashes, so a value inside a
+    // JSON string appears verbatim), so there is nothing to parse.
+    scan(text);
+    let re = matcher(&mut registry().write().unwrap_or_else(|p| p.into_inner()));
+    if !re.is_some_and(|re| re.is_match(text)) {
         return Cow::Borrowed(text);
     }
     let trimmed = text.trim_start();
@@ -414,7 +427,7 @@ pub fn redact_persisted(text: &str) -> Cow<'_, str> {
                 return Cow::Borrowed(text);
             }
             let pretty = text.trim().contains("\n ");
-            let mut out = if pretty { serde_json::to_string_pretty(&redacted) } else { serde_json::to_string(&redacted) }.unwrap_or_default();
+            let mut out = if pretty { serde_json::to_string_pretty(&redacted).unwrap_or_default() } else { json_line(&redacted) };
             if text.ends_with('\n') {
                 out.push('\n');
             }
@@ -432,7 +445,7 @@ pub fn redact_persisted(text: &str) -> Cow<'_, str> {
                         let redacted = redact_value(&value);
                         if redacted != value {
                             changed = true;
-                            out.push_str(&serde_json::to_string(&redacted).unwrap_or_default());
+                            out.push_str(&json_line(&redacted));
                         } else {
                             out.push_str(line);
                         }
@@ -451,6 +464,25 @@ pub fn redact_persisted(text: &str) -> Cow<'_, str> {
         }
     }
     redact(text)
+}
+
+/// One JSON line with a `type` field first, as written originally (log
+/// readers scan for `{"type":"message"` prefixes; other keys keep serde's
+/// order).
+fn json_line(value: &Value) -> String {
+    let Some(map) = value.as_object().filter(|m| m.contains_key("type")) else {
+        return value.to_string();
+    };
+    let mut out = String::from("{\"type\":");
+    out.push_str(&map["type"].to_string());
+    for (key, item) in map.iter().filter(|(k, _)| k.as_str() != "type") {
+        out.push(',');
+        out.push_str(&Value::String(key.clone()).to_string());
+        out.push(':');
+        out.push_str(&item.to_string());
+    }
+    out.push('}');
+    out
 }
 
 pub fn redact_value(value: &Value) -> Value {
@@ -520,7 +552,7 @@ pub fn rehydrate_value(value: &Value) -> Value {
 /// world. Memory, the ledger, subagent prompts and questions never get a
 /// real value (the model would see it, or it would be stored).
 pub fn acts_on_world(tool: &str) -> bool {
-    matches!(tool, "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "WebFetch") || tool.starts_with("mcp__")
+    matches!(tool, "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "WebFetch" | "Browser") || tool.starts_with("mcp__")
 }
 
 #[cfg(test)]
@@ -566,6 +598,14 @@ mod tests {
         // Ordinary words and paths are left alone.
         assert_eq!(redact("PATH=/usr/bin and password: no"), "PATH=/usr/bin and password: no");
         assert!(!secret_value("changeme123") && !secret_value("/home/u/.ssh") && !secret_value("12345678"));
+        // Credential names, not every name with `key` or `token` in it.
+        for name in ["api_key", "GITHUB_TOKEN", "accessToken", "X-Api-Key", "DB_PASSWORD", "client_secret", "SSH_KEY"] {
+            assert!(secret_name(name), "{name}");
+        }
+        for name in ["key", "sort_key", "next_page_token", "max_tokens", "input_tokens", "SESSION_ID", "KEYMAP", "author"] {
+            assert!(!secret_name(name), "{name}");
+        }
+        assert!(redact(r#"{"kind":"idea","key":"I1a2b3c4d5e6f","text":"cache it"}"#).contains("I1a2b3c4d5e6f"));
     }
 
     #[test]

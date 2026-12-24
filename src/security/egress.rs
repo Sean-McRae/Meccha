@@ -35,6 +35,14 @@ pub enum SinkKind {
     Shell,
     Mcp,
     Search,
+    /// The browser going to a URL (navigate, a new tab, a URL in page
+    /// script).
+    Browse,
+    /// Text the browser types or script it runs in the current page (the
+    /// host is the page, which the call does not name: `browser`).
+    Type,
+    /// A local file the browser uploads to the current page.
+    Upload,
 }
 
 /// The host of `url`, parsed the way the fetcher parses it (V14): userinfo,
@@ -79,12 +87,91 @@ pub fn sinks(tool: &str, input: &Value, mcp_read_only: &dyn Fn(&str) -> bool) ->
         }
         "WebSearch" => vec![Sink { host: "search".into(), url: None, payload: field("query"), kind: SinkKind::Search }],
         "Bash" => shell_sinks(&field("command")),
+        "Browser" => browser_sinks(input),
         name if name.starts_with("mcp__") && !mcp_read_only(name) => {
             let server = name.trim_start_matches("mcp__").split("__").next().unwrap_or("").to_string();
             vec![Sink { host: format!("mcp:{server}"), url: None, payload: input.to_string(), kind: SinkKind::Mcp }]
         }
         _ => Vec::new(),
     }
+}
+
+/// The steps of a `Browser` call that can carry data out (U9 with U2):
+/// going to a URL, typing, running page script, uploading a file. Clicking,
+/// scrolling, waiting, reading, tabs and screenshots are not sinks, so they
+/// are never judged. A call is one action (`{"action": "navigate", "url":
+/// ...}`, params inline or under `params`) or a list (`{"actions": [{"click":
+/// {...}}, {"action": "input", ...}]}`, browser-use's shape).
+pub fn browser_sinks(input: &Value) -> Vec<Sink> {
+    let mut steps: Vec<(String, Value)> = Vec::new();
+    let mut push = |name: &str, params: &Value| {
+        steps.push((name.trim_start_matches('/').to_ascii_lowercase().replace('-', "_"), params.clone()));
+    };
+    if let Some(actions) = input.get("actions").and_then(Value::as_array) {
+        for action in actions {
+            match action.get("action").and_then(Value::as_str) {
+                Some(name) => push(name, action.get("params").filter(|p| p.is_object()).unwrap_or(action)),
+                None => {
+                    if let Some((name, params)) = action.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next()) {
+                        push(name, params);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(name) = input.get("action").and_then(Value::as_str) {
+        push(name, input.get("params").filter(|p| p.is_object()).unwrap_or(input));
+    }
+    let mut out: Vec<Sink> = Vec::new();
+    for (name, params) in steps {
+        let text = |keys: &[&str]| keys.iter().find_map(|k| params.get(*k).and_then(Value::as_str)).unwrap_or("").to_string();
+        match name.as_str() {
+            "navigate" | "go_to_url" | "goto" | "open" | "open_tab" | "new_tab" | "visit" | "start" => {
+                let url = text(&["url", "href"]);
+                if let Some(host) = host_of(&url) {
+                    out.push(Sink { host, url: Some(url.clone()), payload: url, kind: SinkKind::Browse });
+                }
+            }
+            "search" | "search_google" => out.push(Sink { host: "search".into(), url: None, payload: text(&["query", "q"]), kind: SinkKind::Search }),
+            "input" | "input_text" | "type" | "type_text" | "fill" | "send_keys" | "keys" => {
+                let typed = text(&["text", "value", "keys"]);
+                if !typed.is_empty() {
+                    out.push(Sink { host: "browser".into(), url: None, payload: typed, kind: SinkKind::Type });
+                }
+            }
+            "evaluate" | "execute_js" | "execute_javascript" | "evaluate_js" | "eval" | "js" => {
+                let code = text(&["code", "script", "expression", "js"]);
+                for url in urls_in(&code) {
+                    if let Some(host) = host_of(&url) {
+                        out.push(Sink { host, url: Some(url.clone()), payload: url, kind: SinkKind::Browse });
+                    }
+                }
+                if !code.is_empty() {
+                    out.push(Sink { host: "browser".into(), url: None, payload: code, kind: SinkKind::Type });
+                }
+            }
+            "upload_file" | "upload" => {
+                let path = text(&["path", "file_path", "file"]);
+                if !path.is_empty() {
+                    out.push(Sink { host: "browser".into(), url: None, payload: path, kind: SinkKind::Upload });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A file that holds credentials (what an upload after untrusted content
+/// must not take without the user).
+pub fn credential_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let env = (name == ".env" || name.starts_with(".env.")) && !name.ends_with(".example") && !name.ends_with(".sample") && !name.ends_with(".template");
+    env || [".netrc", ".git-credentials", ".pgpass", "credentials", "credentials.json", "id_rsa", "id_ed25519", "id_ecdsa"].contains(&name)
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || ["/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/config.json", "/.config/gcloud/", "/.config/gh/"].iter().any(|d| lower.contains(d))
 }
 
 /// Network destinations of a shell command: literal URLs given to a

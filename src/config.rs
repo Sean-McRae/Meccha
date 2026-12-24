@@ -381,6 +381,15 @@ pub struct AppConfigFile {
     /// Daemon settings (`crate::daemon::DaemonSettings`), kept as raw JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon: Option<serde_json::Value>,
+    /// Native browser settings (`crate::browser::LaunchConfig::from_sources`:
+    /// chrome_path, headless, profile_dir, data_dir, extra_args, ...), kept as
+    /// raw JSON. The `PYRIS_*` environment variables win over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<serde_json::Value>,
+    /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
+    /// object, kept as raw JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default)]

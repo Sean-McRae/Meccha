@@ -37,6 +37,22 @@ pub fn muted(text: &str, color: bool) -> String {
     paint_hex(MUTED, text, color)
 }
 
+/// A muted follow-up line (a hint or next step) at `indent` columns,
+/// wrapped to the terminal between ` · ` segments and words, never inside
+/// a `code` span, so the terminal never hard-wraps it mid-word. Piped
+/// output keeps it on one line.
+pub fn follow_up(text: &str, indent: usize, color: bool) -> String {
+    follow_up_at(text, indent, layout_width(), color)
+}
+
+fn follow_up_at(text: &str, indent: usize, width: Option<usize>, color: bool) -> String {
+    let rows = match width {
+        Some(w) => theme::wrap_hint(text, w.saturating_sub(indent + 1).max(20)),
+        None => vec![text.to_string()],
+    };
+    rows.iter().map(|row| format!("{}{}\n", " ".repeat(indent), muted(row, color))).collect()
+}
+
 /// Status of one doctor-style check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
@@ -86,6 +102,10 @@ pub fn check_row(state: Check, label: &str, ms: Option<u64>, detail: &str, color
             }
             line.push_str(&muted(part, color));
         }
+    }
+    // Nothing after the label: no padding either (no trailing spaces).
+    if ms.is_none() && detail.is_empty() {
+        line = format!("  {} {label}", state.glyph(color));
     }
     line.push('\n');
     line
@@ -223,11 +243,7 @@ pub fn name_list(rows: &[(String, String)], color: bool) -> String {
 
 /// The first sentence of a description (up to the first `. `).
 pub fn first_sentence(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.find(". ") {
-        Some(i) => flat[..i].to_string(),
-        None => flat.trim_end_matches('.').to_string(),
-    }
+    theme::first_sentence(text)
 }
 
 /// Animated one-line spinner (`  ✻ label…`) on stdout while an async step
@@ -298,6 +314,61 @@ impl Drop for Spinner {
     }
 }
 
+/// A one-line progress readout (`  ✻ Downloading meccha 0.9.0… 3.1 / 8.4 MB
+/// (37%)`) redrawn in place, at most every 80 ms. Like `Spinner`, it draws
+/// only on a color TTY and erases itself when cleared.
+pub struct ProgressLine {
+    enabled: bool,
+    frame: usize,
+    last: Option<std::time::Instant>,
+    drawn: bool,
+}
+
+impl ProgressLine {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, frame: 0, last: None, drawn: false }
+    }
+
+    /// Redraws with `label` and `detail`; `force` skips the rate limit (the
+    /// final update).
+    pub fn draw(&mut self, label: &str, detail: &str, force: bool) {
+        if !self.enabled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force && self.last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(80)) {
+            return;
+        }
+        self.last = Some(now);
+        let g = glyph::SPINNER[self.frame % glyph::SPINNER.len()];
+        self.frame += 1;
+        let line = format!(
+            "\r\x1b[2K  {} {}",
+            paint_hex(theme::BRAND, g, true),
+            paint_hex(MUTED, &format!("{label}… {detail}"), true)
+        );
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.flush();
+        self.drawn = true;
+    }
+
+    pub fn clear(&mut self) {
+        if self.drawn {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b"\r\x1b[2K");
+            let _ = out.flush();
+            self.drawn = false;
+        }
+    }
+}
+
+impl Drop for ProgressLine {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// A thin rule used to frame previews (e.g. a proposed skill).
 pub fn rule(color: bool) -> String {
     let width = theme::content_width().saturating_sub(4).clamp(10, 76);
@@ -341,6 +412,21 @@ mod tests {
         assert_eq!(a, "  ✓ Provider reachable    38ms\n");
         let b = check_row(Check::Fail, "Tool call", None, "x", false);
         assert!(b.starts_with("  ✗ Tool call           "));
+    }
+
+    #[test]
+    fn rows_without_time_or_detail_have_no_trailing_spaces() {
+        assert_eq!(check_row(Check::Info, "Daemon not running", None, "", false), "  · Daemon not running\n");
+    }
+
+    #[test]
+    fn follow_ups_wrap_to_the_terminal_and_stay_whole_when_piped() {
+        let hint = "Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session";
+        let narrow = follow_up_at(hint, 2, Some(60), false);
+        assert!(narrow.lines().count() > 1, "{narrow}");
+        assert!(narrow.lines().all(|l| l.starts_with("  ") && theme::str_width(l) < 60), "{narrow}");
+        assert!(narrow.contains("`meccha evolve --apply`"), "{narrow}");
+        assert_eq!(follow_up_at(hint, 2, None, false), format!("  {hint}\n"));
     }
 
     #[test]

@@ -178,45 +178,72 @@ async fn a_pending_question_returns_at_once_and_its_default_applies_at_the_deadl
     assert!(agent.messages.iter().any(|m| m.text().contains("<question-decided id=\"Q1\"")));
 }
 
+/// Route requests by a marker in the system prompt or first message.
+fn route(server: &MockServer, scripts: Vec<(&'static str, Reply)>) {
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        let system = body.get("system").map(|s| s.to_string()).unwrap_or_default();
+        let first = body["messages"].get(0).map(|m| m.to_string()).unwrap_or_default();
+        scripts.iter().find(|(k, _)| system.contains(k) || first.contains(k)).map(|(_, r)| r.clone())
+    }));
+}
+
 #[tokio::test]
 async fn the_collective_decides_independently_and_an_overrule_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![
         goal(&["store chosen"]),
-        tool("Bash", json!({"command": "echo one > notes.txt"})),
+        tool("Bash", json!({"command": "echo one > notes.txt && mkdir -p tests && touch tests/cache.rs README.md"})),
         tool("AskUserQuestion", store_question("Postgres", json!({}))),
-        // Unattended: decided at once by three advisers, then a judge.
-        text("Read the config.\nCHOICE: Postgres\nWHY: reason-alpha"),
-        text("CHOICE: SQLite\nWHY: reason-beta"),
-        text("CHOICE: 3\nWHY: reason-gamma"),
-        text("CHOICE: Postgres\nWHY: judge-reason"),
         // Acting on the decision.
         tool("Bash", json!({"command": "echo two > notes.txt && echo cache > cache.txt"})),
         text("Done with SQLite."),
     ])
     .await;
+    // Unattended: decided at once by three advisers, each through its own
+    // lens, with claims Meccha checks; the advisers split three ways, so
+    // the claims they differ on go to a fresh auditor.
+    route(
+        &server,
+        vec![
+            ("adviser 1 of 3", text("Read the config.\nCHOICE: Postgres\nWHY: reason-alpha\nCLAIM: a postgres server is configured | EVIDENCE: config/db.yml:1 \"postgres\"")),
+            ("adviser 2 of 3", text("CHOICE: SQLite\nWHY: reason-beta\nCLAIM: the notes file holds a single line | EVIDENCE: notes.txt:1 \"one\"")),
+            ("adviser 3 of 3", text("CHOICE: 3\nWHY: reason-gamma")),
+            ("Auditor of contested claims", text("C1: TRUE | EVIDENCE: notes.txt:1 \"one\"")),
+        ],
+    );
     let mut agent = agent_with(dir.path(), &server.url, true, MissionSettings::default());
     agent.run_turn("Add a cache.", &None).await;
     let bodies = server.bodies.lock().unwrap().clone();
     let find = |needle: &str| bodies.iter().position(|b| b.to_string().contains(needle)).unwrap_or_else(|| panic!("no request with {needle}"));
     let (a1, a2, a3) = (find("adviser 1 of 3"), find("adviser 2 of 3"), find("adviser 3 of 3"));
-    let judge = find("You are the judge");
-    // Each adviser saw the question, never another adviser's answer.
+    // Each adviser saw the question, never another adviser's answer, and
+    // read through a different lens.
     assert!(!bodies[a2].to_string().contains("reason-alpha"));
     let third = bodies[a3].to_string();
     assert!(!third.contains("reason-alpha") && !third.contains("reason-beta"));
     assert!(bodies[a1].to_string().contains("Which store should the cache use?"));
-    let judged = bodies[judge].to_string();
-    assert!(judged.contains("reason-alpha") && judged.contains("reason-beta") && judged.contains("reason-gamma"));
-    // A three-way split: the option easiest to undo wins over the judge.
+    let lens = |i: usize| bodies[i].to_string().split("Your lens: ").nth(1).map(|l| l.chars().take(12).collect::<String>()).unwrap_or_default();
+    assert!(lens(a1) != lens(a2) && lens(a2) != lens(a3) && lens(a1) != lens(a3), "{} / {} / {}", lens(a1), lens(a2), lens(a3));
+    // The auditor saw only the contested, confirmed claim: not who made
+    // it, what it argues for or how anyone voted.
+    let audit = bodies[find("Auditor of contested claims")].to_string();
+    assert!(audit.contains("C1: the notes file holds a single line"), "{audit}");
+    for hidden in ["reason-alpha", "reason-beta", "reason-gamma", "adviser 1 of 3", "CHOICE:", "a postgres server is configured"] {
+        assert!(!audit.contains(hidden), "the auditor saw {hidden}");
+    }
+    assert!(!bodies.iter().any(|b| b.to_string().contains("You are the judge")), "no judge reads the votes");
+    // The audit decided it: the only claim that held up argued for SQLite.
     let mission = agent.state.mission.lock().unwrap().clone().unwrap();
     let d = mission.ext.decisions[0].clone();
     assert_eq!(d.decision, "SQLite", "{}", d.judge);
-    assert!(d.judge.contains("split"), "{}", d.judge);
+    assert!(d.judge.contains("divergence audit"), "{}", d.judge);
     assert_eq!(d.votes.iter().map(|v| v.choice.as_str()).collect::<Vec<_>>(), vec!["Postgres", "SQLite", "Memory"]);
-    // Logged in the decision register with its checkpoint.
+    assert!(!d.votes[0].claims[0].verified && d.votes[0].claims[0].check.contains("config/db.yml"), "{:?}", d.votes[0].claims);
+    assert!(d.votes[1].claims[0].verified && d.votes[1].claims[0].verdict == "upheld", "{:?}", d.votes[1].claims);
+    assert_eq!(d.audit.len(), 1);
+    // Logged in the decision register with its checkpoint and audit.
     let register = std::fs::read_to_string(dir.path().join(".meccha/memory").join(&d.register)).unwrap();
-    assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("checkpoint"), "{register}");
+    assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("checkpoint") && register.contains("Audit: C1"), "{register}");
     assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
     assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap().trim(), "two");
     // The user returns and overrules it: back to the checkpoint.
@@ -228,6 +255,11 @@ async fn the_collective_decides_independently_and_an_overrule_rolls_back() {
     assert_eq!(mission.ext.decisions[0].overruled, "Postgres");
     assert_eq!(mission.ext.questions[0].answer, "Postgres");
     assert!(agent.overrule("D1", "Memory").is_err(), "overruled once");
+    // The overrule is ground truth for the track record: one adviser held
+    // up, two did not, and so did the audit that decided.
+    let track = crate::org::track::load(dir.path());
+    assert_eq!(crate::org::track::counts(&track, "test", crate::org::track::role::ADVISER), (1, 2));
+    assert_eq!(crate::org::track::counts(&track, "test", crate::org::track::role::AUDITOR), (0, 1));
 }
 
 #[tokio::test]

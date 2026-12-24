@@ -32,8 +32,9 @@ pub struct Task {
     /// The sub-steward task that owns this one ("" for the root steward).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub parent: String,
-    /// work, steward (a sub-steward owning a subtree), hypothesis, control,
-    /// maintenance.
+    /// work, steward (a sub-steward owning a subtree), hypothesis, contract
+    /// (commits shared interfaces before the writers that build on them),
+    /// control, maintenance.
     #[serde(default = "work")]
     pub kind: String,
     /// The specialist (agent definition) that should take it.
@@ -80,6 +81,10 @@ pub struct Task {
     pub merged: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub updated_at: String,
+    /// The merge gate's reviewer found these on the last attempt, each with
+    /// evidence Meccha confirmed; the next worker gets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
 }
 
 fn work() -> String {
@@ -215,9 +220,10 @@ impl NewTask {
         }
         let kind = match s("kind").as_str() {
             "" => "work".to_string(),
-            k @ ("work" | "steward" | "hypothesis") => k.to_string(),
-            other => bail!("task \"{title}\" has kind '{other}' (use work, steward or hypothesis)"),
+            k @ ("work" | "steward" | "hypothesis" | "contract") => k.to_string(),
+            other => bail!("task \"{title}\" has kind '{other}' (use work, steward, hypothesis or contract)"),
         };
+        let writes = kind == "contract" || item.get("writes").and_then(Value::as_bool).unwrap_or(false);
         Ok(NewTask {
             title,
             detail: s("detail"),
@@ -225,7 +231,7 @@ impl NewTask {
             kind,
             specialist: s("specialist"),
             scope: list("scope"),
-            writes: item.get("writes").and_then(Value::as_bool).unwrap_or(false),
+            writes,
             line: s("line"),
         })
     }
@@ -275,10 +281,79 @@ pub fn post(dir: &Path, batch: Vec<NewTask>, parent: &str, by: &str, cycle: u64)
         next += 1;
         posted.push(task);
     }
+    // Contract first: a writer of this post whose scope overlaps a contract
+    // task's waits for that contract to merge.
+    let contracts: Vec<(String, Vec<String>)> = posted.iter().filter(|t| t.kind == "contract").map(|t| (t.id.clone(), t.scope.clone())).collect();
+    for task in posted.iter_mut().filter(|t| t.writes && t.kind != "contract") {
+        for (id, scope) in &contracts {
+            if scopes_overlap(scope, &task.scope, &[]).is_some() && !task.deps.contains(id) {
+                task.deps.push(id.clone());
+            }
+        }
+    }
     for task in &posted {
         append(dir, &Event::Post { task: task.clone() })?;
     }
     Ok(posted)
+}
+
+// ───────────────────────────── writers whose scopes overlap ─────────────────────────────
+
+fn literal_prefix(glob: &str) -> String {
+    let g = glob.trim().trim_start_matches("./");
+    let cut = g.find(['*', '?', '[', '{']).unwrap_or(g.len());
+    g[..cut].trim_end_matches('/').to_string()
+}
+
+/// Whether two file scopes can touch the same file, and an example of
+/// what they share. An empty scope is the whole repository. With the
+/// repository's tracked files, a file both scopes match; otherwise (or when
+/// no tracked file matches both) one literal prefix containing the other.
+pub fn scopes_overlap(a: &[String], b: &[String], files: &[String]) -> Option<String> {
+    if a.is_empty() || b.is_empty() {
+        let other = if a.is_empty() { b } else { a };
+        return Some(if other.is_empty() { "the whole repository".to_string() } else { other.join(", ") });
+    }
+    if let (Some(sa), Some(sb)) = (super::scope_set(a), super::scope_set(b)) {
+        if let Some(f) = files.iter().find(|f| sa.is_match(f.as_str()) && sb.is_match(f.as_str())) {
+            return Some(f.clone());
+        }
+    }
+    for x in a {
+        for y in b {
+            let (px, py) = (literal_prefix(x), literal_prefix(y));
+            let within = |p: &str, q: &str| p.is_empty() || q == p || q.starts_with(&format!("{p}/"));
+            if within(&px, &py) || within(&py, &px) {
+                return Some(if px.len() >= py.len() { x.clone() } else { y.clone() });
+            }
+        }
+    }
+    None
+}
+
+/// Of `ready` tasks (in board order), the ones that may run together now:
+/// contract tasks first, then the rest; a writer waits when its scope
+/// overlaps a running writer's or one chosen before it. Returns the chosen
+/// tasks and, for the deferred writers, why ("after T3 (shared: src/a.rs)").
+pub fn runnable(ready: &[Task], running: &[Task], files: &[String], width: usize) -> (Vec<Task>, Vec<(String, String)>) {
+    let mut order: Vec<&Task> = ready.iter().filter(|t| t.kind == "contract").collect();
+    order.extend(ready.iter().filter(|t| t.kind != "contract"));
+    let mut chosen: Vec<Task> = Vec::new();
+    let mut waits = Vec::new();
+    for task in order {
+        if chosen.len() >= width {
+            break;
+        }
+        if task.writes {
+            let busy = running.iter().chain(chosen.iter()).filter(|t| t.writes).find_map(|t| scopes_overlap(&t.scope, &task.scope, files).map(|why| (t.id.clone(), why)));
+            if let Some((other, why)) = busy {
+                waits.push((task.id.clone(), format!("after {other} (shared: {why})")));
+                continue;
+            }
+        }
+        chosen.push(task.clone());
+    }
+    (chosen, waits)
 }
 
 /// Tasks that can start now: open, owned by `parent`, every dependency done.
@@ -496,5 +571,47 @@ mod tests {
             .map(|h| h.join().unwrap())
             .collect();
         assert_eq!(winners.iter().filter(|w| **w).count(), 1);
+    }
+
+    #[test]
+    fn writers_whose_scopes_overlap_take_turns_and_contracts_go_first() {
+        let t = |id: &str, scope: &[&str], writes: bool, kind: &str| Task { id: id.into(), title: id.into(), scope: scope.iter().map(|s| s.to_string()).collect(), writes, kind: kind.into(), status: "open".into(), ..Default::default() };
+        let files: Vec<String> = ["src/parser/lex.rs", "src/parser/mod.rs", "src/render.rs", "docs/a.md"].iter().map(|s| s.to_string()).collect();
+        let ready = vec![t("T1", &["src/parser/**"], true, "work"), t("T2", &["src/parser/mod.rs"], true, "work"), t("T3", &["src/render.rs"], true, "work"), t("T4", &[], false, "work"), t("T5", &["src/api.rs"], true, "contract")];
+        let (chosen, waits) = runnable(&ready, &[], &files, 8);
+        let ids: Vec<&str> = chosen.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["T5", "T1", "T3", "T4"], "contract first, T2 waits for T1, readers never wait");
+        assert_eq!(waits, vec![("T2".to_string(), "after T1 (shared: src/parser/mod.rs)".to_string())]);
+        // A writer with no scope may touch anything: it waits for every writer.
+        let ready = vec![t("T6", &[], true, "work")];
+        let (chosen, waits) = runnable(&ready, &[t("T3", &["src/render.rs"], true, "work")], &files, 8);
+        assert!(chosen.is_empty() && waits[0].1.starts_with("after T3"), "{waits:?}");
+        // Width caps the batch (one slot: one at a time).
+        let (chosen, _) = runnable(&[t("A", &["a/"], true, "work"), t("B", &["b/"], true, "work")], &[], &[], 1);
+        assert_eq!(chosen.len(), 1);
+        // Literal prefixes without tracked files.
+        assert!(scopes_overlap(&["src/".into()], &["src/x/y.rs".into()], &[]).is_some());
+        assert!(scopes_overlap(&["src/a/".into()], &["src/b/".into()], &[]).is_none());
+    }
+
+    #[test]
+    fn writers_posted_with_a_contract_on_their_scope_wait_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |v: serde_json::Value| NewTask::from_value(&v).unwrap();
+        let posted = post(
+            dir.path(),
+            vec![
+                mk(serde_json::json!({"title": "Define the Store trait", "kind": "contract", "scope": ["src/store/mod.rs"]})),
+                mk(serde_json::json!({"title": "SQLite store", "writes": true, "scope": ["src/store/**"]})),
+                mk(serde_json::json!({"title": "Docs", "writes": true, "scope": ["docs/"]})),
+            ],
+            "",
+            "steward",
+            1,
+        )
+        .unwrap();
+        assert!(posted[0].writes, "a contract task writes");
+        assert_eq!(posted[1].deps, vec![posted[0].id.clone()]);
+        assert!(posted[2].deps.is_empty());
     }
 }

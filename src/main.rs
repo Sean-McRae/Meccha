@@ -11,7 +11,7 @@ use meccha::config::{
 use meccha::context::{
     build_system_prompt, load_context, LoadOptions, PromptContext, SettingSources,
 };
-use meccha::evolve::{propose_skill, record_lesson, save_skill};
+use meccha::evolve::{propose_skill, record_lesson};
 use meccha::hooks::HookEngine;
 use meccha::interactive::{run_repl, term_color_enabled, InteractivePrompter};
 use meccha::mcp::McpManager;
@@ -543,7 +543,7 @@ fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Res
             println!("  No saved sessions");
         } else {
             println!("  No saved sessions in this directory");
-            println!("{}", cli_out::muted("  Use --all to list every directory", color));
+            print!("{}", cli_out::follow_up("Use --all to list every directory", 2, color));
         }
         return Ok(());
     }
@@ -573,9 +573,9 @@ fn print_session_list(cwd: &Path, all: bool, json_out: bool, color: bool) -> Res
         (vec!["ID", "UPDATED", "MSGS", "TITLE"], vec![false, false, true, false])
     };
     print!("{}", cli_out::table(&headers, &rows, &right, color));
-    println!(
+    print!(
         "{}",
-        cli_out::muted(&format!("  Resume with `meccha -r <id>` · {} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }), color)
+        cli_out::follow_up(&format!("Resume with `meccha -r <id>` · {} session{}", sessions.len(), if sessions.len() == 1 { "" } else { "s" }), 2, color)
     );
     Ok(())
 }
@@ -684,7 +684,12 @@ fn run_config(action: ConfigAction, cli: &Cli, color: bool) -> Result<()> {
                 theme::paint_bold(theme::TEXT, "Provider", color),
                 cli_out::muted(source_label(&resolved.source), color)
             );
-            print!("{}", theme::kv_rows(&provider_rows(&provider), color));
+            // The same words as `doctor`: "no API key" is not "none".
+            let mut rows = provider_rows(&provider);
+            if let Some(row) = rows.iter_mut().find(|(key, _)| *key == "auth") {
+                row.1 = meccha::setup::auth_status(&resolved.config, &resolved.source).1;
+            }
+            print!("{}", theme::kv_rows(&rows, color));
             if let Some(problem) = meccha::setup::provider_problem(&resolved.config, &resolved.source) {
                 print!("{}", theme::status_warn(&format!("{} · {}", problem.summary(), problem.next_step()), color));
             }
@@ -1190,7 +1195,7 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             )
         );
         if !full {
-            println!("{}", cli_out::muted("    Run `meccha doctor --full` to also test chat and tool calls", color));
+            print!("{}", cli_out::follow_up("Run `meccha doctor --full` to also test chat and tool calls", 4, color));
         }
     } else {
         print!(
@@ -1215,9 +1220,10 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
     let failures: Vec<(String, String)> = prepared.runtime.mcp.warnings.iter().filter_map(|w| mcp_failure(w)).collect();
     if statuses.is_empty() && failures.is_empty() {
         println!("  No MCP servers configured");
-        println!(
+        let global = theme::short_path(&config_dir().join("mcp.json"));
+        print!(
             "{}",
-            cli_out::muted("  Add servers to .meccha/mcp.json or ~/.config/meccha/mcp.json, or pass --mcp-config <FILE>", color)
+            cli_out::follow_up(&format!("Add servers to .meccha/mcp.json or {global}, or pass --mcp-config <FILE>"), 2, color)
         );
     }
     for (i, status) in statuses.iter().enumerate() {
@@ -1270,7 +1276,7 @@ fn run_init(cwd: &Path, color: bool) -> Result<()> {
     let content = "# Project guide for Meccha\n\n## Overview\nDescribe what this project does and who uses it.\n\n## Architecture\n- Key directories:\n- Important modules:\n\n## Commands\n- Build:\n- Test:\n- Lint / format:\n\n## Conventions\n- Style and naming rules:\n- Generated files that must not be edited:\n\n## Gotchas\n- Environment or setup constraints:\n";
     std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     print!("{}", theme::status_ok("Created MECCHA.md", color));
-    println!("{}", cli_out::muted("    Fill it in, or run /init inside Meccha for an AI-written guide", color));
+    print!("{}", cli_out::follow_up("Fill it in, or run /init inside Meccha for an AI-written guide", 4, color));
     Ok(())
 }
 
@@ -1279,7 +1285,7 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
     if let Some(lesson) = args.lesson {
         let entry = record_lesson(cwd, &lesson)?;
         print!("{}", theme::status_ok(&format!("Lesson recorded: {}", entry.lesson), color));
-        println!("{}", cli_out::muted("    Loads into project memory in future sessions", color));
+        print!("{}", cli_out::follow_up("Loads into project memory in future sessions", 4, color));
         return Ok(());
     }
     let (store, messages) = match &args.from_session {
@@ -1287,6 +1293,13 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
         _ => SessionStore::latest(cwd)?
             .ok_or_else(|| anyhow!("no saved session in this directory"))?,
     };
+    let evidence = meccha::memory::skills::session_evidence(cwd, store.id());
+    if evidence.is_empty() {
+        return Err(anyhow!(
+            "session {} has no verified outcome to learn from (a failing command that later passed); nothing to make a skill of",
+            short_id(store.id())
+        ));
+    }
     let label = format!(
         "Learning from session {} ({} messages)",
         short_id(store.id()),
@@ -1299,14 +1312,16 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
     let (name, markdown) = result?;
     let took = theme::format_duration(t.elapsed().as_millis() as u64);
     if args.apply {
-        let path = save_skill(cwd, &name, &markdown)?;
+        let trust = meccha::memory::skills::session_trust(cwd, store.id());
+        let path = meccha::memory::skills::propose(cwd, &name, &markdown, &evidence, trust)?;
         print!(
             "{}",
             theme::status_ok(
-                &format!("Saved skill {name} to {} {}", theme::display_path(&path.display().to_string(), cwd), cli_out::muted(&format!("· {took}"), color)),
+                &format!("Proposed skill {name} in {} {}", theme::display_path(&path.display().to_string(), cwd), cli_out::muted(&format!("· {took}"), color)),
                 color
             )
         );
+        println!("{}", cli_out::muted(&format!("    Adopt it with /memory adopt {name} (it rests on {})", evidence.join(", ")), color));
     } else {
         print!("{}", theme::status_ok(&format!("Proposed skill {name} {}", cli_out::muted(&format!("· {took}"), color)), color));
         print!("{}", cli_out::rule(color));
@@ -1322,9 +1337,9 @@ async fn run_evolve(prepared: &Prepared, args: EvolveArgs, color: bool) -> Resul
             }
         }
         print!("{}", cli_out::rule(color));
-        println!(
+        print!(
             "{}",
-            cli_out::muted(&format!("  Preview only · re-run with `--name {name} --apply` to save it to .meccha/skills/{name}/SKILL.md"), color)
+            cli_out::follow_up(&format!("Preview only · re-run with `--name {name} --apply` to propose it (then /memory adopt {name})"), 2, color)
         );
     }
     Ok(())
@@ -1362,16 +1377,124 @@ fn find_update_source(explicit: Option<PathBuf>) -> Result<PathBuf> {
     ))
 }
 
-fn binary_version(path: &Path) -> Option<String> {
-    let out = std::process::Command::new(path).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
+/// What a source update is about to build: `branch ux-overhaul @ 1c4563a`,
+/// plus the tag when HEAD is on one and a note for uncommitted changes.
+/// `None` when the directory is not a git checkout.
+fn git_checkout_summary(dir: &Path) -> Option<String> {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let commit = git(&["rev-parse", "--short", "HEAD"])?;
+    let branch = git(&["symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty());
+    let tag = git(&["describe", "--tags", "--exact-match", "HEAD"]).filter(|t| !t.is_empty());
+    let mut text = match (branch, tag) {
+        (Some(branch), Some(tag)) => format!("branch {branch} @ {commit}, tag {tag}"),
+        (Some(branch), None) => format!("branch {branch} @ {commit}"),
+        (None, Some(tag)) => format!("tag {tag} @ {commit}"),
+        (None, None) => format!("detached HEAD @ {commit}"),
+    };
+    if git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty()) {
+        text.push_str(" + uncommitted changes");
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace().nth(1).map(|v| v.to_string())
+    Some(text)
 }
 
-async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
+/// `meccha update`: download the latest release, or with `--source [DIR]`
+/// build a checkout.
+async fn run_update(source: Option<Option<PathBuf>>, no_color: bool, color: bool) -> Result<i32> {
+    match source {
+        Some(dir) => run_source_update(dir, color).await,
+        None => run_download_update(no_color, color).await,
+    }
+}
+
+async fn run_download_update(no_color: bool, color: bool) -> Result<i32> {
+    use meccha::update::{format_bytes, update_from_release, Outcome, UpdateError, UpdateEvent, UpdateRequest};
+    let started = Instant::now();
+    let request = UpdateRequest::for_running_binary()?;
+    let mut spin = Some(cli_out::Spinner::start("Checking for updates", color));
+    let mut line = cli_out::ProgressLine::new(color);
+    let mut label = String::new();
+    let result = update_from_release(&request, &mut |event| {
+        if let Some(spin) = spin.take() {
+            spin.stop();
+        }
+        match event {
+            UpdateEvent::Downloading { version, asset, size } => {
+                label = format!("Downloading meccha {version}");
+                if !color {
+                    let size = size.map(|s| format!(" ({})", format_bytes(s))).unwrap_or_default();
+                    println!("  Downloading {asset}{size}");
+                }
+            }
+            UpdateEvent::Progress { done, total } => {
+                let amount = match total {
+                    Some(total) if total > 0 => format!(
+                        "{} / {} ({}%)",
+                        format_bytes(done),
+                        format_bytes(total),
+                        (done.min(total) * 100 / total)
+                    ),
+                    _ => format_bytes(done),
+                };
+                line.draw(&label, &amount, total == Some(done));
+            }
+            UpdateEvent::Fallback { asset, reason } => {
+                line.clear();
+                print!("{}", theme::status_warn(&format!("{asset} can't be used here: {reason}; trying the next build"), color));
+            }
+        }
+    })
+    .await;
+    if let Some(spin) = spin.take() {
+        spin.stop();
+    }
+    line.clear();
+    let took = cli_out::muted(&format!("(downloaded in {})", theme::format_duration(started.elapsed().as_millis() as u64)), color);
+    match result {
+        Ok(Outcome::UpToDate { current }) => {
+            print!("{}", theme::status_ok(&format!("meccha {current} is already the latest release"), color));
+            Ok(0)
+        }
+        Ok(Outcome::Ahead { current, latest }) => {
+            print!(
+                "{}",
+                theme::status_ok(&format!("meccha {current} is newer than the latest release ({latest}); nothing to update"), color)
+            );
+            Ok(0)
+        }
+        Ok(Outcome::Installed { from, to, installed, .. }) => {
+            let change = format!("Updated meccha {from} {} {to}", theme::glyph::ARROW);
+            print!(
+                "{}",
+                theme::status_ok(&format!("{change} {took} {}", cli_out::muted(&fit_for_kv(&theme::short_path(&installed)), color)), color)
+            );
+            Ok(0)
+        }
+        Err(err) => {
+            let source_helps = !matches!(&err, UpdateError::Failed(_));
+            let mut text = match &err {
+                UpdateError::Failed(_) => format!("Update failed: {err}"),
+                _ => err.to_string(),
+            };
+            if source_helps {
+                text.push_str(" · build from source with `meccha update --source`");
+            }
+            eprint!("{}", theme::status_err(&text, meccha::render::stderr_color_enabled(no_color)));
+            Ok(1)
+        }
+    }
+}
+
+async fn run_source_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     let src = find_update_source(source)?;
     let manifest = src.join("Cargo.toml");
     if !is_meccha_source(&src) {
@@ -1380,6 +1503,13 @@ async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
             src.display()
         ));
     }
+    // Say exactly what is being built: the checkout as it is, whatever
+    // branch it is on, not necessarily a release.
+    let checkout = git_checkout_summary(&src).map(|c| format!(" · {c}")).unwrap_or_default();
+    print!(
+        "{}",
+        theme::status_note(&format!("Building meccha from {}{checkout}", theme::short_path(&src)), color)
+    );
     // With a terminal, cargo runs quietly under a spinner (errors still
     // print); without one, cargo's own progress lines pass through.
     let t = Instant::now();
@@ -1387,16 +1517,14 @@ async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
     cargo.arg("build").arg("--release").arg("--manifest-path").arg(&manifest);
     if color {
         cargo.arg("--quiet");
-    } else {
-        println!("  Building meccha from {}", theme::short_path(&src));
     }
-    let spin = cli_out::Spinner::start_timed(&format!("Building meccha from {}", theme::short_path(&src)), color);
+    let spin = cli_out::Spinner::start_timed("Building with cargo build --release", color);
     let status = tokio::task::block_in_place(|| cargo.status());
     spin.stop();
     let status = status.context("running cargo (is the Rust toolchain installed?)")?;
     if !status.success() {
         return Err(anyhow!(
-            "cargo build --release failed ({status}); fix the errors above and run `meccha update` again"
+            "cargo build --release failed ({status}); fix the errors above and run `meccha update --source` again"
         ));
     }
     let built_name = if cfg!(windows) { "meccha.exe" } else { "meccha" };
@@ -1411,32 +1539,27 @@ async fn run_update(source: Option<PathBuf>, color: bool) -> Result<i32> {
         "{}",
         theme::status_ok(&format!("Built in {}", theme::format_duration(t.elapsed().as_millis() as u64)), color)
     );
-    let installed = std::env::current_exe().context("locating the running Meccha binary")?;
-    let new_version = binary_version(&built).unwrap_or_else(|| "?".to_string());
-    if installed == built {
+    let installed = meccha::update::installed_binary()?;
+    let new_version = meccha::update::probe_version(&built).await.unwrap_or_else(|_| "?".to_string());
+    if std::fs::canonicalize(&built).unwrap_or_else(|_| built.clone()) == installed {
         print!(
             "{}",
             theme::status_ok(&format!("meccha {new_version} is running from the build output {}", cli_out::muted(&theme::short_path(&built), color)), color)
         );
         return Ok(0);
     }
-    let installed_dir = installed
-        .parent()
-        .ok_or_else(|| anyhow!("cannot find the install directory for {}", installed.display()))?;
-    // Stage the new binary next to the installed one, then rename it over.
-    // On Unix the running process keeps the old inode, so replacing is safe.
-    let staged = installed_dir.join(format!(".meccha-update-{}", std::process::id()));
-    std::fs::copy(&built, &staged)
-        .with_context(|| format!("copying {} to {}", built.display(), staged.display()))?;
-    if let Err(err) = std::fs::rename(&staged, &installed) {
-        let _ = std::fs::remove_file(&staged);
+    // Stage the new binary next to the installed one, then rename it over
+    // (on Windows the running binary is moved aside first).
+    meccha::update::remove_moved_aside(&installed);
+    let staged = meccha::update::copy_staged(&installed, &built)?;
+    if let Err(err) = meccha::update::swap_in(&staged, &installed) {
         return Err(anyhow!(
             "could not replace {}: {err}. Close other Meccha instances and retry, or run `cargo install --path {} --force`.",
             installed.display(),
             src.display()
         ));
     }
-    let version = binary_version(&installed).unwrap_or(new_version);
+    let version = meccha::update::probe_version(&installed).await.unwrap_or(new_version);
     let change = if version == VERSION {
         format!("Reinstalled meccha {version}")
     } else {
@@ -1523,7 +1646,7 @@ fn resolve_mission_id(state_dir: &Path, prefix: &str) -> Result<String> {
 async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
     use meccha::daemon::client;
     let state_dir = meccha::daemon::state_dir();
-    let not_running = || anyhow!("the daemon is not running · start it with `meccha daemon start`");
+    let not_running = || anyhow!("the daemon is not running");
     match action {
         DaemonAction::Serve => meccha::daemon::server::serve().await,
         DaemonAction::Supervise => client::supervise().await,
@@ -1531,15 +1654,15 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
             let (pid, started) = tokio::task::spawn_blocking(move || client::start(&state_dir)).await??;
             let line = if started { format!("Daemon started · pid {pid}") } else { format!("Daemon already running · pid {pid}") };
             print!("{}", cli_out::check_row(cli_out::Check::Ok, &line, None, "", color));
-            println!("{}", cli_out::muted("  It keeps running after this terminal closes · meccha daemon status", color));
+            print!("{}", cli_out::follow_up("It keeps running after this terminal closes · meccha daemon status", 4, color));
             Ok(0)
         }
         DaemonAction::Stop => {
             if tokio::task::spawn_blocking(move || client::stop(&state_dir)).await?? {
                 print!("{}", cli_out::check_row(cli_out::Check::Ok, "Daemon stopped", None, "", color));
-                println!("{}", cli_out::muted("  Running missions resume when it starts again", color));
+                print!("{}", cli_out::follow_up("Running missions resume when it starts again", 4, color));
             } else {
-                println!("{}", cli_out::muted("  The daemon was not running", color));
+                print!("{}", cli_out::check_row(cli_out::Check::Info, "The daemon was not running", None, "", color));
             }
             Ok(0)
         }
@@ -1552,7 +1675,7 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
                 }
                 Err(_) => {
                     print!("{}", cli_out::check_row(cli_out::Check::Info, "Daemon not running", None, "", color));
-                    println!("{}", cli_out::muted("  Start it with `meccha daemon start`", color));
+                    print!("{}", cli_out::follow_up("Start it with `meccha daemon start`", 4, color));
                     return Ok(1);
                 }
             };
@@ -1610,7 +1733,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     let id: String = mission["id"].as_str().unwrap_or("").chars().take(8).collect();
     let detail = if started { "daemon started" } else { "" };
     print!("{}", cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
-    println!("{}", cli_out::muted("  Runs unattended · watch and steer it in `meccha` · meccha daemon status", color));
+    print!("{}", cli_out::follow_up("Runs unattended · watch and steer it in `meccha` · meccha daemon status", 4, color));
     Ok(0)
 }
 
@@ -1905,7 +2028,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     // Commands that need neither the provider nor MCP run before `prepare`,
     // so they are instant and still work when the config is broken.
     match &command {
-        Some(CliCommand::Update { source }) => return run_update(source.clone(), color).await,
+        Some(CliCommand::Update { source }) => return run_update(source.clone(), cli.no_color, color).await,
         Some(CliCommand::Version) => {
             quiet_broken_pipes();
             println!("meccha {VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);
@@ -1982,9 +2105,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     print_json(&serde_json::to_value(&skills)?);
                 } else if skills.is_empty() {
                     println!("  No skills found");
-                    println!(
+                    print!(
                         "{}",
-                        cli_out::muted("  Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session", color)
+                        cli_out::follow_up("Add .meccha/skills/<name>/SKILL.md, or run `meccha evolve --apply` after a session", 2, color)
                     );
                 } else {
                     let rows: Vec<(String, String)> = skills
