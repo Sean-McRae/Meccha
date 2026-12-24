@@ -186,7 +186,7 @@ pub async fn js_click_listener_backend_ids(cdp: &CdpClient, sid: &str) -> HashSe
         .filter(|p| {
             p.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|n| super::py::isdigit(n))
+                .is_some_and(super::py::isdigit)
         })
         .filter_map(|p| p.get("value").and_then(|v| v.get("objectId")).and_then(Value::as_str))
         .map(str::to_string)

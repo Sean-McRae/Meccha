@@ -210,7 +210,7 @@ pub async fn state_lite(st: &Arc<DaemonState>, inst: &Arc<BrowserInstance>) -> R
         if elements.len() >= max {
             break;
         }
-        let num = |k: &str| it.get(k).and_then(|v| pyfmt::py_float(v)).unwrap_or(0.0);
+        let num = |k: &str| it.get(k).and_then(pyfmt::py_float).unwrap_or(0.0);
         let (x, y, w, h) = (num("x"), num("y"), num("w"), num("h"));
         let mut e = Map::new();
         e.insert("tag".into(), it.get("tag").cloned().unwrap_or(Value::Null));

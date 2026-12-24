@@ -722,16 +722,14 @@ pub async fn index_pointer_elements(
     if extra.is_empty() {
         return Ok((text, frame_index));
     }
-    let mut nxt = frame_index.keys().next_back().map(|k| k + 1).unwrap_or(SYNTHETIC_BASE);
+    let first = frame_index.keys().next_back().map(|k| k + 1).unwrap_or(SYNTHETIC_BASE);
     let mut lines = vec![
         String::new(),
         "[clickable by cursor/handler, missing from the index above — synthetic indices, refreshed each /state]"
             .to_string(),
     ];
-    for it in extra.iter().take(80) {
-        let idx = nxt;
-        nxt += 1;
-        let num = |k: &str| it.get(k).and_then(|v| pyfmt::py_float(v)).unwrap_or(0.0);
+    for (idx, it) in (first..).zip(extra.iter().take(80)) {
+        let num = |k: &str| it.get(k).and_then(pyfmt::py_float).unwrap_or(0.0);
         frame_index.insert(
             idx,
             SyntheticEntry {

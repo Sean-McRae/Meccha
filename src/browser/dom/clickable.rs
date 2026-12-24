@@ -177,10 +177,7 @@ pub fn is_interactive(tree: &DomTree, i: NodeIdx) -> bool {
             return true;
         }
     }
-    if node.snapshot.as_ref().and_then(|s| s.cursor_style.as_deref()) == Some("pointer") {
-        return true;
-    }
-    false
+    node.snapshot.as_ref().and_then(|s| s.cursor_style.as_deref()) == Some("pointer")
 }
 
 #[cfg(test)]

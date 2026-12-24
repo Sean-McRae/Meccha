@@ -932,6 +932,7 @@ pub async fn build_enhanced_tree(
 
 /// Build a tree from already-collected CDP results (tests and offline
 /// replays): one target, no cross-origin recursion.
+#[allow(clippy::too_many_arguments)] // one argument per collected CDP result
 pub fn tree_from_cdp(
     dom_tree: &Value,
     snapshot: &Value,

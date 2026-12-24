@@ -657,7 +657,7 @@ async fn oopif_index_synthetic_fallback() {
     // Stale after navigation: the table is republished without it.
     rig.goto(&format!("http://127.0.0.1:{port}/normal.html")).await;
     let _ = rig.state().await;
-    assert!(rig.st.ext::<DomState>().frame_index().get(&btn).is_none());
+    assert!(!rig.st.ext::<DomState>().frame_index().contains_key(&btn));
     rig.shutdown().await;
 }
 
@@ -666,15 +666,36 @@ async fn deep_dom_survives_the_json_depth_limit() {
     let Some(chrome) = chrome() else { return };
     let port = fixture_server().await;
     let rig = Rig::new(&chrome, true).await;
+    let nest = |n: usize| {
+        format!(
+            "(() => {{ document.getElementById('deep')?.remove(); let n = document.createElement('div'); n.id = 'deep'; \
+              document.body.appendChild(n); for (let i = 1; i < {n}; i++) {{ const d = document.createElement('div'); n.appendChild(d); n = d; }} \
+              const b = document.createElement('button'); b.id = 'deep-btn'; b.textContent = 'DEEP'; n.appendChild(b); return 1; }})()"
+        )
+    };
     rig.goto(&format!("http://127.0.0.1:{port}/normal.html")).await;
-    rig.js(
-        "(() => { let n = document.body; for (let i = 0; i < 150; i++) { const d = document.createElement('div'); n.appendChild(d); n = d; } \
-          const b = document.createElement('button'); b.id = 'deep-btn'; b.textContent = 'DEEP'; n.appendChild(b); return 1; })()",
-    )
-    .await;
+    // 100 levels: past serde_json's default 128-deep frame limit (the reply
+    // nests ~2 levels per element), within Chrome's own encoder limit.
+    rig.js(&nest(100)).await;
     let st = rig.state().await;
     let dom = st["dom"].as_str().unwrap();
     assert!(find_index(dom, "deep-btn").is_some(), "{dom}");
+    // What Chrome itself does with a deeper document (recorded, not asserted).
+    for depth in [140, 160, 300] {
+        rig.js(&nest(depth)).await;
+        let r = rig
+            .page
+            .cdp()
+            .send("DOM.getDocument", json!({"depth": -1, "pierce": true}), Some(rig.page.session_id()))
+            .await;
+        eprintln!(
+            "OPEN-ITEM getDocument at {depth} nested divs: {}",
+            match &r {
+                Ok(_) => "ok".to_string(),
+                Err(e) => e.to_string(),
+            }
+        );
+    }
     rig.shutdown().await;
 }
 
@@ -727,5 +748,16 @@ Search
 \t[31]<a />
 \t\tInner link";
     assert_eq!(normalize_indices(dom), normalize_indices(expected));
+    // Open item: which `<html>` elements carry a CDP `frameId` (that decides
+    // which frames' scroll offsets the visibility walk subtracts).
+    let map = rig.st.ext::<DomState>().selector_map().unwrap();
+    let html: Vec<(Option<String>, Option<String>)> = map
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.tag == "html")
+        .map(|n| (n.frame_id.clone(), n.parent.map(|p| map.tree.node(p).node_name.clone())))
+        .collect();
+    eprintln!("OPEN-ITEM html frameId: {html:?}");
     rig.shutdown().await;
 }
