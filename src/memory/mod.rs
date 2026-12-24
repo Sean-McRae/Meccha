@@ -26,6 +26,7 @@ pub mod consolidate;
 pub mod episodes;
 pub mod history;
 pub mod jit;
+pub mod maintain;
 pub mod notes;
 pub mod pointers;
 pub mod recall;
