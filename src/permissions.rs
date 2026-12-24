@@ -1015,10 +1015,21 @@ impl PermissionEngine {
     /// on their own. `None` when the file is not protected or the user
     /// allowed it by a rule naming it or a grant for that file.
     fn protected_edit(&self, tool: &str, input: &Value) -> Option<String> {
-        if !is_edit_tool(tool) {
-            return None;
+        if is_edit_tool(tool) {
+            let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str()).filter(|r| !r.is_empty())?;
+            return self.protected_path(tool, input, raw);
         }
-        let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str()).filter(|r| !r.is_empty())?;
+        // Code tools that write files known up front (SymbolEdit,
+        // ApplyPatch, `apply_patch` in Bash, AstGrep's path): each file as
+        // an Edit of it.
+        let targets = crate::code::edit_targets(tool, input, &self.cwd)?;
+        targets.iter().find_map(|path| {
+            let raw = path.display().to_string();
+            self.protected_path("Edit", &serde_json::json!({"file_path": raw}), &raw)
+        })
+    }
+
+    fn protected_path(&self, tool: &str, input: &Value, raw: &str) -> Option<String> {
         let lexical = crate::config::normalize_path(&if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { self.cwd.join(raw) });
         let real = resolve_user_path(raw, &self.cwd);
         let reason = crate::security::protected::reason(&real, &self.cwd).or_else(|| crate::security::protected::reason(&lexical, &self.cwd))?;
@@ -1034,6 +1045,18 @@ impl PermissionEngine {
             return None;
         }
         Some(format!("{} is protected: {reason}", real.strip_prefix(&self.cwd).unwrap_or(&real).display()))
+    }
+
+    /// Why a write a tool found while running (an AstGrep rewrite, an Lsp
+    /// rename, a Checkpoint restore) may not touch `path` without its own
+    /// approval: as for an Edit of it, except in bypass mode. `None` when
+    /// it may.
+    pub fn protected_write(&self, path: &Path) -> Option<String> {
+        if self.current_mode() == PermissionMode::BypassPermissions {
+            return None;
+        }
+        let raw = path.display().to_string();
+        self.protected_path("Edit", &serde_json::json!({"file_path": raw}), &raw)
     }
 
     /// A file a shell redirect may write without asking must not be a

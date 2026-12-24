@@ -184,7 +184,7 @@ fn cargo_workspace_root(dir: &Path) -> PathBuf {
     let mut up = dir.parent();
     while let Some(d) = up {
         let manifest = d.join("Cargo.toml");
-        if manifest.is_file() && std::fs::read_to_string(&manifest).is_ok_and(|t| t.contains("[workspace]")) {
+        if manifest.is_file() && crate::code::read_to_string(&manifest).is_ok_and(|t| t.contains("[workspace]")) {
             best = d.to_path_buf();
         }
         up = d.parent();
@@ -281,8 +281,22 @@ pub enum Lookup {
     None,
 }
 
-/// The running client for `file`, starting it when `start` is set.
-pub async fn client_for(settings: &CodeSettings, cwd: &Path, file: &Path, start: bool) -> Lookup {
+/// Whether a lookup may start a server that is not running. Starting one
+/// runs a program that reads (and for some, builds and runs) the project,
+/// so it is decided as the command line it runs.
+#[derive(Clone, Copy)]
+pub enum Start<'a> {
+    Never,
+    /// When the permission engine allows the command, asking the user if
+    /// it asks (a model's Lsp call).
+    Ask(&'a crate::tools::ToolContext),
+    /// Only when the engine allows it outright (diagnostics after an edit,
+    /// which must not interrupt with a question).
+    IfAllowed(&'a crate::tools::ToolContext),
+}
+
+/// The running client for `file`, starting it when `start` allows.
+pub async fn client_for(settings: &CodeSettings, cwd: &Path, file: &Path, start: Start<'_>) -> Lookup {
     let (spec, program, root) = match resolve(settings, cwd, file).await {
         Resolution::Server { spec, program, root } => (spec, program, root),
         Resolution::Missing { hint } => return Lookup::Missing { hint },
@@ -307,8 +321,20 @@ pub async fn client_for(settings: &CodeSettings, cwd: &Path, file: &Path, start:
             None => 0,
         }
     };
-    if !start {
-        return Lookup::NotRunning { name: spec.name };
+    let command = crate::code::command_line(&program, &spec.args);
+    let allowed = match start {
+        Start::Never => return Lookup::NotRunning { name: spec.name },
+        Start::Ask(ctx) => crate::code::authorize_run(ctx, &command),
+        Start::IfAllowed(ctx) => {
+            if crate::code::may_run(ctx, &command) {
+                Ok(())
+            } else {
+                return Lookup::NotRunning { name: spec.name };
+            }
+        }
+    };
+    if let Err(reason) = allowed {
+        return Lookup::Failed { reason: format!("{} was not started: {reason}", spec.name) };
     }
     let lock = start_locks().lock().unwrap().entry(key.clone()).or_default().clone();
     let _guard = lock.lock().await;

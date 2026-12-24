@@ -42,7 +42,7 @@ pub async fn edit_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutc
     let code = settings(ctx);
     let mut input = input.clone();
     let path = input.get("file_path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).map(|raw| crate::config::resolve_user_path(raw, &ctx.cwd));
-    let old_text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    let old_text = path.as_ref().and_then(|p| crate::code::read_to_string(p).ok());
     let source = path.as_deref().and_then(language_of).is_some_and(super::is_source_language);
     if code.placeholder_guard() && source {
         if let Some(found) = introduced_placeholder(name, &input, old_text.as_deref()) {
@@ -82,6 +82,31 @@ pub async fn edit_tool(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutc
     outcome
 }
 
+/// The `(old, new)` pair the edit tool applies when `old` matches `content`
+/// as it stands: exactly, or with `\r\n` line endings in a CRLF file (Read
+/// shows plain newlines; the edit tool translates). `None` otherwise.
+fn exact_form(content: &str, old: &str, new: &str) -> Option<(String, String)> {
+    if content.contains(old) {
+        return Some((old.to_string(), new.to_string()));
+    }
+    if content.contains("\r\n") && old.contains('\n') && !old.contains("\r\n") {
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        let old_crlf = crlf(old);
+        if content.contains(&old_crlf) {
+            return Some((old_crlf, crlf(new)));
+        }
+    }
+    None
+}
+
+/// A whitespace-tolerant match in a CRLF file keeps its line endings.
+fn keep_crlf(mut rw: super::lenient::Rewrite) -> super::lenient::Rewrite {
+    if rw.old.contains("\r\n") && !rw.new.contains("\r\n") {
+        rw.new = rw.new.replace('\n', "\r\n");
+    }
+    rw
+}
+
 /// Rewrite Edit/MultiEdit input whose old_string misses only by
 /// whitespace; returns the notes to add to the result.
 fn tolerate_whitespace(name: &str, input: &mut Value, old_text: &str) -> Vec<String> {
@@ -91,8 +116,8 @@ fn tolerate_whitespace(name: &str, input: &mut Value, old_text: &str) -> Vec<Str
             let old = input.get("old_string").and_then(Value::as_str).unwrap_or("");
             let new = input.get("new_string").and_then(Value::as_str).unwrap_or("");
             let replace_all = input.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
-            if !old.is_empty() && !replace_all && !old_text.contains(old) {
-                if let Some(rw) = super::lenient::rewrite(old_text, old, new) {
+            if !old.is_empty() && !replace_all && exact_form(old_text, old, new).is_none() {
+                if let Some(rw) = super::lenient::rewrite(old_text, old, new).map(keep_crlf) {
                     notes.push(rw.note());
                     input["old_string"] = Value::String(rw.old);
                     input["new_string"] = Value::String(rw.new);
@@ -109,14 +134,14 @@ fn tolerate_whitespace(name: &str, input: &mut Value, old_text: &str) -> Vec<Str
                 if old.is_empty() {
                     break;
                 }
-                if content.contains(&old) {
+                if let Some((old, new)) = exact_form(&content, &old, &new) {
                     content = if replace_all { content.replace(&old, &new) } else { content.replacen(&old, &new, 1) };
                     continue;
                 }
                 if replace_all {
                     break;
                 }
-                let Some(rw) = super::lenient::rewrite(&content, &old, &new) else { break };
+                let Some(rw) = super::lenient::rewrite(&content, &old, &new).map(keep_crlf) else { break };
                 notes.push(format!("Edit {}: {}", index + 1, rw.note()));
                 content = content.replacen(&rw.old, &rw.new, 1);
                 edit["old_string"] = Value::String(rw.old);
@@ -281,7 +306,7 @@ impl Before {
             }
             let mut lsp_before = None;
             if code.diagnostics() && super::is_source_language(lang) {
-                if let servers::Lookup::Ready(client) = servers::client_for(code, &ctx.cwd, &change.path, code.start_servers()).await {
+                if let servers::Lookup::Ready(client) = servers::client_for(code, &ctx.cwd, &change.path, if code.start_servers() { servers::Start::IfAllowed(ctx) } else { servers::Start::Never }).await {
                     client.refresh_open();
                     let keys = match &change.old {
                         Some(text) => client.diagnostics_for(&change.path, text).await.map(|d| lsp::keys_of(&d, text)),
@@ -290,7 +315,7 @@ impl Before {
                     let mut others = HashMap::new();
                     for (path, items) in client.all_diagnostics() {
                         if path != change.path {
-                            let text = std::fs::read_to_string(&path).unwrap_or_default();
+                            let text = crate::code::read_to_string(&path).unwrap_or_default();
                             others.insert(path, lsp::keys_of(&items, &text));
                         }
                     }
@@ -313,9 +338,9 @@ impl Before {
         let mut checked = 0usize;
         let mut errors = 0usize;
         for entry in self.entries {
-            let Ok(mut text) = std::fs::read_to_string(&entry.path) else { continue };
+            let Ok(mut text) = crate::code::read_to_string(&entry.path) else { continue };
             if code.format_on_write() {
-                if let Some((tool, formatted)) = format(&entry.path, entry.lang, &text).await {
+                if let Some((tool, formatted)) = format(ctx, &entry.path, entry.lang, &text).await {
                     if formatted != text && std::fs::write(&entry.path, &formatted).is_ok() {
                         let (added, removed) = super::change_counts(&text, &formatted);
                         notes.push(format!("Formatted {} with {tool} (+{added} −{removed}); Read it before the next exact Edit.", rel(ctx, &entry.path)));
@@ -356,7 +381,7 @@ impl Before {
                     if other == entry.path {
                         continue;
                     }
-                    let other_text = std::fs::read_to_string(&other).unwrap_or_default();
+                    let other_text = crate::code::read_to_string(&other).unwrap_or_default();
                     let other_lines: Vec<&str> = other_text.lines().collect();
                     let old_keys = before.others.get(&other).cloned().unwrap_or_default();
                     let shown_other = rel(ctx, &other);
@@ -488,7 +513,8 @@ pub async fn syntax_problems(lang: &str, path: &Path, text: &str) -> Option<(Str
             let python = super::find_executable("python3").or_else(|| super::find_executable("python"));
             if let Some(python) = python {
                 let script = "import ast,sys\ntry:\n    ast.parse(sys.stdin.read())\nexcept SyntaxError as e:\n    print(f'{e.lineno}:{e.offset}:{e.msg}')\n    sys.exit(1)\n";
-                if let Some((code, stdout, _)) = super::run_program(&python, &["-c".into(), script.into()], &dir, Some(text), timeout).await {
+                // -I: nothing from the file's folder (a planted `ast.py`) is imported.
+                if let Some((code, stdout, _)) = super::run_program(&python, &["-I".into(), "-c".into(), script.into()], &dir, Some(text), timeout).await {
                     let problems = if code == 0 { Vec::new() } else { parse_line_col_message(&stdout) };
                     if code == 0 || !problems.is_empty() {
                         return Some(("Python parser".into(), problems));
@@ -617,7 +643,7 @@ pub fn bracket_problems(lang: &str, text: &str) -> Vec<Problem> {
 fn cargo_edition(path: &Path) -> String {
     let mut dir = path.parent();
     while let Some(d) = dir {
-        if let Ok(text) = std::fs::read_to_string(d.join("Cargo.toml")) {
+        if let Ok(text) = crate::code::read_to_string(d.join("Cargo.toml")) {
             static EDITION: OnceLock<Regex> = OnceLock::new();
             let re = EDITION.get_or_init(|| Regex::new(r#"(?m)^\s*edition\s*=\s*"(\d{4})""#).unwrap());
             if let Some(c) = re.captures(&text) {
@@ -644,8 +670,10 @@ fn upward(path: &Path, names: &[&str]) -> Option<PathBuf> {
 }
 
 /// The project's formatter for `path`, run on `text` via stdin: (tool,
-/// formatted text). `None` when there is none or it failed.
-pub async fn format(path: &Path, lang: &str, text: &str) -> Option<(String, String)> {
+/// formatted text). `None` when there is none or it failed. Prettier runs
+/// the project's code (a binary in node_modules, a JavaScript config), so
+/// it runs only when its command would be allowed without asking.
+pub async fn format(ctx: &crate::tools::ToolContext, path: &Path, lang: &str, text: &str) -> Option<(String, String)> {
     let dir = path.parent()?.to_path_buf();
     let file = path.to_string_lossy().into_owned();
     let timeout = Duration::from_secs(10);
@@ -679,6 +707,9 @@ pub async fn format(path: &Path, lang: &str, text: &str) -> Option<(String, Stri
         _ => Vec::new(),
     };
     for (program, args, tool) in attempts {
+        if tool == "prettier" && !super::may_run(ctx, &super::command_line(&program, &args)) {
+            continue;
+        }
         if let Some((0, out, _)) = super::run_program(&program, &args, &dir, Some(text), timeout).await {
             if !out.trim().is_empty() {
                 return Some((tool.to_string(), out));
@@ -752,7 +783,7 @@ mod tests {
         let tolerant = crate::tools::execute_tool(&ctx, "Edit", &json!({"file_path": "a.rs", "old_string": "let x = 1;\nprintln!(\"{x}\");", "new_string": "let x = 2;\nprintln!(\"{x}\");"})).await;
         assert!(!tolerant.is_error, "{}", tolerant.output);
         assert!(tolerant.output.contains("whitespace-equivalent lines 2–3"), "{}", tolerant.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.rs")).unwrap(), "fn main() {\n    let x = 2;\n    println!(\"{x}\");\n}\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("a.rs")).unwrap(), "fn main() {\n    let x = 2;\n    println!(\"{x}\");\n}\n");
         // The syntax check reports a bracket the edit broke, and only that.
         let broken = crate::tools::execute_tool(&ctx, "Edit", &json!({"file_path": "a.rs", "old_string": "    let x = 2;\n", "new_string": "    let x = (2;\n"})).await;
         assert!(!broken.is_error, "{}", broken.output);
@@ -781,10 +812,10 @@ mod tests {
         std::fs::write(dir.path().join("m.py"), "def f():\n    a = 1\n    b = 2\n").unwrap();
         let out = crate::tools::execute_tool(&ctx, "MultiEdit", &json!({"file_path": "m.py", "edits": [{"old_string": "a = 1", "new_string": "a = 10"}, {"old_string": "b = 2", "new_string": "b = 20"}]})).await;
         assert!(!out.is_error, "{}", out.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("m.py")).unwrap(), "def f():\n    a = 10\n    b = 20\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("m.py")).unwrap(), "def f():\n    a = 10\n    b = 20\n");
         let out = crate::tools::execute_tool(&ctx, "MultiEdit", &json!({"file_path": "m.py", "edits": [{"old_string": "def f():\na = 10", "new_string": "def g():\na = 11"}]})).await;
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.contains("Edit 1: Note"), "{}", out.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("m.py")).unwrap(), "def g():\n    a = 11\n    b = 20\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("m.py")).unwrap(), "def g():\n    a = 11\n    b = 20\n");
     }
 }

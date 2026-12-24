@@ -521,7 +521,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     unsupported += 1;
                     continue;
                 };
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let Ok(text) = crate::code::read_to_string(&path) else { continue };
                 match library::matches(lang, &text, pattern, rewrite) {
                     Ok(hits) if !hits.is_empty() => {
                         found.insert(path, hits);
@@ -544,7 +544,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let files = super::walk_files(&scope, 30_000, lang_matches);
         let mut found = BTreeMap::new();
         for path in files {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Ok(text) = crate::code::read_to_string(&path) else { continue };
             let lang = language_of(&path).unwrap_or("");
             match builtin_matches(lang, &text, pattern, rewrite) {
                 Ok(hits) if !hits.is_empty() => {
@@ -565,7 +565,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let mut out = format!("{total} match{} in {} file{} via {engine}:", if total == 1 { "" } else { "es" }, per_file.len(), if per_file.len() == 1 { "" } else { "s" });
         let mut shown = 0;
         'files: for (path, hits) in &per_file {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let text = crate::code::read_to_string(path).unwrap_or_default();
             for hit in hits {
                 if shown >= max {
                     break 'files;
@@ -584,7 +584,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let mut changes = Vec::new();
     for (path, hits) in &per_file {
-        let Ok(old) = std::fs::read_to_string(path) else { continue };
+        let Ok(old) = crate::code::read_to_string(path) else { continue };
         let new = apply_found(&old, hits);
         if new != old {
             changes.push(FileChange { path: path.clone(), old: Some(old), new: Some(new) });
@@ -601,6 +601,9 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if !ctx.permissions.within_workspace(&change.path) {
                 return ToolOutcome::err(format!("{} is outside the workspace; nothing was written.", change.path.display()));
             }
+        }
+        if let Err(err) = super::guard_protected(ctx, "AstGrep", input, &changes.iter().map(|c| c.path.as_path()).collect::<Vec<_>>()) {
+            return ToolOutcome::err(err);
         }
         let before = super::checks::Before::capture(ctx, &changes).await;
         if let Err(err) = apply_changes(ctx, &changes) {
@@ -673,12 +676,12 @@ mod tests {
         assert!(search.output.starts_with("2 matches in 1 file via") && search.output.contains("a.py:3  print(x, 1)"), "{}", search.output);
         let dry = run(&ctx, &json!({"pattern": "print($$$A)", "rewrite": "log($$$A)"})).await;
         assert!(dry.output.contains("Dry run: 2 rewrites") && dry.output.contains("+    log(x, 1)"), "{}", dry.output);
-        assert!(std::fs::read_to_string(dir.path().join("a.py")).unwrap().contains("print(x)"));
+        assert!(crate::code::read_to_string(dir.path().join("a.py")).unwrap().contains("print(x)"));
         let applied = run(&ctx, &json!({"pattern": "print($$$A)", "rewrite": "log($$$A)", "dry_run": false})).await;
         assert!(!applied.is_error, "{}", applied.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.py")).unwrap(), "def f(x):\n    log(x)\n    log(x, 1)\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("a.py")).unwrap(), "def f(x):\n    log(x)\n    log(x, 1)\n");
         assert!(applied.output.contains("Checks: no new problems"), "{}", applied.output);
         crate::tools::rewind_checkpoints(&ctx, 1).unwrap();
-        assert!(std::fs::read_to_string(dir.path().join("a.py")).unwrap().contains("print(x, 1)"));
+        assert!(crate::code::read_to_string(dir.path().join("a.py")).unwrap().contains("print(x, 1)"));
     }
 }

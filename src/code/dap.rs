@@ -541,7 +541,7 @@ async fn snapshot(ctx: &ToolContext, session: &Session) -> String {
     let Some(top) = frames.first() else { return format!("{out}; no stack frames.") };
     out.push_str(&format!(" in {}", frame_location(ctx, top)));
     if let (Some(path), Some(line)) = (top.pointer("/source/path").and_then(Value::as_str), top.get("line").and_then(Value::as_u64)) {
-        if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(text) = crate::code::read_to_string(path) {
             let line = line as usize;
             for (i, l) in text.lines().enumerate().skip(line.saturating_sub(4)).take(7) {
                 out.push_str(&format!("\n{}{:>5}\t{l}", if i + 1 == line { "→" } else { " " }, i + 1));
@@ -676,6 +676,22 @@ async fn frame_id(session: &Session, input: &Value) -> Result<i64, String> {
     let index = input.get("frame").and_then(Value::as_u64).unwrap_or(0) as usize;
     let frames = frames(session, index + 1).await?;
     frames.get(index).and_then(|f| f.get("id")).and_then(Value::as_i64).ok_or_else(|| format!("No frame #{index} (the program may not be stopped)."))
+}
+
+/// The command a launch runs the program as, for the permission engine:
+/// what running it without a debugger would be (`python3 app.py --x`,
+/// `./target/debug/app`).
+pub fn launch_command(input: &Value) -> Option<String> {
+    let program = str_arg(input, "program")?;
+    let runner: &[&str] = match language_of(Path::new(program)) {
+        Some("python") => &["python3"],
+        Some("javascript" | "javascriptreact" | "typescript" | "typescriptreact") => &["node"],
+        Some("go") => &["go", "run"],
+        _ => &[],
+    };
+    let args = input.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+    let words: Vec<String> = runner.iter().map(|w| w.to_string()).chain(std::iter::once(program.to_string())).chain(args).collect();
+    Some(words.iter().map(|w| super::shell_word(w)).collect::<Vec<_>>().join(" "))
 }
 
 async fn start(ctx: &ToolContext, input: &Value, attach: bool, timeout: Duration) -> ToolOutcome {
@@ -956,7 +972,7 @@ mod tests {
                 "launch" => {
                     program = PathBuf::from(args["program"].as_str().unwrap_or(""));
                     launch_seq = message["seq"].clone();
-                    lines = std::fs::read_to_string(&program).map(|t| t.lines().count()).unwrap_or(0);
+                    lines = crate::code::read_to_string(&program).map(|t| t.lines().count()).unwrap_or(0);
                     send(&mut out, json!({"type": "event", "event": "initialized"}));
                     // The launch reply comes after configurationDone.
                 }

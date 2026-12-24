@@ -223,7 +223,7 @@ fn refresh(root: &Path, scope: &Path) -> Vec<(PathBuf, Arc<Vec<Chunk>>)> {
                 continue;
             }
         }
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = crate::code::read_to_string(path) else { continue };
         let rel_path = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
         let chunks = Arc::new(chunk_file(&rel_path, path, &text));
         index.files.insert(path.clone(), FileEntry { stamp, chunks: chunks.clone() });
@@ -335,7 +335,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut out = format!("Top {} of {} matching sections for `{query}` ({files} files, {engine}):", hits.len().min(max), hits.len());
     let mut texts: HashMap<PathBuf, String> = HashMap::new();
     for hit in hits.iter().take(max) {
-        let text = texts.entry(hit.path.clone()).or_insert_with(|| std::fs::read_to_string(&hit.path).unwrap_or_default());
+        let text = texts.entry(hit.path.clone()).or_insert_with(|| crate::code::read_to_string(&hit.path).unwrap_or_default());
         let lines: Vec<&str> = text.lines().collect();
         let label = if hit.chunk.label.is_empty() { String::new() } else { format!("  {}", hit.chunk.label) };
         out.push_str(&format!("\n\n{}:{}-{}{label}", rel(ctx, &hit.path), hit.chunk.start + 1, hit.chunk.end + 1));
@@ -427,7 +427,7 @@ mod dense {
         let texts: Vec<String> = candidates
             .iter()
             .map(|h| {
-                let text = std::fs::read_to_string(&h.path).unwrap_or_default();
+                let text = crate::code::read_to_string(&h.path).unwrap_or_default();
                 let body: Vec<&str> = text.lines().skip(h.chunk.start).take(h.chunk.end + 1 - h.chunk.start).collect();
                 format!("{}\n{}\n{}", h.path.display(), h.chunk.label, body.join("\n"))
             })

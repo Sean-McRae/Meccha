@@ -835,7 +835,6 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
             }
         }
         "ToolSearch" => handle_tool_search(ctx, &value),
-        code if crate::code::handles(code) => crate::code::dispatch(ctx, code, &value).await,
         "ListMcpResourcesTool" => {
             let filter = value.get("server").and_then(|v| v.as_str());
             match ctx.runtime.mcp.list_resources(filter).await {

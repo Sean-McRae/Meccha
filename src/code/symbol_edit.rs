@@ -62,7 +62,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         return ToolOutcome::err(format!("SymbolEdit {action} needs 'text'."));
     }
     let path = crate::config::resolve_user_path(raw, &ctx.cwd);
-    let Ok(old) = std::fs::read_to_string(&path) else { return ToolOutcome::err(format!("Cannot read {}.", rel(ctx, &path))) };
+    let Ok(old) = crate::code::read_to_string(&path) else { return ToolOutcome::err(format!("Cannot read {}.", rel(ctx, &path))) };
     let (symbols, engine) = super::lsp::tool::file_symbols(ctx, &path, &old).await;
     if symbols.is_empty() {
         return ToolOutcome::err(format!("No symbols could be found in {} ({engine}); use Edit.", rel(ctx, &path)));
@@ -198,7 +198,7 @@ mod tests {
         std::fs::write(dir.path().join("s.rs"), SRC).unwrap();
         let out = run(&ctx, &json!({"file_path": "s.rs", "symbol": "Store::add", "action": "replace", "text": "fn add(&mut self, x: u8) {\n    if x > 0 {\n        self.items.push(x);\n    }\n}"})).await;
         assert!(!out.is_error, "{}", out.output);
-        let text = std::fs::read_to_string(dir.path().join("s.rs")).unwrap();
+        let text = crate::code::read_to_string(dir.path().join("s.rs")).unwrap();
         assert!(text.contains("    /// Adds one.\n    #[inline]\n    fn add(&mut self, x: u8) {\n        if x > 0 {\n            self.items.push(x);\n        }\n    }\n\n    fn len"), "{text}");
         assert!(out.output.contains("Replaced method `Store::add`"), "{}", out.output);
         assert!(out.output.contains("Checks: no new problems"), "{}", out.output);
@@ -211,16 +211,16 @@ mod tests {
         std::fs::write(dir.path().join("s.rs"), SRC).unwrap();
         let out = run(&ctx, &json!({"file_path": "s.rs", "symbol": "len", "action": "insert_after", "text": "fn is_empty(&self) -> bool {\n    self.items.is_empty()\n}"})).await;
         assert!(!out.is_error, "{}", out.output);
-        let text = std::fs::read_to_string(dir.path().join("s.rs")).unwrap();
+        let text = crate::code::read_to_string(dir.path().join("s.rs")).unwrap();
         assert!(text.contains("        self.items.len()\n    }\n\n    fn is_empty(&self) -> bool {\n        self.items.is_empty()\n    }\n}\n"), "{text}");
         let out = run(&ctx, &json!({"file_path": "s.rs", "symbol": "add", "action": "delete"})).await;
         assert!(!out.is_error, "{}", out.output);
-        let text = std::fs::read_to_string(dir.path().join("s.rs")).unwrap();
+        let text = crate::code::read_to_string(dir.path().join("s.rs")).unwrap();
         assert!(!text.contains("Adds one") && text.contains("impl Store {\n    fn len"), "{text}");
         // `Store` is both a struct and an impl block: the struct wins.
         let out = run(&ctx, &json!({"file_path": "s.rs", "symbol": "Store", "action": "replace", "text": "struct Store {\n    items: Vec<u16>,\n}"})).await;
         assert!(!out.is_error, "{}", out.output);
-        assert!(std::fs::read_to_string(dir.path().join("s.rs")).unwrap().contains("Vec<u16>"));
+        assert!(crate::code::read_to_string(dir.path().join("s.rs")).unwrap().contains("Vec<u16>"));
         let missing = run(&ctx, &json!({"file_path": "s.rs", "symbol": "nope", "action": "delete"})).await;
         assert!(missing.is_error && missing.output.contains("No symbol"), "{}", missing.output);
         let lazy = run(&ctx, &json!({"file_path": "s.rs", "symbol": "len", "action": "replace", "text": "fn len(&self) -> usize {\n    // ... rest of code\n}"})).await;
@@ -234,6 +234,6 @@ mod tests {
         std::fs::write(dir.path().join("m.py"), "class A:\n    @property\n    def x(self):\n        return 1\n\n    def y(self):\n        return 2\n").unwrap();
         let out = run(&ctx, &json!({"file_path": "m.py", "symbol": "A.y", "action": "replace", "text": "def y(self):\n    return 3"})).await;
         assert!(!out.is_error, "{}", out.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("m.py")).unwrap(), "class A:\n    @property\n    def x(self):\n        return 1\n\n    def y(self):\n        return 3\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("m.py")).unwrap(), "class A:\n    @property\n    def x(self):\n        return 1\n\n    def y(self):\n        return 3\n");
     }
 }

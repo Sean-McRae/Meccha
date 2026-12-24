@@ -73,7 +73,7 @@ fn cargo_lock_packages(text: &str) -> Vec<(String, String, Option<String>)> {
 
 fn locate_cargo(cwd: &Path, name: &str) -> Result<Option<Located>, String> {
     let Some(lock) = upward(cwd, "Cargo.lock") else { return Ok(None) };
-    let text = std::fs::read_to_string(&lock).map_err(|e| e.to_string())?;
+    let text = crate::code::read_to_string(&lock).map_err(|e| e.to_string())?;
     let wanted = name.replace('-', "_");
     let mut matches: Vec<(String, String, Option<String>)> = cargo_lock_packages(&text).into_iter().filter(|(n, _, _)| n.replace('-', "_") == wanted).collect();
     if matches.is_empty() {
@@ -126,7 +126,7 @@ fn locate_cargo(cwd: &Path, name: &str) -> Result<Option<Located>, String> {
 /// be a whole workspace).
 fn find_crate_in(root: &Path, name: &str) -> Option<PathBuf> {
     let re = Regex::new(&format!(r#"(?m)^\s*name\s*=\s*"{}""#, regex::escape(name))).ok()?;
-    walk_dep(root, 2_000).into_iter().filter(|p| p.file_name().is_some_and(|n| n == "Cargo.toml")).find(|p| std::fs::read_to_string(p).is_ok_and(|t| re.is_match(&t))).and_then(|p| p.parent().map(Path::to_path_buf))
+    walk_dep(root, 2_000).into_iter().filter(|p| p.file_name().is_some_and(|n| n == "Cargo.toml")).find(|p| crate::code::read_to_string(p).is_ok_and(|t| re.is_match(&t))).and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -142,7 +142,7 @@ fn locate_npm(cwd: &Path, name: &str) -> Result<Option<Located>, String> {
         if !manifest.is_file() {
             continue;
         }
-        let meta: Value = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap_or_default()).unwrap_or(Value::Null);
+        let meta: Value = serde_json::from_str(&crate::code::read_to_string(&manifest).unwrap_or_default()).unwrap_or(Value::Null);
         let version = meta.get("version").and_then(Value::as_str).unwrap_or("?").to_string();
         let mut note = String::from("installed in node_modules");
         if let Some(locked) = npm_locked_version(dir, name) {
@@ -159,7 +159,7 @@ fn locate_npm(cwd: &Path, name: &str) -> Result<Option<Located>, String> {
 }
 
 fn npm_locked_version(dir: &Path, name: &str) -> Option<String> {
-    let lock: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package-lock.json")).ok()?).ok()?;
+    let lock: Value = serde_json::from_str(&crate::code::read_to_string(dir.join("package-lock.json")).ok()?).ok()?;
     lock.pointer(&format!("/packages/node_modules~1{}/version", name.replace('~', "~0").replace('/', "~1")))
         .or_else(|| lock.get("dependencies").and_then(|d| d.get(name)).and_then(|d| d.get("version")))
         .and_then(Value::as_str)
@@ -206,7 +206,7 @@ fn python_locked_version(cwd: &Path, dist: &str) -> Option<(String, &'static str
     let wanted = normalize_dist(dist);
     for (file, label) in [("poetry.lock", "poetry.lock"), ("uv.lock", "uv.lock"), ("pdm.lock", "pdm.lock")] {
         let Some(path) = upward(cwd, file) else { continue };
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = crate::code::read_to_string(path).ok()?;
         for block in text.split("[[package]]").skip(1) {
             let field = |key: &str| block.lines().map(str::trim).find_map(|l| l.strip_prefix(key).map(str::trim_start).and_then(|r| r.strip_prefix('=')).map(|v| v.trim().trim_matches('"').to_string()));
             if field("name").is_some_and(|n| normalize_dist(&n) == wanted) {
@@ -215,7 +215,7 @@ fn python_locked_version(cwd: &Path, dist: &str) -> Option<(String, &'static str
         }
     }
     let requirements = upward(cwd, "requirements.txt")?;
-    let text = std::fs::read_to_string(requirements).ok()?;
+    let text = crate::code::read_to_string(requirements).ok()?;
     text.lines().find_map(|l| {
         let (name, version) = l.split_once("==")?;
         (normalize_dist(name.trim()) == wanted).then(|| (version.split([';', ' ', '#']).next().unwrap_or("").trim().to_string(), "requirements.txt"))
@@ -237,7 +237,7 @@ async fn locate_python(cwd: &Path, name: &str) -> Result<Option<Located>, String
             let (dist, ver) = stem.rsplit_once('-').unwrap_or((stem, ""));
             if normalize_dist(dist) == wanted {
                 version = Some(ver.to_string());
-                tops = std::fs::read_to_string(entry.path().join("top_level.txt")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+                tops = crate::code::read_to_string(entry.path().join("top_level.txt")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
                 break;
             }
         }
@@ -271,7 +271,7 @@ fn go_escape(path: &str) -> String {
 
 async fn locate_go(cwd: &Path, name: &str) -> Result<Option<Located>, String> {
     let Some(gomod) = upward(cwd, "go.mod") else { return Ok(None) };
-    let text = std::fs::read_to_string(&gomod).map_err(|e| e.to_string())?;
+    let text = crate::code::read_to_string(&gomod).map_err(|e| e.to_string())?;
     // `require x v1` lines and `require ( ... )` blocks alike; the longest
     // module path that the name starts with (a package inside a module).
     let re = Regex::new(r"(?m)^\s*(?:require\s+)?([A-Za-z0-9._~/-]+\.[A-Za-z0-9._~/-]+)\s+(v[0-9][^\s]*)").unwrap();
@@ -287,8 +287,10 @@ async fn locate_go(cwd: &Path, name: &str) -> Result<Option<Located>, String> {
     let cache = match std::env::var_os("GOMODCACHE").map(PathBuf::from) {
         Some(dir) => dir,
         None => match super::find_executable("go") {
-            Some(go) => match super::run_program(&go, &["env".into(), "GOMODCACHE".into()], cwd, None, Duration::from_secs(10)).await {
-                Some((0, out, _)) if !out.trim().is_empty() => PathBuf::from(out.trim()),
+            // GOTOOLCHAIN=local: a `toolchain` line in the project's go.mod
+            // must not make `go` download and run another toolchain.
+            Some(go) => match super::run_program_env(&go, &["env".into(), "GOMODCACHE".into()], cwd, None, &[("GOTOOLCHAIN".into(), "local".into())], Duration::from_secs(10)).await {
+                Ok((0, out, _)) if !out.trim().is_empty() => PathBuf::from(out.trim()),
                 _ => home().join("go/pkg/mod"),
             },
             None => std::env::var_os("GOPATH").map(|p| PathBuf::from(p).join("pkg/mod")).unwrap_or_else(|| home().join("go/pkg/mod")),
@@ -370,7 +372,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         if !path.starts_with(&found.dir) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             return ToolOutcome::err("file_path must stay inside the package.");
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(text) = crate::code::read_to_string(&path) else {
             let near: Vec<String> = walk_dep(&found.dir, 5_000).iter().filter(|p| p.file_name() == Path::new(file).file_name()).take(5).map(|p| shown(&found, p)).collect();
             return ToolOutcome::err(format!("{file} is not in {} {}.{}", found.name, found.version, if near.is_empty() { String::new() } else { format!(" Did you mean: {}?", near.join(", ")) }));
         };
@@ -388,7 +390,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let files = walk_dep(&found.dir, 20_000);
         let mut defs = Vec::new();
         for path in files.iter().filter(|p| language_of(p).is_some_and(super::is_source_language)) {
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            let Ok(text) = crate::code::read_to_string(path) else { continue };
             if !text.contains(short) {
                 continue;
             }

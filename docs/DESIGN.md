@@ -2210,21 +2210,47 @@ a change affects, and what a program actually does at runtime. Every part is
 model, provider and OS agnostic and degrades to a labelled fallback when a
 language server, debugger or tool is missing; none of it is required.
 
-### Loading
+### Loading and permissions
 
 The nine tools (`Lsp`, `CodeSearch`, `SymbolEdit`, `AstGrep`, `TestImpact`,
-`Debug`, `ApplyPatch`, `Checkpoint`, `DepSource`) are registered in one place
-(`code::tool_defs`, `code::dispatch`) and deferred: ToolSearch's description
-names them in one line each (`code::catalog_note`) and `select:Name` loads a
-schema. They are up front when an agent's tool allow-list names them, and
-ApplyPatch is up front for models trained on the patch format (below).
-`code::offered` is the single filter in `Agent::tool_definitions`.
-Read-only calls (every Lsp action but rename, CodeSearch, DepSource, dry-run
-AstGrep, TestImpact without run, Checkpoint list/diff, Debug stack, vars,
-output and status) are allowed in plan
-mode and without approval; writes the model names up front (SymbolEdit,
-ApplyPatch, AstGrep rewrites) follow the same accept-edits and scratch rules
-as Edit.
+`Debug`, `ApplyPatch`, `Checkpoint`, `DepSource`) are `ExtTool` entries in
+`tools::registry::EXT_TOOLS`, so they take the one deferral path every
+extension tool takes: the session's tier (under the user's and the model
+table's tool profile) keeps them behind ToolSearch, whose catalog lists them
+one line each, and `select:Name` loads a schema. A subagent without
+ToolSearch gets the ones its allow-list names up front (Explore and Plan:
+CodeSearch and Lsp; code-reviewer: Lsp; test-runner: TestImpact). ApplyPatch
+is up front for patch-trained families through the model table's
+`patch-format` entry (`"tools": {"load": ["ApplyPatch"]}`); a user who wants
+patches only defers Edit and MultiEdit in `"tools"`.
+
+`code::access` decides each call for the permission engine. Lookups only
+read (every Lsp action but rename, CodeSearch, DepSource, dry-run AstGrep,
+TestImpact without run, Checkpoint list/diff, Debug stack, vars, output and
+status) and are allowed in plan mode and without approval. Writes whose
+files are known up front (SymbolEdit, ApplyPatch, `apply_patch` in Bash,
+AstGrep's path, a Checkpoint restore of a file) follow Edit's accept-edits,
+scratch and protected-path rules for each file. Files a call finds while
+running (an AstGrep rewrite's matches, an Lsp rename's edits, a Checkpoint
+restore of the last N writes or of a snapshot) pass the protected-path check
+before anything is written (`code::guard_protected`): a protected file is
+refused, nothing is changed, and the model is told to edit it with Edit so
+the user approves it; bypass mode and the user's rules or grants naming the
+file let it through.
+
+Programs the tools start run the project's code or read its config, so each
+is decided as the command line it runs, as Bash would be: a Debug launch as
+`python3 app.py args` (or the binary), each TestImpact command when it runs
+(asking the user when the engine asks), a language server's command line on
+an Lsp call (asked the same way) and, for the diagnostics after an edit,
+only when the engine allows it outright (otherwise the syntax check stands
+in). Prettier runs on format-on-write only when its command is allowed
+outright (a project-local binary or a JavaScript config runs the project's
+code). Server, adapter and formatter commands come from the built-in table
+and the user's `code` settings; a restricted (untrusted) folder's
+`.meccha/settings.json` is ignored at load, so it can never name one.
+Syntax checks run Python with `-I`; `go env` runs with `GOTOOLCHAIN=local`;
+TestImpact's `git status` runs with `core.fsmonitor=false`.
 
 ### Post-edit checks (`code/checks.rs`)
 
@@ -2283,8 +2309,10 @@ and word-boundary text search with comments and strings excluded, and says
 `via text search (no language server: <how to install one>)`.
 
 Outlines (`code/outline.rs`) come from the server's document symbols, else a
-per-language heuristic; the CodeMap work in `src/memory/` can replace the
-heuristic through `outline::set_provider` (`TODO(code-map)`).
+per-language heuristic (ranges by brace or indentation matching), else the
+code map's definition tags (`memory::codemap::tags`, which adds Elixir and
+Haskell), each range running to the next definition. A parser-backed engine
+can be put first with `outline::set_provider`.
 
 ### Other tools
 
@@ -2322,9 +2350,9 @@ heuristic through `outline::set_provider` (`TODO(code-map)`).
 - **ApplyPatch** (`code/patch.rs`): the `*** Begin Patch` format (add,
   delete, update, move) with Codex's four-pass context seek, applied
   atomically and checked. Shell calls of `apply_patch <<'EOF'` are routed to
-  it. `code.editFormat`: `auto` (ApplyPatch up front beside Edit for codex,
-  gpt-4.1, gpt-5, gpt-oss, o3 and o4 families), `edit`, or `patch` (ApplyPatch
-  instead of Edit and MultiEdit).
+  it. Up front beside Edit for the model table's patch-trained families
+  (codex, gpt-4.1, gpt-5, gpt-oss, o3, o4); `"tools": {"load":
+  ["ApplyPatch"], "defer": ["Edit", "MultiEdit"]}` makes it the edit tool.
 - **Checkpoint** (`code/checkpoint.rs`): the model's own undo over the
   per-file checkpoints (list, diff since the session started, restore a file,
   undo the last N writes), plus whole-workspace `save`/`restore` by name in

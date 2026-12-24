@@ -13,8 +13,9 @@
 //! to source files and no test run after the last edit, a one-time note
 //! lists the affected tests and their command.
 //!
-//! TODO(code-map): use the CodeMap reference graph for the reverse
-//! dependency closure once it lands; text references stand in for it here.
+//! One step further out, the code map's reference graph
+//! (`memory::codemap`) finds the non-test code that uses a changed symbol;
+//! tests using that code are selected too, ranked below direct users.
 
 use super::outline;
 use super::{int_arg, language_of, rel};
@@ -232,10 +233,10 @@ fn import_names(root: &Path, path: &Path) -> Vec<String> {
 /// Changed line ranges (1-based, inclusive) of `path`: against its first
 /// checkpoint this session, else `git diff HEAD`.
 async fn changed_lines(state: &AppState, cwd: &Path, path: &Path) -> Option<Vec<(usize, usize)>> {
-    let current = std::fs::read_to_string(path).unwrap_or_default();
+    let current = crate::code::read_to_string(path).unwrap_or_default();
     let original: Option<String> = {
         let checkpoints = state.checkpoints.lock().unwrap();
-        checkpoints.iter().find(|c| c.path == path).map(|c| c.backup.as_ref().and_then(|b| std::fs::read_to_string(b).ok()).unwrap_or_default())
+        checkpoints.iter().find(|c| c.path == path).map(|c| c.backup.as_ref().and_then(|b| crate::code::read_to_string(b).ok()).unwrap_or_default())
     };
     let original = match original {
         Some(text) => text,
@@ -265,7 +266,7 @@ async fn changed_lines(state: &AppState, cwd: &Path, path: &Path) -> Option<Vec<
 /// Symbols the change touched (by name); all of the file's when the
 /// changed lines are unknown.
 async fn changed_symbols(state: &AppState, cwd: &Path, path: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(text) = crate::code::read_to_string(path) else { return Vec::new() };
     let Some(o) = outline::outline(path, &text) else { return Vec::new() };
     let ranges = changed_lines(state, cwd, path).await;
     let mut names: BTreeSet<String> = BTreeSet::new();
@@ -339,7 +340,7 @@ async fn changed_files(ctx_cwd: &Path, state: &AppState, given: Option<Vec<PathB
     let mut files: Vec<PathBuf> = state.edited_files.lock().unwrap().iter().cloned().collect();
     if files.is_empty() {
         if let Some(git) = super::find_executable("git") {
-            if let Some((0, out, _)) = super::run_program(&git, &["status".into(), "--porcelain".into(), "--untracked-files=all".into()], ctx_cwd, None, Duration::from_secs(10)).await {
+            if let Some((0, out, _)) = super::run_program(&git, &["-c".into(), "core.fsmonitor=false".into(), "status".into(), "--porcelain".into(), "--untracked-files=all".into()], ctx_cwd, None, Duration::from_secs(10)).await {
                 if let Some((0, top, _)) = super::run_program(&git, &["rev-parse".into(), "--show-toplevel".into()], ctx_cwd, None, Duration::from_secs(10)).await {
                     let top = PathBuf::from(top.trim());
                     for line in out.lines() {
@@ -355,6 +356,44 @@ async fn changed_files(ctx_cwd: &Path, state: &AppState, given: Option<Vec<PathB
     files.sort();
     files.dedup();
     files
+}
+
+/// Non-test definitions that use one of `symbols` (changed in `source`):
+/// files the code map's reference graph says mention a symbol, then the
+/// definition enclosing each mention. `(caller, symbol)`, at most 20.
+fn callers(cwd: &Path, tags: &BTreeMap<String, crate::memory::codemap::FileTags>, source: &Path, symbols: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if symbols.is_empty() {
+        return out;
+    }
+    for (relative, file) in tags {
+        let path = cwd.join(relative);
+        if path == source || is_test_path(&path) || !symbols.iter().any(|s| file.refs.contains_key(s)) {
+            continue;
+        }
+        let (Some(lang), Ok(text)) = (language_of(&path), crate::code::read_to_string(&path)) else { continue };
+        let Some(found) = outline::outline(&path, &text) else { continue };
+        let masked = outline::mask(lang, &text);
+        for symbol in symbols.iter().filter(|s| file.refs.contains_key(*s)) {
+            let Ok(re) = Regex::new(&format!(r"\b{}\b", regex::escape(symbol))) else { continue };
+            for (index, line) in masked.lines().enumerate() {
+                if !re.is_match(line) {
+                    continue;
+                }
+                let Some(enclosing) = outline::enclosing(&found.symbols, index) else { continue };
+                if enclosing.line == index || symbols.contains(&enclosing.name) || matches!(enclosing.kind, "module" | "impl") {
+                    continue;
+                }
+                if !out.iter().any(|(c, _)| *c == enclosing.name) {
+                    out.push((enclosing.name.clone(), symbol.clone()));
+                }
+                if out.len() >= 20 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Rank the tests affected by `changed`.
@@ -375,13 +414,17 @@ pub async fn select(cwd: &Path, state: &AppState, session: &str, changed: &[Path
                 if !named && lang != "rust" {
                     return None;
                 }
-                let text = std::fs::read_to_string(&p).ok()?;
+                let text = crate::code::read_to_string(&p).ok()?;
                 has_tests(lang, &text).then_some((p, lang, text))
             })
             .collect()
     })
     .await
     .unwrap_or_default();
+    let tags = {
+        let root = cwd.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::memory::codemap::scan(&root)).await.unwrap_or_default()
+    };
     let co = co_changes(cwd).await;
     let failed = failed_earlier(session);
     let mut by_file: BTreeMap<PathBuf, Selected> = BTreeMap::new();
@@ -390,6 +433,7 @@ pub async fn select(cwd: &Path, state: &AppState, session: &str, changed: &[Path
         let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let symbols = changed_symbols(state, cwd, source).await;
         let symbol_res: Vec<(String, Regex)> = symbols.iter().filter_map(|s| Regex::new(&format!(r"\b{}\b", regex::escape(s))).ok().map(|r| (s.clone(), r))).collect();
+        let indirect: Vec<(String, String, Regex)> = callers(cwd, &tags, source, &symbols).into_iter().filter_map(|(caller, via)| Regex::new(&format!(r"\b{}\b", regex::escape(&caller))).ok().map(|r| (caller, via, r))).collect();
         let imports = import_names(cwd, source);
         let source_commits = co.get(source);
         let shown_source = source.strip_prefix(cwd).unwrap_or(source).display().to_string();
@@ -426,10 +470,15 @@ pub async fn select(cwd: &Path, state: &AppState, session: &str, changed: &[Path
                         }
                     }
                 }
+                let through: Vec<&(String, String, Regex)> = if used.is_empty() { indirect.iter().filter(|(_, _, re)| re.is_match(&masked)).collect() } else { Vec::new() };
                 if !used.is_empty() {
                     score += 3.0 + used.len().min(5) as f64;
                     used.truncate(4);
                     reasons.push(format!("uses {}", used.join(", ")));
+                } else if !through.is_empty() {
+                    score += 1.5;
+                    let shown: Vec<String> = through.iter().take(3).map(|(caller, via, _)| format!("{caller} (which uses {via})")).collect();
+                    reasons.push(format!("uses {}", shown.join(", ")));
                 } else if imports.iter().any(|i| masked.contains(i.as_str())) && source_lang != "rust" {
                     score += 2.0;
                     reasons.push(format!("imports {shown_source}"));
@@ -531,7 +580,7 @@ fn nearest(path: &Path, root: &Path, marker: &str) -> Option<PathBuf> {
 
 /// `[package] name` of a Cargo manifest (None for a virtual workspace).
 fn cargo_package(manifest_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).ok()?;
+    let text = crate::code::read_to_string(manifest_dir.join("Cargo.toml")).ok()?;
     let mut in_package = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -604,8 +653,8 @@ pub fn commands(root: &Path, selected: &[Selected]) -> Vec<TestCommand> {
             }
             "javascript" | "typescript" | "javascriptreact" | "typescriptreact" => {
                 let dir = nearest(&s.file, root, "package.json").unwrap_or_else(|| root.to_path_buf());
-                let manifest = std::fs::read_to_string(dir.join("package.json")).unwrap_or_default();
-                let text = std::fs::read_to_string(&s.file).unwrap_or_default();
+                let manifest = crate::code::read_to_string(dir.join("package.json")).unwrap_or_default();
+                let text = crate::code::read_to_string(&s.file).unwrap_or_default();
                 let runner = if manifest.contains("\"vitest\"") {
                     "vitest"
                 } else if manifest.contains("\"jest\"") || manifest.contains("\"ts-jest\"") {
@@ -699,6 +748,14 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     if !input.get("run").and_then(Value::as_bool).unwrap_or(false) {
         return ToolOutcome::ok(out);
+    }
+    // Each test command is decided as the Bash command it is: running
+    // tests runs the project's code.
+    for c in &cmds {
+        if let Err(reason) = super::authorize_run(ctx, &c.display(&ctx.cwd)) {
+            out.push_str(&format!("\nNot run: {reason}. Run the commands above with Bash instead."));
+            return ToolOutcome::ok(out);
+        }
     }
     let timeout = Duration::from_secs(int_arg(input, "timeout", 600, 10, 3600));
     let baseline_dir = if input.get("baseline").and_then(Value::as_bool).unwrap_or(false) {
@@ -986,6 +1043,9 @@ mod tests {
         w("tests/cli.rs", "#[test]\nfn cli_runs() {\n    let _ = demo::other::unrelated();\n}\n");
         w("app/cart.py", "def checkout(cart):\n    return sum(cart)\n");
         w("app/tests/test_cart.py", "from app.cart import checkout\n\ndef test_checkout():\n    assert checkout([1]) == 1\n\ndef test_unrelated():\n    pass\n");
+        // Reached only through the code map: the test uses code that uses checkout.
+        w("app/orders.py", "from app.cart import checkout\n\ndef place_order(cart):\n    return checkout(cart)\n");
+        w("app/tests/test_orders.py", "from app.orders import place_order\n\ndef test_place():\n    assert place_order([2]) == 2\n");
         let changed = vec![root.join("src/pricing.rs"), root.join("app/cart.py")];
         let selected = select(&root, &ctx.state, "s1", &changed, 30).await;
         let files: Vec<String> = selected.iter().map(|s| s.file.strip_prefix(&root).unwrap().display().to_string()).collect();
@@ -995,10 +1055,12 @@ mod tests {
         let py = selected.iter().find(|s| s.lang == "python").unwrap();
         assert!(py.names.contains("test_checkout") && !py.names.contains("test_unrelated"), "{py:?}");
         assert!(py.reasons.iter().any(|r| r.contains("named for app/cart.py")) && py.reasons.iter().any(|r| r.contains("uses checkout")), "{py:?}");
+        let orders = selected.iter().find(|s| s.file.ends_with("app/tests/test_orders.py")).unwrap_or_else(|| panic!("{files:?}"));
+        assert!(orders.reasons.iter().any(|r| r == "uses place_order (which uses checkout)") && orders.score < py.score, "{orders:?}");
         let cmds = commands(&root, &selected);
         let shown: Vec<String> = cmds.iter().map(|c| c.display(&root)).collect();
         assert!(shown.contains(&"cargo test -p demo --lib --test=pricing -- integration_total pricing::".to_string()), "{shown:?}");
-        assert!(shown.iter().any(|c| c.ends_with("-m pytest -q -rA app/tests/test_cart.py")), "{shown:?}");
+        assert!(shown.iter().any(|c| c.ends_with("-m pytest -q -rA app/tests/test_cart.py app/tests/test_orders.py")), "{shown:?}");
     }
 
     #[tokio::test]

@@ -378,6 +378,24 @@ async fn without_a_server_lsp_answers_from_text_search_and_says_so() {
     assert!(symbols.output.contains("function run  3–5") && symbols.output.contains("heuristic outline"), "{}", symbols.output);
 }
 
+/// Starting a server runs a program, decided as its command line: where
+/// the engine would ask and nobody can answer, it is not started, the Lsp
+/// call answers from text search and says why, and an edit's checks fall
+/// back to the syntax check without asking.
+#[tokio::test]
+async fn servers_start_only_when_their_command_may_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut ctx = fake_context(&root);
+    ctx.permissions = std::sync::Arc::new(crate::permissions::PermissionEngine::new(root.clone(), vec![], crate::config::PermissionMode::AcceptEdits, false, &Default::default(), &[], &[]));
+    write(&root, "src/lib.rs", "fn helper(x: u32) -> u32 {\n    x + 1\n}\n");
+    let def = execute_tool(&ctx, "Lsp", &json!({"action": "definition", "symbol": "helper"})).await;
+    assert!(def.output.contains("fake-lsp was not started") && def.output.contains("this session cannot ask") && def.output.contains("via text search"), "{}", def.output);
+    let edit = execute_tool(&ctx, "Edit", &json!({"file_path": "src/lib.rs", "old_string": "x + 1", "new_string": "x + 2"})).await;
+    assert!(!edit.is_error && !edit.output.contains("fake-lsp"), "{}", edit.output);
+    assert!(crate::code::lsp::servers::running().iter().all(|c| !c.root.starts_with(&root)));
+}
+
 #[test]
 fn positions_convert_between_encodings() {
     let line = "let é = \"😀\"; x";

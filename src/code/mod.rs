@@ -5,12 +5,16 @@
 //!
 //! Everything a tool needs lives in this module. The rest of Meccha calls
 //! a handful of functions, all from one place each:
-//! - [`tool_defs`] adds the schemas to the built-in catalog,
-//! - [`handles`] / [`dispatch`] run a call,
-//! - [`offered`] decides which tools a model sees up front (most load on
-//!   demand through ToolSearch),
-//! - [`is_read_only_call`] / [`edit_targets`] classify calls for permissions,
+//! - the tools are `ExtTool` entries in `tools::registry::EXT_TOOLS`
+//!   (schema, handler, [`access`], catalog line), so they are deferred
+//!   behind ToolSearch by the session's tier like every extension tool,
+//! - [`access`] / [`edit_targets`] classify calls for permissions,
 //! - [`checks::edit_tool`] wraps Write/Edit/MultiEdit/NotebookEdit.
+//!
+//! Programs these tools start (language servers, debug adapters, test
+//! commands, formatters that load project code) are judged as the command
+//! line they run ([`authorize_run`], [`may_run`]); files they find to
+//! change while running pass the protected-path check ([`guard_protected`]).
 //!
 //! Every tool degrades instead of failing: with no language server,
 //! debugger or ast-grep installed, the answer comes from a fallback engine
@@ -30,86 +34,11 @@ pub mod symbol_edit;
 pub mod test_impact;
 pub mod transport;
 
-use crate::provider::ToolDef;
-use crate::tools::{ToolContext, ToolOutcome};
+use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-/// The code-intelligence tools, in catalog order.
-pub const TOOL_NAMES: &[&str] = &[
-    "Lsp",
-    "CodeSearch",
-    "SymbolEdit",
-    "AstGrep",
-    "TestImpact",
-    "Debug",
-    "ApplyPatch",
-    "Checkpoint",
-    "DepSource",
-];
-
-pub fn handles(name: &str) -> bool {
-    TOOL_NAMES.contains(&name)
-}
-
-/// Schemas for every code tool (deferred ones included: ToolSearch and
-/// argument validation read the full catalog).
-pub fn tool_defs() -> Vec<ToolDef> {
-    vec![
-        lsp::tool::tool_def(),
-        search::tool_def(),
-        symbol_edit::tool_def(),
-        astgrep::tool_def(),
-        test_impact::tool_def(),
-        dap::tool_def(),
-        patch::tool_def(),
-        checkpoint::tool_def(),
-        dep_source::tool_def(),
-    ]
-}
-
-/// One line per deferred tool, appended to ToolSearch's description so a
-/// model knows they exist without paying for their schemas.
-pub fn catalog_note() -> &'static str {
-    " Deferred built-in tools (load with select:Name when needed): Lsp (go to definition, references, callers, hover, symbols, rename and diagnostics from the project's language server), CodeSearch (ranked search for code by meaning or identifiers, returns matching functions), SymbolEdit (replace, insert or delete a whole function/class by name), AstGrep (structural search and rewrite with code patterns like `$A.unwrap()`), TestImpact (which tests a change affects, and run them), Debug (breakpoints, stepping and variables via a debug adapter), ApplyPatch (multi-file `*** Begin Patch` edits), Checkpoint (list, diff and restore your own earlier edits), DepSource (the on-disk source of the exact locked version of a dependency)."
-}
-
-/// Whether `name` is in the tool list a model sees. Code tools are deferred
-/// (loaded through ToolSearch) unless loaded already, named explicitly in an
-/// agent's tool allow-list, or, for ApplyPatch, the model's edit format.
-/// In `editFormat: "patch"` mode Edit and MultiEdit give way to ApplyPatch.
-/// Every other tool is unaffected.
-pub fn offered(name: &str, model: &str, settings: &CodeSettings, loaded: &HashSet<String>, allowed: &Option<Vec<String>>) -> bool {
-    let patch = settings.edit_format_for(model);
-    if matches!(name, "Edit" | "MultiEdit") {
-        return patch != EditFormat::PatchOnly;
-    }
-    if !handles(name) {
-        return true;
-    }
-    if name == "ApplyPatch" && patch != EditFormat::Edit {
-        return true;
-    }
-    loaded.contains(name) || allowed.as_ref().is_some_and(|list| list.iter().any(|entry| entry == name))
-}
-
-/// Run a code tool.
-pub async fn dispatch(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
-    match name {
-        "Lsp" => lsp::tool::run(ctx, input).await,
-        "CodeSearch" => search::run(ctx, input).await,
-        "SymbolEdit" => symbol_edit::run(ctx, input).await,
-        "AstGrep" => astgrep::run(ctx, input).await,
-        "TestImpact" => test_impact::run(ctx, input).await,
-        "Debug" => dap::run(ctx, input).await,
-        "ApplyPatch" => patch::run(ctx, input).await,
-        "Checkpoint" => checkpoint::run(ctx, input).await,
-        "DepSource" => dep_source::run(ctx, input).await,
-        other => ToolOutcome::err(format!("Unknown code tool '{other}'.")),
-    }
-}
 
 /// Calls that only read: allowed without approval and in plan mode.
 pub fn is_read_only_call(name: &str, input: &Value) -> bool {
@@ -127,40 +56,117 @@ pub fn is_read_only_call(name: &str, input: &Value) -> bool {
     }
 }
 
+/// How the permission engine decides a call (`tools::registry::Access`).
+/// Lookups only read. A Debug launch is decided as the command that runs
+/// the program; TestImpact's runs are decided per test command when they
+/// are known ([`authorize_run`]); other writes and debugger actions ask.
+pub fn access(name: &str, input: &Value) -> crate::tools::registry::Access {
+    use crate::tools::registry::Access;
+    let action = input.get("action").and_then(Value::as_str).unwrap_or("");
+    if name == "Debug" && action == "launch" {
+        if let Some(command) = dap::launch_command(input) {
+            return Access::Like("Bash".into(), serde_json::json!({"command": command}));
+        }
+    }
+    if name == "TestImpact" || is_read_only_call(name, input) {
+        return Access::ReadOnly;
+    }
+    Access::Ask
+}
+
+/// `text` as one shell word.
+pub fn shell_word(text: &str) -> String {
+    if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c)) {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// A program and its arguments as a shell command line, for permission
+/// checks and messages.
+pub fn command_line(program: &Path, args: &[String]) -> String {
+    std::iter::once(program.display().to_string()).chain(args.iter().cloned()).map(|w| shell_word(&w)).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `command` may run now without asking anyone: what the
+/// permission engine decides for it as a Bash command. For programs that
+/// start on their own (a language server for post-edit diagnostics, a
+/// formatter that loads project code), which are skipped otherwise.
+pub fn may_run(ctx: &ToolContext, command: &str) -> bool {
+    matches!(ctx.permissions.check("Bash", &serde_json::json!({"command": command})), crate::permissions::Decision::Allow)
+}
+
+/// Decide `command` as the Bash command it is, asking the user when the
+/// engine asks and someone can answer. `Err` says why it may not run.
+pub fn authorize_run(ctx: &ToolContext, command: &str) -> Result<(), String> {
+    use crate::permissions::Decision;
+    use crate::ui::PermissionChoice;
+    let input = serde_json::json!({"command": command});
+    match ctx.permissions.check("Bash", &input) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(reason) => Err(format!("`{command}` is not allowed: {reason}")),
+        Decision::Ask(reason) => {
+            if !ctx.interactive {
+                return Err(format!("`{command}` needs approval ({reason}) and this session cannot ask"));
+            }
+            if let Some(tx) = &ctx.event_tx {
+                let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
+            }
+            let choice = ctx.prompter.ask_permission("Bash", &input, &reason);
+            if let Some(tx) = &ctx.event_tx {
+                let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
+            }
+            match choice {
+                PermissionChoice::Allow => Ok(()),
+                PermissionChoice::AllowAlways => {
+                    ctx.permissions.remember_session("Bash", &input);
+                    Ok(())
+                }
+                _ => Err(format!("the user declined `{command}`")),
+            }
+        }
+    }
+}
+
+/// Refuse changes to protected files (Meccha's control plane, files other
+/// programs run on their own) that a call found while running, so the
+/// permission engine could not see them first: AstGrep rewrites, Lsp
+/// renames, Checkpoint restores. Bypass mode and the user's rules or
+/// grants naming the file let them through, as for Edit.
+/// Files the call named up front ([`edit_targets`]) were judged before it
+/// ran and are not asked about again.
+pub fn guard_protected(ctx: &ToolContext, tool: &str, input: &Value, paths: &[&Path]) -> Result<(), String> {
+    let judged = edit_targets(tool, input, &ctx.cwd).unwrap_or_default();
+    let refused: Vec<String> = paths.iter().filter(|p| !judged.iter().any(|j| j == *p)).filter_map(|p| ctx.permissions.protected_write(p)).collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Nothing was changed: {}. Change protected files with Edit, one at a time, so the user can approve each; narrow this call to leave them out.",
+        refused.join("; ")
+    ))
+}
+
 /// The files a writing call changes, when they are known before it runs,
 /// so accept-edits mode can allow edits inside the workspace. `None` for
 /// calls that do not write or whose targets are not known up front.
 pub fn edit_targets(name: &str, input: &Value, cwd: &Path) -> Option<Vec<PathBuf>> {
     let path = |key: &str| input.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(|raw| crate::config::resolve_user_path(raw, cwd));
+    let patch_targets = |text: &str| -> Option<Vec<PathBuf>> {
+        let parsed = patch::parse(text).ok()?;
+        Some(parsed.iter().flat_map(|h| h.paths()).map(|p| crate::config::resolve_user_path(&p, cwd)).collect())
+    };
     match name {
         "SymbolEdit" => path("file_path").map(|p| vec![p]),
-        "ApplyPatch" => {
-            let text = input.get("patch").and_then(Value::as_str)?;
-            let parsed = patch::parse(text).ok()?;
-            Some(parsed.iter().flat_map(|h| h.paths()).map(|p| crate::config::resolve_user_path(&p, cwd)).collect())
-        }
+        // `apply_patch <<'EOF'` in Bash is an ApplyPatch.
+        "Bash" => patch_targets(patch::from_shell_command(input.get("command").and_then(Value::as_str)?)?),
+        "ApplyPatch" => patch_targets(input.get("patch").and_then(Value::as_str)?),
+        "Checkpoint" if input.get("action").and_then(Value::as_str) == Some("restore") && input.get("name").is_none() => path("file_path").map(|p| vec![p]),
         "AstGrep" if !is_read_only_call(name, input) => Some(vec![path("path").unwrap_or_else(|| cwd.to_path_buf())]),
         "Lsp" if !is_read_only_call(name, input) => None,
         _ => None,
     }
-}
-
-/// How a model edits files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditFormat {
-    /// Edit and MultiEdit; ApplyPatch on demand.
-    Edit,
-    /// ApplyPatch offered up front beside Edit and MultiEdit.
-    PatchToo,
-    /// ApplyPatch instead of Edit and MultiEdit.
-    PatchOnly,
-}
-
-/// Model families trained on the `*** Begin Patch` format.
-pub fn trained_on_patch(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    let base = m.rsplit('/').next().unwrap_or(&m);
-    base.contains("codex") || base.starts_with("gpt-5") || base.starts_with("gpt-4.1") || base.starts_with("gpt-oss") || base.starts_with("o3") || base.starts_with("o4")
 }
 
 /// Settings under `"code"` in settings.json.
@@ -185,9 +191,6 @@ pub struct CodeSettings {
     /// (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder_guard: Option<bool>,
-    /// "auto" (default), "edit" or "patch".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_format: Option<String>,
     /// Before a turn ends with untested source edits, list the tests they
     /// affect once (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,7 +212,7 @@ impl CodeSettings {
         macro_rules! take {
             ($($field:ident),*) => { $( if other.$field.is_some() { self.$field = other.$field; } )* };
         }
-        take!(format_on_write, diagnostics, start_servers, whitespace_tolerant_edit, placeholder_guard, edit_format, verify_affected_tests, embeddings);
+        take!(format_on_write, diagnostics, start_servers, whitespace_tolerant_edit, placeholder_guard, verify_affected_tests, embeddings);
         self.lsp.extend(other.lsp);
         self.debug_adapters.extend(other.debug_adapters);
     }
@@ -231,14 +234,6 @@ impl CodeSettings {
     }
     pub fn verify_affected_tests(&self) -> bool {
         self.verify_affected_tests.unwrap_or(true)
-    }
-    pub fn edit_format_for(&self, model: &str) -> EditFormat {
-        match self.edit_format.as_deref().map(str::trim).unwrap_or("auto") {
-            "edit" => EditFormat::Edit,
-            "patch" => EditFormat::PatchOnly,
-            _ if trained_on_patch(model) => EditFormat::PatchToo,
-            _ => EditFormat::Edit,
-        }
     }
 }
 
@@ -285,6 +280,17 @@ pub fn language_of(path: &Path) -> Option<&'static str> {
 /// Languages whose files are program source (not data or prose).
 pub fn is_source_language(lang: &str) -> bool {
     !matches!(lang, "json" | "toml" | "yaml" | "markdown")
+}
+
+/// `std::fs::read_to_string` for files a tool reads: anything but a
+/// regular file (a FIFO, a device) is an error instead of a read that never
+/// ends or never stops growing.
+pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let path = path.as_ref();
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+    }
+    std::fs::read_to_string(path)
 }
 
 /// One file's new state, written through [`apply_changes`].
@@ -516,23 +522,105 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const TOOLS: &[&str] = &["Lsp", "CodeSearch", "SymbolEdit", "AstGrep", "TestImpact", "Debug", "ApplyPatch", "Checkpoint", "DepSource"];
+
+    fn tier(name: &str) -> crate::models::tier::TierSpec {
+        crate::models::table::builtin().tiers.iter().find(|t| t.name == name).unwrap().clone()
+    }
+
+    /// One deferral path: the code tools are registry extension tools, so
+    /// the tier defers them behind ToolSearch and `select:` loads them;
+    /// the model table loads ApplyPatch up front for patch-trained models.
     #[test]
-    fn code_tools_are_deferred_unless_loaded_allowed_or_the_edit_format() {
-        let settings = CodeSettings::default();
-        let none = HashSet::new();
-        assert!(!offered("Lsp", "qwen3-coder", &settings, &none, &None));
-        assert!(offered("Read", "qwen3-coder", &settings, &none, &None));
-        let loaded: HashSet<String> = ["Lsp".to_string()].into();
-        assert!(offered("Lsp", "qwen3-coder", &settings, &loaded, &None));
-        assert!(offered("CodeSearch", "m", &settings, &none, &Some(vec!["CodeSearch".into()])));
-        // Patch-trained families get ApplyPatch up front, beside Edit.
-        assert!(offered("ApplyPatch", "openai/gpt-5.1-codex", &settings, &none, &None));
-        assert!(!offered("ApplyPatch", "claude-sonnet", &settings, &none, &None));
-        assert!(offered("Edit", "gpt-5", &settings, &none, &None));
-        let patch_only = CodeSettings { edit_format: Some("patch".into()), ..Default::default() };
-        assert!(!offered("Edit", "any", &patch_only, &none, &None));
-        assert!(!offered("MultiEdit", "any", &patch_only, &none, &None));
-        assert!(offered("ApplyPatch", "any", &patch_only, &none, &None));
+    fn code_tools_load_through_the_registry_and_the_model_table() {
+        use crate::tools::registry;
+        use std::collections::HashSet;
+        let all = crate::tools::builtin_tool_defs();
+        for name in TOOLS {
+            assert!(registry::find(name).is_some(), "{name} is not registered");
+            assert_eq!(all.iter().filter(|d| d.name == *name).count(), 1, "{name} listed once");
+        }
+        let models = crate::models::Registry::new(&Default::default());
+        let settings = registry::ToolSettings::default();
+        let names = |model: &str, loaded: &HashSet<String>| -> Vec<String> {
+            let profile = registry::profile_for(&settings, &models, model);
+            registry::offered_defs(all.clone(), &profile, &tier("standard"), loaded, false, true).into_iter().map(|d| d.name).collect()
+        };
+        let plain = names("qwen3-coder-30b", &HashSet::new());
+        assert!(TOOLS.iter().all(|t| !plain.iter().any(|n| n == t)), "{plain:?}");
+        let search = registry::offered_defs(all.clone(), &registry::profile_for(&settings, &models, "qwen3-coder-30b"), &tier("standard"), &HashSet::new(), false, true)
+            .into_iter()
+            .find(|d| d.name == "ToolSearch")
+            .unwrap();
+        assert!(search.description.contains("\n- Lsp — ") && search.description.contains("\n- DepSource — "), "{}", search.description);
+        assert!(names("qwen3-coder-30b", &["Lsp".to_string()].into()).iter().any(|n| n == "Lsp"));
+        for model in ["gpt-5.1-codex", "openai/gpt-oss-120b"] {
+            let up_front = names(model, &HashSet::new());
+            assert!(up_front.iter().any(|n| n == "ApplyPatch") && up_front.iter().any(|n| n == "Edit"), "{model}: {up_front:?}");
+        }
+        // A subagent without ToolSearch gets the code tools its list names.
+        let explore: Vec<String> = registry::offered_defs(all.iter().filter(|d| ["Read", "CodeSearch", "Lsp"].contains(&d.name.as_str())).cloned().collect(), &registry::profile_for(&settings, &models, "m"), &tier("standard"), &HashSet::new(), false, false)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(explore, ["Read", "Lsp", "CodeSearch"]);
+    }
+
+    /// Writes to protected files ask even in accept-edits mode when the
+    /// call names them, and are refused when a call finds them running.
+    #[tokio::test]
+    async fn protected_files_are_checked_before_and_while_code_tools_write() {
+        use crate::permissions::{Decision, PermissionEngine};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let engine = PermissionEngine::new(root.clone(), vec![], crate::config::PermissionMode::AcceptEdits, false, &Default::default(), &[], &[]);
+        let decide = |tool: &str, input: Value| engine.check(tool, &input);
+        assert!(matches!(decide("SymbolEdit", json!({"file_path": "src/a.rs", "symbol": "f", "action": "delete"})), Decision::Allow));
+        assert!(matches!(decide("SymbolEdit", json!({"file_path": "AGENTS.md", "symbol": "f", "action": "delete"})), Decision::Ask(r) if r.contains("protected")));
+        let patch = "*** Begin Patch\n*** Update File: .meccha/settings.json\n@@\n-a\n+b\n*** End Patch";
+        assert!(matches!(decide("ApplyPatch", json!({"patch": patch})), Decision::Ask(r) if r.contains("protected")));
+        assert!(matches!(decide("Bash", json!({"command": format!("apply_patch <<'EOF'\n{patch}\nEOF")})), Decision::Ask(r) if r.contains("protected")));
+        // Found while running: an AstGrep rewrite over the folder.
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.py"), "x = old()\n").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "x = old()\n").unwrap();
+        let mut ctx = crate::tools::tests::test_context(&root);
+        ctx.permissions = std::sync::Arc::new(engine);
+        let input = json!({"pattern": "old()", "rewrite": "new()", "dry_run": false, "lang": "python"});
+        let refused = guard_protected(&ctx, "AstGrep", &input, &[root.join("src/a.py").as_path(), root.join("AGENTS.md").as_path()]).unwrap_err();
+        assert!(refused.starts_with("Nothing was changed: AGENTS.md is protected"), "{refused}");
+        assert!(guard_protected(&ctx, "AstGrep", &input, &[root.join("src/a.py").as_path()]).is_ok());
+        // Named by the call: judged before it ran, not asked again.
+        let named = json!({"action": "restore", "file_path": "AGENTS.md"});
+        assert!(guard_protected(&ctx, "Checkpoint", &named, &[root.join("AGENTS.md").as_path()]).is_ok());
+        // Bypass mode is a true bypass.
+        ctx.permissions.set_mode(crate::config::PermissionMode::BypassPermissions);
+        assert!(guard_protected(&ctx, "AstGrep", &input, &[root.join("AGENTS.md").as_path()]).is_ok());
+    }
+
+    #[test]
+    fn programs_are_judged_as_the_command_they_run() {
+        use crate::tools::registry::Access;
+        let like = |input: Value| match access("Debug", &input) {
+            Access::Like(tool, value) => format!("{tool}: {}", value["command"].as_str().unwrap()),
+            _ => "not a command".into(),
+        };
+        assert_eq!(like(json!({"action": "launch", "program": "app.py", "args": ["--n", "two words"]})), "Bash: python3 app.py --n 'two words'");
+        assert_eq!(like(json!({"action": "launch", "program": "./target/debug/app"})), "Bash: ./target/debug/app");
+        assert!(matches!(access("Debug", &json!({"action": "attach", "pid": 4})), Access::Ask));
+        assert!(matches!(access("Debug", &json!({"action": "stack"})), Access::ReadOnly));
+        // Test runs are decided per command when TestImpact knows them.
+        assert!(matches!(access("TestImpact", &json!({"run": true})), Access::ReadOnly));
+        assert!(matches!(access("SymbolEdit", &json!({"file_path": "a.rs"})), Access::Ask));
+        assert_eq!(command_line(Path::new("/usr/bin/rust-analyzer"), &[]), "/usr/bin/rust-analyzer");
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::tools::tests::test_context(dir.path());
+        assert!(may_run(&ctx, "pyright-langserver --stdio"), "bypass mode allows");
+        let engine = crate::permissions::PermissionEngine::new(dir.path().to_path_buf(), vec![], crate::config::PermissionMode::Default, false, &Default::default(), &[], &[]);
+        ctx.permissions = std::sync::Arc::new(engine);
+        assert!(!may_run(&ctx, "pyright-langserver --stdio"));
+        let refused = authorize_run(&ctx, "pyright-langserver --stdio").unwrap_err();
+        assert!(refused.contains("cannot ask"), "{refused}");
     }
 
     #[test]
@@ -551,16 +639,19 @@ mod tests {
         let patch = "*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: src/b.rs\n@@\n-a\n+b\n*** End Patch";
         assert_eq!(edit_targets("ApplyPatch", &json!({"patch": patch}), cwd).unwrap(), vec![PathBuf::from("/w/a.txt"), PathBuf::from("/w/src/b.rs")]);
         assert_eq!(edit_targets("SymbolEdit", &json!({"file_path": "x.rs"}), cwd).unwrap(), vec![PathBuf::from("/w/x.rs")]);
+        let shell = format!("apply_patch <<'EOF'\n{patch}\nEOF");
+        assert_eq!(edit_targets("Bash", &json!({"command": shell}), cwd).unwrap().len(), 2);
+        assert!(edit_targets("Bash", &json!({"command": "ls"}), cwd).is_none());
+        assert_eq!(edit_targets("Checkpoint", &json!({"action": "restore", "file_path": "x.rs"}), cwd).unwrap(), vec![PathBuf::from("/w/x.rs")]);
     }
 
     #[test]
     fn settings_merge_and_parse_camel_case() {
         let mut base: CodeSettings = serde_json::from_value(json!({"formatOnWrite": true, "lsp": {"rust-analyzer": {"disabled": true}}})).unwrap();
-        let other: CodeSettings = serde_json::from_value(json!({"diagnostics": false, "editFormat": "patch"})).unwrap();
+        let other: CodeSettings = serde_json::from_value(json!({"diagnostics": false})).unwrap();
         base.merge(other);
         assert!(base.format_on_write());
         assert!(!base.diagnostics());
-        assert_eq!(base.edit_format_for("x"), EditFormat::PatchOnly);
         assert!(base.lsp["rust-analyzer"].disabled);
     }
 }

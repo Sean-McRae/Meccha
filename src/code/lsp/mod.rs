@@ -288,7 +288,7 @@ impl LspClient {
 
     /// Sync `path` from disk.
     pub fn sync_from_disk(&self, path: &Path) -> Option<i64> {
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = crate::code::read_to_string(path).ok()?;
         Some(self.sync(path, &text))
     }
 
@@ -308,7 +308,7 @@ impl LspClient {
     pub fn refresh_open(&self) {
         let open: Vec<(PathBuf, String)> = self.docs.lock().unwrap().iter().map(|(p, d)| (p.clone(), d.text.clone())).collect();
         for (path, sent) in open {
-            match std::fs::read_to_string(&path) {
+            match crate::code::read_to_string(&path) {
                 Ok(text) if text != sent => {
                     self.sync(&path, &text);
                 }
@@ -481,12 +481,12 @@ pub struct FileCache {
 
 impl FileCache {
     pub fn line(&mut self, path: &Path, line: usize) -> Option<String> {
-        let lines = self.files.entry(path.to_path_buf()).or_insert_with(|| std::fs::read_to_string(path).ok().map(|t| t.lines().map(str::to_string).collect()));
+        let lines = self.files.entry(path.to_path_buf()).or_insert_with(|| crate::code::read_to_string(path).ok().map(|t| t.lines().map(str::to_string).collect()));
         lines.as_ref()?.get(line).cloned()
     }
 
     pub fn lines(&mut self, path: &Path) -> Option<&Vec<String>> {
-        self.files.entry(path.to_path_buf()).or_insert_with(|| std::fs::read_to_string(path).ok().map(|t| t.lines().map(str::to_string).collect())).as_ref()
+        self.files.entry(path.to_path_buf()).or_insert_with(|| crate::code::read_to_string(path).ok().map(|t| t.lines().map(str::to_string).collect())).as_ref()
     }
 }
 

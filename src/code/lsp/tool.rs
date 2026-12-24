@@ -75,7 +75,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 Ok(t) => t,
                 Err(message) => return ToolOutcome::err(message),
             };
-            let lookup = servers::client_for(settings(ctx), &ctx.cwd, &target.path, true).await;
+            let lookup = servers::client_for(settings(ctx), &ctx.cwd, &target.path, servers::Start::Ask(ctx)).await;
             let client = match lookup {
                 Lookup::Ready(client) => client,
                 other => return fallback(ctx, action, &target, input, max, &why_no_server(other)).await,
@@ -125,7 +125,7 @@ async fn target(ctx: &ToolContext, input: &Value, file: Option<&Path>) -> Result
         let Some(symbol) = symbol else { return Err("Give symbol, or file_path with line and column.".into()) };
         return find_in_workspace(ctx, symbol).await;
     };
-    let text = std::fs::read_to_string(&path).map_err(|err| format!("Cannot read {}: {err}", rel(ctx, &path)))?;
+    let text = crate::code::read_to_string(&path).map_err(|err| format!("Cannot read {}: {err}", rel(ctx, &path)))?;
     let lines: Vec<&str> = text.lines().collect();
     if let (Some(line), Some(col)) = (line, column) {
         let line_text = lines.get(line).ok_or_else(|| format!("{} has {} lines; line {} is past the end.", rel(ctx, &path), lines.len(), line + 1))?;
@@ -218,7 +218,7 @@ async fn find_in_workspace(ctx: &ToolContext, symbol: &str) -> Result<Target, St
             match hits.len() {
                 1 => {
                     let (path, line, col, _) = hits.remove(0);
-                    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                    let text = crate::code::read_to_string(&path).map_err(|e| e.to_string())?;
                     return Ok(Target { path, text, line, col, name: short.to_string() });
                 }
                 0 => {}
@@ -233,7 +233,7 @@ async fn find_in_workspace(ctx: &ToolContext, symbol: &str) -> Result<Target, St
     let defs: Vec<_> = defs.into_iter().filter(|(_, s)| container.is_empty() || s.container.as_deref() == Some(container)).collect();
     match defs.as_slice() {
         [(path, s)] => {
-            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let text = crate::code::read_to_string(path).map_err(|e| e.to_string())?;
             Ok(Target { path: path.clone(), text, line: s.line, col: s.column, name: s.name.clone() })
         }
         [] => Err(format!("No definition of `{symbol}` was found in the workspace. Check the name, or pass file_path with line and column.")),
@@ -253,7 +253,7 @@ async fn workspace_client(ctx: &ToolContext) -> Option<Arc<LspClient>> {
         return Some(client.clone());
     }
     let file = representative_file(&ctx.cwd)?;
-    match servers::client_for(settings(ctx), &ctx.cwd, &file, true).await {
+    match servers::client_for(settings(ctx), &ctx.cwd, &file, servers::Start::Ask(ctx)).await {
         Lookup::Ready(client) => {
             client.sync_from_disk(&file);
             Some(client)
@@ -277,7 +277,7 @@ fn representative_file(cwd: &Path) -> Option<PathBuf> {
 /// The symbols of a file: from its language server when one is running,
 /// else the outline. Second value: the engine.
 pub(crate) async fn file_symbols(ctx: &ToolContext, path: &Path, text: &str) -> (Vec<Symbol>, String) {
-    if let Lookup::Ready(client) = servers::client_for(settings(ctx), &ctx.cwd, path, false).await {
+    if let Lookup::Ready(client) = servers::client_for(settings(ctx), &ctx.cwd, path, servers::Start::Never).await {
         client.sync(path, text);
         if let Ok(result) = client.request("textDocument/documentSymbol", json!({"textDocument": {"uri": path_to_uri(path)}})).await {
             let mut out = Vec::new();
@@ -399,7 +399,7 @@ async fn locations(ctx: &ToolContext, client: &LspClient, t: &Target, action: &s
 /// The full source of the definition at `line` (its outline range, or up
 /// to `end`), numbered, at most 200 lines.
 async fn body_of(ctx: &ToolContext, path: &Path, line: usize, end: usize) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else { return String::new() };
+    let Ok(text) = crate::code::read_to_string(path) else { return String::new() };
     let (symbols, _) = file_symbols(ctx, path, &text).await;
     let (start, stop) = match symbols.iter().find(|s| s.line == line).or_else(|| outline::enclosing(&symbols, line)) {
         Some(s) => (s.start, s.end),
@@ -590,7 +590,7 @@ async fn rename(ctx: &ToolContext, client: &LspClient, t: &Target, input: &Value
         if !ctx.permissions.within_workspace(path) {
             return ToolOutcome::err(format!("The rename would edit {}, outside the workspace (a dependency?). Nothing was changed.", path.display()));
         }
-        let old = match std::fs::read_to_string(path) {
+        let old = match crate::code::read_to_string(path) {
             Ok(t) => t,
             Err(err) => return ToolOutcome::err(format!("Cannot read {}: {err}. Nothing was changed.", rel(ctx, path))),
         };
@@ -599,6 +599,9 @@ async fn rename(ctx: &ToolContext, client: &LspClient, t: &Target, input: &Value
             Err(err) => return ToolOutcome::err(format!("Bad edit for {}: {err}. Nothing was changed.", rel(ctx, path))),
         };
         changes.push(FileChange { path: path.clone(), old: Some(old), new: Some(new) });
+    }
+    if let Err(err) = crate::code::guard_protected(ctx, "Lsp", input, &changes.iter().map(|c| c.path.as_path()).collect::<Vec<_>>()) {
+        return ToolOutcome::err(err);
     }
     let before = crate::code::checks::Before::capture(ctx, &changes).await;
     if let Err(err) = crate::code::apply_changes(ctx, &changes) {
@@ -618,9 +621,9 @@ async fn rename(ctx: &ToolContext, client: &LspClient, t: &Target, input: &Value
 }
 
 async fn symbols(ctx: &ToolContext, path: &Path) -> ToolOutcome {
-    let Ok(text) = std::fs::read_to_string(path) else { return ToolOutcome::err(format!("Cannot read {}.", rel(ctx, path))) };
+    let Ok(text) = crate::code::read_to_string(path) else { return ToolOutcome::err(format!("Cannot read {}.", rel(ctx, path))) };
     // Start the file's server so the symbols come from it.
-    let _ = servers::client_for(settings(ctx), &ctx.cwd, path, true).await;
+    let _ = servers::client_for(settings(ctx), &ctx.cwd, path, servers::Start::Ask(ctx)).await;
     let (symbols, engine) = file_symbols(ctx, path, &text).await;
     if symbols.is_empty() {
         return ToolOutcome::ok(format!("No symbols found in {} ({engine}).", rel(ctx, path)));
@@ -636,7 +639,7 @@ async fn symbols(ctx: &ToolContext, path: &Path) -> ToolOutcome {
 
 async fn workspace_symbols(ctx: &ToolContext, file: Option<&Path>, query: &str, max: usize) -> ToolOutcome {
     let client = match file {
-        Some(file) => match servers::client_for(settings(ctx), &ctx.cwd, file, true).await {
+        Some(file) => match servers::client_for(settings(ctx), &ctx.cwd, file, servers::Start::Ask(ctx)).await {
             Lookup::Ready(client) => Some(client),
             _ => None,
         },
@@ -666,7 +669,7 @@ async fn workspace_symbols(ctx: &ToolContext, file: Option<&Path>, query: &str, 
     let files = crate::code::walk_files(&ctx.cwd, 20_000, |p| language_of(p).is_some_and(crate::code::is_source_language));
     let mut rows = Vec::new();
     for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = crate::code::read_to_string(&path) else { continue };
         if !text.to_lowercase().contains(&needle) {
             continue;
         }
@@ -707,7 +710,7 @@ async fn diagnostics(ctx: &ToolContext, file: Option<&Path>, max: usize) -> Tool
                 if !path.starts_with(&ctx.cwd) {
                     continue;
                 }
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let text = crate::code::read_to_string(&path).unwrap_or_default();
                 let lines: Vec<&str> = text.lines().collect();
                 let mut items = items;
                 items.sort_by_key(|d| (!super::is_error(d), d.range.start.line));
@@ -724,9 +727,9 @@ async fn diagnostics(ctx: &ToolContext, file: Option<&Path>, max: usize) -> Tool
         rows.truncate(max);
         return ToolOutcome::ok(format!("{} ({}) via {}:\n{}{}", plural(total, "diagnostic"), plural(errors, "error"), engines.join(", "), rows.join("\n"), if total > max { format!("\n(+{} more)", total - max) } else { String::new() }));
     };
-    let Ok(text) = std::fs::read_to_string(path) else { return ToolOutcome::err(format!("Cannot read {}.", rel(ctx, path))) };
+    let Ok(text) = crate::code::read_to_string(path) else { return ToolOutcome::err(format!("Cannot read {}.", rel(ctx, path))) };
     let shown = rel(ctx, path);
-    match servers::client_for(settings(ctx), &ctx.cwd, path, true).await {
+    match servers::client_for(settings(ctx), &ctx.cwd, path, servers::Start::Ask(ctx)).await {
         Lookup::Ready(client) => {
             let Some(mut items) = client.diagnostics_for(path, &text).await else {
                 return ToolOutcome::ok(format!("{} has not reported on {shown} yet{}; try again shortly.", client.name, indexing_note(&client)));
@@ -761,7 +764,7 @@ async fn restart(ctx: &ToolContext, file: Option<&Path>) -> ToolOutcome {
     let stopped = servers::stop(file).await;
     let mut out = if stopped.is_empty() { "No language server was running.".to_string() } else { format!("Stopped {}.", stopped.join(", ")) };
     if let Some(file) = file {
-        match servers::client_for(settings(ctx), &ctx.cwd, file, true).await {
+        match servers::client_for(settings(ctx), &ctx.cwd, file, servers::Start::Ask(ctx)).await {
             Lookup::Ready(client) => {
                 client.sync_from_disk(file);
                 let root = rel(ctx, &client.root);
@@ -779,7 +782,7 @@ fn text_definitions(ctx: &ToolContext, name: &str, like: Option<&str>, limit: us
     let files = crate::code::walk_files(&ctx.cwd, 20_000, |p| language_of(p).is_some_and(|l| crate::code::is_source_language(l) && like.is_none_or(|w| crate::code::same_family(l, w))));
     let mut out = Vec::new();
     for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = crate::code::read_to_string(&path) else { continue };
         if !text.contains(name) {
             continue;
         }
@@ -801,7 +804,7 @@ fn text_references(ctx: &ToolContext, name: &str, like: &str, limit: usize) -> V
     let files = crate::code::walk_files(&ctx.cwd, 20_000, |p| language_of(p).is_some_and(|l| crate::code::same_family(l, like)));
     let mut out = Vec::new();
     for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = crate::code::read_to_string(&path) else { continue };
         if !text.contains(name) {
             continue;
         }
@@ -835,7 +838,7 @@ async fn fallback(ctx: &ToolContext, action: &str, t: &Target, input: &Value, ma
             for (path, s) in defs.iter().take(max) {
                 out.push_str(&format!("\n{}:{}:{}  {} {}", rel(ctx, path), s.line + 1, s.column + 1, s.kind, s.qualified()));
                 if include_body {
-                    let text = std::fs::read_to_string(path).unwrap_or_default();
+                    let text = crate::code::read_to_string(path).unwrap_or_default();
                     let lines: Vec<&str> = text.lines().collect();
                     // Hover: the doc comment and signature; definition: all of it.
                     let stop = if action == "hover" { s.line } else { s.end.min(s.start + 199) };
@@ -861,7 +864,7 @@ async fn fallback(ctx: &ToolContext, action: &str, t: &Target, input: &Value, ma
             let files = crate::code::walk_files(&ctx.cwd, 20_000, |p| language_of(p).is_some_and(|l| crate::code::same_family(l, lang)));
             let mut found = Vec::new();
             for path in files {
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let Ok(text) = crate::code::read_to_string(&path) else { continue };
                 for (i, line) in outline::mask(lang, &text).lines().enumerate() {
                     if re.is_match(line) {
                         found.push((path.clone(), i, 0, i));
@@ -883,7 +886,7 @@ async fn fallback(ctx: &ToolContext, action: &str, t: &Target, input: &Value, ma
                 if !after.trim_start().starts_with('(') && !after.starts_with("!(") {
                     continue;
                 }
-                let symbols = outlines.entry(path.clone()).or_insert_with(|| std::fs::read_to_string(path).ok().and_then(|text| outline::outline(path, &text)).map(|o| o.symbols).unwrap_or_default());
+                let symbols = outlines.entry(path.clone()).or_insert_with(|| crate::code::read_to_string(path).ok().and_then(|text| outline::outline(path, &text)).map(|o| o.symbols).unwrap_or_default());
                 let Some(caller) = outline::enclosing(symbols, *line).filter(|s| s.line != *line) else { continue };
                 callers.entry((rel(ctx, path), caller.line)).or_insert_with(|| (caller.qualified(), Vec::new())).1.push(line + 1);
             }

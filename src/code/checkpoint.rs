@@ -39,7 +39,7 @@ fn originals(ctx: &ToolContext) -> BTreeMap<PathBuf, Option<String>> {
     let checkpoints = ctx.state.checkpoints.lock().unwrap();
     let mut out = BTreeMap::new();
     for c in checkpoints.iter() {
-        out.entry(c.path.clone()).or_insert_with(|| if c.existed { c.backup.as_ref().and_then(|b| std::fs::read_to_string(b).ok()) } else { None });
+        out.entry(c.path.clone()).or_insert_with(|| if c.existed { c.backup.as_ref().and_then(|b| crate::code::read_to_string(b).ok()) } else { None });
     }
     out
 }
@@ -69,7 +69,7 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         "restore" => {
             if let Some(name) = str_arg(input, "name") {
-                return restore_snapshot(ctx, name);
+                return restore_snapshot(ctx, name, input);
             }
             if let Some(path) = file {
                 return restore_file(ctx, path).await;
@@ -77,7 +77,12 @@ pub async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             let Some(count) = input.get("count").and_then(Value::as_u64) else {
                 return ToolOutcome::err("restore needs file_path, count or name.");
             };
-            match crate::tools::rewind_checkpoints(ctx, count.clamp(1, 10_000) as usize) {
+            let count = count.clamp(1, 10_000) as usize;
+            let undone: Vec<PathBuf> = ctx.state.checkpoints.lock().unwrap().iter().rev().take(count).map(|c| c.path.clone()).collect();
+            if let Err(err) = super::guard_protected(ctx, "Checkpoint", input, &undone.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
+                return ToolOutcome::err(err);
+            }
+            match crate::tools::rewind_checkpoints(ctx, count) {
                 Ok(report) => ToolOutcome::ok(report),
                 Err(err) => ToolOutcome::err(format!("Restore failed: {err}")),
             }
@@ -99,7 +104,7 @@ fn list(ctx: &ToolContext) -> ToolOutcome {
         let originals = originals(ctx);
         out.push_str(&format!("{} writes to {} files this session (newest last):", writes.len(), per_file.len()));
         for (path, n) in &per_file {
-            let now = std::fs::read_to_string(path).ok();
+            let now = crate::code::read_to_string(path).ok();
             let state = match (originals.get(path).cloned().flatten(), now) {
                 (None, Some(_)) => "created".to_string(),
                 (Some(_), None) => "deleted".to_string(),
@@ -139,7 +144,7 @@ fn diff(ctx: &ToolContext, file: Option<&PathBuf>) -> ToolOutcome {
     let mut out = String::new();
     let mut budget = 12_000usize;
     for (path, before) in targets {
-        let now = std::fs::read_to_string(path).unwrap_or_default();
+        let now = crate::code::read_to_string(path).unwrap_or_default();
         let before_text = before.clone().unwrap_or_default();
         if before_text == now && before.is_some() {
             continue;
@@ -164,7 +169,7 @@ async fn restore_file(ctx: &ToolContext, path: PathBuf) -> ToolOutcome {
     let Some(before) = originals.get(&path) else {
         return ToolOutcome::err(format!("{} was not changed through Meccha's tools this session; nothing to restore.", rel(ctx, &path)));
     };
-    let now = std::fs::read_to_string(&path).ok();
+    let now = crate::code::read_to_string(&path).ok();
     if now == *before {
         return ToolOutcome::ok(format!("{} is already as it was before this session.", rel(ctx, &path)));
     }
@@ -195,11 +200,20 @@ fn snapshot_diff(ctx: &ToolContext, name: &str, file: Option<&PathBuf>) -> ToolO
     }
 }
 
-fn restore_snapshot(ctx: &ToolContext, name: &str) -> ToolOutcome {
+fn restore_snapshot(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
     let commit = match find_snapshot(ctx, name) {
         Ok(c) => c,
         Err(err) => return ToolOutcome::err(err),
     };
+    // The files the restore would change (`M\tpath`, `R100\told\tnew`).
+    let changed: Vec<PathBuf> = crate::snapshot::changes_since(&ctx.session_dir, &ctx.cwd, &commit, None)
+        .unwrap_or_default()
+        .lines()
+        .flat_map(|line| line.split('\t').skip(1).map(|p| ctx.cwd.join(p)).collect::<Vec<_>>())
+        .collect();
+    if let Err(err) = super::guard_protected(ctx, "Checkpoint", input, &changed.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
+        return ToolOutcome::err(err);
+    }
     // The state being left is saved too, so the restore can be undone.
     let undo = format!("before-restore-{name}");
     let saved_undo = crate::snapshot::take(&ctx.session_dir, &ctx.cwd, &snapshot_name(&undo)).is_ok();
@@ -237,10 +251,10 @@ mod tests {
         assert!(diff.output.contains("-two\n+three"), "{}", diff.output);
         let restored = run(&ctx, &json!({"action": "restore", "file_path": "a.txt"})).await;
         assert!(!restored.is_error, "{}", restored.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\n");
         // The restore is undoable, and count undoes recent writes.
         run(&ctx, &json!({"action": "restore", "count": 1})).await;
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\nthree\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("a.txt")).unwrap(), "one\nthree\n");
         let removed = run(&ctx, &json!({"action": "restore", "file_path": "b.txt"})).await;
         assert!(removed.output.contains("removed (it was created this session)") && !dir.path().join("b.txt").exists(), "{}", removed.output);
     }
@@ -265,7 +279,7 @@ mod tests {
         assert!(diff.output.contains("M\ta.txt") && diff.output.contains("A\tjunk.txt"), "{}", diff.output);
         let restored = run(&ctx, &json!({"action": "restore", "name": "try 1"})).await;
         assert!(!restored.is_error, "{}", restored.output);
-        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "before");
+        assert_eq!(crate::code::read_to_string(work.join("a.txt")).unwrap(), "before");
         assert!(!work.join("junk.txt").exists());
         let listed = run(&ctx, &json!({"action": "list"})).await.output;
         assert!(listed.contains("Saved snapshots: ") && listed.contains("try-1 ("), "{listed}");

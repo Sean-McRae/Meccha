@@ -279,13 +279,13 @@ pub async fn apply(ctx: &ToolContext, text: &str) -> ToolOutcome {
         match hunk {
             Hunk::Add { path, contents } => {
                 let target = resolve(path);
-                let old = std::fs::read_to_string(&target).ok();
+                let old = crate::code::read_to_string(&target).ok();
                 summary.push(format!("{} {}", if old.is_some() { "M" } else { "A" }, rel(ctx, &target)));
                 changes.push(FileChange { path: target, old, new: Some(contents.clone()) });
             }
             Hunk::Delete { path } => {
                 let target = resolve(path);
-                let Ok(old) = std::fs::read_to_string(&target) else {
+                let Ok(old) = crate::code::read_to_string(&target) else {
                     return ToolOutcome::err(format!("Cannot delete {}: no such file. Nothing was written.", rel(ctx, &target)));
                 };
                 summary.push(format!("D {}", rel(ctx, &target)));
@@ -298,7 +298,7 @@ pub async fn apply(ctx: &ToolContext, text: &str) -> ToolOutcome {
                 let old = match current {
                     Some(Some(text)) => text,
                     Some(None) => return ToolOutcome::err(format!("{} is deleted earlier in this patch. Nothing was written.", rel(ctx, &target))),
-                    None => match std::fs::read_to_string(&target) {
+                    None => match crate::code::read_to_string(&target) {
                         Ok(text) => text,
                         Err(_) => return ToolOutcome::err(format!("Cannot update {}: no such file (use *** Add File: to create it). Nothing was written.", rel(ctx, &target))),
                     },
@@ -312,7 +312,7 @@ pub async fn apply(ctx: &ToolContext, text: &str) -> ToolOutcome {
                     Some(to) => {
                         let dest = resolve(to);
                         summary.push(format!("R {} → {} (+{added} −{removed})", rel(ctx, &target), rel(ctx, &dest)));
-                        let dest_old = std::fs::read_to_string(&dest).ok();
+                        let dest_old = crate::code::read_to_string(&dest).ok();
                         changes.push(FileChange { path: target, old: Some(old), new: None });
                         changes.push(FileChange { path: dest, old: dest_old, new: Some(new) });
                     }
@@ -396,16 +396,16 @@ mod tests {
         let bad = "*** Begin Patch\n*** Update File: keep.txt\n@@\n-b\n+B\n*** Update File: keep.txt\n@@\n-zzz\n+y\n*** End Patch";
         let out = apply(&ctx, bad).await;
         assert!(out.is_error && out.output.contains("Nothing was written"), "{}", out.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(), "a\nb\nc\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("keep.txt")).unwrap(), "a\nb\nc\n");
         let good = "*** Begin Patch\n*** Update File: keep.txt\n@@\n a\n-b\n+B\n c\n*** Add File: new/x.txt\n+hello\n*** Delete File: gone.txt\n*** End Patch";
         let out = apply(&ctx, good).await;
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.contains("M keep.txt (+1 −1)") && out.output.contains("A new/x.txt") && out.output.contains("D gone.txt"), "{}", out.output);
-        assert_eq!(std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(), "a\nB\nc\n");
-        assert_eq!(std::fs::read_to_string(dir.path().join("new/x.txt")).unwrap(), "hello\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("keep.txt")).unwrap(), "a\nB\nc\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("new/x.txt")).unwrap(), "hello\n");
         assert!(!dir.path().join("gone.txt").exists());
         crate::tools::rewind_checkpoints(&ctx, 3).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join("keep.txt")).unwrap(), "a\nb\nc\n");
+        assert_eq!(crate::code::read_to_string(dir.path().join("keep.txt")).unwrap(), "a\nb\nc\n");
         assert!(dir.path().join("gone.txt").exists() && !dir.path().join("new/x.txt").exists());
     }
 }

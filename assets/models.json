@@ -785,6 +785,15 @@
       }
     },
     {
+      "name": "patch-format",
+      "match": ["gpt-oss*", "gpt-5*", "gpt-4.1*", "*codex*", "o3*", "o4*"],
+      "profile": {
+        "tools": {
+          "load": ["ApplyPatch"]
+        }
+      }
+    },
+    {
       "name": "claude",
       "match": [
         "claude-*",

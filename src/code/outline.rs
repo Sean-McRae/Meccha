@@ -58,15 +58,16 @@ pub trait OutlineProvider: Send + Sync {
 
 static PROVIDER: RwLock<Option<Arc<dyn OutlineProvider>>> = RwLock::new(None);
 
-/// Register a parser-backed outline engine; the heuristic stays the
-/// fallback for languages it does not handle.
-// TODO(code-map): the on-demand code map being built in src/memory/
-// registers its tree-sitter outline here after the merge.
+/// Register a parser-backed outline engine; the heuristic and the code
+/// map stay the fallbacks for languages it does not handle.
 pub fn set_provider(provider: Arc<dyn OutlineProvider>) {
     *PROVIDER.write().unwrap() = Some(provider);
 }
 
-/// The outline of `text`, the contents of `path`.
+/// The outline of `text`, the contents of `path`: a registered engine,
+/// else the heuristic (ranges from brace or indentation matching), else
+/// the code map's definition tags (`memory::codemap`, which knows a few
+/// more languages) with each range running to the next definition.
 pub fn outline(path: &Path, text: &str) -> Option<Outline> {
     let provider = PROVIDER.read().unwrap().clone();
     if let Some(provider) = provider {
@@ -74,8 +75,53 @@ pub fn outline(path: &Path, text: &str) -> Option<Outline> {
             return Some(Outline { symbols, engine: provider.engine() });
         }
     }
-    let lang = super::language_of(path)?;
-    heuristic(lang, text).map(|symbols| Outline { symbols, engine: "heuristic outline" })
+    if let Some(symbols) = super::language_of(path).and_then(|lang| heuristic(lang, text)) {
+        return Some(Outline { symbols, engine: "heuristic outline" });
+    }
+    CodeMapOutline.outline(path, text).map(|symbols| Outline { symbols, engine: CodeMapOutline.engine() })
+}
+
+/// The code map's tags as an outline: names and lines from
+/// `memory::codemap::tags`, each definition ending where the next begins
+/// (trailing blank lines left out). No containers: the tags have none.
+pub struct CodeMapOutline;
+
+impl OutlineProvider for CodeMapOutline {
+    fn outline(&self, path: &Path, text: &str) -> Option<Vec<Symbol>> {
+        let (defs, _) = crate::memory::codemap::tags(path, text);
+        if defs.is_empty() {
+            return None;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let starts: Vec<usize> = defs.iter().map(|d| (d.line as usize).saturating_sub(1)).collect();
+        let symbols = defs
+            .iter()
+            .enumerate()
+            .map(|(i, def)| {
+                let start = starts[i];
+                let mut end = starts.get(i + 1).map(|next| next.saturating_sub(1)).unwrap_or(lines.len().saturating_sub(1)).max(start);
+                while end > start && lines.get(end).is_some_and(|l| l.trim().is_empty()) {
+                    end -= 1;
+                }
+                let raw = lines.get(start).copied().unwrap_or("");
+                let column = raw.find(def.name.as_str()).map(|byte| raw[..byte].chars().count()).unwrap_or(0);
+                let first = def.text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find(|w| !w.is_empty() && !matches!(*w, "pub" | "export" | "public" | "private" | "static" | "local" | "async")).unwrap_or("");
+                let kind = match first {
+                    "defmodule" | "module" => "module",
+                    "class" | "data" | "newtype" => "class",
+                    "type" => "type",
+                    "defmacro" => "macro",
+                    _ => "function",
+                };
+                Symbol { name: def.name.clone(), kind, container: None, start, line: start, column, end, signature: def.text.clone() }
+            })
+            .collect();
+        Some(symbols)
+    }
+
+    fn engine(&self) -> &'static str {
+        "code map tags"
+    }
 }
 
 /// Symbols matching `query`: `name`, `Container::name` or `Container.name`.
@@ -717,5 +763,18 @@ mod tests {
         assert_eq!(got[0], ("add".into(), "function", None, 3, 3, 6));
         assert_eq!(got[1].0, "point");
         assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    #[test]
+    fn languages_only_the_code_map_knows_get_its_definitions_with_ranges() {
+        let text = "defmodule Shop do\n  def total(items) do\n    Enum.sum(items)\n  end\n\n  defp tax(x), do: x\nend\n";
+        let out = outline(Path::new("lib/shop.ex"), text).unwrap();
+        assert_eq!(out.engine, "code map tags");
+        let total = out.symbols.iter().find(|s| s.name == "total").unwrap();
+        assert_eq!((total.kind, total.start, total.end, total.column), ("function", 1, 3, 6));
+        assert_eq!(out.symbols.iter().find(|s| s.name == "Shop").unwrap().kind, "module");
+        // The heuristic still answers for the languages it knows.
+        assert_eq!(outline(Path::new("a.rs"), "fn a() {}\n").unwrap().engine, "heuristic outline");
+        assert!(outline(Path::new("notes.md"), "# Title\n").is_none());
     }
 }
