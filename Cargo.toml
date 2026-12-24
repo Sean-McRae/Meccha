@@ -1,6 +1,6 @@
 [package]
 name = "meccha"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Meccha — a local-first terminal coding agent"
 license = "Apache-2.0"
@@ -11,6 +11,8 @@ name = "meccha"
 path = "src/main.rs"
 
 [dependencies]
+# Set-of-Mark label glyphs (browser capture, WP4): Pillow's default font, embedded.
+ab_glyph = { version = "=0.2.33", default-features = false, features = ["std"] }
 anyhow = "=1.0.95"
 base64 = "=0.22.1"
 bytes = "=1.10.0"
@@ -20,17 +22,26 @@ dirs = "=5.0.1"
 futures-util = "=0.3.31"
 globset = "=0.4.15"
 ignore = "=0.4.23"
+# Browser capture (WP4): JPEG decode of screencast frames; GIF/WebP/BMP so
+# /diff and /align read the files PIL would.
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "gif", "webp", "bmp"] }
 # Ordered maps: Pyris JSON key order is part of its contract.
 indexmap = { version = "=2.7.0", features = ["serde"] }
 libc = "=0.2.192"
 log = "=0.4.35"
 # Pure Rust inflate, already in the tree via std backtraces; used for PDF text.
 miniz_oxide = "=0.9.1"
+# Browser capture (WP4): PNG decode with the source colour type and tRNS kept
+# (PIL mode semantics), PNG encode.
+png = "=0.18.1"
 # Browser randomness: profile dir suffixes, WindMouse jitter (seedable in tests).
 rand = "=0.10.5"
 regex = "=1.11.1"
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }
+# Browser /decode (WP4): pure-Rust ZXing port (QR, DataMatrix, Aztec, PDF417, 1D).
+# 0.8.0: the last release whose regex requirement fits the regex pin above.
+rxing = { version = "=0.8.0", default-features = false }
 serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = { version = "=1.0.134", features = ["preserve_order"] }
 similar = "=2.6.0"

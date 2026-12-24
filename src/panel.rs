@@ -229,6 +229,7 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "TodoWrite" => "Planning".to_string(),
         "MemorySearch" => with("Recalling", target),
         "Memory" => "Updating memory".to_string(),
+        "FieldNotes" => with("Field notes", target),
         "Skill" => with("Using skill", target),
         other => {
             let name = match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
