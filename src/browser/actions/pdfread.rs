@@ -165,12 +165,9 @@ impl<'a> Lexer<'a> {
                         self.i += 2;
                         break;
                     }
-                    match self.next()? {
-                        P::Name(k) => {
-                            let v = self.next().unwrap_or(P::Null);
-                            d.push((k, v));
-                        }
-                        _ => {}
+                    if let P::Name(k) = self.next()? {
+                        let v = self.next().unwrap_or(P::Null);
+                        d.push((k, v));
                     }
                 }
                 Some(P::Dict(d))
@@ -230,7 +227,7 @@ impl<'a> Lexer<'a> {
                         if !g.is_empty() && g.iter().all(u8::is_ascii_digit) {
                             self.skip_ws();
                             if self.b.get(self.i) == Some(&b'R')
-                                && self.b.get(self.i + 1).map_or(true, |&b| is_ws(b) || is_delim(b))
+                                && self.b.get(self.i + 1).is_none_or(|&b| is_ws(b) || is_delim(b))
                             {
                                 self.i += 1;
                                 return Some(P::Ref(n as u32));
@@ -502,10 +499,8 @@ fn content_text(data: &[u8], fonts: &HashMap<String, FontMap>) -> String {
     let mut leading = 0.0;
     let emit = |out: &mut String, text: &str, y: f64, last_y: &mut Option<f64>| {
         if let Some(prev) = *last_y {
-            if (prev - y).abs() > 1.0 {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
+            if (prev - y).abs() > 1.0 && !out.ends_with('\n') {
+                out.push('\n');
             }
         }
         out.push_str(text);
@@ -609,7 +604,7 @@ fn collect_pages(objs: &HashMap<u32, Obj>, node: &P, inherited: Option<&P>, out:
 
 /// Text of every page, in page order.
 pub fn page_texts(bytes: &[u8]) -> Result<Vec<String>, String> {
-    if !bytes.starts_with(b"%PDF-") && find(bytes, b"%PDF-", 0).map_or(true, |p| p > 1024) {
+    if !bytes.starts_with(b"%PDF-") && find(bytes, b"%PDF-", 0).is_none_or(|p| p > 1024) {
         return Err("EOF marker not found".into());
     }
     let objs = parse_objects(bytes);

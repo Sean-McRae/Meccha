@@ -150,7 +150,7 @@ async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionR
             if is_file_input(el) {
                 if let Some(pos) = el.absolute_position {
                     let d = (pos[1] - scroll_y).abs();
-                    if best.as_ref().map_or(true, |(bd, _)| d < *bd) {
+                    if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                         best = Some((d, el.clone()));
                     }
                 }

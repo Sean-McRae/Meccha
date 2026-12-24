@@ -397,7 +397,8 @@ fn check_constraints(f: &Field, input: &Value, out: &Value, loc: &str) -> Result
         if let Some(x) = x {
             // pydantic-core checks `le` before `ge`.
             if let Some((le, shown)) = f.le {
-                if !(x <= le) {
+                // NaN fails the constraint, as in pydantic-core.
+                if !matches!(x.partial_cmp(&le), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) {
                     return Err(err(
                         loc,
                         "less_than_equal",
@@ -407,7 +408,7 @@ fn check_constraints(f: &Field, input: &Value, out: &Value, loc: &str) -> Result
                 }
             }
             if let Some((ge, shown)) = f.ge {
-                if !(x >= ge) {
+                if !matches!(x.partial_cmp(&ge), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) {
                     return Err(err(
                         loc,
                         "greater_than_equal",
@@ -609,8 +610,8 @@ fn validate_bool(v: &Value, loc: &str) -> Result<Value, Vec<LineError>> {
             _ => Err(err(loc, "bool_parsing", BOOL_PARSING, v)),
         },
         Value::Number(n) => match n.as_f64() {
-            Some(x) if x == 0.0 => Ok(Value::Bool(false)),
-            Some(x) if x == 1.0 => Ok(Value::Bool(true)),
+            Some(0.0) => Ok(Value::Bool(false)),
+            Some(1.0) => Ok(Value::Bool(true)),
             _ => Err(err(loc, "bool_type", "Input should be a valid boolean", v)),
         },
         Value::String(s) => match s.to_ascii_lowercase().as_str() {

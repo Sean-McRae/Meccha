@@ -29,7 +29,9 @@ pub fn model() -> ParamModel {
             Field::with_default("extract_links", Ty::Bool, json!(false)).desc(PARAMS[1].description),
             Field::with_default("extract_images", Ty::Bool, json!(false)).desc(PARAMS[2].description),
             Field::with_default("start_from_char", Ty::Int, json!(0)).desc(PARAMS[3].description),
-            Field::with_default("output_schema", Ty::Dict, Value::Null).nullable(),
+            Field::with_default("output_schema", Ty::Dict, Value::Null)
+                .nullable()
+                .desc("Optional JSON Schema dict. When provided, extraction returns validated JSON matching this schema instead of free-text."),
             Field::with_default("already_collected", Ty::List(Box::new(Ty::Str)), json!([])).desc(PARAMS[4].description),
         ],
     )

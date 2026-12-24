@@ -307,7 +307,12 @@ pub async fn session_for_node(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<
         }
     }
     if let Some(fid) = node.frame_id.as_deref() {
-        // An OOPIF's target id is its frame id.
+        // `cdp_client_for_frame`: the focused session unless the engine
+        // follows cross-origin frames; then the frame's OOPIF target (whose
+        // id is its frame id).
+        if !ctx.state.browser.config().engine_cross_origin {
+            return Ok(focused_session(ctx).await?.1);
+        }
         if let Some(t) = reg.get(fid).filter(|t| t.kind == "iframe") {
             if let Some(sid) = t.session_id {
                 return Ok(CdpSession {
@@ -514,10 +519,8 @@ async fn ax_checked(s: &CdpSession, backend_node_id: Option<i64>, object_id: Opt
     let mut params = json!({"fetchRelatives": false});
     if let Some(b) = backend_node_id {
         params["backendNodeId"] = json!(b);
-    } else if let Some(o) = object_id {
-        params["objectId"] = json!(o);
     } else {
-        return None;
+        params["objectId"] = json!(object_id?);
     }
     let r = s.send("Accessibility.getPartialAXTree", params).await.ok()?;
     let node = r.get("nodes")?.as_array()?.first()?;
@@ -633,7 +636,7 @@ pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

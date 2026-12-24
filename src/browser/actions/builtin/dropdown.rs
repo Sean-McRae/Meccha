@@ -196,7 +196,7 @@ async fn aria_combobox_options(
         s.call_on(oid, js::EXPAND_DROPDOWN, &[], true).await?;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let data = s.call_value(oid, js::EXTRACT_OPTIONS, &[controls.clone()]).await?;
+    let data = s.call_value(oid, js::EXTRACT_OPTIONS, std::slice::from_ref(&controls)).await?;
     if !was_expanded {
         s.call_on(oid, js::COLLAPSE_DROPDOWN, &[], true).await?;
     }

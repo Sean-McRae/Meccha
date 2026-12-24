@@ -292,7 +292,7 @@ fn b64_validate(s: &str) -> Result<Vec<u8>, String> {
     {
         return Err("Only base64 data is allowed".into());
     }
-    if joined.len() % 4 != 0 {
+    if !joined.len().is_multiple_of(4) {
         return Err("Incorrect padding".into());
     }
     base64::engine::general_purpose::STANDARD
@@ -318,15 +318,12 @@ pub fn csv_read(text: &str) -> Result<Vec<Vec<String>>, String> {
     let mut fields: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut state = S::StartRecord;
-    let mut line_no = 0usize;
     // StringIO iterates lines ending in '\n'.
     let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.is_empty() {
         lines.push("");
     }
     for line in lines {
-        line_no += 1;
-        let _ = line_no;
         for c in line.chars() {
             match state {
                 S::StartRecord | S::StartField => {
