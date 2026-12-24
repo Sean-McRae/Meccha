@@ -73,6 +73,59 @@ pub trait ActionRegistry: Send + Sync {
         params: Map<String, Value>,
         ctx: &'a ActionCtx,
     ) -> BoxFuture<'a, Result<ActionResult, ActionError>>;
+    /// The registry's own `action_docs` (its param models), when it has one.
+    fn docs(&self) -> Option<Map<String, Value>> {
+        None
+    }
+    /// The registry's own `_coerce_params`, when it has one.
+    fn coerce(&self, _name: &str, _params: &Map<String, Value>) -> Option<Map<String, Value>> {
+        None
+    }
+}
+
+/// WP2's browser-use `Registry` (pydantic-faithful validation and error
+/// text, `action_docs`, `_coerce_params`) as the session registry: Pyris's
+/// `Tools(exclude_actions=['extract'])` with the packages' actions
+/// registered over it (a same-named action keeps the built-in's slot).
+pub struct EngineRegistry(pub crate::browser::actions::Registry);
+
+impl EngineRegistry {
+    /// pyris: `make_tools()`.
+    pub fn from_sources(sources: &[ActionSource]) -> Self {
+        let mut r = crate::browser::actions::Registry::pyris_engine();
+        for src in sources {
+            for a in src() {
+                r.register(a);
+            }
+        }
+        EngineRegistry(r)
+    }
+}
+
+impl ActionRegistry for EngineRegistry {
+    fn names(&self) -> Vec<String> {
+        self.0.names()
+    }
+    fn description(&self, name: &str) -> Option<String> {
+        self.0.get(name).map(|a| a.description.clone())
+    }
+    fn params(&self, name: &str) -> Option<&'static [ParamSpec]> {
+        self.0.get(name).map(|a| a.action.params())
+    }
+    fn execute<'a>(
+        &'a self,
+        name: &'a str,
+        params: Map<String, Value>,
+        ctx: &'a ActionCtx,
+    ) -> BoxFuture<'a, Result<ActionResult, ActionError>> {
+        Box::pin(self.0.execute_action(name, params, ctx))
+    }
+    fn docs(&self) -> Option<Map<String, Value>> {
+        Some(self.0.action_docs())
+    }
+    fn coerce(&self, name: &str, params: &Map<String, Value>) -> Option<Map<String, Value>> {
+        Some(self.0.coerce_params(name, params))
+    }
 }
 
 /// The stand-in registry: actions from the [`ActionSource`]s, a later
@@ -251,6 +304,9 @@ impl ActionRegistry for SimpleRegistry {
 
 /// pyris: `_action_docs`: `{name: {description, params}}` in registry order.
 pub fn action_docs(reg: &dyn ActionRegistry) -> Map<String, Value> {
+    if let Some(docs) = reg.docs() {
+        return docs;
+    }
     reg.names()
         .into_iter()
         .map(|n| {
@@ -276,6 +332,9 @@ pub fn registry(state: &DaemonState) -> Arc<dyn ActionRegistry> {
 /// pyris: `_coerce_params`: an exact float aimed at an int-only field is
 /// rounded half to even (632.5 -> 632); top-level keys only.
 pub fn coerce_params(reg: &dyn ActionRegistry, name: &str, params: &Map<String, Value>) -> Map<String, Value> {
+    if let Some(out) = reg.coerce(name, params) {
+        return out;
+    }
     let Some(specs) = reg.params(name) else {
         return params.clone();
     };

@@ -418,6 +418,12 @@ impl DownloadsWatchdog {
         self.signal(DownloadSignal::FileDownloaded(ev));
     }
 
+    /// WP2 (additive): `event_bus.dispatch(FileDownloadedEvent(...))` from
+    /// outside the watchdog (`_handle_print_button_click`'s PDF).
+    pub fn dispatch_file_downloaded(&self, ev: FileDownloaded) {
+        self.file_downloaded(ev);
+    }
+
     /// pyris engine: `on_BrowserLaunchEvent` (mkdir + snapshot of what is
     /// already there).
     pub fn on_browser_launch(&self) {

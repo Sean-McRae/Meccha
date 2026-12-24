@@ -446,6 +446,10 @@ fn truncate_title(prompt: &str) -> String {
     }
 }
 
+/// Below this context window (tokens) the Browser tool is deferred behind
+/// ToolSearch instead of offered with every request.
+pub const BROWSER_TOOL_MIN_WINDOW: usize = 32_000;
+
 pub fn estimate_tokens(system: &str, messages: &[Message]) -> usize {
     let mut chars = system.len();
     for message in messages {
@@ -525,7 +529,7 @@ fn tool_is_read_only_for_parallel(name: &str) -> bool {
 impl Agent {
     /// Internal constructor shared by main and subagent setup.
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    pub(crate) fn build(
         runtime: Arc<Runtime>,
         permissions: Arc<PermissionEngine>,
         state: Arc<AppState>,
@@ -612,6 +616,12 @@ impl Agent {
                     // Consult exists only when a different consult model is
                     // configured.
                     && (name != "Consult" || crate::org::consult::model(&self.runtime, &self.model).is_some())
+                    // Browser's contract is large and optional: a small
+                    // context window keeps it behind ToolSearch (like a large
+                    // MCP catalog) until it is loaded.
+                    && (name != "Browser"
+                        || self.runtime.context_window >= BROWSER_TOOL_MIN_WINDOW
+                        || self.state.loaded_tools.lock().unwrap().contains(name))
                     && tool_is_available(&self.allowed_tools, &self.disallowed_tools, name)
             })
             .map(|mut def| {
@@ -810,13 +820,7 @@ impl Agent {
             let _ = session.append_message(message);
         } else if self.depth > 0 {
             // Subagents log as they go, so a crash mid-run stays resumable.
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Message {
-                    message: message.clone(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                },
-            );
+            let _ = crate::sessions::append_log_message(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), message);
         }
     }
 
@@ -1060,7 +1064,7 @@ impl Agent {
 
     /// Estimated size of the next request: system prompt, history, turn
     /// context, and the tool schemas (several thousand tokens on their own).
-    fn estimate_request_tokens(&self) -> usize {
+    pub(crate) fn estimate_request_tokens(&self) -> usize {
         let tools = serde_json::to_string(&self.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
         estimate_tokens(&self.effective_system_prompt(), &self.messages) + self.turn_context().len() / 4 + tools
     }
@@ -1147,10 +1151,7 @@ impl Agent {
         if let Some(session) = &mut self.session {
             let _ = session.save_snapshot(&self.messages);
         } else if self.depth > 0 {
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
-            );
+            let _ = crate::sessions::append_log_snapshot(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), &self.messages);
         }
     }
 
@@ -1328,10 +1329,7 @@ impl Agent {
             let _ = session.set_summary(&summary);
             let _ = session.save_snapshot(&self.messages);
         } else if self.depth > 0 {
-            let _ = crate::sessions::append_log_record(
-                &self.session_dir.join(crate::sessions::SUBAGENT_LOG),
-                &crate::sessions::SessionRecord::Snapshot { messages: self.messages.clone() },
-            );
+            let _ = crate::sessions::append_log_snapshot(&self.session_dir.join(crate::sessions::SUBAGENT_LOG), &self.messages);
         }
         let post = self
             .runtime
@@ -5093,6 +5091,17 @@ mod tests {
             name: "Bash".into(),
             input: json!({"command": format!("echo step {step}; head -c 5000 /dev/zero | tr '\\0' a")}),
         }
+    }
+
+    #[test]
+    fn a_small_window_defers_the_browser_tool_until_tool_search_loads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let has = |agent: &Agent| agent.tool_definitions().iter().any(|d| d.name == "Browser");
+        assert!(has(&mock_agent(dir.path(), "http://127.0.0.1:9", 200_000)));
+        let small = mock_agent(dir.path(), "http://127.0.0.1:9", 8_000);
+        assert!(!has(&small));
+        small.state.loaded_tools.lock().unwrap().insert("Browser".into());
+        assert!(has(&small));
     }
 
     #[tokio::test]

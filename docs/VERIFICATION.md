@@ -44,6 +44,111 @@ Merged with ux-overhaul v0.8.0 (prompt polish, researcher stance, collaboration 
 
 Final state: `cargo test` 735 lib + 6 bin + 10 + 10 browser + 1 daemon process test passed, 3 ignored; `cargo build --release` warning-free; `cargo clippy --all-targets` reports no warning on any line this branch changed.
 
+## Unreleased — UX audit
+
+Exhaustive UX pass against `docs/DESIGN.md` (full audit: `~/src-ref/wave3/ux-audit.md`).
+
+Method:
+- Debug and release builds were driven in tmux at 120x40, 80x24 and 60x20, plus `NO_COLOR=1` and `MECCHA_THEME=light`.
+- Each run used a temporary `MECCHA_CONFIG_DIR`: empty (first run), one pointing at a local Anthropic-protocol mock that streams scripted turns, or one pointing at a closed port.
+- The mock's scripts covered every tool, failing tools, subagents, questions, plan mode, 401/429/500, dropped and hung streams, slow streams, and CJK/emoji text.
+- No real model API was used. Only those tmux sessions and the mock were stopped.
+
+Fixed (each with a regression test):
+- **Permission dialogs:**
+  - Letters typed at rest go to the note row instead of the hidden composer draft. Before, `no, use make clean` + Enter approved and ran `rm -rf build`. Tests: `select::tests::letters_typed_at_rest_go_to_the_note_row`, `editing_keys_typed_mid_word_go_to_the_draft_not_the_dialog`.
+  - Editing keys (Ctrl+U/W/K/Y/A/E, Backspace, Alt+B/F/D, with Alt+D new) edit the live composer exactly as in the idle one, so `/mi` + Ctrl+U no longer leaves `/mi` and its menu behind. Tests: `input::tests::line_editing_keys_work_in_the_live_composer_as_in_the_idle_one`, `editing_keys_typed_while_a_dialog_opens_edit_the_draft`.
+  - Loops and builtins are granted only `this exact command` (`permissions::tests::prefixes_come_from_the_command_shape`).
+  - An Edit whose text is not in the file says so instead of showing a diff at line 1 (`prompter::tests::an_edit_whose_text_is_not_in_the_file_says_so_without_fake_line_numbers`).
+- **Rendering:**
+  - Streamed prose follows a resize mid-reply (`render::tests::streamed_prose_follows_a_resize_mid_reply`).
+  - Mid-reply warnings wrap (`mid_reply_warning_wraps_instead_of_being_cut`).
+  - Long tool errors show their first sentence (`long_tool_errors_show_what_happened_not_a_cut_sentence`).
+  - Bash stdout and stderr read as one block (`stdout_and_stderr_read_as_one_block_without_a_gap`).
+  - Plan-mode results show the mode change (`plan_tools_show_the_mode_change_not_the_models_instructions`).
+  - CJK runs fill the row (`japanese_prose_continues_on_the_same_row_as_the_latin_before_it`, `theme::tests::cjk_runs_fill_the_row_instead_of_jumping_to_the_next`).
+  - `… +1 line` (`theme::tests::collapsed_counts_read_in_the_singular_for_one_line`).
+- **Slash commands:**
+  - Narrow lists wrap descriptions instead of cutting them (`views::tests::narrow_description_columns_wrap_instead_of_cutting`).
+  - `/subagents` previews the report like the Task block (`viewer::lines::tests::list_rows_preview_the_report_like_the_finished_block`).
+  - `/agents` shows first sentences.
+  - The `/memory search` empty state is one muted line.
+  - `/memory consolidate` runs under the live row and can be cancelled.
+  - The `/workflow` note follows the note grammar.
+- **Command line:**
+  - Follow-up hints wrap to the terminal between segments and never inside a `` `command` `` (`theme::tests::hints_wrap_between_segments_and_never_inside_a_command`, `cli_out::tests::follow_ups_wrap_to_the_terminal_and_stay_whole_when_piped`).
+  - Rows have no trailing padding (`cli_out::tests::rows_without_time_or_detail_have_no_trailing_spaces`).
+  - Daemon and session errors put the next step on its own line (`render::tests::command_line_errors_put_the_next_step_on_its_own_line`).
+  - `config` uses `doctor`'s auth words.
+  - `mcp list` names the config dir in use.
+
+DESIGN.md was updated for:
+- dialog typing (no letter approves; typing under way stays in the draft)
+- the grant rule for shell keywords
+- the Edit warning
+- list wrapping
+- CLI follow-up lines
+
+Other teams' UI issues are listed in the audit under "Noted for later".
+
+After merging v0.8.0 (`ux-overhaul`):
+- Remaining `… +1 lines` site fixed: the `--verbose` tool preview.
+- Approval dialogs without a note row leave stray letters to the composer (`select::tests::letters_typed_at_rest_go_to_the_note_row`).
+- `cargo test`: 779 lib, 8 bin, browser core/WP1/WP4/WP6 (10, 9, 10, 8) and 1 daemon process test passed, 2+1 ignored.
+  - In the first full run, `browser_wp4::shot_rides_the_live_frame_store` failed once, at the frame-size assertion, with the machine loaded.
+  - It passed alone and in the next full run.
+- tmux replay (debug build, local mock, 100x30) of the two live-playtest findings:
+  - `/mi` then Ctrl+U mid-turn empties the live composer and closes its menu. Ctrl+W/A/E/K/Y and Alt+D edit it the way readline does.
+  - `/mi` typed as a permission dialog opens, then Ctrl+U: after the dialog, the turn ends with an empty composer and no menu.
+  - `/mi` left in the draft carries over to the idle composer with its menu shown once, and nothing stale is left under the final answer. Ctrl+U there clears it.
+
+## Unreleased — fast updates
+
+`meccha update` (and `mech update`) used to run `cargo build --release` on the local checkout, building whatever branch was checked out. With thin LTO and one codegen unit on a single 110k-line crate, that took 6 minutes or more. It now downloads the prebuilt release binary for its own target triple and installs it in seconds. The old source build is still available as `meccha update --source [DIR]`.
+
+- `src/update.rs` (library) holds:
+  - The release endpoint: the GitHub `releases/latest` API for `CARGO_PKG_REPOSITORY`, or `MECCHA_UPDATE_URL`. `GITHUB_TOKEN`/`GH_TOKEN` is attached only for `https://api.github.com`, retried without the token on a 401, and never printed.
+  - SemVer-style version comparison.
+  - Asset selection by target triple. `build.rs` records `TARGET` as `MECCHA_TARGET`. On glibc Linux, the static musl build of the same architecture is the fallback.
+  - SHA-256 checks with `ring`: the `.sha256` sidecar and GitHub's asset `digest` field must both match when present, and an archive with neither is refused.
+  - In-memory extraction of `.tar.gz`/`.tgz`/`.tar` (ustar, GNU long names, pax paths, header checksums) and `.zip` (stored or deflated, read through the central directory) with `flate2`. Both `ring` and `flate2` were already in the dependency tree, so no new crates were added.
+  - The `--version` probe (with a timeout, retried on ETXTBSY), and staging beside the installed binary followed by an atomic rename. On Windows, the running `.exe` is first moved aside to `meccha.exe.old` (removed by the next update) and moved back if the swap fails.
+  - The installed path is canonicalized, so a `mech` symlink updates the real file and stays a link.
+  - Each compatible archive is tried in turn until one verifies, runs, and reports the release's version.
+- `src/main.rs` shows a `Checking for updates…` spinner, then an in-place `Downloading meccha 0.9.0… 3.1 MB / 8.4 MB (37%)` line on a TTY (a single `Downloading <asset> (size)` line when piped), and finishes with `✓ Updated meccha 0.8.0 → 0.9.0 (downloaded in 1.8s) <path>`, `✓ meccha 0.8.0 is already the latest release`, or `… is newer than the latest release`. When there is no platform build, the machine is offline, or GitHub rate-limits the request (403/429 with `x-ratelimit-remaining: 0`, with the reset time), it prints one `✗` line on stderr ending ``· build from source with `meccha update --source` ``. `--source` (no value: `MECCHA_SOURCE`, then the build tree) first prints `Building meccha from <dir> · branch <b> @ <sha>[, tag <t>][ + uncommitted changes]`, so it is clear that the checkout is built as it is.
+- `.github/workflows/release.yml` runs on a pushed `v*` tag, on `release: published`, and on `workflow_dispatch` with a tag (to backfill an old release). A meta job checks that the tag matches the Cargo.toml version. Builds:
+  - x86_64 Linux gnu and musl on ubuntu-22.04 (glibc 2.35, the same as this machine). musl is `continue-on-error`.
+  - aarch64 Linux gnu on ubuntu-22.04-arm.
+  - x86_64 and aarch64 macOS on macos-latest; the Intel build is cross-compiled; `MACOSX_DEPLOYMENT_TARGET=11.0`.
+  - x86_64 Windows MSVC on windows-latest, with a static CRT.
+
+  Each build runs `cargo build --release --locked`, is packaged as `meccha-<version>-<target>.tar.gz`/`.zip` with a `.sha256`, and is smoke-tested with `--version` where it runs natively. A publish job (`contents: write`, default `GITHUB_TOKEN` only) checks every `.sha256` and creates the release only if it is missing, without touching existing notes. It then runs `gh release upload --clobber`. Actions are pinned by tag: `actions/checkout@v7.0.1`, `Swatinem/rust-cache@v2.9.3`, `actions/upload-artifact@v7.0.2`, `actions/download-artifact@v8.0.2`; these were looked up as the current releases on 2026-12-24. Rust comes from rustup, installed if the image lacks it. The file parses with PyYAML 6.0.1 (`on` has push/release/workflow_dispatch; jobs are meta, build and publish). Expressions, matrix `include`, `continue-on-error`, `concurrency`, outputs and step `env` were reviewed against the Actions syntax by hand. It has not run on GitHub yet, because nothing was pushed.
+- `scripts/upload-release-asset.sh <tag> [binary]` checks that the binary's `--version` is `meccha <tag version>` and warns if HEAD is not the tag. It requires that the release already exists. It then packages `meccha-<version>-<host triple>.tar.gz` in the CI layout with a `.sha256` and uploads both with `gh release upload --clobber`. It was tried with a fake `gh` on `PATH`: the argument checks and refusals worked, the uploaded pair passed `sha256sum -c`, and `tar -tzv` showed `meccha-9.9.9-x86_64-unknown-linux-gnu/{meccha,LICENSE,README.md}`.
+- Unit tests (`update::tests`, 16; none of them contact GitHub):
+  - Version ordering: numeric parts, `v` prefixes, missing parts, pre-release ordering, build metadata, and junk.
+  - Compatible targets: gnu → musl, including gnueabihf.
+  - Asset selection over the full CI asset set: the exact triple comes first, then musl. `gnux32`, sidecars, other tools and "Source code" are never picked, `.zip` wins on Windows, and no match returns an empty list.
+  - The release URL is derived from the repository; the token host rule.
+  - SHA-256: known vectors, the sidecar formats (`sha256sum`, `*binary`, paths, bare digests, multi-file lists), the GitHub `digest` field, mismatch, and a missing digest.
+  - Archives: our ustar, Python-written GNU long-name tar, pax tar and deflated zip fixtures; a missing binary, a corrupt tar header and an unknown archive type.
+  - Byte and wait formatting.
+  - Against a tokio `TcpListener` mock serving release JSON, tarballs and sidecars:
+    - Already latest (only the metadata is fetched; the token is not sent to a non-GitHub host) and ahead.
+    - A full update: downloaded, verified, probed and swapped. The exact triple was fetched, not musl, and no staging file was left. It took **33 ms**.
+    - The digest field alone verifies; no digest is refused before the archive is fetched.
+    - A checksum mismatch leaves the installed binary untouched.
+    - A gnu build that exits with a glibc error falls back to musl, and the reason is reported. With no fallback, the cause is named.
+    - A binary that reports a different version is refused.
+    - No platform build lists what exists.
+    - The 403 rate limit (with reset) and 429 are reported, as are a plain 403, 404, garbage JSON, a non-version tag, and a closed port (offline).
+    - Staging, swap and probe edge cases.
+- Process test (`tests/update_cli.rs`, Unix): a copy of the built binary runs through a `mech` symlink against a mock release server. An already-current release prints `✓ meccha 0.8.0 is already the latest release` in **44 ms**. A release with no build for the platform, a rate limit, and offline each give one `✗` line offering `meccha update --source`, and exit 1. A newer release prints `✓ Updated meccha 0.8.0 → 99.0.0 (downloaded in 32ms)`. Afterwards the real file is replaced, `mech` is still a symlink, and no staging file is left. The whole process took **156 ms**.
+- Manual timing with the debug build:
+  - A Python mock served a 31.5 MB archive of random data, the size of a real release. Piped, `mech update` printed `Downloading meccha-0.9.0-x86_64-unknown-linux-gnu.tar.gz (31.5 MB)` and then `✓ Updated meccha 0.8.0 → 0.9.0 (downloaded in 2.2s)`, with a wall time of 2.32 s. Under a pseudo-TTY (`script`), the spinner, the in-place progress line (`0 B / 31.5 MB (0%)` → `31.5 MB / 31.5 MB (100%)`) and the final line rendered in 1.8 s. The debug build gunzips unoptimized, so a release build is faster.
+  - `--source` was tried with a fake `cargo` on `PATH`. It printed `Building meccha from …/fakesrc · branch feature-x @ 95322a8 + uncommitted changes`, then built, swapped the file through the symlink, and printed `Updated meccha 0.8.0 → 0.9.1`. A bare `--source` used `MECCHA_SOURCE`. A plain `update` ignores `MECCHA_SOURCE` and downloads.
+- Not run here, on the coordinator's instruction: `cargo build --release` and clippy. The local musl build was not tried either; CI treats it as optional.
+- Transition: binaries installed before this change still build from source when told to update. Run `meccha update --source` once, or install a release binary, to get the fast updater. Downloads only start working once a release built by the workflow (or by the helper script) has assets. v0.8.0 has none yet; the workflow's manual run can backfill it.
+
 ## v0.8.0 (2026-12-24)
 
 Prompt polish, the researcher stance, the collaboration overhaul, the live `/` menu in every composer, and the native browser's core layer (the `Browser` tool itself ships in a later release). Final state on the merged branch: `cargo test` 677 lib + 6 bin + 10 browser-core + 1 daemon process tests passed (2+1 ignored); release build warning-free. Live checks on the owner's local model: the `/` menu filters mid-turn; "make the stats thing better its kinda bad" was polished to "Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features." and produced a 41-line fix with no added features (the same prompt unpolished had produced an 81-line rewrite adding mode, variance, stdev and doctests); a research question was answered from the primary source in 46 s, while a trivial edit took 5 s with no research.
@@ -141,6 +246,49 @@ Branch `collab-overhaul` (from `ux-overhaul`). Collaboration mechanisms 1, 2, 5�
 - **15 Consult** (`src/org/consult.rs`, `models.consult` in settings): the tool only with a different configured model, the caller's conversation as context, no tools. Integration: `agent::collab_tests::consult_exists_only_with_a_different_model_and_sends_the_conversation_as_its_context`; `agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text` also checks there is no Consult tool.
 - Findings-board seam for the talk layer: `src/org/findings.rs` (`publish`, `for_scope`, no-ops until it lands).
 - Final state: `cargo test` 613 lib + 6 bin + 1 daemon process test passed, 2 ignored, twice (one earlier run on the loaded machine failed the existing timing test `envsnap::tests::the_snapshot_is_deterministic_and_bounded` at 1.87 s against its 1.5 s bound; it passes alone and in both final runs); `cargo build --release` warning-free; `cargo clippy --all-targets` reports nothing on any added or changed line. Ordinary turns are unchanged: no Board, no Consult tool and no organization text without an organization (`agent::org_tests::ordinary_turns_and_missions_get_no_board_and_no_org_text`). With one or two pool slots every new fan-out (contract writer, reviewer, distinguishers, advisers, auditor, advocates, falsifiers, drafts, judges) runs one agent at a time.
+
+## Unreleased — performance
+
+Audit of the runtime against a local mock model server (127.0.0.1 only, no real API), on a shared, loaded machine. CPU per token and bytes written are the steadier measures. Full notes are in `~/src-ref/wave3/perf.md`. Benchmarks are `#[ignore]` timing tests: `cargo test --release --lib perf_ -- --ignored --nocapture --test-threads=1` (`src/perf_tests.rs`, `src/render/perf.rs`; `PERF_TREE=<dir>` points the tree bench at a real tree).
+
+- Live region redrawn at most ~30 times a second while a reply streams. It still redraws at once when scrollback changes or when the first event after a quiet spell arrives. Only rows that changed are rewritten. The partial-line preview is laid out once per change of its input, and one layout serves every token of a table row (`render.rs`, `input.rs`).
+- Grep/Glob: globs compiled once (including the inner glob of `**/x`). The walk and the file reads run in parallel and are collected in path order with the same cap. A whole-text pre-check skips files that do not match. Output is unchanged (`tools/fs_tools.rs`).
+- Sessions: loading parses only from the last snapshot (a cut-off snapshot falls back to a full read), listing counts a snapshot without building its messages, and records are written from borrowed data (`sessions.rs`, subagent logs in `agent.rs`).
+- Subagent screens: only the 24 most recently ended screens stay in memory. Older ones are laid out again from their saved session when opened (`render/screen.rs`).
+
+| Measure | Before | After |
+|---|---|---|
+| Stream 2000 tokens at 200/s (pty, release): prose CPU/token | 495–500 µs | 310–375 µs |
+| Prose bytes written/token | 1225–1357 B | 305–314 B |
+| One long line CPU/token | 1130 µs | 450 µs |
+| One long line bytes/token | 2637 B | 85 B |
+| Burst of 20k tokens | 16–26 µs/token | 18.5–21 µs/token (unchanged) |
+| Renderer share of the in-process pipeline | +205 µs/token | +73 µs/token |
+| 60-row table, redraw every token | 461.8 µs/token | 89.2 µs/token |
+| Grep files / content / content-capped / count, 20k files | 442 / 574 / 1035 / 266 ms | 127 / 140 / 51 / 95 ms |
+| Glob `**/*.rs` / `*.md` / `**/mod07/*.py`, 20k files | 749 / 56 / 906 ms | 15 / 18 / 12 ms |
+| Session open / list / latest, 84 MB log | 355 / 265 / 590 ms | 292 / 195 / 222 ms (after run under ~4x the load) |
+| 200 ended subagent screens | +136 MB, unbounded | +27 MB, 25 kept |
+| Binary | 15.97 MB | 16.07 MB |
+
+Unchanged: startup to the prompt (warm median 17.5 ms), Enter→request 11–14 ms, first byte→screen ~1 ms, first request 41.4 KB (tool definitions 26.7 KB), idle 1–3 ms CPU/s, long-run RSS 17–24 MB over 1000 tool turns.
+
+tmux check (private socket, 100x40, mock streaming a reply with prose, a list, a table, code and a quote; resizes to 70 and 120 columns mid-stream): the final screen and the scrollback match the baseline byte for byte, styled capture included (only the mock's port differs). Mid-stream frames are clean.
+
+New tests:
+- `input::repaint_tests::*`: a changed-row repaint leaves the screen and the cursor exactly as a full paint does, with rows added and removed; a new width or an empty screen gets a full paint.
+- `render::tests::cached_preview_matches_a_fresh_layout_at_every_step`
+- `tools::fs_tools::tests::parallel_search_reads_as_a_search_in_path_order`: order, counts, cut, CRLF `$`, inline `(?-m)`, and globs with a directory part.
+- `sessions::tests::loading_starts_at_the_last_snapshot_and_survives_a_cut_off_one`
+- `sessions::tests::borrowed_records_are_written_as_session_records`
+- `render::screen::tests::ended_screens_past_the_newest_are_let_go`
+
+Findings handed to other areas (not changed):
+- The idle welcome fox repaints every 100 ms even when unchanged, writing ~4.2 KB/s.
+- `GoalUpdate` is the largest tool definition at 4.7 KB.
+- The memory block is 20 KB of the 35 KB system prompt.
+- Compaction transcript and masking cost 36 ms and 56 ms at 6k messages.
+- Bash uses a login shell, which costs ~14 ms per call.
 
 ## v0.7.0 (2026-12-23)
 

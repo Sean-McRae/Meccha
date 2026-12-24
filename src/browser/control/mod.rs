@@ -287,14 +287,43 @@ async fn state_route(st: Arc<DaemonState>, req: Request) -> Response {
         .ext::<DomState>()
         .dialog_source()
         .is_some_and(|d| super::pyfmt::truthy(&d.pending()));
-    if st.instance().is_some() && !lite && !blocked {
+    let full = st.instance().is_some() && !lite && !blocked;
+    if full {
         net::on_browser_state_request(&st).await;
     }
-    bounded::from_dom(super::dom::pyris_index::state(st, req).await)
+    let resp = bounded::from_dom(super::dom::pyris_index::state(st.clone(), req).await);
+    if full && resp.status == 200 {
+        record_viewport(&st).await;
+    }
+    resp
+}
+
+/// browser-use's DOMWatchdog on a state capture: the page-info viewport
+/// (`cssLayoutViewport`) becomes `_original_viewport_size`, which WP2's
+/// scroll gesture centres on. Bounded and best-effort.
+async fn record_viewport(st: &Arc<DaemonState>) {
+    let Some(inst) = st.instance() else { return };
+    let Ok(Ok(page)) = tokio::time::timeout(std::time::Duration::from_secs(2), inst.focused_page()).await else {
+        return;
+    };
+    let Ok(m) = page
+        .send_timeout("Page.getLayoutMetrics", Value::Null, std::time::Duration::from_secs(2))
+        .await
+    else {
+        return;
+    };
+    let dim = |k: &str| m.get("cssLayoutViewport").and_then(|v| v.get(k)).and_then(Value::as_f64);
+    if let (Some(w), Some(h)) = (dim("clientWidth"), dim("clientHeight")) {
+        st.ext::<super::actions::hooks::EngineHooks>().set_original_viewport_size(w.trunc(), h.trunc());
+    }
 }
 
 /// The merged packages' actions and hooks on a daemon's [`Wiring`].
 pub fn wire_packages(w: &Wiring) {
+    // WP2: browser-use's registry (the engine built-ins) under every source.
+    w.set_registry_builder(Arc::new(|sources: &[ActionSource]| {
+        Arc::new(act::EngineRegistry::from_sources(sources)) as Arc<dyn ActionRegistry>
+    }));
     wire_input(w);
     // WP1: the selector map of the last /state (`ActionCtx.index`, WP4's
     // marks and clip_index), and browser-use's state build for WP6's /tabs
@@ -306,6 +335,7 @@ pub fn wire_packages(w: &Wiring) {
                 super::dom::selector_map::get_browser_state_summary(&st, &inst)
                     .await
                     .map_err(net::PyException::runtime_error)?;
+                record_viewport(&st).await;
             }
             net::on_browser_state_request(&st).await;
             Ok(())

@@ -4,6 +4,7 @@ version = "0.8.0"
 edition = "2021"
 description = "Meccha — a local-first terminal coding agent"
 license = "Apache-2.0"
+repository = "https://github.com/Sean-McRae/Meccha"
 default-run = "meccha"
 
 [[bin]]
@@ -20,6 +21,8 @@ chrono = { version = "=0.4.39", features = ["serde"] }
 clap = { version = "=4.5.23", features = ["derive", "env", "wrap_help"] }
 dirs = "=5.0.1"
 futures-util = "=0.3.31"
+# `meccha update`: gunzip/inflate release archives. Already in the tree via png.
+flate2 = "=1.1.11"
 globset = "=0.4.15"
 ignore = "=0.4.23"
 # Browser capture (WP4): JPEG decode of screencast frames; GIF/WebP/BMP so
@@ -37,6 +40,9 @@ png = "=0.18.1"
 # Browser randomness: profile dir suffixes, WindMouse jitter (seedable in tests).
 rand = "=0.10.5"
 regex = "=1.11.1"
+# `meccha update`: SHA-256 of downloaded release archives. Already in the
+# tree via rustls.
+ring = { version = "=0.17.14", default-features = false }
 reqwest = { version = "=0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustyline = { version = "=14.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }
 # Browser /decode (WP4): pure-Rust ZXing port (QR, DataMatrix, Aztec, PDF417, 1D).

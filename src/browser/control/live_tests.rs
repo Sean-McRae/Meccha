@@ -163,18 +163,19 @@ async fn start_contract_and_idempotent_restart() {
     );
     assert_eq!(first["har"], json!(d.state.paths.default_har.to_string_lossy()));
     assert_eq!(first["proxy"], false);
-    // WP3's 24 actions (WP4's screenshot among them) from the packages'
-    // wiring, then the stand-ins for WP2's navigate and wait.
+    // browser-use's built-ins (WP2, `extract` excluded) with pyris_input's
+    // 24 actions over them (WP3, WP4's screenshot among them).
     let actions: Vec<&str> = first["actions"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     let mut sorted = actions.clone();
     sorted.sort_unstable();
     assert_eq!(actions, sorted, "actions are sorted");
-    for a in crate::browser::input::PYRIS_ACTION_NAMES.iter().chain(&["navigate", "wait"]) {
+    for a in crate::browser::input::PYRIS_ACTION_NAMES.iter().chain(&["navigate", "click", "input", "wait", "done"]) {
         assert!(actions.contains(a), "{a} missing from {actions:?}");
     }
-    let docs: Vec<&str> = first["action_docs"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!((docs[0], &docs[docs.len() - 2..]), ("viewport_size", &["navigate", "wait"][..]), "registration order: {docs:?}");
-    assert_eq!(first["action_docs"]["navigate"], json!({"description": "Navigate to URL", "params": ["url", "new_tab"]}));
+    assert!(!actions.contains(&"extract"));
+    let docs: Vec<String> = first["action_docs"].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(docs, d.state.ext::<Wiring>().build_registry().names(), "registration order");
+    assert_eq!(first["action_docs"]["navigate"]["params"], json!(["url", "new_tab"]));
     let endpoints: Vec<String> = ROUTES
         .iter()
         .filter(|r| r.method == "GET" || r.method == "POST")

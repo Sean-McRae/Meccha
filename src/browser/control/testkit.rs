@@ -8,13 +8,9 @@ use super::{install, lock, wrap_routes, ControlState, Daemon, ProfileNaming, Wir
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Request, Router};
 use crate::browser::session::Browser;
-use crate::browser::traits::{Action, ActionCtx, ActionError, ActionResult, ParamKind, ParamSpec};
 use crate::browser::LaunchConfig;
-use futures_util::future::BoxFuture;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -87,69 +83,14 @@ pub async fn fixture_server() -> String {
     format!("http://127.0.0.1:{}", addr.port())
 }
 
-fn str_param(p: &Map<String, Value>, k: &str) -> String {
-    p.get(k).and_then(Value::as_str).unwrap_or("").to_string()
-}
 
-/// Stand-in `navigate{url}`.
-pub struct Navigate;
-static NAVIGATE_PARAMS: &[ParamSpec] = &[
-    ParamSpec { name: "url", kind: ParamKind::Str, optional: false, default: None, description: "" },
-    ParamSpec { name: "new_tab", kind: ParamKind::Bool, optional: false, default: Some("false"), description: "" },
-];
-impl Action for Navigate {
-    fn name(&self) -> &'static str {
-        "navigate"
-    }
-    fn description(&self) -> &'static str {
-        "Navigate to URL"
-    }
-    fn params(&self) -> &'static [ParamSpec] {
-        NAVIGATE_PARAMS
-    }
-    fn run<'a>(&'a self, ctx: &'a ActionCtx, p: Map<String, Value>) -> BoxFuture<'a, Result<ActionResult, ActionError>> {
-        Box::pin(async move {
-            let url = str_param(&p, "url");
-            ctx.page.navigate(&url).await.map_err(ActionError::from)?;
-            Ok(ActionResult::content(format!("Navigated to {url}")))
-        })
-    }
-}
 
-/// Stand-in `wait{seconds}`.
-pub struct Wait;
-static WAIT_PARAMS: &[ParamSpec] = &[ParamSpec { name: "seconds", kind: ParamKind::Float, optional: false, default: Some("3"), description: "" }];
-impl Action for Wait {
-    fn name(&self) -> &'static str {
-        "wait"
-    }
-    fn description(&self) -> &'static str {
-        "Wait for x seconds."
-    }
-    fn params(&self) -> &'static [ParamSpec] {
-        WAIT_PARAMS
-    }
-    fn run<'a>(&'a self, _ctx: &'a ActionCtx, p: Map<String, Value>) -> BoxFuture<'a, Result<ActionResult, ActionError>> {
-        Box::pin(async move {
-            let s = p.get("seconds").and_then(Value::as_f64).unwrap_or(3.0);
-            tokio::time::sleep(Duration::from_secs_f64(s.max(0.0))).await;
-            Ok(ActionResult::content(format!("Waited for {s} seconds")))
-        })
-    }
-}
-
-/// The stand-in actions.
-pub fn actions() -> Vec<Arc<dyn Action>> {
-    vec![Arc::new(Navigate), Arc::new(Wait)]
-}
-
-/// A daemon over `cfg` with the stand-in actions (until WP2/WP3 land) and
-/// every merged package, wrapped and locked exactly like [`super::compose`].
+/// A daemon over `cfg` with every merged package, wrapped and locked
+/// exactly like [`super::compose`].
 pub fn daemon(cfg: LaunchConfig, naming: ProfileNaming) -> Daemon {
     let state = DaemonState::new(Browser::new(cfg));
     *state.ext::<ControlState>().naming.lock().unwrap() = naming;
     super::wire_packages(&state.ext::<Wiring>());
-    state.ext::<Wiring>().add_action_source(Arc::new(actions));
     super::link_packages(&state);
     let mut r = Router::with_stubs();
     install(&mut r);

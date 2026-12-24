@@ -161,7 +161,7 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
             lines.push(style(&part));
         }
         if total > max {
-            lines.push(muted(&format!("… +{} lines", total - max)));
+            lines.push(muted(&theme::more_lines(total - max)));
         }
     };
     match tool {
@@ -357,7 +357,9 @@ fn edit_preview(tool: &str, input: &Value, width: usize, color: bool) -> Vec<Str
             input.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
         )]
     };
-    let path = crate::config::resolve_user_path(str_field(input, "file_path"), &cwd());
+    let raw_path = str_field(input, "file_path");
+    let path = crate::config::resolve_user_path(raw_path, &cwd());
+    let mut not_found = false;
     if let Ok(original) = std::fs::read_to_string(&path) {
         let mut updated = original.clone();
         let mut applied = true;
@@ -371,10 +373,39 @@ fn edit_preview(tool: &str, input: &Value, width: usize, color: bool) -> Vec<Str
         if applied {
             return diff_preview(&original, &updated, width, color);
         }
+        not_found = edits.iter().any(|(old, _, _)| !old.is_empty());
     }
     let old: Vec<&str> = edits.iter().map(|(o, _, _)| o.as_str()).collect();
     let new: Vec<&str> = edits.iter().map(|(_, n, _)| n.as_str()).collect();
-    diff_preview(&old.join("\n"), &new.join("\n"), width, color)
+    if !not_found {
+        return diff_preview(&old.join("\n"), &new.join("\n"), width, color);
+    }
+    // The text to replace is not in the file: say so, and show the strings
+    // without line numbers (there is no line they belong to).
+    let name = std::path::Path::new(raw_path).file_name().and_then(|n| n.to_str()).unwrap_or(raw_path);
+    let mut rows = vec![theme::paint_hex(
+        theme::WARNING,
+        &theme::truncate_visible(&format!("{} The text to replace is not in {name} · this edit will fail", theme::glyph::WARN), width),
+        color,
+    )];
+    rows.extend(unanchored_rows(&old.join("\n"), "-", theme::DIFF_DEL_BG, width, color));
+    rows.extend(unanchored_rows(&new.join("\n"), "+", theme::DIFF_ADD_BG, width, color));
+    rows
+}
+
+/// `- line` / `+ line` rows with the diff bands, for text not tied to a
+/// line of the file.
+fn unanchored_rows(text: &str, sign: &str, bg: &str, width: usize, color: bool) -> Vec<String> {
+    text.lines()
+        .map(|line| {
+            let plain = theme::truncate_visible(&format!("{sign} {}", line.replace('\t', "    ")), width);
+            if color {
+                theme::style_hex(Some(theme::TEXT), Some(bg), "", &theme::pad_visible(&plain, width), true)
+            } else {
+                plain
+            }
+        })
+        .collect()
 }
 
 /// Compact colored diff: changed lines with two lines of context, a line
@@ -462,7 +493,7 @@ fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &Permissio
         out.push_str(&format!("  {line}\n"));
     }
     if body.len() > PREVIEW_LINES {
-        let more = format!("… +{} lines", body.len() - PREVIEW_LINES);
+        let more = theme::more_lines(body.len() - PREVIEW_LINES);
         out.push_str(&format!("  {}\n", theme::paint_hex(theme::MUTED, &more, color)));
     }
     out.push_str(&format!("\n  {}\n", view.question));
@@ -779,6 +810,22 @@ mod tests {
         assert!(text.contains(&"2 - b".to_string()), "{text:?}");
         assert!(text.contains(&"2 + B".to_string()), "{text:?}");
         assert!(text.iter().any(|r| r.starts_with("1") && r.ends_with("a")));
+    }
+
+    #[test]
+    fn an_edit_whose_text_is_not_in_the_file_says_so_without_fake_line_numbers() {
+        let dir = std::env::temp_dir().join(format!("meccha-edit-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.py");
+        std::fs::write(&file, "def add(a, b):\n    return a + b\n").unwrap();
+        let input = json!({"file_path": file.display().to_string(), "old_string": "not in file", "new_string": "x"});
+        let rows = edit_preview("Edit", &input, 60, false);
+        assert_eq!(rows, vec!["⚠ The text to replace is not in app.py · this edit will fail", "- not in file", "+ x"]);
+        // A matching edit still shows the real change at its real line.
+        let input = json!({"file_path": file.display().to_string(), "old_string": "a + b", "new_string": "b + a"});
+        let rows: Vec<String> = edit_preview("Edit", &input, 60, false).iter().map(|r| r.trim_end().to_string()).collect();
+        assert!(rows.contains(&"2 -     return a + b".to_string()), "{rows:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

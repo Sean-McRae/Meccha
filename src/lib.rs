@@ -24,6 +24,8 @@ pub mod org;
 pub mod mock_server;
 pub mod textcalls;
 pub mod panel;
+#[cfg(test)]
+mod perf_tests;
 pub mod permissions;
 pub mod polish;
 pub mod provider;
@@ -41,4 +43,5 @@ pub mod swarm;
 pub mod theme;
 pub mod tools;
 pub mod ui;
+pub mod update;
 pub mod viewer;

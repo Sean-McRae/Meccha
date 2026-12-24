@@ -1848,7 +1848,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "ToolSearch",
-            "Search the tool catalog and load deferred tools such as MCP tools into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
+            "Search the tool catalog and load deferred tools such as MCP tools (and Browser, a real Chrome, in a small context window) into context. Use when you need a capability not currently listed, or when more than a few MCP tools exist. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas; loaded tools become available on the next model call.",
             json!({
                 "type": "object",
                 "properties": {

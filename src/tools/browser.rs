@@ -1043,6 +1043,24 @@ mod tests {
         assert!(d.len() < 1500, "description is {} chars", d.len());
     }
 
+    // test_contract_sync against the real packages: the wired registry is
+    // Pyris's action set, and the tool description and help name all of it.
+    #[test]
+    fn the_wired_registry_is_pyris_catalogue_and_fully_advertised() {
+        let w = Wiring::default();
+        crate::browser::control::wire_packages(&w);
+        let reg = w.build_registry();
+        let names: BTreeSet<String> = reg.names().into_iter().collect();
+        let catalogue: BTreeSet<String> = PYRIS_ACTIONS.iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(names, catalogue);
+        let (d, h) = (description(reg.as_ref()), help_text(reg.as_ref()));
+        let word = |text: &str, w: &str| regex::Regex::new(&format!(r"\b{}\b", regex::escape(w))).unwrap().is_match(text);
+        for n in &names {
+            assert!(word(&d, n) && word(&h, n) && word(BROWSE_CONTRACT, n), "{n}");
+        }
+        assert!(d.len() < 1500, "description is {} chars", d.len());
+    }
+
     #[test]
     fn replies_keep_the_json_and_lift_long_text() {
         let dom = "line\n".repeat(100);

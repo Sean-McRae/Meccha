@@ -653,9 +653,10 @@ opens gets the terminal as the user had it).
 Every slash command uses the same grammar (`views.rs`): a bold heading,
 key/value rows (`out_kv`, paths middle-ellipsized, prose wrapped under the
 value column; styled values such as `/doctor` checks wrap too) or
-two-column lists (`out_list`, one line each; below 60 columns each
-description goes on its own indented line under the name instead of being
-cut), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
+two-column lists (`out_list`, one line each; when the description column
+is narrower than 40 columns descriptions wrap inside it, and below 60
+columns each description goes on its own indented line under the name, so
+narrow terminals never cut them), and at most one muted note. Confirmations are `✓ …`, failures `✗ …`, empty states a single
 muted line (`No todos · …`). Commands that choose one thing (`/model`,
 `/theme`, `/permissions`, `/resume`, `/rewind`, `/memory`, `/config`) open an arrow-key
 picker with the current item marked `✓`; Esc changes nothing and prints
@@ -768,7 +769,9 @@ Permission and question dialogs are arrow-key menus:
   short word alone before it), without a leading `cd <cwd> &&`, with paths
   under the working directory shown relative, then its description
   (muted); Edit shows a
-  numbered diff with `DIFF_*_BG` bands; Write shows the new file (or a diff
+  numbered diff with `DIFF_*_BG` bands (when the text to replace is not in
+  the file: `⚠ The text to replace is not in app.py · this edit will fail`
+  in `WARNING`, then unnumbered `-`/`+` rows); Write shows the new file (or a diff
   when overwriting); plans render light markdown in full. Long previews end
   with `… +N lines (ctrl+o to expand)`; Ctrl+O shows the whole preview in a
   scrollable window (↑↓/PgUp/PgDn scroll, `12–40 of 52` status, Esc or
@@ -776,17 +779,22 @@ Permission and question dialogs are arrow-key menus:
   collapse`, so the mode is visible. The dialog always fits the screen height.
 - Focus starts on `Yes`; the pointer `❯` and focused label are `BRAND_BRIGHT`,
   numbers and descriptions `MUTED`.
-- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly, `y`
-  chooses Yes. Other letters (including `n`) jump to the note on the last
-  row and are typed into it.
+- ↑/↓ (j/k, Tab) move, Enter confirms, number keys choose directly. Other
+  letters (including `y` and `n`) jump to the note on the last row and are
+  typed into it, so `no, use make clean` + Enter denies with that note;
+  no letter ever approves. Typing already under way when the dialog opens
+  (keys less than 0.7s apart) keeps going to the composer draft, editing
+  keys included (Backspace, Ctrl+U/W/K/Y/A/E, Alt+B/F/D), so a half-typed
+  line is never split between the draft and the dialog.
 - Option 2 names the exact session grant, with the rule in `CODE_INLINE`:
   ``for `cargo test` commands`` (stored as `Bash(cargo test:*)`), ``for
   `python3 -m pytest` commands``, ``for `npm run build` commands``. The
   prefix is the program plus a following word that reads like a subcommand
   (not an option, path, or existing file), plus the script a runner
   subcommand names (`run`, `exec`, `x`); `python -m` keeps the module.
-  Interpreters, shells, wrappers (`sudo`, `xargs`, `env`), and destructive
-  programs are only granted `for this exact command`. A prefix also covers
+  Interpreters, shells, wrappers (`sudo`, `xargs`, `env`), destructive
+  programs, and segments led by a shell keyword or builtin (`for … done`,
+  `if … fi`, `exit 1`) are only granted `for this exact command`. A prefix also covers
   chains of the granted command with read-only commands (`cd <cwd> &&
   python3 -m pytest -q 2>&1 | tail -40`), but never file redirections or
   variable assignments. Other options: `Yes, allow all edits this session`
@@ -932,6 +940,13 @@ REPL:
   (`OPENAI_API_KEY` for an OpenAI provider, a configured `api_key_env`, or
   the config file when the key is written there), never another protocol's.
 - Quiet success: one `✓` line, optionally one muted follow-up line.
+- Follow-up and hint lines sit 4 columns in under a glyph line (2 under a
+  plain heading such as `No skills found`) and wrap to the terminal
+  between ` · ` segments and words, never inside a `` `command` `` span,
+  so the terminal never hard-wraps one mid-word; piped, they stay whole.
+  A next step belongs on the hint line, not in the error text
+  (`✗ The daemon is not running` / `Start it with `meccha daemon start``).
+  Rows have no trailing padding.
 - Lists are aligned tables with a muted header row; ids are shortened,
   times are relative (`2h ago`), long text is cut to the content width on
   a terminal and left whole when piped.
@@ -1791,9 +1806,12 @@ Command line (command-line output grammar):
 
 ```
   ✓ Daemon started · pid 4121
-  It keeps running after this terminal closes · meccha daemon status
+    It keeps running after this terminal closes · meccha daemon status
 
   ✓ Daemon running              pid 4130 · 1 of 2 slots in use · 1 agents in memory
+
+  · Daemon not running
+    Start it with `meccha daemon start`
 
   ID        STATUS    WORKED  GOAL                         DETAIL
   3f2a9c1e  parked    2.1h    Speed up the parser 2x       wakes when job bg_3 ends

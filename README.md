@@ -83,13 +83,25 @@ Add a short `mech` shortcut (optional):
 ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
 ```
 
-Update the installed binary after source changes:
+Update the installed binary:
 
 ```bash
-meccha update
+meccha update            # download and install the latest release (seconds)
+meccha update --source   # build the local checkout instead
 ```
 
-`meccha update` rebuilds with `cargo build --release` from the source tree the binary was installed from, then replaces the installed binary. Use `--source <DIR>` or `MECCHA_SOURCE` to point at a different checkout.
+`meccha update` reads the latest GitHub release, downloads the prebuilt archive for this binary's target triple (`meccha-<version>-<target>.tar.gz`, `.zip` on Windows), checks its SHA-256 against the published `.sha256` file and GitHub's own asset digest, makes sure the new binary runs (`--version`), and swaps it in atomically, through a `mech` symlink too. If Meccha is already current, it says so after one request. On glibc Linux, the static musl build is the fallback when the glibc build is missing or will not run on an older system.
+
+Unauthenticated GitHub API calls are limited to 60 an hour per IP address. Set `GITHUB_TOKEN` (or `GH_TOKEN`) to raise the limit. The token is only ever sent to `api.github.com` over HTTPS and is never printed. `MECCHA_UPDATE_URL` points the update at another endpoint that answers like GitHub's `releases/latest` API, such as a mirror or a fork.
+
+If there is no build for the platform, the machine is offline, or the rate limit is used up, `meccha update` explains why in one line and suggests `meccha update --source`. That runs `cargo build --release` in the checkout the binary was built from (or in `--source DIR`, or `MECCHA_SOURCE`) and installs the result. It builds the checkout as it is, and prints the branch and commit first, so check out a release tag (`git checkout v0.9.0`) to build a release.
+
+Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
+
+```bash
+git checkout v0.9.0 && cargo build --release
+scripts/upload-release-asset.sh v0.9.0    # needs gh, logged in; the release must exist
+```
 
 Run the unit tests:
 
@@ -351,7 +363,7 @@ meccha mission "<goal>" [--mission-mode MODE] [--mission-model MODEL] [--cwd DIR
 meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|resume ID
 meccha evolve --lesson "…"
 meccha evolve [--from-session ID|latest] [--name NAME] [--apply]
-meccha update [--source DIR]
+meccha update [--source [DIR]]
 meccha version
 ```
 
@@ -359,7 +371,9 @@ meccha version
 - `evolve --lesson` appends a lesson to `<cwd>/.meccha/lessons.jsonl`. Lessons are injected into project memory in future sessions.
 - `evolve` without `--lesson` asks the model to distill the chosen session into a `SKILL.md`. Without `--apply` it only previews the proposed skill.
 - `init` writes a starter `MECCHA.md` if none exists. Run `/init` in a session for a model-written guide.
-- `update` rebuilds the release binary from the local Meccha source tree and replaces the running installed binary. It needs the Rust toolchain and a local checkout; set `MECCHA_SOURCE` or pass `--source DIR` if the build path moved.
+- `update` downloads the latest release built for this platform, verifies its SHA-256, checks that it runs, and atomically replaces the installed binary. It takes seconds and needs no Rust toolchain. If Meccha is already current, it says so. `GITHUB_TOKEN` raises GitHub's API rate limit, and `MECCHA_UPDATE_URL` overrides the release endpoint.
+- `update --source [DIR]` builds a checkout with `cargo build --release` and installs the result (what plain `update` used to do). The default checkout is `MECCHA_SOURCE`, or else the tree the binary was built from. It builds the branch that is checked out, and prints the branch and commit before it starts. It needs the Rust toolchain.
+- Maintainers: `scripts/upload-release-asset.sh <tag>` packages the local `target/release/meccha` as `meccha-<version>-<host-triple>.tar.gz` with a `.sha256` file and uploads both to the tag's release with `gh release upload`. The CI workflow later replaces them with its own build.
 
 ## Interactive mode
 
