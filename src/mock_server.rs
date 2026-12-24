@@ -22,6 +22,14 @@ pub enum Reply {
     DropMidStream(String),
     /// Accept the connection and close it without answering.
     Hangup,
+    /// A 200 whose body is written in these pieces, each flushed and
+    /// followed by `gap`, then the connection is closed. `content_type`
+    /// `None` sends no Content-Type header.
+    Chunks { content_type: Option<String>, pieces: Vec<Vec<u8>>, gap: std::time::Duration },
+    /// A 200 that sends `head` once, then `piece` every `every` until the
+    /// client goes away (a stream that never finishes: keep-alives only, or
+    /// bytes trickling in).
+    Trickle { content_type: String, head: Vec<u8>, piece: Vec<u8>, every: std::time::Duration },
 }
 
 pub struct MockServer {
@@ -174,6 +182,38 @@ impl MockServer {
                             format!("{head}\r\n{body}")
                         }
                         Reply::Hangup => return,
+                        Reply::Chunks { content_type, pieces, gap } => {
+                            let mut head = "HTTP/1.1 200 OK\r\nconnection: close\r\n".to_string();
+                            if let Some(kind) = content_type {
+                                head.push_str(&format!("content-type: {kind}\r\n"));
+                            }
+                            head.push_str("\r\n");
+                            if stream.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            for piece in pieces {
+                                if stream.write_all(&piece).await.is_err() || stream.flush().await.is_err() {
+                                    return;
+                                }
+                                if !gap.is_zero() {
+                                    tokio::time::sleep(gap).await;
+                                }
+                            }
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                        Reply::Trickle { content_type, head, piece, every } => {
+                            let start = format!("HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\nconnection: close\r\n\r\n");
+                            if stream.write_all(start.as_bytes()).await.is_err() || stream.write_all(&head).await.is_err() {
+                                return;
+                            }
+                            loop {
+                                tokio::time::sleep(every).await;
+                                if stream.write_all(&piece).await.is_err() || stream.flush().await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
                     };
                     let _ = stream.write_all(out.as_bytes()).await;
                     let _ = stream.shutdown().await;

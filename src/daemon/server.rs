@@ -853,11 +853,9 @@ impl Daemon {
             "stop" => self.stop(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "resume" => self.resume(&id).map(|_| json!({"ok": true})).unwrap_or_else(err),
             "records" => json!({"ok": true, "records": self.records()}),
-            "shutdown" => {
-                self.shutdown.notify_waiters();
-                self.shutdown.notify_one();
-                json!({"ok": true})
-            }
+            // The connection answers first and then shuts down (see
+            // `serve_connection`); here only the answer.
+            "shutdown" => json!({"ok": true}),
             other => json!({"ok": false, "error": format!("unknown op '{other}'")}),
         }
     }
@@ -882,8 +880,19 @@ impl Daemon {
                 }
                 return;
             }
+            let shutdown = request.get("op").and_then(Value::as_str) == Some("shutdown");
             let response = self.handle(request).await;
-            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() {
+            if write.write_all(format!("{response}\n").as_bytes()).await.is_err() && !shutdown {
+                return;
+            }
+            if shutdown {
+                // Only once the answer is written: the process exits soon
+                // after the run loop ends, and an answer still waiting for
+                // its turn on a busy machine was lost with it (the client
+                // saw the connection close and took the daemon for gone).
+                let _ = write.flush().await;
+                self.shutdown.notify_waiters();
+                self.shutdown.notify_one();
                 return;
             }
         }
@@ -904,6 +913,9 @@ impl Daemon {
 
     /// Run the socket, the scheduler and the broadcaster until `shutdown`.
     pub async fn run(self: &Arc<Self>, socket: &Path, tick: Duration) -> Result<()> {
+        // Before touching the socket: it may belong to a daemon still
+        // serving (one whose watchdog was killed, or a second `serve`).
+        let _serving = serve_lock(socket).await?;
         let _ = std::fs::remove_file(socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         {
@@ -950,6 +962,31 @@ impl Daemon {
         let _ = std::fs::remove_file(socket);
         Ok(())
     }
+}
+
+/// One process serves a socket. Without this a second daemon would delete
+/// the first one's socket, bind its own and resume the same missions: two
+/// agents working each mission, both writing its records. The second one
+/// waits (its watchdog sees it running) and takes over when the first exits.
+async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd as _;
+    let name = socket.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = socket.with_file_name(format!("{name}.lock"));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    // SAFETY: flock on a file we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    eprintln!("[{}] another daemon is serving {}; waiting for it to exit", super::now_iso(), socket.display());
+    tokio::task::spawn_blocking(move || {
+        // SAFETY: as above; blocks until the lock is free.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            Ok(file)
+        } else {
+            Err(anyhow::anyhow!("locking {}: {}", path.display(), std::io::Error::last_os_error()))
+        }
+    })
+    .await?
 }
 
 /// The runtime a daemon mission runs on: like an interactive session's,

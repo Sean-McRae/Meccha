@@ -113,9 +113,11 @@ fn open_tag(s: &str) -> Option<Tag<'_>> {
     if rest.starts_with('/') {
         return None;
     }
-    let close = rest.find('>')?;
+    // A tag never holds a `<`: stop at the next one, so a run of `<`
+    // without `>` costs one step each instead of a scan to the end.
+    let close = rest.find(['>', '<']).filter(|at| rest[*at..].starts_with('>'))?;
     let inner = rest[..close].trim_matches(BARS).trim();
-    if inner.contains('<') || !inner.chars().next().is_some_and(char::is_alphabetic) {
+    if !inner.chars().next().is_some_and(char::is_alphabetic) {
         return None;
     }
     let name_end = inner.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(inner.len());
@@ -132,11 +134,14 @@ fn unquote(s: &str) -> &str {
     s.trim_matches(|c| c == '"' || c == '\'')
 }
 
-/// The value of `key="v"` (any of `keys`) inside a tag's attributes.
+/// The value of `key="v"` (any of `keys`, in any case) inside a tag's
+/// attributes.
 fn attr<'a>(attrs: &'a str, keys: &[&str]) -> Option<&'a str> {
+    // ASCII lowercasing keeps byte offsets intact.
+    let lower = attrs.to_ascii_lowercase();
     for key in keys {
         let mut offset = 0;
-        while let Some(found) = attrs[offset..].find(key) {
+        while let Some(found) = lower[offset..].find(key) {
             let at = offset + found;
             offset = at + key.len();
             if at > 0 && !attrs[..at].ends_with(char::is_whitespace) {
@@ -153,9 +158,22 @@ fn attr<'a>(attrs: &'a str, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
+/// `needle` in `hay`, ignoring ASCII case, without copying `hay` (it is
+/// searched once per element, and a reply can hold thousands).
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    // ASCII lowercasing keeps byte offsets intact.
-    hay.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
+    let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
+    let first = *needle.first()?;
+    let (lo, up) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        let found = hay[at..].iter().position(|b| *b == lo || *b == up)?;
+        let start = at + found;
+        if hay.len() - start >= needle.len() && hay[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(start);
+        }
+        at = start + 1;
+    }
+    None
 }
 
 /// The content after an opening tag up to its closing tag, and what follows.
@@ -253,9 +271,19 @@ fn property_name(tool: &ToolDef, key: &str) -> Option<String> {
 /// calls to known tools.
 fn parse_json_values(markup: &str, tools: &[ToolDef]) -> Vec<TextCall> {
     let mut calls = Vec::new();
+    // A value can only start where a closer of its kind follows: a flood of
+    // unclosed brackets (a reply cut off inside a structure) is skipped in
+    // one step each instead of parsed from every one of them.
+    let last_close = |open: u8| markup.bytes().rposition(|b| b == if open == b'{' { b'}' } else { b']' });
+    let (last_brace, last_bracket) = (last_close(b'{'), last_close(b'['));
     let mut i = 0;
     while let Some(off) = markup[i..].find(['{', '[']) {
         let at = i + off;
+        let closer = if markup.as_bytes()[at] == b'{' { last_brace } else { last_bracket };
+        if closer.is_none_or(|c| c < at) {
+            i = at + 1;
+            continue;
+        }
         let mut stream = serde_json::Deserializer::from_str(&markup[at..]).into_iter::<Value>();
         if let Some(Ok(value)) = stream.next() {
             let found = calls_in_json(&value, tools);

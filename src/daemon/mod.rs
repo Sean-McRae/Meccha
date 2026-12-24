@@ -101,66 +101,63 @@ pub fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Seconds on a clock that never jumps (since this process first asked),
+/// for in-memory timers: a breaker's cool-down or a crash window must not
+/// stretch to days when the wall clock is set back, nor vanish when it
+/// leaps ahead.
+pub fn mono_secs() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs() as i64
+}
+
 /// Replace `path` with `bytes` so that a crash or power cut leaves either
-/// the old file or the new one, never a truncated mix: write a temp file,
-/// flush it, keep the previous good copy as `<name>.bak`, rename, flush the
-/// directory.
+/// the old file or the new one, never a truncated mix (see
+/// [`crate::durable::write_atomic`]), keeping the previous good copy as
+/// `<name>.bak`. A current JSON file that no longer parses is never copied
+/// over the good backup.
 pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
-    let temp = dir.join(format!(".{name}.tmp"));
-    {
-        let mut file = std::fs::File::create(&temp).with_context(|| format!("writing {}", temp.display()))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    if let Ok(current) = std::fs::read(path) {
+        let json = matches!(current.iter().find(|b| !b.is_ascii_whitespace()), Some(b'{' | b'['));
+        if !json || serde_json::from_slice::<serde::de::IgnoredAny>(&current).is_ok() {
+            let _ = crate::durable::write_atomic(&dir.join(format!("{name}.bak")), &current, None);
+        }
     }
-    if path.is_file() {
-        let _ = std::fs::copy(path, dir.join(format!("{name}.bak")));
-    }
-    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
-    if let Ok(handle) = std::fs::File::open(dir) {
-        let _ = handle.sync_all();
-    }
-    Ok(())
+    crate::durable::write_atomic(path, bytes, None).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Read JSON written by [`write_durable`]; a damaged file falls back to its
 /// `.bak` copy (and is kept as `.damaged`), never to a silent default.
 pub fn read_durable<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let text = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str(&text) {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(err) => {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
             let dir = path.parent().unwrap_or(Path::new("."));
             log::warn!("{} is damaged ({err}); using the previous good copy", path.display());
             let _ = std::fs::copy(path, dir.join(format!("{name}.damaged")));
-            let backup = std::fs::read_to_string(dir.join(format!("{name}.bak"))).ok()?;
-            serde_json::from_str(&backup).ok()
+            let backup = std::fs::read(dir.join(format!("{name}.bak"))).ok()?;
+            serde_json::from_slice(&backup).ok()
         }
     }
 }
 
-/// Append one JSON line and flush it to disk.
+/// Append one JSON line and flush it to disk. A line left torn by a crash
+/// stays on its own line (see [`crate::durable::append_line`]), so it
+/// never takes this record down with it.
 pub fn append_jsonl_synced(path: &Path, value: &impl Serialize) -> Result<()> {
-    use std::io::Write as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    let mut line = serde_json::to_string(value)?;
-    line.push('\n');
-    file.write_all(line.as_bytes())?;
-    file.sync_data()?;
+    let line = serde_json::to_string(value)?;
+    crate::durable::append_line(path, &line, true)?;
     Ok(())
 }
 
-/// Every parseable line of a JSONL file (a torn last line is skipped).
+/// Every parseable line of a JSONL file (a torn or damaged line is skipped,
+/// the rest are kept).
 pub fn read_jsonl<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    text.lines().filter_map(|line| serde_json::from_str(line.trim()).ok()).collect()
+    crate::durable::read_jsonl(path)
 }
 
 // ── Processes ───────────────────────────────────────────────────────────────

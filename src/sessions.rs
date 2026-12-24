@@ -7,8 +7,7 @@ use crate::provider::{Block, Message};
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -216,28 +215,26 @@ pub fn append_log_snapshot(path: &Path, messages: &[Message]) -> Result<()> {
     append_line(path, &RecordRef::Snapshot { messages })
 }
 
+/// One record as one line, in one write, torn-line safe like
+/// [`append_log_record`] (`durable::append_line`).
 fn append_line(path: &Path, record: &impl Serialize) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(&line)?;
-    Ok(())
+    crate::durable::append_line(path, &serde_json::to_string(record)?, false)
+        .with_context(|| format!("appending to {}", path.display()))
 }
 
 /// Append-only message log of a subagent (no metadata record): message and
 /// snapshot records, written as the subagent works so a crash loses nothing.
 pub const SUBAGENT_LOG: &str = "transcript.jsonl";
 
+/// Append one record as one line, in one write. A line torn by a crash or a
+/// full disk is left on its own line, so the next record is never glued to
+/// it and lost (`durable::append_line`).
 pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{}", serde_json::to_string(record)?)?;
-    Ok(())
+    crate::durable::append_line(path, &serde_json::to_string(record)?, false)
+        .with_context(|| format!("appending to {}", path.display()))
 }
 
 /// The live history in a message log (streamed; a snapshot resets it), with
@@ -398,19 +395,8 @@ impl SessionStore {
             summary: None,
         };
         let path = session_file(cwd, &id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        append_log_record(&path, &SessionRecord::Meta { meta: meta.clone() })
             .with_context(|| format!("creating session {}", path.display()))?;
-        writeln!(
-            file,
-            "{}",
-            serde_json::to_string(&SessionRecord::Meta { meta: meta.clone() })?
-        )?;
         Ok(Self { meta, path, resumed_mid_turn: false })
     }
 
@@ -532,16 +518,7 @@ impl SessionStore {
     }
 
     fn append_record(&self, record: &SessionRecord) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .with_context(|| format!("opening session {}", self.path.display()))?;
-        writeln!(file, "{}", serde_json::to_string(record)?)?;
-        Ok(())
+        append_log_record(&self.path, record)
     }
 
     pub fn files_dir(&self) -> PathBuf {
@@ -833,7 +810,59 @@ pub fn close_dangling_tool_calls(messages: &mut Vec<Message>) -> usize {
         }
         index += 1;
     }
+    orphan_results_to_text(messages);
     closed
+}
+
+/// Results whose call is not in the message just before them: the call's
+/// line was lost (a torn write, a damaged log, a history edited elsewhere).
+/// Providers reject such a request outright (Anthropic: "unexpected
+/// tool_use_id"), and a session that cannot send a request can never
+/// continue, so each one becomes plain text carrying what it said, and a
+/// message left empty is dropped.
+fn orphan_results_to_text(messages: &mut Vec<Message>) {
+    const KEEP: usize = 2000;
+    let mut index = 0;
+    while index < messages.len() {
+        if messages[index].role != "user" || !messages[index].content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+            index += 1;
+            continue;
+        }
+        let calls: Vec<String> = index
+            .checked_sub(1)
+            .map(|prev| &messages[prev])
+            .filter(|prev| prev.role == "assistant")
+            .map(|prev| {
+                prev.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::ToolUse { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut seen: Vec<String> = Vec::new();
+        for block in messages[index].content.iter_mut() {
+            let Block::ToolResult { tool_use_id, content, .. } = block else { continue };
+            // A second result for the same call is as invalid as one for
+            // no call at all.
+            if calls.contains(tool_use_id) && !seen.contains(tool_use_id) {
+                seen.push(tool_use_id.clone());
+                continue;
+            }
+            let shown: String = content.chars().take(KEEP).collect();
+            let more = if content.chars().count() > KEEP { "\n[…]" } else { "" };
+            *block = Block::Text {
+                text: format!("[Output of an earlier tool call whose request is missing from the saved history]\n{shown}{more}"),
+            };
+        }
+        if messages[index].content.is_empty() {
+            messages.remove(index);
+        } else {
+            index += 1;
+        }
+    }
 }
 
 /// Real user prompts (not tool results or injected context) with the time
@@ -933,7 +962,8 @@ mod tests {
 
         // A process killed mid-write leaves a snapshot cut off: it changes
         // nothing, and the snapshot before it still counts.
-        let mut file = OpenOptions::new().append(true).open(&store.path).unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&store.path).unwrap();
         writeln!(file, "{{\"type\":\"snapshot\",\"messages\":[{{\"role\":\"user\",\"cont").unwrap();
         drop(file);
         store.append_message(&Message::assistant_text("last")).unwrap();
