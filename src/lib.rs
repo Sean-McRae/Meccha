@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod agent_control;
+pub mod browser;
 pub mod cli;
 pub mod clipboard;
 pub mod compaction;
