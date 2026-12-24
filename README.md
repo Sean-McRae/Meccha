@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.7.0-a78bfa?style=for-the-badge" alt="Version 0.7.0" />
+  <img src="https://img.shields.io/badge/version-v0.8.0-a78bfa?style=for-the-badge" alt="Version 0.8.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -52,6 +52,8 @@ Meccha is its own project. It contains no advertising, telemetry, tracking, acco
 - **Bring your own model.** Anthropic Messages and OpenAI Chat Completions protocols, with streaming, tool-call assembly, retries, and non-stream fallback. Keyless local servers work out of the box.
 - **Real coding tools.** Read, edit, multi-edit, write, search, shell, web, notebooks, tasks, background processes, and undo checkpoints. There are 26 built-in tools, plus MCP tools with deferred `ToolSearch` loading.
 - **Interactive terminal UX.** A calm inline UI in the spirit of Claude Code: one consistent `● Tool(target)` / `⎿ result` grammar, numbered colored diffs, a live region for spinner, thinking, and running subagents, arrow-key permission and question dialogs, `Shift+Tab` mode cycling, a live `/` command menu and `@` file completion, a full-screen `Ctrl+O` transcript viewer, and a `/subagents` browser that opens any subagent's entire session. See [Interactive mode](#interactive-mode).
+- **Prompt polish.** Type however you like: before your message reaches the agent, Meccha restates it in the precise, field-expert terms of what you are asking, resolves "it" and "better" from the conversation, keeps every concrete detail, and turns anything it cannot resolve into an open question instead of a guess. Small asks stay small; your original goes along word for word. `/polish on|preview|off`; Esc sends as typed. See [Prompt polish](#prompt-polish).
+- **A researcher, not an oracle.** Agents never assume they know the latest technique: whenever the work depends on technique, tools, versions or the state of the art they research it (the whole internet, the machine, the swarm), build on the best prior work, reproduce before extending, and record sourced field notes that later sessions start from. Purely mechanical local work stays fast.
 - **Safe by default.** Permission modes, wildcard allow/deny rules, workspace boundaries, secret-file refusal, and catastrophic-command blocking.
 - **Autonomous and domain-agnostic.** Meccha translates vague prompts into an explicit goal and acceptance criteria, restates the goal and smallest useful change, settles reversible choices without asking, and keeps working until the goal is met or a real blocker stops it. It uses the computer, installed programs, desktop automation utilities, and the internet through its tools. It supports isolated subagents and parallel swarms, shared mission and task state, an autonomous `/research` workflow with primary-source citations, persistent long-horizon missions that size themselves, never wait forever on you, and are audited against evidence, compaction that rebuilds from ground truth, lossless searchable memory, a daemon for missions that run for days or weeks, and a self-organizing swarm with a discovery mode for open problems. See [Long-horizon missions and memory](#long-horizon-missions-and-memory).
 - **Private by construction.** No accounts, no telemetry, no tracking, and no advertising. Config, sessions, and memory stay on your machine.
@@ -411,7 +413,8 @@ Meccha's interactive mode is an inline terminal UI in the spirit of Claude Code:
 | `/workflow` | Show optional workflow stations and when to use them |
 | `/goal [GOAL\|STATUS\|CLEAR]` | Set or inspect a persistent long-horizon mission; `clear` removes it |
 | `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
-| `/research <QUESTION>` | Investigate a question with web search and fetch, then report with citations |
+| `/research <QUESTION>` | Investigate a question with the built-in research playbook (prior art, primary sources, replicate then extend), then report with citations |
+| `/polish [on\|preview\|off\|plain]` | Prompt polish mode; `plain` rewrites the last answer in plain words |
 | `/verify [FOCUS]` | Run focused checks, fix failures caused by the changes, and report evidence, gaps, and residual risk |
 | `/ship [MESSAGE]` | Verify, review, and create a clean local commit; add `push` to push |
 | `/init` | Create/update `MECCHA.md` from the repository |
@@ -458,6 +461,10 @@ Meccha ships small, optional workflow stations as native commands instead of a m
 
 This layer is provider-, language-, and repo-agnostic. It uses only Meccha's own tools, subagents, memory, and hooks, so teams can adopt any part without adopting an external framework or changing their existing workflow. Normal prompts remain free-form; autonomy is the default, and the stations are there when a task benefits from structure.
 
+### Prompt polish
+
+Loose prompts ("make the stats thing better its kinda bad") become precise ones ("Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features.") before the agent sees them. The polished text is shown under your message (`⎿  Polished · …`), and the agent receives both it and your original. Slash commands, short replies and already-clean messages pass through untouched; an error or timeout sends what you typed. Steers typed mid-turn are polished too. `/polish preview` shows the rewrite first so you can send, edit or discard it; `/polish off` turns it off. Settings live under `polish` in the config (mode, `model`, `timeoutSecs`, `steers`).
+
 ### Long-horizon missions and memory
 
 Long runs fail through their state, not their stamina: false beliefs written into the agent's own notes, drift after finishing and waiting, claims that drift from reality, and old knowledge lost to compaction. Meccha keeps that state outside the conversation, tied to evidence, and rebuilds each fresh start from it. Simple requests stay ordinary fast turns: none of this adds prompt text or calls until a mission is running.
@@ -469,6 +476,7 @@ Long runs fail through their state, not their stamina: false beliefs written int
 - **Memory that loses nothing.** An append-only episode log, notes stamped with their sources and flagged when stale, registers of questions, dead ends and decisions, a small capped index, and `MemorySearch` (BM25) over all of it, per project and globally for your machine and preferences (`/memory`). Web-derived memory is marked untrusted and never treated as instructions.
 - **Research.** A keyless search chain that detects blocking and ranks first-party sources, package-registry answers, readable page extraction with a cache, and citation checks on every answer against the pages actually fetched.
 - **The daemon.** `meccha mission "<goal>"` runs a mission in the background (`meccha daemon status`), surviving the terminal closing. Waiting agents hold no model slot and wake on a job exit, a file change, a time, or the provider coming back; tool calls are journaled for crash recovery; budgets are paced; a daily `/digest` reports claimed against observed. Opening `meccha` attaches to its missions.
+- **Collaboration that picks by evidence.** Wherever the swarm chooses between candidates (options, lines of work, investigations), Meccha runs the checks first and stops as soon as one wins. A blind writer turns the charter into checkable assertions before planning; a fresh reviewer reads each merge and its findings block only when they reproduce. Collective decisions go evidence first, advisers read through different lenses, a fresh auditor checks only disputed claims, and votes are weighted by each model's measured track record. Competing hypotheses get one bounded falsification round decided by re-running the cited checks.
 - **Organization and discovery.** Big missions can run as an organization (`/org`): a steward plans cycles on a board with leases, workers write in their own worktrees behind check-gated merges, and specialists keep their own memory. Discovery mode opens each line of work with a prediction and a kill condition, buries dead lines in a graveyard that blocks re-proposals, and keeps a plain control arm to prove the elaborate loop is earning its budget.
 
 Memory stays local and inspectable: plain files under `.meccha/`, no embedding service, vector database, account, or external memory daemon. Design and research: `docs/superpowers/specs/2026-12-23-long-horizon-autonomy-design.md`.
@@ -490,7 +498,7 @@ Meccha matches effort to the task: simple questions get a direct answer, and com
 
 ## Built-in tools
 
-Meccha exposes 27 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
+Meccha exposes 29 built-in tools. MCP tools are exposed alongside them as `mcp__<server>__<tool>`. When more than 12 MCP tools are connected, their schemas are deferred and loaded on demand through `ToolSearch` to protect context; `ToolSearch` also searches the full built-in catalog.
 
 | Tool | Behavior |
 | --- | --- |
@@ -514,6 +522,8 @@ Meccha exposes 27 built-in tools. MCP tools are exposed alongside them as `mcp__
 | `AskUserQuestion` | Ask one to four multiple-choice questions in interactive mode; unavailable headless |
 | `EnterPlanMode`, `ExitPlanMode` | Enter plan mode or request approval to leave it |
 | `ListMcpResourcesTool`, `ReadMcpResourceTool` | List/read resources across connected MCP servers |
+| `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
+| `Consult` | Ask a stronger configured model with the current context (present only when a different model is configured) |
 | `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred MCP tool schemas into context |
 
 Safety behavior:

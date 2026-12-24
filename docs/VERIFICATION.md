@@ -19,7 +19,11 @@ Provider config written to `~/.config/meccha/config.json`:
 
 All fixtures and raw logs were written under `target/e2e/` (gitignored) during verification. The project was later moved to `/home/wsl/meccha/meccha`, the old `target/` directory was removed, and the project was rebuilt and retested from the new path. The commands below were run from the crate root with `./target/debug/meccha`.
 
-## Unreleased — prompt polish
+## v0.8.0 (2026-12-24)
+
+Prompt polish, the researcher stance, the collaboration overhaul, the live `/` menu in every composer, and the native browser's core layer (the `Browser` tool itself ships in a later release). Final state on the merged branch: `cargo test` 677 lib + 6 bin + 10 browser-core + 1 daemon process tests passed (2+1 ignored); release build warning-free. Live checks on the owner's local model: the `/` menu filters mid-turn; "make the stats thing better its kinda bad" was polished to "Improve stats.py: fix any correctness bugs or edge cases in the existing code and clean up the implementation, without adding new features." and produced a 41-line fix with no added features (the same prompt unpolished had produced an 81-line rewrite adding mode, variance, stdev and doctests); a research question was answered from the primary source in 46 s, while a trivial edit took 5 s with no research.
+
+### prompt polish
 
 - New `src/polish.rs` translates what is typed into a clear, proportionate prompt. It handles the mode, the skip rules, a word budget that scales with the task, the translator request, and reply checks. Those checks unwrap the reply, accept `UNCHANGED`, put held code back, reject inflated replies, headings, or a list for a small ask, and list any detail the rewrite dropped. It also builds the original block and the hook for other agents, `polish::polish_message`. `src/interactive/polish_ui.rs` adds the `Polishing…` row with Esc to send as typed, the `⎿  Polished · …` row, the preview dialog and `/polish [on|preview|off|plain]`. Wiring: `Agent::polish_original` adds the original as a second block of the prompt; steers and `/quick` requests are polished when they are delivered, and their original rides in its own block; daemon mission wake-up steers are polished too; there is a `/config` row and a `polish` config key. Research notes: `~/src-ref/wave3/prompt-polish.md`.
 - Unit tests (`polish::tests`, 14):
@@ -53,7 +57,7 @@ All fixtures and raw logs were written under `target/e2e/` (gitignored) during v
   - Fixed from the check: a polished steer's original moved from inside `<steer>` to its own block, so the viewer labels it instead of showing raw tags. Cancelling the preview now says the prompt is back.
 - No live model was contacted. The coordinator offered one short live playtest against the owner's local server; I skipped it, because the brief forbids contacting that host or any real model API.
 
-## Unreleased — researcher stance
+### researcher stance
 
 The agent treats knowledge gaps as normal and closes them by research, in proportion to the task. Design: `docs/DESIGN.md` (Research: Researcher stance, Research playbook, Field notes). Sources and ranked techniques: `~/src-ref/wave3/researcher.md`.
 
@@ -93,7 +97,7 @@ The agent treats knowledge gaps as normal and closes them by research, in propor
      - No WebSearch, WebFetch, FieldNotes, Skill, plan or subagent: trivial work stays trivial.
 - `cargo test -j 4`: 582 lib, 6 bin and 1 daemon process test passed, 2 ignored. `cargo build -j 4 --release` is warning-free.
 
-## Unreleased — collaboration overhaul
+### collaboration overhaul
 
 Branch `collab-overhaul` (from `ux-overhaul`). Collaboration mechanisms 1, 2, 5–15 of the wave-3 collaboration report, against `src/org/`, `src/mission.rs`, `src/evidence.rs`. No new crates. All verification used the mock provider (`src/mock_server.rs`) and temp directories; no real model API was contacted.
 
