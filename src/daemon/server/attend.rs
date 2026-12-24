@@ -153,11 +153,7 @@ impl Daemon {
             }
         }
         let _ = tool;
-        let text = if approve {
-            format!("<held-action id=\"{hid}\" status=\"approved\">\nThe user approved {hid} {label}. Run that exact call again now: it is allowed once.\n</held-action>")
-        } else {
-            format!("<held-action id=\"{hid}\" status=\"denied\">\nThe user denied {hid} {label}. It will not run; do not retry it.\n</held-action>")
-        };
+        let text = held_note(&hid, &label, approve);
         self.update(id, |r| r.event("held", format!("{hid} {} by the human", if approve { "approved" } else { "denied" })));
         self.steer(id, &text)
     }
@@ -289,4 +285,23 @@ static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 /// A new subscription's id, for its presence reports.
 pub(super) fn connection_id() -> u64 {
     CONNECTIONS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What the agent is told when the human answers held action `hid`.
+pub(crate) fn held_note(hid: &str, label: &str, approve: bool) -> String {
+    if approve {
+        format!("<held-action id=\"{hid}\" status=\"approved\">\nThe user approved {hid} {label}. Run that exact call again now: it is allowed once.\n</held-action>")
+    } else {
+        format!("<held-action id=\"{hid}\" status=\"denied\">\nThe user denied {hid} {label}. It will not run; do not retry it. {}\n</held-action>", crate::ui::DENIAL_GUIDANCE)
+    }
+}
+
+#[cfg(test)]
+mod held_note_tests {
+    #[test]
+    fn a_denied_held_action_says_the_decision_is_about_the_action() {
+        let denied = super::held_note("H1", "Bash(git push)", false);
+        assert!(denied.contains("status=\"denied\"") && denied.contains(crate::ui::DENIAL_GUIDANCE), "{denied}");
+        assert!(!super::held_note("H1", "Bash(git push)", true).contains(crate::ui::DENIAL_GUIDANCE));
+    }
 }

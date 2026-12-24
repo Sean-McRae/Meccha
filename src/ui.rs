@@ -27,6 +27,23 @@ pub const USER_APPROVED_NOTE_PREFIX: &str = "User approved with a note:";
 /// relies on it to avoid repeating the dialog's own outcome line.
 pub const USER_DENIED_PREFIX: &str = "User denied";
 
+/// Added to every refusal of a tool call (a deny rule, a mode that cannot
+/// ask, the user's no, a held action denied): the refusal is about the
+/// action, so the same effect must not be sought another way. It adds no
+/// gate and changes nothing about what is permitted.
+pub const DENIAL_GUIDANCE: &str = "This is the user's decision about the action, not about the tool: the same check applies whichever tool, script or agent attempts it, so do not probe for another route. Continue with what is allowed, deliver the result, and say plainly what could not be run or checked.";
+
+/// `Permission denied: <reason>. <guidance>` for a call a rule refused.
+pub fn rule_denial_message(reason: &str) -> String {
+    format!("Permission denied: {}. {DENIAL_GUIDANCE}", reason.trim_end_matches('.'))
+}
+
+/// A call that needed approval in a session that cannot ask for it.
+/// `allowed` says what does run without approval, when that is known.
+pub fn unattended_denial_message(label: &str, reason: &str, allowed: &str) -> String {
+    format!("Permission denied for {label} ({reason}): this session cannot ask the user for approval.{allowed} {DENIAL_GUIDANCE}")
+}
+
 /// Tool result text sent to the model when the user denies a call.
 pub fn denial_message(tool: &str, feedback: Option<&str>) -> String {
     let note = feedback.map(str::trim).filter(|f| !f.is_empty());
@@ -42,11 +59,10 @@ Refine the plan"
     }
     match note {
         Some(note) => format!(
-            "{USER_DENIED_PREFIX} {tool}: the tool did not run. The user said: {note}"
+            "{USER_DENIED_PREFIX} {tool}: the tool did not run. {DENIAL_GUIDANCE} The user said: {note}"
         ),
         None => format!(
-            "{USER_DENIED_PREFIX} {tool}: the tool did not run. Do not retry the same call; \
-continue without it if possible, or ask the user how to proceed."
+            "{USER_DENIED_PREFIX} {tool}: the tool did not run. {DENIAL_GUIDANCE} If nothing useful is left to do, ask the user how to proceed."
         ),
     }
 }
@@ -86,3 +102,20 @@ impl Prompter for DenyPrompter {
     }
 }
 
+
+#[cfg(test)]
+mod denial_tests {
+    use super::*;
+
+    #[test]
+    fn the_users_no_says_it_is_about_the_action_and_to_deliver_what_is_allowed() {
+        for message in [denial_message("Bash", None), denial_message("Edit", Some("leave the config alone")), rule_denial_message("Bash needs approval."), unattended_denial_message("Bash(rm x)", "needs approval", "")] {
+            assert!(message.contains(DENIAL_GUIDANCE), "{message}");
+        }
+        assert!(DENIAL_GUIDANCE.contains("not about the tool") && DENIAL_GUIDANCE.contains("whichever tool, script or agent attempts it"));
+        assert!(DENIAL_GUIDANCE.contains("deliver the result") && DENIAL_GUIDANCE.contains("what could not be run or checked"));
+        assert!(denial_message("Edit", Some("leave the config alone")).ends_with("The user said: leave the config alone"));
+        assert_eq!(rule_denial_message("needs approval."), format!("Permission denied: needs approval. {DENIAL_GUIDANCE}"));
+        assert!(denial_message("Bash", None).starts_with(USER_DENIED_PREFIX));
+    }
+}

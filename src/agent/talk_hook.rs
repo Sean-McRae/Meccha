@@ -281,8 +281,8 @@ impl Agent {
                 let _ = talk::post_resolved(&store, &m, "approve", &format!("Approved by you, but not run: Meccha checked it again and refused ({reason})."), true);
             }
             let note = format!(
-                "<held-action id=\"{}\" status=\"refused\">\nThe user approved {} {}({}), but Meccha checked it again before running it and refused: {reason}. It did not run; do not retry it.\n</held-action>",
-                h.id, h.id, h.tool, h.target
+                "<held-action id=\"{}\" status=\"refused\">\nThe user approved {} {}({}), but Meccha checked it again before running it and refused: {reason}. It did not run; do not retry it. {}\n</held-action>",
+                h.id, h.id, h.tool, h.target, crate::ui::DENIAL_GUIDANCE
             );
             return Some((note, result, false));
         }
@@ -315,7 +315,7 @@ impl Agent {
                 crate::tools::truncate_text(&result, 2000)
             )
         } else {
-            format!("<held-action id=\"{}\" status=\"denied\">\nThe user denied {} {}({}). It will not run; do not retry it.\n</held-action>", h.id, h.id, h.tool, h.target)
+            format!("<held-action id=\"{}\" status=\"denied\">\nThe user denied {} {}({}). It will not run; do not retry it. {}\n</held-action>", h.id, h.id, h.tool, h.target, crate::ui::DENIAL_GUIDANCE)
         };
         Some((note, result, ok))
     }

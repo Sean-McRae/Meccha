@@ -336,7 +336,7 @@ pub fn word_budget(text: &str) -> usize {
 
 fn scale_rule(text: &str) -> String {
     let budget = word_budget(text);
-    let rule = match task_scale(text) {
+    match task_scale(text) {
         Scale::Small => format!(
             "Size: this is a small, single request. Write one or two plain sentences, at most about {budget} words. No list, no headings, no extra steps."
         ),
@@ -346,106 +346,26 @@ fn scale_rule(text: &str) -> String {
         Scale::Large => format!(
             "Size: this is a large or many-part request. Open with one sentence stating the goal, then a compact list of the asks, constraints and details the message gives, at most about {budget} words. No headings, no empty sections."
         ),
-    };
-    format!("{rule} A Quality bar block, only when its rule applies, comes after and is not counted.")
-}
-
-/// The label of the block that translates a quality named in lay words
-/// ("make it look real") into the field's own quality bar: one line per
-/// stage of the field's standard pipeline, fundamentals then advanced moves.
-/// The model decides from the field it infers, so nothing here knows any
-/// field.
-pub const QUALITY_BAR: &str = "Quality bar:";
-/// Stage lines kept; more are cut.
-pub const QUALITY_BAR_LINES: usize = 8;
-/// A stage line longer than this is a lecture, not a criterion: the block
-/// is dropped and the rest of the translation kept (the agent's own expert
-/// stance still covers the stages).
-pub const QUALITY_BAR_LINE_WORDS: usize = 30;
-/// Room for the block in the answer, on top of the size budget.
-const QUALITY_BAR_TOKENS: u32 = 600;
-
-fn quality_label(line: &str) -> Option<&str> {
-    let bare = line.trim().trim_start_matches(['*', '_', '#', ' ']);
-    let head = bare.get(..QUALITY_BAR.len() - 1)?;
-    if !head.eq_ignore_ascii_case(&QUALITY_BAR[..QUALITY_BAR.len() - 1]) {
-        return None;
     }
-    let rest = bare[head.len()..].trim_start_matches(['*', '_']).trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start_matches(['*', '_']).trim();
-    Some(rest)
-}
-
-/// The text of a `-`, `*`, `•` or `1.`/`1)` list line.
-fn list_item(line: &str) -> Option<&str> {
-    if let Some(rest) = line.strip_prefix(['-', '*', '•']) {
-        return Some(rest.trim());
-    }
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    if digits == 0 || digits > 2 {
-        return None;
-    }
-    line[digits..].strip_prefix(['.', ')']).map(str::trim)
-}
-
-/// The reply without its Quality bar block, and the block's stage lines.
-fn split_quality_bar(text: &str) -> (String, Vec<String>) {
-    let mut body: Vec<&str> = Vec::new();
-    let mut stages: Vec<String> = Vec::new();
-    // 0: before the block, 1: in it, 2: after it.
-    let mut state = 0;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        match state {
-            0 => match quality_label(trimmed) {
-                Some(rest) => {
-                    state = 1;
-                    if !rest.is_empty() {
-                        stages.push(rest.to_string());
-                    }
-                }
-                None => body.push(line),
-            },
-            1 if list_item(trimmed).is_some() => stages.push(list_item(trimmed).unwrap_or_default().to_string()),
-            1 if trimmed.is_empty() && stages.is_empty() => {}
-            _ => {
-                state = 2;
-                body.push(line);
-            }
-        }
-    }
-    stages.retain(|s| !s.is_empty());
-    (body.join("\n").trim().to_string(), stages)
-}
-
-/// The stage lines as sent, or none when they read as a lecture.
-fn quality_block(mut stages: Vec<String>) -> Option<String> {
-    if stages.is_empty() || stages.iter().any(|s| s.split_whitespace().count() > QUALITY_BAR_LINE_WORDS) {
-        return None;
-    }
-    stages.truncate(QUALITY_BAR_LINES);
-    let lines: Vec<String> = stages.iter().map(|s| format!("- {s}")).collect();
-    Some(format!("{QUALITY_BAR}\n{}", lines.join("\n")))
 }
 
 const SYSTEM: &str = "You translate a message into a clear, precise prompt for an AI agent. You are a translator, not the agent: never answer the message, do the task, or plan it.
 
 Keep:
 - The intent and the scope exactly. Never add requirements, steps, files, tests, or preferences the message does not state or clearly imply, and never drop one.
-- Every concrete detail verbatim: names, paths, @mentions, [[code N]] and [Pasted text #N] placeholders, commands, code, numbers, versions, URLs, error text, quoted text.
+- Every concrete detail verbatim: names, paths, @mentions, [[code N]] and [Pasted text #N] placeholders, commands, code, numbers, versions, URLs, error text, quoted text. A placeholder stands for content the agent receives in full: copy it exactly and never treat that content as missing.
 - Priority and certainty as expressed (\"maybe\", \"if possible\", \"must\", \"first\", \"urgent\"). Convey frustration as plain urgency, never as profanity.
 - The writer's voice: first person, addressed to the agent (\"Fix…\", \"I want…\").
-- The kind of message: a question stays a question (\"how would you…\" asks for the approach, not for the work), a request stays a request.
+- The outcome the person wants to end up with (an answer, an approach, a decision, a change, a finished thing), judged from the whole message and its context however it is worded: make the wording clearer, never turn one kind of outcome into another.
 
 Translate:
 - State lay or vague wording in the precise terms an expert in this request's field would use, whatever the field (infer it from the message, conversation, and project). Use a term only when it makes the meaning sharper, never for show.
 - Vague asks (\"make it better\", \"try harder\", \"fix it\", \"clean this up\"): name what \"it\" is and what \"better\" most plausibly means here, from what just happened in the conversation and the project, as concrete criteria. \"Better\" means better at what it already does (correctness, robustness, clarity, speed), not new features: when a vague ask could be read as licence to expand scope, say it stays within what exists.
-- A quality named in lay words, with no techniques named (how the result should look, feel, perform, or hold up): translate it into what an expert in that field means by it. After the ask, add a block whose first line is exactly \"Quality bar:\", then one line per stage of the field's standard pipeline that this request involves, first stage to last, each \"- <stage>: <the fundamentals every professional covers there>; <the advanced moves>\" in the field's own terms, at most about 15 words a line. The size of the work sets the number of lines: a small piece of work has two or three stages, a whole product up to 8; never pad with stages that do not apply here. These are criteria the result must meet, not new features, steps, or deliverables. Leave the block out when the message already names its techniques, the work is mechanical or has one obvious right answer, or it asks for no quality; when unsure, leave it out.
 - Resolve references (\"it\", \"that file\", \"like before\") from the context, only when the context settles them; write the resolved name.
 - When something cannot be resolved, do not guess: keep it as written and end with \"Open question: …\" (one line per question) for the agent to settle or ask.
 - Fix spelling, grammar, and run-on sentences.
 
-Proportion: an expert knows when a task is simple. A simple ask stays short and simple, usually one sentence in better words. Only a big or many-part ask gets a list. Never inflate a small ask into a specification, never add headings, preamble, or sign-off. The Quality bar block is the one exception, and only when its rule applies; the size limit below is for the rest.
+Proportion: an expert knows when a task is simple. A simple ask stays short and simple, usually one sentence in better words. Only a big or many-part ask gets a list. Never inflate a small ask into a specification, never add headings, preamble, or sign-off.
 
 If the message is already clear, specific, and well formed, reply with exactly: UNCHANGED
 Otherwise reply with only the translated message.
@@ -459,12 +379,7 @@ Context: the project has utils/dates.py. Message: \"the date stuff is kinda bad 
 Reply: Improve utils/dates.py: fix correctness bugs and edge cases in the existing functions; do not add new functions unless asked.
 Message: \"try harder\" (no earlier context)
 Reply: Try again with a more thorough approach.
-Open question: What fell short in the last attempt?
-Message: \"make the <thing> really <quality word>\" (the shape of a quality ask in any field)
-Reply: <the ask, in the field's terms>.
-Quality bar:
-- <first stage>: <fundamentals>; <advanced moves>
-- <each later stage, in order>: <fundamentals>; <advanced moves>";
+Open question: What fell short in the last attempt?";
 
 const AGENT_ASK: &str = "This message is one agent's request to another agent that does not share its conversation. Make it self-contained: name the files, symbols, and facts it relies on (from the context), and say what answer or result is wanted. Keep it as short as the request allows.";
 
@@ -609,9 +524,8 @@ pub fn build_request(model: &str, kind: PolishKind, held: &str, context: &str) -
     user.push_str(&format!("<message>\n{held}\n</message>"));
     let budget = word_budget(held) as u32;
     // Room for the answer at twice its budget, plus thinking on models that
-    // think out loud, plus a Quality bar block.
-    let extra = if kind == PolishKind::PlainSummary { 0 } else { QUALITY_BAR_TOKENS };
-    let max_tokens = (budget * 4 + 1024 + extra).clamp(1024, 4096);
+    // think out loud.
+    let max_tokens = (budget * 4 + 1024).clamp(1024, 4096);
     ChatRequest::new(model, &system, vec![Message::user_text(user)], Vec::new(), max_tokens)
 }
 
@@ -720,12 +634,6 @@ pub fn accept_reply(held: &str, blocks: &[String], reply: &str, kind: PolishKind
     if text.is_empty() {
         return Err("the model returned nothing".to_string());
     }
-    // The Quality bar block has its own limits; the size checks below are
-    // for the rest of the translation.
-    let (text, stages) = if kind == PolishKind::PlainSummary { (text, Vec::new()) } else { split_quality_bar(&text) };
-    if text.is_empty() {
-        return Err("the model returned only a quality bar".to_string());
-    }
     let bare = text.trim_end_matches(['.', '!']).trim();
     if bare.eq_ignore_ascii_case("unchanged") {
         return Ok(None);
@@ -749,21 +657,6 @@ pub fn accept_reply(held: &str, blocks: &[String], reply: &str, kind: PolishKind
             return Err(format!("the rewrite grew to {body_lines} lines for a small ask"));
         }
     }
-    // The block goes after the ask, before any open question.
-    let text = match quality_block(stages) {
-        Some(block) => {
-            let lines: Vec<&str> = text.lines().collect();
-            let at = lines.iter().position(|l| l.trim().to_ascii_lowercase().starts_with("open question")).unwrap_or(lines.len());
-            let head = lines[..at].join("\n");
-            let tail = lines[at..].join("\n");
-            let mut joined = format!("{}\n{block}", head.trim_end());
-            if !tail.trim().is_empty() {
-                joined.push_str(&format!("\n{}", tail.trim()));
-            }
-            joined
-        }
-        None => text,
-    };
     // Every held code block and paste comes back: one the rewrite dropped
     // is put back after it, in the original order, so the agent still gets
     // what was pasted.
@@ -776,7 +669,15 @@ pub fn accept_reply(held: &str, blocks: &[String], reply: &str, kind: PolishKind
     }
     let details = if kind == PolishKind::PlainSummary { Vec::new() } else { concrete_details(held) };
     for chip in details.iter().filter(|d| d.starts_with("[Pasted text #")) {
-        if !out.contains(chip.as_str()) {
+        if out.contains(chip.as_str()) {
+            continue;
+        }
+        // A shortened chip (`[Pasted text #1]`) is put back where the
+        // rewrite referred to it; otherwise the chip goes after it.
+        let short = chip.split(" +").next().map(|head| format!("{head}]")).unwrap_or_default();
+        if !short.is_empty() && out.contains(&short) {
+            out = out.replacen(&short, &format!("{chip}]"), 1);
+        } else {
             out.push_str(&format!("\n{chip}]"));
         }
     }
@@ -886,7 +787,7 @@ pub async fn polish_message(
 /// polished text.
 pub fn original_block(original: &str) -> String {
     format!(
-        "<original_message>\n{}\n</original_message>\nThe message above was rewritten for clarity by Meccha's prompt polish; this is what the person actually typed. Where the two differ, the original is what they meant. A Quality bar there is the polish's reading of the quality asked for: meet the lines that apply, in proportion; it adds no work.",
+        "<original_message>\n{}\n</original_message>\nThe message above was rewritten for clarity by Meccha's prompt polish; this is what the person actually typed. Where the two differ, the original is what they meant.",
         original.trim()
     )
 }
@@ -1024,7 +925,6 @@ mod tests {
         let wrapped = for_agent("Fix the parser.", "fix teh parser");
         assert!(wrapped.starts_with("Fix the parser."));
         assert!(wrapped.contains("<original_message>\nfix teh parser\n</original_message>"));
-        assert!(wrapped.contains("meet the lines that apply, in proportion; it adds no work"));
     }
 
     /// A live trial: "make the stats thing better its kinda bad" in a repo
@@ -1064,68 +964,32 @@ mod tests {
         assert!(accept_reply(slop, &[], asked, PolishKind::Prompt).unwrap().is_some());
     }
 
-    /// The live trigger: "how would you build a hyper realistic snow globe"
-    /// got a clever answer that skipped the field's fundamentals. A quality
-    /// named in lay words is translated into the field's own quality bar,
-    /// one line per pipeline stage. The rule names no field and lists no
-    /// words: the model infers the field.
+    /// Live runs: polish turned a person's request for an approach into an
+    /// order to build, and the agent spent its turn building instead of
+    /// answering. Polish keeps the kind of outcome the person wants, whatever
+    /// the wording, and stays inside the size budget (a checklist block was
+    /// tried and made a deliberating model slower with no better answers).
     #[test]
-    fn a_quality_word_becomes_the_fields_quality_bar_in_proportion() {
-        for phrase in [
-            "A quality named in lay words",
-            "\"Quality bar:\"",
-            "one line per stage of the field's standard pipeline that this request involves, first stage to last",
-            "a small piece of work has two or three stages",
-            "never pad with stages that do not apply here",
-            "the fundamentals every professional covers there",
-            "the advanced moves",
-            "in the field's own terms",
-            "not new features, steps, or deliverables",
-            "the work is mechanical or has one obvious right answer",
-            "when unsure, leave it out",
-        ] {
-            assert!(SYSTEM.contains(phrase), "polish prompt lacks {phrase:?}");
-        }
-        // Proportion still governs everything but the block.
+    fn polish_keeps_the_wanted_outcome_and_the_size_budget() {
+        assert!(SYSTEM.contains("The outcome the person wants to end up with"));
+        assert!(SYSTEM.contains("however it is worded") && SYSTEM.contains("never turn one kind of outcome into another"));
         assert!(SYSTEM.contains("an expert knows when a task is simple") && SYSTEM.contains("A simple ask stays short and simple"));
-        assert!(SYSTEM.contains("The Quality bar block is the one exception, and only when its rule applies"));
-        // A question stays a question.
-        assert!(SYSTEM.contains("a question stays a question (\"how would you…\" asks for the approach, not for the work)"));
-        let slop = "how would you make it look hyper realistic";
+        let slop = "whats the pro way to get a sourdough crust that crackles";
         assert_eq!(task_scale(slop), Scale::Small);
         let request = build_request("m", PolishKind::Prompt, slop, "Project directory: demo\n");
         let body = request.messages[0].text();
-        assert!(body.contains("one or two plain sentences") && body.contains("A Quality bar block, only when its rule applies, comes after and is not counted"), "{body}");
-        assert!(request.max_tokens >= 1024 + 600, "room for the block");
-
-        // A one-sentence ask plus a short line per stage passes, even for a
-        // small ask; the block sits before the open question.
-        let stages = (1..=6).map(|i| format!("- Stage {i}: fundamental a, fundamental b; advanced move c")).collect::<Vec<_>>().join("\n");
-        let reply = format!("How would you make it look hyper-realistic? Explain the approach stage by stage.\nOpen question: What is \"it\"?\nQuality bar:\n{stages}");
-        let out = accept_reply(slop, &[], &reply, PolishKind::Prompt).unwrap().unwrap();
-        assert!(out.starts_with("How would you make it look hyper-realistic?"), "{out}");
-        let bar = out.find("Quality bar:\n- Stage 1: fundamental a").expect("block kept");
-        assert!(bar < out.find("Open question").unwrap(), "{out}");
-        assert_eq!(out.lines().filter(|l| l.starts_with("- Stage")).count(), 6);
-        // More stages than allowed are cut.
-        let many = format!("Make it look real.\nQuality bar:\n{}", (1..=12).map(|i| format!("- Stage {i}: fundamentals; advanced")).collect::<Vec<_>>().join("\n"));
-        let out = accept_reply(slop, &[], &many, PolishKind::Prompt).unwrap().unwrap();
-        assert_eq!(out.lines().filter(|l| l.starts_with("- Stage")).count(), QUALITY_BAR_LINES);
-        // A lecture instead of criteria: the block goes, the ask stays.
-        let lecture = format!("Make it look real.\nQuality bar:\n- Stage one: {}", "word ".repeat(QUALITY_BAR_LINE_WORDS + 5));
-        assert_eq!(accept_reply(slop, &[], &lecture, PolishKind::Prompt).unwrap().as_deref(), Some("Make it look real."));
-        // The rest of the translation keeps its limits.
-        let listy = "Make it look real:\n- a b\n- c d\n- e f\n- g h\nQuality bar:\n- Stage: x; y";
+        assert!(body.contains("one or two plain sentences") && body.contains("No list"), "{body}");
+        assert_eq!(request.max_tokens, (word_budget(slop) as u32 * 4 + 1024).clamp(1024, 4096));
+        // A checklist for a small ask is refused; a sentence in the field's
+        // terms passes.
+        let listy = "Explain the professional method for a crackling sourdough crust:\n- Hydration: a\n- Fermentation: b\n- Scoring: c\n- Steam: d";
         assert!(accept_reply(slop, &[], listy, PolishKind::Prompt).unwrap_err().contains("lines for a small ask"));
-        assert!(accept_reply(slop, &[], "Quality bar:\n- Stage: x; y", PolishKind::Prompt).is_err());
-        // Bold labels and numbered stages read the same way.
-        let bold = "Make it look real.\n\n**Quality bar:**\n1. Stage one: x; y\n2) Stage two: z; w";
-        let out = accept_reply(slop, &[], bold, PolishKind::Prompt).unwrap().unwrap();
-        assert!(out.contains("Make it look real.\nQuality bar:\n- Stage one: x; y\n- Stage two: z; w"), "{out}");
+        let sentence = "Explain how professional bakers get a thin, crackling sourdough crust (steam, bake temperature, and cooling).";
+        assert_eq!(accept_reply(slop, &[], sentence, PolishKind::Prompt).unwrap().as_deref(), Some(sentence));
     }
 
     /// Proportion: trivial, already-specific asks never reach the model, so
-    /// they cannot grow a quality bar; a messy trivial ask stays one line.
+    /// they cannot grow; a messy trivial ask stays one line.
     #[test]
     fn trivial_asks_stay_as_they_are() {
         for clean in ["Rename `x` to `count` in `f.py`.", "What is 2 + 2?", "Rename the variable `x` to `count`."] {
@@ -1135,7 +999,7 @@ mod tests {
         assert_eq!(task_scale(messy), Scale::Small);
         let one = "Rename `x` to `count` in this one-liner: x = len(open('log.txt').read().split()); print(x)";
         let out = accept_reply(messy, &[], one, PolishKind::Prompt).unwrap();
-        assert!(out.is_some_and(|o| !o.contains(QUALITY_BAR)));
+        assert!(out.is_some_and(|o| o.lines().count() == 1));
     }
 
     #[test]
@@ -1166,6 +1030,12 @@ mod tests {
         let chip = "summarize [Pasted text #1 +40 lines] pls";
         let out = accept_reply(chip, &[], "Summarize the pasted text.", PolishKind::Prompt).unwrap().unwrap();
         assert_eq!(out, "Summarize the pasted text.\n[Pasted text #1 +40 lines]");
+        // A live model shortened the chip and called the paste missing: the
+        // chip goes back where it was referred to, and the prompt says a
+        // placeholder is content the agent receives.
+        let out = accept_reply(chip, &[], "Summarize the text in [Pasted text #1].", PolishKind::Prompt).unwrap().unwrap();
+        assert_eq!(out, "Summarize the text in [Pasted text #1 +40 lines].");
+        assert!(SYSTEM.contains("A placeholder stands for content the agent receives in full: copy it exactly and never treat that content as missing."));
     }
 
     #[test]
@@ -1237,17 +1107,6 @@ mod tests {
         let sent = bodies[0].to_string();
         assert!(sent.contains("the paginate() thing in src/page.rs is off by one fix pls"));
         assert!(bodies[0].get("tools").map(|t| t.as_array().map(|a| a.is_empty()).unwrap_or(true)).unwrap_or(true));
-    }
-
-    #[tokio::test]
-    async fn a_mock_model_answers_a_quality_ask_with_a_quality_bar() {
-        let reply = "Explain how you would make the scene look photorealistic, stage by stage.\nQuality bar:\n- Stage one: fundamentals; advanced moves\n- Stage two: fundamentals; advanced moves";
-        let server = MockServer::start(vec![Reply::Text(reply.into())]).await;
-        let outcome = polish_with(&client(&server.url), "test", PolishKind::Prompt, "how would u make the scene look hyper realistic", "Project directory: demo\n", Duration::from_secs(5)).await;
-        let polished = outcome.polished().expect("polished");
-        assert!(polished.contains("Quality bar:\n- Stage one: fundamentals; advanced moves\n- Stage two"), "{polished}");
-        let sent = server.bodies.lock().unwrap()[0].to_string();
-        assert!(sent.contains("Quality bar"), "the rule reaches the model");
     }
 
     #[tokio::test]

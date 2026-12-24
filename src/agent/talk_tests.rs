@@ -364,6 +364,7 @@ async fn an_approval_from_the_inbox_is_checked_again_before_it_runs() {
     assert!(press.line.contains("cannot run") && !press.ok, "{}", press.line);
     assert!(press.output.starts_with("Not run:"), "{}", press.output);
     assert!(press.note.as_deref().is_some_and(|n| n.contains("status=\"refused\"") && n.contains("do not retry")), "{:?}", press.note);
+    assert!(press.note.as_deref().is_some_and(|n| n.contains(crate::ui::DENIAL_GUIDANCE)), "{:?}", press.note);
     let held = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].clone();
     assert_eq!(held.status, "denied", "{held:?}");
     assert!(crate::daemon::held::pending(&agent.root_session_dir()).is_empty(), "resolved, not left to run later");
@@ -410,4 +411,21 @@ async fn an_approval_from_another_terminal_is_checked_again_before_it_runs() {
     let last = crate::daemon::held::list(&session).into_iter().filter(|a| a.id == id).last().unwrap();
     assert_eq!(last.status, "approved", "{last:?}");
     assert!(crate::daemon::held::pending(&session).is_empty(), "not held a second time");
+}
+
+#[tokio::test]
+async fn a_held_action_the_user_denies_tells_the_agent_not_to_seek_it_another_way() {
+    let dir = repo();
+    let root = dir.path();
+    let server = MockServer::start(vec![text("(unused)")]).await;
+    let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    agent.set_mission_goal("Ship it").unwrap();
+    let input = json!({"command": "git push origin main"});
+    agent.hold_for_user("Bash", &input, "pushing is an external action").expect("held during the mission");
+    let id = agent.state.mission.lock().unwrap().as_ref().unwrap().ext.held[0].id.clone();
+    let store = talk::store_for(root);
+    let m = talk::held_message(&store, &id).expect("the held action is a thread for the user");
+    let press = agent.press_from_user(m.id, "deny").await.unwrap();
+    let note = press.note.unwrap_or_default();
+    assert!(note.contains("status=\"denied\"") && note.contains(crate::ui::DENIAL_GUIDANCE), "{note}");
 }

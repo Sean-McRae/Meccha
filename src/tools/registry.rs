@@ -684,12 +684,10 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     }
     match decision {
         Decision::Allow => {}
-        Decision::Deny(reason) => return ToolOutcome::err(format!("Permission denied: {reason}")),
+        Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
         Decision::Ask(reason) => {
             if !ctx.interactive {
-                return ToolOutcome::err(format!(
-                    "Permission denied for {name} ({reason}): this session cannot ask the user for approval. Do not retry it; continue without it."
-                ));
+                return ToolOutcome::err(crate::ui::unattended_denial_message(name, &reason, ""));
             }
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
@@ -736,6 +734,21 @@ mod tests {
         let profile = settings.resolve(model);
         let tier = tier(profile.set.as_deref().unwrap_or("standard"));
         offered_defs(all, &profile, &tier, loaded, false, true)
+    }
+
+    /// Tools that call tools (Script, BestOf) go through `guarded_call`:
+    /// its refusals carry the same guidance as the agent loop's.
+    #[tokio::test]
+    async fn nested_refusals_say_it_is_about_the_action_not_the_tool() {
+        for (mode, path) in [(crate::config::PermissionMode::DontAsk, "Permission denied: "), (crate::config::PermissionMode::Default, "this session cannot ask the user for approval")] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = crate::tools::tests::test_context(dir.path());
+            ctx.permissions.set_mode(mode);
+            let target = dir.path().join("made.txt");
+            let out = guarded_call(&ctx, "Write", &json!({"file_path": target.display().to_string(), "content": "x"})).await;
+            assert!(out.is_error && out.output.contains(path) && out.output.contains(crate::ui::DENIAL_GUIDANCE), "{mode:?}: {}", out.output);
+            assert!(!target.exists());
+        }
     }
 
     #[test]

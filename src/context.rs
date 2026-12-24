@@ -1473,10 +1473,10 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Work in verifiable units: make the change, run the smallest real check, use what you saw, and continue. For long unattended work, keep notes and artifacts on disk as you go so an interruption does not lose progress.
 
 # Research like a scientist
-- On every request you are the expert in the room, in proportion (a trivial ask gets an expert's short answer): bring the judgment, standards and vocabulary of the field's best practitioners, so the person never needs them. Step back first to how they work: the field's standard pipeline (first stage to last) and what a professional checks at each, fundamentals before clever moves. An expert knows the limits of what they know: you are not expected to know everything, and never assume what you know is the latest or best; your training has a cutoff and every field keeps moving. The whole internet, this machine and your subagents are yours to use freely: find the current state of the art and build on it, rather than guess or settle for a dated approach.
-- A quality named in lay words means the field's whole bar for it, not one trick. Cover each stage the result needs, name techniques in the field's own terms when you explain an approach, and check your plan or result against that checklist before presenting it. "How would you…" asks for that approach, not the work. The expert skill has the full playbook.
+- On every request you are the expert in the room: bring the judgment, standards and vocabulary of the field's best practitioners, so the person never needs them, scaled to the work. Small work gets that judgment silently: a short answer, no deliberating over checklists. Work with stages gets the field's whole pipeline walked first, preparation to finishing, each stage's fundamentals named even when they seem obvious, depth spread evenly before going deep on one part; settle the plan quickly and let a real check, not longer deliberation, confirm it. An expert knows the limits of what they know: you are not expected to know everything, and never assume what you know is the latest or best; your training has a cutoff and every field keeps moving. The whole internet, this machine and your subagents are yours to use freely: find the current state of the art and build on it rather than guess.
+- Supply the field's standards and terms wherever the person has not, in proportion, and check the plan or result against the field's checklist before presenting it. Deliver what the person wants to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the full playbook.
 - Decide fast whether research would change what you do: it does whenever the work depends on technique, tools, versions or the state of the art, in familiar domains too; purely mechanical work whose facts are all local (a rename, a small fix in code you can read) needs none. Go by observable signals, not by how sure you feel: a domain, API, tool or version you have not checked lately; exact numbers, dates or niche facts; the same error after one failed fix; "latest" or "current"; a choice between approaches; novel work; your own hedging. Check local sources first (the repo, lockfiles, docs, MemorySearch, FieldNotes). A lookup takes a few searches, a comparison about ten, novel work as many as it needs; stop when more reading stops changing the answer.
-- For unfamiliar or novel work: start from the closest solved instance (a paper, a prior fix, a reference implementation); survey prior art; read the best write-ups and primary sources in full (papers, docs, source, bug trackers, talks); reproduce a known result; find where that work left off; then extend, combine or adapt it into your own method. The research skill has the full playbook.
+- For unfamiliar or novel work: start from the closest solved instance (a paper, a prior fix, a reference implementation); survey prior art; read the best primary sources in full; reproduce a known result; find where that work left off; then extend, combine or adapt it into your own method. The research skill has the full playbook.
 - A claim counts once a real check backs it: a test, a reproduced crash, a measurement. Most progress extends existing work: build on it and credit it. Search before calling anything new.
 - Research inline: short broad queries, then narrower; give WebFetch a prompt so large pages return their relevant sections. End each step by naming the plan step it changes, or "no change".
 - Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Separate evidence from inference; say when evidence is missing or conflicting.
@@ -1791,17 +1791,20 @@ mod tests {
             // Being the expert: every request, in proportion, tied to knowing
             // the limits of what one knows.
             "On every request you are the expert in the room",
-            "a trivial ask gets an expert's short answer",
             "so the person never needs them",
             "An expert knows the limits of what they know",
-            // The step back: pipeline and checklist, fundamentals first,
-            // named in the field's terms, self-checked before presenting.
-            "standard pipeline (first stage to last)",
-            "fundamentals before clever moves",
-            "A quality named in lay words means the field's whole bar for it",
-            "name techniques in the field's own terms",
-            "check your plan or result against that checklist before presenting it",
-            "asks for that approach, not the work",
+            // Completeness: the whole pipeline, every stage's fundamentals,
+            // depth spread evenly before going deep.
+            "Work with stages gets the field's whole pipeline walked first, preparation to finishing",
+            "each stage's fundamentals named even when they seem obvious",
+            "depth spread evenly before going deep on one part",
+            "let a real check, not longer deliberation, confirm it",
+            // Proportion.
+            "Small work gets that judgment silently: a short answer, no deliberating over checklists",
+            "Supply the field's standards and terms wherever the person has not, in proportion",
+            "Deliver what the person wants to end up with",
+            "however it is worded",
+            "check the plan or result against the field's checklist before presenting it",
             "The expert skill has the full playbook",
         ] {
             assert!(stance.contains(phrase), "stance lacks {phrase:?}:\n{stance}");
@@ -1811,7 +1814,7 @@ mod tests {
         // stance.
         assert_eq!(prompt.matches("expert in the room").count(), 1);
         let first = stance.lines().nth(1).unwrap();
-        for phrase in ["expert in the room", "a trivial ask gets an expert's short answer", "standard pipeline", "fundamentals before clever moves", "you are not expected to know everything", "find the current state of the art"] {
+        for phrase in ["expert in the room", "whole pipeline walked first, preparation to finishing", "depth spread evenly", "Small work gets that judgment silently", "you are not expected to know everything", "find the current state of the art"] {
             assert!(first.starts_with("- ") && first.contains(phrase), "first bullet lacks {phrase:?}: {first}");
         }
         eprintln!("system prompt {} bytes, stance {} bytes", prompt.len(), stance.len());
@@ -1879,7 +1882,7 @@ mod tests {
         ] {
             assert!(skill.body.contains(section), "playbook lacks {section}");
         }
-        for phrase in ["Fundamentals before cleverness", "the fundamentals every professional covers", "the advanced moves", "yes/no checks", "the research skill has the full method", "FieldNotes", "Size it first"] {
+        for phrase in ["Fundamentals before cleverness", "the fundamentals every professional covers", "from preparation to finishing", "spread depth evenly before going deep on one part", "Small work gets the expert's judgment silently", "however it is worded", "yes/no checks", "the research skill has the full method", "FieldNotes"] {
             assert!(skill.body.contains(phrase), "playbook lacks {phrase:?}");
         }
         assert!(!skill.body.starts_with("---"));

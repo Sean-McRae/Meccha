@@ -79,7 +79,7 @@ pub fn needed(mission: &Mission) -> Option<(String, Vec<(String, String)>)> {
 /// The rubric writer's prompt (a read-only subagent).
 pub fn prompt(mission: &Mission, criteria: &[(String, String)]) -> String {
     let mut out = format!(
-        "{MARKER} for an independent auditor of an autonomous mission. Explore the repository with your read-only tools first (the files, symbols, docs and tests involved), then write 2–4 concrete items per criterion below that an auditor can check without trusting anyone's account: each names the file, symbol, command or behaviour it is about and what must be true of it. Ground every item in what you found in the repository, not in generic advice. When a criterion asks for a quality (how the result should look, feel, perform or hold up), check it the way a demanding professional of that field would: items for the stages of the field's standard pipeline that the result involves, fundamentals first, each stated as something checkable in this artifact. Change nothing.\n\nGoal (verbatim): {}\nCriteria without a check command:\n",
+        "{MARKER} for an independent auditor of an autonomous mission. Explore the repository with your read-only tools first (the files, symbols, docs and tests involved), then write 2–4 concrete items per criterion below that an auditor can check without trusting anyone's account: each names the file, symbol, command or behaviour it is about and what must be true of it. Ground every item in what you found in the repository, not in generic advice. Check each criterion the way a demanding professional of its field would, supplying the field's standards where the criterion states none: cover the stages of the field's pipeline that the result involves, fundamentals first, each stated as something checkable in this artifact. Change nothing.\n\nGoal (verbatim): {}\nCriteria without a check command:\n",
         mission.goal.trim()
     );
     for (id, text) in criteria {
@@ -211,7 +211,7 @@ mod tests {
         assert!(text.starts_with(MARKER) && text.contains("- C1 README explains") && !text.contains("C2"), "{text}");
         // Quality criteria get the field's professional checks, still
         // grounded in the artifact.
-        assert!(text.contains("the way a demanding professional of that field would") && text.contains("checkable in this artifact"), "{text}");
+        assert!(text.contains("the way a demanding professional of its field would") && text.contains("checkable in this artifact"), "{text}");
         let items = parse("I read README.md and src/cache.rs.\n\nRUBRIC:\n- C1 | README lists --cache-dir and --no-cache | README.md\n- C9 | unknown | x\n- C1 | the flags match clap in src/cli.rs | src/cli.rs::Cli\n", &criteria);
         assert_eq!(items.len(), 2);
         assert_eq!((items[1].id.as_str(), items[1].about.as_str()), ("R2", "src/cli.rs::Cli"));

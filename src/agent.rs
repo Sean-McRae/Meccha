@@ -1810,7 +1810,7 @@ impl Agent {
                 id: id.to_string(),
                 name: name.to_string(),
                 input,
-                pre_outcome: Some(ToolOutcome::err(format!("Permission denied: {reason}"))),
+                pre_outcome: Some(ToolOutcome::err(crate::ui::rule_denial_message(&reason))),
                 context: pre_context,
                 announced: false,
                 stops_turn: false,
@@ -1852,10 +1852,7 @@ impl Agent {
                     } else {
                         ""
                     };
-                    let message = format!(
-                        "Permission denied for {label} ({reason}): this session cannot ask the user for approval.{allowed} \
-Do not retry this call or a variant that changes the same things; use an allowed alternative if one gives what you need, otherwise continue without it and mention in your final answer what was skipped."
-                    );
+                    let message = crate::ui::unattended_denial_message(&label, &reason, allowed);
                     return call(Some(ToolOutcome::err(message)), input, pre_context);
                 }
                 let notification = self
@@ -6084,6 +6081,30 @@ pub(crate) mod tests {
         }
         assert!(shown.contains("Fixing it."), "{shown}");
         assert!(!shown.contains("<function="), "{shown}");
+    }
+
+    /// A live run was refused Bash, then tried Terminal, Script and a
+    /// subagent for the same command. Every refusal now says, once, that it
+    /// is about the action, not the tool. The gate itself is unchanged.
+    #[tokio::test]
+    async fn every_refusal_in_the_loop_says_it_is_about_the_action_not_the_tool() {
+        for (mode, path) in [(PermissionMode::DontAsk, "Permission denied: "), (PermissionMode::Default, "this session cannot ask the user for approval")] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = MockServer::start(vec![
+                Reply::Tool { name: "Write".into(), input: json!({"file_path": dir.path().join("made.txt").display().to_string(), "content": "x"}) },
+                Reply::Text("Done.".into()),
+            ])
+            .await;
+            let _bind = crate::mock_server::PORT_LOCK.read().await;
+            let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+            runtime.permissions.set_mode(mode);
+            let mut agent = test_agent(runtime.clone(), dir.path(), &format!("refusal-{}", uuid::Uuid::new_v4().simple()));
+            let _ = agent.run_turn("Write the file.", &None).await;
+            assert!(!dir.path().join("made.txt").exists(), "{mode:?}: the gate still holds");
+            let sent = server.bodies.lock().unwrap()[1].to_string();
+            assert!(sent.contains(path) && sent.contains(crate::ui::DENIAL_GUIDANCE), "{mode:?}: {sent}");
+            assert_eq!(sent.matches(crate::ui::DENIAL_GUIDANCE).count(), 1, "said once");
+        }
     }
 
     #[test]

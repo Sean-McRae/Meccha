@@ -600,31 +600,17 @@ never a guess.
   inflated, and so is one that adds headings or turns a small ask into a
   list. "Better" means better at what already exists: a vague ask never
   becomes licence for new features.
-- A quality named in lay words, with no technique named ("hyper realistic",
-  "professional", "scary": how the result should look, feel, perform or
-  hold up) is translated into the field's own quality bar. After the ask
-  comes a `Quality bar:` block with one line per stage of the field's
-  standard pipeline that the request involves, first stage to last, sized
-  by the work (two or three lines for a small piece of work, never padded
-  with stages that do not apply): the fundamentals every
-  professional covers there, then the advanced moves, in the field's
-  terms. The model infers the field; the prompt names none and lists no
-  trigger words. The block is left out when the message already names its
-  techniques, the work is mechanical or has one obvious right answer, or
-  it asks for no quality. It has its own limits, so it never loosens the
-  size rules for the rest: at most 8 stage lines (more are cut), and a
-  stage line over 30 words drops the block while the translation is kept
-  (`split_quality_bar`, `QUALITY_BAR_*`). The answer gets 600 more tokens
-  of room for it, and the `<original_message>` note tells the agent a
-  quality bar adds no work: meet the lines that apply, in proportion. A
-  well-formed prompt skips polish (`looks_clean`), so the agent's own
-  expert stance is what covers it. Live trigger: "how would you build a hyper realistic
-  snow globe" got clever late-stage tricks (IOR, caustics, AgX) and none of
-  the fundamentals (bevels, PBR, particles, depth of field, bloom).
-- The kind of message is kept: a question stays a question. Two live runs
-  turned "how would you…" into "Design and build…" and "Redesign the
-  landing page…", and the agent then spent its whole turn building or
-  hunting for files instead of answering.
+- The outcome the person wants to end up with (an answer, an approach, a
+  decision, a change, a finished thing) is kept, read from the whole
+  message and its context however it is worded: polish only makes the
+  wording clearer. Two live runs had turned a request for an approach into
+  an order to build ("Design and build…", "Redesign the landing page…"), and
+  the agent spent its turn building or hunting for files instead of
+  answering. Supplying the field's standards is the agent's job (the expert
+  stance below), not polish's: an experiment that added a per-stage
+  checklist block to polished prompts made a deliberating model 3–15×
+  slower (a two-paragraph story went from 11 s to 157 s) without better
+  answers, and was removed.
 - Skipped without a model call: slash commands, `!` and `#` lines, short
   replies (`yes`, `continue`, `2`), messages that are already well formed
   and specific (`looks_clean`), and messages over 12,000 characters. Vague
@@ -1299,29 +1285,37 @@ The system prompt's `# Research like a scientist` section (about 3.2 KB,
 in the cached prefix; `context::tests` holds it to 3,250 bytes and the bare
 default prompt to 17,500) makes being the field's expert the agent's
 identity on every request, and research its normal way of closing gaps, in
-proportion. Its first bullet alone carries the expert identity, the step
-back and the research stance, because small model tiers condense the
-section to that bullet:
+proportion. Its first bullet alone carries the expert identity, the whole-pipeline
+walk, proportion and the research stance, because small model tiers
+condense the section to that bullet (`models::tier::apply_to_prompt`); the
+heading is unchanged so the tier table still finds it:
 
 - On every request the agent is the expert in the room: it brings the
   judgment, standards and vocabulary of the field's best practitioners, so
-  the person never needs to know them. Proportion governs how much shows: a
-  trivial ask gets an expert's short answer. There is no gate on "craft"
-  work and no list of fields; the model infers the field.
+  the person never needs to know them. There is no gate on "craft" work, no
+  list of fields and no trigger phrasing; the model infers the field.
+- Completeness before depth (step-back prompting, generated knowledge,
+  Plan-and-Solve): first walk the field's whole pipeline from preparation to
+  finishing, name each stage's fundamentals even when they seem obvious, and
+  spread depth evenly before going deep on one part. The owner's trigger
+  was an answer that opened with one clever insight and skipped whole
+  stages.
+- Proportion is explicit, thinking included: small work gets that judgment
+  silently, a short answer and no checklist deliberation; the plan is
+  settled quickly and a real check, not longer deliberation, confirms it
+  (reasoning models overthink easy work, 2412.21187; a live python ask
+  spent 19k thinking tokens without a tool call).
 - An expert knows the limits of what they know, which ties the identity to
   research: gaps are normal; the internet, the machine and subagents close
   them. Never guess or settle for a shallower approach because something is
   unfamiliar.
-- Step back first (step-back prompting, generated knowledge, Plan-and-Solve):
-  recall how the field's best practitioners do this, as its standard
-  pipeline from first stage to last and what a professional checks at each,
-  fundamentals before clever moves. A quality named in lay words means the
-  field's whole bar for it, not one trick. Cover each stage the result
-  needs, name techniques in the field's own terms when explaining an
-  approach, and check the plan or result against that checklist before
-  presenting it (TICK/STICK, Self-Refine). "How would you…" asks for the
-  approach, not the work. No persona block: expert personas alone do not
-  raise accuracy; the generated, task-specific pipeline and checklist do.
+- The second bullet: supply the field's standards and terms wherever the
+  person has not, in proportion, and check the plan or result against the field's checklist before
+  presenting it (TICK/STICK, Self-Refine). Deliver what the person wants to
+  end up with (an answer, an approach, a decision, a change, a finished
+  thing), read from the whole message however it is worded. No persona
+  block: expert personas alone do not raise accuracy; the generated,
+  task-specific pipeline and checklist do.
 - Decide fast. Familiar, small or local work needs no research. Triggers are
   observable signals, not felt confidence: an unfamiliar domain, API, tool or
   version; exact numbers, dates or niche facts; the same error after one
@@ -1355,28 +1349,48 @@ FieldNotes. The security auditor starts from seeds: advisories, past bugs
 and their fix commits, sibling code paths. Sources and ranking:
 `~/src-ref/wave3/researcher.md`; for the expert stance,
 `~/src-ref/wave3/expert-craft.md`. The hidden mission rubric
-(`autonomy::rubric`) checks a quality criterion the way a demanding
-professional of the field would: items for the stages of its standard
-pipeline that the result involves, fundamentals first, each checkable in
-the artifact.
+(`autonomy::rubric`) checks each criterion the way a demanding
+professional of its field would, supplying the field's standards where the
+criterion states none: the stages of its pipeline that the result involves,
+fundamentals first, each checkable in the artifact.
+
+### Refusals
+
+Every refusal of a tool call ends with one shared sentence
+(`ui::DENIAL_GUIDANCE`): it is the user's decision about the action, not
+about the tool, the same check applies whichever tool, script or agent
+attempts it (true by construction: Script and BestOf go through
+`guarded_call`, Terminal is checked as Bash, subagents never widen the
+parent's mode), so the agent does not probe for another route; it continues with what is allowed, delivers
+the result, and says plainly what could not be run or checked. That covers
+a deny rule or `dontAsk` (`ui::rule_denial_message`), a session that cannot
+ask (`ui::unattended_denial_message`, still naming what runs without
+approval), the user's no in the dialog (`ui::denial_message`), the same
+paths inside Script and BestOf (`tools::registry::guarded_call`), and held
+actions the user denies or that fail their re-check (daemon and talk). It
+is text only: no gate, detector or retry limit was added, and what is
+permitted is unchanged. Live trigger: a run refused Bash tried Terminal,
+Script and a subagent for the same command and used up its turn.
 
 ### Expert playbook
 
 The `expert` skill ships in the binary (`src/skills/expert.md`, listed as
 `- expert (built in): …`, replaced by any skill file named `expert`) and
 holds the fuller method so the system prompt stays small: read the ask as
-the expert would (field, deliverable, likeliest reading, each quality word
-translated into what the field checks; a question keeps its kind), step back
-to the field's pipeline (stages in order; fundamentals, then advanced
-moves; fundamentals before cleverness), write the professional checklist
+the expert would (field, deliverable, likeliest reading, the field's
+standards supplied where none are stated, the outcome the person wants
+however it is worded), walk the field's whole pipeline (preparation to
+finishing; fundamentals, then advanced moves; every stage's fundamentals
+named, depth spread evenly before going deep), write the professional checklist
 (yes/no checks a demanding reviewer would apply, plus the field's known
 failure modes; a few for a small job, GoalUpdate criteria for long work),
 close the gaps (research the stages that depend on current tools or
 practice, find reference work and what makes it good, FieldNotes), build
 stage by stage from a cheap version, check against the checklist and once
 as the field's harshest critic, and present like an expert (result first,
-techniques by their field terms, one line per stage for "how would you",
-what would raise the bar further). It names no field.
+techniques by their field terms, one line per stage when the person wants
+an approach, what would raise the bar further). Small work gets the
+judgment silently. It names no field.
 
 ### Research playbook
 
