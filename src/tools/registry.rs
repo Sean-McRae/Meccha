@@ -676,7 +676,7 @@ pub fn offered_defs(
         }
         out.push(def);
     }
-    if !catalog.is_empty() {
+    if !catalog.is_empty() && !tier.core_tools {
         if let Some(search) = out.iter_mut().find(|d| d.name == "ToolSearch") {
             if tier.catalog_names_only {
                 search.description.push_str("\n\nDeferred tools (load with select:Name, then call them): ");
@@ -688,6 +688,14 @@ pub fn offered_defs(
         }
     }
     out
+}
+
+/// Everything that waits behind ToolSearch, one line each.
+pub fn waiting(ctx: &ToolContext) -> String {
+    let profile = profile_for(settings(ctx), &ctx.runtime.provider.models, &ctx.runtime.model);
+    let all = catalog(ctx);
+    let mcp_tools = all.iter().filter(|d| d.name.starts_with("mcp__")).count();
+    all.iter().filter(|d| profile.deferred(d, &ctx.runtime.plan.tier.spec, mcp_tools)).map(|d| format!("- {} — {}", d.name, catalog_line(d))).collect::<Vec<_>>().join("\n")
 }
 
 /// Everything ToolSearch can find for this agent: the native tools its
@@ -935,6 +943,16 @@ mod tests {
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
         let blind = offered_defs(defs(), &settings.resolve("any-model"), &tier("minimal"), &HashSet::new(), false, false);
         assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
+    }
+
+    #[test]
+    fn the_core_set_is_seven_short_tools_and_the_list_comes_when_asked() {
+        let settings: ToolSettings = serde_json::from_value(json!({"defaultSet": "core"})).unwrap();
+        let offered = offered_defs(defs(), &settings.resolve("any-model"), &tier("core"), &HashSet::new(), false, true);
+        let mut names: Vec<&str> = offered.iter().map(|d| d.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Bash", "Edit", "Read", "ToolSearch", "WebFetch", "WebSearch", "Write"]);
+        assert!(serde_json::to_string(&offered).unwrap().len() < 4_500);
     }
 
     #[test]

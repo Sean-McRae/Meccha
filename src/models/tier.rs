@@ -44,11 +44,25 @@ pub struct TierSpec {
     pub bare_schemas: bool,
     /// ToolSearch's catalog of deferred tools lists names only.
     pub catalog_names_only: bool,
+    /// The kept tools go out as `assets/core_tools.json` words them, and what
+    /// else there is is listed when ToolSearch is asked, not up front.
+    pub core_tools: bool,
+}
+
+fn core_tool(name: &str) -> Option<ToolDef> {
+    static CORE: std::sync::LazyLock<Vec<ToolDef>> = std::sync::LazyLock::new(|| {
+        let defs: Vec<Value> = serde_json::from_str(include_str!("../../assets/core_tools.json")).expect("core_tools.json");
+        defs.iter().map(|d| ToolDef::new(d["name"].as_str().unwrap_or(""), d["description"].as_str().unwrap_or(""), d["input_schema"].clone())).collect()
+    });
+    CORE.iter().find(|d| d.name == name).cloned()
 }
 
 impl TierSpec {
     /// A tool as this tier sends it.
     pub fn shape(&self, mut def: ToolDef) -> ToolDef {
+        if let Some(core) = self.core_tools.then(|| core_tool(&def.name)).flatten() {
+            return core;
+        }
         if self.short_descriptions {
             def.description = first_sentence(&def.description);
         }

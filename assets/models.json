@@ -290,6 +290,22 @@
       "short_descriptions": true,
       "bare_schemas": true,
       "catalog_names_only": true
+    },
+    {
+      "name": "core",
+      "manual": true,
+      "defer_extensions": true,
+      "mcp_catalog_over": 0,
+      "keep_tools": ["Bash", "Read", "Write", "Edit", "WebSearch", "WebFetch", "ToolSearch"],
+      "keep_only": true,
+      "defer_tools": [],
+      "defer_over_tokens": null,
+      "drop_sections": ["Available subagents (Agent tool)", "Automatic review", "Available skills", "Project commands"],
+      "condense_sections": [],
+      "short_descriptions": false,
+      "bare_schemas": false,
+      "catalog_names_only": false,
+      "core_tools": true
     }
   ],
   "servers": [
