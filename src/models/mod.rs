@@ -528,6 +528,15 @@ impl Registry {
         });
     }
 
+    /// Send again what was refused for a reason that may have been another.
+    pub fn allow(&self, field: &str, model: &str) {
+        self.learned.lock().unwrap().rejected.remove(field);
+        let field = field.to_string();
+        self.observe(model, move |e| {
+            e.rejected_fields.remove(&field);
+        });
+    }
+
     /// Leave these signed thinking blocks out from now on. False when all
     /// of them already were.
     pub fn drop_thinking(&self, signatures: Vec<String>) -> bool {

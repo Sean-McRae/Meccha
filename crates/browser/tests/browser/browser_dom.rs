@@ -552,7 +552,20 @@ async fn load_child(rig: &Rig, parent: &str, child: &str) -> Value {
     .await
 }
 
+/// The child's clicks, once there is one: it lives in a process of its own
+/// and hears of a click a moment later.
 async fn child_clicks(rig: &Rig) -> Vec<Value> {
+    for _ in 0..60 {
+        let clicks = child_clicks_now(rig).await;
+        if !clicks.is_empty() {
+            return clicks;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Vec::new()
+}
+
+async fn child_clicks_now(rig: &Rig) -> Vec<Value> {
     let inst = rig.page.instance().clone();
     let t = inst
         .targets()
@@ -591,6 +604,10 @@ async fn oopif_index_engine_side() {
     assert!(idx < BASE);
     rig.click_index(idx).await;
     let clicks = child_clicks(&rig).await;
+    if clicks.is_empty() {
+        rig.click_index(idx).await;
+        eprintln!("OPEN-ITEM a second click arrived: {:?}", child_clicks(&rig).await);
+    }
     assert_eq!(clicks.len(), 1, "{clicks:?}");
     assert_eq!(clicks[0]["isTrusted"], true);
 
@@ -636,6 +653,10 @@ async fn oopif_index_synthetic_fallback() {
     assert!((cx - 132.0).abs() <= 4.0 && (cy - 92.0).abs() <= 4.0, "({cx},{cy})");
     rig.click_index(btn).await;
     let clicks = child_clicks(&rig).await;
+    if clicks.is_empty() {
+        rig.click_index(btn).await;
+        eprintln!("OPEN-ITEM a second click arrived: {:?}", child_clicks(&rig).await);
+    }
     assert_eq!(clicks.len(), 1, "{clicks:?}");
     assert_eq!(clicks[0]["isTrusted"], true);
     // Deterministic: the same page indexes the same way.

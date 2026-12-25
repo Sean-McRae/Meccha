@@ -1812,6 +1812,9 @@ fn daemon_status_text(status: &Value, color: bool) -> String {
             if m["held"].as_u64().unwrap_or(0) > 0 {
                 detail = format!("{} held for you · {detail}", m["held"]);
             }
+            if let Some(now) = m["now"].as_str().filter(|n| !n.is_empty()) {
+                detail = if detail.is_empty() { now.to_string() } else { format!("{detail} · {now}") };
+            }
             vec![
                 m["id"].as_str().unwrap_or("").chars().take(8).collect(),
                 mission_status(m, color),
