@@ -12,8 +12,12 @@ pub use meccha_things::reads;
 /// made it, so each is held to the rules for a Read of it.
 fn guarded(ctx: &ToolContext) -> Options {
     let permissions = ctx.permissions.clone();
+    let (cwd, real) = (ctx.cwd.clone(), ctx.cwd.canonicalize().unwrap_or_else(|_| ctx.cwd.clone()));
     let may_open = move |path: &Path| {
-        !super::fs_tools::blocked_secret_file(path) && matches!(permissions.check("Read", &serde_json::json!({"file_path": path})), crate::permissions::Decision::Allow)
+        // Rules are written from the working folder, which may itself be reached through a link.
+        let inside = path.strip_prefix(&real).ok().filter(|_| real != cwd);
+        let allowed = |file: &Path| matches!(permissions.check("Read", &serde_json::json!({"file_path": file})), crate::permissions::Decision::Allow);
+        !super::fs_tools::blocked_secret_file(path) && allowed(path) && inside.is_none_or(|rest| allowed(rest) && allowed(&cwd.join(rest)))
     };
     Options { within: Some(ctx.cwd.clone()), may_open: Some(std::sync::Arc::new(may_open)), ..Options::default() }
 }
@@ -149,6 +153,8 @@ mod tests {
     async fn reading_a_3d_file_measures_and_shows_it_and_the_judge_sees_it_too() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::tools::tests::test_context(dir.path());
+        // File times are coarser than the clock.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.path().join("crate.glb"), glb(2.0)).unwrap();
         let call = json!({"file_path": dir.path().join("crate.glb")});
         let read = crate::tools::execute_tool(&ctx, "Read", &call).await;
@@ -215,15 +221,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap().join("work");
         std::fs::create_dir_all(cwd.join("private")).unwrap();
+        // The working folder may itself be reached through a link.
+        #[cfg(unix)]
+        let cwd = {
+            std::os::unix::fs::symlink(&cwd, dir.path().join("linked")).unwrap();
+            dir.path().join("linked")
+        };
         let mut ctx = crate::tools::tests::test_context(&cwd);
         let rules = crate::context::PermissionsSettings { deny: vec!["Read(private/**)".into()], ask: vec!["Read(asked.mtl)".into()], ..Default::default() };
         ctx.permissions = std::sync::Arc::new(crate::permissions::PermissionEngine::new(cwd.clone(), vec![], crate::config::PermissionMode::Default, false, &rules, &[], &[]));
         for at in ["fine.mtl", "asked.mtl", ".env", "private/a.mtl", "../secret.mtl"] {
-            std::fs::write(cwd.join(at), "newmtl hidden\nKd 1 0 0\n").unwrap();
+            std::fs::write(cwd.canonicalize().unwrap().join(at), "newmtl hidden\nKd 1 0 0\n").unwrap();
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(cwd.join("private/a.mtl"), cwd.join("link.mtl")).unwrap();
-        let outside = cwd.join("../secret.mtl").canonicalize().unwrap().display().to_string();
+        let outside = dir.path().join("secret.mtl").canonicalize().unwrap().display().to_string();
         let mut cases = vec![("fine.mtl", None), ("private/a.mtl", Some("not allowed")), ("./x/../private/a.mtl", Some("not allowed")), ("asked.mtl", Some("not allowed")), (".env", Some("not allowed")), ("../secret.mtl", Some("lies outside")), (&outside, Some("lies outside"))];
         if cfg!(unix) {
             cases.push(("link.mtl", Some("not allowed")));

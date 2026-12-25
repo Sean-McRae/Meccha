@@ -394,8 +394,12 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
     if !versions.is_empty() {
         out.push_str(&format!("Toolchains: {}\n", versions.join(" · ")));
     }
-    let machine = machine();
+    let mut machine = machine();
     if !machine.is_empty() {
+        // Found out by a program that failed, each of these costs a step.
+        if gpu.is_none() && cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
+            machine.push_str(", no screen, no graphics card");
+        }
         out.push_str(&format!("Machine: {machine}\n"));
     }
     if let Some(gpu) = gpu {

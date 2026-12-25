@@ -922,14 +922,14 @@ mod tests {
         let settings = ToolSettings::default();
         let offered = offer(defs(), &settings, "any-model", &HashSet::new());
         let names: Vec<&str> = offered.iter().map(|d| d.name.as_str()).collect();
-        for core in ["Read", "Edit", "Bash", "MultiEdit", "NotebookEdit", "TaskCreate", "ToolSearch"] {
+        for core in ["Read", "Edit", "Bash", "MultiEdit", "TodoWrite", "FieldNotes", "Wait", "ToolSearch"] {
             assert!(names.contains(&core), "{core} missing from {names:?}");
         }
-        for ext in ["Terminal", "Monitor", "Script", "Repl", "ContextStatus", "Computer"] {
+        for ext in ["Terminal", "Monitor", "Script", "Repl", "ContextStatus", "Computer", "NotebookEdit", "TaskCreate", "CodeMap"] {
             assert!(!names.contains(&ext), "{ext} should be deferred");
         }
         let search = offered.iter().find(|d| d.name == "ToolSearch").unwrap();
-        assert!(search.description.contains("Terminal — interactive PTY"), "{}", search.description);
+        assert!(search.description.contains("Terminal — interactive PTY") && search.description.contains("NotebookEdit — "), "{}", search.description);
         // Opt-in tools are not even listed until turned on.
         assert!(!search.description.contains("Computer"), "{}", search.description);
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
@@ -1074,7 +1074,7 @@ mod tests {
         let (roomy_tier, roomy) = names(&default, 400_000);
         let (tiny_tier, tiny) = names(&default, 8_000);
         assert_eq!((roomy_tier.as_str(), tiny_tier.as_str()), ("standard", "minimal"));
-        assert!(roomy.iter().any(|n| n == "TaskCreate") && !tiny.iter().any(|n| n == "TaskCreate"), "{tiny:?}");
+        assert!(roomy.iter().any(|n| n == "MultiEdit") && !tiny.iter().any(|n| n == "MultiEdit"), "{tiny:?}");
         assert!(["Read", "Bash", "Edit", "ToolSearch"].iter().all(|n| tiny.iter().any(|t| t == n)), "{tiny:?}");
         let chosen = ToolSettings { base: ToolProfile { default_set: Some("standard".into()), ..ToolProfile::default() }, ..ToolSettings::default() };
         assert_eq!(names(&chosen, 8_000), ("standard".to_string(), roomy));

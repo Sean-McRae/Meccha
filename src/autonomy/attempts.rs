@@ -67,7 +67,8 @@ pub struct AttemptSummary {
     pub criteria: Vec<String>,
     pub started: String,
     pub ended: String,
-    /// `check` (a refused GoalUpdate), `audit` or `team`.
+    /// `check` (a refused GoalUpdate), `audit`, `team` or `stall` (the same
+    /// goals stayed open however often it went on).
     pub trigger: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
@@ -184,6 +185,27 @@ pub fn close(mission: &mut Mission, checks: &[CheckRun], criteria: Vec<String>, 
     if !checks.iter().any(|c| !c.passed && c.skipped.is_empty()) {
         return None;
     }
+    let id = end(mission, checks, criteria, claim, trigger, failure_text(checks), tokens_now);
+    mission.ext.record("attempt", "harness", &format!("attempt {id} closed: a check failed after the done claim ({trigger})"));
+    Some(id)
+}
+
+/// Close the open attempt because it no longer moves: what it last said is
+/// its approach when it gave none.
+pub fn close_stalled(mission: &mut Mission, claim: &str, tokens_now: u64) -> String {
+    let open: Vec<String> = mission.open_criteria().iter().map(|c| c.id.clone()).collect();
+    let checks: Vec<CheckRun> = mission.measured.checks.iter().filter(|c| !c.sealed && open.iter().any(|id| c.label.split_whitespace().next() == Some(id))).cloned().collect();
+    let why = if open.is_empty() { "nothing more got done".to_string() } else { format!("{} stayed open however often it went on", open.join(", ")) };
+    let why = match mission.measured.last_failure() {
+        Some(said) => format!("{why}; the last failure said: {said}"),
+        None => why,
+    };
+    let id = end(mission, &checks, open, claim, "stall", why, tokens_now);
+    mission.ext.record("attempt", "harness", &format!("attempt {id} closed: it got no further"));
+    id
+}
+
+fn end(mission: &mut Mission, checks: &[CheckRun], criteria: Vec<String>, claim: &str, trigger: &str, failure: String, tokens_now: u64) -> String {
     let open = mission.autonomy.open_attempt.take().unwrap_or_else(|| AttemptStart::begin(mission, tokens_now));
     let ended = now_iso();
     let files: Vec<String> = mission.measured.files_changed.iter().filter(|f| open.files.binary_search(f).is_err()).take(40).cloned().collect();
@@ -199,7 +221,7 @@ pub fn close(mission: &mut Mission, checks: &[CheckRun], criteria: Vec<String>, 
         untried: open.untried,
         files,
         checks: checks.iter().take(8).map(|c| CheckRun { excerpt: crate::evidence::tail_excerpt(&c.excerpt, 400), ..c.clone() }).collect(),
-        failure: failure_text(checks),
+        failure,
         tokens: tokens_now.saturating_sub(open.tokens),
         wall_secs: super::secs_between(&open.started, &ended).unwrap_or(0).max(0) as u64,
     };
@@ -210,8 +232,63 @@ pub fn close(mission: &mut Mission, checks: &[CheckRun], criteria: Vec<String>, 
         mission.autonomy.attempts.drain(..skip);
     }
     mission.autonomy.open_attempt = Some(AttemptStart::begin(mission, tokens_now));
-    mission.ext.record("attempt", "harness", &format!("attempt {id} closed: a check failed after the done claim ({trigger})"));
-    Some(id)
+    id
+}
+
+/// The version of the workspace with the most goals proven, kept as a
+/// snapshot the `Checkpoint` tool can restore.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Best {
+    /// The snapshot's name; empty where none could be taken.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub proven: usize,
+    /// Tests seen passing, over all test commands.
+    #[serde(default)]
+    pub tests: u64,
+}
+
+impl Best {
+    pub fn line(&self, mission: &Mission) -> String {
+        if self.name.is_empty() {
+            return String::new();
+        }
+        if self.proven == 0 && self.tests == 0 {
+            return format!("The version from before the later tries is kept as snapshot `{}`; Checkpoint (ToolSearch loads it) with action restore puts it back.", self.name);
+        }
+        format!("The best version so far ({} of {} goals proven) is kept as snapshot `{}`; Checkpoint (ToolSearch loads it) with action restore puts it back.", self.proven, mission.criteria.len(), self.name)
+    }
+}
+
+/// The message that begins again after an attempt that got no further.
+pub fn afresh_prompt(mission: &Mission, closed: &str, k: usize) -> String {
+    let mut out = format!(
+        "<attempt_closed>\nAttempt {closed} got no further: the same goals stayed open each time it went on. The next attempt starts now, from the ledger and the workspace as they are, not from the previous attempt's reasoning.\nWhat was tried (observed parts are Meccha's; claimed parts are the agent's own account):\n"
+    );
+    for line in ground_lines(mission, k.max(1)) {
+        out.push_str(&format!("- {line}\n"));
+    }
+    out.push_str("Work out first why these did not get there, and what they all took for granted. Then take an approach none of them tried, and record its hypothesis and approach with GoalUpdate `attempt`.\n");
+    if let Some(best) = mission.autonomy.best.as_ref().map(|b| b.line(mission)).filter(|l| !l.is_empty()) {
+        out.push_str(&format!("{best} Never leave the work worse than that.\n"));
+    }
+    out.push_str("If something left truly takes the user (permission, credentials, money, a decision that cannot be undone), ask exactly that with AskUserQuestion, reversible false, and go on with the rest.\n</attempt_closed>");
+    out
+}
+
+/// The last message of a turn in which no attempt got there: hand over the
+/// best version and say honestly how far it is.
+pub fn hand_over_prompt(mission: &Mission, k: usize) -> String {
+    let mut out = String::from("<hand_over>\nSeveral different attempts got no further. End here, honestly.\nWhat was tried:\n");
+    for line in ground_lines(mission, k.max(1)) {
+        out.push_str(&format!("- {line}\n"));
+    }
+    if let Some(best) = mission.autonomy.best.as_ref().map(|b| b.line(mission)).filter(|l| !l.is_empty()) {
+        out.push_str(&format!("{best} If the workspace is worse than that now, put it back.\n"));
+    }
+    out.push_str("Then tell the user in plain words what works and where it is, what does not, what was tried and why it failed, and what would get it further. Claim nothing you did not see.\n</hand_over>");
+    out
 }
 
 /// The `k` summaries most worth carrying: closest to passing first, then
