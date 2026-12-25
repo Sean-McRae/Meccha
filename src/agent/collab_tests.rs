@@ -95,6 +95,8 @@ fn steward_with(dir: &Path, url: &str, set: impl FnOnce(&mut Runtime)) -> Agent 
         Vec::new(),
     );
     agent.max_turns = 14;
+    // The clock of a test says nothing about the work.
+    agent.work_took = Some(std::time::Duration::from_secs(3_600));
     agent
 }
 
@@ -227,6 +229,7 @@ async fn a_reviewers_confirmed_finding_sends_the_task_back_and_the_next_attempt_
         ],
     );
     let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), contract: Some(false), ..Default::default() });
+    super::org_tests::started_by_the_person(&agent, "Write the alpha file", "organized");
     let _ = agent.run_turn("Write the alpha file", &None).await;
     let r = results(&agent);
     let first = r.iter().find(|(t, _)| t.contains("T1 re-queued · review:")).map(|(t, _)| t.clone()).expect("the first run was sent back");
@@ -275,6 +278,7 @@ async fn investigations_get_one_falsification_round_decided_by_the_checks_meccha
         ],
     );
     let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), contract: Some(false), ..Default::default() });
+    super::org_tests::started_by_the_person(&agent, "Find why parsing is slow", "organized");
     agent.max_turns = 4;
     let _ = agent.run_turn("Find why parsing is slow", &None).await;
     let r = results(&agent);
@@ -317,6 +321,7 @@ async fn a_question_nothing_can_run_is_answered_by_aggregating_independent_draft
         ],
     );
     let mut agent = steward(dir.path(), &server.url, crate::org::OrgSettings { maintenance: Some(false), contract: Some(false), ..Default::default() });
+    super::org_tests::started_by_the_person(&agent, "Speed up the build", "organized");
     agent.max_turns = 4;
     let _ = agent.run_turn("Speed up the build", &None).await;
     let out = results(&agent).into_iter().find(|(t, _)| t.contains("Aggregated from")).map(|(t, _)| t).expect("an answer");
@@ -404,6 +409,7 @@ async fn measured_results_of_lines_become_rating_games_that_outweigh_the_judges(
     ])
     .await;
     let mut agent = steward(root, &server.url, crate::org::OrgSettings { maintenance: Some(false), ..Default::default() });
+    super::org_tests::started_by_the_person(&agent, "Raise the score", "discovery");
     agent.max_turns = 9;
     let _ = agent.run_turn("Raise the score", &None).await;
     let r = results(&agent);
@@ -460,7 +466,12 @@ impl crate::ui::Prompter for NoDialogs {
 
 /// A steward with a person at the prompt.
 fn attended(dir: &Path, url: &str) -> Agent {
+    attended_with(dir, url, |_| {})
+}
+
+fn attended_with(dir: &Path, url: &str, set: impl FnOnce(&mut Runtime)) -> Agent {
     let mut agent = steward_with(dir, url, |rt| {
+        set(rt);
         rt.auto_verify = true;
         rt.interactive = true;
         rt.unattended = false;
@@ -542,52 +553,6 @@ async fn a_review_beside_the_prompt_never_opens_a_dialog() {
     assert!(!crate::tools::registry::has_notices(&agent.session_id));
 }
 
-/// Work done after written rules is tried by somebody who knows only the
-/// request and the rules; what it finds goes back to the maker, once.
-#[tokio::test]
-async fn work_after_written_rules_is_tried_by_a_helper_that_works_alone() {
-    let dir = repo(&[("rules.txt", "Names have capitals.\n"), ("list.csv", "ann\nbob\n")]);
-    let list = dir.path().join("list.csv");
-    let root = crate::memory::project_root(dir.path());
-    crate::memory::registers::dead_end(&root, "cleaning list.csv by the rules in rules.txt", "the maker's own thoughts", &[], "main", crate::memory::Trust::Trusted).unwrap();
-    let write = |text: &str| tool("Write", json!({"file_path": list, "content": text}));
-    let run = |found: &str| {
-        let (found, dir, list) = (found.to_string(), dir.path().to_path_buf(), list.clone());
-        let maker = vec![
-            tool("Read", json!({"file_path": dir.join("rules.txt")})),
-            tool("Read", json!({"file_path": list})),
-            write("Ann\nbob\n"),
-            text("The list is clean."),
-            write("Ann\nBob\n"),
-            text("Clean now, Bob too."),
-        ];
-        let helper = vec![maker[0].clone(), maker[1].clone(), text(&found)];
-        async move {
-            let server = MockServer::start(vec![]).await;
-            let seen = route(&server, vec![("You are the steward under test.", maker), ("Leave the work closed until step 3", helper)]);
-            let mut agent = steward_with(&dir, &server.url, |rt| {
-                rt.auto_verify = true;
-                rt.app_config.finish_check = Some(true);
-            });
-            let turn = agent.run_turn("Clean list.csv the way the rules say", &None).await;
-            (turn.result, bodies_for(&seen, "Leave the work closed until step 3"), bodies_for(&seen, "You are the steward under test."))
-        }
-    };
-    let (result, helper, maker) = run("\"Names have capitals\": bob came out as bob, not Bob.").await;
-    assert_eq!(result, "Clean now, Bob too.");
-    assert_eq!(helper.len(), 3, "one try in a turn");
-    assert!(helper[0].contains("Clean list.csv the way the rules say") && helper[0].contains("rules.txt word by word"), "{}", helper[0]);
-    for told in ["the maker's own thoughts", crate::memory::pointers::HEADING, "Persistent memory for this agent", "\"MemorySearch\"", "The list is clean."] {
-        assert!(!helper[0].contains(told), "it works alone, and was told {told}");
-    }
-    assert!(maker.last().unwrap().contains("bob came out as bob, not Bob"));
-
-    // Nothing found: the answer stands and nobody is asked again.
-    git(dir.path(), &["checkout", "-q", "list.csv"]);
-    let (result, helper, maker) = run("All cases come out as the words say.").await;
-    assert_eq!((result.as_str(), helper.len(), maker.len()), ("The list is clean.", 3, 4));
-}
-
 /// Figures in an answer that nothing showed go back once, and the person is
 /// told of those that stay.
 #[tokio::test]
@@ -599,7 +564,7 @@ async fn figures_from_nowhere_are_asked_about_once_and_named_if_they_stay() {
             let server = MockServer::start(vec![]).await;
             let mut all = vec![tool("Read", json!({"file_path": dir.join("trips.csv")}))];
             all.extend(replies);
-            let seen = route(&server, vec![("You are the steward under test.", all)]);
+            let seen = route(&server, vec![("You are the steward under test.", all), ("a colleague had it checked", vec![text("{\"gets\": \"Y\"}")])]);
             let mut agent = steward_with(&dir, &server.url, |rt| rt.app_config.finish_check = Some(true));
             let turn = agent.run_turn("How many trips are there?", &None).await;
             (turn.result, bodies_for(&seen, "You are the steward under test."))
@@ -614,4 +579,330 @@ async fn figures_from_nowhere_are_asked_about_once_and_named_if_they_stay() {
     assert_eq!(bodies.len(), 3);
     let (result, bodies) = play(vec![text("There are 2 trips.")]).await;
     assert_eq!((result.as_str(), bodies.len()), ("There are 2 trips.", 2));
+}
+
+/// Whatever sends word back about an answer, the person gets the answer: the
+/// one that was there, or the one put right, and never what the model said
+/// to whoever checked.
+#[tokio::test]
+async fn a_reply_to_a_check_never_takes_the_place_of_the_answer() {
+    const REPORT: &str = "Six findings about the 1000 trips.\n\n1. Any order can be read by its number.\n2. The template runs what is typed into it.\n3. The price of an order is taken from the browser.";
+    const ASIDE: &str = "OK on the numbers: they agree with mine. The full answer above is unchanged.";
+    let checks: &[(&str, &str)] = &[
+        ("witness", "<what_happened>"),
+        ("unseen", "never worked out at all: 1000."),
+        ("apart", crate::apart::OPEN),
+        ("judge", crate::judge::OPEN),
+        ("hook", "<stop_hook_feedback>"),
+    ];
+    for (check, mark) in checks {
+        // What the model says after the check, what somebody asked about it
+        // says, and what the person gets.
+        let right = REPORT.replace("Six", "Five");
+        let fixed = "Fixed: the third now has a cure too.";
+        let cases = [
+            (ASIDE, "{\"gets\": \"X\"}", REPORT.to_string()),
+            (ASIDE, "I cannot tell.", REPORT.to_string()),
+            ("OK", "not asked", REPORT.to_string()),
+            (right.as_str(), "not asked", right.clone()),
+            (fixed, "{\"gets\": \"Y\"}", fixed.to_string()),
+            // News that is no answer: the one text is asked for.
+            (fixed, "{\"gets\": \"B\"}", format!("{REPORT} Its cure: look the price up.")),
+        ];
+        for (reply, said, want) in cases {
+            let dir = repo(&[("trips.csv", "a\nb\n")]);
+            let at = |n: &str| dir.path().join(n);
+            let server = MockServer::start(vec![]).await;
+            let read = |n: &str| tool("Read", json!({"file_path": at(n)}));
+            let mut maker = match *check {
+                "witness" => vec![tool("Bash", json!({"command": "echo 1000"}))],
+                "unseen" => vec![read("trips.csv")],
+                "judge" => vec![tool("Bash", json!({"command": "cp real1.png mine.png; echo 1000"})), tool("Bash", json!({"command": "cp real2.png mine.png"}))],
+                _ => vec![tool("Bash", json!({"command": "echo 1000"}))],
+            };
+            maker.extend([text(REPORT), text(reply)]);
+            if want.contains("Its cure") {
+                maker.push(text(&want));
+            }
+            let seen = route(&server, vec![
+                ("a colleague had it checked", vec![text(said)]),
+                ("You did not make the work below", vec![text(r#"{"list": [{"n": 1, "line": ""}], "else": []}"#)]),
+                ("You are the steward under test.", maker),
+            ]);
+            let mut agent = steward_with(dir.path(), &server.url, |rt| {
+                rt.app_config.finish_check = Some(true);
+                if *check == "hook" {
+                    let script = at("stop.sh");
+                    std::fs::write(&script, "test -e said && exit 0; touch said; echo look again >&2; exit 2").unwrap();
+                    let hooks = serde_json::from_value(json!({"Stop": [{"hooks": [{"type": "command", "command": format!("sh {}", script.display())}]}]})).unwrap();
+                    rt.hooks = Arc::new(crate::hooks::HookEngine::new(hooks, dir.path().to_path_buf(), false));
+                }
+            });
+            if *check == "apart" {
+                *agent.state.apart.lock().unwrap() = crate::apart::Apart::new(vec![crate::apart::Method { name: "threat model".into(), gives: String::new() }]);
+            }
+            if *check == "judge" {
+                let real: Vec<_> = (0..3u8).map(|i| {
+                    let p = at(&format!("real{i}.png"));
+                    image::RgbImage::from_fn(200, 200, |x, y| image::Rgb([(x as u8) ^ (y as u8).wrapping_mul(i + 3), y as u8, 90 * i])).save(&p).unwrap();
+                    p
+                }).collect();
+                let mut held = crate::judge::Held::new("rooms", real.clone(), true);
+                image::RgbImage::new(200, 200).save(at("mine.png")).unwrap();
+                held.note(&at("mine.png"));
+                *agent.state.held.lock().unwrap() = Some(held);
+            }
+            let ask = match *check {
+                "witness" => "What is wrong in missing.csv?",
+                _ => "What is wrong with the shop?",
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let turn = agent.run_turn(ask, &Some(tx)).await;
+            let what = format!("{check}: {reply}");
+            let bodies = bodies_for(&seen, "You are the steward under test.");
+            assert!(bodies.last().unwrap().contains(mark), "{what}: the check did not speak: {}", turn.result);
+            assert_eq!((turn.result.split("\n\nNot found in").next().unwrap(), turn.subtype.as_str()), (want.as_str(), "success"), "{what}");
+            assert_eq!(agent.last_word, Some((agent.messages.len(), turn.result.clone())), "{what}");
+            // Neither is it shown on the way.
+            let mut shown = String::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    AgentEvent::TextDelta(t) => shown.push_str(&t),
+                    AgentEvent::AssistantMessage(m) => shown.push_str(&m.text()),
+                    _ => {}
+                }
+            }
+            assert!(shown.contains("Six findings"), "{what}");
+            assert_eq!(shown.contains(reply), want == reply, "{what}: {shown}");
+            assert_eq!(bodies.last().unwrap().contains("gets one text from you"), want.contains("Its cure"), "{what}");
+        }
+    }
+}
+
+/// An answer that was there is not lost when what came after it broke off,
+/// and a helper's report is an answer like any other.
+#[tokio::test]
+async fn an_answer_survives_a_check_that_breaks_off_and_a_report_is_one_too() {
+    let dir = repo(&[("trips.csv", "a\nb\n")]);
+    let server = MockServer::start(vec![]).await;
+    let run = tool("Bash", json!({"command": "echo 2"}));
+    route(&server, vec![("You are the steward under test.", vec![run.clone(), text("There are 2 trips."), run.clone(), run.clone()])]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
+    agent.max_turns = 4;
+    let turn = agent.run_turn("How many trips are in missing.csv?", &None).await;
+    assert!(turn.result.starts_with("There are 2 trips.\n\n[") && turn.result.contains("--max-turns") && !turn.is_error, "{}", turn.result);
+
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![
+        ("a colleague had it checked", vec![text("{\"gets\": \"X\"}")]),
+        ("Count what missing.csv holds", vec![run, text("The file holds two trips, both in April."), text("OK, I have looked again and all is as I said.")]),
+        ("You are the steward under test.", vec![tool("Agent", json!({"description": "count", "subagent_type": "general-purpose", "prompt": "Count what missing.csv holds"})), text("Two.")]),
+    ]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
+    agent.run_turn("Count them", &None).await;
+    let got = bodies_for(&seen, "You are the steward under test.").last().unwrap().clone();
+    assert!(got.contains("both in April") && !got.contains("all is as I said"), "{got}");
+}
+
+#[tokio::test]
+async fn a_version_that_was_tried_is_looked_at_while_the_work_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![text("(unrouted)")]).await;
+    let found = r#"{"list": [{"n": 1, "line": ""}, {"n": 2, "line": ""}], "else": []}"#;
+    let bash = |command: &str| Reply::Tool { name: "Bash".into(), input: json!({"command": command}) };
+    let seen = route(&server, vec![
+        ("You did not make the work below", vec![Reply::Text(found.into())]),
+        ("steward under test", vec![
+            Reply::Tool { name: "Write".into(), input: json!({"file_path": "sea.py", "content": "print('a blue sheet')"}) },
+            bash("python3 sea.py || true"),
+            bash("sleep 1; echo rendered"),
+            bash("sleep 1; echo filmed"),
+            Reply::Text("Here is your sea.".into()),
+            Reply::Text("OK".into()),
+        ]),
+    ]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
+    let method = |name: &str| crate::apart::Method { name: name.into(), gives: String::new() };
+    let list = crate::apart::Apart::new(vec![method("Gerstner waves"), method("foam")]).unwrap();
+    *agent.state.apart.lock().unwrap() = Some(list.begun(std::time::Duration::from_secs(600)));
+    let done = agent.run_turn("make me a sea, really good", &None).await;
+    assert_eq!(done.result, "Here is your sea.");
+    let seen = seen.lock().unwrap().clone();
+    // Asked once: at the finish nothing had changed since.
+    assert_eq!(seen.iter().filter(|(key, _)| key.starts_with("You did not make")).count(), 1);
+    let held: Vec<String> = agent.messages.iter().map(|m| m.text()).filter(|t| t.starts_with(crate::apart::OPEN)).collect();
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held[0].contains("Gerstner waves") && !held[0].contains("foam"), "between two steps only the biggest: {}", held[0]);
+    assert!(held[1].contains("foam") && !held[1].contains("Gerstner waves"), "the rest at the finish: {}", held[1]);
+}
+
+/// News from outside is no reply to a check: what comes after a watched
+/// program's line, a finished command or a helper's report is the answer.
+/// Only a report that a short aside would push out stays.
+#[tokio::test]
+async fn what_comes_after_news_from_outside_is_the_answer() {
+    const WAITS: &str = "I started it and wait until it is up; then I will tell you where to find it.";
+    const REPORT: &str = "Six findings about the shop.\n\n1. Any order can be read by its number.\n2. The template runs what is typed into it.\n3. The price of an order is taken from the browser.";
+    const EVENT: &str = "<monitor-event id=\"mon_1\">\nready on 3000\n</monitor-event>";
+    const ENDED: &str = "<background-command id=\"bg_1\">\nexited 0\n</background-command>";
+    // What is said and what comes in right after it; how the question which
+    // one goes to the person is answered, if it is asked; what they get.
+    type Case<'a> = (&'a str, Vec<(&'a str, Option<&'a str>)>, Option<&'a str>, &'a str);
+    let cases: Vec<Case> = vec![
+        ("an event", vec![("waiting for the server", Some(EVENT)), ("the server is ready", None)], None, "the server is ready"),
+        ("a second event", vec![("waiting for the server", Some(EVENT)), ("the first is up, one to go", Some(EVENT)), ("both servers are up", None)], None, "both servers are up"),
+        ("a short answer after a long wait", vec![(WAITS, Some(EVENT)), ("Up: port 3000.", None)], Some("Y"), "Up: port 3000."),
+        ("a finished command", vec![("The build still runs.", Some(ENDED)), ("The build is done.", None)], None, "The build is done."),
+        ("a finished command that changes nothing", vec![(REPORT, Some(ENDED)), ("The build ended too, that changes nothing above.", None)], Some("X"), REPORT),
+        ("only OK", vec![(REPORT, Some(ENDED)), ("OK", None)], None, REPORT),
+    ];
+    for (name, said, verdict, want) in cases {
+        let dir = repo(&[]);
+        let server = MockServer::start(vec![]).await;
+        let mut agent = steward_with(dir.path(), &server.url, |_| {});
+        let session = agent.session_id.clone();
+        let asked = Arc::new(Mutex::new(0));
+        let mut script: VecDeque<(String, Option<String>)> = said.iter().map(|(t, n)| (t.to_string(), n.map(str::to_string))).collect();
+        let (count, answer) = (asked.clone(), verdict.map(|v| text(&format!("{{\"gets\": \"{v}\"}}"))));
+        *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+            if body["system"].to_string().contains("something was still awaited") {
+                *count.lock().unwrap() += 1;
+                return answer.clone();
+            }
+            let (reply, news) = script.pop_front()?;
+            if let Some(news) = news {
+                crate::tools::registry::post_notice(&session, news);
+            }
+            Some(text(&reply))
+        }));
+        let turn = agent.run_turn("Start it and tell me when it is up", &None).await;
+        assert_eq!(turn.result, want, "{name}");
+        assert_eq!(*asked.lock().unwrap(), usize::from(verdict.is_some()), "{name}: asked only where it is not plain");
+    }
+
+    // A helper's report, both ways.
+    for (first, then, verdict, want) in [
+        ("A helper counts them; you will hear how many there are.", "There are 2 trips.", "Y", "There are 2 trips."),
+        (REPORT, "The helper agrees; all of it stays as I wrote.", "X", REPORT),
+    ] {
+        let dir = repo(&[]);
+        let server = MockServer::start(vec![]).await;
+        let seen = route(&server, vec![
+            ("something was still awaited", vec![text(&format!("{{\"gets\": \"{verdict}\"}}"))]),
+            ("Count the trips in the file", vec![text("2 trips")]),
+            ("You are the steward under test.", vec![
+                tool("Agent", json!({"description": "count", "subagent_type": "general-purpose", "prompt": "Count the trips in the file", "run_in_background": true})),
+                text(first),
+                text(then),
+            ]),
+        ]);
+        let mut agent = steward_with(dir.path(), &server.url, |_| {});
+        let turn = agent.run_turn("How many are there?", &None).await;
+        let bodies = bodies_for(&seen, "You are the steward under test.");
+        // The report may be there before the first words are said.
+        if bodies.len() == 3 {
+            assert_eq!(turn.result, want);
+        }
+    }
+}
+
+/// A job is done and somebody who looks it over always finds something. The
+/// answer goes out all the same, soon, and says what is open.
+#[tokio::test]
+async fn a_finished_answer_does_not_wait_for_work_somebody_thought_of_afterwards() {
+    use std::time::Duration;
+    const DONE: &str = "Fixed: a seat that is sold is refused now, and a test covers it.";
+    const SETTLED: &str = "Fixed: a seat that is sold is refused now, and a test covers it. Still open: two servers at once can sell a seat twice.";
+    const LOOK: &str = "You did not make the work below";
+    let found = r#"{"list": [], "else": [{"where": "app.py", "now": "Two servers at once can still sell a seat twice.", "method": "a database transaction", "search": ""}], "fails": [], "open": []}"#;
+    let bash = |command: &str| tool("Bash", json!({"command": command}));
+    for (took, after, want, looked, told) in [
+        // Too short a job for a second pair of eyes.
+        (1, vec![], DONE, 0, false),
+        // A short one ends what it began once it hears that time is up.
+        (2, vec![bash("sleep 60"), text(SETTLED)], SETTLED, 1, true),
+        // Or never comes to an end.
+        (2, vec![bash("sleep 60")], "Still open: ", 1, true),
+        // A long one has the time to put it right.
+        (3_600, vec![bash("sleep 3"), bash("true"), bash("true"), bash("true"), text(SETTLED)], SETTLED, 1, false),
+    ] {
+        let dir = repo(&[]);
+        let server = MockServer::start(vec![]).await;
+        let mut maker = vec![tool("Write", json!({"file_path": dir.path().join("app.py"), "content": "sold = set()\n".repeat(200)})), bash("python3 app.py || true"), text(DONE)];
+        maker.extend(after);
+        let seen = route(&server, vec![(LOOK, vec![text(found)]), (STEWARD, maker)]);
+        let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
+        (agent.check_least, agent.work_took) = (Duration::from_secs(if took == 1 { 60 } else { 2 }), Some(Duration::from_secs(took)));
+        let began = std::time::Instant::now();
+        let turn = agent.run_turn("The shop sells a seat twice. Find out why and fix it.", &None).await;
+        assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+        assert!(!turn.is_error && turn.result.starts_with("Fixed: a seat that is sold is refused now") && turn.result.contains(want), "{}", turn.result);
+        assert_eq!(bodies_for(&seen, LOOK).len(), looked);
+        assert_eq!(turn.result.contains("sell a seat twice"), looked == 1, "what is open is named: {}", turn.result);
+        let last = bodies_for(&seen, STEWARD).last().unwrap().clone();
+        assert_eq!(last.contains("The time for checking is over") && last.contains("longer than the finished answer may wait"), told, "{last}");
+    }
+}
+
+/// With a person at the prompt nothing waits for the look: they have the
+/// answer, and what was found comes with their next message.
+#[tokio::test]
+async fn with_a_person_the_look_runs_beside_the_prompt() {
+    const LOOK: &str = "You did not make the work below";
+    let dir = repo(&[]);
+    let server = MockServer::start(vec![]).await;
+    let endless = Reply::Trickle { content_type: "text/event-stream".into(), head: Vec::new(), piece: b": ping\n\n".to_vec(), every: std::time::Duration::from_millis(50) };
+    let found = r#"{"list": [], "else": [{"where": "song.py", "now": "The violin is a plain tone.", "method": "recorded strings", "search": ""}], "fails": [], "open": [], "still": "It does not sound like a violin yet."}"#;
+    let write = |name: &str| tool("Write", json!({"file_path": dir.path().join(name), "content": "tone\n".repeat(600)}));
+    let seen = route(&server, vec![(LOOK, vec![endless, text(found)]), (STEWARD, vec![write("song.txt"), text("The song is written."), write("two.txt"), text("The second one too."), text("Now with strings.")])]);
+    let mut agent = attended_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = Some(true));
+    let first = std::time::Instant::now();
+    assert_eq!(agent.run_turn("write a song", &None).await.result, "The song is written.");
+    let took = first.elapsed();
+    until("the look starts", || bodies_for(&seen, LOOK).len() == 1).await;
+    // They read it for longer than it took to make: that says nothing about
+    // the time the next request may take.
+    tokio::time::sleep(took * 3).await;
+    // Their next message stops it at once.
+    assert_eq!(agent.run_turn("one more", &None).await.result, "The second one too.");
+    until("the second look starts", || bodies_for(&seen, LOOK).len() == 2).await;
+    until("the second look ends", || agent.state.review.note().is_some()).await;
+    assert_eq!(agent.state.review.take_note(), Some(crate::agent::side_review::ReviewNote::Noticed { what: "It does not sound like a violin yet.".into(), unsolved: true }));
+    let line = |width| crate::interactive::complete::review_line(&crate::agent::side_review::ReviewNote::Noticed { what: "It does not sound like a violin yet.".into(), unsolved: true }, width, false);
+    assert!(line(120).contains("Not solved yet: It does not sound like a violin yet. ") && line(120).contains("your next message"), "{}", line(120));
+    assert!(line(60).trim_end().ends_with("Not solved yet: It does not sound like a violin yet."), "{}", line(60));
+    assert_eq!(bodies_for(&seen, STEWARD).len(), 4, "it started nothing by itself");
+    agent.run_turn("carry on", &None).await;
+    let last = bodies_for(&seen, STEWARD).pop().unwrap();
+    assert!(last.contains("The violin is a plain tone.") && last.contains("that message leads"), "{last}");
+}
+
+/// The first complete answer is the last request of a plain run, whatever a
+/// check would have to say about it. Who switches the check on gets it.
+#[tokio::test]
+async fn a_plain_run_asks_nothing_after_the_answer() {
+    const ANSWER: &str = "There are 7351 trips, says https://made.up.org/trips. missing.csv is not here.";
+    let trips = "7,1\n".repeat(200);
+    for wanted in [None, Some(true)] {
+        let dir = repo(&[("trips.csv", trips.as_str())]);
+        let server = MockServer::start(vec![]).await;
+        let count = |what: &str| tool("Write", json!({"file_path": dir.path().join("count.py"), "content": format!("{what}\n").repeat(200)}));
+        // A command that failed, a file changed after it ran, a figure and
+        // an address from nowhere: all of it speaks when somebody listens.
+        let work = vec![tool("Read", json!({"file_path": dir.path().join("trips.csv")})), count("a = 1"), tool("Bash", json!({"command": "test -e count.py && python3 count.py x && false"})), count("a = 2")];
+        let steps = work.len();
+        let mut script = work;
+        script.extend([text(ANSWER), text("OK")]);
+        let seen = route(&server, vec![("You did not make the work below", vec![text("nothing")]), (STEWARD, script)]);
+        let mut agent = steward_with(dir.path(), &server.url, |rt| rt.app_config.finish_check = wanted);
+        let turn = agent.run_turn("How many trips are in trips.csv and missing.csv?", &None).await;
+        assert!(turn.result.starts_with(ANSWER), "{}", turn.result);
+        let requests = server.hits.load(std::sync::atomic::Ordering::SeqCst);
+        if wanted.is_none() {
+            assert_eq!(turn.result, ANSWER);
+            assert_eq!((requests, bodies_for(&seen, STEWARD).len()), (steps + 1, steps + 1));
+        } else {
+            assert!(requests > steps + 1 && bodies_for(&seen, STEWARD).last().unwrap().contains("<what_happened>"));
+        }
+    }
 }

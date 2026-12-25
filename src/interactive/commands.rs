@@ -2048,6 +2048,9 @@ fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
 
 /// The text of the last answer: the newest assistant message with text.
 pub(crate) fn last_answer(agent: &Agent) -> Option<String> {
+    if let Some((_, text)) = agent.last_word.as_ref().filter(|(at, text)| *at == agent.messages.len() && !text.trim().is_empty()) {
+        return Some(text.trim().to_string());
+    }
     agent.messages.iter().rev().filter(|m| m.role == "assistant").find_map(|message| {
         let text: Vec<&str> = message
             .content

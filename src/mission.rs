@@ -659,7 +659,7 @@ pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best"];
 /// Apply the GoalUpdate fields this module owns (`charter`, `lines`, `best`,
 /// `wait`) to `mission`. `created`: this update started the mission.
 pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) -> Result<Vec<String>> {
-    let notes = Vec::new();
+    let mut notes = Vec::new();
     if let Some(charter) = input.get("charter").filter(|v| !v.is_null()) {
         let object = charter.as_object().ok_or_else(|| anyhow!("'charter' must be an object: {{\"estimate\": \"~3h\", \"nonGoals\": [...], \"budgetMinutes\": 240, \"stopRule\": \"…\"}}"))?;
         let mut next = mission.ext.charter.clone().unwrap_or_default();
@@ -685,8 +685,15 @@ pub fn apply_goal_fields(mission: &mut Mission, input: &Value, created: bool) ->
         if let Some(flag) = object.get("unattended").and_then(Value::as_bool) {
             mission.ext.unattended = flag;
         }
-        if let Some(mode) = text("mode") {
-            next.mode = crate::org::parse_mode(&mode)?;
+        // An organization costs many times the work of one agent: whether
+        // this is worth one is the person's to say. `askedFor` is true once
+        // Meccha found the quoted words in what they wrote.
+        if let Some(mode) = text("mode").map(|m| crate::org::parse_mode(&m)).transpose()?.filter(|m| *m != next.mode) {
+            if object.get("askedFor") == Some(&Value::Bool(true)) {
+                next.mode = mode;
+            } else {
+                notes.push("charter.mode left as it is: an organization starts only when the person asked for one (charter.askedFor holds their words, exactly as written) or with /org start. Work on yourself, with helpers (Agent) wherever they save time.".to_string());
+            }
         }
         if let Some(items) = object.get("oracles") {
             let items = items.as_array().ok_or_else(|| anyhow!("charter.oracles must be an array of check commands"))?;
@@ -1456,7 +1463,7 @@ pub fn beat(mission: &mut Mission, beat: crate::trail::Beat) {
 /// ledger, so every agent sees it is held. Returns the tool result.
 pub fn hold(mission: &mut Mission, id: &str, tool: &str, input: &Value, reason: &str, reach: Reach) -> String {
     let summary = held_summary(tool, input);
-    if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && h.input == *input) {
+    if let Some(existing) = mission.ext.held.iter().find(|h| h.status == "pending" && h.tool == tool && crate::daemon::held::same_act(tool, &h.input, input)) {
         return format!(
             "{}\nIt is already queued and did not run. Do not retry it or work around it; continue with everything else.",
             held_line(&existing.id, &existing.summary, &existing.reason)
@@ -1609,9 +1616,29 @@ pub fn is_notice(text: &str) -> bool {
     text.starts_with(FROM_AN_AGENT) || (text.starts_with("<held-action ") && text.ends_with("</held-action>"))
 }
 
+const ANSWER_OPEN: &str = "<question-answer by=\"user\">\nYou said you cannot go on without: ";
+const ANSWER_CLOSE: &str = "\n</question-answer>";
+
+/// The person's `answer` to what a blocked mission said it `needs`, as the
+/// mission reads it.
+pub fn answer_to_need(needs: &str, answer: &str) -> String {
+    // One line, so that what follows `Answer:` is theirs alone.
+    let needs = needs.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{ANSWER_OPEN}{needs}\nAnswer: {answer}{ANSWER_CLOSE}")
+}
+
+/// Their own words in an [`answer_to_need`].
+pub fn answered_need(text: &str) -> Option<&str> {
+    let body = text.trim().strip_prefix(ANSWER_OPEN)?.strip_suffix(ANSWER_CLOSE)?;
+    body.split_once("\nAnswer: ").map(|(_, answer)| answer)
+}
+
 /// A delivered message as a person reads it: what Meccha wrote for the
 /// agent about a decision of theirs, in a few words, the rest as it is.
 pub fn said(text: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(answer) = answered_need(text) {
+        return answer.into();
+    }
     let held = text.trim().strip_prefix("<held-action ").and_then(|t| t.strip_suffix("</held-action>")).and_then(|t| t.split_once(">\n"));
     let Some((_, body)) = held else { return text.into() };
     let decided = [". Run that exact", ". It will not run", "; Meccha ran"].iter().filter_map(|end| body.find(end)).min().map_or(body.trim(), |at| &body[..at]);
@@ -1915,6 +1942,12 @@ mod tests {
         assert_eq!((c.version, c.promoted, c.budget_minutes), (1, true, Some(240)));
         assert_eq!(take_announcement(&mut m).unwrap(), "Running this as a mission (est. ~3h) · /mission tighten to keep it small");
         assert!(take_announcement(&mut m).is_none(), "announced once");
+        // Not every long job is an organization, and no model makes it one.
+        let mut long = m.clone();
+        let notes = apply_goal_fields(&mut long, &json!({"charter": {"mode": "organized", "budgetMinutes": 600}}), false).unwrap();
+        assert!(notes.len() == 1 && notes[0].contains("only when the person asked"), "{notes:?}");
+        assert_eq!(long.ext.charter.as_ref().unwrap().mode, "");
+        assert!(crate::org::ensure(&mut long, Path::new("/nowhere"), &Default::default()).is_none());
         let change = edit_charter(&mut m, "budget", "90m").unwrap();
         assert_eq!(change, "budget 1h 30m");
         assert_eq!(m.ext.charter.as_ref().unwrap().version, 2);

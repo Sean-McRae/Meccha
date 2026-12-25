@@ -54,9 +54,10 @@ pub async fn run_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions, no_c
     let changes_before = agent.state.checkpoints.lock().unwrap().len();
     let (tx, rx) = unbounded_channel();
     let (forward_tx, forward_rx) = unbounded_channel();
-    let text = opts.format == OutputFormat::Text && agent.output_schema.is_none();
+    // What must match a schema is not known to match before the end.
+    let note = agent.output_schema.is_none().then(|| (opts.format, agent.session_id.clone()));
     let render = tokio::spawn(render_events(forward_rx, opts));
-    let present = tokio::spawn(present(rx, forward_tx, show, text));
+    let present = tokio::spawn(present(rx, forward_tx, show, note));
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
     crate::input::hold_if_exiting().await;
@@ -139,8 +140,15 @@ impl Status {
 }
 
 /// A run stopped while a last check still goes on prints the answer it
-/// already has instead of nothing.
-fn note_answer(event: &AgentEvent) {
+/// already has instead of nothing, in the form that was asked for.
+fn note_answer(event: &AgentEvent, format: OutputFormat, session: &str) {
+    if let Some(note) = noted(event, format, session) {
+        crate::input::set_exit_note(note);
+    }
+}
+
+/// `Some(None)` when nothing is owed any more.
+fn noted(event: &AgentEvent, format: OutputFormat, session: &str) -> Option<Option<String>> {
     match event {
         AgentEvent::AssistantMessage(message) => {
             let calls = message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { .. }));
@@ -149,12 +157,18 @@ fn note_answer(event: &AgentEvent) {
                 _ => None,
             }).collect();
             let said = said.join("");
-            if !calls && !said.trim().is_empty() && !crate::witness::stands(&said) {
-                crate::input::set_exit_note(Some(crate::render::sanitize(&said)));
+            if calls || said.trim().is_empty() || crate::witness::stands(&said) {
+                return None;
             }
+            if format == OutputFormat::Text {
+                return Some(Some(crate::render::sanitize(&said)));
+            }
+            let mut result = TurnResult::new(session, "success", false);
+            result.result = said;
+            Some(serde_json::to_string(&result).ok())
         }
-        AgentEvent::Result(_) => crate::input::set_exit_note(None),
-        _ => {}
+        AgentEvent::Result(_) => Some(None),
+        _ => None,
     }
 }
 
@@ -163,7 +177,7 @@ const QUIET_START: Duration = Duration::from_millis(1200);
 
 /// Pass the run's events on to the plain renderer, keeping the status line
 /// on stderr and showing the outcome for a person where one is reading.
-async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show, text: bool) {
+async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show, note: Option<(OutputFormat, String)>) {
     let mut status = Status::new();
     let mut done = false;
     // Without color the glyph is still, so a second is often enough.
@@ -176,8 +190,8 @@ async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender
                 if show.status {
                     status.note(&event);
                 }
-                if text {
-                    note_answer(&event);
+                if let Some((format, session)) = &note {
+                    note_answer(&event, *format, session);
                 }
                 let event = match event {
                     // The status line counts the wait down instead.
@@ -374,6 +388,19 @@ fn denial_notice(denials: &[crate::permissions::Denial], mode: crate::config::Pe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Time ends while the answer is being checked: it is printed all the
+    /// same, and the talk with the check never takes its place.
+    #[test]
+    fn an_answer_that_is_there_is_owed_until_the_run_is_over() {
+        let said = |text: &str| AgentEvent::AssistantMessage(crate::provider::Message::assistant_blocks(vec![crate::provider::Block::Text { text: text.into() }]));
+        assert_eq!(noted(&said("The seat bug is fixed."), OutputFormat::Text, "s"), Some(Some("The seat bug is fixed.".into())));
+        assert_eq!(noted(&said("OK"), OutputFormat::Text, "s"), None);
+        let json: serde_json::Value = serde_json::from_str(&noted(&said("Fixed."), OutputFormat::Json, "s").unwrap().unwrap()).unwrap();
+        assert_eq!((json["result"].as_str(), json["is_error"].as_bool()), (Some("Fixed."), Some(false)));
+        let result = TurnResult::new("s", "success", false);
+        assert_eq!(noted(&AgentEvent::Result(result), OutputFormat::Text, "s"), Some(None));
+    }
     use crate::permissions::Denial;
     use serde_json::json;
 

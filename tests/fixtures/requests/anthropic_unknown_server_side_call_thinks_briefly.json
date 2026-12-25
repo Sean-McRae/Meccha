@@ -55,7 +55,10 @@
           "type": "tool_result",
           "tool_use_id": "nfMYw5KVK",
           "content": "fn main() {}",
-          "is_error": false
+          "is_error": false,
+          "cache_control": {
+            "type": "ephemeral"
+          }
         }
       ]
     },
@@ -83,12 +86,23 @@
           "type": "tool_result",
           "tool_use_id": "toolu_01AbCdEfGhIjKlMnOpQrStUv",
           "content": "ok",
-          "is_error": false
+          "is_error": false,
+          "cache_control": {
+            "type": "ephemeral"
+          }
         }
       ]
     }
   ],
-  "system": "You are Meccha.",
+  "system": [
+    {
+      "type": "text",
+      "text": "You are Meccha.",
+      "cache_control": {
+        "type": "ephemeral"
+      }
+    }
+  ],
   "tools": [
     {
       "name": "Read",
@@ -121,6 +135,9 @@
         "required": [
           "command"
         ]
+      },
+      "cache_control": {
+        "type": "ephemeral"
       }
     }
   ],

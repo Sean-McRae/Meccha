@@ -3,11 +3,11 @@
 //! The contract's test_clickable_divs, test_custom_control_indexing,
 //! test_index_targets, test_oopif_index, test_state_lite, test_state_title,
 //! test_tampered_geometry, test_overlays and test_softblock_detect, with
-//! clicks driven through CDP at the indexed element's box (the /act layer
-//! belongs to other packages). Every test skips with a printed reason when
+//! clicks by index made the way the product makes them (`dispatch_single`). Every test skips with a printed reason when
 //! no Chrome is found; nothing talks to anything but 127.0.0.1.
 
 use crate::chrome;
+use meccha_browser::control::{act::dispatch_single, wire_packages, Wiring};
 use meccha_browser::dom::selector_map::DomState;
 use meccha_browser::dom::page_index::frame_world;
 use meccha_browser::{DaemonState, LaunchConfig, Page, Request, Router};
@@ -110,6 +110,7 @@ impl Rig {
         st.session.lock().unwrap().instance = Some(inst);
         let mut router = Router::with_stubs();
         meccha_browser::dom::register(&mut router);
+        wire_packages(&st.ext::<Wiring>());
         Rig {
             st,
             router,
@@ -253,8 +254,18 @@ impl Rig {
     }
 
     async fn click_index(&self, index: u64) {
-        let (x, y) = self.center_of(index).await;
-        self.click_at(x, y).await;
+        self.act("mouse_click", json!({"index": index})).await;
+    }
+
+    /// One action, as the model's own call makes it.
+    async fn act_raw(&self, name: &str, params: Value) -> (u16, Value) {
+        dispatch_single(self.st.clone(), name.into(), params, 30.0).await
+    }
+
+    async fn act(&self, name: &str, params: Value) -> Value {
+        let (status, body) = self.act_raw(name, params.clone()).await;
+        assert!(status == 200 && body["ok"] == true && body["error"].is_null(), "{name} {params}: {status} {body}");
+        body
     }
 
     async fn shutdown(self) {
@@ -552,7 +563,9 @@ async fn load_child(rig: &Rig, parent: &str, child: &str) -> Value {
     .await
 }
 
-async fn child_clicks(rig: &Rig) -> Vec<Value> {
+/// What the child heard of the mouse, in order. The product's click is over
+/// when the frame has got it, so there is nothing to wait for.
+async fn child_mouse(rig: &Rig) -> Vec<Value> {
     let inst = rig.page.instance().clone();
     let t = inst
         .targets()
@@ -562,7 +575,21 @@ async fn child_clicks(rig: &Rig) -> Vec<Value> {
     let sid = inst.session_for_target(&t.target_id).unwrap();
     let raw = rig.js_in(&sid, "document.getElementById('xlog').textContent").await;
     let evs: Vec<Value> = serde_json::from_str(raw.as_str().filter(|s| !s.is_empty()).unwrap_or("[]")).unwrap();
-    evs.into_iter().filter(|e| e["type"] == "click").collect()
+    evs.into_iter().filter(|e| matches!(e["type"].as_str(), Some("mousedown" | "mouseup" | "click"))).collect()
+}
+
+/// Exactly one whole trusted click, on the child's button.
+async fn assert_one_click(rig: &Rig, what: &str) {
+    // A second one would come late.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let evs = child_mouse(rig).await;
+    let kinds: Vec<&str> = evs.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert_eq!(kinds, ["mousedown", "mouseup", "click"], "{what}: {evs:?}");
+    for e in &evs {
+        assert_eq!(e["isTrusted"], true, "{what}: {e}");
+        let (x, y) = (e["x"].as_f64().unwrap(), e["y"].as_f64().unwrap());
+        assert!((x - 80.0).abs() <= 2.0 && (y - 40.0).abs() <= 2.0, "{what}: not the middle of the button: {e}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -590,9 +617,12 @@ async fn oopif_index_engine_side() {
     let idx = find_index(dom, "id=btn").expect("btn indexed");
     assert!(idx < BASE);
     rig.click_index(idx).await;
-    let clicks = child_clicks(&rig).await;
-    assert_eq!(clicks.len(), 1, "{clicks:?}");
-    assert_eq!(clicks[0]["isTrusted"], true);
+    assert_one_click(&rig, "mouse_click").await;
+
+    // The element click, as the first one on a new page too.
+    let dom = load_child(&rig, &parent, &child).await["dom"].as_str().unwrap().to_string();
+    rig.act("click", json!({"index": find_index(&dom, "id=btn").unwrap()})).await;
+    assert_one_click(&rig, "click").await;
 
     // Same-site (127.0.0.1, another port): the engine indexes the child.
     rig.goto(&format!(
@@ -635,16 +665,85 @@ async fn oopif_index_synthetic_fallback() {
     let (cx, cy) = rig.center_of(btn).await;
     assert!((cx - 132.0).abs() <= 4.0 && (cy - 92.0).abs() <= 4.0, "({cx},{cy})");
     rig.click_index(btn).await;
-    let clicks = child_clicks(&rig).await;
-    assert_eq!(clicks.len(), 1, "{clicks:?}");
-    assert_eq!(clicks[0]["isTrusted"], true);
+    assert_one_click(&rig, "mouse_click").await;
     // Deterministic: the same page indexes the same way.
     let again = rig.state().await;
     assert_eq!(find_index(again["dom"].as_str().unwrap(), "id=btn"), Some(btn));
+    // The element click, as the first one on a new page too.
+    let dom = load_child(&rig, &parent, &child).await["dom"].as_str().unwrap().to_string();
+    rig.act("click", json!({"index": find_index(&dom, "id=btn").unwrap()})).await;
+    assert_one_click(&rig, "click").await;
     // Stale after navigation: the table is republished without it.
     rig.goto(&format!("http://127.0.0.1:{port}/normal.html")).await;
     let _ = rig.state().await;
     assert!(!rig.st.ext::<DomState>().frame_index().contains_key(&btn));
+    rig.shutdown().await;
+}
+
+/// Chrome sends the mouse where a frame of another site was when it last drew
+/// the page. The product waits until the frame is really there, presses once,
+/// and says so when the element cannot be reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_click_in_a_frame_that_moves_arrives_once() {
+    let Some(chrome) = chrome() else { return };
+    let port = fixture_server().await;
+    let rig = Rig::new(&chrome, true).await;
+    let (parent, child) = (format!("http://oopif-a.test:{port}"), format!("http://oopif-b.test:{port}"));
+    let load = || async {
+        let st = load_child(&rig, &parent, &child).await;
+        find_index(st["dom"].as_str().unwrap(), "id=btn").expect("btn indexed")
+    };
+    // A jump just before the click, and one on each frame while the mouse is on its way.
+    let jump = "document.getElementById('f').style.left = '500px'";
+    let slide = "(() => { const f = document.getElementById('f'); let n = 0; \
+        const i = setInterval(() => { f.style.left = 50 + ++n * 40 + 'px'; if (n >= 12) clearInterval(i); }, 40); })()";
+    for (how, move_it) in [("jump", jump), ("slide", slide)] {
+        for action in ["mouse_click", "click"] {
+            let idx = load().await;
+            // Drawn and known at its old place.
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            rig.act("mouse_move", json!({"x": 700, "y": 400})).await;
+            rig.js(move_it).await;
+            rig.act(action, json!({"index": idx})).await;
+            assert_one_click(&rig, &format!("{how}, {action}")).await;
+        }
+    }
+    // Press and hold, and a drag inside the frame, as the first thing on a new page.
+    let idx = load().await;
+    rig.act("mouse_hold", json!({"index": idx, "seconds": 0.2})).await;
+    assert_one_click(&rig, "hold").await;
+    let idx = load().await;
+    rig.act("mouse_drag", json!({"index1": idx, "x2": 132, "y2": 160, "straight": true})).await;
+    let kinds: Vec<Value> = child_mouse(&rig).await.iter().map(|e| e["type"].clone()).collect();
+    assert!(kinds.starts_with(&[json!("mousedown"), json!("mouseup")]), "{kinds:?}");
+
+    // Something the page has just laid over the frame: a click at the point
+    // and one on it by index are its own, a click on the element below says
+    // why it is not made.
+    let cover = "(() => { const c = document.createElement('button'); c.id = 'cover'; c.textContent = 'Accept'; \
+         window.__cover = 0; c.onclick = () => window.__cover++; \
+         c.style.cssText = 'position:fixed;left:40px;top:40px;width:450px;height:240px;z-index:9'; document.body.appendChild(c); })()";
+    for by in ["point", "click", "mouse_click"] {
+        let idx = load().await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        rig.js(cover).await;
+        if by == "point" {
+            rig.act("mouse_click", json!({"x": 132, "y": 92})).await;
+        } else {
+            let st = rig.state().await;
+            // Off the picture and on again, so that it is new to Chrome once more.
+            rig.js("document.getElementById('cover').style.display = 'none'").await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            rig.js("document.getElementById('cover').style.display = ''").await;
+            rig.act(by, json!({"index": find_index(st["dom"].as_str().unwrap(), "id=cover").expect("cover indexed")})).await;
+        }
+        assert_eq!(rig.js("window.__cover").await, 1, "{by}");
+        let (_, r) = rig.act_raw("mouse_click", json!({"index": idx})).await;
+        let e = r["error"].as_str().unwrap_or_default();
+        assert!(e.contains("nothing was pressed") && e.contains("covered"), "{by}: {r}");
+        assert_eq!(rig.js("window.__cover").await, 1, "{by}");
+        assert_eq!(child_mouse(&rig).await, Vec::<Value>::new(), "{by}");
+    }
     rig.shutdown().await;
 }
 

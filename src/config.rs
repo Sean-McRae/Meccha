@@ -218,9 +218,10 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     /// Explicit prompt-cache breakpoints (Anthropic `cache_control` on the
-    /// tools, the system prompt and the newest message). Unset: on for
-    /// api.anthropic.com, off for other servers, which reuse the longest
-    /// common prefix on their own and may reject fields they do not know.
+    /// tools, the system prompt and the newest messages). Unset: sent to
+    /// every server that speaks the Anthropic protocol, whatever its address
+    /// (a gateway passes them on, one that caches by itself ignores them),
+    /// and left out where a server refuses the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
     /// Reasoning effort for the session: off | low | medium | high | max,
@@ -304,7 +305,14 @@ impl ProviderConfig {
 
     /// Whether Anthropic-protocol requests carry `cache_control` breakpoints.
     pub fn prompt_cache(&self) -> bool {
-        self.prompt_cache.unwrap_or_else(|| self.protocol == Protocol::Anthropic && self.is_first_party())
+        self.prompt_cache.unwrap_or(self.protocol == Protocol::Anthropic)
+    }
+
+    /// Whether what Meccha adds to a tool result may stand beside it as a
+    /// block of its own. Other servers render messages through a template
+    /// that may take it for a new question.
+    pub fn context_stands_apart(&self) -> bool {
+        self.prompt_cache.unwrap_or_else(|| self.is_first_party())
     }
 
     /// (temperature, top_p) to send when a request doesn't set its own.
@@ -465,8 +473,8 @@ pub struct AppConfigFile {
     /// (`crate::first_look`); on unless set to false.
     #[serde(rename = "lookFirst", default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<bool>,
-    /// Hold a finish against what was seen to happen (`crate::witness`); on
-    /// unless set to false.
+    /// Hold a finish against what was seen to happen (`crate::witness`); off
+    /// unless set to true.
     #[serde(rename = "finishCheck", default, skip_serializing_if = "Option::is_none")]
     pub finish_check: Option<bool>,
     /// Voice (`crate::dictate::Settings`: on, microphone, language, send,

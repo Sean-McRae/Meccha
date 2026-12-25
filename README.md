@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.14.0-a78bfa?style=for-the-badge" alt="Version 0.14.0" />
+  <img src="https://img.shields.io/badge/version-v0.15.0-a78bfa?style=for-the-badge" alt="Version 0.15.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -103,8 +103,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), and x86_64 and aarch64 macOS (on Windows, run the Linux build under WSL), then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.14.0 && cargo build --release
-scripts/upload-release-asset.sh v0.14.0    # needs gh, logged in; the release must exist
+git checkout v0.15.0 && cargo build --release
+scripts/upload-release-asset.sh v0.15.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
