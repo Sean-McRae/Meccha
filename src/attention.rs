@@ -157,6 +157,10 @@ pub struct Item {
     /// Another session of this project asked it: it is answered there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub elsewhere: bool,
+    /// What the mission of a held action has not settled yet: what is about
+    /// to leave may still lack it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub open: String,
     /// The tool a held action calls.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool: String,
@@ -316,8 +320,31 @@ impl Item {
 pub fn from_ledger(ledger: &Mission, mission: &str, agent_id: &str, agent: &str, cwd: &str) -> Vec<Item> {
     let place = Item { mission: mission.to_string(), agent_id: agent_id.to_string(), agent: agent.to_string(), cwd: cwd.to_string(), ..Default::default() };
     let questions = ledger.ext.pending_questions().into_iter().map(|q| question_item(q, place.clone()));
-    let held = ledger.ext.pending_held().into_iter().map(|h| held_item(h, place.clone()));
+    let open = unsettled(ledger);
+    let held = ledger.ext.pending_held().into_iter().map(|h| Item { open: open.clone(), ..held_item(h, place.clone()) });
     questions.chain(held).collect()
+}
+
+/// The id under which what a mission says it cannot go on without is
+/// answered (its questions start at Q1).
+pub const IN_THE_WAY: &str = "Q0";
+
+/// What the mission itself says it cannot go on without, when it did not ask
+/// that as a question. Empty while it works or has a question open.
+pub fn in_the_way(ledger: &Mission) -> String {
+    if ledger.status != "blocked" || !ledger.ext.pending_questions().is_empty() {
+        return String::new();
+    }
+    ledger.blockers.iter().map(|b| b.trim()).filter(|b| !b.is_empty()).collect::<Vec<_>>().join("; ")
+}
+
+/// What is not settled in a mission, in a line: what it cannot go on
+/// without, what it still asks, what was decided without the user.
+fn unsettled(ledger: &Mission) -> String {
+    let blocked = Some(in_the_way(ledger)).filter(|b| !b.is_empty());
+    let asked = ledger.ext.pending_questions().into_iter().map(|q| q.question.trim().to_string());
+    let decided = ledger.ext.questions.iter().filter(|q| q.status == "decided").map(|q| format!("{} decided without you: {}", q.question.trim(), q.answer));
+    clip(&blocked.into_iter().chain(asked).chain(decided).collect::<Vec<_>>().join("; "), 200)
 }
 
 /// A pending question as an item of the mission and agent in `place`.
@@ -456,10 +483,34 @@ pub fn daemon_items(missions: &[DaemonMission]) -> Vec<Item> {
         let mut items = Vec::new();
         if m.status != "stopped" {
             items = m.ledger.as_ref().map(|l| from_ledger(l, m.id, m.id, &name, cwd)).unwrap_or_default();
-            let extra = from_held_file(&m.held, &items, m.id, m.id, &name, cwd);
+            let mut extra = from_held_file(&m.held, &items, m.id, m.id, &name, cwd);
+            let open = m.ledger.as_ref().map(unsettled).unwrap_or_default();
+            extra.iter_mut().for_each(|i| i.open = open.clone());
             items.extend(extra);
         }
-        if m.status == "needs you" {
+        // It says what it needs from them but asked no question: that is the
+        // question, and it is answered like one.
+        let needs = m.ledger.as_ref().filter(|_| matches!(m.status, "parked" | "needs you")).map(in_the_way).unwrap_or_default();
+        if !needs.is_empty() {
+            let since = m.ledger.as_ref().map(|l| l.updated_at.clone()).unwrap_or_default();
+            items.push(Item {
+                id: format!("q:{}:{IN_THE_WAY}:{since}", m.id),
+                kind: Kind::Question,
+                mission: m.id.to_string(),
+                agent_id: m.id.to_string(),
+                agent: name.clone(),
+                title: clip(&needs, 200),
+                detail: needs.clone(),
+                local_id: IN_THE_WAY.into(),
+                since,
+                critical: true,
+                cwd: cwd.to_string(),
+                ..Default::default()
+            });
+        }
+        // What it needs them for is said once: by what is listed for it.
+        let listed = m.attention.is_some_and(|a| (!needs.is_empty() && a.contains(&needs)) || items.iter().any(|i| i.mission == m.id && !i.local_id.is_empty() && a.split_whitespace().any(|w| w == i.local_id)));
+        if m.status == "needs you" && !listed {
             let why = m.attention.unwrap_or("it stopped and waits for you");
             let budget = why.contains("budget");
             items.push(Item {
@@ -1309,6 +1360,30 @@ pub(crate) mod tests {
         let mission = |status| DaemonMission { id: "a1", goal: "Port", status, attention: None, updated_at: "2026-12-23T10:00:00Z", cwd: "/w", ledger: Some(ledger.clone()), held: vec![], reviewed: true };
         assert_eq!(daemon_items(&[mission("running")]).len(), 1);
         assert!(daemon_items(&[mission("stopped")]).is_empty());
+    }
+
+    #[test]
+    fn what_a_mission_says_it_needs_is_a_question_and_what_would_leave_says_what_is_open() {
+        let mut ledger = Mission::new("Make the flyer and publish it");
+        ledger.ext.held.push(crate::mission::HeldAction { id: "h1".into(), tool: "Bash".into(), input: serde_json::json!({"command": "git push"}), reason: "pushes to a remote".into(), status: "pending".into(), ..Default::default() });
+        let of = |ledger: &Mission, status: &str, attention: Option<&str>| daemon_items(&[DaemonMission { id: "a1", goal: "Flyer", status, attention, updated_at: "2026-12-23T10:00:00Z", cwd: "/w", ledger: Some(ledger.clone()), held: vec![], reviewed: true }]);
+        assert!(of(&ledger, "parked", None)[0].open.is_empty(), "nothing is open");
+        ledger.status = "blocked".into();
+        ledger.blockers = vec!["The opening date".into()];
+        let items = of(&ledger, "needs you", Some("it cannot go on without this: The opening date"));
+        assert_eq!(items.iter().map(|i| i.kind).collect::<Vec<_>>(), [Kind::Held, Kind::Question], "said once: {items:?}");
+        assert_eq!((items[1].local_id.as_str(), items[1].detail.as_str(), items[0].open.as_str()), (IN_THE_WAY, "The opening date", "The opening date"));
+        let row = rows::Row::new(&items[0], Utc::now());
+        assert!(row.look && row.consequence.contains("pushes to a remote · not settled yet: The opening date"), "{}", row.consequence);
+        // Another reason to need them is still said, and work under way is
+        // not held up by an old word.
+        assert_eq!(of(&ledger, "needs you", Some("it crashed 3 times")).len(), 3);
+        assert_eq!(of(&ledger, "needs you", Some("only you can settle what is left: h1 `git push`")).len(), 2);
+        assert_eq!(of(&ledger, "running", None).len(), 1);
+        // A default nobody confirmed is open too.
+        ledger.status = "active".into();
+        ledger.ext.questions.push(crate::mission::PendingQuestion { id: "Q1".into(), question: "When does it open?".into(), status: "decided".into(), answer: "Placeholder".into(), ..Default::default() });
+        assert!(of(&ledger, "parked", None)[0].open.contains("When does it open? decided without you: Placeholder"));
     }
 
     #[test]

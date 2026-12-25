@@ -200,6 +200,41 @@ const MIXED_TYPES: &str = "tool inputs of several types";
 /// Refused by a server that takes images, but not this many.
 const MANY_IMAGES: &str = "images.many";
 
+/// Pictures left out of one request after a refusal that may have been about
+/// them. Whatever ends the request without an answer clears them.
+struct Doubted<'a> {
+    models: &'a crate::models::Registry,
+    keys: Vec<u64>,
+}
+
+impl Drop for Doubted<'_> {
+    fn drop(&mut self) {
+        self.models.clear_pictures(&self.keys);
+    }
+}
+
+fn picture_key(data: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn names_pictures(refusal: &str) -> bool {
+    let said = refusal.to_lowercase();
+    ["image", "picture", "vision", "multimodal", "media"].iter().any(|w| said.contains(w))
+}
+
+/// The server says that it takes no pictures at all. What it says of the
+/// kind or size of one is not that.
+fn takes_no_pictures(refusal: &str) -> bool {
+    let said = refusal.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
+    names_pictures(refusal)
+        && has(&["not support", "n't support", "unsupported", "only supported", "that support", "not accept", "n't accept", "not multimodal", "not enabled", "at most 0"])
+        && !has(&["format", "size", "large", "dimension", "exceed", "pixel", "mime", "media type", "media_type", "image/"])
+}
+
 /// Whether each `Block::Image` in `messages`, in order, is sent with its
 /// pixels. Depends only on the images up to each cut, so one more image
 /// never brings back or drops an earlier one unless a cut is due.
@@ -233,7 +268,13 @@ fn attached_images(messages: &[Message], render: &shape::Render) -> Vec<bool> {
         }
     }
     let mut others = 0..sizes.len();
-    stays.iter().map(|stays| *stays || others.next().is_some_and(|i| i >= first)).collect()
+    let mut attached: Vec<bool> = stays.iter().map(|stays| *stays || others.next().is_some_and(|i| i >= first)).collect();
+    if !render.refused_images.is_empty() {
+        for (attached, data) in attached.iter_mut().zip(pictures(messages)) {
+            *attached = *attached && !render.refused_images.contains(&picture_key(data));
+        }
+    }
+    attached
 }
 
 /// Drop the pixels of all but the newest images for good: for when the
@@ -267,9 +308,19 @@ fn image_placeholder(source: &str, images: bool) -> String {
     }
 }
 
-/// How many images the request holds.
-fn images_in(messages: &[Message]) -> usize {
-    messages.iter().flat_map(|m| &m.content).filter(|b| matches!(b, Block::Image { .. })).count()
+/// What stands where a picture is not sent.
+fn left_out(source: &str, data: &str, render: &shape::Render) -> String {
+    if render.images && !render.refused_images.is_empty() && render.refused_images.contains(&picture_key(data)) {
+        return format!("[image {source} not shown: the model server refused it]");
+    }
+    image_placeholder(source, render.images)
+}
+
+fn pictures(messages: &[Message]) -> impl Iterator<Item = &str> {
+    messages.iter().flat_map(|m| &m.content).filter_map(|b| match b {
+        Block::Image { data, .. } => Some(data.as_str()),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -837,6 +888,8 @@ impl ProviderClient {
         let mut retries = 0u32;
         let mut resamples = 0u32;
         let mut refusals = 0u32;
+        let mut doubted = Doubted { models: &self.models, keys: Vec::new() };
+        let mut fewer = false;
         // When connecting first failed, while this provider has never answered.
         let mut unreached_since: Option<std::time::Instant> = None;
         // When this request first failed in a way that is retried.
@@ -870,6 +923,11 @@ impl ProviderClient {
             }
             let err = match result {
                 Ok(response) => {
+                    // It was one of them, not their number.
+                    if fewer && !doubted.keys.is_empty() {
+                        self.models.allow(MANY_IMAGES, &req.model);
+                    }
+                    self.models.settle_pictures(&self.sent_pictures(req, &resolved), &std::mem::take(&mut doubted.keys));
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
                     let first = *first_token.lock().unwrap();
                     return Ok(self.finish_response(req, opts, &resolved, response, started, first));
@@ -889,20 +947,6 @@ impl ProviderClient {
                     continue;
                 }
             }
-            // A server that does not take images rejects the whole request:
-            // resend it with the images as text, and keep doing so. With more
-            // than the newest in it, it may only have been too many.
-            if matches!(perr, ProviderError::Http { status: 400 | 413 | 415 | 422, .. }) && self.images_allowed() {
-                let images = images_in(&req.messages);
-                if images > MAX_ATTACHED_IMAGES && !self.models.is_rejected(MANY_IMAGES) {
-                    self.models.reject(MANY_IMAGES, &req.model);
-                    continue;
-                }
-                if images > 0 {
-                    self.models.reject("images", &req.model);
-                    continue;
-                }
-            }
             if let ProviderError::Http { status, body, .. } = perr {
                 if *status >= 400 && *status != 429 && *status != 401 && *status != 403 {
                     let errors = &resolved.profile.errors;
@@ -911,17 +955,27 @@ impl ProviderClient {
                         return Err(anyhow::Error::new(ProviderError::Overflow { limit, used, body: body.clone() }));
                     }
                 }
-                // A server that knows only one type for each tool input
-                // refuses every request with a tool that has more.
-                if matches!(status, 400 | 422) && !self.models.is_rejected(MIXED_TYPES) && body.contains("type") && req.tools.iter().any(|t| shape::one_type(&t.input_schema) != t.input_schema) {
-                    self.models.reject(MIXED_TYPES, &req.model);
-                    continue;
-                }
                 // A field Meccha added that this server does not take: drop
                 // it for the rest of the session and send again.
                 if matches!(status, 400 | 422) && refusals < 8 {
                     let candidates = added.lock().unwrap().clone();
-                    if let Some(field) = shape::refused_field(body, &candidates) {
+                    // Not the wish, only this way to say it: the other way
+                    // is next, and nothing is given up without a word.
+                    if self.config.protocol == Protocol::Anthropic && shape::refused_thinking(body, &candidates) {
+                        refusals += 1;
+                        let refused = self.models.refused(&req.model, &resolved);
+                        if shape::THINKING_FIELDS.iter().any(|f| refused.contains(*f)) {
+                            self.models.reject(shape::NO_WORDS, &req.model);
+                            self.models.notice_once(&format!("refused:{}:{}", shape::NO_WORDS, req.model), format!("The server takes neither a number of tokens nor an effort for how much {} thinks: it decides that itself from now on.", req.model));
+                        } else {
+                            self.models.reject(shape::THINKING_FIELDS[0], &req.model);
+                        }
+                        continue;
+                    }
+                    // With marks the system prompt is a list of blocks, which
+                    // is what a server that wants plain text complains of.
+                    let marks = || candidates.iter().find(|f| *f == CACHE_MARK && shape::refused_field(body, &["system".to_string()]).is_some()).cloned();
+                    if let Some(field) = shape::refused_field(body, &candidates).or_else(marks) {
                         refusals += 1;
                         self.models.reject(&field, &req.model);
                         self.models.notice_once(
@@ -930,6 +984,34 @@ impl ProviderClient {
                         );
                         continue;
                     }
+                }
+                // A server that knows only one type for each tool input
+                // refuses every request with a tool that has more.
+                if matches!(status, 400 | 422) && !self.models.is_rejected(MIXED_TYPES) && body.contains("type") && req.tools.iter().any(|t| shape::one_type(&t.input_schema) != t.input_schema) {
+                    self.models.reject(MIXED_TYPES, &req.model);
+                    continue;
+                }
+            }
+            // Nothing it names explains it, or it names the pictures. That is
+            // about those in this request, not about pictures: only a server
+            // that says it takes none, and has taken none, gets none.
+            if let ProviderError::Http { status: status @ (400 | 413 | 415 | 422), body, .. } = perr {
+                let sent = self.sent_pictures(req, &resolved);
+                // With more than the newest in it, it may have been too many.
+                if sent.len() > MAX_ATTACHED_IMAGES && !self.models.is_rejected(MANY_IMAGES) {
+                    self.models.reject(MANY_IMAGES, &req.model);
+                    fewer = true;
+                    continue;
+                }
+                if !sent.is_empty() {
+                    let why: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                    self.models.notice_once(&format!("refused:images:{status}"), format!("The server refused a request with pictures ({status}: {why}); it was sent again without them."));
+                    if takes_no_pictures(body) && !self.models.took_pictures() {
+                        self.models.reject("images", &req.model);
+                    } else {
+                        doubted.keys.extend(self.models.refuse_pictures(&sent, names_pictures(body)));
+                    }
+                    continue;
                 }
             }
             let class = perr.retry_class();
@@ -1054,6 +1136,12 @@ impl ProviderClient {
         response
     }
 
+    /// The pictures that go out with this request as things stand.
+    fn sent_pictures(&self, req: &ChatRequest, resolved: &crate::models::Resolved) -> Vec<u64> {
+        let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
+        attached_images(&req.messages, &render).into_iter().zip(pictures(&req.messages)).filter(|(sent, _)| *sent).map(|(_, data)| picture_key(data)).collect()
+    }
+
     pub(crate) fn images_allowed(&self) -> bool {
         !self.models.is_rejected("images")
     }
@@ -1085,7 +1173,7 @@ impl ProviderClient {
     fn anthropic_body(&self, req: &ChatRequest, opts: CallOptions, resolved: &crate::models::Resolved) -> (Value, Vec<String>) {
         let render = shape::Render::from_profile(resolved, &self.models, self.images_allowed());
         let mut message_fields = Vec::new();
-        let messages = if self.config.prompt_cache() {
+        let messages = if self.config.context_stands_apart() {
             anthropic_messages_with(&req.messages, &render, &mut message_fields)
         } else {
             anthropic_messages_with(&fold_turn_context(&req.messages), &render, &mut message_fields)
@@ -1114,12 +1202,14 @@ impl ProviderClient {
                     .collect(),
             );
         }
-        if self.config.prompt_cache() {
+        let marked = self.config.prompt_cache() && !self.models.is_rejected(CACHE_MARK);
+        if marked {
             add_cache_breakpoints(&mut body);
         }
         let effort = resolved.profile.effort.default;
         let mut fields = shape::shape_body(&mut body, Protocol::Anthropic, resolved, &self.models, &req.model, opts, req.temperature, native_tools, effort).fields;
         fields.extend(message_fields);
+        fields.extend(marked.then(|| CACHE_MARK.to_string()));
         (body, fields)
     }
 
@@ -1415,32 +1505,36 @@ fn merge_anthropic_usage(target: &mut Usage, value: &Value) {
     }
 }
 
+const CACHE_MARK: &str = "cache_control";
+
 /// Prompt-cache breakpoints on an Anthropic request body: the last tool,
-/// the system prompt, and the newest message's last block before the
-/// per-request turn context. The stable prefix (tools, system, history) is
-/// then cached once and read back on every later request. Three of the
-/// four breakpoints a request may carry.
+/// the system prompt, the end of the newest message, and the end of the
+/// message the request before this one ended with. A server looks back only
+/// some twenty blocks from a breakpoint, and one step with many calls is
+/// longer than that; the older mark is where the cache was written last. So
+/// everything sent before is read back. These are the four breakpoints a
+/// request may carry.
 fn add_cache_breakpoints(body: &mut Value) {
     let mark = json!({"type": "ephemeral"});
     if let Some(last) = body.get_mut("tools").and_then(|t| t.as_array_mut()).and_then(|t| t.last_mut()) {
-        last["cache_control"] = mark.clone();
+        last[CACHE_MARK] = mark.clone();
     }
-    if let Some(system) = body.get("system").and_then(|s| s.as_str()).map(str::to_string) {
+    if let Some(system) = body.get("system").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string) {
         body["system"] = json!([{"type": "text", "text": system, "cache_control": mark.clone()}]);
     }
-    let Some(last) = body.get_mut("messages").and_then(|m| m.as_array_mut()).and_then(|m| m.last_mut()) else {
-        return;
-    };
-    let Some(blocks) = last.get_mut("content").and_then(|c| c.as_array_mut()) else {
-        return;
-    };
-    let target = blocks.iter_mut().rev().find(|b| {
-        let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        // Thinking blocks cannot carry a breakpoint.
-        !matches!(kind, "thinking" | "redacted_thinking")
-    });
-    if let Some(block) = target {
-        block["cache_control"] = mark;
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else { return };
+    let ends = messages.iter_mut().rev().enumerate().filter(|(i, m)| *i == 0 || m["role"] == "user").map(|(_, m)| m).take(2);
+    for message in ends {
+        let Some(blocks) = message.get_mut("content").and_then(|c| c.as_array_mut()) else { continue };
+        // Thinking and empty text cannot carry a breakpoint.
+        let target = blocks.iter_mut().rev().find(|b| match b["type"].as_str().unwrap_or("") {
+            "thinking" | "redacted_thinking" => false,
+            "text" => b["text"].as_str().is_some_and(|t| !t.trim().is_empty()),
+            _ => true,
+        });
+        if let Some(block) = target {
+            block[CACHE_MARK] = mark.clone();
+        }
     }
 }
 
@@ -1727,7 +1821,7 @@ fn merge_details(details: Vec<Value>) -> Vec<Value> {
 /// findings, a helper's report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || text.starts_with(crate::judge::OPEN) || text.starts_with(crate::apart::OPEN) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || text.starts_with(crate::witness::OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.
@@ -1797,7 +1891,7 @@ fn sent_tokens(system: &str, messages: &[Message], render: &shape::Render, proto
                         _ => thinking.len(),
                     },
                 },
-                Block::Image { source, .. } if !attach.next().unwrap_or(false) => image_placeholder(source, render.images).len(),
+                Block::Image { source, data, .. } if !attach.next().unwrap_or(false) => left_out(source, data, render).len(),
                 other => crate::agent::block_chars(other),
             };
         }
@@ -1971,7 +2065,7 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                     let part = if attach.next().unwrap_or(false) {
                         json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
                     } else {
-                        json!({"type": "text", "text": image_placeholder(source, render.images)})
+                        json!({"type": "text", "text": left_out(source, data, render)})
                     };
                     // An image shown by a tool goes inside that tool's
                     // result, where every Anthropic-style server takes it.
@@ -1979,7 +2073,13 @@ fn anthropic_messages_with(messages: &[Message], render: &shape::Render, _fields
                         Some(last) if last["type"] == "tool_result" => {
                             // Several may follow one result: the first makes the list.
                             if last["content"].is_string() {
-                                let text = last["content"].take();
+                                let mut text = last["content"].take();
+                                // Marked as an error it may hold text only:
+                                // with a picture in it the words say it.
+                                if last["is_error"] == true {
+                                    last["is_error"] = json!(false);
+                                    text = json!(format!("ERROR: {}", text.as_str().unwrap_or("")));
+                                }
                                 last["content"] = json!([{"type": "text", "text": text}]);
                             }
                             if let Some(parts) = last["content"].as_array_mut() {
@@ -2128,7 +2228,7 @@ fn openai_messages_with(messages: &[Message], render: &shape::Render, fields: &m
                                 "image_url": {"url": format!("data:{media_type};base64,{data}")},
                             }));
                         } else {
-                            image_parts.push(json!({"type": "text", "text": image_placeholder(source, render.images)}));
+                            image_parts.push(json!({"type": "text", "text": left_out(source, data, render)}));
                         }
                     }
                     _ => {}
@@ -2628,7 +2728,7 @@ mod tests {
         // The history is read again anyway: only the newest stay.
         let mut rewritten = read(6);
         drop_older_images(&mut rewritten);
-        assert_eq!(images_in(&rewritten), MAX_ATTACHED_IMAGES);
+        assert_eq!(pictures(&rewritten).count(), MAX_ATTACHED_IMAGES);
         assert!(matches!(&rewritten[1].content[..], [Block::ToolResult { content, .. }] if content.contains("r0.png is no longer attached")));
 
         let messages = read(MAX_ATTACHED_IMAGES + OLDER_IMAGES + 1);
@@ -2671,12 +2771,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_refusing_images_gets_them_as_text_from_then_on() {
-        let server = MockServer::start(vec![
-            status(400, vec![]),
-            Reply::Text("seen".into()),
-            Reply::Text("again".into()),
-        ])
-        .await;
+        let refused = Reply::Status { code: 400, headers: vec![], body: r#"{"error":{"message":"image input is not supported"}}"#.into() };
+        let server = MockServer::start(vec![refused, Reply::Text("seen".into()), Reply::Text("again".into())]).await;
         let client = mock_client(&server.url);
         let mut request = req();
         request.messages = read_with_image("t1", "shot.png");
@@ -2687,6 +2783,135 @@ mod tests {
         assert!(bodies[0].contains("AAAA"));
         assert!(!bodies[1].contains("AAAA") && bodies[1].contains("does not accept images"));
         assert!(!bodies[2].contains("AAAA"));
+    }
+
+    #[tokio::test]
+    async fn what_a_refusal_names_goes_before_the_images_beside_it() {
+        let refused = Reply::Status { code: 400, headers: vec![], body: r#"{"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.enabled\" is not supported for this model."}}"#.into() };
+        let server = MockServer::start(vec![refused, Reply::Text("a".into()), Reply::Text("b".into())]).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.max_tokens = 8_000;
+        request.messages = read_with_image("t1", "shot.png");
+        for _ in 0..2 {
+            let options = CallOptions { effort: Some(crate::models::Effort::Low), ..CallOptions::default() };
+            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        }
+        let sent: Vec<(bool, bool)> = server.bodies.lock().unwrap().iter().map(|b| (b.to_string().contains("AAAA"), b["thinking"].is_object())).collect();
+        assert_eq!(sent, [(true, true), (true, false), (true, false)]);
+        assert!(!client.models.is_rejected(MIXED_TYPES));
+    }
+
+    #[tokio::test]
+    async fn one_refusal_for_another_reason_does_not_blind_the_session() {
+        let server = MockServer::start(vec![status(400, vec![]), Reply::Text("a".into()), Reply::Text("b".into()), status(400, vec![]), Reply::Text("c".into()), Reply::Text("d".into())]).await;
+        let client = mock_client(&server.url);
+        let mut request = req();
+        request.messages = read_with_image("t1", "shot.png");
+        for _ in 0..4 {
+            client.complete(&request).await.unwrap();
+        }
+        let sent: Vec<bool> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("AAAA")).collect();
+        // Refused, left out, sent again and taken: a later refusal is a
+        // new doubt.
+        assert_eq!(sent, [true, false, true, true, false, true]);
+    }
+
+    fn with_pictures(names: &[&str]) -> ChatRequest {
+        let mut request = req();
+        request.messages = names.iter().flat_map(|name| {
+            let mut read = read_with_image(name, "shot.png");
+            for block in read.iter_mut().flat_map(|m| &mut m.content) {
+                if let Block::Image { data, .. } = block {
+                    *data = format!("DATA{name}");
+                }
+            }
+            read
+        }).collect();
+        request
+    }
+
+    fn refusal(why: &str) -> Reply {
+        Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": why}}).to_string() }
+    }
+
+    fn ok() -> Reply {
+        Reply::Text("ok".into())
+    }
+
+    fn pictures_sent(server: &MockServer) -> Vec<String> {
+        server.bodies.lock().unwrap().iter().map(|b| ["a", "b"].iter().filter(|n| b.to_string().contains(&format!("DATA{n}"))).copied().collect()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_refused_picture_is_left_out_and_the_others_are_not() {
+        for (why, sent) in [
+            // About this one: it stays out, and the next one goes along.
+            ("image exceeds 5 MB maximum", vec!["a", "ab", "a", "a"]),
+            ("unsupported image format", vec!["a", "ab", "a", "a"]),
+            // Not about pictures: tried once more before it stays out.
+            ("something is wrong", vec!["a", "ab", "a", "ab", "a", "a"]),
+        ] {
+            let mut replies = vec![ok()];
+            for _ in 0..sent.iter().filter(|s| **s == "ab").count() {
+                replies.extend([refusal(why), ok()]);
+            }
+            replies.push(ok());
+            let server = MockServer::start(replies).await;
+            let client = mock_client(&server.url);
+            client.complete(&with_pictures(&["a"])).await.unwrap();
+            while server.bodies.lock().unwrap().len() < sent.len() {
+                client.complete(&with_pictures(&["a", "b"])).await.unwrap();
+            }
+            assert_eq!(pictures_sent(&server), sent, "{why}");
+            assert!(client.images_allowed());
+            assert!(server.bodies.lock().unwrap().last().unwrap().to_string().contains("the model server refused it"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_without_its_pictures_too_clears_them() {
+        let server = MockServer::start(vec![refusal("no"), refusal("no"), ok()]).await;
+        let client = mock_client(&server.url);
+        assert!(client.complete(&with_pictures(&["a"])).await.is_err());
+        client.complete(&with_pictures(&["a"])).await.unwrap();
+        assert_eq!(pictures_sent(&server), ["a", "", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_mark_from_an_earlier_session_does_not_keep_pictures_away() {
+        let server = MockServer::start(vec![ok()]).await;
+        let client = mock_client(&server.url);
+        let ledger = crate::models::ledger::LedgerEntry { rejected_fields: ["images".to_string()].into(), ..Default::default() };
+        let resolved = client.models.build("mock", None, Some(&ledger));
+        let render = shape::Render::from_profile(&resolved, &client.models, client.images_allowed());
+        assert!(json!(anthropic_messages_with(&with_pictures(&["a"]).messages, &render, &mut Vec::new())).to_string().contains("DATAa"));
+        // And none is written down any more.
+        client.models.reject("images", "mock");
+        assert!(client.models.pending("mock").is_none_or(|e| e.rejected_fields.is_empty()));
+    }
+
+    #[test]
+    fn a_failed_result_with_a_picture_says_so_in_words() {
+        let mut messages = with_pictures(&["a"]).messages;
+        for block in messages.iter_mut().flat_map(|m| &mut m.content) {
+            if let Block::ToolResult { is_error, content, .. } = block {
+                (*is_error, *content) = (true, "step 1: failed".into());
+            }
+        }
+        let sent = anthropic_messages(&messages, false, true);
+        let result = &sent.last().unwrap()["content"][0];
+        assert_eq!((&result["is_error"], &result["content"][0]["text"], &result["content"][1]["type"]), (&json!(false), &json!("ERROR: step 1: failed"), &json!("image")));
+    }
+
+    #[test]
+    fn only_words_about_pictures_as_such_say_that_a_server_takes_none() {
+        for none in ["image input is not supported", "No endpoints found that support image input", "This model doesn't support images", "At most 0 image(s) may be provided in one request"] {
+            assert!(takes_no_pictures(none), "{none}");
+        }
+        for one in ["image exceeds 5 MB maximum", "Could not process image", "Unsupported image format: bmp", "image/bmp is not supported", "all content must be type `text` if `is_error` is true", "\"thinking.type.enabled\" is not supported for this model."] {
+            assert!(!takes_no_pictures(one), "{one}");
+        }
     }
 
     #[tokio::test]
@@ -2865,9 +3090,8 @@ mod tests {
             ToolDef::new("Bash", "run", json!({"type": "object"})),
         ];
         let request = ChatRequest::new("mock", "You are Meccha.", messages, tools, 100);
-        // Off by default for servers other than Anthropic's own.
-        let plain = mock_client(&server.url);
-        assert!(!plain.config.prompt_cache());
+        let mut plain = mock_client(&server.url);
+        plain.config.prompt_cache = Some(false);
         plain.complete(&request).await.unwrap();
         let mut cached = mock_client(&server.url);
         cached.config.prompt_cache = Some(true);
@@ -2881,7 +3105,52 @@ mod tests {
         let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
         assert!(last[0].get("cache_control").is_none());
         assert_eq!(last[1]["cache_control"], json!({"type": "ephemeral"}), "at the very end: all of it is sent again as it is");
-        assert_eq!(body.to_string().matches("cache_control").count(), 3);
-        assert!(ProviderConfig { base_url: "https://api.anthropic.com".into(), ..ProviderConfig::default() }.prompt_cache());
+        // And where the request before this one ended.
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+        // Whatever the address: a gateway passes them on.
+        for base_url in ["https://api.anthropic.com", "http://127.0.0.1:8790"] {
+            assert!(ProviderConfig { base_url: base_url.into(), ..ProviderConfig::default() }.prompt_cache());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_without_thinking_budgets_is_told_an_effort_instead() {
+        let refuse = |why: &str| Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": why}}).to_string() };
+        let server = MockServer::start(vec![
+            refuse("\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."),
+            Reply::Text("ok".into()),
+            Reply::Text("ok".into()),
+            refuse("output_config: Extra inputs are not permitted"),
+            Reply::Text("ok".into()),
+        ]).await;
+        let client = mock_client(&server.url);
+        let request = ChatRequest::new("mock", "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 8_000);
+        let options = CallOptions { effort: Some(crate::models::Effort::Low), ..CallOptions::default() };
+        for _ in 0..3 {
+            client.stream_with_options(&request, options, &|_| {}, &|_| {}).await.unwrap();
+        }
+        let sent: Vec<(bool, String)> = server.bodies.lock().unwrap().iter().map(|b| (b.get("thinking").is_some(), b["output_config"]["effort"].as_str().unwrap_or("").to_string())).collect();
+        let low = || (false, "low".to_string());
+        assert_eq!(sent, [(true, String::new()), low(), low(), low(), (false, String::new())]);
+        assert!(client.models.take_notices().iter().any(|n| n.contains("neither a number of tokens nor an effort")));
+        // What one model refuses says nothing about another one.
+        let other = ChatRequest { model: "older".into(), ..request.clone() };
+        client.stream_with_options(&other, options, &|_| {}, &|_| {}).await.unwrap();
+        assert_eq!(server.bodies.lock().unwrap().last().unwrap()["thinking"]["budget_tokens"], 1_024);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_cache_marks_gets_none_from_then_on() {
+        for why in ["tools.0.cache_control: Extra inputs are not permitted", "system: Input should be a valid string"] {
+            let refused = Reply::Status { code: 400, headers: vec![], body: json!({"error": {"message": why}}).to_string() };
+            let server = MockServer::start(vec![refused, Reply::Text("ok".into()), Reply::Text("ok".into())]).await;
+            let client = mock_client(&server.url);
+            let request = ChatRequest::new("mock", "You are Meccha.", vec![Message::user_text("hi")], Vec::new(), 100);
+            client.complete(&request).await.unwrap();
+            client.complete(&request).await.unwrap();
+            let marked: Vec<bool> = server.bodies.lock().unwrap().iter().map(|b| b.to_string().contains("cache_control")).collect();
+            assert_eq!(marked, [true, false, false], "{why}");
+        }
     }
 }

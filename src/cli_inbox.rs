@@ -19,20 +19,22 @@ use std::path::Path;
 struct Inbox {
     items: Vec<Item>,
     faces: Vec<Face>,
+    /// What was decided without them and how to change it.
+    decided: Vec<String>,
     daemon: bool,
 }
 
 fn load(cwd: &Path) -> Inbox {
     let running = client::attention(&crate::daemon::state_dir());
     let daemon = running.is_ok();
-    let (mut items, faces) = running.unwrap_or_default();
+    let (mut items, faces, decided) = running.unwrap_or_default();
     let mine = crate::attention::project_items(&crate::talk::store_for(cwd), &cwd.display().to_string());
     // A daemon mission's question is on its project's Talk too.
     let mine: Vec<Item> = mine.into_iter().filter(|m| !items.iter().any(|i| i.kind == m.kind && i.local_id == m.local_id && (i.since == m.since || i.kind == Kind::Held))).collect();
     items.extend(mine);
     items.extend(crate::attention::prompts::open_in(cwd));
     crate::attention::sort(&mut items);
-    Inbox { items, faces, daemon }
+    Inbox { items, faces, decided, daemon }
 }
 
 pub fn run(command: CliCommand, cwd: &Path, color: bool) -> Result<i32> {
@@ -47,6 +49,9 @@ pub fn run(command: CliCommand, cwd: &Path, color: bool) -> Result<i32> {
             } else {
                 rows::remember(&dir, &project, &rows::groups(&inbox.items, &inbox.faces, now).0);
                 cli_out::put(&text(&inbox.items, &inbox.faces, now, cli_out::layout_width().unwrap_or(100), color));
+                for line in &inbox.decided {
+                    cli_out::put(&cli_out::follow_up(line, 2, color));
+                }
                 if let Some(unseen) = client::waiting_unseen(&crate::daemon::state_dir()).filter(|_| !inbox.daemon) {
                     cli_out::put(&cli_out::follow_up(&unseen, 2, color));
                 }
@@ -55,11 +60,32 @@ pub fn run(command: CliCommand, cwd: &Path, color: bool) -> Result<i32> {
         }
         CliCommand::Answer { words } => {
             let numbered = words.first().and_then(|w| w.parse::<usize>().ok()).filter(|_| words.get(1).is_some_and(|w| !is_question(w)));
+            // What was decided without them can still be answered: their word
+            // replaces the decision.
+            let decided = |mission: &str, question: &str, answer: &str, why: anyhow::Error| -> Result<i32> {
+                let asked = json!({"op": "answer", "id": mission, "q": question, "text": answer});
+                let said = client::request(&crate::daemon::state_dir(), &asked).map_err(|e| if e.to_string().contains("put the mission's id first") { e } else { why })?;
+                cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Answered · {}", said["question"].as_str().unwrap_or(question)), None, &format!("{answer} · it had been decided without you"), color));
+                Ok(0)
+            };
             let (item, answer) = match numbered {
-                Some(n) => (by_number(&inbox.items, rows::numbered(&dir, &project, n), n, Kind::Question)?, words[1..].join(" ")),
+                Some(n) => {
+                    let (shown, answer) = (rows::numbered(&dir, &project, n), words[1..].join(" "));
+                    match by_number(&inbox.items, shown.clone(), n, Kind::Question) {
+                        Ok(item) => (item, answer),
+                        Err(why) => return match shown.as_deref().and_then(question_shown) {
+                            Some((mission, question)) if !inbox.items.iter().any(|i| Some(&i.id) == shown.as_ref()) => decided(mission, question, &answer, why),
+                            _ => Err(why),
+                        },
+                    }
+                }
                 None => {
                     let (mission, question, answer) = answer_words(&words)?;
-                    (waiting_item(&inbox.items, Kind::Question, mission, question)?, answer)
+                    match waiting_item(&inbox.items, Kind::Question, mission, question) {
+                        Ok(item) => (item, answer),
+                        Err(why) if inbox.items.iter().any(|i| i.kind == Kind::Question && i.local_id.eq_ignore_ascii_case(question)) => return Err(why),
+                        Err(why) => return decided(mission.unwrap_or(""), question, &answer, why),
+                    }
                 }
             };
             let answer = item.chosen(&answer);
@@ -79,6 +105,9 @@ pub fn run(command: CliCommand, cwd: &Path, color: bool) -> Result<i32> {
                 decide(item, if always { ALWAYS } else { "approve" }, cwd)?;
                 let detail = if always { "and calls like it, for this mission" } else { "it runs once, at the mission's next step" };
                 cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Approved · {}", Row::new(item, now).action), None, detail, color));
+                if !item.open.is_empty() && item.reach != Reach::Project {
+                    cli_out::put(&cli_out::follow_up(&format!("Not settled yet: {}", item.open), 4, color));
+                }
             }
             Ok(0)
         }
@@ -168,6 +197,12 @@ fn by_number(items: &[Item], id: Option<String>, n: usize, kind: Kind) -> Result
         (_, Kind::Question) => Err(anyhow!("{n} is not a question: {}", item.title)),
         _ => Err(anyhow!("{n} is not a held action: {}", item.title)),
     }
+}
+
+/// The mission and question of an inbox id (`q:<mission>:Q1:<since>`).
+fn question_shown(id: &str) -> Option<(&str, &str)> {
+    let mut parts = id.strip_prefix("q:")?.splitn(3, ':');
+    Some((parts.next()?, parts.next()?)).filter(|(mission, q)| *mission != "local" && is_question(q))
 }
 
 fn is_question(w: &str) -> bool {
@@ -274,14 +309,17 @@ fn row_text(row: &Row, width: usize, color: bool, out: &mut String) {
 fn next(groups: &[Group]) -> Option<String> {
     let rows: Vec<&Row> = groups.iter().flat_map(|g| &g.rows).collect();
     let mut parts = Vec::new();
-    if let Some(held) = rows.iter().find(|r| r.item.kind == Kind::Held) {
+    // What is still open comes before what would send it out.
+    let waits = |r: &&&Row| r.item.kind == Kind::Held && (r.item.open.is_empty() || r.item.reach == Reach::Project);
+    let asks = rows.iter().find(|r| r.item.kind == Kind::Question);
+    if let Some(held) = rows.iter().find(waits).or_else(|| rows.iter().find(|r| r.item.kind == Kind::Held && asks.is_none())) {
         parts.push(format!("meccha approve {} (or deny)", held.number));
         let local = rows.iter().filter(|r| r.item.reach == Reach::Project).count();
         if local > 1 {
             parts.push(format!("meccha approve all ({local} that stay in their project)"));
         }
     }
-    if let Some(q) = rows.iter().find(|r| r.item.kind == Kind::Question) {
+    if let Some(q) = asks {
         parts.push(format!("meccha answer {} <your answer>", q.number));
     }
     if let Some(e) = rows.iter().find(|r| matches!(r.item.kind, Kind::Escalation | Kind::Budget)) {
@@ -331,6 +369,20 @@ mod tests {
         assert!(text(&[], &[], now, 100, false).contains("Nothing needs you"));
         assert!(by_number(&items, Some("q:3f2a9c01:Q3".into()), 1, Kind::Held).unwrap_err().to_string().contains("not a held action"));
         assert!(by_number(&items, Some("gone".into()), 2, Kind::Held).unwrap_err().to_string().contains("no longer waits"));
+    }
+
+    #[test]
+    fn what_would_leave_is_not_offered_before_what_is_open() {
+        let now = Utc::now();
+        let mut push = held("h1", "git push origin main", Reach::Once, now);
+        push.open = "The opening date".into();
+        let ask = Item { id: "q:a81b7700:Q0:x".into(), kind: Kind::Question, mission: "a81b7700".into(), detail: "The opening date".into(), local_id: "Q0".into(), critical: true, ..Default::default() };
+        let shown = text(&[push.clone(), ask], &[], now, 100, false);
+        assert!(shown.contains("not settled yet: The opening date"), "{shown}");
+        assert!(shown.contains("→ meccha answer 2 <your answer>") && !shown.contains("meccha approve"), "{shown}");
+        assert!(text(&[push], &[], now, 100, false).contains("meccha approve 1 (or deny)"), "their word still settles it");
+        assert_eq!(question_shown("q:a81b7700:Q1:2026-12-25T10:00:00Z"), Some(("a81b7700", "Q1")));
+        assert!(question_shown("h:a81b7700:h1").is_none() && question_shown("q:local:Q1:x").is_none());
     }
 
     #[test]

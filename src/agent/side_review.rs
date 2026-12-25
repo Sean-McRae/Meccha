@@ -90,6 +90,8 @@ pub(super) fn findings(report: &str) -> Option<String> {
 
 /// Opens the findings' block; transcripts show it as a system note.
 const FINDINGS_TAG: &str = "<auto_verify>";
+/// Opens what a look at the finished work found.
+const LOOK_TAG: &str = "<held_against_the_best>";
 
 /// How a review ended, for the one line at the prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +100,9 @@ pub enum ReviewNote {
     Findings { files: usize },
     /// It could not run to its end, and why.
     Failed(String),
+    /// Somebody looked at the finished work: what they noticed first, and
+    /// whether it means that the person does not have what they asked for.
+    Noticed { what: String, unsolved: bool },
 }
 
 struct Running {
@@ -113,6 +118,9 @@ struct Inner {
     /// Stopped before it was done: part of the next review.
     carried: Option<ReviewJob>,
     note: Option<ReviewNote>,
+    /// The look at the finished work, and what it noticed first.
+    look: Option<tokio::task::JoinHandle<()>>,
+    noticed: Option<ReviewNote>,
 }
 
 /// The session's review that runs beside the prompt (at most one).
@@ -127,7 +135,8 @@ impl SideReview {
     }
 
     pub fn is_running(&self) -> bool {
-        self.lock().running.is_some()
+        let inner = self.lock();
+        inner.running.is_some() || inner.look.as_ref().is_some_and(|l| !l.is_finished())
     }
 
     fn has_carried(&self) -> bool {
@@ -136,17 +145,20 @@ impl SideReview {
 
     /// How the last review ended, until [`Self::take_note`].
     pub fn note(&self) -> Option<ReviewNote> {
-        self.lock().note.clone()
+        let inner = self.lock();
+        inner.note.clone().or_else(|| inner.noticed.clone())
     }
 
     pub fn take_note(&self) -> Option<ReviewNote> {
-        self.lock().note.take()
+        let mut inner = self.lock();
+        inner.note.take().or_else(|| inner.noticed.take())
     }
 
     /// Stop the review; its job waits for the next one.
     fn halt(&self) -> Option<tokio::task::JoinHandle<()>> {
         let mut inner = self.lock();
-        let running = inner.running.take()?;
+        let look = inner.look.take().inspect(|look| look.abort());
+        let Some(running) = inner.running.take() else { return look };
         running.task.abort();
         inner.carried = Some(match inner.carried.take() {
             Some(earlier) => earlier.joined(running.job),
@@ -170,13 +182,16 @@ impl SideReview {
         let mut inner = self.lock();
         inner.carried = None;
         inner.note = None;
+        inner.noticed = None;
         crate::tools::registry::drop_notices(session, FINDINGS_TAG);
+        crate::tools::registry::drop_notices(session, LOOK_TAG);
     }
 
     /// Start a review of `job` and of what earlier ones left, when that is
     /// more than one file.
     fn start(&self, ctx: ToolContext, job: ReviewJob) {
         self.halt();
+        self.lock().noticed = None;
         let mut inner = self.lock();
         let job = match inner.carried.take() {
             Some(earlier) => earlier.joined(job),
@@ -264,6 +279,27 @@ impl Agent {
         ctx.event_tx = None;
         ctx.interactive = false;
         self.state.review.start(ctx, job);
+    }
+
+    /// Have somebody look at the finished work while the person reads the
+    /// answer. It gives way to their next message, which takes along what
+    /// was found; the first of it is said in a line at the prompt.
+    pub(super) fn look_alongside(&self, request: &str, answer: &str, since: std::time::SystemTime, limit: std::time::Duration) {
+        let mut ctx = self.tool_context();
+        ctx.event_tx = None;
+        ctx.interactive = false;
+        let (model, request, answer) = (self.model.clone(), request.to_string(), answer.to_string());
+        let state = self.state.clone();
+        let mut inner = state.review.lock();
+        inner.look = Some(tokio::spawn(async move {
+            let Some(found) = crate::apart::check(&ctx, &model, &request, &answer, since, limit, crate::apart::When::After).await else { return };
+            let mut inner = ctx.state.review.lock();
+            // Stopped meanwhile: the person has moved on.
+            if inner.look.take().is_some() {
+                inner.noticed = Some(ReviewNote::Noticed { what: found.raised.into_iter().next().unwrap_or_default(), unsolved: found.unsolved });
+                crate::tools::registry::post_notice(&ctx.session_id, found.said.text());
+            }
+        }));
     }
 }
 

@@ -1088,6 +1088,15 @@ pub(crate) fn review_line(note: &crate::agent::side_review::ReviewNote, width: u
             let fits = full.chars().count() + 4 <= width;
             (theme::WARNING, theme::glyph::WARN, if fits { full } else { format!("Review: problems {next}") })
         }
+        ReviewNote::Noticed { what, unsolved } => {
+            let what = crate::render::sanitize(what.lines().next().unwrap_or(""));
+            let head = if *unsolved { "Not solved yet: " } else { "Could be better: " };
+            let next = format!(" {} your next message hands it over", theme::glyph::ARROW);
+            // Narrow: what is wrong matters more than what happens next.
+            let room = width.saturating_sub(4 + head.chars().count());
+            let next = if what.chars().count() + next.chars().count() <= room { next } else { String::new() };
+            (theme::WARNING, theme::glyph::WARN, format!("{head}{what}{next}"))
+        }
         ReviewNote::Failed(why) => (theme::MUTED, theme::glyph::DOT, format!("Review not finished: {}", why.lines().next().unwrap_or(""))),
     };
     let text = theme::truncate_visible(&text, width.saturating_sub(4).max(10));

@@ -1,7 +1,7 @@
 //! Layer 5: the organization, and discovery mode.
 //!
-//! A large mission (its charter says `mode: organized` or `discovery`, or
-//! its time budget reaches `org.autoOrganizeMinutes`) runs as an
+//! A mission the person wants run by many agents (`/org start`, or a time
+//! budget that reaches the `org.autoOrganizeMinutes` they set) runs as an
 //! organization: the root agent is the **steward**. Each cycle it reads the
 //! board, the ledger and the last cycle journal; plans and posts tasks; the
 //! swarm's slot pool runs them as workers (fresh context each, specialists
@@ -86,7 +86,7 @@ pub struct OrgSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f64>,
     /// A charter time budget at least this long organizes the mission
-    /// without being asked (default 480 = 8h; 0 turns it off).
+    /// without being asked (off unless the person sets it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_organize_minutes: Option<u64>,
     /// Maintenance roles run when slots would otherwise idle (default on).
@@ -146,7 +146,7 @@ impl OrgSettings {
         self.similarity.unwrap_or(0.5).clamp(0.05, 1.0)
     }
     pub fn auto_minutes(&self) -> u64 {
-        self.auto_organize_minutes.unwrap_or(480)
+        self.auto_organize_minutes.unwrap_or(0)
     }
     pub fn maintenance_on(&self) -> bool {
         self.maintenance.unwrap_or(true)
@@ -689,11 +689,13 @@ mod tests {
         m.ext.charter = Some(crate::mission::Charter { budget_minutes: Some(120), ..Default::default() });
         assert!(ensure(&mut m, dir.path(), &OrgSettings::default()).is_none());
         assert!(m.ext.org.is_none() && !dir.path().join(".meccha").exists());
-        // A big budget organizes it; so does an explicit mode.
+        // Nor does a long one, unless the person set from what length on.
         m.ext.charter.as_mut().unwrap().budget_minutes = Some(600);
-        assert!(ensure(&mut m, dir.path(), &OrgSettings::default()).unwrap().contains("organization"));
+        assert!(ensure(&mut m, dir.path(), &OrgSettings::default()).is_none());
+        let long = OrgSettings { auto_organize_minutes: Some(480), ..Default::default() };
+        assert!(ensure(&mut m, dir.path(), &long).unwrap().contains("organization"));
         assert_eq!(m.ext.org.as_ref().unwrap().mode, "organized");
-        assert!(ensure(&mut m, dir.path(), &OrgSettings::default()).is_none(), "announced once");
+        assert!(ensure(&mut m, dir.path(), &long).is_none(), "announced once");
         let mut d = Mission::new("find a faster sort");
         d.ext.charter = Some(crate::mission::Charter { mode: "discovery".into(), ..Default::default() });
         ensure(&mut d, dir.path(), &OrgSettings { auto_organize_minutes: Some(0), ..Default::default() });

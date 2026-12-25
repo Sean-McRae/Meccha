@@ -225,7 +225,7 @@ mod tests {
         assert!(in_answer(&cleared, 1, "There were 1000 trips.").is_empty());
         // Being told about a figure does not make it seen.
         let mut told = turn.clone();
-        told.push(Message::user_text(crate::witness::message(&[fact(&["7777".into()])])));
+        told.push(Message::user_text(crate::witness::message(&[fact(&["7777".into()])], "")));
         assert_eq!(in_answer(&told, 1, "7777 trips."), ["7777"]);
     }
 

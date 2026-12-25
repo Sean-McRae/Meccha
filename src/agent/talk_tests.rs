@@ -168,6 +168,7 @@ async fn a_worker_asks_the_steward_mid_task_and_board_run_returns_early_so_it_ca
     ]);
     route(&server, vec![("Assigned task: T1 ", worker), ("steward under test", steward)], log.clone());
     let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    super::org_tests::started_by_the_person(&agent, "Wire the API client", "organized");
     let _ = agent.run_turn("Wire the API client", &None).await;
 
     let results = results(&agent);
@@ -240,6 +241,7 @@ async fn two_workers_ask_each_other_mid_task_and_both_finish_with_the_answers() 
     let t2 = peer("Which key type does the client use?", "w-T1", "Does the cache expose get_or_insert?", "Yes: Cache::get_or_insert(key, f).", "String keys, owned.");
     route(&server, vec![("Assigned task: T1 ", t1), ("Assigned task: T2 ", t2), ("steward under test", steward)], log.clone());
     let mut agent = root_agent(root, &server.url, "You are the steward under test.");
+    super::org_tests::started_by_the_person(&agent, "Client and cache", "organized");
     let run = tokio::time::timeout(std::time::Duration::from_secs(90), agent.run_turn("Client and cache", &None)).await;
     assert!(run.is_ok(), "the agents deadlocked; log: {:#?}", log.lock().unwrap().iter().map(|(k, b)| (k.clone(), b.len())).collect::<Vec<_>>());
 

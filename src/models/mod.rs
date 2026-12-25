@@ -147,11 +147,27 @@ pub struct CacheMonitor {
     prev_prompt: usize,
 }
 
+/// What the server made of one picture.
+#[derive(Default)]
+struct Picture {
+    taken: bool,
+    /// Requests refused with it in them since it was last taken.
+    refusals: u32,
+    /// Not sent.
+    out: bool,
+}
+
+/// This often refused, a picture stays out.
+const REFUSED: u32 = 2;
+
 #[derive(Default)]
 struct Learned {
     rejected: BTreeSet<String>,
+    /// The same by model.
+    refused: BTreeSet<(String, String)>,
     /// Signatures of thinking the server no longer takes back.
     stale_thinking: BTreeSet<String>,
+    pictures: HashMap<u64, Picture>,
     windows: HashMap<String, usize>,
     /// The window the server stated when it was asked again.
     stated: HashMap<String, usize>,
@@ -521,10 +537,27 @@ impl Registry {
 
     /// A body field Meccha added on its own that the server refused.
     pub fn reject(&self, field: &str, model: &str) {
-        self.learned.lock().unwrap().rejected.insert(field.to_string());
+        {
+            let mut learned = self.learned.lock().unwrap();
+            learned.rejected.insert(field.to_string());
+            learned.refused.insert((model.to_string(), field.to_string()));
+        }
+        // Whether pictures are taken is found out anew in every session.
+        if field.starts_with("images") {
+            return;
+        }
         let field = field.to_string();
         self.observe(model, move |e| {
             e.rejected_fields.insert(field.clone());
+        });
+    }
+
+    /// Send again what was refused for a reason that may have been another.
+    pub fn allow(&self, field: &str, model: &str) {
+        self.learned.lock().unwrap().rejected.remove(field);
+        let field = field.to_string();
+        self.observe(model, move |e| {
+            e.rejected_fields.remove(&field);
         });
     }
 
@@ -539,6 +572,59 @@ impl Registry {
 
     pub fn stale_thinking(&self) -> BTreeSet<String> {
         self.learned.lock().unwrap().stale_thinking.clone()
+    }
+
+    pub fn refused_pictures(&self) -> BTreeSet<u64> {
+        self.learned.lock().unwrap().pictures.iter().filter(|(_, p)| p.out).map(|(key, _)| *key).collect()
+    }
+
+    pub fn took_pictures(&self) -> bool {
+        self.learned.lock().unwrap().pictures.values().any(|p| p.taken)
+    }
+
+    /// A request with these was refused: those the server never took are
+    /// left out, or all where it took each before. Returns which.
+    pub fn refuse_pictures(&self, sent: &[u64], named: bool) -> Vec<u64> {
+        let pictures = &mut self.learned.lock().unwrap().pictures;
+        let new: Vec<u64> = sent.iter().filter(|k| !pictures.get(k).is_some_and(|p| p.taken)).copied().collect();
+        let blamed = if new.is_empty() { sent.to_vec() } else { new };
+        for key in &blamed {
+            let picture = pictures.entry(*key).or_default();
+            picture.refusals = if named { REFUSED } else { picture.refusals + 1 };
+            picture.out = true;
+        }
+        blamed
+    }
+
+    /// A request went through with `sent`, and without `left_out`: of these
+    /// only what was refused for good stays out.
+    pub fn settle_pictures(&self, sent: &[u64], left_out: &[u64]) {
+        let pictures = &mut self.learned.lock().unwrap().pictures;
+        for key in sent {
+            pictures.insert(*key, Picture { taken: true, ..Picture::default() });
+        }
+        for key in left_out {
+            if let Some(picture) = pictures.get_mut(key) {
+                picture.out = picture.refusals >= REFUSED;
+            }
+        }
+    }
+
+    /// Leaving these out did not help: it was not them.
+    pub fn clear_pictures(&self, keys: &[u64]) {
+        let pictures = &mut self.learned.lock().unwrap().pictures;
+        for key in keys {
+            if let Some(picture) = pictures.get_mut(key) {
+                (picture.refusals, picture.out) = (0, false);
+            }
+        }
+    }
+
+    /// What was refused for this model, now or in an earlier session.
+    pub fn refused(&self, model: &str, resolved: &Resolved) -> BTreeSet<String> {
+        let learned = self.learned.lock().unwrap();
+        let now = learned.refused.iter().filter(|(m, _)| m == model).map(|(_, f)| f.clone());
+        now.chain(resolved.profile.request.drop_fields.iter().cloned()).collect()
     }
 
     pub fn is_rejected(&self, field: &str) -> bool {

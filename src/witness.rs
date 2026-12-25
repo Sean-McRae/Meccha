@@ -4,7 +4,7 @@
 //! it observed itself: a file of which only the beginning was read, a file
 //! the request names that is not there, one that was made and does not open,
 //! a program changed after its last run, a last command that failed,
-//! something made and never once used. No
+//! something made and never once used, a page nobody has looked at. No
 //! opinion and no "check yourself": measured, those help little and break
 //! right answers, while facts from outside help models of every size. It is
 //! said once for each fact, and the model decides what it means.
@@ -29,18 +29,21 @@ struct Step<'a> {
     text: String,
     result: &'a str,
     failed: bool,
+    /// A picture was shown with the result or later.
+    pictured: bool,
 }
 
 fn steps<'a>(turn: impl Iterator<Item = &'a Message> + Clone) -> Vec<Step<'a>> {
     let blocks = || turn.clone().flat_map(|m| &m.content);
-    let results: BTreeMap<&str, (&str, bool)> = blocks().filter_map(|b| match b {
-        Block::ToolResult { tool_use_id, content, is_error } => Some((tool_use_id.as_str(), (content.as_str(), *is_error))),
+    let last_picture = turn.clone().enumerate().filter(|(_, m)| m.content.iter().any(|b| matches!(b, Block::Image { .. }))).last().map(|(at, _)| at);
+    let results: BTreeMap<&str, (&str, bool, bool)> = turn.clone().enumerate().flat_map(|(at, m)| m.content.iter().map(move |b| (at, b))).filter_map(|(at, b)| match b {
+        Block::ToolResult { tool_use_id, content, is_error } => Some((tool_use_id.as_str(), (content.as_str(), *is_error, last_picture.is_some_and(|p| p >= at)))),
         _ => None,
     }).collect();
     blocks().filter_map(|b| match b {
         Block::ToolUse { id, name, input } => {
-            let (result, failed) = results.get(id.as_str()).copied()?;
-            Some(Step { name, input, text: input.to_string(), result, failed })
+            let (result, failed, pictured) = results.get(id.as_str()).copied()?;
+            Some(Step { name, input, text: input.to_string(), result, failed, pictured })
         }
         _ => None,
     }).collect()
@@ -264,6 +267,16 @@ pub fn not_opened_yet<'a>(cwd: &Path, turn: impl Iterator<Item = &'a Message> + 
     since(true).filter(|_| pages).or_else(|| since(false))
 }
 
+/// Whether there is a version to look at: something was written, and opened
+/// or run since.
+pub fn tried<'a>(cwd: &Path, turn: impl Iterator<Item = &'a Message> + Clone) -> bool {
+    let steps = steps(turn);
+    let made = written(&steps);
+    let pages = made.iter().any(|(_, _, n)| is_page(n));
+    let Some(last) = made.iter().filter(|(_, _, n)| is_web(n, pages) || is_program(n)).map(|(i, _, _)| *i).max() else { return false };
+    steps[last..].iter().any(|s| !s.failed && (opens(cwd, s, &made) || matches!(s.name, "Script" | "Repl" | "Terminal") || command(s).is_some_and(|c| !crate::shell::with_cwd(cwd, || crate::shell::is_read_only(c)))))
+}
+
 /// What was made and not used once as the person will use it: seen, not
 /// supposed, and only what was made in this turn.
 fn never_used(cwd: &Path, steps: &[Step], last_run: usize, ran: bool, stale: &BTreeSet<&str>) -> Vec<String> {
@@ -282,6 +295,13 @@ fn never_used(cwd: &Path, steps: &[Step], last_run: usize, ran: bool, stale: &BT
         };
         let opened = steps.iter().any(|s| opens(cwd, s, &made));
         let names = pages.iter().copied().collect::<Vec<_>>().join(", ");
+        // Text read from a page, or a test that passes, says nothing of how
+        // it looks. A picture counts from the first version on.
+        let first = made.iter().filter(|(_, _, n)| web(n)).map(|(i, _, _)| *i).min().unwrap_or(last);
+        let looked = steps[first].pictured || steps[first..].iter().any(|s| matches!(s.name, "Agent" | "Computer" | "Compare") || (s.name == "Browser" && !s.failed && s.text.contains("shot\"")));
+        if opened && !looked {
+            out.push(format!("{names} was opened and never seen: no picture of it was looked at, neither at a computer's width nor at a phone's."));
+        }
         if !opened {
             out.push(format!("{names} was made and never opened."));
         } else if !steps[last..].iter().any(acts) && made.iter().filter(|(_, _, n)| web(n)).map(|(_, p, _)| *p).collect::<BTreeSet<_>>().into_iter().any(|p| takes_input(&source(cwd, p))) {
@@ -299,9 +319,9 @@ fn never_used(cwd: &Path, steps: &[Step], last_run: usize, ran: bool, stale: &BT
 }
 
 /// The facts as the model gets them.
-pub fn message(facts: &[String]) -> String {
+pub fn message(facts: &[String], time: &str) -> String {
     format!(
-        "{OPEN}\nBefore this goes to the person, what Meccha saw happen:\n{}\nIf this means that something in the answer or the files is not right yet, put that right now (work out what was assumed, run what was changed) and then give the full answer. If it means nothing here, reply with only OK, and the answer above goes out as it is.\n</what_happened>",
+        "{OPEN}\nBefore this goes to the person, what Meccha saw happen:\n{}\nIf this means that something in the answer or the files is not right yet, put that right now (work out what was assumed, run what was changed) and then give the person the full answer: they know nothing of this message. If it means nothing here, reply with only OK, and the answer above goes out as it is.{time}\n</what_happened>",
         facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
     )
 }
@@ -372,7 +392,8 @@ mod tests {
         turn.extend(wrote("2", "game.js", "addEventListener('keydown', go)"));
         assert_eq!(said(&turn), ["index.html was made and never opened."]);
         turn.extend(call("3", "Browser", json!({"action": "navigate", "url": "http://localhost:1/"}), "ok", false));
-        assert!(said(&turn)[0].contains("nothing was ever pressed or clicked"), "{:?}", said(&turn));
+        assert!(said(&turn)[1].contains("nothing was ever pressed or clicked"), "{:?}", said(&turn));
+        turn.extend(call("3b", "Browser", json!({"action": "shot"}), "ok", false));
         turn.extend(call("4", "Browser", json!({"action": "play", "steps": [{"action": "key_hold", "key": "ArrowUp", "seconds": 1}]}), "ok", false));
         assert!(said(&turn).is_empty(), "{:?}", said(&turn));
         turn.extend(wrote("5", "game.js", "addEventListener('keydown', go2)"));
@@ -399,9 +420,20 @@ mod tests {
         assert_eq!(early(&turn).unwrap(), "Written since anything was last opened: a.js, b.js, c.js.");
         let turn: Vec<Message> = ["a.py", "b.py", "c.py", "d.py"].iter().flat_map(|n| wrote(n, n, &long)).collect();
         assert_eq!(early(&turn).unwrap(), "Written and not run yet: a.py, b.py, c.py, d.py.");
+        // A version to look at is one that was tried after its last change.
+        assert!(!tried(cwd, turn.iter()));
+        let mut turn = turn;
+        turn.extend(call("5", "Bash", json!({"command": "python3 a.py"}), "ok", false));
+        assert!(tried(cwd, turn.iter()));
+        turn.extend(wrote("6", "a.py", "x"));
+        assert!(!tried(cwd, turn.iter()));
         // A page to read needs no trying.
         let mut turn = wrote("1", "page.html", "<h1>Hello</h1>").to_vec();
         turn.extend(call("2", "Browser", json!({"action": "navigate", "url": "file:///x/page.html"}), "ok", false));
+        // Only its text was read; then it was looked at, whichever way.
+        assert_eq!(said(&turn), ["page.html was opened and never seen: no picture of it was looked at, neither at a computer's width nor at a phone's."]);
+        turn.extend(call("3", "Read", json!({"file_path": "page.png"}), "ok", false));
+        turn[5].content.push(Block::Image { media_type: "image/png".into(), data: String::new(), source: "page.png".into(), width: 9, height: 9 });
         assert!(said(&turn).is_empty(), "{:?}", said(&turn));
     }
 }
