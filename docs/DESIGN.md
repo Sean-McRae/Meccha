@@ -454,10 +454,7 @@ the agent panel.
   reporting is on: a click on a row opens it, the wheel moves the selection.
   The click row is mapped through a cursor position report (the cursor rests
   on the region's last row). Reporting is turned off when focus leaves, when
-  the viewer opens, when the turn ends, and on every exit path. A click
-  without the ↓ first cannot be had beside those two: terminals report
-  clicks and the wheel together or not at all, and with reporting on a plain
-  drag no longer selects text.
+  the viewer opens, when the turn ends, and on every exit path.
 - After the turn, agents still running in the background turn the idle
   footer into `2 agents running · ↓ to view`; ↓ on the empty composer opens
   the `/subagents` browser, which updates live.
@@ -764,16 +761,8 @@ never a guess.
   as `Exact details from the original: …`.
 - Whatever is typed while an agent works (steers, queued messages, `/quick`
   requests, messages to a sleeping daemon mission) is delivered as typed,
-  at the next step, with no model call in between. A loosely worded steer is
-  also put in precise terms (`agent/steer_reading.rs`), beside the work: the
-  rewording starts when Enter is pressed, goes along if it is there at
-  delivery, joins before a later model call of the turn if it comes later,
-  and is dropped when the turn ends first. The typed words always stand and
-  win where the two differ; `⎿  Polished · …` shows the rewording. On a local
-  server that holds one prompt a second call would push the agent's out and
-  cost a full re-read, so there two lines beside the steer have the agent
-  settle its precise meaning itself; `polish.model` names another model to
-  reword with instead.
+  with no model call in between: the work it steers is waiting, and on a
+  server with one cached prompt the call would cost a full re-read.
 - The translation is a side call (`Lane::Side`): its own slot, and no
   reasoning where the model's profile can turn it off.
 - Failure never blocks a message. Errors, timeouts (4s by default),
@@ -791,8 +780,9 @@ never a guess.
   `small_model`, or give a model id. The translation goes through the same
   provider client as everything else, so it works with any provider.
 - Headless runs (`-p`, `--input-format`) are sent as given: scripts need
-  the bytes they wrote. Agents word what they ask each other themselves;
-  Talk's conduct lines say to make it stand on its own.
+  the bytes they wrote. Agent-to-agent asks call
+  `polish::polish_message(runtime, model, PolishKind::AgentAsk, text,
+  messages)` and send `polish::for_agent(polished, text)`.
 
 ### Voice (`src/dictate/`, `src/interactive/voice_ui.rs`)
 
@@ -1692,49 +1682,17 @@ every model gets, whatever the work:
 look: measured on the same loose request, a model told to look first still
 drew from memory. So the harness does the first look, for every model alike.
 Before the first step of a typed request (not a reply, a command or a
-subagent) one short side question returns what to look at (none, usually
-one, at most four) and whether an ordinary attempt would come out only
-passable; no phrase, field or model is keyed on. Only then a second question
-asks what sets the best of its kind apart; when that names a long list, a
-third shows the model its own list and asks what is missing from it, part by
-part, because what comes to mind first is not all it knows. It runs beside
-the searches for the first list, nobody waits for it, and what it adds goes
-to the work and to the check at the finish (`src/apart.rs`). Meccha runs the searches through
-the same permission check and hooks as any call of the model's
-(`guarded_call`), only when they are allowed without asking, and adds what
-they bring as untrusted data.
+subagent) one short side question returns up to two things to look at, or
+none; no phrase, field or model is keyed on. Meccha then runs the searches
+through the same permission check and hooks as any call of the model's
+(`guarded_call`), only when WebSearch is allowed without asking, and adds the
+result to the request as untrusted data.
 
-- Nobody waits for more than the first sight of the real thing, and for that
-  30 s at most. An entry of the answer is searched for as soon as it is
-  closed, while the rest is still being written. Telling the real ones from
-  the rest, the names of the field and further subjects go on beside the work
-  (`Looking`) and arrive as messages between its steps.
-- What is told is what a model uses, not all that was found: three thousand
-  tokens at the start instead of eleven. The names of the methods come at
-  once, each in a line; how one is done waits (`State::how`) until a step of
-  the work is at it, that is, until what the model just said or did has the
-  words of its name, and then two at most come between two steps. Of a page
-  the passages come that answer the question, without its menus; of a search,
-  titles and addresses. What was found and not opened is named as such,
-  because a first look is a start and not the research.
-- Pictures that stay in sight to the end go along with every request, so each
-  gets at most 336 KB and an opening message at most 1 MB
-  (`tools::picture::{within, fit}`): a coarser JPEG first, then a smaller one,
-  and none is left out. The files on disk stay as they are.
-- A model that feels sure still sees the real thing before it settles: work
-  that began without it is held before its second step, and an answer given
-  without it is held against it. Something made does not end before its
-  examples are there. All of this counts from the start of the look and ends
-  after 120 s, which is less than everybody used to wait.
 - For pictures the model points at the real ones on a numbered sheet, one
   better search is allowed when too few are, more of the same are taken from
-  the page that had the best one, and `Compare` measures what they share. A
-  whole scene is an original when a scene is what will be made. One picture
-  printed on ten things is one picture (`meccha_compare::originals`), shown by
-  the copy with the most detail; sizes are judged against each other, never by
-  a number, because a sprite is rightly small.
-- The judge holds the result against the examples of the first subject: what
-  people look at hardest.
+  the page that had the best one, and `Compare` measures what they share.
+- Time is bounded (10 s for the question, 60 s for the looks); whatever is
+  missing at the end is left out and the work starts.
 - `lookFirst: false` in the config turns it off.
 
 **Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
@@ -1758,9 +1716,8 @@ proportions and colors of a thing and still draws flat boxes, because flat
 shapes are all it can place. A scene here is a list of forms: an outline, a
 material (its tones from dark to light), how round it is, folds, lights and
 strands. The painter lights them, paints at the final size and limits the
-colors the way the real ones do. What is painted is the model's own drawing.
-`trace` turns a real picture into such a scene to study it, or to change one
-of the user's own; it is not where new work starts. `like` puts the result beside real examples. `as` paints a new
+colors the way the real ones do. `trace` turns a real picture into such a
+scene, `like` puts the result beside real examples. `as` paints a new
 outline after a real piece: each new pixel finds the place in the real one
 with the same position in its shape and the same surroundings
 (`finish.rs`), so shape and colors are new and the brushwork is real. A
@@ -2299,17 +2256,6 @@ decides whether a message changes the mission or is a separate quick
 request (answer it briefly, then resume); `/quick` or `/btw` forces a
 quick request, delivered as `<quick_request>` and logged `quick`.
 
-**Questions outside a mission (`tools/ask.rs`).** The dialog waits five
-minutes (`missions.questionDeadlineSecs`), and longer while keys are being
-pressed or were in the last two minutes (`presence::nobody_answers`). Then it
-closes and the work goes on: answers already given stand, a benign question
-takes its default, one that cannot be undone is left for the person, and the
-rest goes to the collective below, whose advisers are given what the person
-asked for. The result names each choice and why, and asks for them to be told
-at the end. What was half typed moves to the composer. A message sent
-meanwhile stops the advisers and counts as the answer. Consent never comes
-from silence: permission prompts, keys and installs treat no answer as no.
-
 **Questions.** `AskUserQuestion` during a live mission never waits. One
 decision per question (a compound question is refused: split it), 2+
 options, each with an optional `reversible`, plus `default` (first option
@@ -2797,17 +2743,7 @@ A new digest prints one muted line under the welcome:
 - Supervisor (`daemon.crashWindowSecs`, default 3600): a crash (panic, or a
   turn that failed for a reason other than an outage) restarts from the
   journal; the second within the window restarts from the brief in a fresh
-  session; the third escalates (needs you + notification). A mission that
-  merely stops short (goal open, an audit gap, no more turns, a server that
-  is up but fails every request) does not call the user: it parks and tries
-  another way after 1, 4, 16, 64 minutes and so on up to six hours
-  (`daemon.stallPauseSecs` sets the first), so a goal that cannot be met
-  costs a few turns a day. Each try is told how the last one ended; from the
-  second on independent advisers say what they would try. A newly proven goal
-  or a word from the user starts the count again. After four in a row the
-  user is told once, without being asked for anything. It needs them only for
-  what is theirs: a held action, a decision that cannot be undone, a budget.
-  Subagents in the
+  session; the third escalates (needs you + notification). Subagents in the
   daemon run under the same policy and escalate to their parent as the tool
   result.
 - Circuit breaker (per endpoint): 5 consecutive connection/network/5xx
@@ -3851,20 +3787,6 @@ results, MCP answers and shell fetches reach the model inside
 `<untrusted source="web:docs.rs" call="toolu_12" note="…">…</untrusted>`;
 content cannot close the tag early. The tag is advisory; enforcement does
 not depend on the model heeding it.
-
-**What the browser keeps (`crates/browser/src/kept.rs`).** In a session at the
-terminal Chrome's profile stays in `browser/profile` in Meccha's config
-folder: cookies, logins, site data, history and cache, for every site. A
-login its site ends with the browser is gone, as in any browser.
-The folder is readable by the user alone (0700); its contents are as readable
-to the user's own programs as any browser's. Saved passwords are never made.
-One process has it at a time (a lock file beside it): a second session, and
-every run without a person (`-p`, the daemon, tests), gets a temporary
-profile that is deleted. Local pages keep their storage and service workers
-too, so `/browser private` (this session) or `"keep_logins": false` under
-`browser` (always; `MECCHA_BROWSER_KEEP_LOGINS=0`) is the way to a clean one.
-`/browser forget` deletes everything kept. Chrome is asked to end and given
-two seconds before it is killed, because it writes the last logins then.
 
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.

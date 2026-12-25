@@ -43,7 +43,6 @@ impl Row {
             // Its short id is for the shell; a person reads the question.
             Kind::Question => item.detail.clone(),
             Kind::Held if item.tool == "Bash" => format!("Run {}", item.detail),
-            Kind::Permission if !item.header.is_empty() => item.title.clone(),
             Kind::Permission => format!("Allow {}", item.title),
             Kind::Review => item.title.clone(),
             Kind::Talk => item.title.clone(),

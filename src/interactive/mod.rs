@@ -44,7 +44,6 @@ mod inbox_page;
 mod mission_page;
 pub(crate) mod overlay;
 pub(crate) mod voice_ui;
-pub(crate) mod browser_ui;
 mod org;
 mod supervise;
 pub(crate) use supervise::{attend_live as supervise_attend_live, peek_answer as supervise_peek_answer, peek_decide as supervise_peek_decide};
@@ -58,7 +57,6 @@ pub(crate) fn diff_since(cwd: &std::path::Path, base: &str) -> std::result::Resu
 mod polish_ui;
 pub use prompter::InteractivePrompter;
 pub(crate) use prompter::markdown_preview;
-pub(crate) use views::expand_command_body;
 use commands::*;
 use look_ui::*;
 use provider_setup::*;
@@ -453,7 +451,6 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     let saved = &agent.runtime.app_config;
     theme::open_session(saved);
     crate::dictate::configure(saved);
-    crate::tools::browser::keep_logins(saved.browser.as_ref());
     if color && theme::active_canvas().is_some() {
         theme::clear_screen(color);
     }
@@ -510,7 +507,6 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
             write_out(&format!("Hook warning: {warning}\n"));
         }
     }
-    crate::tools::browser::close().await;
     // Say how to come back: sessions persist, which a new user can't know.
     crate::input::set_exit_note(None);
     agent.save_unsaved();

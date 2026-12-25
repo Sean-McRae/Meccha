@@ -24,10 +24,9 @@
 //! - **Profile**: with `MECCHA_BROWSER_PROFILE_DIR` (or `browser.profile_dir`) the
 //!   profile is persistent at `<dir>/browser-use-user-data-dir-persistent`
 //!   (the same subdirectory the contract uses, so the two can share a login). Without
-//!   it a session with a person at it keeps one of its own ([`super::kept`]),
-//!   and every other launch gets a temporary profile, removed at shutdown;
-//!   ones left behind by a Meccha process that no longer exists are swept on
-//!   the next launch.
+//!   it each launch gets its own temporary profile, removed at shutdown; ones
+//!   left behind by a Meccha process that no longer exists are swept on the
+//!   next launch.
 //! - **Cursor**: a visible window shows where the agent points and types
 //!   ([`super::cursor`]); `MECCHA_BROWSER_CURSOR=0` or `browser.cursor: false`
 //!   turns it off.
@@ -230,9 +229,7 @@ const WINDOW_FRAME: u32 = 87;
 pub enum ProfileMode {
     /// This exact user data dir, kept across launches (cookies, logins).
     Persistent(PathBuf),
-    /// The one Meccha keeps, where it was told to keep one and it is free
-    /// ([`super::kept`]); else a fresh directory per launch, removed at
-    /// shutdown.
+    /// A fresh directory per launch, removed at shutdown.
     Temporary,
 }
 
@@ -845,9 +842,6 @@ pub fn prepare_profile(mode: &ProfileMode) -> Result<ProfileDir> {
         ProfileMode::Temporary => {
             sweep_orphan_profiles(&std::env::temp_dir());
             sweep_old_data(&std::env::temp_dir(), DATA_KEPT);
-            if let Some(path) = super::kept::profile() {
-                return Ok(ProfileDir { path, owned: false });
-            }
             // mkdtemp-style: 8 characters of [a-z0-9_], mode 0700.
             const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
             let path = loop {
@@ -909,32 +903,31 @@ pub(crate) fn pid_alive(_pid: u32) -> bool {
     true
 }
 
-/// The live Chrome on this host that has the profile open. Our launch would
-/// hand off to it and exit.
-#[cfg(unix)]
-pub(crate) fn profile_in_use(path: &Path) -> Option<u32> {
-    let target = std::fs::read_link(path.join("SingletonLock")).ok()?;
-    let target = target.to_string_lossy().to_string();
-    let (host, pid) = target.rsplit_once('-')?;
-    let pid = pid.parse::<u32>().ok()?;
-    (host == hostname() && pid_alive(pid)).then_some(pid)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn profile_in_use(_path: &Path) -> Option<u32> {
-    None
-}
-
-/// Say so when a persistent profile is open already.
+/// A persistent profile already open in a live Chrome on this host would
+/// make our launch hand off to it and exit; say so instead.
 fn check_profile_free(path: &Path) -> Result<()> {
-    match profile_in_use(path) {
-        None => Ok(()),
-        Some(pid) => Err(BrowserError::Launch(format!(
-            "the profile {} is in use by another Chrome (pid {pid}); close it or use a \
-             different MECCHA_BROWSER_PROFILE_DIR",
-            path.display()
-        ))),
+    #[cfg(unix)]
+    {
+        let Ok(target) = std::fs::read_link(path.join("SingletonLock")) else {
+            return Ok(());
+        };
+        let target = target.to_string_lossy().to_string();
+        let Some((host, pid)) = target.rsplit_once('-') else {
+            return Ok(());
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            return Ok(());
+        };
+        if host == hostname() && pid_alive(pid) {
+            return Err(BrowserError::Launch(format!(
+                "the profile {} is in use by another Chrome (pid {pid}); close it or use a \
+                 different MECCHA_BROWSER_PROFILE_DIR",
+                path.display()
+            )));
+        }
     }
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1147,25 +1140,6 @@ pub(crate) fn unregister_spawned(pid: u32) {
     }
 }
 
-/// Ask these browsers to end, and wait at most `patience` for it.
-#[cfg(unix)]
-fn close_gently(pids: &[u32], patience: Duration) {
-    // SAFETY: plain signal sends to, and a look at, children of ours.
-    let ended = |pid: u32| unsafe {
-        libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) != 0 || libc::kill(pid as libc::pid_t, 0) != 0
-    };
-    for &pid in pids {
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    }
-    let until = std::time::Instant::now() + patience;
-    while pids.iter().any(|&pid| !ended(pid)) && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[cfg(not(unix))]
-fn close_gently(_pids: &[u32], _patience: Duration) {}
-
 /// Kill every browser this process started and still owns, and delete
 /// their temporary profiles. Runs automatically at process exit; call it
 /// from signal paths that skip exit handlers.
@@ -1174,10 +1148,6 @@ pub fn kill_spawned_browsers() {
         Ok(mut v) => std::mem::take(&mut *v),
         Err(_) => return,
     };
-    // A profile that stays is closed, not cut off: Chrome writes the last
-    // logins as it ends.
-    let staying: Vec<u32> = list.iter().filter(|(_, profile)| profile.is_none()).map(|(pid, _)| *pid).collect();
-    close_gently(&staying, Duration::from_secs(2));
     for (pid, profile) in list {
         kill_group(pid);
         if let Some(p) = profile {
@@ -1235,27 +1205,6 @@ mod tests {
         assert_ne!(cfg.data_dir, shared_data_dir(), "a session's pictures are its own");
         assert_eq!(cfg.viewport, Some(DEFAULT_VIEWPORT));
         assert!(cfg.engine_cross_origin);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_browser_whose_profile_stays_ends_by_itself() {
-        use std::os::unix::process::CommandExt;
-        let dir = tempfile::tempdir().unwrap();
-        let saved = dir.path().join("saved");
-        let script = format!("trap 'echo kept > {0}; exit 0' TERM; echo > {0}.ready; while :; do sleep 0.05; done", saved.display());
-        let child = std::process::Command::new("sh").args(["-c", &script]).process_group(0).spawn().unwrap();
-        let deaf = std::process::Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 0.05; done"]).process_group(0).spawn().unwrap();
-        while !dir.path().join("saved.ready").exists() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        close_gently(&[child.id()], Duration::from_secs(5));
-        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "kept\n");
-        // One that does not listen is not waited for.
-        let start = std::time::Instant::now();
-        close_gently(&[deaf.id()], Duration::from_millis(200));
-        assert!(start.elapsed() < Duration::from_secs(2));
-        kill_group(deaf.id());
     }
 
     #[cfg(unix)]

@@ -11,8 +11,6 @@ pub const MARKETS: &[&str] = &[".meccha-plugin/marketplace.json", ".claude-plugi
 pub enum Source {
     /// A folder of the marketplace's own repository.
     Here(String),
-    /// One of Meccha's own, which the program carries.
-    Bundled(String),
     Git(Place),
     /// One of Meccha's cards for a model or program.
     Instrument(String),

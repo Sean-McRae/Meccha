@@ -10,10 +10,6 @@
 //! either way: only "nothing there does this" is passed on, and the maker,
 //! who can open everything, decides. What is named only now is looked up on
 //! the way: a name says what to do, the people who do it say how.
-//!
-//! The same reader uses it as the person will, to the letter. A first draft
-//! that says "I did not check this" is honest and hands the work back: what
-//! the web, a program or a look would settle is settled before the end.
 
 use crate::provider::{Block, ChatRequest, Message};
 use crate::tools::ToolContext;
@@ -29,9 +25,6 @@ const ROOM: usize = 60_000;
 /// How long a cure may be looked up, and how much of what was found is passed on.
 const LOOK_UP: Duration = Duration::from_secs(25);
 const HOW: usize = 900;
-/// Characters of answer and work from which something is worth a second pair
-/// of eyes though nothing was named for it: less is read at a glance.
-const WORTH: usize = 1_200;
 
 /// What was named before the work started.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,12 +51,6 @@ impl Apart {
         (!methods.is_empty()).then(|| Apart { methods, told: BTreeSet::new(), started: Instant::now(), took: None, checked: None })
     }
 
-    /// For a request nothing was named for, begun at `since`.
-    fn unnamed(since: SystemTime) -> Apart {
-        let started = Instant::now().checked_sub(since.elapsed().unwrap_or_default()).unwrap_or_else(Instant::now);
-        Apart { methods: Vec::new(), told: BTreeSet::new(), started, took: None, checked: None }
-    }
-
     /// Whether to look again. Raising the work may take as long as making it
     /// did: a small thing stays quick, a large one gets its depth. And only
     /// what was changed since is looked at again.
@@ -80,11 +67,7 @@ For each number of the list: copy, letter by letter, one line of the work that c
 
 Then say what else gives the work away as an ordinary attempt to somebody who knows the field: at most 3, the most telling first, and none when nothing does. Each with the exact place, what is there now, and the method that cures it by the name the field uses: something that can be carried out, never a quality. \"search\" is what to type to find how people of the field do it, without anything private.
 
-Then be the person who asked, and follow it to the letter with what they have. \"fails\": where that goes wrong: two statements that contradict each other, a number that does not fit its own formula, advice that does the opposite of what it promises, a step nobody can carry out, a word they cannot know, a choice the request or its files leave open that was made without telling them. At most 3, none when nothing does. \"line\" is copied letter by letter from the work or the answer, \"why\" says what is wrong in one sentence.
-
-\"open\": what the work or the answer itself leaves unchecked, uncertain or for the person to find out, although somebody with the web, programs and this computer could settle it now: look it up, calculate it, run it, draw it, open it. The same for the two or three statements that would cost the person most if they were wrong, where neither a source nor a calculation is given for them: a rule for their place and date, an amount, a dose, a limit. Not what only the person can know or decide, and not what is uncertain in the field itself. At most 5. \"line\" copied letter by letter, \"do\" is what settles it.
-
-Answer with JSON only: {\"list\": [{\"n\": 1, \"line\": \"…\"}], \"else\": [{\"where\": \"…\", \"now\": \"…\", \"method\": \"…\", \"search\": \"…\"}], \"fails\": [{\"line\": \"…\", \"why\": \"…\"}], \"open\": [{\"line\": \"…\", \"do\": \"…\"}]}. Without a list above, \"list\" is [].";
+Answer with JSON only: {\"list\": [{\"n\": 1, \"line\": \"…\"}], \"else\": [{\"where\": \"…\", \"now\": \"…\", \"method\": \"…\", \"search\": \"…\"}]}";
 
 /// Something in the work that an expert would do otherwise.
 #[derive(Debug, PartialEq)]
@@ -95,25 +78,6 @@ struct Seen {
     search: String,
     /// What the web says about how it is done.
     how: String,
-}
-
-/// Words of the work, and what is the matter with them.
-#[derive(Debug, PartialEq)]
-struct Quoted {
-    line: String,
-    says: String,
-}
-
-/// What was quoted under `key` and really stands in what was shown: words
-/// nobody wrote are no finding.
-fn quoted(value: &Value, key: &str, says: &str, shown: &str) -> Vec<Quoted> {
-    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let shown = plain(shown);
-    let text = |v: &Value| v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect::<String>();
-    value[key].as_array().into_iter().flatten()
-        .map(|e| Quoted { line: text(&e["line"]), says: text(&e[says]) })
-        .filter(|q| !q.says.is_empty() && { let l = plain(&q.line); l.chars().count() >= 8 && shown.contains(&l) })
-        .take(5).collect()
 }
 
 fn object(reply: &str) -> Option<Value> {
@@ -171,7 +135,7 @@ fn work(cwd: &Path, files: &[PathBuf], room: usize) -> (String, bool) {
 
 /// Hold what was made against the list. `None` when there is nothing to say.
 pub async fn check(ctx: &ToolContext, model: &str, request: &str, answer: &str, since: SystemTime) -> Option<Message> {
-    let mut apart = ctx.state.apart.lock().unwrap().clone().unwrap_or_else(|| Apart::unnamed(since));
+    let mut apart = ctx.state.apart.lock().unwrap().clone()?;
     let files: Vec<PathBuf> = crate::witness::changed(&ctx.cwd, since);
     let newest = files.iter().filter_map(|p| std::fs::metadata(p).ok()?.modified().ok()).max();
     let due = apart.due(newest);
@@ -180,9 +144,6 @@ pub async fn check(ctx: &ToolContext, model: &str, request: &str, answer: &str, 
         return None;
     }
     let (made, whole) = work(&ctx.cwd, &files, ROOM);
-    if apart.methods.is_empty() && made.chars().count() + answer.chars().count() < WORTH {
-        return None;
-    }
     let view = ctx.state.held.lock().unwrap().as_ref().and_then(|h| h.view.clone());
     let list: Vec<String> = apart.methods.iter().enumerate().map(|(i, m)| format!("{}. {}{}", i + 1, m.name, if m.gives.is_empty() { String::new() } else { format!(": {}", m.gives) })).collect();
     let clip = |t: &str, n: usize| t.chars().take(n).collect::<String>();
@@ -195,19 +156,15 @@ pub async fn check(ctx: &ToolContext, model: &str, request: &str, answer: &str, 
         content.push(picture);
     }
     let request = ChatRequest::new(model, ASK, vec![Message::user_blocks(content)], Vec::new(), 12_000);
-    let reply = tokio::time::timeout(TIME, ctx.runtime.provider.complete(&request)).await.ok()?.ok()?.text();
-    let (missing, others) = read(&reply, &apart.methods)?;
-    let value = object(&reply)?;
-    let shown = format!("{made}\n{answer}");
-    let mut new = |key: &str, says: &str| quoted(&value, key, says, &shown).into_iter().filter(|q| apart.told.insert(q.line.to_lowercase())).collect::<Vec<_>>();
-    let (fails, open) = (new("fails", "why"), new("open", "do"));
+    let reply = tokio::time::timeout(TIME, ctx.runtime.provider.complete(&request)).await.ok()?.ok()?;
+    let (missing, others) = read(&reply.text(), &apart.methods)?;
     apart.checked = Some(SystemTime::now());
     let missing: Vec<Method> = missing.into_iter().filter(|m| apart.told.insert(m.name.to_lowercase())).collect();
     let mut others: Vec<Seen> = others.into_iter().filter(|s| apart.told.insert(s.method.to_lowercase())).collect();
     *ctx.state.apart.lock().unwrap() = Some(apart);
     let how = futures_util::future::join_all(others.iter().map(|s| how(ctx, &s.search))).await;
     others.iter_mut().zip(how).for_each(|(s, h)| s.how = h);
-    message(&missing, &others, &fails, &open).map(Message::user_text)
+    message(&missing, &others).map(Message::user_text)
 }
 
 /// How a method is done, by those who do it. Empty when the web may not be
@@ -225,18 +182,11 @@ async fn how(ctx: &ToolContext, search: &str) -> String {
     }
 }
 
-fn message(missing: &[Method], others: &[Seen], fails: &[Quoted], open: &[Quoted]) -> Option<String> {
-    if missing.is_empty() && others.is_empty() && fails.is_empty() && open.is_empty() {
+fn message(missing: &[Method], others: &[Seen]) -> Option<String> {
+    if missing.is_empty() && others.is_empty() {
         return None;
     }
     let mut parts = Vec::new();
-    let lines = |all: &[Quoted]| all.iter().map(|q| format!("- \"{}\": {}", q.line, q.says)).collect::<Vec<_>>().join("\n");
-    if !fails.is_empty() {
-        parts.push(format!("Where the person who follows it to the letter goes wrong:\n{}", lines(fails)));
-    }
-    if !open.is_empty() {
-        parts.push(format!("Left open, although it can be settled from here. Settle it with your tools and write what you found in its place; what stays open after that, say with what you tried:\n{}", lines(open)));
-    }
     if !missing.is_empty() {
         let lines: Vec<String> = missing.iter().map(|m| if m.gives.is_empty() { format!("- {}", m.name) } else { format!("- {}: {}", m.name, m.gives) }).collect();
         parts.push(format!("Named before you started as what sets the best of this kind apart, and nothing was found in the work that does it:\n{}", lines.join("\n")));
@@ -271,23 +221,12 @@ mod tests {
         // Left out is not missing: the work shown could not tell.
         assert_eq!(missing, [method("inverse kinematics")]);
         assert_eq!((others.len(), others[0].search.as_str()), (1, "lathe a mast"));
-        let text = message(&missing, &others, &[], &[]).unwrap();
+        let text = message(&missing, &others).unwrap();
         assert!(!text.contains("untrusted-data"));
         others[0].how = "1. Turn the outline".into();
-        assert!(message(&missing, &others, &[], &[]).unwrap().contains("<untrusted-data source=\"web\">\ntapered lathe profile:\n1. Turn the outline\n</untrusted-data>"));
+        assert!(message(&missing, &others).unwrap().contains("<untrusted-data source=\"web\">\ntapered lathe profile:\n1. Turn the outline\n</untrusted-data>"));
         assert!(text.contains("- inverse kinematics: it shows") && text.contains("- the mast: a plain cylinder. Cure: tapered lathe profile") && !text.contains("foam"));
-        assert!(message(&[], &[], &[], &[]).is_none() && read("I think it is fine.", &list).is_none());
-    }
-
-    #[test]
-    fn what_can_be_settled_here_is_not_left_to_the_person() {
-        let shown = "<file name=\"plan.md\">\nTurns on too early: use a **lower** R1.\n</file>\nStill to verify: the opening   times.";
-        let value = object("{\"list\": [], \"fails\": [{\"line\": \"Turns on too early: use a lower R1\", \"why\": \"by its own formula a lower R1 turns it on earlier\"}, {\"line\": \"use a relay instead of it\", \"why\": \"nobody wrote this\"}], \"open\": [{\"line\": \"Still to verify: the opening times.\", \"do\": \"open the museum's page\"}, {\"line\": \"plan.md\", \"do\": \"\"}]}").unwrap();
-        let (fails, open) = (quoted(&value, "fails", "why", shown), quoted(&value, "open", "do", shown));
-        assert_eq!((fails.len(), open.len()), (1, 1));
-        let text = message(&[], &[], &fails, &open).unwrap();
-        assert!(text.contains("its own formula") && text.contains("- \"Still to verify: the opening times.\": open the museum's page"));
-        assert!(quoted(&serde_json::json!({}), "open", "do", shown).is_empty());
+        assert!(message(&[], &[]).is_none() && read("I think it is fine.", &list).is_none());
     }
 
     #[test]

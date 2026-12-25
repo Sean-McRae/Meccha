@@ -8,7 +8,6 @@
 //! real ones and says where it falls outside what they share. The kind of file decides how ([`Kind`]); the caller never
 //! has to say what the work is about.
 
-mod copies;
 mod data;
 mod folder;
 mod picture;
@@ -17,8 +16,6 @@ mod sound;
 mod text;
 
 use std::path::{Path, PathBuf};
-
-pub use copies::originals;
 
 /// Several pictures of any size in one, to look at together.
 pub fn contact_sheet(files: &[&[u8]]) -> Option<Vec<u8>> {

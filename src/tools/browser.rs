@@ -194,34 +194,6 @@ pub fn hub() -> Arc<Hub> {
     .clone()
 }
 
-/// The folder the browser's logins are kept in.
-pub fn logins_dir() -> PathBuf {
-    crate::browser::host::config_dir().join("browser")
-}
-
-/// With a person at the terminal the browser keeps its logins from one
-/// session to the next, unless they turned that off.
-pub fn keep_logins(config: Option<&Value>) {
-    let asked = std::env::var("MECCHA_BROWSER_KEEP_LOGINS").ok().filter(|v| !v.trim().is_empty());
-    if logins_wanted(asked.as_deref(), config) {
-        crate::browser::kept::keep_logins_in(Some(logins_dir()));
-    }
-}
-
-fn logins_wanted(env: Option<&str>, config: Option<&Value>) -> bool {
-    match env {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        None => config.and_then(|c| c["keep_logins"].as_bool()).unwrap_or(true),
-    }
-}
-
-/// Close the browser if one is open; the next call opens a new one.
-pub async fn close() {
-    if HUB.get().is_some() {
-        let _ = Browser::global().shutdown().await;
-    }
-}
-
 /// Use `hub` as the process-wide hub (before the first Browser call);
 /// false if one is already in use.
 pub fn install_hub(hub: Arc<Hub>) -> bool {
@@ -1381,13 +1353,6 @@ mod tests {
     use super::*;
     use crate::browser::control::SimpleRegistry;
     use std::collections::BTreeSet;
-
-    #[test]
-    fn logins_are_kept_unless_the_person_turned_it_off() {
-        assert!(logins_wanted(None, None) && logins_wanted(None, Some(&json!({"headless": true}))));
-        assert!(!logins_wanted(None, Some(&json!({"keep_logins": false}))));
-        assert!(!logins_wanted(Some("0"), None) && logins_wanted(Some("1"), Some(&json!({"keep_logins": false}))));
-    }
 
     #[test]
     fn identity_follows_the_session_tree() {

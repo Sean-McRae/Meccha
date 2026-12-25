@@ -898,15 +898,7 @@ mod tests {
         assert!(log.output.contains("print(x)") && !log.output.contains('\x1b'), "{}", log.output);
         let listed = run(&ctx, &json!({"action": "list"})).await;
         assert!(listed.output.contains(&id) && listed.output.contains("running"), "{}", listed.output);
-        let mut exited = run(&ctx, &json!({"action": "write", "id": id, "keys": ["ctrl+d"], "wait_seconds": 10})).await;
-        // The screen can come to rest before the program is gone.
-        for _ in 0..40 {
-            if exited.output.contains("exited") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            exited = run(&ctx, &json!({"action": "read", "id": id})).await;
-        }
+        let exited = run(&ctx, &json!({"action": "write", "id": id, "keys": ["ctrl+d"], "wait_seconds": 10})).await;
         assert!(exited.output.contains("exited"), "{}", exited.output);
         assert!(stop(&id).is_some());
         assert!(find(&id).is_none());

@@ -6,27 +6,12 @@ All notable changes to Meccha, newest first.
 
 ### Plugins
 - `meccha plugin`, `/plugins`, and a tool the model uses itself. Plugins and marketplaces made for Claude Code work as they are, and any repository with skills can be installed by its name.
-- Meccha's own marketplace: 40 entries for making (3D, games, video, music, sound), documents, security and research, each pinned to the exact commit that was read. What will start programs by itself is shown before it is installed.
-- More of what plugins made for Claude Code rely on works: commands inside a skill (run only when it is opened, under the usual rules and questions), arguments by number and name, a plugin's own settings, programs, dependencies and agents in subfolders, and hooks with `if`, `args` and `async`.
-- A big plugin takes one line of the prompt instead of crowding everything else out, and opens by its name. Small set-ups are unchanged.
-- Eight of the 40 entries are Meccha's own and ship inside the program: speech, music, word and beat timing, 3D from a photo, ComfyUI, game engines, pixel and block art, surfaces and landscapes.
-- `meccha plugin search` understands everyday words, and says so and shows everything when little fits.
+- Meccha's own marketplace: 25 entries for making (3D, games, video, music, sound), documents, security and research, each pinned to the exact commit that was read. What will start programs by itself is shown before it is installed.
 
 ### You need not know a field's terms
 - Before work starts the model names what sets the best of its kind apart and looks each up, together with what the best work with and look at. Creative work is made from nothing, with the program the trade uses.
 - It makes the part people will look at hardest by itself first, and holds it against the real thing before the next.
-- The blind judge says where a piece can be told apart from real ones, never how to cure it: that advice was wrong about half the time. Meccha looks at those places itself, side by side. It judges the maker's own last look at the running work instead of a page's opening screen.
-
-### Checked before it reaches you
-- Somebody who did not make it goes through the finished work once: what sets the best of its kind apart and is missing, what fails for a person who follows it to the letter, contradictions, and costly statements without a source. What was left "not checked" although it can be settled here goes back and is settled first. Methods named on the way are looked up.
-- Figures and addresses that appear nowhere in what was read or run are named.
-- A model sees its last look and its new one side by side, with what changed, and is told once when a lot was built and never opened.
-- 3D files (GLB, glTF, OBJ, STL, PLY) can be read: measured, and shown from several sides or from any point.
-
-### It no longer stands still
-- A question nobody answers is decided after a while with the best guess, and said so. A background mission that stalls goes on.
-- What you say while it works is read and tidied beside the work, not before it.
-- Sign-ins in its browser are kept between sessions (`"browser": {"keep_logins": false}` switches that off).
+- The blind judge says what cures each fault, and judges the maker's own last look at the running work instead of a page's opening screen.
 
 ### Playing what was made
 - `play` in the browser: hold keys, click and drag over time, answered with timed pictures, script errors and how often the page drew.
@@ -34,8 +19,6 @@ All notable changes to Meccha, newest first.
 - What was made and never once used is noticed before it is handed over, also in a mission.
 
 ### Faster, and nothing lost
-- The work starts at once; what is looked up comes in while it is under way, when it is needed. Reference pictures no longer travel in full size with every step: on a home network that alone cost up to 14 seconds a step.
-- Thinking is paced: long before the first step of something new, short after a result.
 - Pictures reach the model as fine JPEGs where they are large. On a home network one screenshot of a 3D scene held up every reply by eight seconds, now by one. The files themselves are untouched.
 - Pictures the work started with stay in sight to the end.
 - A look at a page that draws all the time is taken with the page held still for a moment: about three seconds instead of eleven.
@@ -43,18 +26,14 @@ All notable changes to Meccha, newest first.
 - A mission no longer stands still for its audit rubric before there is anything to audit.
 
 ### Fixed
-- A key pressed in a game page is never lost between two of its frames, and filming starts with the first picture.
 - 3D pages were blank in current versions of Chrome on machines without a graphics driver. They are drawn in software there; under WSL the graphics card is used only with `MECCHA_BROWSER_GRAPHICS=card`.
 - A JavaScript module is no longer reported as broken when it is not.
-
-### Known
-- The first click into a freshly loaded embedded page of another site can get lost; the second one arrives. Being fixed.
 
 ## v0.13.0 (2026-12-25)
 
 ### Mastery with any model
 - Meccha looks at the real thing before it starts. A request that rests on something real gets its pages and original pictures up front, whichever model you run. It opens the site that keeps the originals, not only what a search shows of it. `"lookFirst": false` turns it off.
-- Finished pictures, pages and scenes are shown to a blind judge among real examples before you get them. If yours can be told apart, the places they pointed at go back and the work goes on for as long as it gets better. The best version is always kept.
+- Finished pictures, pages and scenes are shown to a blind judge among real examples before you get them. If yours can be told apart, the reasons go back and the work goes on for as long as it gets better. The best version is always kept.
 - `Paint` paints sprites, icons, textures and illustrations in layers. A new shape can be painted the way a real piece is painted (its strokes, folds, edges and light) in your own colors, and any real picture opens as layers you can reshape. It names the layers that are flatter than the real thing.
 - `Compare` holds a result against the real thing: pictures, sound, text, data and folders. Give it several real examples and it says where yours falls outside what they share, and whether it is only a recolored copy.
 - `WebSearch` and `WebFetch` take `pictures`: originals at full size, saved untouched, on one numbered sheet.

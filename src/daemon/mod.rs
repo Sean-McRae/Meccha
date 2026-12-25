@@ -227,9 +227,6 @@ pub struct DaemonSettings {
     pub max_agents: Option<usize>,
     /// Supervisor window for counting crashes, in seconds.
     pub crash_window_secs: Option<u64>,
-    /// First pause before a mission that stopped short of its goal tries
-    /// another way; each further one is four times as long (default 60).
-    pub stall_pause_secs: Option<u64>,
     /// Consecutive provider failures that open the circuit.
     pub breaker_threshold: Option<u32>,
     /// First wait before a half-open probe, in seconds (doubles, capped).
@@ -255,7 +252,6 @@ pub struct DaemonSettings {
 pub struct DaemonConfig {
     pub max_agents: usize,
     pub crash_window_secs: u64,
-    pub stall_pause_secs: u64,
     pub breaker_threshold: u32,
     pub breaker_cooldown_secs: u64,
     pub provider_retries: u32,
@@ -290,7 +286,6 @@ impl DaemonConfig {
         Self {
             max_agents: settings.max_agents.unwrap_or(default_agents).clamp(1, crate::swarm::MAX_SLOTS),
             crash_window_secs: settings.crash_window_secs.unwrap_or(supervisor::DEFAULT_WINDOW_SECS),
-            stall_pause_secs: settings.stall_pause_secs.unwrap_or(60).max(1),
             breaker_threshold: settings.breaker_threshold.unwrap_or(breaker::DEFAULT_THRESHOLD).max(1),
             breaker_cooldown_secs: settings.breaker_cooldown_secs.unwrap_or(breaker::DEFAULT_COOLDOWN_SECS).max(1),
             provider_retries: settings.provider_retries.unwrap_or(3),

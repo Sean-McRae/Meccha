@@ -74,7 +74,6 @@ pub mod security;
 pub mod select;
 pub mod shell;
 pub mod shift;
-pub mod skill_text;
 pub mod snapshot;
 pub mod sessions;
 pub mod setup;

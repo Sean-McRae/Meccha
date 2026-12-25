@@ -630,7 +630,7 @@ pub fn digest_line(cwd: &Path, since: chrono::DateTime<chrono::Utc>) -> Option<S
 pub fn conduct_lines(name: &str) -> String {
     format!(
         "Talk (you are @{name}; the user is @you):\n\
-- Talk is how agents and the user reach each other. Ask whoever can answer (to: a name or a group such as @reviewers or @my-workers) with one concrete question, and keep working on what the answer does not block. They share none of your context: name the files and facts the question rests on, and the answer you need. Wait on a mention only when nothing else moves the goal.\n\
+- Talk is how agents and the user reach each other. Ask whoever can answer (to: a name or a group such as @reviewers or @my-workers) with one concrete question, and keep working on what the answer does not block. Wait on a mention only when nothing else moves the goal.\n\
 - Search before you ask. Reply in the thread you were asked in. Link threads, files, handoffs and commits rather than pasting them.\n\
 - Ack what you handled. If a reply is refused because the thread moved, read the new replies before deciding whether to post at all.\n\
 - Close a thread with your final reply as soon as its ask is met. Keep one open only for a named pending item, and set waiting_on.\n\

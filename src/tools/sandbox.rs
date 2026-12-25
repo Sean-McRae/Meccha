@@ -387,9 +387,7 @@ pub struct Wrapped {
 /// and the call did not opt out. The label names the sandbox.
 pub fn bash(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> (tokio::process::Command, Option<String>) {
     let policy = ctx.permissions.sandbox().filter(|_| wants_sandbox(input));
-    // After the shell's own start files, which set PATH anew.
-    let own: String = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_ref()).map(|b| format!("PATH=\"$PATH\":'{}'\n", b.to_string_lossy().replace('\'', r"'\''"))).collect();
-    let w = wrap(policy.as_ref(), &["bash".to_string(), "-lc".to_string(), format!("{own}{command}")], Tty::No);
+    let w = wrap(policy.as_ref(), &["bash".to_string(), "-lc".to_string(), command.to_string()], Tty::No);
     let mut cmd = tokio::process::Command::new(&w.program);
     cmd.args(&w.args).envs(w.env);
     (cmd, w.label)

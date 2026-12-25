@@ -115,7 +115,7 @@ async fn polish_with_spinner(agent: &Agent, shown: &str) -> Option<PolishOutcome
 }
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
-    ("on", "Polish prompts and what you type while Meccha works (the transcript shows it)"),
+    ("on", "Polish prompts, then send (the transcript shows what was sent)"),
     ("preview", "Show the polished prompt first: send, edit, or send as typed"),
     ("off", "Send everything as typed"),
     ("plain", "Rewrite the last answer in plain words"),

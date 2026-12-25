@@ -1004,7 +1004,6 @@ impl SessionState {
             // sent to the model: they run after the turn.
             after(message);
         } else {
-            sent(&message);
             self.composer().messages.push_back(message);
             self.steers_notify.notify_one();
         }
@@ -1567,30 +1566,20 @@ pub fn dropped_paths(text: &str, cwd: &std::path::Path) -> Option<String> {
 
 /// Read a dialog or selection line with Esc to cancel and Ctrl+C to interrupt.
 pub fn read_line_prompt() -> LineOutcome {
-    read_line_prompt_unless(None).unwrap_or(LineOutcome::Cancelled)
-}
-
-/// The same; `None` once `gone` says nobody will answer.
-pub fn read_line_prompt_unless(gone: Option<&dyn Fn() -> bool>) -> Option<LineOutcome> {
     if active_session().is_none() && !std::io::stdin().is_terminal() {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
-        return Some(LineOutcome::Line(line.trim().to_string()));
+        return LineOutcome::Line(line.trim().to_string());
     }
     clear_bottom_line();
     let Some(mut reader) = KeyReader::open() else {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
-        return Some(LineOutcome::Line(line.trim().to_string()));
+        return LineOutcome::Line(line.trim().to_string());
     };
-    let mut left = false;
     let (outcome, echo) = read_line_from(|| loop {
         match reader.read(Duration::from_millis(250)) {
             Ok(Some(key)) => return Some(key),
-            Ok(None) if gone.is_some_and(|gone| gone()) => {
-                left = true;
-                return None;
-            }
             Ok(None) => continue,
             Err(()) => return None,
         }
@@ -1599,7 +1588,7 @@ pub fn read_line_prompt_unless(gone: Option<&dyn Fn() -> bool>) -> Option<LineOu
     if outcome == LineOutcome::Interrupted {
         reader.interrupt_turn();
     }
-    (!left).then_some(outcome)
+    outcome
 }
 
 /// A single-line editor: insert anywhere, ←/→/Home/End, Backspace/Delete,
@@ -1990,28 +1979,10 @@ pub(crate) fn cycle_turn_mode() {
     }
 }
 
-type OnSteer = Box<dyn Fn(&str) + Send>;
-
-/// Hears each message the moment it is sent under the running turn.
-static ON_STEER: Mutex<Option<OnSteer>> = Mutex::new(None);
-
-pub fn on_steer(hear: Option<OnSteer>) {
-    *ON_STEER.lock().unwrap_or_else(|p| p.into_inner()) = hear;
-}
-
-/// Tell whoever listens (see [`on_steer`]) what was sent, pastes expanded as
-/// they are on delivery.
-fn sent(message: &str) {
-    if let Some(hear) = ON_STEER.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        hear(&expand_pastes(message));
-    }
-}
-
 /// Send `text` to the running turn, as if typed under it. False when no
 /// turn runs.
 pub fn steer(text: &str) -> bool {
     let Some(session) = active_session() else { return false };
-    sent(text);
     session.state.composer().messages.push_back(text.to_string());
     session.state.steers_notify.notify_one();
     session.state.with_composer(|_| {});

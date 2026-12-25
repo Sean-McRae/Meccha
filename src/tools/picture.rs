@@ -32,71 +32,6 @@ pub fn block(bytes: &[u8], media_type: &str, source: String, width: u32, height:
     }
 }
 
-/// Characters of base64 text one picture may take that goes along with every
-/// request to the end, and all of an opening message together. Measured: a
-/// sheet of 26 photographs took 2.2 million as PNG and held up every reply
-/// by over ten seconds; in 330 thousand it shows the same.
-pub const STAYS: usize = 336 * 1024;
-pub const OPENING: usize = 1024 * 1024;
-
-/// The picture in at most about `most` characters: a coarser JPEG first,
-/// then a smaller one. The file it was made from is still there to look at
-/// closely. What cannot be read or is small enough stays as it is.
-pub fn within(picture: Block, most: usize) -> Block {
-    use image::ImageDecoder as _;
-    let Block::Image { data, source, .. } = &picture else { return picture };
-    if data.len() <= most {
-        return picture;
-    }
-    let Some(bytes) = decoded(data) else { return picture };
-    let read = || {
-        let mut decoder = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
-        let way = decoder.orientation().ok()?;
-        let mut pixels = image::DynamicImage::from_decoder(decoder).ok()?;
-        pixels.apply_orientation(way);
-        Some(pixels)
-    };
-    let Some(pixels) = read() else { return picture };
-    // See-through parts show the grey a sheet has.
-    let mut flat = image::RgbImage::new(pixels.width(), pixels.height());
-    for (to, from) in flat.pixels_mut().zip(pixels.to_rgba8().pixels()) {
-        let a = u32::from(from[3]);
-        *to = image::Rgb([0, 1, 2].map(|c| ((u32::from(from[c]) * a + 222 * (255 - a)) / 255) as u8));
-    }
-    let mut best: Option<(String, u32, u32)> = None;
-    for (quality, scale) in [(80, 1.0), (70, 1.0), (60, 1.0), (70, 0.75), (70, 0.55), (60, 0.4), (60, 0.25)] {
-        let (w, h) = (((flat.width() as f32 * scale) as u32).max(1), ((flat.height() as f32 * scale) as u32).max(1));
-        let mut out = Vec::new();
-        let sized = if scale < 1.0 { image::imageops::thumbnail(&flat, w, h) } else { flat.clone() };
-        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&sized).is_err() {
-            return picture;
-        }
-        let text = super::fs_tools::base64(&out);
-        let fits = text.len() <= most;
-        if text.len() < best.as_ref().map_or(data.len(), |b| b.0.len()) {
-            best = Some((text, w, h));
-        }
-        if fits {
-            break;
-        }
-    }
-    let Some((text, w, h)) = best else { return picture };
-    Block::Image { media_type: "image/jpeg".into(), data: text, source: source.clone(), width: w, height: h }
-}
-
-/// The pictures of a message that stays to the end, in the room there is for
-/// all of them. None is left out.
-pub fn fit(content: &mut [Block]) {
-    let sizes: Vec<usize> = content.iter().filter_map(|b| match b { Block::Image { data, .. } => Some(data.len()), _ => None }).collect();
-    if sizes.iter().sum::<usize>() <= OPENING {
-        return;
-    }
-    for block in content.iter_mut().filter(|b| matches!(b, Block::Image { .. })) {
-        let whole = std::mem::replace(block, Block::Text { text: String::new() });
-        *block = within(whole, OPENING / sizes.len());
-    }
-}
-
 /// The file behind a picture's base64 text.
 pub fn decoded(data: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
@@ -284,36 +219,6 @@ mod tests {
         assert!(off / (960 * 540 * 3) < 3, "looks the same: {off}");
         let Block::Image { media_type, .. } = block(&plain_png(&scene(90)), "image/png", "b.png".into(), 960, 540) else { panic!() };
         assert_eq!(media_type, "image/png");
-    }
-
-    #[test]
-    fn what_stays_to_the_end_is_made_smaller_and_never_left_out() {
-        // Noise no compression finds a pattern in.
-        let noisy = |seed: u32| image::RgbaImage::from_fn(900, 700, |x, y| {
-            let mut n = (x + 900 * y).wrapping_add(seed.wrapping_mul(1_000_003));
-            n = (n ^ (n >> 16)).wrapping_mul(0x85eb_ca6b);
-            n = (n ^ (n >> 13)).wrapping_mul(0xc2b2_ae35);
-            n ^= n >> 16;
-            image::Rgba([(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, if x < 9 { 0 } else { 255 }])
-        });
-        let one = |seed: u32| block(&plain_png(&noisy(seed)), "image/png", format!("{seed}.png"), 900, 700);
-        let mut content = vec![Block::Text { text: "mine".into() }, one(1), one(2), one(3)];
-        let sizes = |content: &[Block]| content.iter().filter_map(|b| match b { Block::Image { data, .. } => Some(data.len()), _ => None }).collect::<Vec<_>>();
-        assert!(sizes(&content).iter().sum::<usize>() > OPENING);
-        fit(&mut content);
-        let after = sizes(&content);
-        assert!(after.len() == 3 && after.iter().sum::<usize>() <= OPENING, "{after:?}");
-        for (at, block) in content.iter().enumerate().skip(1) {
-            let Block::Image { data, media_type, source, width, height } = block else { panic!() };
-            let shown = image::load_from_memory(&decoded(data).unwrap()).unwrap();
-            assert_eq!((shown.width(), shown.height(), media_type.as_str(), source.clone()), (*width, *height, "image/jpeg", format!("{at}.png")));
-        }
-        // What fits is not touched.
-        let small = block(&plain_png(&image::RgbaImage::from_pixel(40, 40, image::Rgba([1, 2, 3, 255]))), "image/png", "s.png".into(), 40, 40);
-        let Block::Image { data: before, .. } = small.clone() else { panic!() };
-        let mut content = vec![small];
-        fit(&mut content);
-        assert!(matches!(&content[0], Block::Image { data, .. } if *data == before));
     }
 
     #[test]

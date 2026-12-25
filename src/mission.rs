@@ -298,10 +298,6 @@ pub struct PendingQuestion {
     /// `file`, `module`, `project`, `data`, `users`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub blast_radius: String,
-    /// What the person asked for, in an ordinary session: its advisers have
-    /// no charter to read it from.
-    #[serde(skip)]
-    pub about: String,
 }
 
 impl PendingQuestion {
@@ -1336,10 +1332,8 @@ pub fn record_answer(mission: &mut Mission, id: &str, answer: &str) -> Result<(S
 /// mainly): never another adviser's answer.
 pub fn adviser_prompt(q: &PendingQuestion, n: usize, total: usize, lens: &str) -> String {
     let mut out = format!(
-        "You are adviser {n} of {total}, deciding one question for {} while the user is away. Advisers work independently and never see each other's answers.\n\nRead the real state as far as it helps, briefly. Change nothing.\n{}{}\nQuestion ({}): {}\nOptions:\n",
-        if q.about.is_empty() { "an autonomous mission" } else { "an agent at work" },
+        "You are adviser {n} of {total}, deciding one question for an autonomous mission while the user is away. Advisers work independently and never see each other's answers.\n\nRead the real state as far as it helps, briefly. Change nothing.\n{}\nQuestion ({}): {}\nOptions:\n",
         if lens.is_empty() { String::new() } else { format!("Your lens: {lens}\n") },
-        if q.about.is_empty() { String::new() } else { format!("\nWhat the user asked for:\n<request>\n{}\n</request>\n", q.about) },
         q.header,
         q.question
     );

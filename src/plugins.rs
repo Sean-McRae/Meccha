@@ -41,8 +41,6 @@ pub enum Act {
     /// Use a plugin that was switched off
     #[command(alias = "enable")]
     On { name: String },
-    /// Give a plugin a value it asks for; without a value, take it away
-    Set { name: String, key: String, value: Vec<String> },
     /// Keep a plugin without using it
     #[command(alias = "disable")]
     Off { name: String },
@@ -121,15 +119,8 @@ fn fact(one: &Installed, plugin: &Plugin) -> String {
 /// Before something that starts programs is used, the person sees what.
 type Ask<'a> = &'a (dyn Fn(&str, &[String]) -> bool + Send + Sync);
 
-/// What was left out, and what it still waits for, for the person.
-fn told(one: &Installed, plugin: &Plugin) -> Vec<String> {
-    let mut out: Vec<String> = plugin.notes.iter().map(|n| format!("Left out: {n}")).collect();
-    out.extend(plugin.unset().map(|s| format!("It needs {} ({}): {} plugin set {} {} VALUE", s.key, s.about, crate::cli_out::program_name(), one.name, s.key)));
-    out
-}
-
 fn when(plugin: &Plugin) -> Option<String> {
-    let parts: Vec<&str> = [(!plugin.servers.is_empty(), "tool servers"), (!plugin.languages.is_empty(), "language servers"), (!plugin.hooks.is_empty(), "hooks"), (!plugin.commands.is_empty(), "commands"), (!plugin.agents.is_empty(), "agents"), (plugin.bin.is_some(), "shell commands")].into_iter().filter(|(any, _)| *any).map(|(_, what)| what).collect();
+    let parts: Vec<&str> = [(!plugin.servers.is_empty(), "tool servers"), (!plugin.languages.is_empty(), "language servers"), (!plugin.hooks.is_empty(), "hooks"), (!plugin.commands.is_empty(), "commands"), (!plugin.agents.is_empty(), "agents")].into_iter().filter(|(any, _)| *any).map(|(_, what)| what).collect();
     (!parts.is_empty()).then(|| format!("Its {} are there from the next start; `{} -c` goes on with this session.", parts.join(", "), crate::cli_out::program_name()))
 }
 
@@ -144,7 +135,7 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
                 let plugin = on(&dir).read(&one);
                 let about = if one.root.is_dir() { plugin.brings() } else { "its folder is gone; add it again".into() };
                 out.rows.push((one.name.clone(), fact(&one, &plugin), about));
-                out.notes.extend(told(&one, &plugin).into_iter().map(|n| format!("{}: {n}", one.name)));
+                out.notes.extend(plugin.notes.iter().map(|n| format!("{}: {n}", one.name)));
             }
             for found in on(&dir).search("")? {
                 if let Source::Instrument(card) = &found.entry.source {
@@ -162,19 +153,6 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
             let words = words.join(" ");
             let found = { let (dir, words) = (dir.clone(), words.clone()); off(move || Store::new(dir).search(&words)).await? };
             let mut out = said(if words.is_empty() { "Plugins to install".to_string() } else { format!("Plugins for \"{words}\"") });
-            // Asked in other words or another language: all there is, to choose from.
-            let found = if found.is_empty() {
-                out.title = format!("Nothing here is described with \"{words}\"; this is all there is");
-                on(&dir).search("")?
-            } else {
-                found
-            };
-            // Few of the words fit: what is wanted may be there under others.
-            if !words.is_empty() && found.first().is_some_and(|f| f.share < 0.5) {
-                out.title = format!("Little here is described with \"{words}\"; these are the nearest");
-                let near: Vec<_> = found.iter().map(|f| (f.entry.name.clone(), String::new(), String::new())).collect();
-                out.notes.extend(others(&dir, &near));
-            }
             for f in found {
                 let here = match &f.entry.source {
                     Source::Instrument(card) => crate::tools::generate::is_here(&config, card).await,
@@ -182,6 +160,9 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
                 };
                 let name = if f.market == OWN { f.entry.name } else { format!("{}@{}", f.entry.name, f.market) };
                 out.rows.push((name, if here { "installed".into() } else { String::new() }, f.entry.description));
+            }
+            if out.rows.is_empty() {
+                out.title = format!("No marketplace here has anything for \"{words}\"");
             }
             out.notes.push("Any repository with skills or a plugin works too: give its owner/name.".into());
             Ok(out)
@@ -215,31 +196,9 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
             let mut out = said(format!("Installed {} · {}", one.name, plugin.brings()));
             out.rows = crate::context::plugin_skills(std::slice::from_ref(&plugin), |_| false).into_iter().map(|s| (s.name, String::new(), s.description)).collect();
             out.notes.push(format!("From {}{}", one.place.shown(), if plugin.license.is_empty() { String::new() } else { format!(", licence: {}", plugin.license) }));
-            out.notes.extend(told(&one, &plugin));
+            out.notes.extend(plugin.notes.iter().map(|n| format!("Left out: {n}")));
             out.notes.extend(when(&plugin));
-            // What it works with comes too, each shown and asked for like it.
-            for need in &plugin.needs {
-                let name = need.split('@').next().unwrap_or(need);
-                if on(&dir).installed()?.iter().any(|i| i.name == name) {
-                    continue;
-                }
-                let from = if need.contains('@') || one.market == "direct" { need.clone() } else { format!("{need}@{}", one.market) };
-                match Box::pin(self::act(&config, &cwd, Act::Add { what: from, yes }, ask)).await {
-                    Ok(more) => {
-                        out.notes.push(format!("It works with {name}: {}", more.title));
-                        out.rows.extend(more.rows);
-                        out.notes.extend(more.notes);
-                    }
-                    Err(why) => out.notes.push(format!("It works with {name}, which could not be added: {why}")),
-                }
-            }
             Ok(out)
-        }
-        Act::Set { name, key, value } => {
-            let one = on(&dir).find(&name)?;
-            let value = value.join(" ");
-            on(&dir).set(&one, &key, &value)?;
-            Ok(said(format!("{} {} {key} from the next start", one.name, if value.is_empty() { "is without" } else { "has its" })))
         }
         Act::Remove { name } => {
             let one = match on(&dir).find(&name) {
@@ -363,19 +322,6 @@ pub fn tool_def() -> ToolDef {
     )
 }
 
-/// Before the plugins a search did not find.
-const ALSO: &str = "Also there: ";
-
-/// The rest of what there is, in a few words each: whoever asks knows the
-/// task better than a word search does.
-fn others(config_dir: &Path, found: &[(String, String, String)]) -> Option<String> {
-    let rest: Vec<String> = store(config_dir).search("").ok()?.into_iter().filter(|f| f.market == OWN && !found.iter().any(|(n, ..)| *n == f.entry.name)).map(|f| {
-        let short: String = f.entry.description.split([':', ',', ';']).next().and_then(|s| s.split(". ").next()).unwrap_or("").trim_end_matches('.').chars().take(70).collect();
-        format!("{} ({short})", f.entry.name)
-    }).collect();
-    (!rest.is_empty()).then(|| format!("{ALSO}{}", rest.join("; ")))
-}
-
 pub fn access(input: &Value) -> crate::tools::registry::Access {
     if input["action"].as_str() == Some("install") { crate::tools::registry::Access::Ask } else { crate::tools::registry::Access::ReadOnly }
 }
@@ -402,15 +348,9 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             ctx.interactive && crate::tools::ask_person(ctx, &asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
         };
         let install = matches!(what, Act::Add { .. });
-        let finding = matches!(&what, Act::Search { words } if !words.is_empty());
         match act(&ctx.config_dir, &ctx.cwd, what, &ask).await {
             Ok(done) if install && !done.rows.is_empty() => ToolOutcome::ok(format!("{}\nLoad a skill with the Skill tool, by its name, before you use it.", done.plain())),
-            Ok(mut done) => {
-                if finding && !done.notes.iter().any(|n| n.starts_with(ALSO)) {
-                    done.notes.extend(others(&ctx.config_dir, &done.rows));
-                }
-                ToolOutcome::ok(done.plain())
-            }
+            Ok(done) => ToolOutcome::ok(done.plain()),
             Err(why) => ToolOutcome::err(why),
         }
     })

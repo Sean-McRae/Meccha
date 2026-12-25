@@ -692,7 +692,7 @@ impl InteractivePrompter {
         spec.body = Some(Box::new(move |width| permission_body(&tool_owned, &input_owned, &reason_owned, width, color)));
 
         if while_there {
-            spec.give_up = Some(&|| !crate::presence::local().attended());
+            spec.give_up = Some(|| !crate::presence::local().attended());
         }
 
         let outcome = dialog.select(&spec);
@@ -769,18 +769,6 @@ impl Prompter for InteractivePrompter {
     }
 
     fn ask_question(&self, questions: &Value) -> Result<String, String> {
-        self.question_dialog(questions, None).map(|(answers, _)| answers)
-    }
-
-    fn ask_question_unless(&self, questions: &Value, gone: &dyn Fn() -> bool) -> Result<(String, usize), String> {
-        self.question_dialog(questions, Some(gone))
-    }
-}
-
-impl InteractivePrompter {
-    /// The answers, and how many questions they cover: fewer than were asked
-    /// when `gone` said nobody is there.
-    fn question_dialog(&self, questions: &Value, gone: Option<&dyn Fn() -> bool>) -> Result<(String, usize), String> {
         let Some(items) = questions.as_array() else {
             return Err("questions must be an array".to_string());
         };
@@ -790,10 +778,8 @@ impl InteractivePrompter {
         }
         let color = self.color;
         let Some(mut dialog) = Dialog::open(color) else {
-            return fallback_questions(&parsed, color, gone);
+            return fallback_questions(&parsed, color);
         };
-        // While it is open it needs the user, like a permission dialog.
-        let _waiting = crate::attention::question_waiting(&parsed[0].question);
         let total = parsed.len();
         let mut answers: Vec<(String, String, String)> = Vec::new();
         for (qi, q) in parsed.iter().enumerate() {
@@ -809,7 +795,6 @@ impl InteractivePrompter {
             spec.title_right = (total > 1).then(|| format!("{} of {total}", qi + 1));
             spec.question = Some(q.question.clone());
             spec.multi = q.multi;
-            spec.give_up = gone;
             // Least important first: narrow screens drop from the front.
             spec.hints = if q.multi {
                 vec![("↑↓", "to navigate"), ("space", "to toggle"), ("enter", "to submit"), ("esc", "to cancel")]
@@ -830,9 +815,7 @@ impl InteractivePrompter {
                     .filter(|s| !s.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join(", "),
-                // The work goes on; the answers so far are kept (`tools::ask`).
-                SelectOutcome::GaveUp => return Ok((format_answers(&answers), answers.len())),
-                SelectOutcome::Cancelled => {
+                SelectOutcome::Cancelled | SelectOutcome::GaveUp => {
                     // Under the agent's question, this records the answer;
                     // a dialog the person opened themselves just closes.
                     if crate::input::turn_running() {
@@ -862,7 +845,7 @@ impl InteractivePrompter {
             }
         }
         dialog.print(&summary);
-        Ok((format_answers(&answers), answers.len()))
+        Ok(format_answers(&answers))
     }
 }
 
@@ -912,7 +895,7 @@ fn format_answers(answers: &[(String, String, String)]) -> String {
 }
 
 /// Numbered prompt for terminals without the arrow-key menu.
-fn fallback_questions(questions: &[Question], color: bool, gone: Option<&dyn Fn() -> bool>) -> Result<(String, usize), String> {
+fn fallback_questions(questions: &[Question], color: bool) -> Result<String, String> {
     let mut answers = Vec::new();
     let total = questions.len();
     for (qi, q) in questions.iter().enumerate() {
@@ -928,11 +911,10 @@ fn fallback_questions(questions: &[Question], color: bool, gone: Option<&dyn Fn(
         write_out(&out);
         let hint = if q.multi { "Numbers, comma separated, or type an answer › " } else { "Number, or type an answer › " };
         write_out(&format!("  {hint}"));
-        let raw = match crate::input::read_line_prompt_unless(gone) {
-            Some(crate::input::LineOutcome::Line(line)) => line,
-            None => return Ok((format_answers(&answers), answers.len())),
-            Some(crate::input::LineOutcome::Cancelled) => return Err("The user dismissed the question without answering.".to_string()),
-            Some(crate::input::LineOutcome::Interrupted) => return Err("Interrupted by user.".to_string()),
+        let raw = match crate::input::read_line_prompt() {
+            crate::input::LineOutcome::Line(line) => line,
+            crate::input::LineOutcome::Cancelled => return Err("The user dismissed the question without answering.".to_string()),
+            crate::input::LineOutcome::Interrupted => return Err("Interrupted by user.".to_string()),
         };
         let picks: Option<Vec<String>> = raw
             .split(',')
@@ -947,7 +929,7 @@ fn fallback_questions(questions: &[Question], color: bool, gone: Option<&dyn Fn(
         };
         answers.push((q.header.clone(), q.question.clone(), answer));
     }
-    Ok((format_answers(&answers), answers.len()))
+    Ok(format_answers(&answers))
 }
 
 #[cfg(test)]

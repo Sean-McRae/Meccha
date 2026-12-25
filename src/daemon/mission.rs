@@ -23,9 +23,8 @@ pub enum Status {
     Done,
     /// The human stopped it.
     Stopped,
-    /// It needs the human: a decision or permission only they can give,
-    /// an exhausted budget, or an escalated crash. A turn that merely ended
-    /// with the goal open parks and tries another way.
+    /// It needs the human: escalated crash, exhausted budget, or a turn
+    /// that ended with the goal still open and nothing to wait on.
     NeedsHuman,
 }
 
@@ -144,14 +143,6 @@ pub struct MissionRecord {
     /// Times in a row the model server failed before answering anything.
     #[serde(default)]
     pub outages: u32,
-    /// Times in a row it stopped short of its goal with nothing new proven,
-    /// why the last time, and the most goals it had proven at a stop.
-    #[serde(default)]
-    pub stalls: u32,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub stalled_on: String,
-    #[serde(default)]
-    pub proven: usize,
     /// Restart from the brief alone at the next activation (cold restart).
     #[serde(default)]
     pub cold_restart: bool,
@@ -187,9 +178,6 @@ impl MissionRecord {
             pending_steers: Vec::new(),
             talk_name: None,
             outages: 0,
-            stalls: 0,
-            stalled_on: String::new(),
-            proven: 0,
             cold_restart: false,
         }
     }

@@ -328,8 +328,6 @@ pub struct Agent {
     /// What the person typed when the next prompt is a polished version of
     /// it (`crate::polish`): sent alongside it, verbatim.
     pub polish_original: Option<String>,
-    /// Rewordings of what is typed while this agent works.
-    readings: Arc<steer_reading::Readings>,
     /// Results of the current batch's calls that already finished: if the
     /// turn is interrupted, they are kept instead of being reported as
     /// interrupted (a todo update that ran stays done).
@@ -664,15 +662,6 @@ fn runs_without_the_model(name: &str) -> bool {
         || name.starts_with("mcp__")
 }
 
-/// What a message of the model says and does, as text.
-fn step_text(message: &Message) -> String {
-    message.content.iter().filter_map(|b| match b {
-        Block::Text { text } => Some(text.clone()),
-        Block::ToolUse { input, .. } => Some(input.to_string()),
-        _ => None,
-    }).collect::<Vec<_>>().join("\n")
-}
-
 impl Agent {
     /// Internal constructor shared by main and subagent setup.
     #[allow(clippy::too_many_arguments)]
@@ -728,7 +717,6 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
-            readings: Default::default(),
             finished_results: std::sync::Mutex::new(Vec::new()),
             streamed_reply: Default::default(),
             state_notice: None,
@@ -1181,8 +1169,7 @@ impl Agent {
         // agent (subagents included, through the turn context) sees it;
         // a forced quick request runs first and changes nothing.
         let quick = crate::mission::quick_request(trimmed).map(str::to_string);
-        // As typed, at once: the work it steers is waiting. What it says in
-        // precise terms goes along when that is there (`steer_reading`).
+        // As typed, never reworded first: the work it steers is waiting.
         let sent = quick.clone().unwrap_or_else(|| trimmed.to_string());
         let in_mission = {
             let mut guard = self.state.mission.lock().unwrap();
@@ -1206,13 +1193,7 @@ impl Agent {
             ),
             (_, _) => format!("<steer>\n{sent}\n</steer>"),
         };
-        let mut message = Message::user_text(body);
-        let reading = if quick.is_none() { self.reading_of(&sent) } else { None };
-        let mut reworded = None;
-        if let Some((block, words)) = reading {
-            message.content.push(Block::Text { text: block });
-            reworded = words;
-        }
+        let message = Message::user_text(body);
         // What the user typed counts as theirs for the egress gate (a steer
         // from Talk reaches here only when the human wrote it).
         if self.depth == 0 {
@@ -1221,9 +1202,6 @@ impl Agent {
         self.messages.push(message.clone());
         self.persist_message(&message);
         self.emit_tx(tx, AgentEvent::Notice(format!("Steer ▸ {sent}")));
-        if let Some(words) = reworded {
-            self.emit_tx(tx, AgentEvent::Notice(format!("{}{words}", crate::polish::POLISHED_NOTICE)));
-        }
         self.emit_tx(tx, AgentEvent::UserMessage(message));
     }
 
@@ -1860,7 +1838,7 @@ impl Agent {
     fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
         let budget_chars = (context_window * 4 / 10).min(100_000);
         let runtime = self.runtime.clone();
-        let skill_body = move |name: &str| runtime.skill(name).map(crate::skill_text::unopened);
+        let skill_body = move |name: &str| runtime.skill(name).map(|s| s.body.clone());
         let mut focus = crate::memory::codemap::Focus { files: crate::compaction::recent_files(prefix), idents: Vec::new() };
         for file in edited {
             if !focus.files.contains(file) {
@@ -2745,13 +2723,8 @@ impl Agent {
             // The consulted model sees this conversation as it stands.
             self.state.org.set_fork(&self.session_id, crate::org::consult::Fork { system: self.effective_system_prompt(), messages: self.messages.clone() });
         }
-        if self.interactive && tool_uses.iter().any(|(_, name, _)| name == "AskUserQuestion") {
-            // Should nobody answer, its advisers are told what was asked for.
-            self.state.org.set_fork(&self.session_id, crate::org::consult::Fork { system: String::new(), messages: self.messages.clone() });
-        }
-        // A question waits on the person, and then on the advisers.
         let waits_on_children = tool_uses.iter().any(|(_, name, input)| {
-            name == "AskUserQuestion" || (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input))
+            (name == "Agent" && !in_background(input)) || name == "AgentWait" || name == "Wait" || (name == "Board" && crate::org::waits_on_agents(input)) || (name == "Talk" && crate::talk::tool::waits(input))
         });
         // An agent that only waits on commands or the network does not hold
         // the model for long. The main agent keeps its slot: whoever took it
@@ -2856,37 +2829,25 @@ impl Agent {
                 None => wait.await,
             }
         };
-        self.unless_steered(wait).await;
-        true
-    }
-
-    /// Wait for something, or until somebody has something to say to this
-    /// agent: `None` then.
-    async fn unless_steered<T>(&self, wait: impl std::future::Future<Output = T>) -> Option<T> {
         let steer_session = if self.depth == 0 { crate::input::active_session() } else { None };
         match steer_session {
-            Some(session) => tokio::select! {
-                done = wait => Some(done),
-                _ = session.wait_steer() => None,
-            },
+            Some(session) => {
+                tokio::select! {
+                    _ = wait => {}
+                    _ = session.wait_steer() => {}
+                }
+            }
             // A subagent's session view can steer it while it waits.
             None if self.depth > 0 => {
                 let id = self.session_id.clone();
                 tokio::select! {
-                    done = wait => Some(done),
-                    _ = crate::agent_control::wait_steer(&id) => None,
+                    _ = wait => {}
+                    _ = crate::agent_control::wait_steer(&id) => {}
                 }
             }
-            None => Some(wait.await),
+            None => wait.await,
         }
-    }
-
-    /// What the first look found, given to the work that is under way.
-    fn push_found(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, message: Message) {
-        self.emit_tx(tx, AgentEvent::Notice("What Meccha looked up meanwhile is in front of the model now".into()));
-        self.messages.push(message.clone());
-        self.persist_message(&message);
-        self.emit_tx(tx, AgentEvent::UserMessage(message));
+        true
     }
 
     /// Run one batch of tool calls. The flag is true when the user stopped
@@ -3209,7 +3170,6 @@ impl Agent {
         // A piece of an earlier request is judged again only when it changes.
         let shown_before = if self.depth == 0 { crate::judge::Held::next_request(&mut self.state.held.lock().unwrap()) } else { None };
         let mut method_used = None;
-        let mut looking: Option<crate::first_look::Looking> = None;
         if self.depth == 0 && !prompt.trim_start().starts_with('<') {
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
@@ -3224,12 +3184,8 @@ impl Agent {
             if crate::first_look::enabled(&self.runtime.app_config) {
                 // A new request has its own list, or none.
                 *self.state.apart.lock().unwrap() = None;
-                looking = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window());
-                if let Some(look) = &mut looking {
-                    user_message.content.extend(look.opening(tx).await);
-                    // Whatever it starts with is sent with every request.
-                    crate::tools::picture::fit(&mut user_message.content);
-                }
+                let (ctx, window) = (self.tool_context(), self.window());
+                user_message.content.extend(crate::first_look::blocks(&ctx, &self.model, prompt, &self.messages, window).await);
                 // What it loaded to work with what it found is worth one
                 // reading of the prompt: a tool out of sight is not used.
                 for tool in crate::first_look::TOOLS {
@@ -3260,7 +3216,6 @@ impl Agent {
             swarm::prepare(&self.runtime.provider.config, &self.model);
         }
         let _turn_slot = swarm::TurnSlot(self.slot.clone());
-        let _listening = self.listen_for_steers();
         let _background_guard = BackgroundGuard {
             state: self.state.clone(),
             parent: self.session_id.clone(),
@@ -3335,7 +3290,6 @@ impl Agent {
                     }
                 }
             }
-            self.join_readings(tx);
             self.inject_steered_messages(tx);
             // A blind judge looks at each version while the work goes on.
             if self.depth == 0 {
@@ -3350,22 +3304,6 @@ impl Agent {
                 }
             }
             if self.inject_agent_reports(tx) {
-            }
-            // What the first look finds after the start. Work that is ahead
-            // of it waits here once, before anything is built on a guess.
-            if let Some(look) = looking.as_mut() {
-                if turns > 0 {
-                    look.under_way();
-                    self.unless_steered(look.real()).await;
-                    self.inject_steered_messages(tx);
-                }
-                let step = self.messages.iter().rev().find(|m| m.role == "assistant").map(step_text).unwrap_or_default();
-                if let Some(message) = look.news(tx, Some(&step)) {
-                    self.push_found(tx, message);
-                }
-                if look.over() {
-                    looking = None;
-                }
             }
             self.inject_talk(tx).await;
             // A steer can cut a lend short; take the slot back before the
@@ -3676,27 +3614,6 @@ impl Agent {
                     final_text = response.text();
                     stop_reason = Some(response.stop_reason.clone());
                     break;
-                }
-                // Nor is it done without having seen the real thing, or, for
-                // something made, what it is held against.
-                if let Some(mut look) = looking.take() {
-                    if look.waits() {
-                        self.emit_tx(tx, AgentEvent::Checking("Waiting for the real thing to hold this against".into()));
-                    }
-                    let more = self.unless_steered(look.last()).await;
-                    if self.inject_steered_messages(tx) {
-                        looking = Some(look);
-                        continue;
-                    }
-                    if let Some(message) = more.filter(|more| *more).and_then(|_| look.news(tx, None)) {
-                        self.push_found(tx, message);
-                        let meanwhile = format!("{}{}", std::mem::take(&mut said), response.text());
-                        if !meanwhile.trim().is_empty() && !crate::witness::stands(&meanwhile) {
-                            answer = Some(meanwhile);
-                        }
-                        looking = Some(look).filter(|l| !l.over());
-                        continue;
-                    }
                 }
                 // Not done while background agents still run: wait (lending the
                 // slot) for the next report, deliver it, and keep going.
@@ -4218,10 +4135,7 @@ impl Agent {
         let refs: Vec<&crate::mission::PendingQuestion> = pending.iter().collect();
         crate::dictate::wait_until_finished();
         self.emit_tx(tx, AgentEvent::PromptActive(true));
-        // They opened it, and may have left since: the mission does not wait.
-        let (opened, patience) = (Instant::now(), std::time::Duration::from_secs(self.runtime.loaded.settings.missions.deadline_secs(false)));
-        let gone = || crate::presence::nobody_answers(opened.elapsed(), crate::presence::idle(), patience);
-        let result = self.prompter.ask_question_unless(&crate::mission::dialog_input(&refs), &gone).map(|(answers, _)| answers);
+        let result = self.prompter.ask_question(&crate::mission::dialog_input(&refs));
         self.emit_tx(tx, AgentEvent::PromptActive(false));
         if let Ok(text) = result {
             for (q, answer) in pending.iter().zip(crate::mission::dialog_answers(&text)) {
@@ -5156,7 +5070,7 @@ fn subagent_system_prompt(
                     "\n\n# Preloaded skill: {}\nBase directory: {}\n\n{}\n",
                     skill.name,
                     skill.base_dir.display(),
-                    crate::skill_text::unopened(skill).trim()
+                    skill.body.trim()
                 ));
             }
             None => {
@@ -6256,7 +6170,6 @@ mod talk_hook;
 pub mod side_review;
 mod live_state;
 mod loaded_tools;
-mod steer_reading;
 #[cfg(test)]
 mod mission_tests;
 #[cfg(test)]
@@ -6272,11 +6185,7 @@ mod org_tests;
 #[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
-mod look_tests;
-#[cfg(test)]
 mod polish_tests;
-#[cfg(test)]
-mod ask_tests;
 #[cfg(test)]
 mod collab_tests;
 

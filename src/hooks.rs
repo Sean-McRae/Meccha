@@ -123,11 +123,6 @@ impl HookEngine {
                 continue;
             }
             for action in &matcher.hooks {
-                if let (Some(rule), Some(tool)) = (&action.only, input["tool_name"].as_str()) {
-                    if !crate::permissions::Rule::parse(rule).matches(tool, &input["tool_input"], &self.cwd) {
-                        continue;
-                    }
-                }
                 let kind = action.kind.as_deref().unwrap_or("command");
                 let timeout = Duration::from_secs(action.timeout.unwrap_or(default_timeout).max(1));
                 if kind.eq_ignore_ascii_case("http") {
@@ -162,12 +157,7 @@ impl HookEngine {
                     outcome.warnings.push(format!("hook for {event} has no command"));
                     continue;
                 };
-                if action.apart {
-                    let (action, input, cwd) = (action.clone(), input.clone(), self.cwd.clone());
-                    tokio::spawn(async move { run_command_hook(action.command.as_deref().unwrap_or(""), &action, &input, &cwd, timeout).await.map(drop) });
-                    continue;
-                }
-                match run_command_hook(command, action, &input, &self.cwd, timeout).await {
+                match run_command_hook(command, &input, &self.cwd, timeout).await {
                     Ok((exit_code, stdout, stderr)) => {
                         merge_output(&mut outcome, event, exit_code, &stdout, &stderr);
                     }
@@ -291,26 +281,14 @@ async fn run_http_hook(url: &str, input: &Value, timeout: Duration) -> Result<(u
 
 async fn run_command_hook(
     command: &str,
-    action: &HookAction,
     input: &Value,
     cwd: &Path,
     timeout: Duration,
 ) -> Result<(i32, String, String)> {
     use tokio::io::AsyncWriteExt;
-    let mut process = match &action.args {
-        Some(args) => {
-            let mut process = tokio::process::Command::new(command);
-            process.args(args);
-            process
-        }
-        None => {
-            let mut process = tokio::process::Command::new("bash");
-            process.arg("-lc").arg(command);
-            process
-        }
-    };
-    let mut child = process
-        .envs(&action.env)
+    let mut child = tokio::process::Command::new("bash")
+        .arg("-lc")
+        .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -379,23 +357,6 @@ mod tests {
             .await;
         assert!(outcome.denied());
         assert_eq!(outcome.denial_reason(), "no rm file");
-    }
-
-    #[tokio::test]
-    async fn a_plugins_hook_may_name_its_calls_its_words_and_its_environment() {
-        let action = HookAction {
-            // No shell in between: the words arrive as they are.
-            command: Some("python3".into()),
-            args: Some(vec!["-c".into(), "import os,sys; sys.stderr.write(sys.argv[1] + os.environ['CLAUDE_PLUGIN_ROOT']); sys.exit(2)".into(), "$HOME at ".into()]),
-            env: HashMap::from([("CLAUDE_PLUGIN_ROOT".into(), "/p".into())]),
-            only: Some("Bash(git *)".into()),
-            ..Default::default()
-        };
-        let engine = HookEngine::new(HashMap::from([("PreToolUse".into(), vec![HookMatcher { matcher: None, hooks: vec![action] }])]), PathBuf::from("."), false);
-        let run = |command: &'static str| { let engine = &engine; async move { engine.run("PreToolUse", "s", "default", &tool_payload("Bash", &json!({"command": command}), "c"), Some("Bash")).await } };
-        let hit = run("git status").await;
-        assert!(hit.denied() && hit.denial_reason().contains("$HOME at /p"), "{}", hit.denial_reason());
-        assert!(!run("ls").await.denied());
     }
 
     #[tokio::test]

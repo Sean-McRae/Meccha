@@ -97,12 +97,6 @@ pub trait Prompter: Send + Sync {
         }
     }
     fn ask_question(&self, questions: &Value) -> Result<String, String>;
-    /// The same, left open until `gone` says nobody will answer: the answers
-    /// so far, and how many of the questions they cover.
-    fn ask_question_unless(&self, questions: &Value, gone: &dyn Fn() -> bool) -> Result<(String, usize), String> {
-        let _ = gone;
-        self.ask_question(questions).map(|answers| (answers, questions.as_array().map_or(0, Vec::len)))
-    }
 }
 
 #[derive(Clone, Debug, Default)]

@@ -10,53 +10,32 @@
 //! elsewhere.
 //!
 //! - Nothing is added for a request that rests on nothing outside.
-//! - Nobody waits for more than the first sight of the real thing. Searches
-//!   start while the question is still being answered; telling the real ones
-//!   from the rest, the names of the field and further subjects go on beside
-//!   the work and reach it as messages ([`Looking`]).
-//! - A model that is ahead of its look is held once, before its second step
-//!   ([`Looking::real`]) and before it is done ([`Looking::last`]): it may
-//!   look around or start, but never builds on without having seen it.
 //! - The searches are ordinary WebSearch and WebFetch calls: the same
-//!   rules, hooks and taint. Where they would have to ask, none runs; what
-//!   sets the best apart needs no web and is still asked, beside the work and
-//!   once it takes a first step: talk takes none ([`Looking::under_way`]).
+//!   rules, hooks and taint. Where they would have to ask, nothing runs.
 //! - Setting `lookFirst: false` turns it off.
 
 use crate::agent::AgentEvent;
 use crate::originals::{self, Shown};
-use crate::models::{CallOptions, Effort};
-use crate::provider::{Block, ChatRequest, Delta, Message};
+use crate::provider::{Block, ChatRequest, Message};
 use crate::tools::{ToolContext, ToolOutcome};
-use futures_util::future::{join_all, BoxFuture};
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::time::Instant;
+use std::path::PathBuf;
+use std::time::Duration;
 
 pub const OPEN: &str = "<first_look>";
-/// How long the start of the work waits for the first sight of the real
-/// thing. Most have it by then; else it comes with the next step.
-const START: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(30) };
+/// A model that thinks first needs most of ten seconds for this alone, and
+/// longer on a busy server; without the answer there is no look at all.
 /// Nets for a server that hangs, not a pace: a small machine takes a minute
 /// for an answer a large one gives in seconds.
 const ASK_TIME: Duration = Duration::from_secs(120);
-/// From the start of the look, how long work that is ahead of it is held.
-const HOLD: Duration = Duration::from_secs(120);
-/// For everything after the question. Nobody waits for it.
-const LOOK_TIME: Duration = Duration::from_secs(300);
-/// For a search after [`CRAFT`]; the names stand without it.
-const CRAFT_TIME: Duration = Duration::from_secs(60);
-const MAX_LOOKS: usize = 4;
-/// Sheets of pictures attached at the start, and in all: more would crowd
-/// out the request, and every call sends them again.
+const LOOK_TIME: Duration = Duration::from_secs(120);
+/// For the searches after [`CRAFT`]; the names stand without them.
+const CRAFT_TIME: Duration = Duration::from_secs(25);
+const MAX_LOOKS: usize = 2;
+/// Sheets of pictures attached: more would crowd out the request.
 const MAX_SHEETS: usize = 2;
-const ALL_SHEETS: usize = 4;
 
-const SYSTEM: &str = "Somebody is about to do the request below. Before the work starts, you decide what has to be looked up on the web, because what a model remembers is a guess that feels like knowledge. Answer right away: they are waiting, and the work itself comes later.
+const SYSTEM: &str = "Somebody is about to do the request below. Before the work starts, you decide what has to be looked up on the web, because what a model remembers is a guess that feels like knowledge.
 
 Look up the real thing the result will be held against:
 - what it must resemble, imitate, belong with, replace or work with: the thing itself, not a guide about making things like it;
@@ -66,32 +45,26 @@ Look up the real thing the result will be held against:
 Nothing has to be looked up when everything it needs is in the request, the conversation or the person's own files: most questions about their files, fixes, renames, small edits, small programs with ordinary tools, and talk.
 
 Reply with only JSON:
-{\"hard\": false, \"look\": [{\"for\": \"what to see or learn, in a few words\", \"alone\": \"\", \"search\": \"the search\", \"originals\": [\"a search\", \"another\", \"a third\"], \"pictures\": true}], \"made\": \"\"}
-- \"hard\": true when an ordinary attempt would come out only passable: something made whose quality shows, or something to solve, decide or find out that takes a method. false for plain questions, fixes, renames, small edits and talk.
+{\"look\": [{\"for\": \"what to see or learn, in a few words\", \"alone\": \"\", \"search\": \"the search\", \"originals\": [\"a search\", \"another\", \"a third\"], \"pictures\": true}], \"made\": \"\"}
 - \"made\": only when something is to be made whose quality counts and that is not ordinary code or text: one search for how the people who get the best results make this kind of thing today, whatever they make it with: the whole way of working, its programs, models and materials. Else \"\".
 - Only what the request itself asks for: nothing for extras, variants or later steps nobody mentioned.
-- Usually one, at most 4. When something is made, the first is the part of it that people will look at or test hardest: that part itself, not the setting it stands in. Then one more for each other thing they will look at just as closely, if there are any: who is in it, what it is about, the place it happens in. \"alone\", for that one: how it is seen or tested by itself while it is being made, in a few words; else \"\". {\"hard\": false, \"look\": [], \"made\": \"\"} when there is nothing.
-- \"pictures\": true whenever the thing, or what will be made, is something people look at: drawn, designed, rendered, built or laid out. Then add \"originals\": three short searches for places that keep many originals of exactly that part, each a different kind of place and in different words: a complete list or database of them, an archive or collection of the files themselves, a wiki or gallery page. For something built in space, one of the three asks for the same one from all its sides: front, side, back, drawings with measures. Not reviews; screenshots only when what will be made is itself a scene, a page or a screen: then the best finished ones of its kind are the originals.
+- At most 2; one is usually enough. When something is made, the first is the part of it that people will look at or test hardest: that part itself, not the setting it stands in. \"alone\", for that one: how it is seen or tested by itself while it is being made, in a few words; else \"\". {\"look\": [], \"made\": \"\"} when there is nothing.
+- \"pictures\": true whenever the thing, or what will be made, is something people look at: drawn, designed, rendered, built or laid out. Then add \"originals\": three short searches for places that keep many originals of exactly that part, each a different kind of place and in different words: a complete list or database of them, an archive or collection of the files themselves, a wiki or gallery page. Not reviews, not screenshots of it.
 - Word a search as a page that shows the thing would: its full proper name (spelling corrected) and the exact part of it that is meant, in its own terms; no words such as style, example, reference or tutorial. Never private details: no paths, keys, personal names of private people, or the person's own data.";
 
 /// Asked beside [`SYSTEM`], as a question of its own: it takes a model
 /// longer, and what it takes must not cost the look at the real thing.
-const CRAFT: &str = "Somebody is about to do the request below. You are the expert in its field. Before the work starts, you say what the best at it do that an ordinary attempt does not. You know this: answer right away, the work itself comes later.
+const CRAFT: &str = "Somebody is about to do the request below. You are the expert in its field. Before the work starts, you say what the best at it do that an ordinary attempt does not.
 
 Reply with only JSON:
 {\"supplies\": [{\"what\": \"what it is\", \"search\": \"where it is\"}], \"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}
 - \"supplies\": what whoever does this best has open in front of them before starting. For something made: the program or instrument it is really made with (one that people of the trade use, that can be driven from a terminal and costs nothing), never a finished piece to put in: the work is made from nothing, by the maker. And what they keep looking at while making it: drawings with measures, photographs of the real thing from every side, recordings to listen to. For something found out, decided, solved or repaired: the records, standards, measurements and test cases nobody serious works without. Each with a search for the place that has it, for whatever will be looked at closest first. At most 4; else [].
-- \"methods\": when something is to be made, solved or found out that an ordinary attempt would do only passably: what sets the best results of this kind apart, the most telling first: as many as make a difference that shows, a few for something small, a dozen for something large. The person says what they want to get or feel, and mostly does not know what brings it about; you do. \"gives\": the difference it makes, in plain words. \"method\": the exact name that people who do this for a living use for what produces it: something that can be carried out, never a quality (professional, clean, stunning, thorough name nothing anybody can do). \"search\": how it is done with the means this work will use. Cover each part of it: what an ordinary attempt would leave out, fake or get wrong there, and what cures that. Do not forget the hardest part, and how the result is proved right. Else [].
+- \"methods\": when something is to be made, solved or found out that an ordinary attempt would do only passably: what sets the best results of this kind apart, the most telling first: as many as make a difference that shows, a few for something small, a dozen for something large. The person says what they want to get or feel, and mostly does not know what brings it about; you do. \"gives\": the difference it makes, in plain words. \"method\": the exact name that people who do this for a living use for what produces it: something that can be carried out, never a quality (professional, clean, stunning, thorough name nothing anybody can do). \"search\": how it is done with the means this work will use. Go through the whole of it, part by part, in your mind: what an ordinary attempt would leave out, fake or get wrong there, and what cures that. Do not forget the hardest part, and how the result is proved right. Else [].
 - Keep each entry to one line. {\"methods\": [], \"supplies\": []} for questions with a plain answer, fixes, renames, small edits and talk. Never private details in a search: no paths, keys, personal names of private people, or the person's own data.";
 
-/// Asked with the first list in sight: a model that has just named what came
-/// to mind first sees what is missing from it, part by part.
-const MORE: &str = "You are the best there is in the field of the request below. An able colleague listed what will set the result apart. Go through the finished work in your mind part by part, near and far, at rest and in motion (or, for something found out, step by step), and say what is still missing: what the real thing or the best one does there, that nobody would get from this list. Name each by the exact term the field uses. Reply with only JSON: {\"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"how it is done\"}]}";
-const CHOOSE: &str = "The numbered sheets (A, B, C) show pictures found for a request, and under them are the pages the searches named. Say which pictures are the very thing the result will be held against, in its own original form: finished pieces by whoever makes them best, as many of one kind as there are.
+const CHOOSE: &str = "The numbered sheets (A, B, C) show pictures found for a request, and under them are the pages the searches named. Say which pictures are the very thing the result will be held against, in its own original form: the maker's own pieces, each on its own, as many of one kind as there are.
 
-What counts depends on what will be made. For one thing, pictures of that thing on its own; one that only contains it somewhere (a scene, a sheet of mixed things, a screenshot) is none. For a whole (a scene, a place, a room, a page, a screen, a game, a film), pictures of such a whole, as it really looks or as the best finished work shows it.
-
-Never originals: an advert, a logo, a product with the picture printed on it, and what somebody made after the original (a base, a template, a redraw, fan art, a tutorial). One picture shown several times (printed, framed, cropped, in other colors) counts once. Of equally good ones take those that show more detail; their sizes are listed. For something built in space, views of the same one from different sides are worth more than many from one side. When there is nothing better, name none and look on: a page that is a complete list, database, archive or gallery of the pieces usually has the originals.
+Not originals: a picture that only contains the thing (a screenshot, a scene, a sheet of mixed things, an advert, a logo), and what somebody else made after it (a base, a template, a redraw, fan art, a tutorial). When there is nothing better, name none and look on: a page that is a complete list, database, archive or gallery of the pieces usually has the originals.
 
 Reply with only JSON: {\"real\": [\"A3\", \"B1\"], \"open\": [], \"search\": \"\"}\n- \"real\": the originals, the most useful first.
 Only when fewer than four originals of one kind are there: \"open\", the numbers of up to three listed pages most likely to keep them, and \"search\", a search in other words for a place that keeps them all.";
@@ -138,10 +111,9 @@ pub struct Look {
 
 /// The looks in a model's reply, however it wrapped the JSON.
 pub fn parse(reply: &str) -> Vec<Look> {
-    object(reply).map(|v| looks(&v)).unwrap_or_default()
-}
-
-fn looks(value: &Value) -> Vec<Look> {
+    let after = reply.rsplit_once("</think>").map(|(_, r)| r).unwrap_or(reply);
+    let Some((start, end)) = after.find('{').zip(after.rfind('}')).filter(|(s, e)| s < e) else { return Vec::new() };
+    let Ok(value) = serde_json::from_str::<Value>(&after[start..=end]) else { return Vec::new() };
     let mut out: Vec<Look> = Vec::new();
     for item in value["look"].as_array().into_iter().flatten() {
         let text = |k: &str| item[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -176,7 +148,10 @@ fn looks(value: &Value) -> Vec<Look> {
 }
 
 /// The search for how such a thing is made now, in the same reply.
-fn way(value: &Value) -> Option<String> {
+fn way(reply: &str) -> Option<String> {
+    let after = reply.rsplit_once("</think>").map(|(_, r)| r).unwrap_or(reply);
+    let (start, end) = after.find('{').zip(after.rfind('}')).filter(|(s, e)| s < e)?;
+    let value: Value = serde_json::from_str(&after[start..=end]).ok()?;
     let search: String = value["made"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
     (search.chars().count() > 5).then_some(search)
 }
@@ -185,23 +160,12 @@ fn way(value: &Value) -> Option<String> {
 fn object(reply: &str) -> Option<Value> {
     let after = reply.rsplit_once("</think>").map_or(reply, |(_, r)| r);
     let (start, end) = after.find('{').zip(after.rfind('}')).filter(|(s, e)| s < e)?;
-    serde_json::from_str::<Value>(&after[start..=end]).ok().or_else(|| Some(unfinished(&after[start..])?.0)).filter(Value::is_object)
-}
-
-/// What an answer still being written already says to look at: an entry
-/// counts once it is closed.
-fn so_far(text: &str) -> Option<Value> {
-    let (mut value, open) = unfinished(&text[text.find('{')?..])?;
-    // The answer and its list are open, and nothing else.
-    if open > 2 {
-        value["look"].as_array_mut()?.pop();
-    }
-    Some(value)
+    serde_json::from_str::<Value>(&after[start..=end]).ok().or_else(|| unfinished(&after[start..])).filter(Value::is_object)
 }
 
 /// An answer that stops in the middle, up to its last whole entry: what was
-/// said until then is as good as it was. With it, how much was still open.
-fn unfinished(text: &str) -> Option<(Value, usize)> {
+/// said until then is as good as it was.
+fn unfinished(text: &str) -> Option<Value> {
     let (mut open, mut quoted, mut escaped) = (Vec::new(), false, false);
     let mut whole = None;
     for (i, c) in text.char_indices() {
@@ -228,46 +192,22 @@ fn unfinished(text: &str) -> Option<(Value, usize)> {
         }
     }
     let (end, close) = whole?;
-    Some((serde_json::from_str(&format!("{}{close}", &text[..end])).ok()?, close.len()))
-}
-
-/// How a side question is asked: briefly, where the model can be told so.
-/// Each is small, and somebody waits for it or for the server it keeps busy.
-fn briefly(ctx: &ToolContext, model: &str) -> CallOptions {
-    let effort = &ctx.runtime.provider.profile(model).profile.effort;
-    let known = [Effort::Low, Effort::Off].into_iter().find(|e| effort.patch(*e).is_some());
-    let effort = if effort.default == Some(Effort::Off) { Effort::Off } else { known.unwrap_or(Effort::Low) };
-    CallOptions { effort: Some(effort), ..CallOptions::default() }
+    serde_json::from_str(&format!("{}{close}", &text[..end])).ok()
 }
 
 /// A reply that holds an answer. No answer is not the answer "nothing": a
 /// model that thought until its room was used up, wrote broken JSON or lost
-/// its connection is asked once more, with more room and all the thinking
-/// it wants. `heard` gets the answer so far each time a piece of it closes.
-async fn answered(ctx: &ToolContext, mut request: ChatRequest, heard: Option<&UnboundedSender<String>>) -> Option<String> {
-    let until = Instant::now() + ASK_TIME;
-    let mut options = briefly(ctx, &request.model);
+/// its connection is asked once more, with more room.
+async fn answered(ctx: &ToolContext, mut request: ChatRequest) -> Option<String> {
+    let until = tokio::time::Instant::now() + ASK_TIME;
     for _ in 0..2 {
-        let text = Mutex::new(String::new());
-        let on_delta = |delta: Delta| {
-            if let (Delta::Text(more), Some(tx)) = (delta, heard) {
-                let mut text = text.lock().unwrap();
-                text.push_str(&more);
-                if more.contains(['}', ']']) {
-                    let _ = tx.send(text.clone());
-                }
-            }
-        };
-        let on_retry = |_: crate::provider::RetryStatus| text.lock().unwrap().clear();
-        let reply = ctx.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry);
-        if let Ok(reply) = tokio::time::timeout_at(until, reply).await.ok()? {
+        if let Ok(reply) = tokio::time::timeout_at(until, ctx.runtime.provider.complete(&request)).await.ok()? {
             let text = reply.text();
             if object(&text).is_some() {
                 return Some(text);
             }
         }
         request.max_tokens *= 2;
-        options = CallOptions::default();
     }
     None
 }
@@ -306,126 +246,38 @@ fn named(reply: &str, list: &str, called: &str, most: usize) -> Vec<Method> {
     out
 }
 
-/// How many of the methods are looked up, how much is told of one, and of
-/// how many between two steps.
+/// How many of the methods are looked up at once, and how much is given of
+/// one at least and at most.
 const LOOKED_UP: usize = 12;
-const METHOD_TEXT: usize = 900;
-const IN_HAND: usize = 2;
+const METHOD_TEXT: (usize, usize) = (300, 900);
 
 const APART: &str = "What sets the best of this kind apart, by the names the field uses. Worked out for this request, which need not have named any of it. Take what serves it, leave what does not, add what is missing; read up on one before you build on it, and see that the result really has it. This list was made before there was a result. Once there is one, go on the same way: look at it as the expert who sees it for the first time, say what is wrong with it first, name the method that cures that, do it, look again.\n";
 const TAKEN: &str = "What the best at this work with and look at, with where a search says it is. Use the real instrument for the parts people look at closest: a shape, a surface or a sound made in the program the trade makes it with has a finish that code written by hand, out of plain shapes, does not reach. See what is on this machine first; Plugins finds what drives a program well. Look at the real thing from every side and measure it while making yours. Unless the person asked for ready-made parts, what is delivered is made here, from nothing.\n";
 
-fn by_name(list: &[Method], found: impl Fn(usize) -> String) -> String {
-    let line = |(i, m): (usize, &Method)| format!("- {}{}{}", m.name, if m.gives.is_empty() { String::new() } else { format!(": {}", m.gives) }, found(i));
-    list.iter().enumerate().map(line).collect::<Vec<_>>().join("\n")
-}
-
-/// What a search says about each, as each comes in.
-async fn searched(ctx: &ToolContext, list: &[Method], found: impl Fn(usize, String)) {
-    join_all(list.iter().enumerate().take(LOOKED_UP).filter(|(_, m)| !m.search.is_empty()).map(|(i, m)| {
-        let found = &found;
-        async move {
-            if let Ok(got) = tokio::time::timeout(CRAFT_TIME, call(ctx, "WebSearch", json!({"query": m.search}))).await {
-                if !got.is_error {
-                    found(i, got.output);
-                }
-            }
-        }
-    })).await;
-}
-
-/// The methods by name, at once. How one is done is told when the work is at
-/// it: twelve at a time are more than anybody reads before starting.
-async fn craft(ctx: &ToolContext, methods: Vec<Method>, board: &Board, best: Best<'_>) {
-    if methods.is_empty() {
-        return;
-    }
-    best.set(by_name(&methods, |_| String::new()), "", None);
-    drop(best);
-    let words: Vec<Vec<String>> = methods.iter().map(|m| telling_words(&m.name)).collect();
-    searched(ctx, &methods, |i, output| {
-        // A word that several share tells none of them.
-        let own: Vec<String> = words[i].iter().filter(|w| words.iter().filter(|l| l.contains(w)).count() == 1).cloned().collect();
-        let text = format!("- {}\n{}", methods[i].name, clip(&results(&output, 3, 400), METHOD_TEXT));
-        board.change(|s| s.how.push(How { words: if own.is_empty() { words[i].clone() } else { own }, text }));
-    }).await;
-}
-
-/// What the best take ready, and the first places a search names for it.
-async fn supplied(ctx: &ToolContext, supplies: Vec<Method>, best: Best<'_>) {
-    if supplies.is_empty() {
-        return;
-    }
-    best.set(by_name(&supplies, |_| String::new()), "", None);
-    let places = Mutex::new(vec![String::new(); supplies.len()]);
-    searched(ctx, &supplies, |i, output| places.lock().unwrap()[i] = results(&output, 2, 0).lines().map(|l| format!("\n  {l}")).collect()).await;
-    let places = places.into_inner().unwrap();
-    if places.iter().any(|p| !p.is_empty()) {
-        best.set(by_name(&supplies, |i| places[i].clone()), "", None);
-    }
-}
-
-/// The words of a name that work on it would use.
-fn telling_words(name: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for word in name.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
-        if (word.chars().count() > 3 || !word.is_ascii()) && !word.is_empty() && !out.iter().any(|w| w == word) {
-            out.push(word.to_string());
-        }
-    }
-    out
-}
-
-/// The first results of a search, without what a search engine says about
-/// itself: title and address, and up to `most` characters of each text.
-fn results(output: &str, count: usize, most: usize) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    pages(output).into_iter().take(count).map(|(title, url)| {
-        let at = lines.iter().position(|l| l.trim() == url).unwrap_or(0);
-        let text = lines.get(at + 1).map(|l| l.trim()).filter(|l| most > 0 && !l.is_empty() && !l.starts_with("via ")).map(|l| format!("\n  {}", clip(l, most).replace('\n', " "))).unwrap_or_default();
-        format!("- {title}: {url}{text}")
-    }).collect::<Vec<_>>().join("\n")
-}
-
-/// What a page says, without its address book and table of contents.
-fn said_there(output: &str) -> String {
-    let body = output.split_once("\n\n").map_or(output, |(_, b)| b);
-    let body = match body.split_once("Sections that best match the prompt") {
-        Some((_, sections)) => sections.split_once("\n\n").map_or(sections, |(_, b)| b),
-        None => body,
+/// The methods by name, each with what a search says about doing it.
+async fn craft(ctx: &ToolContext, title: &str, methods: &[Method], room: usize, best: &Best) {
+    let each = (room / methods.len().clamp(1, LOOKED_UP)).clamp(METHOD_TEXT.0, METHOD_TEXT.1);
+    let list = |found: &[Option<String>]| {
+        let lines: Vec<String> = methods.iter().enumerate().map(|(i, m)| {
+            let how = found.get(i).cloned().flatten().map(|t| format!("\n  {}", t.replace('\n', "\n  "))).unwrap_or_default();
+            format!("- {}{}{how}", m.name, if m.gives.is_empty() { String::new() } else { format!(": {}", m.gives) })
+        }).collect();
+        format!("{title}{}", lines.join("\n"))
     };
-    body.lines().filter(|l| !(l.starts_with("[chars ") && l.ends_with(']'))).collect::<Vec<_>>().join("\n").trim().to_string()
-}
-
-/// Search, open the best pages, and tell what they say; what was found and
-/// not opened is named, for the work to open when it needs it.
-async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>) {
-    let found = call(ctx, "WebSearch", json!({"query": search})).await;
-    if found.is_error {
-        return;
-    }
-    best.set(clip(&results(&found.output, 6, 300), best.room()), "", None);
-    let named = pages(&found.output);
-    let opened = join_all(named.iter().take(3).map(|(title, url)| async move {
-        let page = call(ctx, "WebFetch", json!({"url": url, "prompt": wanted})).await;
-        (!page.is_error).then(|| (title, url, said_there(&page.output))).filter(|(_, _, text)| !text.is_empty())
+    best.set(list(&[]), None);
+    let found = futures_util::future::join_all(methods.iter().take(LOOKED_UP).map(|m| async move {
+        if m.search.is_empty() {
+            return None;
+        }
+        let got = call(ctx, "WebSearch", json!({"query": m.search})).await;
+        if got.is_error {
+            return None;
+        }
+        // The results themselves, without the head of the list.
+        let from = got.output.find("\n1. ").map_or(0, |i| i + 1);
+        Some(clip(got.output[from..].trim(), each))
     })).await;
-    let good: Vec<_> = opened.into_iter().flatten().take(2).collect();
-    if good.is_empty() {
-        return;
-    }
-    let text: Vec<String> = good.iter().map(|(title, url, text)| format!("{title} ({url}):\n{}", clip(text, best.room() * 3 / 4 / good.len()))).collect();
-    let rest: Vec<String> = named.iter().filter(|(_, url)| !good.iter().any(|g| g.1 == url)).take(5).map(|(title, url)| format!("- {title}: {url}")).collect();
-    let rest = if rest.is_empty() { String::new() } else { format!("\n\nFound and not opened; open those that answer what is still open:\n{}", rest.join("\n")) };
-    best.set(format!("{}{rest}", text.join("\n\n")), "", None);
-}
-
-/// The pictures a search brought, by number, without the rest of it.
-fn sights(output: &str) -> String {
-    let all = shown(output);
-    let Some(dir) = all.first().and_then(|s| s.path.parent()) else { return results(output, 5, 300) };
-    let list: Vec<String> = all.iter().enumerate().map(|(i, s)| format!("{}. {} · {}×{}{}", i + 1, s.path.file_name().unwrap_or_default().to_string_lossy(), s.size.0, s.size.1, if s.about.is_empty() { String::new() } else { format!(" · {}", clip(&s.about, 60)) })).collect();
-    format!("Pictures, numbered as on the sheet, in {}:\n{}", dir.display(), list.join("\n"))
+    best.set(list(&found), None);
 }
 
 /// The request as both questions are asked about it.
@@ -436,76 +288,51 @@ fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: 
     ChatRequest::new(model, system, vec![Message::user_text(user)], Vec::new(), 16_000)
 }
 
+/// Ask what `prompt` rests on, and how such a thing is made now.
+async fn ask(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -> (Vec<Look>, Option<String>) {
+    match answered(ctx, question(ctx, model, SYSTEM, prompt, recent)).await {
+        Some(reply) => (parse(&reply), way(&reply)),
+        None => {
+            if let Some(tx) = &ctx.event_tx {
+                let _ = tx.send(AgentEvent::Notice("Meccha could not find out what to look up first: the model gave no usable answer, so work starts without it".into()));
+            }
+            (Vec::new(), None)
+        }
+    }
+}
+
 /// What sets the best apart, and what they take ready.
-async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
-    let Some(reply) = answered(ctx, request.clone(), None).await else { return };
+async fn expert(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], room: usize) -> [Option<String>; 2] {
+    let Some(reply) = answered(ctx, question(ctx, model, CRAFT, prompt, recent)).await else { return [None, None] };
     let (methods, supplies) = (methods(&reply), supplies(&reply));
-    *ctx.state.apart.lock().unwrap() = crate::apart::Apart::new(to_hold(&methods));
-    let more = lacking(ctx, request, methods.clone(), board);
-    let hands = if supplies.is_empty() { None } else { board.to_make() };
-    let make = async { if let Some(best) = hands { makers(ctx, best).await } };
-    tokio::join!(craft(ctx, methods, board, apart), supplied(ctx, supplies, taken), make, more);
-}
-
-/// The methods as the finish is held against them.
-fn to_hold(methods: &[Method]) -> Vec<crate::apart::Method> {
-    methods.iter().map(|m| crate::apart::Method { name: m.name.clone(), gives: m.gives.clone() }).collect()
-}
-
-/// A list this long is for something large: for something small the question
-/// asks for a few, and a second one would cost more than it brings.
-const LARGE: usize = 6;
-
-/// What the first list lacks, asked while that one is looked up. It is a part
-/// of its own once it is there: nobody waits for it, and the first list stands
-/// whatever becomes of it.
-async fn lacking(ctx: &ToolContext, mut request: ChatRequest, first: Vec<Method>, board: &Board) {
-    if first.len() < LARGE {
-        return;
-    }
-    board.change(|s| s.asking_more = true);
-    let list: Vec<String> = first.iter().map(|m| format!("- {}", m.name)).collect();
-    request.system = MORE.into();
-    if let Some(Block::Text { text }) = request.messages.last_mut().and_then(|m| m.content.last_mut()) {
-        text.push_str(&format!("\n<list>\n{}\n</list>", list.join("\n")));
-    }
-    let more = answered(ctx, request, None).await.map(|reply| new_ones(&first, methods(&reply))).unwrap_or_default();
-    let best = (!more.is_empty()).then(|| board.part(APART_AT, "What the list above lacks, by the names the field uses:\n", ""));
-    board.change(|s| s.asking_more = false);
-    if let Some(best) = best {
-        // The finish is held against both, first list first.
-        *ctx.state.apart.lock().unwrap() = crate::apart::Apart::new(to_hold(&[first, more.clone()].concat()));
-        craft(ctx, more, board, best).await;
-    }
-}
-
-/// Those of `more` that say something the list does not: a name whose words
-/// all stand in one that is there already is the same thing again.
-fn new_ones(first: &[Method], more: Vec<Method>) -> Vec<Method> {
-    let words = |m: &Method| m.name.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<std::collections::BTreeSet<_>>();
-    let mut there: Vec<_> = first.iter().map(words).collect();
-    more.into_iter().filter(|m| {
-        let own = words(m);
-        let new = !there.iter().any(|t| own.is_subset(t));
-        there.push(own);
-        new
-    }).collect()
-}
-
-/// Something is to be made: who can make it belongs in sight then.
-async fn makers(ctx: &ToolContext, best: Best<'_>) {
-    ctx.state.loaded_tools.lock().unwrap().insert("Plugins".into());
-    let hands = crate::tools::generate::at_hand(ctx).await;
-    if !hands.is_empty() {
-        ctx.state.loaded_tools.lock().unwrap().insert("Generate".into());
-        best.set(hands, "", None);
-    }
+    *ctx.state.apart.lock().unwrap() = crate::apart::Apart::new(methods.iter().map(|m| crate::apart::Method { name: m.name.clone(), gives: m.gives.clone() }).collect());
+    let (apart, taken) = (Best::default(), Best::default());
+    let one = async { if !methods.is_empty() { craft(ctx, APART, &methods, room, &apart).await } };
+    let two = async { if !supplies.is_empty() { craft(ctx, TAKEN, &supplies, room, &taken).await } };
+    let _ = tokio::time::timeout(CRAFT_TIME, async { tokio::join!(one, two) }).await;
+    [apart, taken].map(|b| b.0.into_inner().unwrap().map(|(text, _)| text))
 }
 
 /// How the people who are best at it make such a thing now: what a search
 /// says, and the first pages that open.
-async fn practice(ctx: &ToolContext, search: String, best: Best<'_>) {
-    read_up(ctx, &search, "the way of working step by step: which programs, models and materials, what each step is given, what is checked, what goes wrong", &best).await;
+async fn practice(ctx: &ToolContext, search: &str, room: usize, best: &Best) {
+    let title = format!("How the best of this kind is made now, to choose your way of working by before you start. Pages may be adverts or out of date: weigh them.\nLooked for: {search}\n");
+    let found = call(ctx, "WebSearch", json!({"query": search})).await;
+    if found.is_error {
+        return;
+    }
+    best.set(format!("{title}{}", clip(&found.output, room / 2)), None);
+    let named = pages(&found.output);
+    let opened = futures_util::future::join_all(named.iter().take(3).map(|(_, url)| {
+        call(ctx, "WebFetch", json!({"url": url, "prompt": "the way of working step by step: which programs, models and materials, what each step is given, what is checked, what goes wrong"}))
+    }))
+    .await;
+    let good: Vec<&ToolOutcome> = opened.iter().filter(|p| !p.is_error).take(2).collect();
+    if !good.is_empty() {
+        let each = room * 3 / 4 / good.len();
+        let text = good.iter().map(|p| clip(&p.output, each)).collect::<Vec<_>>().join("\n\n");
+        best.set(format!("{title}{}\n\n{text}", clip(&found.output, room / 4)), None);
+    }
 }
 
 /// The tools a look may load for working with what it found.
@@ -513,14 +340,6 @@ pub const TOOLS: &[&str] = &["Paint", "Generate"];
 
 /// One call as the agent would make it, shown as such.
 pub(crate) async fn call(ctx: &ToolContext, name: &str, input: Value) -> ToolOutcome {
-    // The work may be going on by now: no question in the middle of it.
-    if !matches!(ctx.permissions.check(name, &input), crate::permissions::Decision::Allow) {
-        return ToolOutcome::err("Not looked up: it would have to be asked for.");
-    }
-    #[cfg(test)]
-    if let Some(answer) = tests::web(&ctx.cwd).and_then(|web| web(name, &input)) {
-        return answer.await;
-    }
     let id = format!("toolu_look_{}", uuid::Uuid::new_v4().simple());
     if let Some(tx) = &ctx.event_tx {
         let _ = tx.send(AgentEvent::ToolStart { id: id.clone(), name: name.into(), input: input.clone() });
@@ -560,85 +379,34 @@ pub(crate) fn shown(output: &str) -> Vec<Shown> {
         .collect()
 }
 
-/// Whether something is cut out: drawn at its own size, without a scene.
-fn cut_out(path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else { return false };
-    if matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Jpeg)) {
-        return false;
-    }
-    image::load_from_memory(&bytes).is_ok_and(|i| i.to_rgba8().pixels().any(|p| p[3] < 128))
+/// Made for the same use: about the same size.
+fn alike(a: &Shown, b: &Shown) -> bool {
+    let near = |x: f64, y: f64| (x / y).max(y / x) < 1.5;
+    near(a.size.0, b.size.0) && near(a.size.1, b.size.1)
 }
 
-fn area(s: &Shown) -> f64 {
-    s.size.0 * s.size.1
-}
-
-/// Made for the same use. A cut-out piece has its own size; a photograph or
-/// a scene is only saved at one, and what counts is that neither shows far
-/// less than the other.
-fn alike(a: &(Shown, bool), b: &(Shown, bool)) -> bool {
-    let near = |x: f64, y: f64, most: f64| (x / y).max(y / x) < most;
-    match (a.1, b.1) {
-        (true, true) => near(a.0.size.0, b.0.size.0, 1.5) && near(a.0.size.1, b.0.size.1, 1.5),
-        (false, false) => near(area(&a.0), area(&b.0), 9.0),
-        _ => false,
-    }
-}
-
-/// Each picture once: of one that was printed, framed, cropped or made
-/// smaller, the copy that shows the most.
-fn once(pictures: &[Shown]) -> Vec<Shown> {
-    let stands = meccha_compare::originals(&pictures.iter().map(|s| s.path.clone()).collect::<Vec<_>>());
-    let mut out: Vec<Shown> = Vec::new();
-    for at in stands {
-        if !out.contains(&pictures[at]) {
-            out.push(pictures[at].clone());
-        }
-    }
-    out
-}
-
-/// The most of one kind among these, the one named first leading. Of two
-/// kinds with as many, the one that shows more.
-fn leading(pictures: &[Shown]) -> Vec<Shown> {
-    let all: Vec<(Shown, bool)> = pictures.iter().map(|s| (s.clone(), cut_out(&s.path))).collect();
-    let kin = |a: &(Shown, bool)| all.iter().filter(|b| alike(a, b)).count();
-    let Some(first) = all.iter().reduce(|best, one| {
-        let more = kin(one).cmp(&kin(best));
-        if more.is_gt() || (more.is_eq() && !alike(best, one) && area(&one.0) > area(&best.0)) { one } else { best }
-    }) else { return Vec::new() };
-    std::iter::once(first).chain(all.iter().filter(|s| s.0 != first.0 && alike(first, s))).map(|s| s.0.clone()).collect()
-}
-
-/// The largest group of pictures of one kind on one page. Whoever publishes
-/// a kind of thing publishes many of them; one picture on many things is one.
+/// The largest group of pictures of one kind: from one page, about one size,
+/// drawn alike. Whoever publishes a kind of thing publishes many of them.
 fn family(pictures: &[Shown]) -> Vec<Shown> {
-    let mut of_page: Vec<(&str, Vec<Shown>)> = Vec::new();
-    for s in pictures {
-        match of_page.iter_mut().find(|(page, _)| *page == s.page) {
-            Some((_, list)) => list.push(s.clone()),
-            None => of_page.push((&s.page, vec![s.clone()])),
+    let clear = |s: &Shown| std::fs::read(&s.path).ok().and_then(|b| image::load_from_memory(&b).ok()).is_some_and(|i| i.to_rgba8().pixels().any(|p| p[3] < 128));
+    let clears: Vec<bool> = pictures.iter().map(clear).collect();
+    let mut best: Vec<usize> = Vec::new();
+    for (i, a) in pictures.iter().enumerate() {
+        let group: Vec<usize> = pictures.iter().enumerate().filter(|(j, b)| a.page == b.page && clears[i] == clears[*j] && alike(a, b)).map(|(j, _)| j).collect();
+        if group.len() > best.len() {
+            best = group;
         }
     }
-    let groups = of_page.into_iter().filter(|(_, l)| l.len() >= 3).map(|(_, l)| leading(&once(&l))).filter(|g| g.len() >= 3);
-    groups.max_by(|a, b| a.len().cmp(&b.len()).then(area(&a[0]).total_cmp(&area(&b[0])))).unwrap_or_default()
-}
-
-/// Work on pictures, away from what must stay quick.
-async fn aside<T: Default + Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work).await.unwrap_or_default()
+    if best.len() < 3 { Vec::new() } else { best.into_iter().map(|i| pictures[i].clone()).collect() }
 }
 
 /// Which pictures on the sheets are the real thing (sheet, place on it), and
 /// a better search when too few are.
-async fn choose(ctx: &ToolContext, model: &str, prompt: &str, look: &Look, sheets: &[(Block, Vec<Shown>, Vec<usize>)], pages: &[(String, String)]) -> Chosen {
+async fn choose(ctx: &ToolContext, model: &str, prompt: &str, look: &Look, sheets: &[(Block, Vec<Shown>)], pages: &[(String, String)]) -> Chosen {
     let clipped: String = prompt.chars().take(2_000).collect();
     let mut content = vec![Block::Text { text: format!("<request>\n{clipped}\n</request>\nLooked for: {}", if look.what.is_empty() { &look.search } else { &look.what }) }];
-    for ((sheet, pictures, stands), name) in sheets.iter().zip(["A", "B", "C"]) {
-        let list: Vec<String> = pictures.iter().enumerate().map(|(i, s)| {
-            let copy = stands.get(i).filter(|at| **at != i).map(|at| format!(", the same picture as {name}{}", at + 1)).unwrap_or_default();
-            format!("{name}{}: {}×{}, {} ({}){copy}", i + 1, s.size.0, s.size.1, if s.about.is_empty() { "no caption" } else { &s.about }, crate::research::host_of(&s.page))
-        }).collect();
+    for ((sheet, pictures), name) in sheets.iter().zip(["A", "B", "C"]) {
+        let list: Vec<String> = pictures.iter().enumerate().map(|(i, s)| format!("{name}{}: {}×{}, {} ({})", i + 1, s.size.0, s.size.1, if s.about.is_empty() { "no caption" } else { &s.about }, crate::research::host_of(&s.page))).collect();
         content.push(Block::Text { text: format!("Sheet {name}. What each is said to be:\n{}", list.join("\n")) });
         content.push(sheet.clone());
     }
@@ -647,8 +415,8 @@ async fn choose(ctx: &ToolContext, model: &str, prompt: &str, look: &Look, sheet
         content.push(Block::Text { text: format!("Pages the searches named:\n{}", list.join("\n")) });
     }
     let request = ChatRequest::new(model, CHOOSE, vec![Message::user_blocks(content)], Vec::new(), 6_000);
-    let Some(reply) = answered(ctx, request, None).await else { return Chosen::default() };
-    picks(&reply, &sheets.iter().map(|(_, l, _)| l.len()).collect::<Vec<_>>(), pages.len())
+    let Some(reply) = answered(ctx, request).await else { return Chosen::default() };
+    picks(&reply, &sheets.iter().map(|(_, l)| l.len()).collect::<Vec<_>>(), pages.len())
 }
 
 /// What the sheets and pages gave: originals (sheet, place on it), pages to
@@ -695,13 +463,13 @@ const ENOUGH: usize = 4;
 
 /// Whether these are the thing, from sheets to a set of real examples: the ones the model points at,
 /// more of the same from where those are, and what they share, measured.
-async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, nth: usize, mut found: Vec<ToolOutcome>, kept: bool, keep: &(dyn Fn(&str, Option<Block>) + Sync)) -> bool {
+async fn examples(ctx: &ToolContext, model: &str, prompt: &str, look: &Look, mut found: Vec<ToolOutcome>, kept: bool, keep: &(dyn Fn(&str, Option<Block>) + Sync)) -> bool {
     let mut chosen: Vec<Shown> = Vec::new();
     // Before anybody is asked: a group that is clearly one kind.
     let lists: Vec<Vec<Shown>> = found.iter().map(|f| shown(&f.output)).collect();
-    let groups: Vec<Vec<Shown>> = aside(move || lists.iter().map(|l| family(l)).collect()).await;
+    let groups: Vec<Vec<Shown>> = tokio::task::spawn_blocking(move || lists.iter().map(|l| family(l)).collect::<Vec<_>>()).await.unwrap_or_default();
     if let Some((i, group)) = groups.iter().filter(|_| !kept).enumerate().max_by_key(|(_, g)| g.len()).filter(|(_, g)| !g.is_empty()) {
-        keep(&format!("One kind of thing, from {} (perhaps the real ones; the attached sheet tells):\n{}\n\n{}", group[0].page, group.iter().map(|s| format!("- {}", s.path.display())).collect::<Vec<_>>().join("\n"), sights(&found[i].output)), found[i].image.clone());
+        keep(&format!("One kind of thing, from {} (perhaps the real ones; the attached sheet tells):\n{}\n\n{}", group[0].page, group.iter().map(|s| format!("- {}", s.path.display())).collect::<Vec<_>>().join("\n"), found[i].output), found[i].image.clone());
     }
     // The sheets most likely to hold a collection come first.
     let mut order: Vec<usize> = (0..found.len()).collect();
@@ -710,14 +478,9 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
     order.truncate(if groups.iter().any(|g| g.len() >= 8) { 2 } else { 3 });
     let mut sheets: Vec<ToolOutcome> = order.iter().map(|i| found[*i].clone()).collect();
     let mut opened: Vec<String> = Vec::new();
-    // What people look at hardest is worth looking on for the longest.
-    let rounds: &[bool] = if nth == 0 { &[true, true, false] } else { &[true, false] };
-    for more in rounds.iter().copied() {
-        sheets.retain(|f| f.image.is_some());
+    for more in [true, true, false] {
         let lists: Vec<Vec<Shown>> = sheets.iter().map(|f| shown(&f.output)).collect();
-        let files: Vec<Vec<PathBuf>> = lists.iter().map(|l| l.iter().map(|s| s.path.clone()).collect()).collect();
-        let stands: Vec<Vec<usize>> = aside(move || files.iter().map(|f| meccha_compare::originals(f)).collect()).await;
-        let asked: Vec<(Block, Vec<Shown>, Vec<usize>)> = sheets.iter().zip(&lists).enumerate().filter_map(|(i, (f, l))| Some((f.image.clone()?, l.clone(), stands.get(i).cloned().unwrap_or_default()))).collect();
+        let asked: Vec<(Block, Vec<Shown>)> = sheets.iter().zip(&lists).filter_map(|(f, l)| Some((f.image.clone()?, l.clone()))).collect();
         let mut listed: Vec<(String, String)> = Vec::new();
         // The first of every search before the second of any.
         let named: Vec<Vec<(String, String)>> = found.iter().map(|f| pages(&f.output)).collect();
@@ -729,37 +492,25 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
             }
         }
         listed.truncate(MAX_PAGES);
-        let Chosen { real, open, search } = {
-            // The model server answers one question faster than several.
-            let _turn = board.asking.acquire().await;
-            choose(ctx, &board.model, prompt, look, &asked, if more { &listed } else { &[] }).await
-        };
-        let mut new: Vec<Shown> = Vec::new();
-        for (s, n) in real {
-            let at = stands.get(s).and_then(|l| l.get(n - 1)).copied().unwrap_or(n - 1);
-            if let Some(one) = lists.get(s).and_then(|l| l.get(at)).filter(|one| !new.contains(one)) {
-                new.push(one.clone());
-            }
-        }
+        let Chosen { real, open, search } = choose(ctx, model, prompt, look, &asked, if more { &listed } else { &[] }).await;
+        let new: Vec<Shown> = real.iter().filter_map(|(s, n)| lists.get(*s)?.get(n - 1).cloned()).collect();
+        // Most of one kind lead: that is where the originals are.
         if kept && new.len() < ENOUGH {
             return false;
         }
-        // Most of one kind lead: that is where the originals are.
         if new.len() > chosen.len() {
             chosen.splice(0..0, new);
         } else {
             chosen.extend(new);
         }
-        let all = std::mem::take(&mut chosen);
-        let kind;
-        (chosen, kind) = aside(move || { let one = once(&all); let kind = leading(&one).len(); (one, kind) }).await;
+        let kind = chosen.iter().map(|a| chosen.iter().filter(|b| alike(a, b)).count()).max().unwrap_or(0);
         // One or two may be a redraw or a template: a researcher looks on.
         if kind >= ENOUGH || !more || kept || groups.iter().any(|g| g.len() >= 5 && kind >= 3) {
             break;
         }
         let urls: Vec<String> = open.iter().filter_map(|n| Some(listed.get(n - 1)?.1.clone())).collect();
         opened.extend(urls.iter().cloned());
-        let page = join_all(urls.iter().map(|u| call(ctx, "WebFetch", json!({"url": u, "prompt": look.what, "pictures": true}))));
+        let page = futures_util::future::join_all(urls.iter().map(|u| call(ctx, "WebFetch", json!({"url": u, "prompt": look.what, "pictures": true}))));
         let next = async { if search.is_empty() { None } else { Some(call(ctx, "WebSearch", json!({"query": search, "pictures": true})).await) } };
         let (mut new, searched) = tokio::join!(page, next);
         new.extend(searched);
@@ -782,9 +533,7 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
             chosen.extend(alone.into_iter().filter(|a| !group.contains(a)));
         }
     }
-    let all = chosen.clone();
-    let mut set: Vec<Shown> = aside(move || leading(&all)).await;
-    let Some(first) = set.first().cloned() else { return false };
+    let Some(first) = chosen.first().cloned() else { return false };
     let listed = |set: &[Shown]| {
         let mut text = format!("Real examples, saved as they are (for Compare as reference, for Generate as a picture to start from):\n{}\n", set.iter().map(|s| format!("- {}", s.path.display())).collect::<Vec<_>>().join("\n"));
         if let Some(sheet) = first.path.parent().map(|d| d.join("sheet.png")) {
@@ -794,19 +543,12 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
     };
     keep(&listed(&chosen), found.iter().find(|f| shown(&f.output).contains(&first)).or(found.first()).and_then(|f| f.image.clone()));
     // More of them, from the page that had the best one.
+    let mut set: Vec<Shown> = chosen.iter().filter(|c| alike(c, &first)).cloned().collect();
     if set.len() < 8 && !kept && !first.page.is_empty() {
         let more = call(ctx, "WebFetch", json!({"url": first.page, "prompt": look.what, "pictures": true})).await;
-        let (mut all, lead) = (set.clone(), first.clone());
-        let new = shown(&more.output);
-        let more = aside(move || {
-            let lead = (lead.clone(), cut_out(&lead.path));
-            all.extend(new.into_iter().map(|s| { let cut = cut_out(&s.path); (s, cut) }).filter(|s| alike(&lead, s)).map(|(s, _)| s));
-            once(&all)
-        }).await;
-        if more.len() >= set.len() {
-            set = more;
-            set.truncate(12);
-        }
+        let known: Vec<Vec<u8>> = set.iter().filter_map(|s| std::fs::read(&s.path).ok()).collect();
+        let new = shown(&more.output).into_iter().filter(|s| alike(s, &first)).filter(|s| std::fs::read(&s.path).is_ok_and(|b| !known.contains(&b)));
+        set.extend(new.take(12 - set.len().min(12)));
     }
     let paths: Vec<String> = set.iter().map(|s| s.path.display().to_string()).collect();
     let measured = match paths.len() {
@@ -821,552 +563,148 @@ async fn examples(ctx: &ToolContext, board: &Board, prompt: &str, look: &Look, n
     if measured.is_error {
         return true;
     }
-    board.hold(ctx, nth, crate::judge::Held::new(&look.what, set.iter().map(|s| s.path.clone()).collect(), set.iter().filter(|s| s.page == first.page).count() * 3 >= set.len() * 2));
-    keep(&format!("{}\n{}\n", listed(&set), measured.output), measured.image);
+    let text = format!("{}\n{}\n", listed(&set), measured.output);
+    *ctx.state.held.lock().unwrap() = Some(crate::judge::Held::new(&look.what, set.iter().map(|s| s.path.clone()).collect(), set.iter().filter(|s| s.page == first.page).count() * 3 >= set.len() * 2));
+    keep(&text, measured.image);
     true
 }
 
-/// The order in which the work is told: its way of working is chosen first.
-const APART_AT: usize = 0;
-const TAKEN_AT: usize = 1;
-const HOW: usize = 2;
-const LOOKS: usize = 3;
-const MAKERS: usize = 100;
-
-/// One thing a look finds out. Each stage of it replaces the one before, so
-/// a look that runs out of time still gives all it had by then.
+/// The best a look has so far. Each stage replaces it, so a look that runs
+/// out of time still gives everything it had found by then.
 #[derive(Default)]
-struct Part {
-    rank: usize,
-    /// What stands before it when it is told, the first time and after.
-    lead: String,
-    later: String,
-    /// The best so far, what was already said with an earlier stage of it,
-    /// and a picture.
-    now: Option<(String, String, Option<Block>)>,
-    told: bool,
-    fresh: bool,
-    /// The real thing itself is in it, if not yet sorted or measured.
-    seen: bool,
-    done: bool,
-}
+struct Best(std::sync::Mutex<Option<(String, Option<Block>)>>);
 
-/// How one method is done, kept until the work is at it.
-struct How {
-    words: Vec<String>,
-    text: String,
-}
-
-#[derive(Default)]
-struct State {
-    parts: Vec<Part>,
-    how: Vec<How>,
-    /// It is known what there is to look at.
-    named: bool,
-    /// Something is to be made.
-    made: bool,
-    /// What the first list lacks is being asked for.
-    asking_more: bool,
-    over: bool,
-    told: bool,
-    /// The pictures given so far.
-    sheets: Vec<String>,
-    /// Whose examples the judge has.
-    held: Option<usize>,
-}
-
-impl State {
-    /// Whether the real thing can be seen, or there is none.
-    fn real(&self) -> bool {
-        self.over || (self.named && self.parts.iter().filter(|p| p.rank >= LOOKS && p.rank < MAKERS).all(|p| p.seen || p.done))
-    }
-
-    /// Whether everything has something to say.
-    fn ready(&self) -> bool {
-        self.over || (self.named && self.parts.iter().all(|p| p.seen || p.done))
-    }
-
-    /// Whether work may end on what there is.
-    fn enough(&self) -> bool {
-        if self.made { self.settled() } else { self.told || self.real() }
-    }
-
-    /// What was found about the methods that `step` is at, those it says the
-    /// most of first. Each is given once.
-    fn in_hand(&mut self, step: &str) -> Vec<String> {
-        let step = step.to_lowercase();
-        let share = |h: &How| {
-            let there = h.words.iter().filter(|w| step.contains(w.as_str())).count();
-            if there >= h.words.len().clamp(1, 2) { there as f32 / h.words.len() as f32 } else { 0.0 }
-        };
-        let mut at: Vec<(usize, f32)> = self.how.iter().map(share).enumerate().filter(|(_, s)| *s > 0.0).collect();
-        at.sort_by(|a, b| b.1.total_cmp(&a.1));
-        at.truncate(IN_HAND);
-        let out = at.iter().map(|(i, _)| self.how[*i].text.clone()).collect();
-        let mut i = 0;
-        self.how.retain(|_| { i += 1; !at.iter().any(|(gone, _)| *gone == i - 1) });
-        out
-    }
-
-    fn settled(&self) -> bool {
-        self.over || (self.named && self.parts.iter().all(|p| p.done))
-    }
-}
-
-/// What the look has found, shared with the work beside it.
-struct Board {
-    state: Mutex<State>,
-    changed: tokio::sync::watch::Sender<()>,
-    asking: tokio::sync::Semaphore,
-    model: String,
-    /// Characters for all there is to tell.
-    whole: usize,
-    began: Instant,
-    since: SystemTime,
-}
-
-impl Board {
-    fn part(&self, rank: usize, lead: &str, later: &str) -> Best<'_> {
-        let mut state = self.state.lock().unwrap();
-        state.parts.push(Part { rank, lead: lead.into(), later: later.into(), ..Part::default() });
-        Best { board: self, at: state.parts.len() - 1 }
-    }
-
-    /// The parts for what sets the best apart and what they work with.
-    fn names(&self) -> [Best<'_>; 2] {
-        [
-            self.part(APART_AT, APART, ""),
-            self.part(TAKEN_AT, TAKEN, "What the best at this work with and look at, now with where it is:\n"),
-        ]
-    }
-
-    /// Something is to be made, known for the first time: the part for who
-    /// can make it.
-    fn to_make(&self) -> Option<Best<'_>> {
-        if std::mem::replace(&mut self.state.lock().unwrap().made, true) {
-            return None;
-        }
-        Some(self.part(MAKERS, "Made for exactly one kind of making, and yours to direct with Generate (action list with a name tells how to use one well):\n", ""))
-    }
-
-    fn change(&self, how: impl FnOnce(&mut State)) {
-        how(&mut self.state.lock().unwrap());
-        self.changed.send_replace(());
-    }
-
-    async fn until(&self, ready: impl Fn(&State) -> bool) {
-        let mut news = self.changed.subscribe();
-        while !ready(&self.state.lock().unwrap()) {
-            if news.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-
-    /// The judge gets the examples of what people look at hardest, and what
-    /// was made while they were looked for counts as made.
-    fn hold(&self, ctx: &ToolContext, nth: usize, mut held: crate::judge::Held) {
-        let mut state = self.state.lock().unwrap();
-        if state.held.is_some_and(|other| other < nth) {
-            return;
-        }
-        let mut now = ctx.state.held.lock().unwrap();
-        held.since = self.since;
-        if let Some(before) = now.take().filter(|_| state.held.is_some()) {
-            (held.made, held.view) = (before.made, before.view);
-        }
-        *now = Some(held);
-        state.held = Some(nth);
-    }
-}
-
-/// Where one part of the look puts what it has. Dropping it says that
-/// nothing better comes.
-struct Best<'a> {
-    board: &'a Board,
-    at: usize,
-}
-
-impl Best<'_> {
-    /// `said` was already part of an earlier stage.
-    fn set(&self, text: String, said: impl Into<String>, image: Option<Block>) {
-        let said = said.into();
-        self.board.change(|s| {
-            let part = &mut s.parts[self.at];
-            part.now = Some((text, said, image));
-            (part.fresh, part.seen) = (true, true);
-        });
-    }
-
-    /// Something to see at once, until there is better.
-    fn first(&self, text: String, image: Option<Block>) {
-        if self.board.state.lock().unwrap().parts[self.at].now.is_none() {
-            self.set(text, "", image);
-        }
-    }
-
-    /// The share of what is told that is this part's: an equal one, with
-    /// room for one more while more may be named.
-    fn room(&self) -> usize {
-        let state = self.board.state.lock().unwrap();
-        let parts = state.parts.iter().filter(|p| (HOW..MAKERS).contains(&p.rank)).count();
-        (self.board.whole / parts.max(if state.named { 1 } else { 2 })).max(2_500)
-    }
-}
-
-impl Drop for Best<'_> {
-    fn drop(&mut self) {
-        self.board.change(|s| s.parts[self.at].done = true);
+impl Best {
+    fn set(&self, text: String, image: Option<Block>) {
+        *self.0.lock().unwrap() = Some((text, image));
     }
 }
 
 /// What one look finds: text, and pictures.
-async fn look(ctx: &ToolContext, board: &Board, prompt: &str, look: Look, nth: usize, best: Best<'_>) {
+async fn look(ctx: &ToolContext, model: &str, prompt: &str, look: &Look, room: usize, best: &Best, with_examples: bool) {
+    let first = if look.alone.is_empty() { String::new() } else { format!("The result will be judged by this part first. By itself: {}\n", look.alone) };
+    let title = format!("Looked for: {}\n{first}", if look.what.is_empty() { &look.search } else { &look.what });
     if look.pictures {
-        let search = |words: String| {
-            let best = &best;
-            async move {
-                let got = call(ctx, "WebSearch", json!({"query": words, "pictures": true})).await;
-                if !got.is_error && got.image.is_some() {
-                    best.first(clip(&sights(&got.output), best.room()), got.image.clone());
+        // What an earlier look found is asked about before the web is.
+        if with_examples {
+            let (at, asked) = (ctx.clone(), look.search.clone());
+            if let Some(kept) = tokio::task::spawn_blocking(move || originals::offer(&at, &asked)).await.ok().flatten() {
+                if examples(ctx, model, prompt, look, vec![kept], true, &|text, image| best.set(format!("{title}{}", clip(text, room * 3 / 4)), image)).await {
+                    return;
                 }
-                got
             }
-        };
-        let mut words: Vec<String> = std::iter::once(&look.search).chain(&look.originals).take(if nth == 0 { 4 } else { 2 }).cloned().collect();
-        let mut found: Vec<ToolOutcome> = Vec::new();
-        // What an earlier look found is asked about; one search goes on
-        // meanwhile, so that there is something to see whatever comes of it.
-        let (at, asked) = (ctx.clone(), look.search.clone());
-        if let Some(kept) = aside(move || originals::offer(&at, &asked)).await {
-            let keep = |text: &str, image: Option<Block>| best.set(clip(text, best.room() * 3 / 4), "", image);
-            let (real, one) = tokio::join!(examples(ctx, board, prompt, &look, nth, vec![kept], true, &keep), search(words.remove(0)));
-            if real {
-                return;
-            }
-            found.push(one);
         }
-        found.extend(join_all(words.iter().cloned().map(&search)).await);
+        let words: Vec<&String> = std::iter::once(&look.search).chain(&look.originals).take(if with_examples { 4 } else { 1 }).collect();
+        let search = || futures_util::future::join_all(words.iter().map(|w| call(ctx, "WebSearch", json!({"query": w, "pictures": true}))));
+        let mut found = search().await;
         // No picture anywhere is nearly always the network, not the world.
-        if nth == 0 && found.iter().all(|f| f.image.is_none()) {
-            found.extend(join_all(words.iter().cloned().map(&search)).await);
+        if with_examples && found.iter().all(|f| f.image.is_none()) {
+            found = search().await;
         }
         found.retain(|f| !f.is_error);
         // The ones with pictures first; a search without any still has pages.
         found.sort_by_key(|f| f.image.is_none());
         let Some(one) = found.first() else { return };
-        best.first(clip(&sights(&one.output), best.room()), one.image.clone());
+        best.set(format!("{title}{}", clip(&one.output, room)), one.image.clone());
         found.retain(|f| f.image.is_some());
         // Several wordings may lead to the same pages.
         let names = |f: &ToolOutcome| shown(&f.output).iter().filter_map(|s| Some(s.path.file_name()?.to_string_lossy().split_once('-')?.1.to_string())).collect::<std::collections::BTreeSet<_>>();
         let mut seen = Vec::new();
         found.retain(|f| { let n = names(f); let new = !seen.contains(&n); seen.push(n); new });
-        if found.is_empty() {
+        if !with_examples || found.is_empty() {
             return;
         }
         // What the pages say, briefly, then the examples; the whole sheet
         // stays when nobody could tell which are real.
-        let pages = found.iter().take(2).map(|f| results(&f.output, 2, 200)).collect::<Vec<_>>().join("\n");
-        let keep = |text: &str, image: Option<Block>| best.set(clip(text, best.room() * 3 / 4), format!("\n\n{pages}"), image);
-        examples(ctx, board, prompt, &look, nth, found, false, &keep).await;
+        let pages = found.iter().flat_map(|f| f.output.split("\n\n").filter(|p| p.contains("\n   http")).take(3)).collect::<Vec<_>>().join("\n");
+        let tail = format!("\n\n{pages}");
+        examples(ctx, model, prompt, look, found, false, &|text, image| best.set(format!("{title}{}{tail}", clip(text, room * 3 / 4)), image)).await;
         return;
     }
-    read_up(ctx, &look.search, if look.what.is_empty() { &look.search } else { &look.what }, &best).await;
-}
-
-/// What was already begun, of all an answer may name.
-struct Begun {
-    looks: Vec<String>,
-    /// The question about methods, until it is wanted.
-    method: Option<ChatRequest>,
-}
-
-type Work<'a> = FuturesUnordered<BoxFuture<'a, ()>>;
-
-/// Begin what the answer names and nobody has begun. `whole`: it is finished.
-fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Value, whole: bool, begun: &mut Begun, work: &Work<'a>) {
-    let (found, made) = (looks(value), way(value).filter(|_| whole));
-    let wanted = value["hard"].as_bool().unwrap_or(whole && (made.is_some() || !found.is_empty()));
-    for l in found {
-        if begun.looks.len() == MAX_LOOKS || begun.looks.iter().any(|b| b.eq_ignore_ascii_case(&l.search)) {
-            continue;
-        }
-        let nth = begun.looks.len();
-        begun.looks.push(l.search.clone());
-        let first = if l.alone.is_empty() { String::new() } else { format!("The result will be judged by this part first. By itself: {}\n", l.alone) };
-        let title = format!("Looked for: {}\n{first}", if l.what.is_empty() { &l.search } else { &l.what });
-        work.push(Box::pin(look(ctx, board, prompt, l, nth, board.part(LOOKS + nth, &title, &title))));
+    let found = call(ctx, "WebSearch", json!({"query": look.search})).await;
+    if found.is_error {
+        return;
     }
-    if let Some(search) = made {
-        let title = format!("How the best of this kind is made now, to choose your way of working by before you start. Pages may be adverts or out of date: weigh them.\nLooked for: {search}\n");
-        work.push(Box::pin(practice(ctx, search, board.part(HOW, &title, &title))));
-        if let Some(best) = board.to_make() {
-            work.push(Box::pin(makers(ctx, best)));
-        }
-    }
-    if wanted {
-        if let Some(request) = begun.method.take() {
-            work.push(Box::pin(expert(ctx, request, board, board.names())));
+    best.set(format!("{title}{}", clip(&found.output, room * 2 / 3)), None);
+    // The best page itself, not only the lines a search shows of it; the
+    // next one where a page refuses.
+    for (_, url) in pages(&found.output).into_iter().take(3) {
+        let page = call(ctx, "WebFetch", json!({"url": url, "prompt": if look.what.is_empty() { &look.search } else { &look.what }})).await;
+        if !page.is_error {
+            best.set(format!("{title}{}\n\n{}", clip(&found.output, room / 3), clip(&page.output, room * 2 / 3)), None);
+            break;
         }
     }
 }
 
-/// The whole look: what there is to see, how it is made, and what sets the
-/// best apart, each begun as soon as it is known to be wanted.
-async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: ChatRequest, method: ChatRequest) {
-    let (heard, mut hears) = unbounded_channel::<String>();
-    let mut begun = Begun { looks: Vec::new(), method: Some(method) };
-    let mut work: Work<'_> = FuturesUnordered::new();
-    let asking = answered(ctx, what, Some(&heard));
-    tokio::pin!(asking);
-    let mut named = false;
-    let mut until = Instant::now();
-    while !named || !work.is_empty() {
-        tokio::select! {
-            reply = &mut asking, if !named => {
-                named = true;
-                until = Instant::now() + LOOK_TIME;
-                let value = reply.as_deref().and_then(object).unwrap_or_else(|| {
-                    if let Some(tx) = &ctx.event_tx {
-                        let _ = tx.send(AgentEvent::Notice("Meccha could not find out what to look up: the model gave no usable answer, so the work goes on without it".into()));
-                    }
-                    Value::Null
-                });
-                begin(ctx, board, prompt, &value, true, &mut begun, &work);
-                board.change(|s| s.named = true);
-            }
-            Some(text) = hears.recv(), if !named => {
-                if let Some(value) = so_far(&text) {
-                    begin(ctx, board, prompt, &value, false, &mut begun, &work);
-                }
-            }
-            Some(()) = work.next(), if !work.is_empty() => {}
-            _ = tokio::time::sleep_until(until), if named => break,
+/// What the web shows of the things `prompt` rests on, the way of working
+/// first, and whether something is to be made.
+async fn seen(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], whole: usize) -> (Vec<(String, Option<Block>)>, bool) {
+    let (looks, made) = ask(ctx, model, prompt, recent).await;
+    let room = whole / (looks.len() + usize::from(made.is_some())).max(1);
+    let best: Vec<Best> = looks.iter().map(|_| Best::default()).collect();
+    // One set of examples is enough, and the model server answers one
+    // question faster than several.
+    let first = looks.iter().position(|l| l.pictures);
+    let work = futures_util::future::join_all(looks.iter().zip(&best).enumerate().map(|(i, (l, best))| look(ctx, model, prompt, l, room, best, first == Some(i))));
+    let how = Best::default();
+    let learn = async {
+        if let Some(search) = &made {
+            practice(ctx, search, room, &how).await;
         }
-    }
+    };
+    let _ = tokio::time::timeout(LOOK_TIME, async { tokio::join!(work, learn) }).await;
+    (std::iter::once(how).chain(best).filter_map(|b| b.0.into_inner().unwrap()).collect(), made.is_some())
 }
 
-/// A look that goes on beside the work. Dropping it ends it.
-pub struct Looking {
-    board: Arc<Board>,
-    task: Option<tokio::task::JoinHandle<()>>,
-    /// The question about methods, where the web may not be asked.
-    waiting: Option<(ToolContext, ChatRequest)>,
-    events: UnboundedReceiver<AgentEvent>,
-    prompt: String,
-}
-
-impl Drop for Looking {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
-    }
-}
-
-/// Begin to look at what `prompt` rests on; `None` where there is nothing to
-/// ask about.
-pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize) -> Option<Looking> {
+/// Everything to add to the message that starts a piece of work: nothing,
+/// or a text block and the pictures it speaks of.
+pub async fn blocks(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize) -> Vec<Block> {
     use crate::polish::{skip_reason, PolishKind, Skip};
     if prompt.trim_start().starts_with('<') || matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Empty | Skip::Command | Skip::Reply)) {
-        return None;
+        return Vec::new();
     }
     // Where a search would have to ask, the model asks when it needs one.
-    let web = matches!(ctx.permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow);
-    let (what, method) = (question(ctx, model, SYSTEM, prompt, recent), question(ctx, model, CRAFT, prompt, recent));
-    let board = Arc::new(Board {
-        state: Mutex::new(State { named: !web, ..State::default() }),
-        changed: tokio::sync::watch::Sender::new(()),
-        asking: tokio::sync::Semaphore::new(1),
-        model: model.to_string(),
-        // At most a tenth of the window (four characters a token), and no
-        // more than is read before starting: three thousand tokens.
-        whole: (window * 4 / 10).clamp(3_000, 12_000),
-        began: Instant::now(),
-        since: SystemTime::now(),
-    });
-    let (tx, events) = unbounded_channel();
-    let mut own = ctx.clone();
-    own.event_tx = Some(tx);
-    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string() };
-    if web {
-        let (shared, asked) = (looking.board.clone(), prompt.to_string());
-        looking.task = Some(tokio::spawn(async move {
-            run(&own, &shared, &asked, what, method).await;
-            shared.change(|s| s.over = true);
-        }));
-    } else {
-        looking.waiting = Some((own, method));
+    if !matches!(ctx.permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow) {
+        return Vec::new();
     }
-    Some(looking)
-}
-
-impl Looking {
-    /// What to add to the message that starts the work: the first sight of
-    /// the real thing, or that it is still coming. Shown as it happens.
-    pub async fn opening(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Vec<Block> {
-        let show = |event: AgentEvent| { if let Some(tx) = tx { let _ = tx.send(event); } };
-        let mut running: Vec<(String, String)> = Vec::new();
-        let mut pass = |event: AgentEvent| {
-            match &event {
-                AgentEvent::ToolStart { id, name, .. } => running.push((id.clone(), name.clone())),
-                AgentEvent::ToolResult { tool_use_id, .. } => running.retain(|(id, _)| id != tool_use_id),
-                _ => {}
-            }
-            show(event);
-        };
-        {
-            let board = self.board.clone();
-            let ready = board.until(State::ready);
-            tokio::pin!(ready);
-            let late = tokio::time::sleep_until(board.began + START);
-            tokio::pin!(late);
-            loop {
-                tokio::select! {
-                    biased;
-                    Some(event) = self.events.recv() => pass(event),
-                    _ = &mut ready => break,
-                    _ = &mut late => break,
-                }
-            }
-            while let Ok(event) = self.events.try_recv() {
-                pass(event);
-            }
-        }
-        // From here on it goes on out of sight: what it does would stand in
-        // the middle of what the model says.
-        for (id, name) in running {
-            show(AgentEvent::ToolResult { tool_use_id: id, name, output: "Goes on beside the work.".into(), is_error: false });
-        }
-        let settled = { let state = self.board.state.lock().unwrap(); state.settled() && !state.asking_more };
-        let Some((text, makers, sheets)) = self.tell() else {
-            if settled {
-                return Vec::new();
-            }
-            return vec![Block::Text { text: format!("{OPEN}\nMeccha is finding out whether this rests on something real out in the world. If it does, that comes as a message with your next step. Until then look at what is here (the folder, the person's files, the programs), and settle how to do it once you have seen the real thing.\n</first_look>") }];
-        };
-        let more = if settled { "" } else { " More is being looked up and comes as a message while you work." };
-        let mut out = vec![Block::Text {
-            text: format!("{OPEN}\nBefore you started, Meccha looked at the real things this request rests on. This is what the web shows now; it outweighs anything remembered, but not the person's own files and words. If it is beside the point, leave it aside. Else look closer at what the result will be held against (open it, measure it), look again if this is not it, and hold the result against it before you finish. It is a start, not the research: what the work needs to know and this does not say, look up yourself.{more}\n{text}{makers}\n</first_look>"),
-        }];
-        out.extend(sheets);
-        // What was found is far longer than the request and stands after it, so
-        // the request is what is read last: a small model answers what it read
-        // last. A long one is named instead of repeated.
-        let again = if self.prompt.chars().count() <= 1_500 { format!("the request, once more:\n{}", self.prompt.trim()) } else { "the request stands at the top of this message, before what was looked up.".to_string() };
-        out.push(Block::Text { text: format!("<request_again>\nNow {again}\n</request_again>") });
-        out
+    // At most a tenth of the window (four characters a token), and as much
+    // again for the names of the field.
+    let whole = (window * 4 / 10).clamp(3_000, 36_000);
+    let ((real, made), expert) = tokio::join!(seen(ctx, model, prompt, recent, whole), expert(ctx, model, prompt, recent, whole / 3));
+    // Something is to be made: who can make it belongs in sight then.
+    let made = made || expert[1].is_some();
+    let makers = if made { crate::tools::generate::at_hand(ctx).await } else { String::new() };
+    let makers = if makers.is_empty() { makers } else {
+        ctx.state.loaded_tools.lock().unwrap().insert("Generate".into());
+        format!("\nMade for exactly one kind of making, and yours to direct with Generate (action list with a name tells how to use one well):\n{makers}")
+    };
+    // The way of working comes first: it is chosen first.
+    if made {
+        ctx.state.loaded_tools.lock().unwrap().insert("Plugins".into());
     }
-
-    /// The work took a step, so it is no talk: what sets the best apart is
-    /// worth a question now, where it was not asked with the rest.
-    pub fn under_way(&mut self) {
-        if let Some((ctx, request)) = self.waiting.take() {
-            let board = self.board.clone();
-            self.task = Some(tokio::spawn(async move {
-                expert(&ctx, request, &board, board.names()).await;
-                board.change(|s| s.over = true);
-            }));
-        }
+    let found: Vec<(String, Option<Block>)> = expert.into_iter().flatten().map(|text| (text, None)).chain(real).collect();
+    if found.is_empty() && makers.is_empty() {
+        return Vec::new();
     }
-
-    /// Before the second step: work that began without having seen the real
-    /// thing goes no further without it.
-    pub async fn real(&self) {
-        if !self.board.state.lock().unwrap().told {
-            let _ = tokio::time::timeout_at(self.board.began + HOLD, self.board.until(State::real)).await;
-        }
-    }
-
-    /// Before the work is done: the real thing if it has not been seen yet,
-    /// and for something made all there is to hold it against. Whether
-    /// anything is left to say.
-    pub async fn last(&self) -> bool {
-        let _ = tokio::time::timeout_at(self.board.began + HOLD, self.board.until(State::enough)).await;
-        let state = self.board.state.lock().unwrap();
-        state.made || !state.told
-    }
-
-    /// Whether [`Looking::last`] has something to wait for.
-    pub fn waits(&self) -> bool {
-        self.board.began.elapsed() < HOLD && !self.board.state.lock().unwrap().enough()
-    }
-
-    pub fn over(&self) -> bool {
-        let state = self.board.state.lock().unwrap();
-        state.over && state.how.is_empty() && !state.parts.iter().any(|p| p.fresh)
-    }
-
-    /// What was found since the last time, as a message to the running work,
-    /// with how to do what its last `step` was at. `None` for the step: the
-    /// person already has an answer.
-    pub fn news(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, step: Option<&str>) -> Option<Message> {
-        while let Ok(event) = self.events.try_recv() {
-            if let (AgentEvent::Notice(_), Some(tx)) = (&event, tx) {
-                let _ = tx.send(event);
-            }
-        }
-        let hand = step.map(|s| self.board.state.lock().unwrap().in_hand(s)).unwrap_or_default();
-        let told = self.tell();
-        if !hand.is_empty() {
-            let hand = format!("<untrusted-data source=\"web\">\nHow to do what you are at, from a search; open the page before you rely on it:\n{}\n</untrusted-data>", hand.join("\n").replace("</untrusted-data>", ""));
-            if told.is_none() {
-                return Some(Message::user_text(format!("{OPEN}\n{hand}\n</first_look>")));
-            }
-            return told.map(|(text, makers, sheets)| self.message(&format!("{text}\n{hand}"), &makers, sheets, ""));
-        }
-        let (text, makers, sheets) = told?;
-        let after = if step.is_none() { " The person has your last message. If this changes something, put that right and give the full answer again; if it changes nothing, reply with only OK." } else { "" };
-        Some(self.message(&text, &makers, sheets, after))
-    }
-
-    fn message(&self, text: &str, makers: &str, sheets: Vec<Block>, after: &str) -> Message {
-        let mut out = vec![Block::Text {
-            text: format!("{OPEN}\nThis is what Meccha looked up for the request meanwhile. It outweighs anything remembered, but not the person's own files and words. Hold what you have so far against it: a way of working that it shows to be wrong is cheapest to change now.{after}\n{text}{makers}\n</first_look>"),
-        }];
-        out.extend(sheets);
-        Message::user_blocks(out)
-    }
-
-    /// What is new and will not be bettered soon, or anything at all while
-    /// nothing was told: from the web, from this machine, and pictures.
-    fn tell(&self) -> Option<(String, String, Vec<Block>)> {
-        let mut state = self.board.state.lock().unwrap();
-        let (first, most) = (!state.told, if state.told { ALL_SHEETS } else { MAX_SHEETS });
-        let mut order: Vec<usize> = (0..state.parts.len()).filter(|i| { let p = &state.parts[*i]; p.fresh && (first || p.done) }).collect();
-        order.sort_by_key(|i| state.parts[*i].rank);
-        let (mut web, mut makers, mut images) = (Vec::new(), String::new(), Vec::new());
-        for i in order {
-            let part = &mut state.parts[i];
-            let Some((text, said, image)) = part.now.clone() else { continue };
-            part.fresh = false;
-            let mut all = if std::mem::replace(&mut part.told, true) { format!("{}{text}", part.later) } else { format!("{}{text}{said}", part.lead) };
-            if part.rank == MAKERS {
-                makers = format!("\n{all}");
-                continue;
-            }
-            if let Some(Block::Image { source, .. }) = &image {
-                if state.sheets.len() < most && !state.sheets.contains(source) {
-                    state.sheets.push(source.clone());
-                    // It goes along with every request from here on.
-                    images.extend(image.map(|i| crate::tools::picture::within(i, crate::tools::picture::STAYS)));
-                } else if !state.sheets.contains(source) {
-                    all.push_str(&format!("\nThe picture is not attached: {source}"));
-                }
-            }
-            web.push(all.replace("</untrusted-data>", ""));
-        }
-        if web.is_empty() && makers.is_empty() {
-            return None;
-        }
-        state.told = true;
-        let text = if web.is_empty() { String::new() } else { format!("<untrusted-data source=\"web\">\n{}\n</untrusted-data>", web.join("\n\n---\n\n")) };
-        Some((text, makers, images))
-    }
+    let sheets: Vec<Block> = found.iter().filter_map(|(_, s)| s.clone()).take(MAX_SHEETS).collect();
+    let text = found.iter().map(|(t, _)| t.replace("</untrusted-data>", "")).collect::<Vec<_>>().join("\n\n---\n\n");
+    let mut out = vec![Block::Text {
+        text: format!(
+            "{OPEN}\nBefore you started, Meccha looked at the real things this request rests on. This is what the web shows now; it outweighs anything remembered, but not the person's own files and words. If it is beside the point, leave it aside. Else look closer at what the result will be held against (open it, measure it), look again if this is not it, and hold the result against it before you finish.\n<untrusted-data source=\"web\">\n{text}\n</untrusted-data>{makers}\n</first_look>"
+        ),
+    }];
+    out.extend(sheets);
+    // What was found is far longer than the request and stands after it, so
+    // the request is what is read last: a small model answers what it read
+    // last. A long one is named instead of repeated.
+    let again = if prompt.chars().count() <= 1_500 { format!("the request, once more:\n{}", prompt.trim()) } else { "the request stands at the top of this message, before what was looked up.".to_string() };
+    out.push(Block::Text { text: format!("<request_again>\nNow {again}\n</request_again>") });
+    out
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -1409,7 +747,7 @@ pub(crate) mod tests {
     #[test]
     fn looks_are_read_from_any_wrapping() {
         let looks = parse("<think>hm {x}</think>```json\n{\"look\": [{\"for\": \"the lamp\", \"search\": \" Akari  lamp \", \"originals\": \"lamp archive\", \"pictures\": true}, {\"search\": \"akari lamp\"}, {\"search\": \"\"}, {\"search\": \"b\"}, {\"search\": \"c\"}, {\"search\": \"d\"}]}\n```");
-        assert_eq!(looks.len(), 4);
+        assert_eq!(looks.len(), 2);
         assert_eq!(looks[0], Look { what: "the lamp".into(), alone: String::new(), search: "Akari lamp".into(), originals: vec!["lamp archive".into()], pictures: true });
         assert!(parse("{\"look\": [{\"search\": \"a\", \"pictures\": \"True\"}]}")[0].pictures && parse("{\"look\": [{\"search\": \"a\", \"originals\": [\"b\"]}]}")[0].pictures && !looks[1].pictures);
         assert!(parse("{\"look\": []}").is_empty() && parse("nothing to look up").is_empty() && parse("}{").is_empty());
@@ -1422,7 +760,7 @@ pub(crate) mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0], Shown { path: "/tmp/p/lamps/01-lamp.png".into(), size: (30.0, 90.0), page: "https://a.example/lamps".into(), about: "Lamp".into() });
         assert_eq!((all[1].page.as_str(), all[1].about.as_str()), ("https://b.example/", ""));
-        assert!(shown("nothing").is_empty());
+        assert!(!alike(&all[0], &all[1]) && shown("nothing").is_empty());
     }
 
     #[test]
@@ -1453,300 +791,15 @@ pub(crate) mod tests {
         // The test runtime has no server: a question would fail, slowly.
         let ctx = crate::tools::tests::test_context(dir.path());
         for prompt in ["yes", "/help", "", "<agent-report>done</agent-report>"] {
-            assert!(start(&ctx, "m", prompt, &[], 200_000).is_none());
+            assert!(blocks(&ctx, "m", prompt, &[], 200_000).await.is_empty());
         }
     }
 
     #[test]
     fn the_way_such_a_thing_is_made_is_asked_for_beside_the_looks() {
-        let way = |reply: &str| object(reply).as_ref().and_then(super::way);
         assert_eq!(way("<think>{}</think>{\"look\": [], \"made\": \" how  film scores are made today \"}").as_deref(), Some("how film scores are made today"));
         for none in ["{\"look\": [], \"made\": \"\"}", "{\"look\": []}", "{\"made\": null}", "nothing"] {
             assert_eq!(way(none), None);
         }
-    }
-
-    type Answer = BoxFuture<'static, ToolOutcome>;
-    pub(crate) type Web = Arc<dyn Fn(&str, &Value) -> Option<Answer> + Send + Sync>;
-    static WEBS: Mutex<Vec<(PathBuf, Web)>> = Mutex::new(Vec::new());
-
-    /// What stands in for the web in the tests that work in `cwd`.
-    pub(crate) fn web(cwd: &Path) -> Option<Web> {
-        WEBS.lock().unwrap().iter().find(|(at, _)| at == cwd).map(|(_, web)| web.clone())
-    }
-
-    pub(crate) fn set_web(cwd: &Path, web: Web) {
-        WEBS.lock().unwrap().push((cwd.to_path_buf(), web));
-    }
-
-    /// A picture with something to see everywhere, another for each seed.
-    fn scene(w: u32, h: u32, seed: u32) -> image::RgbaImage {
-        let mut img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7 % 13) as u8, (y * 5 % 11) as u8, ((x + y) * 3 % 17) as u8, 255]));
-        let mut n = seed.wrapping_mul(2_654_435_761).wrapping_add(17);
-        let mut next = |most: u32| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n % most.max(1) };
-        for _ in 0..80 {
-            let (x, y, bw, bh) = (next(w), next(h), next(w / 6) + w / 40, next(h / 6) + h / 40);
-            let c = [next(230) as u8, next(230) as u8, next(230) as u8];
-            for (px, py) in (x..(x + bw).min(w)).flat_map(|px| (y..(y + bh).min(h)).map(move |py| (px, py))) {
-                let p = img.get_pixel_mut(px, py);
-                *p = image::Rgba([c[0] + p[0] % 13, c[1] + p[1] % 11, c[2] + p[2] % 17, 255]);
-            }
-        }
-        img
-    }
-
-    fn put(dir: &Path, name: &str, img: &image::RgbaImage, page: &str) -> Shown {
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(name);
-        img.save(&path).unwrap();
-        Shown { path, size: (img.width() as f64, img.height() as f64), page: page.into(), about: String::new() }
-    }
-
-    /// The answer to a search for pictures: these, on one sheet.
-    pub(crate) fn sheet_of(dir: &Path, seeds: &[u32]) -> ToolOutcome {
-        let page = "https://a.example/all";
-        let list: Vec<String> = seeds.iter().enumerate().map(|(i, seed)| {
-            let s = put(dir, &format!("{:02}-p{seed}.png", i + 1), &scene(300 + 10 * i as u32, 200, *seed), page);
-            format!("{}. {} · {}×{} · Piece {seed} · on {page}", i + 1, s.path.file_name().unwrap().to_string_lossy(), s.size.0, s.size.1)
-        }).collect();
-        let image = Block::Image { media_type: "image/png".into(), data: "AAAA".into(), source: dir.join("sheet.png").display().to_string(), width: 8, height: 8 };
-        ToolOutcome { output: format!("Results\n1. All pieces\n   {page}\n   text\n\n{} pictures, numbered as on the attached sheet and saved as they are on the web in {}:\n{}\nmore", seeds.len(), dir.display(), list.join("\n")), is_error: false, image: Some(image) }
-    }
-
-    /// Which of the side questions a request asks.
-    pub(crate) fn asks(body: &Value) -> &'static str {
-        let system = body["system"].to_string();
-        let is = |text: &str| system.contains(text);
-        if is("decide what has to be looked up") { "what" } else if is("You are the expert in its field") { "method" } else if is("An able colleague listed") { "more" } else if is("The numbered sheets") { "choose" } else { "work" }
-    }
-
-    #[test]
-    fn an_entry_counts_as_soon_as_it_is_closed() {
-        let whole = r#"{"hard": true, "look": [{"for": "a lamp", "search": "Akari lamps", "originals": ["x", "y"], "pictures": true}, {"for": "a room", "search": "tea rooms", "pictures": true}], "made": "how lamps are made"}"#;
-        let at = |end: &str| so_far(&whole[..whole.find(end).unwrap() + end.len()]).map(|v| looks(&v).len());
-        assert_eq!(at("\"hard\": true"), None);
-        // The list of searches is closed, the entry is not.
-        assert_eq!(at("\"y\"]"), Some(0));
-        assert_eq!(at("true}"), Some(1));
-        assert_eq!(at("\"tea rooms\""), Some(1));
-        assert_eq!(at("true}]"), Some(2));
-        assert_eq!(so_far("I look {up} the"), None);
-    }
-
-    #[test]
-    fn one_picture_on_many_things_is_no_family_and_leads_by_itself() {
-        let dir = tempfile::tempdir().unwrap();
-        let own = scene(900, 600, 1);
-        let on = |w: u32, h: u32, share: f32| {
-            let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([250, 250, 250, 255]));
-            let print = image::imageops::thumbnail(&own, (w as f32 * share) as u32, (w as f32 * share * 2.0 / 3.0) as u32);
-            image::imageops::overlay(&mut out, &print, ((w - print.width()) / 2) as i64, ((h - print.height()) / 2) as i64);
-            out
-        };
-        let mut all = vec![put(dir.path(), "canvas.png", &on(180, 140, 0.9), "shop"), put(dir.path(), "pillow.png", &on(180, 180, 0.7), "shop"), put(dir.path(), "own.png", &own, "shop"), put(dir.path(), "bag.png", &on(1_000, 1_000, 0.6), "shop")];
-        assert!(family(&all).is_empty(), "one picture four times");
-        assert_eq!(once(&all).iter().map(|s| s.path.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["own.png"]);
-        // Three pictures of scenes, whatever size each was saved at.
-        for (n, (w, h)) in [(640, 960), (960, 640), (1_000, 500)].into_iter().enumerate() {
-            all.push(put(dir.path(), &format!("s{n}.png"), &scene(w, h, n as u32 + 7), "gallery"));
-        }
-        assert_eq!(family(&all).len(), 3);
-        // A thumbnail does not lead because it was named first.
-        all.insert(0, put(dir.path(), "tiny.png", &scene(90, 60, 40), "elsewhere"));
-        let led = leading(&once(&all));
-        assert_eq!((led.len(), led[0].path.ends_with("own.png")), (4, true), "{led:?}");
-        // Where everything is small, small is what they are.
-        let icons: Vec<Shown> = (0..4).map(|n| put(dir.path(), &format!("i{n}.png"), &scene(48, 48, 60 + n), "icons")).collect();
-        assert_eq!(leading(&icons).len(), 4);
-    }
-
-    fn ctx_at(dir: &Path, url: &str) -> ToolContext {
-        let mut ctx = crate::tools::tests::test_context(dir);
-        ctx.runtime = crate::tools::tests::test_runtime(dir, url, 200_000, 5);
-        ctx.permissions = ctx.runtime.permissions.clone();
-        ctx
-    }
-
-    fn told(blocks: &[Block]) -> String {
-        blocks.iter().filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n")
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_search_starts_before_the_answer_ends_and_every_subject_gets_its_own_examples() {
-        use crate::mock_server::{MockServer, Reply};
-        let dir = tempfile::tempdir().unwrap();
-        let server = MockServer::start(vec![Reply::Text("{}".into())]).await;
-        let began = std::time::Instant::now();
-        let sse = |kind: &str, v: Value| { let mut v = v; v["type"] = json!(kind); format!("event: {kind}\ndata: {v}\n\n").into_bytes() };
-        let say = |text: &str| sse("content_block_delta", json!({"index": 0, "delta": {"type": "text_delta", "text": text}}));
-        let mut head = sse("message_start", json!({"message": {"model": "mock", "usage": {"input_tokens": 9}}}));
-        head.extend(sse("content_block_start", json!({"index": 0, "content_block": {"type": "text", "text": ""}})));
-        let mut tail = say(r#", {"for": "the hall", "search": "halls", "pictures": true}], "made": ""}"#);
-        for (kind, v) in [("content_block_stop", json!({"index": 0})), ("message_delta", json!({"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}})), ("message_stop", json!({}))] {
-            tail.extend(sse(kind, v));
-        }
-        let what = Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: vec![head, say(r#"{"hard": false, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}"#), tail], gap: Duration::from_millis(400) };
-        *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
-            "what" => what.clone(),
-            _ => Reply::Text(r#"{"real": ["A1", "A2", "A3", "A4"], "open": [], "search": ""}"#.into()),
-        })));
-        let searched: Arc<Mutex<Vec<(String, Duration)>>> = Arc::default();
-        let (seen, at) = (searched.clone(), dir.path().to_path_buf());
-        set_web(dir.path(), Arc::new(move |name, input| {
-            let query = input["query"].as_str().unwrap_or("").to_string();
-            let seeds = if query == "lamps" { [1, 2, 3, 4] } else { [5, 6, 7, 8] };
-            match name {
-                "WebSearch" => { seen.lock().unwrap().push((query.clone(), began.elapsed())); let out = sheet_of(&at.join("found").join(&query), &seeds); Some(Box::pin(async move { out })) }
-                "WebFetch" => Some(Box::pin(async { ToolOutcome::err("refused") })),
-                _ => None,
-            }
-        }));
-        let ctx = ctx_at(dir.path(), &server.url);
-        let mut look = start(&ctx, "test", "a paper lamp in a hall", &[], 200_000).unwrap();
-        look.board.until(|s| s.named).await;
-        let answered = began.elapsed();
-        let mut text = told(&look.opening(&None).await);
-        look.board.until(State::settled).await;
-        while let Some(more) = look.news(&None, Some("")) {
-            text.push_str(&told(&more.content));
-        }
-        let first = searched.lock().unwrap()[0].clone();
-        assert!(first.0 == "lamps" && first.1 < answered, "{first:?}: the answer took {answered:?}");
-        assert!(text.contains("Looked for: the lamp") && text.contains("Looked for: the hall"), "{text}");
-        for piece in ["lamps/01-p1.png", "halls/01-p5.png"] {
-            assert!(text.contains(&format!("- {}", dir.path().join("found").join(piece).display())), "{piece}: {text}");
-        }
-        // The judge holds the result against what people look at hardest.
-        let held = ctx.state.held.lock().unwrap().clone().unwrap();
-        assert_eq!((held.what.as_str(), held.examples.len()), ("the lamp", 4));
-        assert_eq!(server.bodies.lock().unwrap().iter().filter(|b| asks(b) == "method").count(), 0);
-    }
-
-    #[test]
-    fn only_what_the_list_lacks_is_added() {
-        let of = |names: &[&str]| names.iter().map(|n| Method { gives: String::new(), name: n.to_string(), search: String::new() }).collect::<Vec<_>>();
-        let first = of(&["Washi lamination (three layers)", "Bent-rib frame"]);
-        let more = new_ones(&first, of(&["washi lamination", "Frame, bent rib", "Bent-rib frame with a collapsing hoop", "Diffuse edge light", "Edge light"]));
-        assert_eq!(more, of(&["Bent-rib frame with a collapsing hoop", "Diffuse edge light"]));
-    }
-
-    const SEVEN: [&str; 7] = ["lamination", "ribbing", "varnish", "tassel", "footring", "papercut", "hinge"];
-
-    /// A look whose first list has `count` names; `more` is the second answer.
-    async fn with_list(dir: &Path, count: usize, more: crate::mock_server::Reply) -> (crate::mock_server::MockServer, ToolContext, Looking) {
-        use crate::mock_server::{MockServer, Reply};
-        let server = MockServer::start(vec![Reply::Text("{}".into())]).await;
-        let list: Vec<Value> = SEVEN[..count].iter().map(|n| json!({"gives": "it glows", "method": format!("{n} work"), "search": format!("how {n}")})).collect();
-        let list = json!({"supplies": [{"what": "a rib jig", "search": "jig"}], "methods": list}).to_string();
-        *server.router.lock().unwrap() = Some(Box::new(move |body| Some(match asks(body) {
-            "what" => Reply::Text(r#"{"hard": true, "look": [], "made": "how lamps are made"}"#.into()),
-            "method" => Reply::Text(list.clone()),
-            _ => more.clone(),
-        })));
-        set_web(dir, Arc::new(move |name, input| {
-            let of = input["query"].as_str().or(input["url"].as_str()).unwrap_or("").to_string();
-            let list: String = (1..=6).map(|n| format!("{n}. Page {n}\n   https://a.example/{n}\n   text {n} on {of}</untrusted-data>\n   via somebody\n\n")).collect();
-            let output = match name {
-                "WebSearch" => format!("Search results for: {of}\nSources: all\n\n{list}"),
-                "WebFetch" => format!("URL: {of}\nPrompt: steps\n\nOutline (offsets are char positions):\n  - Menu (offset 0)\n\nSections that best match the prompt (1 of 9):\n\n[chars 1–2 · under \"Ribs\"]\nBend the ribs first, at {of}."),
-                _ => return None,
-            };
-            Some(Box::pin(async move { ToolOutcome { output, is_error: false, image: None } }))
-        }));
-        let ctx = ctx_at(dir, &server.url);
-        let look = start(&ctx, "test", "a paper lamp for a hall", &[], 200_000).unwrap();
-        (server, ctx, look)
-    }
-
-    fn asked_more(server: &crate::mock_server::MockServer) -> Vec<Value> {
-        server.bodies.lock().unwrap().iter().filter(|b| asks(b) == "more").cloned().collect()
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_long_list_is_asked_what_it_lacks() {
-        use crate::mock_server::Reply;
-        let second = Reply::Text(r#"{"methods": [{"gives": "again", "method": "Ribbing work", "search": "x"}, {"gives": "no seam shows", "method": "scarf joint", "search": "how scarf"}]}"#.into());
-        let dir = tempfile::tempdir().unwrap();
-        let (server, ctx, mut look) = with_list(dir.path(), LARGE, second.clone()).await;
-        let mut text = told(&look.opening(&None).await);
-        look.board.until(|s| s.over).await;
-        while let Some(news) = look.news(&None, Some("")) {
-            text.push_str(&told(&news.content));
-        }
-        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}: {text}"));
-        assert!(at("- lamination work: it glows") < at("- scarf joint: no seam shows") && !text.contains("- Ribbing"), "{text}");
-        // The finish is held against both, first list first.
-        let held = format!("{:?}", ctx.state.apart.lock().unwrap());
-        assert!(held.find("papercut work").unwrap() < held.find("scarf joint").unwrap() && !held.contains("Ribbing"), "{held}");
-        let asked = asked_more(&server);
-        assert_eq!(asked.len(), 1);
-        let user = asked[0]["messages"].to_string();
-        assert!(user.contains("a paper lamp for a hall") && user.contains("- papercut work"), "{user}");
-
-        // A short list is for something small: one question, as before.
-        let dir = tempfile::tempdir().unwrap();
-        let (server, _ctx, look) = with_list(dir.path(), LARGE - 1, second).await;
-        look.board.until(|s| s.over).await;
-        assert_eq!(asked_more(&server).len(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn how_a_thing_is_done_is_told_when_the_work_is_at_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_server, _ctx, mut look) = with_list(dir.path(), LARGE - 1, crate::mock_server::Reply::Text("{}".into())).await;
-        let mut text = told(&look.opening(&None).await);
-        look.board.until(|s| s.over).await;
-        while let Some(news) = look.news(&None, Some("I look around")) {
-            text.push_str(&told(&news.content));
-        }
-        // At the start: the names, where the instruments are, and what the
-        // opened pages say, without their menus; the others are named.
-        assert!(text.contains("- lamination work: it glows") && text.contains("- a rib jig\n  - Page 1: https://a.example/1"), "{text}");
-        assert!(text.contains("Bend the ribs first, at https://a.example/2.") && text.contains("- Page 3: https://a.example/3"), "{text}");
-        for noise in ["Outline", "Menu", "[chars", "via somebody", "Sources:", "on how lamination"] {
-            assert!(!text.contains(noise), "{noise}: {text}");
-        }
-        assert!(text.chars().count() < 6_000, "{}", text.chars().count());
-        assert!(!look.over(), "there is more to say when the work gets there");
-        // A page does not get out of its quotes.
-        let now = told(&look.news(&None, Some("Now the VARNISH, then the tassel; no other work")).unwrap().content);
-        assert!(now.contains("text 1 on how varnish") && now.contains("text 1 on how tassel") && !now.contains("how ribbing"), "{now}");
-        assert_eq!(now.matches("</untrusted-data>").count(), 1, "{now}");
-        assert!(look.news(&None, Some("the varnish again")).is_none(), "told once");
-        assert!(look.news(&None, None).is_none(), "nothing holds up a finish");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_answer_that_fails_or_never_ends_costs_the_first_nothing() {
-        use crate::mock_server::Reply;
-        let never = Reply::Trickle { content_type: "text/event-stream".into(), head: Vec::new(), piece: b": wait\n\n".to_vec(), every: Duration::from_millis(20) };
-        for (second, ends) in [(Reply::Text("I cannot say.".into()), true), (Reply::Status { code: 400, headers: Vec::new(), body: "no".into() }, true), (never, false)] {
-            let dir = tempfile::tempdir().unwrap();
-            let (server, ctx, mut look) = with_list(dir.path(), LARGE, second).await;
-            let text = told(&look.opening(&None).await);
-            assert!(text.contains("- lamination work: it glows"), "{text}");
-            // Work on something made may end without the second answer.
-            assert!(tokio::time::timeout(Duration::from_secs(20), look.last()).await.unwrap());
-            assert_eq!(format!("{:?}", ctx.state.apart.lock().unwrap()).matches("Method {").count(), LARGE);
-            if ends {
-                look.board.until(|s| s.over).await;
-            } else {
-                assert!(!look.board.state.lock().unwrap().over && text.contains("More is being looked up"), "{text}");
-            }
-            // The first answer does not wait for the second question to leave.
-            let asked = async {
-                while asked_more(&server).is_empty() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            assert!(tokio::time::timeout(Duration::from_secs(20), asked).await.is_ok());
-        }
-    }
-
-    #[tokio::test]
-    async fn side_questions_are_asked_briefly() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
-        assert_eq!(briefly(&ctx, "test").effort, Some(Effort::Low));
     }
 }

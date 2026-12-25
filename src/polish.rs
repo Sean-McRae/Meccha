@@ -12,16 +12,14 @@
 //! (error, timeout, an answer that drops a detail or balloons) sends the
 //! original unchanged.
 //!
-//! [`polish_message`] is the one entry point for every caller: the composer,
-//! and what is typed while an agent works ([`PolishKind::Steer`]). It uses
-//! whatever model the caller runs on (or `polish.model` from the config), through the
+//! [`polish_message`] is the one entry point for every caller: the composer
+//! and agent-to-agent asks ([`PolishKind::AgentAsk`]). It uses whatever model
+//! the caller runs on (or `polish.model` from the config), through the
 //! ordinary provider client, so it works with any provider. It goes out as a
 //! side call: on its own slot, without reasoning where the model's profile
 //! can turn it off.
 //!
-//! What is typed while an agent works is delivered as typed, at once; its
-//! rewording runs beside the work and joins when it is ready
-//! (`agent::steer_reading`).
+//! What is typed while an agent works is delivered as typed, at once.
 
 use crate::config::AppConfigFile;
 use crate::provider::{Block, ChatRequest, Message, ProviderClient};
@@ -149,8 +147,8 @@ pub fn set_mode(mode: PolishMode) -> anyhow::Result<()> {
 pub enum PolishKind {
     /// A person's prompt to the agent.
     Prompt,
-    /// A person's message while the agent works.
-    Steer,
+    /// One agent asking another (the `Talk` tool).
+    AgentAsk,
     /// An agent's message rewritten for a person: plain words, outcome first.
     PlainSummary,
 }
@@ -381,7 +379,7 @@ Message: \"try harder\" (no earlier context)
 Reply: Try again with a more thorough approach.
 Open question: What fell short in the last attempt?";
 
-const STEER: &str = "This message was sent while the agent was already working, to steer it. Keep it a steer: say what to change, stop, or add, relative to the work in progress.";
+const AGENT_ASK: &str = "This message is one agent's request to another agent that does not share its conversation. Make it self-contained: name the files, symbols, and facts it relies on (from the context), and say what answer or result is wanted. Keep it as short as the request allows.";
 
 const PLAIN: &str = "You rewrite an AI agent's message for the person it works for, in plain words. Lead with the outcome in one sentence, then only what the person needs: what changed, what is left, what they must decide. Keep every path, number, command, and name exactly; add no claims, no praise, no preamble. Never longer than the original; usually much shorter. Reply with only the rewritten message.";
 
@@ -523,7 +521,7 @@ pub fn build_request(model: &str, kind: PolishKind, held: &str, context: &str) -
     let (system, instruction) = match kind {
         PolishKind::PlainSummary => (PLAIN.to_string(), String::new()),
         PolishKind::Prompt => (SYSTEM.to_string(), scale_rule(held)),
-        PolishKind::Steer => (SYSTEM.to_string(), format!("{STEER}\n{}", scale_rule(held))),
+        PolishKind::AgentAsk => (SYSTEM.to_string(), format!("{AGENT_ASK}\n{}", scale_rule(held))),
     };
     let mut user = format!("<context>\n{}</context>\n", context.trim_end_matches('\n').to_string() + "\n");
     if !instruction.is_empty() {
@@ -759,6 +757,10 @@ fn short_error(err: &anyhow::Error) -> String {
 /// on `session_model`, with `recent` as its conversation. Honors the
 /// `polish` settings (mode, model, timeout) and the skip rules, and
 /// never fails: anything but `Polished` means send the original.
+///
+/// Agent-to-agent callers (`Talk`): `polish_message(&runtime, &model,
+/// PolishKind::AgentAsk, &ask, &messages)`, then send
+/// [`for_agent`]`(polished, ask)`.
 pub fn polish_message<'a>(
     runtime: &'a Runtime,
     session_model: &'a str,
@@ -778,7 +780,7 @@ async fn polish_message_unboxed(
 ) -> PolishOutcome {
     let settings = settings(&runtime.app_config);
     let wanted = match kind {
-        PolishKind::Prompt | PolishKind::Steer => settings.mode != PolishMode::Off,
+        PolishKind::Prompt | PolishKind::AgentAsk => settings.mode != PolishMode::Off,
         PolishKind::PlainSummary => true,
     };
     if !wanted {
@@ -792,30 +794,7 @@ async fn polish_message_unboxed(
         None => session_model.to_string(),
     };
     let context = context_from(&runtime.cwd, recent);
-    // Nothing waits for a steer's rewording, so it may take its time.
-    let timeout = if kind == PolishKind::Steer { settings.timeout.max(STEER_TIMEOUT) } else { settings.timeout };
-    polish_with(&runtime.provider, &model, kind, text, &context, timeout).await
-}
-
-/// How long the rewording of a message that went out already may take.
-const STEER_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Whether a rewording can be made while the agent works on `session_model`
-/// without taking the server from it: a hosted service, a server seen to
-/// hold several prompts, or another model chosen for it.
-pub fn beside_the_work(runtime: &Runtime, session_model: &str) -> bool {
-    let chosen = settings(&runtime.app_config).model.map(|m| runtime.model_for(Some(&m)));
-    chosen.is_some_and(|m| m != session_model)
-        || !crate::swarm::is_local_endpoint(&runtime.provider.config.base_url)
-        || runtime.provider.models.slot_for(session_model, crate::models::Lane::Side).is_some()
-        || crate::swarm::pool().stats().capacity > 1
-}
-
-/// The newest messages with only what [`context_from`] reads of them.
-pub fn recent_of(messages: &[Message]) -> Vec<Message> {
-    let kept = |b: &Block| matches!(b, Block::Text { .. } | Block::ToolUse { .. } | Block::ToolResult { is_error: true, .. });
-    let from = messages.len().saturating_sub(24);
-    messages[from..].iter().map(|m| Message { role: m.role.clone(), content: m.content.iter().filter(|b| kept(b)).cloned().collect() }).collect()
+    polish_with(&runtime.provider, &model, kind, text, &context, settings.timeout).await
 }
 
 /// The block that carries the original next to a polished prompt. It opens
@@ -828,17 +807,10 @@ pub fn original_block(original: &str) -> String {
     )
 }
 
-/// The block that carries the rewording of a message typed while the agent
-/// works. That message is delivered in the person's own words.
-pub fn reading_block(polished: &str) -> String {
-    format!(
-        "<reworded_message>\n{}\n</reworded_message>\nThe message the user just sent, reworded for clarity by Meccha's prompt polish. Where the two differ, the user's own words are what they meant.",
-        polished.trim()
-    )
+/// One string carrying both: for agent asks.
+pub fn for_agent(polished: &str, original: &str) -> String {
+    format!("{}\n\n{}", polished.trim(), original_block(original))
 }
-
-/// Prefix of the notice that shows a rewording under the steer it is about.
-pub const POLISHED_NOTICE: &str = "Polished ▸ ";
 
 /// `⎿  Polished · <text>` under the echo: the first lines of what was sent,
 /// muted, with the rest behind the transcript viewer.
@@ -958,9 +930,11 @@ mod tests {
         assert!(request.system.contains("Open question"));
         assert!(request.system.contains("expert in this request's field"));
         assert!(request.tools.is_empty());
-        let steer = build_request("m", PolishKind::Steer, "no not like that do the other one", &context);
-        assert!(steer.messages[0].text().contains("Keep it a steer"));
-        assert!(original_block("fix teh parser").contains("<original_message>\nfix teh parser\n</original_message>"));
+        let ask = build_request("m", PolishKind::AgentAsk, "what did u find in the parser", &context);
+        assert!(ask.messages[0].text().contains("self-contained"));
+        let wrapped = for_agent("Fix the parser.", "fix teh parser");
+        assert!(wrapped.starts_with("Fix the parser."));
+        assert!(wrapped.contains("<original_message>\nfix teh parser\n</original_message>"));
     }
 
     /// A live trial: "make the stats thing better its kinda bad" in a repo
