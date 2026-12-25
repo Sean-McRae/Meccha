@@ -77,7 +77,9 @@ impl Agent {
         if newly_met && knobs.revalidate_milestones {
             self.revalidate_milestones(tx).await;
         }
-        if knobs.rubrics {
+        // Once something is said to be done: before that there is nothing to
+        // ground the rubric in, and the work would stand still for it.
+        if knobs.rubrics && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| !m.autonomy.met_at.is_empty()) {
             self.write_rubric_if_needed(tx).await;
         }
         self.validate_new_oracles(tx).await;
@@ -465,6 +467,7 @@ impl Agent {
         }
         inputs.checks.extend(oracle_runs.clone());
         inputs.proofs = proofs.clone();
+        self.write_rubric_if_needed(&None).await;
         inputs.rubric = rubric::load(&self.session_dir);
         inputs.challenge = knobs.challenge_consensus;
         inputs.calibration = if knobs.calibration_line { mission.autonomy.calibration_note.clone() } else { String::new() };

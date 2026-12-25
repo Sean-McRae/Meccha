@@ -1283,6 +1283,42 @@ pub(crate) async fn handle_slash(
                 }
             }
         }
+        "plugins" => {
+            let act = match crate::plugins::parse(args) {
+                Ok(act) => act,
+                Err(why) => {
+                    write_out(&theme::status_err(&why, color));
+                    return Ok(false);
+                }
+            };
+            let listing = act == crate::plugins::Act::List;
+            let prompter = agent.prompter.clone();
+            let ask = move |title: &str, runs: &[String]| {
+                let asked = serde_json::json!([{"header": "Plugin", "question": format!("{title}:\n{}\nInstall it?", runs.join("\n")), "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed."}]}]);
+                prompter.ask_question(&asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
+            };
+            if !listing {
+                out_note("Working…", color);
+            }
+            match crate::plugins::act(&crate::config::config_dir(), &agent.runtime.cwd.clone(), act, &ask).await {
+                Ok(done) => {
+                    if done.rows.is_empty() {
+                        out_ok(&done.title, color);
+                    } else {
+                        out_heading(&done.title, color);
+                        let rows: Vec<(String, String, String)> = done.rows.into_iter().map(|(name, fact, about)| (String::new(), theme::paint_hex(theme::TEXT, &name, color), if fact.is_empty() { about } else { format!("{fact} · {about}") })).collect();
+                        out_list(&rows, color);
+                    }
+                    for note in &done.notes {
+                        out_note(note, color);
+                    }
+                    if listing {
+                        out_note("/plugins search shows what there is · or just say what you need", color);
+                    }
+                }
+                Err(why) => write_out(&theme::status_err(&why, color)),
+            }
+        }
         "mcp" => {
             let statuses = agent.runtime.mcp.statuses();
             if statuses.is_empty() {

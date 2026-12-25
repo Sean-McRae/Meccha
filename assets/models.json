@@ -10,9 +10,9 @@
       "max_output": null,
       "default_output": null,
       "fallback_output": 8192,
-      "prefix_budget_pct": 15,
+      "prefix_budget_pct": 18,
       "token_ratio": 1.0,
-      "tool_budget_pct": 10
+      "tool_budget_pct": 12
     },
     "reasoning": {
       "replay": "current_loop",

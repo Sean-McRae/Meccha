@@ -287,6 +287,44 @@ pub fn summarize_git_status(text: &str) -> String {
     format!("{branch} · {} ({})", counts.join(", "), named.join(", "))
 }
 
+/// Programs that make or work on things other than code. A model that is not
+/// told they are here writes its own poor one, or thinks there is none.
+const INSTRUMENTS: &[&str] = &[
+    "blender", "godot", "godot4", "openscad", "freecad", "gimp", "krita", "inkscape", "magick", "convert", "aseprite", "ffmpeg", "sox", "audacity",
+    "fluidsynth", "lilypond", "musescore", "csound", "sclang", "manim", "povray", "pandoc", "soffice", "typst", "lualatex", "xelatex", "dot",
+    "gnuplot", "octave", "julia", "R", "sage", "gmsh", "ngspice", "kicad-cli", "qgis", "comfy", "sd-cli", "piper", "whisper-cli", "ollama", "llama-server",
+    "hf", "docker", "podman", "xvfb-run",
+];
+
+/// Which of `names` are in the folders of `path`, in order. Under Windows
+/// the path also holds many Windows folders: asking them takes seconds, and
+/// none has a program by its Linux name.
+fn on_path(names: &[&str], path: &std::ffi::OsStr, deadline: Instant) -> Vec<String> {
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).filter(|d| !d.starts_with("/mnt")).collect();
+    names.iter().filter(|n| dirs.iter().any(|d| Instant::now() < deadline && d.join(n).is_file())).map(|n| n.to_string()).collect()
+}
+
+/// The graphics cards, one a line: name, memory.
+pub fn graphics(deadline: Instant) -> Option<String> {
+    const ASK: &[&str] = &["--query-gpu=name,memory.total", "--format=csv,noheader"];
+    let here = Path::new("/");
+    // Linux on Windows keeps it where not every path leads.
+    let program = ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"].into_iter().find_map(|p| run(here, p, ASK, deadline))?;
+    let lines: Vec<&str> = program.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Processor count and memory, as numbers a choice of model or renderer
+/// rests on.
+fn machine() -> String {
+    let cores = std::thread::available_parallelism().map(|n| format!("{n} processor threads")).unwrap_or_default();
+    let memory = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
+        let kb: f64 = t.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
+        Some(format!("{:.0} GB memory", kb / 1_048_576.0))
+    });
+    [Some(cores).filter(|c| !c.is_empty()), memory].into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
 fn top_level(cwd: &Path) -> Option<String> {
     let mut names: Vec<String> = std::fs::read_dir(cwd)
         .ok()?
@@ -317,7 +355,8 @@ fn top_level(cwd: &Path) -> Option<String> {
 pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
     let deadline = Instant::now() + budget;
     let project = detect_project(cwd);
-    let (status, last_commit, versions) = std::thread::scope(|scope| {
+    let (status, last_commit, versions, gpu) = std::thread::scope(|scope| {
+        let gpu = scope.spawn(|| graphics(deadline));
         let status = scope.spawn(|| run(cwd, "git", &["status", "--porcelain=v1", "--branch"], deadline));
         let last = scope.spawn(|| run(cwd, "git", &["log", "-1", "--format=%h %s"], deadline));
         let probes: Vec<_> = project
@@ -331,7 +370,7 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
             .filter_map(|out| out.lines().next().map(|l| l.trim().to_string()))
             .filter(|l| !l.is_empty())
             .collect();
-        (status.join().ok().flatten(), last.join().ok().flatten(), versions)
+        (status.join().ok().flatten(), last.join().ok().flatten(), versions, gpu.join().ok().flatten())
     });
 
     let mut out = format!(
@@ -354,6 +393,17 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
     }
     if !versions.is_empty() {
         out.push_str(&format!("Toolchains: {}\n", versions.join(" · ")));
+    }
+    let machine = machine();
+    if !machine.is_empty() {
+        out.push_str(&format!("Machine: {machine}\n"));
+    }
+    if let Some(gpu) = gpu {
+        out.push_str(&format!("Graphics card: {}\n", gpu.replace('\n', " · ")));
+    }
+    let instruments = on_path(INSTRUMENTS, &std::env::var_os("PATH").unwrap_or_default(), deadline);
+    if !instruments.is_empty() {
+        out.push_str(&format!("Programs here for making things: {} (more can be installed)\n", instruments.join(", ")));
     }
     if let Some(entries) = top_level(cwd) {
         out.push_str(&format!("Top level: {entries}\n"));
@@ -439,6 +489,16 @@ mod tests {
         // A zero budget starts no probe at all.
         let rushed = snapshot_at(root, Duration::ZERO, "T");
         assert!(!rushed.contains("Git:") && !rushed.contains("Toolchains:") && rushed.contains("Project: Go"), "{rushed}");
+    }
+
+    #[test]
+    fn programs_for_making_things_are_found_on_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ffmpeg"), "").unwrap();
+        std::fs::create_dir(dir.path().join("sox")).unwrap();
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(on_path(&["blender", "ffmpeg", "sox"], dir.path().as_os_str(), later), ["ffmpeg"]);
+        assert!(on_path(&["ffmpeg"], dir.path().as_os_str(), Instant::now()).is_empty());
     }
 
     #[test]

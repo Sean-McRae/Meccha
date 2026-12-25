@@ -82,7 +82,7 @@ pub fn parse(answer: &str) -> Verdict {
 
 /// Ask the reviewer. Any failure leaves the hold for the user.
 pub async fn review(provider: &crate::provider::ProviderClient, model: &str, user_messages: &str, goal: &str, proposal: &Proposal) -> Verdict {
-    let request = crate::provider::ChatRequest::new(model, SYSTEM, vec![crate::provider::Message::user_text(request_text(user_messages, goal, proposal))], Vec::new(), 200);
+    let request = crate::provider::ChatRequest::new(model, SYSTEM, vec![crate::provider::Message::user_text(request_text(user_messages, goal, proposal))], Vec::new(), 4_000);
     match tokio::time::timeout(std::time::Duration::from_secs(60), provider.complete(&request)).await {
         Ok(Ok(response)) => parse(&response.text()),
         _ => Verdict { release: false, why: "the reviewer did not answer".into() },

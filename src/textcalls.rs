@@ -74,7 +74,84 @@ pub fn extract(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)>
             return Some((String::new(), calls));
         }
     }
-    None
+    // Between sentences it may also be an example, so only calls of the
+    // reading tools are taken, never a command.
+    let (prose, mut calls) = amid_prose(text, tools)?;
+    let reads = calls.iter().take_while(|c| c.name != "Bash" && crate::agent::only_reads(&c.name, &c.input, std::path::Path::new("."))).count();
+    calls.truncate(reads);
+    (reads > 0).then_some((prose, calls))
+}
+
+/// The tool of a call that stands between sentences and was left alone.
+pub fn left_alone(text: &str, tools: &[ToolDef]) -> Option<String> {
+    amid_prose(text, tools).and_then(|(_, c)| Some(c.first()?.name.clone()))
+}
+
+/// Calls written out between sentences: a JSON object at the start of a line
+/// (or of a list item) that names a tool, holds its arguments and nothing
+/// else. Only the first counts, with those that follow it directly: what comes
+/// after a sentence about their results was written without the results, so it
+/// can only be made up. In a code fence it is an example.
+fn amid_prose(text: &str, tools: &[ToolDef]) -> Option<(String, Vec<TextCall>)> {
+    let (mut at, mut fenced, mut until) = (0, false, 0);
+    let mut prose = "";
+    let mut calls: Vec<TextCall> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let begin = at;
+        at += line.len();
+        if begin < until && at <= until {
+            continue; // inside the object just read
+        }
+        let body = after_list_mark(line);
+        let start = at - body.len();
+        if body.starts_with("```") {
+            fenced = !fenced;
+        }
+        let found = (!fenced && begin >= until).then(|| written_call(&text[start..], tools)).flatten();
+        match found {
+            Some((call, len)) => {
+                if calls.is_empty() {
+                    prose = text[..begin].trim_end();
+                }
+                until = start + len;
+                if !calls.contains(&call) {
+                    calls.push(call);
+                }
+            }
+            // What stands behind a call on its last line is no sentence yet.
+            None if calls.is_empty() || body.trim().is_empty() || begin < until => {}
+            None => break,
+        }
+    }
+    (!calls.is_empty()).then(|| (prose.to_string(), calls))
+}
+
+/// A line without its indent and list mark (`-`, `*`, `•`, `3.`, `3)`).
+fn after_list_mark(line: &str) -> &str {
+    let line = line.trim_start();
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = if rest.len() < line.len() { rest.strip_prefix(['.', ')']) } else { rest.strip_prefix(['-', '*', '•']) };
+    match rest.map(str::trim_start) {
+        Some(item) if item.starts_with(['{', '`']) => item.strip_prefix('`').filter(|i| i.starts_with('{')).unwrap_or(item),
+        _ => line,
+    }
+}
+
+/// The call the JSON object at the start of `text` is, with its length.
+fn written_call(text: &str, tools: &[ToolDef]) -> Option<(TextCall, usize)> {
+    if !text.starts_with('{') {
+        return None;
+    }
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let Some(Ok(Value::Object(object))) = stream.next() else { return None };
+    let len = stream.byte_offset();
+    if !object.keys().all(|k| matches!(k.as_str(), "name" | "tool" | "function" | "type" | "id" | "arguments" | "parameters" | "input" | "args")) {
+        return None;
+    }
+    let call = calls_in_json(&Value::Object(object), tools).into_iter().next()?;
+    let schema = &tools.iter().find(|t| t.name == call.name)?.input_schema;
+    let complete = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).all(|k| call.input.get(k).is_some());
+    complete.then_some((call, len))
 }
 
 fn strip_fence(text: &str) -> &str {
@@ -525,6 +602,24 @@ mod tests {
         let (prose, calls) = extract(text, &tools()).unwrap_or_else(|| panic!("no call in {text:?}"));
         assert_eq!(calls.len(), 1, "{text}: {calls:?}");
         (prose, calls[0].clone())
+    }
+
+    #[test]
+    fn the_first_call_between_sentences_runs_and_the_rest_is_dropped() {
+        let tools = [ToolDef::new("Read", "", serde_json::json!({"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}))];
+        let text = "I will read it.\n\n{\"name\": \"Read\", \"parameters\": {\"file_path\": \"a.txt\"}} \n\nWe'll assume it says 5.\n{\"name\": \"Read\", \"parameters\": {\"file_path\": \"b.txt\"}}\nSo: 5.";
+        let (prose, calls) = extract(text, &tools).unwrap();
+        assert_eq!((prose.as_str(), calls.len(), calls[0].input["file_path"].as_str()), ("I will read it.", 1, Some("a.txt")));
+        let list = "Two files:\n\n1. {\"name\": \"Read\", \"parameters\": {\"file_path\": \"a.txt\"}}\n2. {\"name\": \"Read\", \"parameters\": {\"file_path\": \"b.txt\"}}\n3. {\"name\": \"Read\", \"parameters\": {\"file_path\": \"a.txt\"}}\n\nThey say 5.\n{\"name\": \"Read\", \"parameters\": {\"file_path\": \"c.txt\"}}";
+        let (prose, calls) = extract(list, &tools).unwrap();
+        assert_eq!((prose.as_str(), calls.iter().map(|c| c.input["file_path"].as_str().unwrap()).collect::<Vec<_>>()), ("Two files:", vec!["a.txt", "b.txt"]));
+        let bash = [ToolDef::new("Bash", "", serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}))];
+        let text = "I run it.\n{\"name\": \"Bash\", \"arguments\": {\"command\": \"rm a\"}}\nDone.";
+        assert!(extract(text, &bash).is_none());
+        assert_eq!(left_alone(text, &bash).as_deref(), Some("Bash"));
+        for prose in ["Send this:\n```json\n{\"name\": \"Read\", \"parameters\": {\"file_path\": \"a\"}}\n```\nDone.", "The user is\n{\"name\": \"Read\", \"age\": 5}\nin the file.", "As in\n{\"name\": \"Read\", \"parameters\": {}}\nwithout a file."] {
+            assert!(extract(prose, &tools).is_none(), "{prose}");
+        }
     }
 
     #[test]

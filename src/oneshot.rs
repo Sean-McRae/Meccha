@@ -54,8 +54,9 @@ pub async fn run_turn(agent: &mut Agent, prompt: &str, opts: RenderOptions, no_c
     let changes_before = agent.state.checkpoints.lock().unwrap().len();
     let (tx, rx) = unbounded_channel();
     let (forward_tx, forward_rx) = unbounded_channel();
+    let text = opts.format == OutputFormat::Text && agent.output_schema.is_none();
     let render = tokio::spawn(render_events(forward_rx, opts));
-    let present = tokio::spawn(present(rx, forward_tx, show));
+    let present = tokio::spawn(present(rx, forward_tx, show, text));
     let maybe_tx = Some(tx);
     let result = agent.run_turn(prompt, &maybe_tx).await;
     crate::input::hold_if_exiting().await;
@@ -137,12 +138,32 @@ impl Status {
     }
 }
 
+/// A run stopped while a last check still goes on prints the answer it
+/// already has instead of nothing.
+fn note_answer(event: &AgentEvent) {
+    match event {
+        AgentEvent::AssistantMessage(message) => {
+            let calls = message.content.iter().any(|b| matches!(b, crate::provider::Block::ToolUse { .. }));
+            let said: Vec<&str> = message.content.iter().filter_map(|b| match b {
+                crate::provider::Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            let said = said.join("");
+            if !calls && !said.trim().is_empty() && !crate::witness::stands(&said) {
+                crate::input::set_exit_note(Some(crate::render::sanitize(&said)));
+            }
+        }
+        AgentEvent::Result(_) => crate::input::set_exit_note(None),
+        _ => {}
+    }
+}
+
 /// A run shorter than this shows no status line at all.
 const QUIET_START: Duration = Duration::from_millis(1200);
 
 /// Pass the run's events on to the plain renderer, keeping the status line
 /// on stderr and showing the outcome for a person where one is reading.
-async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show) {
+async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender<AgentEvent>, show: Show, text: bool) {
     let mut status = Status::new();
     let mut done = false;
     // Without color the glyph is still, so a second is often enough.
@@ -154,6 +175,9 @@ async fn present(mut rx: UnboundedReceiver<AgentEvent>, forward: UnboundedSender
                 let Some(event) = event else { break };
                 if show.status {
                     status.note(&event);
+                }
+                if text {
+                    note_answer(&event);
                 }
                 let event = match event {
                     // The status line counts the wait down instead.

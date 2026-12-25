@@ -4,11 +4,13 @@
 
 use crate::config::VERSION;
 use crate::context::McpServerConfig;
-use crate::provider::ToolDef;
+use crate::provider::{Block, ToolDef};
+use crate::tools::ToolOutcome;
 use futures_util::future::BoxFuture;
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -444,7 +446,8 @@ impl McpManager {
         name.starts_with("mcp__")
     }
 
-    pub async fn call_tool(&self, full_name: &str, input: &Value) -> Result<String> {
+    /// Pictures, sound and other files in the answer are saved under `keep`.
+    pub async fn call_tool(&self, full_name: &str, input: &Value, keep: &Path) -> Result<ToolOutcome> {
         let (server, tool) = self
             .index
             .get(full_name)
@@ -461,7 +464,7 @@ impl McpManager {
         )
         .await
         .map_err(|_| anyhow!("MCP tool '{full_name}' timed out"))??;
-        Ok(format_mcp_tool_result(&result))
+        Ok(tool_result(&result, keep))
     }
 
     pub fn statuses(&self) -> Vec<McpServerStatus> {
@@ -505,7 +508,7 @@ impl McpManager {
         Ok(serde_json::to_string_pretty(&out)?)
     }
 
-    pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<String> {
+    pub async fn read_resource(&self, server_name: &str, uri: &str, keep: &Path) -> Result<ToolOutcome> {
         let server = self
             .servers
             .iter()
@@ -518,86 +521,131 @@ impl McpManager {
         )
         .await
         .map_err(|_| anyhow!("resources/read timed out on '{server_name}'"))??;
-        let mut out = String::new();
-        if let Some(contents) = result.get("contents").and_then(|v| v.as_array()) {
-            for item in contents {
-                if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                    out.push_str(text);
-                    out.push('\n');
-                } else if item.get("blob").is_some() {
-                    out.push_str(&format!(
-                        "[binary resource {} ({})]\n",
-                        item.get("uri").and_then(|v| v.as_str()).unwrap_or(uri),
-                        item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("application/octet-stream")
-                    ));
-                }
+        let mut answer = Answer::new(keep);
+        for item in result.get("contents").and_then(|v| v.as_array()).into_iter().flatten() {
+            match item.get("text").and_then(|v| v.as_str()) {
+                Some(text) => answer.parts.push(text.to_string()),
+                None => answer.file("resource", item, "blob"),
             }
         }
-        if out.is_empty() {
-            out = serde_json::to_string_pretty(&result)?;
-        }
-        Ok(out)
+        Ok(answer.outcome(&result, false))
     }
 }
 
-fn format_mcp_tool_result(result: &Value) -> String {
-    let is_error = result
-        .get("isError")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let mut parts = Vec::new();
-    if let Some(content) = result.get("content").and_then(|v| v.as_array()) {
-        for item in content {
-            match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                "text" => {
-                    if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                        parts.push(text.to_string());
-                    }
+/// What a server answered, on its way to the model. Files are saved, so they
+/// can be opened, changed and used, and the first picture is also shown.
+struct Answer<'a> {
+    keep: &'a Path,
+    parts: Vec<String>,
+    image: Option<Block>,
+}
+
+impl<'a> Answer<'a> {
+    fn new(keep: &'a Path) -> Self {
+        Self { keep, parts: Vec::new(), image: None }
+    }
+
+    /// One picture, sound or other file, given as base64 under `field`.
+    fn file(&mut self, what: &str, item: &Value, field: &str) {
+        let mime = item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("application/octet-stream");
+        let about = match item.get("uri").and_then(|v| v.as_str()) {
+            Some(uri) => format!("{what} {uri} ({mime})"),
+            None => format!("{what} ({mime})"),
+        };
+        let Some(data) = item.get(field).and_then(|v| v.as_str()) else {
+            self.parts.push(format!("[{about}: the server sent no data]"));
+            return;
+        };
+        let Some(bytes) = crate::tools::picture::decoded(data) else {
+            self.parts.push(format!("[{about}: its data could not be read as base64]"));
+            return;
+        };
+        let info = crate::tools::fs_tools::image_info(&bytes);
+        // The name is ours: nothing a server sends chooses where a file goes.
+        let name = format!("mcp-{}.{}", uuid::Uuid::new_v4().simple(), extension(info.map_or(mime, |i| i.0)));
+        let path = self.keep.join(name);
+        if let Err(err) = std::fs::create_dir_all(self.keep).and_then(|()| std::fs::write(&path, &bytes)) {
+            self.parts.push(format!("[{about}, {} bytes, could not be saved: {err}]", bytes.len()));
+            return;
+        }
+        let size = info.map(|(_, w, h)| format!("{w}x{h} pixels, ")).unwrap_or_default();
+        let mut line = format!("[{about}, {size}{} bytes, saved to {}", bytes.len(), path.display());
+        if info.is_some() {
+            match crate::tools::browser::image_block(&path) {
+                Ok(block) if self.image.is_none() => {
+                    self.image = Some(block);
+                    line.push_str("; shown below");
                 }
-                "image" => {
-                    let mime = item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image");
-                    let len = item.get("data").and_then(|v| v.as_str()).map(|s| s.len()).unwrap_or(0);
-                    parts.push(format!("[image {mime}, {len} base64 chars omitted]"));
-                }
-                "resource" => {
-                    let resource = item.get("resource").cloned().unwrap_or(Value::Null);
-                    if let Some(text) = resource.get("text").and_then(|v| v.as_str()) {
-                        parts.push(format!(
-                            "[resource {}]\n{text}",
-                            resource.get("uri").and_then(|v| v.as_str()).unwrap_or("")
-                        ));
-                    } else {
-                        parts.push(format!(
-                            "[resource {} ({})]",
-                            resource.get("uri").and_then(|v| v.as_str()).unwrap_or(""),
-                            resource.get("mimeType").and_then(|v| v.as_str()).unwrap_or("binary")
-                        ));
-                    }
-                }
-                "resource_link" => {
-                    parts.push(format!(
-                        "[resource link {}]",
-                        item.get("uri").and_then(|v| v.as_str()).unwrap_or("")
-                    ));
-                }
-                _ => parts.push(item.to_string()),
+                _ => line.push_str("; Read it to look at it"),
             }
         }
+        line.push(']');
+        self.parts.push(line);
     }
-    if parts.is_empty() {
-        if let Some(structured) = result.get("structuredContent") {
-            parts.push(serde_json::to_string_pretty(structured).unwrap_or_default());
+
+    fn outcome(self, result: &Value, is_error: bool) -> ToolOutcome {
+        let mut output = self.parts.join("\n");
+        if output.is_empty() {
+            let rest = result.get("structuredContent").unwrap_or(result);
+            output = serde_json::to_string_pretty(rest).unwrap_or_default();
+        }
+        ToolOutcome { output, is_error, image: self.image }
+    }
+}
+
+/// A file name ending for a media type. An unknown one gets `bin`.
+fn extension(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "wav",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "model/gltf-binary" => "glb",
+        "model/gltf+json" => "gltf",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/json" => "json",
+        _ => "bin",
+    }
+}
+
+fn tool_result(result: &Value, keep: &Path) -> ToolOutcome {
+    let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut answer = Answer::new(keep);
+    for item in result.get("content").and_then(|v| v.as_array()).into_iter().flatten() {
+        match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "text" => {
+                if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                    answer.parts.push(text.to_string());
+                }
+            }
+            "image" => answer.file("image", item, "data"),
+            "audio" => answer.file("sound", item, "data"),
+            "resource" => {
+                let resource = item.get("resource").unwrap_or(&Value::Null);
+                match resource.get("text").and_then(|v| v.as_str()) {
+                    Some(text) => answer.parts.push(format!(
+                        "[resource {}]\n{text}",
+                        resource.get("uri").and_then(|v| v.as_str()).unwrap_or("")
+                    )),
+                    None => answer.file("resource", resource, "blob"),
+                }
+            }
+            "resource_link" => answer.parts.push(format!(
+                "[resource link {}]",
+                item.get("uri").and_then(|v| v.as_str()).unwrap_or("")
+            )),
+            _ => answer.parts.push(item.to_string()),
         }
     }
-    let mut text = parts.join("\n");
-    if text.is_empty() {
-        text = serde_json::to_string_pretty(result).unwrap_or_default();
-    }
-    if is_error {
-        format!("ERROR: {text}")
-    } else {
-        text
-    }
+    answer.outcome(result, is_error)
 }
 
 fn connect_server<'a>(
@@ -785,9 +833,48 @@ for line in sys.stdin:
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "mcp__mock__echo");
         let output = manager
-            .call_tool("mcp__mock__echo", &json!({"text": "hi"}))
+            .call_tool("mcp__mock__echo", &json!({"text": "hi"}), dir.path())
             .await
             .unwrap();
-        assert_eq!(output, "echo:hi");
+        assert_eq!(output.output, "echo:hi");
+        assert!(!output.is_error);
+    }
+
+    #[test]
+    fn pictures_and_sounds_a_server_sends_are_kept_and_the_first_picture_is_shown() {
+        use base64::Engine as _;
+        let dir = tempdir().unwrap();
+        let keep = dir.path().join("tool-output");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([9, 8, 7, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let out = tool_result(
+            &json!({"content": [
+                {"type": "text", "text": "done"},
+                {"type": "image", "mimeType": "image/png", "data": b64(png.get_ref())},
+                {"type": "image", "mimeType": "image/png", "data": b64(png.get_ref())},
+                {"type": "audio", "mimeType": "audio/wav", "data": b64(b"RIFFsound")},
+                {"type": "resource", "resource": {"uri": "file:///../../evil.sh", "mimeType": "model/gltf-binary", "blob": b64(b"glTF")}},
+            ]}),
+            &keep,
+        );
+        assert!(out.image.is_some());
+        assert_eq!(out.output.matches("shown below").count(), 1, "{}", out.output);
+        assert_eq!(out.output.matches("Read it to look at it").count(), 1, "{}", out.output);
+        assert!(!out.output.contains(&b64(png.get_ref())));
+        let mut kinds: Vec<String> = std::fs::read_dir(&keep)
+            .unwrap()
+            .map(|e| e.unwrap().path().extension().unwrap().to_string_lossy().into_owned())
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, ["glb", "png", "png", "wav"]);
+    }
+
+    #[test]
+    fn a_servers_own_error_is_an_error() {
+        let dir = tempdir().unwrap();
+        let out = tool_result(&json!({"isError": true, "content": [{"type": "text", "text": "no such scene"}]}), dir.path());
+        assert!(out.is_error);
+        assert_eq!(out.output, "no such scene");
     }
 }

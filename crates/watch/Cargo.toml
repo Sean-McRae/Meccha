@@ -1,0 +1,15 @@
+[package]
+name = "meccha-watch"
+version.workspace = true
+edition.workspace = true
+description = "Eyes for motion and ears: what happens in a video or a sound, as facts and one picture"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+serde_json = { version = "=1.0.134", features = ["preserve_order"] }
+
+# Caps the memory of the ffmpeg it starts.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.192"

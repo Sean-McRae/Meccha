@@ -447,6 +447,38 @@ fn light(p: Rgba<u8>) -> f64 {
     (0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64) / 2.55
 }
 
+/// How a picture of any size reads at a glance, in percent of it: almost
+/// black, clearly coloured, and without anything to see (one even tone).
+pub fn glance(bytes: &[u8]) -> Option<[f64; 3]> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width().max(img.height()) > 640 { img.thumbnail(640, 640) } else { img }.into_rgba8();
+    let (mut seen, mut black, mut coloured, mut tiles, mut even) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for y in (0..img.height()).step_by(16) {
+        for x in (0..img.width()).step_by(16) {
+            let (mut least, mut most, mut drawn) = (f64::MAX, f64::MIN, 0);
+            for (tx, ty) in (0..256).map(|i| (x + i % 16, y + i / 16)).filter(|(tx, ty)| *tx < img.width() && *ty < img.height()) {
+                let p = *img.get_pixel(tx, ty);
+                if p[3] < 128 {
+                    continue;
+                }
+                drawn += 1;
+                let l = light(p);
+                (least, most) = (least.min(l), most.max(l));
+                black += usize::from(l < 6.0);
+                let (top, low) = (p.0[..3].iter().max().copied()?, p.0[..3].iter().min().copied()?);
+                coloured += usize::from(top - low > 30);
+            }
+            seen += drawn;
+            if drawn > 128 {
+                tiles += 1;
+                even += usize::from(most - least < 3.0);
+            }
+        }
+    }
+    let share = |n: usize, of: usize| n as f64 * 100.0 / of.max(1) as f64;
+    (tiles > 0).then(|| [share(black, seen), share(coloured, seen), share(even, tiles)])
+}
+
 /// What makes pictures of one kind belong together, measured on what is
 /// drawn (not its backdrop) at true size.
 pub fn traits(bytes: &[u8]) -> Result<Vec<Trait>, String> {
@@ -505,6 +537,7 @@ pub fn traits(bytes: &[u8]) -> Result<Vec<Trait>, String> {
     Ok(vec![
         Trait::new("width drawn", w as f64, 2f64.max(w as f64 * 0.05), " px", size),
         Trait::new("height drawn", h as f64, 2f64.max(h as f64 * 0.05), " px", size),
+        Trait::new("separate pieces", loose(&img) as f64, 0.5, "", ["Close the gaps: parts that belong together have to touch.", "More apart."]),
         Trait::new("width to height", w as f64 / h as f64, 0.05, "", ["Slimmer.", "Broader."]),
         Trait::new("colors", pic.colors().len() as f64, 6.0, "", ["Fewer colors: reuse the same tones.", "More tones: each material in several steps from shadow to light, with shades between them."]),
         Trait::new("outline brightness", mean(&edge), 5.0, " of 100", ["A darker outline.", "A lighter outline, in a dark tone of what it encloses."]),
@@ -573,6 +606,31 @@ pub fn line_up(files: &[&[u8]]) -> Option<Vec<u8>> {
         })
         .collect();
     panels(&even)
+}
+
+/// How many pieces a picture falls into: drawn areas that do not touch.
+fn loose(img: &RgbaImage) -> usize {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let mut seen: Vec<bool> = img.pixels().map(|p| p[3] < 128).collect();
+    let mut pieces = 0;
+    for start in 0..seen.len() {
+        let (mut open, mut size) = (Vec::new(), 0);
+        if !std::mem::replace(&mut seen[start], true) {
+            open.push(start as i64);
+        }
+        while let Some(i) = open.pop() {
+            size += 1;
+            for (dx, dy) in (-1..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))) {
+                let (x, y) = (i % w + dx, i / w + dy);
+                if x >= 0 && y >= 0 && x < w && y < h && !std::mem::replace(&mut seen[(y * w + x) as usize], true) {
+                    open.push(y * w + x);
+                }
+            }
+        }
+        // A stray pixel is no piece.
+        pieces += usize::from(size >= 4);
+    }
+    pieces
 }
 
 /// How much of `mine` follows `other` step for step, 0 to 1, whatever the

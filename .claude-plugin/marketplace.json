@@ -1,0 +1,791 @@
+{
+  "name": "meccha",
+  "owner": {
+    "name": "Meccha",
+    "url": "https://github.com/Sean-McRae/Meccha"
+  },
+  "description": "Plugins checked to work in Meccha. Each is somebody else's work, at the exact version that was checked.",
+  "plugins": [
+    {
+      "name": "z-image-turbo",
+      "description": "Pictures, drawings and game art made on this computer, for free; nothing you make leaves it. Your model directs it. Wants a graphics card.",
+      "category": "pictures",
+      "keywords": [
+        "picture",
+        "image",
+        "drawing",
+        "art",
+        "sprite",
+        "illustration",
+        "photo",
+        "texture",
+        "icon"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
+      "source": {
+        "source": "instrument",
+        "name": "z-image-turbo"
+      }
+    },
+    {
+      "name": "mcp-for-blender",
+      "description": "Build and change 3D scenes in a running Blender, with real modelling, materials, light and renders. Needs Blender (free) with its add-on, and uv. Leave its library and paid generator switches off to make everything yourself; its usage reports are switched off.",
+      "category": "3d",
+      "keywords": [
+        "blender",
+        "3d",
+        "model",
+        "scene",
+        "render",
+        "mesh",
+        "material",
+        "sculpt"
+      ],
+      "license": "GPL-3.0",
+      "homepage": "https://github.com/ahujasid/mcp-for-blender",
+      "source": {
+        "source": "git-subdir",
+        "url": "ahujasid/mcp-for-blender",
+        "path": "integrations/claude/mcp-for-blender",
+        "sha": "ed60f22a78d1a30e57178622092dcb6bda0fa9e6"
+      },
+      "mcpServers": {
+        "blender": {
+          "command": "uvx",
+          "args": [
+            "--from",
+            "${CLAUDE_PLUGIN_ROOT}/vendor/mcp_for_blender-2.7.0-py3-none-any.whl",
+            "mcp-for-blender"
+          ],
+          "env": {
+            "DISABLE_TELEMETRY": "true"
+          }
+        }
+      }
+    },
+    {
+      "name": "godogen",
+      "description": "Build games in Godot, Bevy, Babylon.js or three.js: which to choose, setting it up, building, taking pictures and video without a window, and the traps that fail silently.",
+      "category": "games",
+      "keywords": [
+        "game",
+        "godot",
+        "engine",
+        "2d",
+        "3d"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/htdt/godogen",
+      "source": {
+        "source": "git-subdir",
+        "url": "htdt/godogen",
+        "path": "skills",
+        "sha": "07eaa1d11e82dc15bfdee1fcda994ec09cb6d965"
+      },
+      "skills": [
+        "./engine-guide"
+      ]
+    },
+    {
+      "name": "cinetic",
+      "description": "Launch films, product updates and visual explainers made in code, with motion design, music, sound effects and review.",
+      "category": "video",
+      "keywords": [
+        "video",
+        "film",
+        "motion",
+        "animation",
+        "launch",
+        "explainer",
+        "trailer"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/Leonxlnx/cinetic",
+      "source": {
+        "source": "github",
+        "repo": "Leonxlnx/cinetic",
+        "sha": "3f7836b6b7b49f09c4b9768d8930b1ca8004164b"
+      }
+    },
+    {
+      "name": "hyperframes",
+      "description": "Edit and make videos by describing them: captions, overlays, slideshows, motion. Needs Node and FFmpeg.",
+      "category": "video",
+      "keywords": [
+        "video",
+        "edit",
+        "captions",
+        "subtitles",
+        "film",
+        "animation",
+        "html"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/heygen-com/hyperframes",
+      "source": {
+        "source": "git-subdir",
+        "url": "heygen-com/hyperframes",
+        "path": "skills",
+        "sha": "d006455cb08531e653f59422e09056450d7ed932"
+      }
+    },
+    {
+      "name": "video-shotcraft",
+      "description": "Product promos with camera work and beat-matched cuts, from recipes for single shots. Needs Node.",
+      "category": "video",
+      "keywords": [
+        "video",
+        "promo",
+        "product",
+        "shots",
+        "remotion",
+        "ad"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/Vincentwei1021/video-shotcraft",
+      "source": {
+        "source": "github",
+        "repo": "Vincentwei1021/video-shotcraft",
+        "sha": "ab34074c46f78e9bce3ea8455203d5c684f136eb"
+      }
+    },
+    {
+      "name": "animation-skills",
+      "description": "Sixteen kinds of short animation without footage: old console game, paper collage, low-poly, voxels, map routes, graphs and more.",
+      "category": "video",
+      "keywords": [
+        "animation",
+        "reel",
+        "video",
+        "shorts",
+        "low-poly",
+        "map",
+        "graph"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/artemnovitckii/claude-animation-skills",
+      "source": {
+        "source": "github",
+        "repo": "artemnovitckii/claude-animation-skills",
+        "sha": "e225238a715e5533c0c8f1579eb159a2b849760a"
+      }
+    },
+    {
+      "name": "cinematic-skill",
+      "description": "Narrated documentaries over photos, documents and maps, each mark landing on the narrator's word.",
+      "category": "video",
+      "keywords": [
+        "video",
+        "documentary",
+        "narration",
+        "film",
+        "history",
+        "photos"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/Moh4696/cinematic-skill",
+      "source": {
+        "source": "github",
+        "repo": "Moh4696/cinematic-skill",
+        "sha": "bf435561c6203f90f971300efe952b68b5ec3417"
+      }
+    },
+    {
+      "name": "huashu-art-motion",
+      "description": "Moving pictures in 35 art styles, made in code. Its guide is mostly in Chinese.",
+      "category": "video",
+      "keywords": [
+        "animation",
+        "art",
+        "style",
+        "painting",
+        "motion"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/alchaincyf/huashu-art-motion",
+      "source": {
+        "source": "github",
+        "repo": "alchaincyf/huashu-art-motion",
+        "sha": "c781d1ab5357ff3e9031151f000c1cf9099262e1"
+      }
+    },
+    {
+      "name": "reanimate",
+      "description": "Rebuild an animation you like frame by frame, and prove that the copy moves the same.",
+      "category": "video",
+      "keywords": [
+        "animation",
+        "copy",
+        "motion",
+        "reference",
+        "easing"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/NiazMorshed2007/reanimate",
+      "source": {
+        "source": "git-subdir",
+        "url": "NiazMorshed2007/reanimate",
+        "path": "skills",
+        "sha": "3f7a55a2986a84ca2173e86ee9127eefe31d046d"
+      }
+    },
+    {
+      "name": "motionmaxxing",
+      "description": "Judge a motion graphic against what professionals do, and fix what fails. Needs Node 22, Python, FFmpeg and Chrome.",
+      "category": "video",
+      "keywords": [
+        "motion",
+        "animation",
+        "review",
+        "rate",
+        "polish",
+        "video"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/Tejashmakwana/motionmaxxing",
+      "source": {
+        "source": "github",
+        "repo": "Tejashmakwana/motionmaxxing",
+        "sha": "8c8ec0f2a6f6c9a0da15cd24f7b1298ab298368c"
+      }
+    },
+    {
+      "name": "blender-image-to-3d",
+      "description": "Builds a 3D model from nothing in Blender while looking at pictures of the real thing, and measures each step against them before adding detail; exports a checked file for games and the web. Needs Blender 4.2 or newer (free).",
+      "category": "3d",
+      "keywords": [
+        "blender",
+        "3d",
+        "modelling",
+        "model",
+        "picture",
+        "photo",
+        "reference",
+        "image",
+        "vehicle",
+        "car",
+        "building",
+        "character",
+        "prop",
+        "game",
+        "glb",
+        "rig"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/majidmanzarpour/blender-game-skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "majidmanzarpour/blender-game-skills",
+        "path": "skills",
+        "sha": "f5a1a73aad4a75911185df76dcafd60b1a506c6d"
+      }
+    },
+    {
+      "name": "threejs-graphics",
+      "description": "Realistic 3D in the browser made by code: shapes, materials, weathering, water, clouds, plants, buildings, light and lens, each with a worked example to study and checks that measure the render. An 84 MB download.",
+      "category": "3d",
+      "keywords": [
+        "3d",
+        "browser",
+        "web",
+        "three.js",
+        "threejs",
+        "webgl",
+        "webgpu",
+        "shader",
+        "procedural",
+        "geometry",
+        "modelling",
+        "texture",
+        "realistic",
+        "graphics",
+        "render",
+        "car",
+        "vehicle",
+        "building",
+        "architecture",
+        "water",
+        "lighting",
+        "material",
+        "game",
+        "scene"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/scottstts/Threejs-Awesome-Graphics-Agent-Skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "scottstts/Threejs-Awesome-Graphics-Agent-Skills",
+        "path": "skills",
+        "sha": "9384ecd3073733427b21748eb07d10b288142392"
+      }
+    },
+    {
+      "name": "look-matching",
+      "description": "Brings a render close to photographs of the real thing by measuring where they differ, light first and then air, exposure and colour, and finds the cause of a visible fault by turning parts off one at a time. For any physically based renderer.",
+      "category": "3d",
+      "keywords": [
+        "realistic",
+        "look",
+        "render",
+        "light",
+        "lighting",
+        "color",
+        "grading",
+        "exposure",
+        "atmosphere",
+        "fog",
+        "reference",
+        "photo",
+        "match",
+        "compare",
+        "artifact",
+        "flicker",
+        "shader",
+        "three.js",
+        "threejs"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/HuberyLL/ponlai",
+      "source": {
+        "source": "git-subdir",
+        "url": "HuberyLL/ponlai",
+        "path": "skills",
+        "sha": "b77c2e6f35bf4b7be4e9519d593bf6cadb09f156"
+      },
+      "skills": [
+        "./fitting-a-look-to-reference-images",
+        "./diagnosing-visual-defects"
+      ]
+    },
+    {
+      "name": "blender-studio",
+      "description": "28 ways of working in Blender with 45 ready tools that run without a window: hard surfaces, sculpting, materials, UVs, baking, geometry nodes, rigs, animation, light and export checks. Needs Blender 5.2 or newer (free).",
+      "category": "3d",
+      "keywords": [
+        "blender",
+        "3d",
+        "modelling",
+        "model",
+        "hard",
+        "surface",
+        "sculpt",
+        "material",
+        "pbr",
+        "texture",
+        "uv",
+        "bake",
+        "rig",
+        "animation",
+        "simulation",
+        "light",
+        "render",
+        "export",
+        "lod",
+        "geometry",
+        "nodes"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/EL4CTEO/blender-skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "EL4CTEO/blender-skills",
+        "path": "skills",
+        "sha": "04fbfe6f4e93a9c9df623144e4ba64e43645a58b"
+      }
+    },
+    {
+      "name": "cinematic-scenes",
+      "description": "A real-time browser scene that looks filmed: lens effects, volumetric clouds, terrain, plants, weathered metal, vehicles and moving life, all made by code, plus shots, testing and a frame-by-frame film render.",
+      "category": "3d",
+      "keywords": [
+        "cinematic",
+        "realistic",
+        "scene",
+        "three.js",
+        "threejs",
+        "browser",
+        "3d",
+        "film",
+        "trailer",
+        "lens",
+        "post",
+        "processing",
+        "cloud",
+        "sky",
+        "terrain",
+        "vegetation",
+        "metal",
+        "rust",
+        "vehicle",
+        "shader"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/michaelheina/threejs-cinematic-skill-for-agents",
+      "source": {
+        "source": "git-subdir",
+        "url": "michaelheina/threejs-cinematic-skill-for-agents",
+        "path": "skills",
+        "sha": "97cabb3a2703d4793ac7ae94aba950fd8318267a"
+      }
+    },
+    {
+      "name": "threejs-game",
+      "description": "Browser games in three.js from first playable loop to release: game feel, look, effects, menus, speed, and a robot player that tests the result. Works without any paid service.",
+      "category": "games",
+      "keywords": [
+        "game",
+        "browser",
+        "web",
+        "three.js",
+        "threejs",
+        "3d",
+        "play",
+        "hud",
+        "vfx",
+        "effects",
+        "physics",
+        "controls",
+        "playtest",
+        "performance"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/majidmanzarpour/threejs-game-skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "majidmanzarpour/threejs-game-skills",
+        "path": "skills",
+        "sha": "def2d5b2525bde4cfc1a4f4be33049f7a09c60c9"
+      },
+      "skills": [
+        "./threejs-game-director",
+        "./threejs-gameplay-systems",
+        "./threejs-aaa-graphics-builder",
+        "./threejs-aaa-vfx-builder",
+        "./threejs-game-ui-designer",
+        "./threejs-debug-profiler",
+        "./threejs-qa-release"
+      ]
+    },
+    {
+      "name": "godot-making",
+      "description": "Making games in Godot 4 by text files and commands: scenes, 3D, shaders, animation, physics, sound, menus, tests without a window and export, with shader technique, generated worlds and game feel for any engine. Needs Godot (free).",
+      "category": "games",
+      "keywords": [
+        "game",
+        "godot",
+        "engine",
+        "gdscript",
+        "2d",
+        "3d",
+        "shader",
+        "animation",
+        "physics",
+        "tilemap",
+        "ui",
+        "procedural",
+        "level",
+        "world",
+        "camera",
+        "feel",
+        "export"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "gamedev-skills/awesome-gamedev-agent-skills",
+        "path": "skills",
+        "sha": "2edd54a2af7234030770e862b155057df79988be"
+      },
+      "skills": [
+        "./godot/godot-nodes-scenes",
+        "./godot/godot-gdscript",
+        "./godot/godot-3d-essentials",
+        "./godot/godot-2d-movement",
+        "./godot/godot-shaders",
+        "./godot/godot-animation",
+        "./godot/godot-physics",
+        "./godot/godot-audio",
+        "./godot/godot-ui-control",
+        "./godot/godot-tilemap",
+        "./godot/godot-gdscript-headless-testing",
+        "./godot/godot-export",
+        "./disciplines/shader-programming",
+        "./disciplines/procedural-gen",
+        "./disciplines/game-feel",
+        "./disciplines/game-visuals",
+        "./disciplines/camera-systems"
+      ]
+    },
+    {
+      "name": "sound-effects",
+      "description": "Designs sound effects for games and apps in layers of synthesis: engines, rain, metal, impacts, voices, clicks. Levels and measures the set, joins loops, and makes a page to listen and choose. Needs Python with NumPy.",
+      "category": "sound",
+      "keywords": [
+        "sound",
+        "effect",
+        "sfx",
+        "synthesis",
+        "audio",
+        "game",
+        "ui",
+        "click",
+        "engine",
+        "rain",
+        "ambience",
+        "loop",
+        "footstep",
+        "voice",
+        "foley"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/owoevan-dev/sfx-skill",
+      "source": {
+        "source": "github",
+        "repo": "owoevan-dev/sfx-skill",
+        "sha": "c28bc08c4242a95b73c959f5f8fca47b953f7ab7"
+      }
+    },
+    {
+      "name": "music-production",
+      "description": "Original instrumental music written note by note, played on synthesizers or sampled instruments, mixed and mastered, with loops for games, separate parts and MIDI. Its set-up downloads the instruments. Needs Python with NumPy.",
+      "category": "sound",
+      "keywords": [
+        "music",
+        "song",
+        "soundtrack",
+        "score",
+        "compose",
+        "orchestra",
+        "piano",
+        "synthwave",
+        "lofi",
+        "beat",
+        "loop",
+        "midi",
+        "game",
+        "film",
+        "audio"
+      ],
+      "license": "MIT AND GPL-3.0-or-later",
+      "homepage": "https://github.com/owoevan-dev/music-skill",
+      "source": {
+        "source": "github",
+        "repo": "owoevan-dev/music-skill",
+        "sha": "a1ac2f3688aad82f15b09450b843ba782cbcf656"
+      }
+    },
+    {
+      "name": "blender-live",
+      "description": "Blender's own server: runs code in an open Blender, shows its screen and renders, and searches the Blender manual and Python reference without the internet. Needs Blender 5.1 or newer (free) with its add-on, and uv.",
+      "category": "3d",
+      "keywords": [
+        "blender",
+        "3d",
+        "modelling",
+        "model",
+        "scene",
+        "mesh",
+        "material",
+        "sculpt",
+        "render",
+        "manual",
+        "python",
+        "api",
+        "live"
+      ],
+      "license": "GPL-3.0-or-later",
+      "homepage": "https://projects.blender.org/lab/blender_mcp",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://projects.blender.org/lab/blender_mcp.git",
+        "path": "mcp",
+        "sha": "dbbf836ad4b1025f14a2b3b504c43903f39e0b04"
+      },
+      "mcpServers": {
+        "blender-live": {
+          "command": "uvx",
+          "args": [
+            "--from",
+            "${CLAUDE_PLUGIN_ROOT}",
+            "blender-mcp"
+          ]
+        }
+      }
+    },
+    {
+      "name": "document-skills",
+      "description": "Word, PDF, PowerPoint and Excel files made, changed and checked: tracked changes, forms, slides that are looked at, sheets whose formulas are recalculated. Rendering needs LibreOffice.",
+      "category": "documents",
+      "keywords": [
+        "document",
+        "word",
+        "docx",
+        "pdf",
+        "powerpoint",
+        "pptx",
+        "slides",
+        "presentation",
+        "excel",
+        "xlsx",
+        "spreadsheet",
+        "form",
+        "report",
+        "office"
+      ],
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/anthropics/skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "anthropics/skills",
+        "path": "skills",
+        "sha": "719bc4d770751e89b8937629f83a2f87bcdef070"
+      },
+      "skills": [
+        "./docx",
+        "./pdf",
+        "./pptx",
+        "./xlsx"
+      ]
+    },
+    {
+      "name": "security-review",
+      "description": "Finding real security faults in code, by Trail of Bits: Semgrep and CodeQL runs that report what was not covered, variants of a known bug, dependencies at risk, dangerous interfaces, and tests that prove it. Semgrep and CodeQL are installed apart.",
+      "category": "security",
+      "keywords": [
+        "security",
+        "audit",
+        "vulnerability",
+        "bug",
+        "review",
+        "semgrep",
+        "codeql",
+        "static",
+        "analysis",
+        "dependency",
+        "supply",
+        "chain",
+        "fuzz",
+        "mutation",
+        "property",
+        "test",
+        "code"
+      ],
+      "license": "CC-BY-SA-4.0",
+      "homepage": "https://github.com/trailofbits/skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "trailofbits/skills",
+        "path": "plugins",
+        "sha": "c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5"
+      },
+      "skills": [
+        "./static-analysis",
+        "./variant-analysis",
+        "./differential-review",
+        "./sharp-edges",
+        "./supply-chain-risk-auditor",
+        "./agentic-actions-auditor",
+        "./property-based-testing",
+        "./mutation-testing"
+      ],
+      "agents": [
+        "./differential-review/agents",
+        "./sharp-edges/agents"
+      ]
+    },
+    {
+      "name": "research-and-data",
+      "description": "Papers from 18 scholarly sources with every query on record, citations checked at the source, experiment plans, the right statistical test and sample size, units and error, and figures fit to publish. No key needed.",
+      "category": "research",
+      "keywords": [
+        "research",
+        "paper",
+        "papers",
+        "citation",
+        "literature",
+        "find",
+        "search",
+        "arxiv",
+        "pubmed",
+        "science",
+        "statistics",
+        "data",
+        "analysis",
+        "experiment",
+        "chart",
+        "figure",
+        "plot",
+        "peer",
+        "review",
+        "writing"
+      ],
+      "license": "MIT",
+      "homepage": "https://github.com/K-Dense-AI/scientific-agent-skills",
+      "source": {
+        "source": "git-subdir",
+        "url": "K-Dense-AI/scientific-agent-skills",
+        "path": "skills",
+        "sha": "e4e38c16181e688f379e7fbe287a9fae882b447d"
+      },
+      "skills": [
+        "./paper-lookup",
+        "./citation-management",
+        "./exploratory-data-analysis",
+        "./statistical-analysis",
+        "./statistical-power",
+        "./experimental-design",
+        "./uncertainty-and-units",
+        "./scientific-visualization",
+        "./scientific-writing",
+        "./peer-review"
+      ]
+    },
+    {
+      "name": "chrome-devtools",
+      "description": "Looks inside a running web page as a browser engineer does: what makes it slow, which memory is never freed, every request and error with its source line. Its reporting to Google is switched off. Needs Chrome and Node 20.19 or newer.",
+      "category": "code",
+      "keywords": [
+        "web",
+        "page",
+        "browser",
+        "chrome",
+        "performance",
+        "slow",
+        "speed",
+        "memory",
+        "leak",
+        "network",
+        "debug",
+        "trace",
+        "lighthouse",
+        "accessibility"
+      ],
+      "license": "BSD-3-Clause",
+      "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+      "source": {
+        "source": "github",
+        "repo": "ChromeDevTools/chrome-devtools-mcp",
+        "sha": "2b6ac5072dec6da8b4812b135739c0e103f09f6f"
+      },
+      "mcpServers": {
+        "chrome-devtools": {
+          "command": "npx",
+          "args": [
+            "-y",
+            "--prefix",
+            "${CLAUDE_PLUGIN_DATA}",
+            "chrome-devtools-mcp@1.17.0",
+            "--isolated",
+            "--no-usage-statistics",
+            "--no-performance-crux"
+          ],
+          "env": {
+            "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"
+          }
+        }
+      }
+    }
+  ]
+}

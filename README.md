@@ -900,6 +900,28 @@ Invocation:
 - In the REPL, `/skill-name args...` loads the skill body with its base directory and arguments. Its `allowed-tools` and `model` apply for that turn and are restored afterwards. Non-user-invocable skills are rejected with a hint to use the `Skill` tool.
 - The model can call the `Skill` tool by name; the result includes the body, base directory, and arguments so relative scripts/references resolve from the skill directory.
 
+## Plugins
+
+Plugins add what Meccha does not ship: ways of working, tool servers for programs such as Blender or a game engine, agents, language servers, local models. Plugins and marketplaces made for Claude Code work as they are.
+
+You need not know what exists. When a task would come out clearly better with something you do not have, the model looks for it with its `Plugins` tool and asks before it installs. Or do it yourself, in a session with `/plugins` or outside one:
+
+```bash
+meccha plugin search video          # what there is, by what you want to do
+meccha plugin add mcp-for-blender   # by name
+meccha plugin add owner/name        # any repository with skills or a plugin
+meccha plugin market add owner/name # look in one more marketplace
+meccha plugin update                # newer versions
+meccha plugin off NAME              # keep it without using it
+meccha plugin remove NAME
+```
+
+- **Meccha's own marketplace** is [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) in this repository. Each entry is somebody else's work, listed at the exact commit that was looked at. A copy ships with Meccha; `meccha plugin update` fetches the newest list.
+- **Nothing a plugin brings runs while it is installed.** If it will start programs by itself later (tool servers, language servers, hooks), you see each command first and decide. An update that wants to start something new asks again.
+- **It is somebody else's code.** Once installed it works with your rights, in every folder. A project folder cannot install one or switch one on.
+- **Names.** Where a plugin's skill, agent or command has the name of one you already have, yours stays and the plugin's is `plugin:name`. Its agents run on your model, whatever model they name.
+- **Where it is kept:** `plugins/` in Meccha's configuration folder.
+
 ## Custom slash commands
 
 A command is a Markdown file under `.meccha/commands/` (subdirectories become `:` in the command name):
@@ -989,7 +1011,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - Skills loaded through the `Skill` tool return instructions; their `allowed-tools`/`model` overrides apply to direct `/skill-name` invocation, not to model-initiated `Skill` calls.
 - MCP HTTP supports Streamable HTTP request/response (JSON and SSE); it does not open a long-lived GET stream.
 - How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
-- Plugin loading reads `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, and `.mcp.json` from explicit `--plugin-dir` roots. It does not install marketplaces, namespace plugin skills/commands automatically, or hot-reload plugins mid-session.
+- A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows and themes of a plugin are not used.
 - Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
 - There is no native Windows build; on Windows, run the Linux binary under WSL. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.

@@ -128,8 +128,9 @@ fn alone(img: &RgbaImage) -> (RgbaImage, Option<image::Rgba<u8>>) {
 }
 
 /// The piece of a picture that lies at these points (what [`trace`] tells
-/// apart as a part), or everything drawn in `area`.
-pub(crate) fn piece(path: &Path, at: &[(f32, f32)], area: Option<&Value>) -> Result<Piece, String> {
+/// apart as a part), or everything drawn in `area`. A point beside what is
+/// drawn means the nearest part; where that was comes back too.
+pub(crate) fn piece(path: &Path, at: &[(f32, f32)], area: Option<&Value>) -> Result<(Piece, Option<(f32, f32)>), String> {
     let pic = open(path)?;
     let whole = [0, 0, pic.width(), pic.height()];
     let [x0, y0, w, h] = if at.is_empty() { region(area, &pic)? } else { whole };
@@ -141,6 +142,7 @@ pub(crate) fn piece(path: &Path, at: &[(f32, f32)], area: Option<&Value>) -> Res
     }
     let (w, h) = (img.width() as usize, img.height() as usize);
     let mut on: Vec<bool> = img.pixels().map(|p| p[3] > 127).collect();
+    let mut moved = None;
     if !at.is_empty() {
         let coarse = (w.max(h) as f32 / 220.0).max(1.0);
         let small = if coarse > 1.0 { image::imageops::resize(&img, (w as f32 / coarse) as u32, (h as f32 / coarse) as u32, image::imageops::FilterType::Triangle) } else { img.clone() };
@@ -149,7 +151,15 @@ pub(crate) fn piece(path: &Path, at: &[(f32, f32)], area: Option<&Value>) -> Res
             let (x, y) = ((x / coarse) as i64, (y / coarse) as i64);
             (x >= 0 && y >= 0 && x < small.width() as i64 && y < small.height() as i64).then(|| labels[y as usize * small.width() as usize + x as usize]).filter(|l| *l >= 0)
         };
-        let wanted: Vec<i32> = at.iter().filter_map(|(x, y)| label(x / shrink, y / shrink)).collect();
+        let mut wanted: Vec<i32> = at.iter().filter_map(|(x, y)| label(x / shrink, y / shrink)).collect();
+        if wanted.is_empty() {
+            let far = |i: usize| { let (x, y) = ((i % small.width() as usize) as f32, (i / small.width() as usize) as f32); (x - at[0].0 / shrink / coarse).powi(2) + (y - at[0].1 / shrink / coarse).powi(2) };
+            if let Some(i) = (0..labels.len()).filter(|i| labels[*i] >= 0).min_by(|a, b| far(*a).total_cmp(&far(*b))) {
+                wanted.push(labels[i]);
+                let full = |v: u32| (v as f32 * coarse * shrink).round();
+                moved = Some((full(i as u32 % small.width()), full(i as u32 / small.width())));
+            }
+        }
         if wanted.is_empty() {
             return Err(format!("nothing is drawn at {at:?} in {}", path.display()));
         }
@@ -165,7 +175,7 @@ pub(crate) fn piece(path: &Path, at: &[(f32, f32)], area: Option<&Value>) -> Res
     }
     let all: Vec<Rgb> = rgb;
     let take: Vec<usize> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| y * w + x)).collect();
-    Ok(Piece { w: x1 - x0 + 1, h: y1 - y0 + 1, on: take.iter().map(|i| on[*i]).collect(), rgb: take.iter().map(|i| all[*i]).collect() })
+    Ok((Piece { w: x1 - x0 + 1, h: y1 - y0 + 1, on: take.iter().map(|i| on[*i]).collect(), rgb: take.iter().map(|i| all[*i]).collect() }, moved))
 }
 
 /// A small picture as layers that can be reshaped: each larger part is its

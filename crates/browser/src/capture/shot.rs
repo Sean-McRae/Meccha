@@ -282,7 +282,20 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
         }
         None => {
             let p = page.as_ref().map_err(Clone::clone)?;
-            match region::capture_region(p, &links, &req).await? {
+            // Behind a dialog the page answers nothing.
+            let open = crate::input::pending_dialog(&state, p.instance()).is_some_and(|d| !d.is_null());
+            let held = if open { None } else { super::hold::hold(p).await };
+            // A picture drawn anew all the time is large as a PNG, and slow
+            // to pack; `fresh` still asks for one without loss.
+            let mut req = req.clone();
+            if held.is_some() && !query_flag(&req, "fresh") && req.query_get("quality").is_none() {
+                req.query.push(("quality".into(), "90".into()));
+            }
+            let taken = region::capture_region(p, &links, &req).await;
+            if let Some(h) = held {
+                h.release().await;
+            }
+            match taken? {
                 Region::Invalid(resp) => return Ok(resp),
                 Region::Captured {
                     data,

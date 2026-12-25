@@ -1,0 +1,26 @@
+{
+  "name": "openrouter-image",
+  "makes": "pictures: illustrations, characters, sprites, icons, textures, backgrounds, concept art, photographs, posters and pages with text",
+  "about": "The strongest picture models there are, through one account; nothing to install, works on any machine. Follows long descriptions, keeps to several examples given with like, changes pictures you give it, writes readable text and can leave the background clear.",
+  "licence": "The terms of OpenRouter and of the maker of the chosen model hold for what comes out.",
+  "service": "openrouter.ai",
+  "cost": "about 1 to 10 cents a picture, by model; the real cost of each call is told",
+  "fields": {
+    "prompt": {"about": "what the picture shows, in plain sentences", "needed": true},
+    "like": {"about": "one picture or a list of up to 10: real examples to stay close to in style, build and finish, or an earlier picture to change", "file": true, "many": true, "placed": true, "shape": {"type": "image_url", "image_url": {"url": "{}"}}},
+    "aspect_ratio": {"about": "such as 1:1, 2:3, 3:2, 9:16, 16:9", "default": "1:1"},
+    "background": {"about": "transparent, for a piece to cut out, or opaque; not every model has it"},
+    "resolution": {"about": "1K or 2K; not every model has it"},
+    "model": {"about": "which one. bytedance-seed/seedream-5-5 is good and cheap; openai/gpt-image-2.6-sunburst and google/gemini-nano-banana-3 follow hard requests more closely and cost more. All of them, with what each accepts: https://openrouter.ai/api/v1/images/models", "default": "bytedance-seed/seedream-5-5"}
+  },
+  "request": {
+    "url": "https://openrouter.ai/api/v1/images",
+    "key": "OPENROUTER_API_KEY",
+    "key_page": "https://openrouter.ai/settings/keys",
+    "body": {"model": "{model}", "prompt": "{prompt}", "aspect_ratio": "{aspect_ratio}", "resolution": "{resolution}", "background": "{background}", "input_references": "{like}"},
+    "result": "/data/0/b64_json",
+    "cost": "/usage/cost"
+  },
+  "ending": "png",
+  "guide": "Say in full sentences what is seen: subject, build, pose and view, clothes and materials, kind of drawing, shading, light, background. When the piece must belong with real ones, give three to five of them as like and say what to take from them (build, view, shading, outline, size of the head and eyes) and what must be new (the person, clothes, colours, pose): it is to be an original among them, never one of them again. Ask for several and choose; then give the chosen one as like and change one thing at a time. For a piece to use: background transparent, or a plain light grey one, and finish to cut it out and bring it to its true size; ask for strong light and dark, simple clothes and large eyes, because shrinking loses small things. For a family of pieces, give the first good one as like for all the others."
+}

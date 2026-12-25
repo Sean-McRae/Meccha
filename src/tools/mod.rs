@@ -7,6 +7,7 @@ pub mod pictures;
 pub mod computer;
 pub mod context_tools;
 pub mod fs_tools;
+pub mod generate;
 pub mod monitor;
 pub mod picture;
 pub mod readers;
@@ -16,6 +17,7 @@ pub mod sandbox;
 pub mod script;
 pub mod shell;
 pub mod terminal;
+pub mod watch;
 pub mod web;
 pub mod worktree;
 
@@ -1027,7 +1029,10 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         }
     }
     match name {
-        "Read" => fs_tools::read_file(ctx, &value),
+        "Read" => match value["file_path"].as_str().map(|p| crate::config::resolve_user_path(p, &ctx.cwd)).filter(|p| watch::unfolds(p) && p.is_file()) {
+            Some(path) => watch::open(ctx, &path).await,
+            None => fs_tools::read_file(ctx, &value),
+        },
         "MemorySearch" => crate::memory::tool::memory_search(ctx, &value),
         "Memory" => crate::memory::tool::memory_tool(ctx, &value),
         "History" => crate::memory::history::history_tool(ctx, &value),
@@ -1102,16 +1107,16 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
             if server.is_empty() || uri.is_empty() {
                 ToolOutcome::err("ReadMcpResourceTool requires 'server' and 'uri'.")
             } else {
-                match ctx.runtime.mcp.read_resource(server, uri).await {
-                    Ok(text) => ToolOutcome::ok(text),
+                match ctx.runtime.mcp.read_resource(server, uri, &ctx.session_dir.join("tool-output")).await {
+                    Ok(outcome) => outcome,
                     Err(err) => ToolOutcome::err(format!("{err:#}")),
                 }
             }
         }
         other if registry::find(other).is_some() => registry::dispatch(ctx, registry::find(other).unwrap(), &value).await,
         other if crate::mcp::McpManager::is_mcp_tool(other) => {
-            match ctx.runtime.mcp.call_tool(other, &value).await {
-                Ok(text) => ToolOutcome::ok(text),
+            match ctx.runtime.mcp.call_tool(other, &value, &ctx.session_dir.join("tool-output")).await {
+                Ok(outcome) => outcome,
                 Err(err) => ToolOutcome::err(format!("MCP tool error: {err:#}")),
             }
         }
@@ -1607,7 +1612,8 @@ fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(name) = input.get("skill").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("Skill requires 'skill'.");
     };
-    let Some(skill) = ctx.runtime.skill(name) else {
+    let later = if ctx.runtime.skill(name).is_none() { crate::plugins::skill(&ctx.config_dir, name) } else { None };
+    let Some(skill) = ctx.runtime.skill(name).or(later.as_ref()) else {
         let available: String = if ctx.runtime.loaded.skills.is_empty() {
             "(none)".to_string()
         } else {
@@ -1671,18 +1677,23 @@ fn handle_ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let Some(questions) = input.get("questions") else {
         return ToolOutcome::err("AskUserQuestion requires 'questions'.");
     };
+    match ask_person(ctx, questions) {
+        Ok(answer) => ToolOutcome::ok(format!("User answers:\n{answer}")),
+        Err(err) => ToolOutcome::err(format!("Could not get user answers: {err}")),
+    }
+}
+
+/// Put questions to the person and wait.
+pub(crate) fn ask_person(ctx: &ToolContext, questions: &Value) -> Result<String, String> {
     if let Some(tx) = &ctx.event_tx {
         crate::dictate::wait_until_finished();
         let _ = tx.send(AgentEvent::PromptActive(true));
     }
-    let outcome = match ctx.prompter.ask_question(questions) {
-        Ok(answer) => ToolOutcome::ok(format!("User answers:\n{answer}")),
-        Err(err) => ToolOutcome::err(format!("Could not get user answers: {err}")),
-    };
+    let answer = ctx.prompter.ask_question(questions);
     if let Some(tx) = &ctx.event_tx {
         let _ = tx.send(AgentEvent::PromptActive(false));
     }
-    outcome
+    answer
 }
 
 /// AskUserQuestion during a mission: recorded with a deadline, never
@@ -1779,7 +1790,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "Read",
-            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
+            &format!("Read a file from the local filesystem. Text comes back as lines with 1-based line numbers; use offset and limit for large files. Read a file before editing it. Images (PNG, JPEG, GIF, WebP) are shown to you, so you can look at a render, plot or screenshot you made. Video and sound are opened as timed frames, measured movement, loudness and pitch, so you can check what moves or sounds.{} Other binary files and secret .env files are refused.", readers::DESCRIPTION_NOTE),
             {
                 let mut schema = json!({
                     "type": "object",
@@ -2076,8 +2087,8 @@ fn core_tool_defs() -> Vec<ToolDef> {
                         "description": "Scope and effort, versioned: set when you promote a request to a mission, change only when the scope really changes.",
                         "properties": {
                             "estimate": {"type": "string", "description": "Your size estimate, e.g. \"~3h\" or \"~2d\"."},
-                            "nonGoals": {"type": "array", "items": {"type": "string"}, "description": "What this mission will not do."},
-                            "budgetMinutes": {"type": "integer", "description": "Wall-clock budget, proportional to the request (generous, not tight)."},
+                            "nonGoals": {"type": "array", "items": {"type": "string"}, "description": "Results nobody asked for that this mission leaves out. Never a way of making it: that stays open."},
+                            "budgetMinutes": {"type": "integer", "description": "Wall-clock budget. The time the person gave, when they gave one: less what already went by. Else proportional to the request (generous, not tight)."},
                             "budgetTokens": {"type": "integer"},
                             "stopRule": {"type": "string", "description": "For open-ended goals: when to stop (e.g. no gain in 3 tries)."},
                             "mode": {"type": "string", "enum": ["organized", "discovery"], "description": "Big work only: run as an organization (discovery: open-ended research)."},

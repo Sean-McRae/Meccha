@@ -264,6 +264,8 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "Memory" => "Updating memory".to_string(),
         "FieldNotes" => with("Field notes", target),
         "Compare" => with("Comparing", target),
+        "Watch" => with("Watching", target),
+        "Generate" => with("Generating", target),
         "Paint" => with("Painting", target),
         "Skill" => with("Using skill", target),
         "Talk" if target.starts_with("wait") => "Waiting for a mention on Talk".to_string(),

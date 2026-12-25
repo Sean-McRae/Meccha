@@ -181,7 +181,7 @@ mod tests {
         let plan = fit_at(8_000);
         let tier = &plan.tier;
         assert_eq!(tier.name(), "minimal");
-        assert_eq!(tier.budget_tokens, 1_200, "15% of the window");
+        assert_eq!(tier.budget_tokens, 1_440, "18% of the window");
         assert!(tier.prefix_tokens <= tier.budget_tokens, "{} tokens at {}: {:?}", tier.prefix_tokens, tier.name(), tier.measured);
         for heavy in ["HeavyBrowser", "CodeRun", "Browser", "WebFetch", "Terminal", "Monitor"] {
             assert!(tier.defers(heavy), "{heavy}: {:?}", tier.deferred);

@@ -1,0 +1,35 @@
+{
+  "name": "z-image-turbo",
+  "makes": "pictures: illustrations, characters, sprites, icons, textures, backgrounds, concept art, photographs, posters with short text",
+  "about": "Draws a picture from a description, or redraws one you give it. A strong general picture model that runs on this machine; about 20 seconds a picture on an 8 GB card. It does not know exact private designs, and it draws large pictures, not exact small pixels.",
+  "licence": "Model, text encoder and picture decoder: Apache 2.0. Runner (stable-diffusion.cpp): MIT. No claim on what it makes.",
+  "need": {"graphics_gb": 6, "memory_gb": 8},
+  "files": [
+    {"to": "models/z_image_turbo-Q4_0.gguf", "url": "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/c61c0e422dc8b541b7548cf33a4ef8302b0f8085/z_image_turbo-Q4_0.gguf", "sha256": "2bc57986874c84f7ec6d02d9d7070a53b0029954a0e38a6e1342eb91095572f5", "bytes": 3683370944},
+    {"to": "models/Qwen3-4B-Q4_K_M.gguf", "url": "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/22c9fc8a8c7700b76a1789366280a6a5a1ad1120/Qwen3-4B-Q4_K_M.gguf", "sha256": "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a", "bytes": 2497281312},
+    {"to": "models/ae.safetensors", "url": "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/vae/ae.safetensors", "sha256": "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38", "bytes": 335304388}
+  ],
+  "parts": [
+    {"systems": ["wsl-x86_64"], "program": "app/sd-cli.exe", "files": [
+      {"to": "app/sd.zip", "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/sd-master-0a45f1e-bin-win-cuda12-x64.zip", "sha256": "b5af0f0f6ef5e758646ff217bada1ac2a922890c9ffab1871120efcd1a9f51c7", "bytes": 450331959, "unpack": true},
+      {"to": "app/cuda.zip", "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/cudart-sd-bin-win-cu12-x64.zip", "sha256": "fe20366827d357c00797eebb58244dddab7fd9a348d70090c3871004c320f38d", "bytes": 563452046, "unpack": true}
+    ]},
+    {"systems": ["linux-x86_64"], "program": "app/sd-cli", "files": [
+      {"to": "app/sd.zip", "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/sd-master-0a45f1e-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip", "sha256": "1ad5020b26750e9002e33926f6bcf2f9b94e9c5c3c0e83c04da697ddec0c31e8", "bytes": 48913075, "unpack": true}
+    ]},
+    {"systems": ["macos-aarch64"], "program": "app/sd-cli", "files": [
+      {"to": "app/sd.zip", "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1307-0a45f1e/sd-master-0a45f1e-bin-Darwin-macOS-26.7.3-arm64.zip", "sha256": "01c76ce533a1b1071a6e9c790de6a48f0cbdf254b19f039948e4b94caa6b3b11", "bytes": 48843882, "unpack": true}
+    ]}
+  ],
+  "fields": {
+    "prompt": {"about": "what the picture shows, in plain sentences", "needed": true},
+    "width": {"about": "a multiple of 16; about a million pixels in all works best", "default": 1024},
+    "height": {"about": "a multiple of 16", "default": 1024},
+    "from": {"about": "a picture to start from instead of nothing: a real example, a sketch, a rough render, an earlier version; any size, it is placed on the canvas", "file": true, "placed": true, "as": "-i {}"},
+    "change": {"about": "with from: how far it may move away from it, 0.3 a little, 0.6 a good deal, 0.9 almost everything", "as": "--strength {}"},
+    "steps": {"about": "8 is what it is made for", "default": 8}
+  },
+  "run": "{program} --diffusion-model {home}/models/z_image_turbo-Q4_0.gguf --vae {home}/models/ae.safetensors --llm {home}/models/Qwen3-4B-Q4_K_M.gguf --cfg-scale 1.0 --steps {steps} --offload-to-cpu --fa -W {width} -H {height} {from} {change} -s {seed} -o {out} -p {prompt}",
+  "ending": "png",
+  "guide": "Say in full sentences what is seen: the subject and its build, pose and view, clothes and materials, the kind of drawing and its shading, the light, the background. Name the style by what is visible in the real examples (soft or flat shading, line colour, proportions), not only by a name it may not know. It ignores 'no …'; say what is there instead. Ask for several and choose; then keep the wording and change one thing at a time. A different seed changes little, different words change much. For something to cut out: 'whole figure visible, plain flat light grey background', or a colour the subject does not have. Words alone give its own usual proportions and finish. When the piece must belong with real ones, give one of them as from: it takes over pose, view, build and scale, and the words give the subject. change decides how much stays: at 0.6 it is still the same subject, at 0.7 to 0.8 a new one with that build, at 0.9 only the words count. Make it an original: describe another person, other clothes, other colours, try several values of change, and drop any result that still shows the start picture's own hair, clothes or face. Different start pictures give different poses. For a piece to use, use finish (with run, or later as an action on the drawing you chose) to cut it out and bring it to the true size of the real ones; ask for strong light and dark, because shrinking flattens, and for simple clothes and large eyes, because it loses small things. Then look at it beside the real ones and put single pixels right, eyes first."
+}

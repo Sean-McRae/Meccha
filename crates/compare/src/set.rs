@@ -8,6 +8,10 @@
 use crate::{picture, plural, sound, text, Kind, Report};
 use std::path::PathBuf;
 
+/// From this share of one real piece's shading on, a picture is that piece
+/// again: pieces of one source share up to about 40%, recolored ones 90%.
+pub(crate) const TAKEN: f64 = 0.6;
+
 /// One measured property.
 #[derive(Clone, Debug)]
 pub struct Trait {
@@ -110,7 +114,13 @@ pub fn compare_set(examples: &[(PathBuf, Vec<u8>)], result: (&PathBuf, &[u8]), k
     }
     let (outside, inside) = judge(&measured, &mine);
     let total = outside.len() + inside.len();
-    let mut out = format!("Measured against {}: {} of {total} properties are within what the real ones show.\n", plural(measured.len(), "real example"), inside.len());
+    let names: Vec<String> = examples.iter().take(4).map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    // A count of what fits reads as a mark, and a high one as praise.
+    let count = if outside.is_empty() { "nothing measured lies outside what they show".to_string() } else { format!("{} of {total} measured properties lie outside what they show", outside.len()) };
+    let mut out = format!("Measured against {} ({}{}): {count}.\n", plural(measured.len(), "real example"), names.join(", "), if examples.len() > 4 { ", …" } else { "" });
+    if measured.len() == 1 {
+        out.push_str("One example shows no range, so a difference may be the example's own: give several.\n");
+    }
     if outside.is_empty() {
         out.push_str("Nothing measured sets it apart from them, which is not yet proof: numbers miss what an eye sees at once (a misplaced feature, a wrong shape, a part that does not read). Look at them together, enlarged, part by part, and fix what gives yours away.\n");
     } else {
@@ -127,7 +137,7 @@ pub fn compare_set(examples: &[(PathBuf, Vec<u8>)], result: (&PathBuf, &[u8]), k
         out.push_str(&format!("\nIt is a copy of {}.\n", path.file_name().unwrap_or_default().to_string_lossy()));
     } else if kind == Kind::Picture {
         let near = examples.iter().filter_map(|(p, b)| Some((p, picture::follows(result.1, b)?))).max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((path, share)) = near.filter(|(_, s)| *s >= 0.6) {
+        if let Some((path, share)) = near.filter(|(_, s)| *s >= TAKEN) {
             out.push_str(&format!("\n{:.0}% of its shading is that of {}, step for step: largely that one again, in other colors. An original has its own parts.\n", share * 100.0, path.file_name().unwrap_or_default().to_string_lossy()));
         }
     }

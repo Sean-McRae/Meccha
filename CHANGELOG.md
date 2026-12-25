@@ -2,6 +2,14 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+- Plugins: `meccha plugin`, `/plugins`, and a tool the model uses itself. Plugins and marketplaces made for Claude Code work as they are, and any repository with skills can be installed by its name.
+- You need not know a field's terms. Before work starts the model names what sets the best of its kind apart, looks each up, and finds what the best take ready instead of making it from nothing.
+- The browser can play: hold keys, click and drag over time, answered with a strip of timed pictures, script errors and how often the page drew.
+- Before handing over, Meccha notices what was made and never once used.
+- A JavaScript module is no longer reported as broken when it is not.
+
 ## v0.13.0 (2026-12-25)
 
 ### Mastery with any model

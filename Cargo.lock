@@ -1283,9 +1283,12 @@ dependencies = [
  "lsp-types",
  "meccha-browser",
  "meccha-compare",
+ "meccha-instrument",
  "meccha-paint",
+ "meccha-plugins",
  "meccha-stage",
  "meccha-voice",
+ "meccha-watch",
  "miniz_oxide 0.9.1",
  "png",
  "portable-pty",
@@ -1356,11 +1359,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "meccha-instrument"
+version = "0.13.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "image",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "meccha-paint"
 version = "0.13.0"
 dependencies = [
  "image",
  "serde_json",
+]
+
+[[package]]
+name = "meccha-plugins"
+version = "0.13.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1388,6 +1415,15 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "meccha-watch"
+version = "0.13.0"
+dependencies = [
+ "image",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

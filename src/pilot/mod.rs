@@ -19,6 +19,7 @@
 
 pub mod aim;
 mod board;
+mod film;
 pub mod hide;
 pub mod page;
 pub mod steps;
@@ -66,6 +67,7 @@ pub const OWN: &[(&str, &str, &str)] = &[
     ("find", "query,limit?", "controls and text matching a description anywhere on the page, on screen or not, with [index]"),
     ("read", "query?,offset?,limit?,all?", "the page's text (rendered, main content, links); query picks the sections about it"),
     ("fill", "fields,submit?", "set many fields in one call: {\"Email\":\"a@b.c\",\"Country\":\"Canada\",\"I agree\":true}; any kind of control; submit: a button to click after, or true for Enter"),
+    ("play", "steps,seconds?", "how it moves: runs timed steps as batch does ([{\"action\":\"key_hold\",\"key\":\"ArrowRight\",\"seconds\":1.5},{\"action\":\"key_press\",\"key\":\"space\"}]; key_down/key_up for several at once), then watches for seconds more, and shows timed pictures of all of it, script errors and how often the page drew"),
 ];
 
 #[derive(Clone, Default)]
@@ -253,7 +255,12 @@ impl Drive<'_> {
         // taken again here rather than by the agent.
         let mut tries = 0;
         let (resp, body) = loop {
+            // Asked again, a page that keeps itself busy drawing stands still for it.
+            let held = if tries > 0 { crate::browser::capture::hold::hold(&page).await } else { None };
             let resp = self.daemon.call(Request::get("/state").with_client(self.who)).await;
+            if let Some(h) = held {
+                h.release().await;
+            }
             let Body::Json(Value::Object(body)) = resp.body else {
                 return Err("the page could not be read".into());
             };
@@ -402,6 +409,15 @@ impl Drive<'_> {
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
         let mut outcome = match call.action.as_str() {
             "fill" => self.fill(&call, &mut watch, &mut notes).await,
+            "batch" if call.params.get("film").is_some_and(on) => self.filmed(&call, &mut watch, &mut notes).await,
+            // A key held down moves something: what it did is the answer,
+            // whichever way it was asked for.
+            "key_hold" => {
+                let mut play = call.clone();
+                play.action = "batch".into();
+                play.params = [("steps".to_string(), json!([{"action": "key_hold", "params": call.params}]))].into_iter().collect();
+                self.filmed(&play, &mut watch, &mut notes).await
+            }
             "batch" => self.batch(&call, &mut watch, &mut notes).await,
             _ => self.step(call.clone(), &mut notes).await,
         };

@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/paint", "crates/stage", "crates/voice"]
-default-members = [".", "crates/browser", "crates/compare", "crates/paint", "crates/stage", "crates/voice"]
+members = ["crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/instrument", "crates/paint", "crates/plugins", "crates/stage", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
@@ -37,9 +37,12 @@ embeddings = []
 [dependencies]
 meccha-browser = { path = "crates/browser" }
 meccha-compare = { path = "crates/compare" }
+meccha-instrument = { path = "crates/instrument" }
 meccha-paint = { path = "crates/paint" }
+meccha-plugins = { path = "crates/plugins" }
 meccha-stage = { path = "crates/stage" }
 meccha-voice = { path = "crates/voice" }
+meccha-watch = { path = "crates/watch" }
 anyhow = "=1.0.95"
 ast-grep-core = { version = "=0.36.3", optional = true }
 ast-grep-language = { version = "=0.36.3", optional = true }
@@ -102,6 +105,9 @@ meccha-browser = { path = "crates/browser", features = ["testkit"] }
 opt-level = 2
 
 [profile.dev.package.meccha-paint]
+opt-level = 2
+
+[profile.dev.package.meccha-watch]
 opt-level = 2
 
 [profile.dev.package.image]

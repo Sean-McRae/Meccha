@@ -380,6 +380,22 @@ async fn openai_streams_keep_reasoning_with_its_field() {
     assert_eq!(fields, vec!["message.reasoning_details".to_string()]);
 }
 
+/// A server that knows one type for each tool input gets that, once it said so.
+#[tokio::test]
+async fn a_server_with_one_type_per_input_gets_one() {
+    let refusal = Reply::Status { code: 400, headers: vec![], body: "json: cannot unmarshal array into Go struct field .tools.function.parameters.properties.type of type string".into() };
+    let server = MockServer::start(vec![refusal, Reply::OpenAi(OpenAiReply::text("ok"))]).await;
+    let client = ProviderClient::new(ProviderConfig { protocol: Protocol::Openai, base_url: server.url.clone(), auth: Some("none".into()), model: "m".into(), ..ProviderConfig::default() }).unwrap();
+    let mut tools = tools();
+    tools.push(ToolDef::new("Look", "Look at one or several.", json!({"type": "object", "properties": {"at": {"type": ["array", "string"], "items": {"type": "string"}}, "n": {"type": ["null", "integer"]}}})));
+    let request = ChatRequest::new("m", "", vec![Message::user_text("go")], tools, 256);
+    assert_eq!(client.complete(&request).await.unwrap().text(), "ok");
+    let bodies = server.bodies.lock().unwrap().clone();
+    let look = |i: usize| bodies[i]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "Look").unwrap()["function"]["parameters"]["properties"].clone();
+    assert!(look(0)["at"]["type"].is_array());
+    assert_eq!((look(1)["at"]["type"].as_str(), look(1)["n"]["type"].as_str()), (Some("string"), Some("integer")));
+}
+
 /// A field Meccha added that the server refuses is dropped and the request
 /// sent again at once; later requests leave it out too.
 #[tokio::test]

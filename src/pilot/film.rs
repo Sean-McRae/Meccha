@@ -1,0 +1,327 @@
+//! What the page showed while steps ran: `batch {steps, film}`.
+//!
+//! One picture after an action says nothing about how a thing moves. With
+//! `film` every picture the page draws meanwhile is kept, and the reply has
+//! up to twelve of them, timed, with what was done when, and how often the
+//! page drew: enough to play a game, watch an animation or feel a drag.
+
+use super::*;
+use crate::browser::input::secret;
+use crate::browser::stream::{screencast::ConsumerGuard, stream_state};
+use std::sync::atomic::AtomicBool;
+
+/// Pictures on the sheet.
+const SHOWN: usize = 12;
+/// Kept while it runs; when there are more, every other one goes.
+const KEPT: usize = 480;
+/// How long the page is watched after the last step, and at most when asked.
+const AFTER: f64 = 0.6;
+const LONGEST: f64 = 120.0;
+
+/// Counts what the page draws until it is asked.
+const COUNT_JS: &str = "(() => { const k = Symbol.for('meccha.draws'); if (window[k]) window[k].on = false; const c = window[k] = {n: 0, on: true, t: performance.now()}; \
+    const f = () => { if (c.on) { c.n++; requestAnimationFrame(f); } }; requestAnimationFrame(f); return 1; })()";
+const COUNTED_JS: &str = "(() => { const c = window[Symbol.for('meccha.draws')]; if (!c) return null; c.on = false; return c.n / Math.max(0.001, (performance.now() - c.t) / 1000); })()";
+
+/// The keys the page's own code names, on a page of this computer: what a
+/// person may press. Libraries name many that lead nowhere.
+const KEYS_JS: &str = r#"(async () => { if (!/^(localhost|127\.|0\.0\.0\.0|\[::1\]|$)/.test(location.hostname)) return []; const own = [...document.scripts].filter(s => !s.src).map(s => s.textContent);
+    const from = new Set(performance.getEntriesByType('resource').map(e => e.name).concat([...document.scripts].map(s => s.src)).filter(n => n.startsWith(location.origin) && /\.m?[jt]sx?(\?|$)/.test(n) && !/node_modules|vendor|\/lib\/|three|\.min\./.test(n)));
+    for (const url of [...from].slice(0, 60)) { try { own.push(await (await fetch(url)).text()); } catch {} }
+    const keys = new Set(); for (const text of own) for (const m of text.matchAll(/['"`](Key[A-Z]|Digit\d|Arrow(?:Up|Down|Left|Right)|Space|Enter|Escape|Tab|(?:Shift|Control|Alt)(?:Left|Right))['"`]/g)) keys.add(m[1]);
+    return [...keys].sort(); })()"#;
+
+type Kept = Vec<(f64, Arc<String>)>;
+
+/// A key by the name code knows it by: `d` is KeyD, a space is Space.
+fn key_name(key: &str) -> String {
+    let one = key.chars().next().filter(|_| key.chars().count() == 1);
+    match one {
+        Some(c) if c.is_ascii_alphabetic() => format!("Key{}", c.to_ascii_uppercase()),
+        Some(c) if c.is_ascii_digit() => format!("Digit{c}"),
+        Some(' ') => "Space".into(),
+        _ => match key.to_ascii_lowercase().as_str() {
+            "space" | "spacebar" => "Space".into(),
+            "up" | "down" | "left" | "right" => format!("Arrow{}{}", key[..1].to_ascii_uppercase(), key[1..].to_ascii_lowercase()),
+            "esc" => "Escape".into(),
+            "return" => "Enter".into(),
+            _ => key.to_string(),
+        },
+    }
+}
+
+/// The size pictures are compared at to see which way they went.
+const SMALL: (u32, u32) = (160, 90);
+
+/// How far what is shown went from `a` to `b`, right and down, in shares of
+/// the picture: the shift that explains the change best, where one does.
+fn slide(a: &image::GrayImage, b: &image::GrayImage) -> (f64, f64) {
+    let (w, h) = (SMALL.0 as i32, SMALL.1 as i32);
+    let off = |dx: i32, dy: i32| {
+        let (mut sum, mut n) = (0u64, 0u64);
+        for y in (0.max(dy)..h.min(h + dy)).step_by(2) {
+            for x in 0.max(dx)..w.min(w + dx) {
+                sum += u64::from(b.get_pixel(x as u32, y as u32)[0].abs_diff(a.get_pixel((x - dx) as u32, (y - dy) as u32)[0]));
+                n += 1;
+            }
+        }
+        sum as f64 / n.max(1) as f64
+    };
+    let still = off(0, 0);
+    if still < 0.5 {
+        return (0.0, 0.0);
+    }
+    let best = |shifts: Vec<(i32, i32)>| shifts.into_iter().map(|(x, y)| (off(x, y), x, y)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((still, 0, 0));
+    let (across, down) = (best((-w / 2..=w / 2).map(|x| (x, 0)).collect()), best((-h / 2..=h / 2).map(|y| (0, y)).collect()));
+    let one = if across.0 <= down.0 { across } else { down };
+    if one.0 < still * 0.8 { (one.1 as f64 / w as f64, one.2 as f64 / h as f64) } else { (0.0, 0.0) }
+}
+
+/// What the picture did while something was pressed or dragged.
+fn went(frames: &[image::GrayImage]) -> String {
+    let sum = frames.windows(2).map(|w| slide(&w[0], &w[1])).fold((0.0, 0.0), |s, d| (s.0 + d.0, s.1 + d.1));
+    let changed = frames.first().zip(frames.last()).map_or(0.0, |(a, b)| a.pixels().zip(b.pixels()).filter(|(a, b)| a[0].abs_diff(b[0]) > 12).count() as f64 / f64::from(SMALL.0 * SMALL.1));
+    let mut said = Vec::new();
+    if sum.0.abs() >= 0.04 {
+        let (to, view) = if sum.0 < 0.0 { ("left", "right") } else { ("right", "left") };
+        said.push(format!("the scene slid to the {to} by {:.0}% of the picture, as when the view goes or turns {view}", sum.0.abs() * 100.0));
+    }
+    if sum.1.abs() >= 0.06 {
+        let (to, view) = if sum.1 < 0.0 { ("up", "down") } else { ("down", "up") };
+        said.push(format!("the scene slid {to} by {:.0}% of the picture, as when the view goes or turns {view}", sum.1.abs() * 100.0));
+    }
+    match (said.is_empty(), changed) {
+        (false, _) => said.join(", "),
+        (true, c) if c < 0.002 => "nothing changed".into(),
+        (true, c) => format!("{:.0}% of the picture changed, with no one direction", (c * 100.0).max(1.0)),
+    }
+}
+
+fn clock() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Keep `new` unless it follows closer than `gap`, and thin evenly when
+/// there are too many: from then on they are kept that far apart.
+fn keep(kept: &mut Kept, gap: &mut f64, new: (f64, Arc<String>)) {
+    if kept.last().is_some_and(|(t, _)| new.0 - t < *gap) {
+        return;
+    }
+    kept.push(new);
+    if kept.len() > KEPT {
+        *gap = (kept[kept.len() - 1].0 - kept[0].0) / (KEPT / 2) as f64 * 0.99;
+        let (mut last, gap) = (f64::MIN, *gap);
+        kept.retain(|(t, _)| { let far = t - last >= gap; if far { last = *t; } far });
+    }
+}
+
+/// The pictures to show, evenly over the time from `from` to `to`: for each
+/// moment the one the page showed then.
+fn pick(kept: &Kept, from: f64, to: f64) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..SHOWN)
+        .filter_map(|i| {
+            let at = from + (to - from) * i as f64 / (SHOWN - 1) as f64;
+            kept.iter().rposition(|(t, _)| *t <= at + 0.001).or(if kept.is_empty() { None } else { Some(0) })
+        })
+        .collect();
+    out.dedup();
+    out
+}
+
+/// Nothing a person would see is different (the pictures are compressed, so
+/// a few values always are).
+fn same(a: &image::RgbImage, b: &image::RgbImage) -> bool {
+    a.dimensions() == b.dimensions() && a.pixels().zip(b.pixels()).filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 40)).take(12).count() < 12
+}
+
+/// What was being done at `t`.
+fn during(done: &[(f64, f64, String)], t: f64) -> String {
+    let now: Vec<&str> = done.iter().filter(|(a, b, _)| *a <= t && t < *b).map(|(_, _, s)| s.as_str()).collect();
+    match (now.first(), done.iter().rev().find(|(_, b, _)| *b <= t)) {
+        (Some(s), _) => s.to_string(),
+        (None, Some((_, _, s))) => format!("after {s}"),
+        _ => "before".into(),
+    }
+}
+
+impl Drive<'_> {
+    /// Run `work` while the page is filmed; `after`: seconds to go on
+    /// watching. What the film shows goes to `body` and `notes`.
+    pub(super) async fn filmed(&self, call: &Call, watch: &mut Watch, notes: &mut Vec<String>) -> Outcome {
+        let after = call.params.get("seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(AFTER).clamp(0.0, LONGEST);
+        let mut plain = call.clone();
+        plain.params.shift_remove("film");
+        plain.params.shift_remove("seconds");
+        let given = call.params.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+        let steps: Vec<Call> = given.iter().filter_map(|s| crate::tools::browser::parse_call(s).ok()).collect();
+        if steps.len() != given.len() || (steps.is_empty() && !call.params.contains_key("seconds")) {
+            // The ordinary report of what is wrong with them.
+            return self.batch(&plain, watch, notes).await;
+        }
+        let page = match self.focused().await {
+            Ok(p) => p,
+            Err(e) => return Outcome::failed(e),
+        };
+        let guard = ConsumerGuard::new(self.state).await;
+        if guard.acquire().await.is_err() {
+            guard.release().await;
+            notes.push("(it could not be filmed: the browser gives no live pictures)".into());
+            return self.batch(&plain, watch, notes).await;
+        }
+        let _ = page.evaluate(COUNT_JS).await;
+        let stream = stream_state(self.state);
+        let store = &stream.frames;
+        // The cursor leaves the picture first, which is no movement.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let over = AtomicBool::new(false);
+        let from = clock();
+        let film = async {
+            let mut kept: Kept = Vec::new();
+            let (mut seen, mut gap) = (0, 0.0);
+            while !over.load(Ordering::Relaxed) {
+                if let Some(f) = store.frame().filter(|f| f.id > seen) {
+                    seen = f.id;
+                    keep(&mut kept, &mut gap, (f.ts, f.data));
+                }
+                store.wait_frame_after(seen, Duration::from_millis(60)).await;
+            }
+            kept
+        };
+        let work = async {
+            let mut done: Vec<(f64, f64, String)> = Vec::new();
+            // Which of them press or drag something.
+            let mut acts: Vec<(f64, f64, String)> = Vec::new();
+            let mut outcome = Outcome::done("");
+            for (i, step) in steps.iter().enumerate() {
+                // One step at a time, so that each has its time.
+                let mut one = plain.clone();
+                one.params.insert("steps".into(), json!([{"action": step.action, "params": step.params}]));
+                // What is typed is not repeated: it may be a password.
+                let mut shown = step.params.clone();
+                shown.shift_remove("text");
+                shown.shift_remove("fields");
+                if secret::keyed_text(&step.action, &step.params).is_some() && secret::focused(self.state, &self.inst).await {
+                    shown.clear();
+                }
+                let name = crate::tools::browser::call_label(&json!({"action": step.action, "params": shown}));
+                let started = clock() - from;
+                let o = Box::pin(self.batch(&one, watch, notes)).await;
+                let ended = clock() - from;
+                if ["key", "drag", "mouse", "scroll", "touch", "swipe"].iter().any(|w| step.action.contains(w)) {
+                    acts.push((started, ended, name.clone()));
+                }
+                done.push((started, ended, name));
+                if !o.ok {
+                    let why = o.text();
+                    outcome = Outcome::failed(format!("step {}: {}", i + 1, why.strip_prefix("step 1: ").unwrap_or(&why)));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs_f64(after)).await;
+            over.store(true, Ordering::Relaxed);
+            (outcome, done, acts)
+        };
+        let (mut kept, (mut outcome, done, acts)) = tokio::join!(film, work);
+        let to = clock() - from;
+        guard.release().await;
+        let rate = page.evaluate(COUNTED_JS).await.ok().and_then(|v| v.as_f64());
+        kept.iter_mut().for_each(|k| k.0 -= from);
+        let shown = pick(&kept, 0.0, to);
+        let what = done.iter().map(|(a, _, s)| format!("{a:.1} s {s}")).collect::<Vec<_>>().join(", ");
+        let mut said = format!("Filmed {to:.1} s: {}", if what.is_empty() { "watched only" } else { &what });
+        if let Some(rate) = rate {
+            said.push_str(&format!(". The page drew {rate:.0} times a second"));
+        }
+        // What each control did, for a program that is steered.
+        let spans: Vec<(String, Vec<Arc<String>>)> = acts.iter().take(12).map(|(a, b, name)| {
+            let first = kept.iter().rposition(|(t, _)| *t <= *a).unwrap_or(0);
+            let last = kept.iter().rposition(|(t, _)| *t <= b + 0.25).unwrap_or(first).max(first);
+            let every = ((last - first) / 16).max(1);
+            (name.clone(), (first..=last).filter(|i| (i - first) % every == 0 || *i == last).filter_map(|i| kept.get(i).map(|k| k.1.clone())).collect())
+        }).collect();
+        let effects = tokio::task::spawn_blocking(move || spans.into_iter().filter_map(|(name, frames)| {
+            let small: Vec<image::GrayImage> = frames.iter().filter_map(|d| crate::browser::stream::frames::decode_frame(d).ok()).map(|f| image::imageops::grayscale(&image::imageops::thumbnail(&f, SMALL.0, SMALL.1))).collect();
+            (small.len() > 1).then(|| format!("- {name}: {}", went(&small)))
+        }).collect::<Vec<_>>()).await.unwrap_or_default();
+        if !effects.is_empty() {
+            said.push_str(&format!(".\nWhat each did, measured in the picture:\n{}\nHold each against what somebody pressing it expects: the right way round, enough, soon", effects.join("\n")));
+        }
+        if !acts.is_empty() {
+            let pressed: std::collections::BTreeSet<String> = steps.iter().flat_map(|s| ["key", "keys"].into_iter().filter_map(|k| s.params.get(k))).flat_map(|v| match v {
+                Value::String(s) => vec![s.clone()],
+                Value::Array(a) => a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+                _ => Vec::new(),
+            }).map(|k| key_name(&k)).collect();
+            let named: Vec<String> = page.evaluate(KEYS_JS).await.ok().and_then(|v| Some(v.as_array()?.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())).unwrap_or_default();
+            let left: Vec<String> = named.into_iter().filter(|k| !pressed.contains(k)).collect();
+            if !left.is_empty() {
+                said.push_str(&format!(". The page's code also names these keys, not pressed in this run: {}", left.join(", ")));
+            }
+        }
+        let moments: Vec<(f64, Arc<String>)> = shown.iter().map(|i| (kept[*i].0.max(0.0), kept[*i].1.clone())).collect();
+        let list = moments.iter().enumerate().map(|(i, (t, _))| format!("{} at {t:.1} s, {}", i + 1, during(&done, *t))).collect::<Vec<_>>().join("; ");
+        let sheet = tokio::task::spawn_blocking(move || {
+            let frames: Vec<(f64, image::RgbImage)> = moments.iter().filter_map(|(t, data)| Some((*t, crate::browser::stream::frames::decode_frame(data).ok()?))).collect();
+            let still = frames.windows(2).all(|w| same(&w[0].1, &w[1].1));
+            Some((still, meccha_watch::film(frames).ok()?))
+        })
+        .await
+        .ok()
+        .flatten();
+        if kept.is_empty() || sheet.as_ref().is_some_and(|(still, _)| *still) {
+            said.push_str(". Nothing on the page moved in this time");
+        }
+        let path = sheet.and_then(|(_, png)| {
+            let dir = crate::permissions::scratch_dir().map(|d| d.to_path_buf()).unwrap_or_else(std::env::temp_dir).join("films");
+            std::fs::create_dir_all(&dir).ok()?;
+            let path = dir.join(format!("film-{}.png", (clock() * 1000.0) as u64));
+            std::fs::write(&path, png).ok()?;
+            Some(path)
+        });
+        if outcome.ok {
+            outcome = Outcome::done(said);
+        } else {
+            outcome.body.insert("film".into(), json!(said));
+        }
+        if let Some(path) = path {
+            outcome.body.insert("path".into(), json!(path.display().to_string()));
+            notes.insert(0, format!("pictures: {list}"));
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_way_the_scene_went_is_measured() {
+        // Uneven stripes and blocks, seen through a window that moves.
+        let world = |x: i32, y: i32| (((x / 7) * 53 + (y / 9) * 31).rem_euclid(200) + 20) as u8;
+        let view = |dx: i32, dy: i32| image::GrayImage::from_fn(SMALL.0, SMALL.1, |x, y| image::Luma([world(x as i32 + dx + 400, y as i32 + dy + 400)]));
+        let right: Vec<_> = (0..6).map(|i| view(i * 5, 0)).collect();
+        assert!(went(&right).contains("slid to the left by 16% of the picture, as when the view goes or turns right"), "{}", went(&right));
+        assert!(went(&[view(10, 0), view(0, 0)]).contains("turns left"));
+        assert!(went(&[view(0, 0), view(0, 12)]).contains("slid up by 13%"), "{}", went(&[view(0, 0), view(0, 12)]));
+        assert_eq!(went(&[view(0, 0), view(0, 0)]), "nothing changed");
+        assert_eq!(["d", "ArrowUp", " ", "left", "5", "Escape"].map(key_name), ["KeyD", "ArrowUp", "Space", "ArrowLeft", "Digit5", "Escape"]);
+    }
+
+    #[test]
+    fn the_film_is_thinned_evenly_and_shown_evenly() {
+        let (mut kept, mut gap) = (Kept::new(), 0.0);
+        for i in 0..2_000 {
+            keep(&mut kept, &mut gap, (i as f64 / 100.0, Arc::new(String::new())));
+        }
+        assert!(kept.len() <= KEPT && kept[0].0 == 0.0);
+        let shown: Vec<f64> = pick(&kept, 0.0, 20.0).into_iter().map(|i| kept[i].0).collect();
+        assert_eq!(shown.len(), SHOWN);
+        assert!(shown.windows(2).all(|w| (w[1] - w[0] - 20.0 / 11.0).abs() < 0.3), "{shown:?}");
+        // A page at rest: the one picture there is, once.
+        assert_eq!(pick(&vec![(0.0, Arc::new(String::new()))], 0.0, 5.0), [0]);
+        assert!(pick(&Kept::new(), 0.0, 5.0).is_empty());
+        let done = [(0.5, 1.0, "hold A".to_string()), (1.0, 1.1, "tap B".to_string())];
+        assert_eq!([0.1, 0.7, 1.05, 3.0].map(|t| during(&done, t)), ["before", "hold A", "tap B", "after tap B"]);
+    }
+}
